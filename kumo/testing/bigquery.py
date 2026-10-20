@@ -140,6 +140,8 @@ def withBigQueryCredentials(
 ):
     """Declare credentials without performing auth or wrapping the test body."""
     def decorator(inner_func: Callable):
-        return pytest.mark.bigquery_credentials(identity)(inner_func)
+        from kumo.testing._skip import requires_resource
+        return requires_resource(
+            'gcp', pytest.mark.bigquery_credentials(identity)(inner_func))
 
     return decorator if func is None else decorator(func)

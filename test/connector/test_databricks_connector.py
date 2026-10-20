@@ -296,6 +296,7 @@ def test_databricks_table_info(databricks_hm_connector: DatabricksConnector):
         assert connector._get_table_source_size(table_name) > 0
 
 
+@pytest.mark.private_resource('aws')
 @withDatabricksOauthCredentials
 def test_databricks_write_df_and_write_artifacts_to_table(
         writable_databricks_table: DatabricksTableConnector):
