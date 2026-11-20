@@ -134,6 +134,12 @@ Packing failures are sent as PyTorch worker exceptions, preserving their
 tracebacks and the managed loader's worker-cleanup path. This prevents a failed
 packing operation in the feeder from silently dropping a queued result.
 
+## Distributed sampling
+
+The optional [Ray Core sampling backend](docs/distributed-sampling.md) shares
+native seed schedules across explicitly placed sampler actors and returns raw
+Arrow batches. It is a backend building block; training integration is separate.
+
 ## Development and validation
 
 The legacy in-memory feature stores and graph-store abstractions are retired.

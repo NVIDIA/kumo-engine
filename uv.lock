@@ -3451,6 +3451,7 @@ dependencies = [
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "optuna" },
+    { name = "orjson" },
     { name = "pandas" },
     { name = "psutil" },
     { name = "pyarrow" },
@@ -3485,6 +3486,9 @@ faiss-cpu = [
 faiss-gpu = [
     { name = "faiss-gpu" },
 ]
+ray = [
+    { name = "ray" },
+]
 test = [
     { name = "faiss-gpu" },
     { name = "packaging" },
@@ -3511,6 +3515,7 @@ requires-dist = [
     { name = "matplotlib", specifier = ">=3.10.0" },
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "optuna", specifier = ">=4,<5" },
+    { name = "orjson", specifier = ">=3.10,<4" },
     { name = "packaging", marker = "extra == 'dev'", specifier = ">=24" },
     { name = "packaging", marker = "extra == 'test'", specifier = ">=24" },
     { name = "pandas", specifier = ">=1.5,<3" },
@@ -3524,6 +3529,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'test'", specifier = ">=5" },
     { name = "pytorch-frame", specifier = "==0.3.0" },
     { name = "pytorch-lightning", specifier = "==2.6.6" },
+    { name = "ray", marker = "extra == 'ray'", specifier = "==2.59.0" },
     { name = "scikit-learn", specifier = ">=1.6.1" },
     { name = "sqlglot", specifier = "==30.17.*" },
     { name = "tabulate", specifier = ">=0.8.10,<1" },
@@ -3533,7 +3539,7 @@ requires-dist = [
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.23" },
     { name = "typing-extensions", specifier = ">=4.12.2" },
 ]
-provides-extras = ["faiss-cpu", "faiss-gpu", "text", "test", "dev"]
+provides-extras = ["ray", "faiss-cpu", "faiss-gpu", "text", "test", "dev"]
 
 [[package]]
 name = "kumo-databricks"
