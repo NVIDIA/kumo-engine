@@ -139,6 +139,15 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
+When a key repeats, test whether it is unique together with an **id-like** column that the table
+shares with the tables linking to it — a tenant, organisation, account or region id; never a
+time, amount or other measure, which can make any key look unique:
+`COUNT(DISTINCT <KEY>, <COL>) = COUNT(*)`. If one is, say the key is only unique within `<COL>`
+and suggest a single combined key built upstream; Kumo keys are one column, and the agent never
+builds one. If you cannot run the probe, do not ask the user to run it and do not take a go-ahead
+as its result: the notebook runs it before `graph.snapshot()` and stops when the key repeats
+(`kumoai-reference/references/troubleshooting_signals.md` §1).
+
 ## 4. Time column per table
 
 The first `TIMESTAMP*`, `DATE`, or `DATETIME` column, preferring names ending in `_AT`, `_TS`,

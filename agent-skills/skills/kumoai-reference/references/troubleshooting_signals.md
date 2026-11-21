@@ -75,7 +75,30 @@ Fully specify tables in production code to avoid unexpected re-inference.
 **Cause:** Duplicate primary key values — Kumo retains one row per key and drops the rest.
 **Fix:** Report how many rows the key repeats on (the preflight probe, or the snapshot warning in
 §1a) and put the choice to the user: a different, genuinely unique key, or the source deduplicated
-upstream. The agent does not deduplicate.
+upstream. The agent does not deduplicate. A key preflight could not probe — supplied, or confirmed
+from an unverified candidate — is probed read-only before `graph.snapshot()`, and the notebook
+stops when it repeats, after testing the id-like columns the table shares with its linking tables:
+```python
+def q(name):                                   # a quoted Snowflake identifier
+    return '"' + name.replace('"', '""') + '"'
+
+KEYS = [('<table>', '<key>', ['<shared_id_column>'])]   # keys preflight did not probe
+for table, key, scopes in KEYS:
+    src = f'{DATABASE}.{SCHEMA}.{q(table)}'
+    n, n_distinct, n_non_null = session.sql(    # the session from kumo_finetuning_sdk.md §3.3
+        f'SELECT COUNT(*), COUNT(DISTINCT {q(key)}), COUNT({q(key)}) FROM {src}').collect()[0]
+    print(f'{table}.{key}: {n} rows, {n_distinct} distinct, {n_non_null} non-null')
+    if n and n_distinct == n_non_null == n:
+        continue
+    unique_within = [c for c in scopes if session.sql(
+        f'SELECT COUNT(DISTINCT {q(key)}, {q(c)}) FROM {src}').collect()[0][0] == n]
+    raise RuntimeError(f'{table}.{key} is not unique ({n} rows, {n_distinct} distinct, '
+                       f'{n_non_null} non-null); unique together with: {unique_within or "none"}')
+```
+When the key is unique together with one of those columns, the key is scoped to it (the same id
+reused by different tenants or organisations), and linking on the key alone merges different
+entities. Say so, and suggest a single combined key built in the source and used on both sides of
+every link. Do not combine the columns in the notebook. Test only id-like columns.
 
 ### Symptom: a categorical column has very high cardinality
 **Cause:** Categorical supports up to **4,000 unique values by default**.
