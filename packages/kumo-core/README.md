@@ -137,8 +137,9 @@ packing operation in the feeder from silently dropping a queued result.
 ## Distributed sampling
 
 The optional [Ray Core sampling backend](docs/distributed-sampling.md) shares
-native seed schedules across explicitly placed sampler actors and returns typed
-Arrow batches or actor-encoded graphs. It is a backend building block; training integration is separate.
+native seed schedules across explicitly placed sampler actors. Every actor samples
+and encodes; the trainer consumes HeteroData reconstructed from MessagePack metadata
+and NumPy buffers. It is a backend building block; training integration is separate.
 
 ## Development and validation
 
