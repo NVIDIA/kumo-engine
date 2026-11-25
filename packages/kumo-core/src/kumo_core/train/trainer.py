@@ -5,6 +5,7 @@
 import copy
 import functools
 import gc
+import importlib.util
 import logging
 import logging as std_logging
 import math
@@ -158,6 +159,19 @@ _TRAINER_COMPONENT_OWNERS: dict[str, type[Any]] = {
      'YearOverYearEncoder'):
     YearOverYearEncoder,
 }
+
+
+@functools.cache
+def _tensorboard_usable() -> bool:
+    if importlib.util.find_spec('tensorboard') is None:
+        return False
+    try:
+        import torch.utils.tensorboard  # noqa: F401  (imports TensorBoard's writer)
+    except Exception as error:  # an optional logger must not fail training
+        warnings.warn(f'TensorBoard is installed but unusable ({error}). '
+                      'Training will continue without TensorBoard logs.')
+        return False
+    return True
 
 
 def _trainer_component_from_config(value: Any, field_name: str) -> Any:
@@ -342,18 +356,12 @@ class Trainer(PortableConfigMixin):
 
     The default log directory for fit mode is `{root_dir}/{task_name}`, under
     which `config.json` is also stored.
-    If we use refit_trainval or refit_full modes, the log direcotry is shifted
+    If we use refit_trainval or refit_full modes, the log directory is shifted
     to `{root_dir}/{task_name}_refit_trainval` and
-    `{root_dir}/{task_name}_refit_full`, respectively. All tensorboard and
-    checkpoints will be written-in/read-from the respective directory.
-
-    `TensorBoard <https://www.tensorflow.org/tensorboard>`_ support
-    available via:
-
-    .. code-block::
-
-        tensorboard --logdir {root_dir}/{task_name}
-        open http://localhost:6006
+    `{root_dir}/{task_name}_refit_full`, respectively. Checkpoints are written
+    to and read from the respective directory. When TensorBoard is installed,
+    training also writes TensorBoard logs to its `tensorboard/` subdirectory:
+    `tensorboard --logdir {root_dir}`.
 
     Args:
         task (TaskConfig): The KUMO task object.
@@ -1140,10 +1148,12 @@ class Trainer(PortableConfigMixin):
         if self.fit_mode.is_refit:
             limit_val_batches = 0
 
-        pl_logger = self.kwargs.get("logger", None)
-        if pl_logger is None:
+        local_log_dir = self.get_log_dir(local=True)
+        pl_logger = self.kwargs.get('logger')
+        self._kumo_tensorboard = pl_logger is None and _tensorboard_usable()
+        if self._kumo_tensorboard:
             pl_logger = pl.loggers.TensorBoardLogger(
-                save_dir=self.get_log_dir(local=True),
+                save_dir=local_log_dir,
                 name='',
                 version='',
                 sub_dir='tensorboard',
@@ -1158,17 +1168,22 @@ class Trainer(PortableConfigMixin):
             plugins = [plugins]
         plugins.append(KumoCheckpointIO())
 
+        forwarded = {k: v for k, v in self.kwargs.items() if k != 'logger'}
+        forwarded.setdefault(
+            'default_root_dir',
+            str(fsutil.local_path(local_log_dir)),
+        )
         # Prediction workers can pin a device with ``devices=[i]``.
         placement = {
             'strategy': 'auto',
             'devices': 1,
-            **self.kwargs,
+            **forwarded,
         }
 
         self.pl_trainer = pl.Trainer(
             accelerator=self.accelerator,
             max_epochs=max_epochs,
-            logger=pl_logger,
+            logger=pl_logger if pl_logger is not None else False,
             callbacks=callbacks,
             plugins=plugins,
             log_every_n_steps=_LOG_EVERY_N_STEPS,
@@ -1463,11 +1478,13 @@ class Trainer(PortableConfigMixin):
             remote_path = self.get_log_dir(original=True, local=False)
             save_json(self.config(), osp.join(remote_path, 'config.json'))
 
-        if not fsutil.is_local(self.log_dir):  # Copy tensorboard directory.
+        if not fsutil.is_local(self.log_dir) and getattr(
+                self, '_kumo_tensorboard', False):
             local_dir = osp.join(self.get_log_dir(local=True), 'tensorboard')
-            remote_dir = osp.join(self.log_dir, 'tensorboard')
-            logger.info(f"Copying {local_dir} to {remote_dir}")
-            fsutil.copy(local_dir, remote_dir, overwrite=True)
+            if fsutil.local_path(local_dir).is_dir():
+                remote_dir = osp.join(self.log_dir, 'tensorboard')
+                logger.info(f'Copying {local_dir} to {remote_dir}')
+                fsutil.copy(local_dir, remote_dir, overwrite=True)
 
         return self
 
@@ -2241,11 +2258,12 @@ class Trainer(PortableConfigMixin):
 
         Implementation details:
         Each `Trainer` has the original log directory (like `version_xx/`)
-        where `config.json` as well as tensorboard/checkpoints/results for
-        `fit()` stage are saved. Then, when we call
-        `trainer.refit(fit_mode = ...)`, we spin out a new sibling log
-        directory (like `version_xx_refit_trainval/`), where tensorboard/model
-        checkpoints, performance results for `refit` are all saved.
+        where `config.json` as well as checkpoints/results (and TensorBoard
+        logs when TensorBoard is installed) for `fit()` stage are saved. Then,
+        when we call `trainer.refit(fit_mode = ...)`, we spin out a new sibling
+        log directory (like `version_xx_refit_trainval/`), where model
+        checkpoints (and TensorBoard logs when TensorBoard is installed),
+        performance results for `refit` are all saved.
         Once `refit` is done, we update `version_xx/config.json` to save the
         the fact that refit is done. So `version_xx/config.json` is always the
         source of truth for the current state of `Trainer`, regardless of
