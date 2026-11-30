@@ -28,7 +28,7 @@ Between `a5503fd` and `2e1eb12` it gained `PredictionResult.export(output_config
 returning a `ValidationResponse` (kumo-ai/kumo#31574), and nothing was removed.
 Anything else is marked **Not verified** — surface it to the user rather than guessing.
 
-**The legacy Kumo documentation (it predates Kumo Engine) is not a source.** It predates this SDK and contradicts it. Do not
+**The legacy Kumo documentation (any Kumo documentation other than the two Kumo Engine pages named in `kumoai-reference/SKILL.md`) is not a source.** Do not
 cite, link, fetch, or reconcile against it, including from memory.
 
 **There is exactly one API.** Earlier material described two interchangeable "variants" — that was
@@ -865,7 +865,7 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
       population table confirmed at Node 1d (§7.1).
 - [ ] No code cell writes anywhere unless a destination was confirmed; an example of how to add
       one later is markdown text, not a code cell.
-- [ ] Smoke-test sizing called out as such.
+- [ ] No smoke-test sizing unless the user asked for it; if asked, called out as such.
 - [ ] `write_mode` and any population replacement as Node 1d confirmed them (§9, §7.1); the
       staging cell stops when the population name differs from `POPULATION_CONFIRMED`.
 - [ ] Destination in its connector's form (§9.2), reported with its exact name — no

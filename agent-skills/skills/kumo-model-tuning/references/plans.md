@@ -17,8 +17,9 @@ for diagnostic runs, not for judging model quality.
 The suggestion fills unspecified fields from the task, graph and run mode, and some values (an
 `"inferred"` fanout, for example) are only resolved during training. Before training, present the
 suggested plan as suggested; after training, read the resolved plan
-(`version_*/model_plan.json`, see [training diagnostics](../../kumo-training-diagnostics/SKILL.md))
-before stating what a run actually used.
+(`version_*/model_plan.json`, see [diagnostics](../../kumo-training-diagnostics/references/diagnostics.md))
+before stating what a run actually used. `print(plan)` hides `manual_seed` and `disable_explain`;
+read them as attributes.
 
 `ModelPlan` has five public sections:
 
@@ -40,8 +41,8 @@ does not regenerate an existing training table.
 
 ## Where to look first
 
-This section is tuning guidance, not a package fact: present it as typical effects. When the user asks why a suggested plan underperforms, check labels, evaluation and graph coverage
-in [training diagnostics](../../kumo-training-diagnostics/SKILL.md) before proposing settings: a
+This section is tuning guidance, not a package fact: present it as typical effects. When the
+user asks why a suggested plan underperforms, check labels, evaluation and graph coverage in [training diagnostics](../../kumo-training-diagnostics/SKILL.md) before proposing settings: a
 missing relationship or a poor encoder usually costs more than any field below. Then, in order of
 typical effect:
 
@@ -87,7 +88,8 @@ plan.model_architecture.model = [GNNModelPlan(channels=[128])]
 ```
 
 Apply these values only when chosen for the task. Candidate count is not experiment count;
-`num_experiments` caps trials and the search may not try every combination, and refits add work.
+`num_experiments` sets the number of trials, which may not cover every combination, and refits
+add work.
 Explain all three before execution.
 
 For an explicitly requested numerical encoder on an existing numerical feature:
@@ -123,8 +125,8 @@ plan.neighbor_sampling.num_neighbors = [
 ```
 
 Hops are consecutive from `hop1`, at most six. `0` samples none and `-1` samples all, which can
-exhaust GPU memory on high-degree relationships. `"inferred"` is valid only on the
-target-to-entity connection in `hop1`, where suggested plans put it. With `adaptive_sampling`
+exhaust GPU memory on high-degree relationships. `"inferred"` is valid only in `hop1` on the
+`<entity>.<pkey>-><target>.<fkey>` key the suggestion created. With `adaptive_sampling`
 off, more than three hops raises a GPU-memory warning.
 
 ## Reproducibility and pruning
@@ -161,8 +163,8 @@ Valid values, not recommended capacity:
 | `GNNModelPlan` / `GraphTransformerModelPlan` `dropout` | in [0, 1) |
 
 Set `channels` and `aggregation` on the model candidates in `model_architecture.model`, not on
-`model_architecture` itself: the top-level fields are deprecated, accept assignment, and silently
-override every candidate's value.
+`model_architecture` itself: the top-level fields are deprecated, accept assignment, and override
+every candidate's value (validation only logs a deprecation warning).
 
 `optimization.loss` takes a list of candidates: loss strings, or config objects whose `name`
 argument is required.
@@ -185,13 +187,14 @@ Losses by task (strings, or the named config class):
 Pick the loss that matches the metric the user reports: a mismatched loss can lower that metric
 even when training converges.
 
-Validation rejects combinations including:
+Validation at `trainer.fit`, after the training table is built, rejects combinations including
+(a successful assignment does not mean the plan is valid):
 
 - `GraphTransformerModelPlan` on any link-prediction task.
 - Graph Transformer `channels` not divisible by every `num_heads` candidate.
-- `optimization.weight_mode` other than `[None]` unless the task is binary classification or the
-  training table has a weight column; never for forecasting; weighted link prediction allows only
-  `"weighted_loss"` or `None`.
+- Any explicit `optimization.weight_mode`, `[None]` included, unless the task is binary
+  classification or the training table has a weight column (not forecasting); leave it unset
+  otherwise. Weighted link prediction allows only `"weighted_loss"` or `None`.
 - `majority_sampling_ratio` on any task but binary classification, or a numeric candidate while
   any `weight_mode` candidate is `None`.
 - The `context` or `pairwise` link-prediction `module` on static link prediction.
@@ -212,8 +215,8 @@ supported here.
 `refit_trainval=True` fits the selected configuration on train plus validation; `refit_full=True`
 includes test data too. Full refit metrics are not an independent test estimate. Explanation
 artifacts may use the selected train/validation refit. Record the selected trial and refit
-when comparing results. Preserve the resolved `plan.as_json()` with run metadata, without
-credential material. Execute exactly the requested experiments, then compare using diagnostics.
+when comparing results. Preserve the selected trial's resolved `model_plan.json` with run metadata,
+without credential material; `plan.as_json()` holds only the suggested values. Execute exactly the requested experiments, then compare using diagnostics.
 
 Source: shipped package (`kumoapi.model_plan`, `kumo_core.model_plan`,
 `kumo_core.evaluation.suite`)
@@ -222,10 +225,11 @@ Source: shipped package (`kumoapi.model_plan`, `kumo_core.model_plan`,
 
 The Kumo Engine **Model Plan Guide** is
 <https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>; link
-it when the user asks where model plans are documented. You may fetch it, or the Kumo Engine user
-guide named in `kumoai-reference/SKILL.md`, to answer a user's
-conceptual question (what a field does, how settings trade off); fetch nothing else. Never fetch
-them or use their content while building or editing a plan or choosing SDK names, signatures or
-values: this file and the shipped package are the only source for those. When you answer from
+it when the user asks where model plans are documented. You may fetch it, or the user-guide
+overview page (<https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview>),
+to answer a user's conceptual question (what a field does, how settings trade off); fetch nothing
+else. Never fetch them or use their content while generating code, building or editing a plan, or
+choosing SDK names, signatures or values: the skill files and the shipped package are the only
+source for those. When you answer from
 the guide, say so; if it disagrees with this file or the shipped package, say that too and
 follow the package.
