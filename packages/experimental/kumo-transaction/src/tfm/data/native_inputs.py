@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from glob import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -364,8 +365,9 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         ):
             raise SchemaError("Native root/cutoff cannot occur in multiple splits within one view")
         self.original_anchors = raw_output
+        # Native Parquet paths accept globs; these outputs are literal files.
         return self.api.AnchorTable(
-            self.api.Parquet(str(output)),
+            self.api.Parquet(escape(str(output))),
             entity_id="root",
             as_of_time="cutoff",
             sample_id="sample_id",
@@ -467,9 +469,10 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                     source, rules, self.directory / f"view-{view}-{layout}"
                 )
             source = self._view_sources[key]
+        # Escape the API binding only; snapshot checks keep the literal paths.
         dataset = self.api.Dataset(
             {
-                table.name: self.api.Parquet(str(source.files[table.name]))
+                table.name: self.api.Parquet(escape(str(source.files[table.name])))
                 for table in source.tables
                 if table.role == "input"
                 and table.name in {entry.name for entry in contract.schema.tables}
@@ -645,6 +648,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             "target_builder": "python_reference",
             "revision": SOURCE_REVISION,
             "pipeline": "source_tables_native_tensors_v1",
+            "path_binding_policy": "literal_parquet_v1",
             "source_sha256": self.normalized.source_identity,
             "source_schema": self.original.manifest(),
             "fit_split": self.fit_split,

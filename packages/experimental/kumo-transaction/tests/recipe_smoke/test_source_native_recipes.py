@@ -64,19 +64,21 @@ def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
         metadata["input_loader"]["history_tie_policy"] == "event_time_then_typed_event_identity_v1"
     )
     assert metadata["input_loader"]["graph_tie_policy"] == "canonical_key_asc"
-    if variant == "smoke":
-        import torch
+    assert metadata["input_loader"]["path_binding_policy"] == "literal_parquet_v1"
+    import torch
 
-        from tfm.training.checkpointing import read_checkpoint
+    from tfm.training.checkpointing import read_checkpoint
 
-        payload = read_checkpoint(out / "model.pt")
-        payload["metadata"]["input_loader"].pop("history_tie_policy")
+    payload = read_checkpoint(out / "model.pt")
+    monkeypatch.setattr(torch.nn.Module, "load_state_dict", forbidden)
+    for missing in ("history_tie_policy", "path_binding_policy"):
+        value = payload["metadata"]["input_loader"].pop(missing)
         torch.save(payload, out / "model.pt")
-        monkeypatch.setattr(torch.nn.Module, "load_state_dict", forbidden)
         with pytest.raises(ValueError, match="source/anchor identity"):
             run_command(
                 "evaluate", config_path=config, run_dir=out, device="cpu", reuse_checkpoint=True
             )
+        payload["metadata"]["input_loader"][missing] = value
 
 
 @pytest.mark.parametrize("variant", ["graph_smoke", "hybrid_smoke"])

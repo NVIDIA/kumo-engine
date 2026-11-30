@@ -63,6 +63,9 @@ def require_training_amount(
         if amount_key not in tables[current].numeric:
             continue
         declared = True
+        source.connection.execute(
+            "CREATE INDEX IF NOT EXISTS training_amount_anchors ON anchors(root,split,cutoff)"
+        )
         lower = (
             ""
             if observation_seconds is None
@@ -75,12 +78,23 @@ def require_training_amount(
                 raise SchemaError("Book partition validation requires the events history table")
             partition_join = f"JOIN event_partitions p ON p.code={previous}"
             partition_where, partition_values = "AND p.partition=?", (event_partition,)
-        query = f"SELECT 1 FROM anchors a {' '.join(joins)} JOIN numbers v ON v.table_name=? AND v.code={previous} AND v.field=? {partition_join} WHERE a.split=? AND v.value IS NOT NULL {lower} {upper} {partition_where} LIMIT 1"
-        bindings = (*parameters, current, amount_key, split, *partition_values)
-        if source.connection.execute(query, bindings).fetchone() is not None:
+        # Drive the correlated path lookup from numeric rows, so a new range
+        # does not revisit earlier amounts or scan every anchor's neighborhood.
+        eligible = f"EXISTS (SELECT 1 FROM anchors a {' '.join(joins)} {partition_join} WHERE {previous}=v.code AND a.split=? {lower} {upper} {partition_where})"
+        query = "SELECT 1 FROM numbers v WHERE v.table_name=? AND v.field=? AND v.value IS NOT NULL"
+        bindings = (current, amount_key, *parameters, split, *partition_values)
+        cached = f"{query} AND {eligible} LIMIT 1"
+        if source.connection.execute(cached, bindings).fetchone() is not None:
             return
-        for _block in source.number_blocks(current, amount_key):
-            if source.connection.execute(query, bindings).fetchone() is not None:
+        incremental = f"{query} AND v.code>=? AND v.code<? AND {eligible} LIMIT 1"
+        for start, stop in source.number_blocks(current, amount_key):
+            if (
+                source.connection.execute(
+                    incremental,
+                    (current, amount_key, start, stop, *parameters, split, *partition_values),
+                ).fetchone()
+                is not None
+            ):
                 return
     reason = (
         "No eligible training-history event has a finite"

@@ -370,8 +370,12 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             codes[position] = code
         return codes
 
-    def number_blocks(self, name: str, alias: str) -> Iterator[None]:
-        """Incrementally cache finite observations; a coverage guard can stop early."""
+    def number_blocks(self, name: str, alias: str) -> Iterator[tuple[int, int]]:
+        """Cache finite observations and yield their new half-open source-code range.
+
+        Normalized and directly bound keys both equal zero-based source rows.
+        Empty finite blocks advance the cache but need no eligibility query.
+        """
         identity = name, alias
         if identity in self._number_fields:
             return
@@ -384,6 +388,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         for block in pq.ParquetFile(self.source.files[name]).iter_batches(
             batch_size=self.block_size, columns=[table.key[0], table.numeric[alias]]
         ):
+            start = position
             position += block.num_rows
             if position <= self._number_offsets.get(identity, 0):
                 continue
@@ -407,7 +412,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 self.preparation_seconds.get("numeric_cache", 0.0) + time.perf_counter() - started
             )
             if selected.num_rows:
-                yield None
+                yield start, position
             started = time.perf_counter()
         self._number_fields.add(identity)
 

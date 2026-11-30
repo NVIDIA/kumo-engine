@@ -237,6 +237,14 @@ its feature namespace without adding events to any root's history.
 
 ## Cold-start stages and direct bindings
 
+Native source and anchor paths are literal filenames, including `[]`, `*` and
+`?` in filenames or directories. API bindings escape those characters before
+native path resolution; validation and fingerprints use the original paths.
+The recipe checkpoint records `path_binding_policy: literal_parquet_v1`. Use a new
+managed run and regenerate recipe checkpoints and their fitted artifacts created
+before this policy: older metadata may describe a different file from the one
+read through glob expansion. Reuse rejects those artifacts before loading weights.
+
 Native runs write `preparation_profile.json` beside their checkpoint metadata.
 It separates key/rank preparation, table/FK normalization, source verification,
 history projection, native prepare/fit, known DiskGraph ingestion time and

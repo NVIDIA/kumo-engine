@@ -167,8 +167,8 @@ The disk-backed metadata registry still supplies history ownership/clocks and
 future-target membership. Its SQLite page-cache budget is 64 MiB, independent
 of source cardinality; Arrow and native allocations are separate. Numeric
 observations are cached only as consumers need them: the finite-training-amount
-guard may stop after a prefix, while
-FutureSubgraph completes its declared statistic fields. The same eligible
+guard checks existing coverage once and then only newly cached source-code
+ranges, while FutureSubgraph completes its declared statistic fields. The same eligible
 history, availability and label rules apply.
 
 Static tables can bind their original Parquet directly when their int64 keys
@@ -179,6 +179,10 @@ The pinned native relation contract does not support composite joins or
 row-aligned metadata sidecars. Native row order is never substituted for
 canonical tie-breaking before fanout.
 
+Native bindings escape literal filenames, including glob characters in parent
+directories, so the indexed file is the one validated and fingerprinted.
+Recipe checkpoint identity records `path_binding_policy: literal_parquet_v1`;
+earlier recipe checkpoints without that policy are rejected on reuse.
 Directly bound source files must remain unchanged throughout preparation and raw reference reads;
 changed inode/size/timestamps fail before or after native index construction.
 Normalized tables and label sources retain owned copies. Task/index bindings

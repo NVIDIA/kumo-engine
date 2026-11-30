@@ -3,6 +3,7 @@
 
 """Bulk identities, direct bindings and lazy numeric observations retain contracts."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
 
@@ -193,12 +194,124 @@ def test_amount_guard_stops_lazy_cache_early_and_future_fields_complete_once(tmp
         assert db.execute("SELECT DISTINCT field FROM numbers").fetchall() == [("amount",)]
 
 
+@pytest.mark.parametrize("eligible_last", [False, True])
+def test_amount_guard_eligibility_work_grows_linearly_across_blocks(tmp_path, eligible_last):
+    def cost(count):
+        directory = tmp_path / str(count)
+        directory.mkdir()
+        source = source_files(directory)
+        at = [START + timedelta(days=1)] * count
+        if eligible_last:
+            at[-1] = START
+        pq.write_table(
+            pa.table(
+                {
+                    "id": range(count),
+                    "owner": [0] * count,
+                    "at": at,
+                    "amount": [1.0] * count,
+                    "other": [9.0] * count,
+                }
+            ),
+            source.files["events"],
+        )
+        with NativeSourceFiles(source, directory / "normalized", block_size=64) as prepared:
+            db = prepared.connection
+            db.execute("CREATE TABLE anchors(root INTEGER,cutoff INTEGER,split TEXT)")
+            db.execute("INSERT INTO anchors VALUES (0,1704067200,'train')")
+            db.commit()
+            active, operations = False, 0
+
+            def trace(sql):
+                nonlocal active
+                active = sql.startswith("SELECT 1 ")
+
+            def progress():
+                nonlocal operations
+                if active:
+                    operations += 100
+                return 0
+
+            db.set_trace_callback(trace)
+            db.set_progress_handler(progress, 100)
+            try:
+                if eligible_last:
+                    require_training_amount(
+                        prepared, root="roots", paths={"events": ("owns",)}, amount_key="amount"
+                    )
+                else:
+                    with pytest.raises(SchemaError, match="No eligible training-history"):
+                        require_training_amount(
+                            prepared,
+                            root="roots",
+                            paths={"events": ("owns",)},
+                            amount_key="amount",
+                        )
+            finally:
+                db.set_progress_handler(None, 0)
+                db.set_trace_callback(None)
+            assert db.execute("SELECT COUNT(*) FROM numbers").fetchone()[0] == count
+            return operations
+
+    small, large = cost(1024), cost(2048)
+    # Count SQLite VM work, not wall time; rescanning growing prefixes is quadratic.
+    assert small > 0
+    assert large <= 2.75 * small + 500, (small, large)
+
+
+@pytest.mark.parametrize("prefilled", [0, 2, 4])
+def test_amount_guard_keeps_previously_cached_coverage(tmp_path, prefilled):
+    from itertools import islice
+
+    source = source_files(tmp_path, amount=(1.0, 1.0, 1.0, 1.0))
+    rows = pq.read_table(source.files["events"])
+    pq.write_table(
+        rows.set_column(2, "at", pa.array([START + timedelta(days=1)] * 3 + [START])),
+        source.files["events"],
+    )
+    with NativeSourceFiles(source, tmp_path / "normalized", block_size=1) as prepared:
+        db = prepared.connection
+        db.execute("CREATE TABLE anchors(root INTEGER,cutoff INTEGER,split TEXT)")
+        db.execute("INSERT INTO anchors VALUES (0,1704067200,'train')")
+        db.commit()
+        list(islice(prepared.number_blocks("events", "amount"), prefilled))
+        require_training_amount(
+            prepared, root="roots", paths={"events": ("owns",)}, amount_key="amount"
+        )
+        assert db.execute("SELECT COUNT(*) FROM numbers").fetchone()[0] == 4
+
+
 @pytest.mark.parametrize("mode", ["graph", "hybrid", "history"])
-def test_direct_and_normalized_bindings_keep_exact_native_batches_and_labels(tmp_path, mode):
+@pytest.mark.parametrize(
+    "literal_path", ["plain", "brackets", "question", "star", "parent", "work"]
+)
+def test_direct_and_normalized_bindings_keep_exact_native_batches_and_labels(
+    tmp_path, mode, literal_path
+):
     pytest.importorskip("kumo.pytorch.api")
     from tfm.data.native_inputs import NativeInputs
 
     source = source_files(tmp_path)
+    if literal_path not in {"plain", "work"}:
+        literal = (
+            tmp_path
+            / {
+                "brackets": "roots[1].parquet",
+                "question": "roots?.parquet",
+                "star": "roots*.parquet",
+                "parent": "data[1]/roots.parquet",
+            }[literal_path]
+        )
+        decoy = (
+            tmp_path / "data1/roots.parquet"
+            if literal_path == "parent"
+            else tmp_path / "roots1.parquet"
+        )
+        literal.parent.mkdir(exist_ok=True)
+        decoy.parent.mkdir(exist_ok=True)
+        source.files["roots"].rename(literal)
+        pq.write_table(pa.table({"id": [0, 1], "signal": [901.0, 902.0]}), decoy)
+        source = replace(source, files={**source.files, "roots": literal})
     anchors = tmp_path / "anchors.parquet"
     pq.write_table(
         pa.table(
@@ -226,7 +339,8 @@ def test_direct_and_normalized_bindings_keep_exact_native_batches_and_labels(tmp
                 root="roots",
                 history_paths={"events": ("owns",)},
                 anchors=anchors,
-                work_dir=tmp_path / f"work-{direct}",
+                work_dir=tmp_path
+                / (f"work[1]-{direct}" if literal_path == "work" else f"work-{direct}"),
                 max_events=8,
                 batch_size=2,
                 depth=2,

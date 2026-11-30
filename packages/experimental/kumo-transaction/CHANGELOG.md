@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Escape literal native source and anchor paths, including glob characters in
+  directories, and reject native artifacts without the literal-binding policy.
+  Limit lazy amount eligibility checks to new cache ranges while
+  retaining existing-cache coverage and temporal/partition rules.
+
 - Profile native cold-start stages through the first owned CPU batch. Resolve
   FK references with bounded joins, vectorize exact scalar identity encoding,
   and load numeric SQL observations only when amount validation or future
