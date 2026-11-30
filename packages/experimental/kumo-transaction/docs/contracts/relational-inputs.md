@@ -213,8 +213,11 @@ to those same parent identities, event and availability clocks are equal
 whole-second UTC timestamps, and numeric inputs are finite or NULL. Separate
 clock column names are permitted after equality is validated. Event-label
 bindings, incompatible keys, dates or non-finite inputs retain normalization.
-Tables with multiple logical relationships sharing a physical FK binding also
-normalize, giving each edge type a distinct native FK column.
+Compiled forward and reverse relationship names must be unique across the whole
+plan. Name collisions, including distinct FKs across tables, cause the affected
+child tables to normalize with distinct FK columns. Names are rechecked after
+each fallback because parent PK names can also change. Unresolvable collisions
+after normalization are rejected explicitly before ingestion.
 Malformed declared metadata is rejected rather than trusted or silently ignored.
 
 The feature Parquet stays untouched. Graph validation receives the supplied

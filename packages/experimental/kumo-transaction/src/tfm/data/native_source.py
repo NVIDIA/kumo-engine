@@ -343,16 +343,9 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         elif not self.graph_only or table.name not in self._direct_clocks:
             return False
         schema = pq.read_schema(self.original.files[table.name])
-        physical_fks: set[tuple[str, tuple[str, ...]]] = set()
         for role in self.original.relationships:
             if role.child != table.name:
                 continue
-            # Native relationship names depend on physical FK endpoints,
-            # not logical role names. Normalization gives aliases distinct columns.
-            identity = (role.parent, role.columns)
-            if identity in physical_fks:
-                return False
-            physical_fks.add(identity)
             if (
                 role.parent not in self._row_identity_tables
                 or len(role.columns) != 1
@@ -368,6 +361,41 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 ):
                     return False
         return True
+
+    def _plan_direct_bindings(self) -> set[str]:
+        tables = {table.name: table for table in self.original.tables if table.role != "labels"}
+        for table in tables.values():
+            if any(
+                name.startswith("__tfm_")
+                for name in pq.read_schema(self.original.files[table.name]).names
+            ):
+                raise SchemaError(f"{table.name}: __tfm_ columns are reserved for ingestion")
+            self._validate_graph_metadata(table)
+        direct = {table.name for table in tables.values() if self._can_bind_directly(table)}
+        while True:
+            names: dict[str, list[str]] = {}
+            for i, role in enumerate(self.original.relationships):
+                if role.child not in tables or role.parent not in tables:
+                    continue
+                fk = role.columns[0] if role.child in direct else f"__tfm_fk_{i}"
+                pk = tables[role.parent].key[0] if role.parent in direct else ROW_ID
+                # Match the pinned native compiler's globally concatenated names,
+                # including collisions between a forward name and another reverse.
+                base = f"{role.child}_{fk}_to_{role.parent}_{pk}"
+                for name in (base, f"{base}_reverse"):
+                    names.setdefault(name, []).append(role.child)
+            collisions = {name: children for name, children in names.items() if len(children) > 1}
+            if not collisions:
+                return direct
+            affected = {child for children in collisions.values() for child in children} & direct
+            if not affected:
+                raise UnsupportedCombinationError(
+                    "relationships: native physical names still collide after normalization: "
+                    + ", ".join(sorted(collisions))
+                )
+            direct -= affected
+            # Normalizing a parent also changes its PK column in every FK name.
+            # Recheck the complete plan until no additional fallbacks are needed.
 
     def _validate_graph_metadata(self, table: RelationalTable) -> None:
         metadata = self.original.graph_metadata.get(table.name)
@@ -492,6 +520,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     pass
 
     def _write_sources(self) -> TableSource:
+        direct_tables = self._plan_direct_bindings()
         tables, files = [], {}
         for table in self.original.tables:
             if table.role == "labels":
@@ -500,13 +529,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 shutil.copyfile(self.original.files[table.name], path)
                 files[table.name] = path
                 continue
-            if any(
-                name.startswith("__tfm_")
-                for name in pq.read_schema(self.original.files[table.name]).names
-            ):
-                raise SchemaError(f"{table.name}: __tfm_ columns are reserved for ingestion")
-            self._validate_graph_metadata(table)
-            direct = self._can_bind_directly(table)
+            direct = table.name in direct_tables
             if direct and table.immutable:
                 tables.append(table)
                 files[table.name] = self.original.files[table.name]

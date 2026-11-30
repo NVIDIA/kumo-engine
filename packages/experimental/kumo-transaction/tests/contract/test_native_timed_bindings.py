@@ -328,6 +328,109 @@ def test_direct_registry_reads_only_clocks_and_fks(tmp_path, relationship_clock)
         assert expected | {"fk_known_at"} in registry_reads
 
 
+@pytest.mark.parametrize("collision", ["forward", "reverse", "cascade"])
+@pytest.mark.parametrize("reverse_tables", [False, True])
+@pytest.mark.parametrize("sharing", ["shared", "disjoint"])
+def test_cross_table_physical_names_normalize_affected_children(
+    tmp_path, collision, reverse_tables, sharing
+):
+    pytest.importorskip("kumo.pytorch.api")
+    source, _ = fixture(tmp_path)
+    daily = pq.read_table(source.files["daily_balances"])
+    daily = daily.rename_columns(
+        ["balances_account_id" if name == "account_id" else name for name in daily.column_names]
+    )
+    path = tmp_path / "daily.parquet"
+    pq.write_table(daily, path)
+    tables = [*source.tables, replace(source.tables[-1], name="daily")]
+    files = {**source.files, "daily": path}
+    parent = "accounts"
+    if collision == "reverse":
+        # The forward name ending in accounts_id_reverse collides with the
+        # other binding's generated reverse name ending in accounts_id_reverse.
+        parent = "accounts_id"
+        tables.append(RelationalTable(parent, ("reverse",), immutable=True))
+        files[parent] = tmp_path / f"{parent}.parquet"
+        pq.write_table(pa.table({"reverse": [0, 1]}), files[parent])
+    roles = [
+        *source.relationships,
+        RelationalForeignKey("daily_account", parent, "daily", ("balances_account_id",)),
+    ]
+    metadata = {**source.graph_metadata, "daily": source.graph_metadata["daily_balances"]}
+    if collision == "cascade":
+        # Normalizing daily changes its PK from id to __tfm_row_id, making
+        # these previously distinct names collide on the following plan pass.
+        tables.append(RelationalTable("daily___tfm_row", ("id",), immutable=True))
+        files["daily___tfm_row"] = tmp_path / "daily-parent.parquet"
+        pq.write_table(pa.table({"id": [0, 1]}), files["daily___tfm_row"])
+        for name, column, target in (
+            ("activity", "daily_account_id", "daily"),
+            ("activity_daily", "account_id", "daily___tfm_row"),
+        ):
+            table = pq.read_table(source.files["daily_balances"])
+            table = table.rename_columns(
+                [column if c == "account_id" else c for c in table.column_names]
+            )
+            files[name] = tmp_path / f"{name}.parquet"
+            pq.write_table(table, files[name])
+            tables.append(replace(source.tables[-1], name=name))
+            metadata[name] = source.graph_metadata["daily_balances"]
+            roles.append(RelationalForeignKey(f"{name}_owner", target, name, (column,)))
+    source = replace(
+        source,
+        tables=tuple(reversed(tables)) if reverse_tables else tuple(tables),
+        files=files,
+        relationships=tuple(roles),
+        graph_metadata=metadata,
+    )
+    before = {name: file_sha256(path) for name, path in files.items()}
+    anchors = tmp_path / "anchors.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 0],
+                "sample_id": ["first", "repeat"],
+                "cutoff": [START + timedelta(days=2)] * 2,
+                "split": ["train"] * 2,
+            }
+        ),
+        anchors,
+    )
+    results = []
+    for direct in (False, True):
+        with NativeInputs(
+            source,
+            root="accounts",
+            history_paths={"balances": ("daily_balances_account",)},
+            anchors=anchors,
+            work_dir=tmp_path / f"work-{direct}",
+            max_events=32,
+            batch_size=2,
+            depth=6,
+            fanout=10,
+            graph_only=direct,
+        ) as inputs:
+            with inputs.batches("train", mode="graph", shuffle=False, sharing=sharing) as batches:
+                (batch,) = list(batches)
+            expected = {"accounts", "transactions"} if direct else {"accounts"}
+            if collision == "reverse":
+                expected.add("accounts_id")
+            if collision == "cascade":
+                expected.add("daily___tfm_row")
+            assert inputs.normalized.direct_tables == expected
+            edge_count = 10 if sharing == "shared" else 20
+            assert (
+                batch.edge_index[("accounts", "daily_balances_account", "daily_balances")].shape[1]
+                == edge_count
+            )
+            assert batch.edge_index[(parent, "daily_account", "daily")].shape[1] == (
+                0 if collision == "reverse" else edge_count
+            )
+            results.append(batch)
+    same(*results)
+    assert before == {name: file_sha256(path) for name, path in files.items()}
+
+
 @pytest.mark.parametrize("parent", [-1, 2, None])
 def test_direct_identity_fks_are_validated_without_remapping(tmp_path, parent):
     source, _ = fixture(tmp_path)
