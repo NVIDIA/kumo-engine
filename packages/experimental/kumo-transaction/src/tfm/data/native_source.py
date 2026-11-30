@@ -601,7 +601,24 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                 raise UnsupportedCombinationError(
                                     f"{table.name}.{role.name}: native fixed-FK availability must equal row availability"
                                 )
-                        codes = self._foreign_codes(block, role.parent, role.columns)
+                        if direct:
+                            # Parent keys were proved to be exactly 0..N-1.
+                            # Their native FK values need validation, not a second lookup.
+                            values = block.column(role.columns[0])
+                            invalid = pc.fill_null(
+                                pc.or_(
+                                    pc.less(values, 0),
+                                    pc.greater_equal(values, self.counts[role.parent]),
+                                ),
+                                False,
+                            )
+                            if bool(pc.any(invalid).as_py()):
+                                raise SchemaError(
+                                    f"{role.parent}.key: reference to a missing source row"
+                                )
+                            codes = values.to_pylist()
+                        else:
+                            codes = self._foreign_codes(block, role.parent, role.columns)
                         projected = projected.append_column(
                             f"__tfm_fk_{i}", pa.array(codes, type=pa.int64())
                         )

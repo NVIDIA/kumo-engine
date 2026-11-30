@@ -231,12 +231,46 @@ def test_timed_graph_bindings_match_normalized_tensors_and_reference(
 
 def test_timed_binding_writes_no_feature_parquet(tmp_path):
     source, _ = fixture(tmp_path)
-    with patch.object(
-        pq, "ParquetWriter", side_effect=AssertionError("Unexpected feature rewrite")
+    with (
+        patch.object(pq, "ParquetWriter", side_effect=AssertionError("Unexpected feature rewrite")),
+        patch.object(
+            NativeSourceFiles,
+            "_foreign_codes",
+            side_effect=AssertionError("Unexpected identity lookup"),
+        ),
     ):
         with NativeSourceFiles(source, tmp_path / "work", graph_only=True) as prepared:
             assert prepared.direct_tables == set(source.files)
             assert prepared.source.files == source.files
+
+
+@pytest.mark.parametrize("parent", [-1, 2, None])
+def test_direct_identity_fks_are_validated_without_remapping(tmp_path, parent):
+    source, _ = fixture(tmp_path)
+    path = source.files["transactions"]
+    table = pq.read_table(path)
+    values = table["account_id"].to_pylist()
+    values[0] = parent
+    pq.write_table(
+        table.set_column(
+            table.schema.get_field_index("account_id"),
+            "account_id",
+            pa.array(values, type=pa.int64()),
+        ),
+        path,
+    )
+    if parent is not None:
+        with pytest.raises(SchemaError, match="accounts.key: reference to a missing source row"):
+            NativeSourceFiles(source, tmp_path / "work", graph_only=True)
+    else:
+        with NativeSourceFiles(source, tmp_path / "work", graph_only=True) as prepared:
+            assert "transactions" in prepared.direct_tables
+            assert (
+                prepared.connection.execute(
+                    "SELECT parent FROM links WHERE role='transactions_account' AND child=0"
+                ).fetchone()
+                is None
+            )
 
 
 @pytest.mark.parametrize("column,value", [("clock_us", 0), ("key_order", 0)])
