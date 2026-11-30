@@ -230,6 +230,7 @@ class Plan(
     source: SampleSource,
     *,
     inference: bool = False,
+    runtime: Any = None,
 )
 ```
 
@@ -428,8 +429,11 @@ Relations-inspectable contracts using Python fallback (for example,
 those with targets) retain their existing scheduling instead.
 
 Order is a pure function of `seed`, `epoch`, `shuffle`, `rank`
-and `world_size`; ranks are disjoint before padding. A token budget
-(`Batching.max_tokens`) with `world_size > 1` is refused.
+and `world_size`; ranks are disjoint before padding. Length-capped batching
+(`Batching.max_tokens` or `bucket_by_length`) is dealt globally instead: the
+epoch's order is cut into chunks of `batch_size * chunk_batches` anchors that
+pack on their own, global batch `g` goes to rank `g mod world_size`, and a
+rank one batch short takes one padding batch (`kumo.pytorch.dealing`).
 `output_format="model"` refuses raw types without a tensor
 representation before fetching a batch; `"inspectable"` keeps them
 as Arrow arrays. Both emit the same `Batch` structure.
@@ -522,6 +526,7 @@ class TaskBatches(
     config: Mapping[str, Any],
     seek: Callable[[int], Iterator[Batch]] | None = None,
     stride: Callable[[int, int], Iterator[Batch]] | None = None,
+    deal: Callable[[DealState | None], DealIterator] | None = None,
 )
 ```
 
@@ -539,6 +544,17 @@ TaskBatches.state_dict() -> dict[str, Any]
 ```
 
 The resume position: the task fingerprint, batch configuration and batches consumed.
+
+A length-capped pass (global dealing) also records `dealing`: the chunk the
+rank is in, that chunk's first global batch, and the rank's batches taken from it.
+
+#### `TaskBatches.close`
+
+```python
+TaskBatches.close() -> None
+```
+
+Stop this pass now: streams and prefetch behind it are released.
 
 #### `TaskBatches.load_state_dict`
 

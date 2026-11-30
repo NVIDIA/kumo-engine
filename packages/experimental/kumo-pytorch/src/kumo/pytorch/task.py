@@ -41,6 +41,7 @@ from kumo.pytorch.artifact import Artifact, FitRecord, FittedState
 from kumo.pytorch.assembly import PreparedBatchPlan, PreviewResult, _fingerprint, preview_plan
 from kumo.pytorch.contract.batch import Batch
 from kumo.pytorch.contract.sample import SampleRequest
+from kumo.pytorch.dealing import ChunkBuilder, DealIterator, DealState, deal, local_share
 from kumo.pytorch.engine import AnchorTask, HostedBatches
 from kumo.pytorch.spec import DataLoaderSpec
 
@@ -64,10 +65,13 @@ class TaskBatches(Iterator[Batch]):
         config: Mapping[str, Any],
         seek: Callable[[int], Iterator[Batch]] | None = None,
         stride: Callable[[int, int], Iterator[Batch]] | None = None,
+        deal: Callable[[DealState | None], DealIterator] | None = None,
     ) -> None:
         self._produce = produce
         self._seek = seek
         self._stride = stride
+        self._deal = deal
+        self._deal_state: DealState | None = None
         self._task_fingerprint = task_fingerprint
         self._config = dict(config)
         self._iterator: Iterator[Batch] | None = None
@@ -78,6 +82,13 @@ class TaskBatches(Iterator[Batch]):
         return self
 
     def __next__(self) -> Batch:
+        if self._iterator is None and self._deal is not None:
+            self._iterator = self._deal(self._deal_state)
+            if self._deal_state is None:
+                # a count-only state (saved by a replaying pass): replay the dealt pass
+                for _ in range(self._skip):
+                    next(self._iterator)
+            self._skip = 0
         if self._iterator is None and self._seek is not None:
             self._iterator = self._seek(self._skip)
         if self._iterator is None:
@@ -97,13 +108,31 @@ class TaskBatches(Iterator[Batch]):
         return itertools.islice(self._produce(), first, None, step)
 
     def state_dict(self) -> dict[str, Any]:
-        """The resume position: the task fingerprint, batch configuration and batches consumed."""
-        return {
+        """The resume position: the task fingerprint, batch configuration and batches consumed.
+
+        A length-capped pass (global dealing) also records ``dealing``: the chunk the
+        rank is in, that chunk's first global batch, and the rank's batches taken from it.
+        """
+        state: dict[str, Any] = {
             "version": 1,
             "task": self._task_fingerprint,
             "config": dict(self._config),
             "batches": self._consumed,
         }
+        if self._deal is not None:
+            position = (
+                self._iterator.state()  # type: ignore[union-attr]
+                if self._iterator is not None
+                else self._deal_state or DealState()
+            )
+            state["dealing"] = position.to_dict()
+        return state
+
+    def close(self) -> None:
+        """Stop this pass now: streams and prefetch behind it are released."""
+        close = getattr(self._iterator, "close", None)
+        if close is not None:
+            close()
 
     def load_state_dict(self, state: Mapping[str, Any]) -> None:
         """Continue after the batches ``state`` records, before iteration starts.
@@ -127,6 +156,8 @@ class TaskBatches(Iterator[Batch]):
                 "(split, seed, epoch, shuffle, rank, world size or batch size)"
             )
         self._skip = self._consumed = int(state["batches"])
+        if "dealing" in state:
+            self._deal_state = DealState(**state["dealing"])
 
 
 class Task:
@@ -264,8 +295,11 @@ class Task:
         those with targets) retain their existing scheduling instead.
 
         Order is a pure function of ``seed``, ``epoch``, ``shuffle``, ``rank``
-        and ``world_size``; ranks are disjoint before padding. A token budget
-        (`Batching.max_tokens`) with ``world_size > 1`` is refused.
+        and ``world_size``; ranks are disjoint before padding. Length-capped batching
+        (`Batching.max_tokens` or ``bucket_by_length``) is dealt globally instead: the
+        epoch's order is cut into chunks of ``batch_size * chunk_batches`` anchors that
+        pack on their own, global batch ``g`` goes to rank ``g mod world_size``, and a
+        rank one batch short takes one padding batch (`kumo.pytorch.dealing`).
         ``output_format="model"`` refuses raw types without a tensor
         representation before fetching a batch; ``"inspectable"`` keeps them
         as Arrow arrays. Both emit the same `Batch` structure.
@@ -287,7 +321,16 @@ class Task:
                 "batches() requires a materialized AnchorTable; "
                 "pass Python requests to request_batches(requests)"
             )
-        self._validate_batch_rank(rank, world_size)
+        policy = self.contract.batch.batching
+        # Length-capped passes are dealt globally across ranks, and on remote producers at
+        # any world size; one local rank keeps DiskGraph's native single-pass planning,
+        # which yields the same sequence.
+        dealt = (
+            (policy.max_tokens is not None or policy.bucket_by_length)
+            and output_format != "columnar"
+            and (world_size > 1 or self._hosted is not None)
+        )
+        self._validate_batch_rank(rank, world_size, dealt=dealt)
         selection = _selection(split)
         if drop_last is None and self.inference:
             drop_last = False  # inference scores every anchor, whatever the training policy
@@ -344,11 +387,45 @@ class Task:
                 "chunk_batches": chunk_batches,
                 "output_format": output_format,
             }
+            if dealt:
+                return TaskBatches(
+                    _never,
+                    task_fingerprint=self.fingerprints["task"],
+                    config=config,
+                    deal=lambda state: hosted.host_deal(
+                        arguments, chunk_anchors=max_samples * chunk_batches, start=state
+                    ),
+                )
             return TaskBatches(
                 lambda: hosted.host_batches(arguments, 0),
                 task_fingerprint=self.fingerprints["task"],
                 config=config,
                 seek=lambda start: hosted.host_batches(arguments, start),
+            )
+        if dealt:
+
+            def dealt_pass(state: DealState | None) -> DealIterator:
+                builder = self._chunk_builder(
+                    selection,
+                    chunk_anchors=max_samples * chunk_batches,
+                    batch_size=batch_size,
+                    epoch=epoch,
+                    seed=seed,
+                    shuffle=shuffle,
+                    drop_last=drop_last,
+                    output_format=output_format,  # type: ignore[arg-type]
+                )
+                return deal(
+                    builder.chunks,
+                    rank=rank,
+                    world_size=world_size,
+                    share=local_share(builder, rank=rank, world_size=world_size),
+                    padding=builder.padding,
+                    start=state,
+                )
+
+            return TaskBatches(
+                _never, task_fingerprint=self.fingerprints["task"], config=config, deal=dealt_pass
             )
 
         def produce() -> Iterator[Batch]:
@@ -457,10 +534,10 @@ class Task:
 
         return TaskBatches(produce, task_fingerprint=self.fingerprints["task"], config=config)
 
-    def _validate_batch_rank(self, rank: int, world_size: int) -> None:
+    def _validate_batch_rank(self, rank: int, world_size: int, *, dealt: bool = False) -> None:
         if world_size <= 0 or not 0 <= rank < world_size:
             raise ValueError("rank must identify one member of a positive world size")
-        if world_size > 1 and self.contract.batch.batching.max_tokens is not None:
+        if world_size > 1 and self.contract.batch.batching.max_tokens is not None and not dealt:
             raise ValueError(
                 "Batching.max_tokens with world_size > 1 is not supported yet: padding "
                 "equalizes anchors per rank, but a token budget makes the number of "
@@ -536,6 +613,31 @@ class Task:
             ):
                 yield _surface_padding(batch)
             current = following
+
+    def _chunk_builder(
+        self,
+        selection: SplitSelection,
+        *,
+        chunk_anchors: int,
+        batch_size: int | None,
+        epoch: int,
+        seed: int,
+        shuffle: bool,
+        drop_last: bool | None,
+        output_format: Literal["inspectable", "model"],
+    ) -> ChunkBuilder:
+        """The chunks of one length-capped pass, in the order every rank shares."""
+        return ChunkBuilder(
+            self,
+            selection,
+            chunk_anchors=chunk_anchors,
+            batch_size=batch_size,
+            epoch=epoch,
+            seed=seed,
+            shuffle=shuffle,
+            drop_last=drop_last,
+            output_format=output_format,
+        )
 
     def _strided_anchor_batches(
         self,
@@ -681,6 +783,10 @@ class Task:
 
     def __exit__(self, *exception: object) -> None:
         self.close()
+
+
+def _never() -> Iterator[Batch]:
+    raise AssertionError("a dealt pass is produced by its deal iterator")
 
 
 def request_batches(

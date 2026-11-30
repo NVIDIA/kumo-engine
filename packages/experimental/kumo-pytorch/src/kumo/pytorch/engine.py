@@ -40,6 +40,7 @@ from kumo.pytorch.dataset import Dataset
 if TYPE_CHECKING:
     from kumo.pytorch.artifact import FittedState
     from kumo.pytorch.contract.batch import Batch
+    from kumo.pytorch.dealing import DealIterator, DealState
     from kumo.pytorch.spec import DataLoaderSpec
     from kumo.pytorch.task import Task
 
@@ -196,6 +197,12 @@ class HostedBatches(Protocol):
 
     def host_batches(self, arguments: Mapping[str, object], start: int) -> Iterator[Batch]:
         """Batches ``start`` onward of the pass ``arguments`` describe."""
+        ...
+
+    def host_deal(
+        self, arguments: Mapping[str, object], *, chunk_anchors: int, start: DealState | None
+    ) -> DealIterator:
+        """A length-capped pass, dealt globally, from position ``start``."""
         ...
 
 
