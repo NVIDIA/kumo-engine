@@ -12,6 +12,11 @@ on:  # yamllint disable-line rule:truthy
     branches:
       - "pull-request/[0-9]+"
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Approved commit SHA; reject dispatch if the selected branch moved
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,6 +26,23 @@ permissions:
   contents: read
 
 jobs:
+  dispatch-guard:
+    if: github.event_name == 'workflow_dispatch' && inputs.expected_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require the approved commit
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-fA-F]{40}$ ]] ||
+            [[ "${EXPECTED_SHA,,}" != "$GITHUB_SHA" ]]; then
+            echo '::error::The selected branch does not match the approved commit. Issue /ok to test again for the current PR head.'
+            exit 1
+          fi
+
   changes:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -51,9 +73,10 @@ jobs:
   # Built on a CPU runner so the GPU job doesn't spend its time compiling.
   # This condition gates both jobs.
   diskgraph-wheel:
-    needs: changes
+    needs: [changes, dispatch-guard]
     if: >-
       !cancelled() &&
+      (needs.dispatch-guard.result == 'success' || needs.dispatch-guard.result == 'skipped') &&
       (github.event_name == 'workflow_dispatch' || needs.changes.outputs.gpu == 'true')
     permissions:
       contents: read
@@ -165,7 +188,7 @@ jobs:
 
   required:
     name: kumo-core-gpu-ci
-    needs: [changes, diskgraph-wheel, gpu]
+    needs: [changes, dispatch-guard, diskgraph-wheel, gpu]
     # A failed dependency must fail this check rather than skip it.
     if: ${{ always() }}
     runs-on: ubuntu-latest
@@ -175,12 +198,18 @@ jobs:
       - name: Require an exemption or successful GPU tests
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          GUARD_RESULT: ${{ needs.dispatch-guard.result }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           GPU_REQUIRED: ${{ needs.changes.outputs.gpu }}
           WHEEL_RESULT: ${{ needs.diskgraph-wheel.result }}
           GPU_RESULT: ${{ needs.gpu.result }}
         run: |
           set -euo pipefail
+          if [[ -n "$EXPECTED_SHA" && "$GUARD_RESULT" != success ]]; then
+            echo '::error::Approved commit validation did not succeed.'
+            exit 1
+          fi
           if [[ "$EVENT_NAME" == push ]]; then
             if [[ "$CHANGES_RESULT" != success ]]; then
               echo '::error::Changed-file detection did not succeed.'

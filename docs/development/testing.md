@@ -47,6 +47,21 @@ score ambiguities within that tolerance. Complete valid outputs and completed
 CUDA work remain strict. Training metrics report separately and set
 no learning-quality requirement. Source and package workflows remain separate.
 
+## Retry Core GPU after approval
+
+For an unsigned PR commit, a member with write access can comment
+`/ok to test` or `/ok to test <full SHA>`. The retry handler pins the explicit
+SHA, or the current PR head when it starts processing a bare command. It waits
+up to ten minutes for copy-pr-bot's thumbs-up on that comment and for the copied
+`pull-request/<number>` branch to match. A changed PR head requires a new command.
+
+The handler acknowledges processing with 👀, then removes it and adds 🚀 after
+dispatching `Kumo Core GPU`, or 👍 when that commit already has an active or
+successful run. Rejections appear as PR comments linking to the command. A
+dispatch runs the full Core GPU suite and checks the approved SHA before building.
+The PR branch must include the Core GPU workflow's `expected_sha` input; update
+older branches from `main` before retrying.
+
 ## Finished Kumo Engine wheel
 
 After each manual or release build, `wheel-smoke` downloads the finished Linux
