@@ -21,6 +21,11 @@ from the root entity. For every sample:
    right table as the `RelationSpec` declares them, whatever the traversal
    direction or how the index stores it.
 
+DiskGraph puts a node in the frontier on first discovery by default. With
+`revisit_nodes=True`, a node reached again may enter the next frontier once
+per sample and expand with the next layer's fanout. An arrival in the final
+layer can contribute an edge and schedules no further expansion.
+
 Nodes are unique per sample: a row reached more than once is one node.
 Keyless source occurrences remain separate nodes. Their opaque identities and
 equal-time tie breaks are local to the prepared dataset/index, as specified by

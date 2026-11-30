@@ -878,7 +878,7 @@
           "name": "diskgraph-pybind",
           "source": "diskgraph-pybind/Cargo.toml",
           "source_kind": "workspace-first-party",
-          "version": "0.2.1"
+          "version": "0.2.2"
         },
         {
           "license": "Apache-2.0",
@@ -6205,7 +6205,7 @@
           "name": "diskgraph-pybind",
           "source": "diskgraph-pybind/Cargo.toml",
           "source_kind": "workspace-first-party",
-          "version": "0.2.1"
+          "version": "0.2.2"
         },
         {
           "license": "Apache-2.0",
@@ -10562,6 +10562,6 @@
       ]
     }
   ],
-  "cargo_lock_sha256": "f54e360fa176dd76084ae0bd3489671e252dcc1bf8db000d193efe312410f506",
+  "cargo_lock_sha256": "c67687c55ef8c448425f62f0ee6a500f43df465e054a72a279dac880b5bc4803",
   "schema": 1
 }
