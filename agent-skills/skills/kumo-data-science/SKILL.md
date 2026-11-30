@@ -63,8 +63,9 @@ the gates below**, unchanged.
 When the user asks where Kumo is documented, link the Kumo Engine user guide
 (<https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview>) or, for model
 plans, the Model Plan Guide
-(<https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>). No
-other Kumo documentation is given or fetched; the fetch rule is in `kumoai-reference/SKILL.md`.
+(<https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>). Which
+Kumo documentation may be linked or fetched, and when, is set in `kumoai-reference/SKILL.md`
+(*User documentation*).
 
 A request to run the artifact as a **job** — a Snowflake ML Job on a compute pool, a Databricks
 job on a cluster, unattended, or on a schedule — or a question about a job already submitted (status, logs, cost) also reads the

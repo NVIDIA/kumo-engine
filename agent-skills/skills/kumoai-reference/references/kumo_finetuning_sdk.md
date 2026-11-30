@@ -28,8 +28,8 @@ Between `a5503fd` and `2e1eb12` it gained `PredictionResult.export(output_config
 returning a `ValidationResponse` (kumo-ai/kumo#31574), and nothing was removed.
 Anything else is marked **Not verified** — surface it to the user rather than guessing.
 
-**The legacy Kumo documentation (any Kumo documentation other than the two Kumo Engine pages named in `kumoai-reference/SKILL.md`) is not a source.** Do not
-cite, link, fetch, or reconcile against it, including from memory.
+**Kumo documentation other than the two Kumo Engine pages named in `kumoai-reference/SKILL.md` is not a source; the legacy Kumo documentation is also stale.** Do
+not cite, link, fetch, or reconcile against it, including from memory.
 
 **There is exactly one API.** Earlier material described two interchangeable "variants" — that was
 a misreading of one SDK before and after a rename. If you have seen `set_backend`, `LocalBackend`,
