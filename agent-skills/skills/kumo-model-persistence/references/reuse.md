@@ -103,8 +103,11 @@ time columns, edges, query and threshold, not from the live schema and not from 
 version's notebook. A column the live source gained is left out. A recorded column the live
 source no longer has stays in the graph definition: do not drop it quietly. Name it in a
 markdown cell, and before building any table, compare the recorded columns with the live ones
-and raise an error naming each missing column per table. Binary scoring needs an explicit
-threshold even for a loaded model.
+and raise an error naming each missing column per table. Compare the record with the preflight
+before writing the notebook too: when a recorded column is already missing there, the reply says
+so before the notebook — the table and column, the version trained with it, and the two ways on
+(restore the column upstream, or retrain on the current columns) — and that the notebook stops at
+the column check until then. Binary scoring needs an explicit threshold even for a loaded model.
 
 A retained local bundle path from the training host may not exist in this session. List the
 filesystem, use the bundle directory the user chose, and prefer the complete one over a stale
