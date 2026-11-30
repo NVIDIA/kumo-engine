@@ -253,6 +253,11 @@ class NativeTensorAdapter:
             and (self.source.graph_numeric is None or table.name in self.source.graph_numeric)
         }
         for name, table in tables.items():
+            clock_column = (
+                self.source.graph_metadata[name].available_us
+                if name in self.source.graph_metadata
+                else AVAILABLE_US
+            )
             node = payload["nodes"].get(name)
             if node is None:
                 numeric = (
@@ -268,12 +273,12 @@ class NativeTensorAdapter:
                             "values": torch.empty(
                                 0,
                                 dtype=torch.long
-                                if column in (*table.key, AVAILABLE_US)
+                                if column in (*table.key, clock_column)
                                 else torch.float32,
                             ),
                             "valid": torch.empty(0, dtype=torch.bool),
                         }
-                        for column in (*table.key, *numeric.values(), AVAILABLE_US)
+                        for column in (*table.key, *numeric.values(), clock_column)
                     },
                 }
             fields = node["features"]
@@ -319,7 +324,7 @@ class NativeTensorAdapter:
             if table.immutable:
                 clocks[name] = torch.full((len(ids),), STATIC_TIME, dtype=torch.long)
             else:
-                known = fields[AVAILABLE_US]
+                known = fields[clock_column]
                 if not bool(known["valid"].all()):
                     raise SchemaError(f"{name}: native graph omitted availability")
                 clocks[name] = _owned(known["values"].long())

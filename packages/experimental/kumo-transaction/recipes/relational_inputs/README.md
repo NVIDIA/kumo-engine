@@ -60,6 +60,16 @@ not support reusing trained weights with a different prediction-anchor table.
 See the [input contract](../../docs/contracts/relational-inputs.md) and
 [synthetic adapter](../../src/tfm/data/adapters/synthetic_relational.py).
 
+Graph-only native stages can open metadata-ready timed files without rewriting
+their features. The adapter supplies `TableSource.graph_metadata` with validated
+availability microseconds and inverse canonical ranks, compatible integer row
+identities/FKs, and equal event/availability clocks. See the
+[prepared timed graph contract](../../docs/contracts/relational-inputs.md#prepared-timed-graph-tables)
+for the declaration and exact constraints. Raw files without this metadata,
+sequence variants and hybrid variants keep normalization and history projection.
+Key/clock validation and the metadata registry still run; this is not a cold-start
+speed guarantee.
+
 Labels are entity-level outcomes at each anchor, not event fraud labels or the
 legacy any-positive truncated-history sequence task. Their horizon, delay and
 split fitting cutoffs are explicit. Every path component must be observable at

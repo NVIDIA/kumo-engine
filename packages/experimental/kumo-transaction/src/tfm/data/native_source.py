@@ -125,6 +125,9 @@ def validate_feature_bindings(
             table.available_at,
             *source.event_labels.get(table.name, ()),
         }
+        if table.name in source.graph_metadata:
+            declaration = source.graph_metadata[table.name]
+            metadata.update((declaration.available_us, declaration.canonical_order))
         for role in source.relationships:
             if role.child == table.name:
                 metadata.update(role.columns)
@@ -149,7 +152,14 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
     closes only its SQLite connection; it never removes caller-owned files.
     """
 
-    def __init__(self, source: TableSource, directory: Path, *, block_size: int = 65_536) -> None:
+    def __init__(
+        self,
+        source: TableSource,
+        directory: Path,
+        *,
+        block_size: int = 65_536,
+        graph_only: bool = False,
+    ) -> None:
         validate_feature_bindings(source)
         if block_size < 1:
             raise ValueError("Native source block_size must be positive")
@@ -158,6 +168,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 "relationships.ownership_versions: native source traversal cannot preserve event-time versioned ownership; select data.loader: python"
             )
         self.original, self.directory, self.block_size = source, directory, block_size
+        self.graph_only = graph_only
         directory.mkdir(parents=True, exist_ok=True)
         database = directory / "keys.sqlite"
         if database.exists():
@@ -188,6 +199,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         self._number_fields: set[tuple[str, str]] = set()
         self._number_offsets: dict[tuple[str, str], int] = {}
         self._row_identity_tables: set[str] = set()
+        self._direct_clocks: set[str] = set()
         self.direct_tables: set[str] = set()
         self.canonical_graph_order = False
         self.same_clocks: dict[str, bool] = {}
@@ -323,17 +335,22 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 raise SchemaError(f"{name}: direct source snapshot changed before ingestion")
 
     def _can_bind_directly(self, table: RelationalTable) -> bool:
-        # Timed/composite/nonidentity keys still need canonical rank, clock or
-        # FK metadata. Never infer a weaker tie policy from native row order.
-        if (
-            table.name not in self._row_identity_tables
-            or not table.immutable
-            or table.event_time is not None
-            or table.available_at is not None
-            or table.name in self.original.event_labels
-            or any(role.child == table.name for role in self.original.relationships)
-        ):
+        if table.name not in self._row_identity_tables or table.name in self.original.event_labels:
             return False
+        if table.immutable:
+            if any(role.child == table.name for role in self.original.relationships):
+                return False
+        elif not self.graph_only or table.name not in self._direct_clocks:
+            return False
+        schema = pq.read_schema(self.original.files[table.name])
+        for role in self.original.relationships:
+            if role.child == table.name and (
+                role.parent not in self._row_identity_tables
+                or len(role.columns) != 1
+                or role.columns[0] == table.key[0]
+                or schema.field(role.columns[0]).type != pa.int64()
+            ):
+                return False
         for block in self._blocks(table.name, list(set(table.numeric.values()))):
             for column in set(table.numeric.values()):
                 values = block.column(column)
@@ -342,6 +359,48 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 ):
                     return False
         return True
+
+    def _validate_graph_metadata(self, table: RelationalTable) -> None:
+        metadata = self.original.graph_metadata.get(table.name)
+        if metadata is None:
+            return
+        schema = pq.read_schema(self.original.files[table.name])
+        expected = {metadata.available_us: pa.int64(), metadata.canonical_order: pa.uint32()}
+        for column, dtype in expected.items():
+            if column not in schema.names or schema.field(column).type != dtype:
+                raise SchemaError(f"{table.name}.{column}: graph metadata requires {dtype}")
+        assert table.event_time is not None and table.available_at is not None
+        compatible = all(
+            pa.types.is_timestamp(schema.field(column).type)
+            for column in (table.event_time, table.available_at)
+        )
+        count = 0
+        for block in self._blocks(
+            table.name, list(dict.fromkeys((table.event_time, table.available_at, *expected)))
+        ):
+            if not block.num_rows:
+                continue
+            available = _clocks(block, table.available_at, f"{table.name}.{table.available_at}")
+            event = _clocks(block, table.event_time, f"{table.name}.{table.event_time}")
+            known = block.column(metadata.available_us)
+            if known.null_count or not bool(pc.all(pc.equal(known, available)).as_py()):
+                raise SchemaError(
+                    f"{table.name}.{metadata.available_us}: graph availability differs from declared clock"
+                )
+            ranks = self.connection.execute(
+                "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
+                (table.name, count, count + block.num_rows),
+            )
+            wanted = pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32())
+            order = block.column(metadata.canonical_order)
+            if order.null_count or not bool(pc.all(pc.equal(order, wanted)).as_py()):
+                raise SchemaError(
+                    f"{table.name}.{metadata.canonical_order}: graph order differs from inverse typed-key rank"
+                )
+            compatible &= bool(pc.all(pc.equal(available, event)).as_py())
+            count += block.num_rows
+        if compatible:
+            self._direct_clocks.add(table.name)
 
     def _foreign_codes(
         self, block: pa.RecordBatch, parent: str, columns: tuple[str, ...]
@@ -425,10 +484,6 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
 
     def _write_sources(self) -> TableSource:
         tables, files = [], {}
-        relationships = tuple(
-            replace(role, columns=(f"__tfm_fk_{i}",), available_at=None)
-            for i, role in enumerate(self.original.relationships)
-        )
         for table in self.original.tables:
             if table.role == "labels":
                 tables.append(table)
@@ -441,7 +496,9 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 for name in pq.read_schema(self.original.files[table.name]).names
             ):
                 raise SchemaError(f"{table.name}: __tfm_ columns are reserved for ingestion")
-            if self._can_bind_directly(table):
+            self._validate_graph_metadata(table)
+            direct = self._can_bind_directly(table)
+            if direct and table.immutable:
                 tables.append(table)
                 files[table.name] = self.original.files[table.name]
                 self.same_clocks[table.name] = True
@@ -457,21 +514,24 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                         raise SchemaError(
                             f"{table.name}: __tfm_ columns are reserved for ingestion"
                         )
-                    projected = pa.Table.from_batches([block]).append_column(
-                        ROW_ID, pa.array(range(count, count + block.num_rows), type=pa.int64())
-                    )
-                    ranks = self.connection.execute(
-                        "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
-                        (table.name, count, count + block.num_rows),
-                    )
-                    projected = projected.append_column(
-                        KEY_ORDER,
-                        pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32()),
-                    )
+                    projected = pa.Table.from_batches([block])
+                    if not direct:
+                        projected = projected.append_column(
+                            ROW_ID, pa.array(range(count, count + block.num_rows), type=pa.int64())
+                        )
+                    if not direct:
+                        ranks = self.connection.execute(
+                            "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
+                            (table.name, count, count + block.num_rows),
+                        )
+                        projected = projected.append_column(
+                            KEY_ORDER,
+                            pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32()),
+                        )
                     # Native numeric encoders distinguish NULL (missing) from
                     # non-finite observations. Normalize only declared numeric
                     # inputs; their presence masks remain explicit at delivery.
-                    for column in set(table.numeric.values()):
+                    for column in () if direct else set(table.numeric.values()):
                         values = projected.column(column)
                         projected = projected.set_column(
                             projected.schema.get_field_index(column),
@@ -579,13 +639,20 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                 )
                             ),
                         )
-                    if writer is None:
-                        writer = pq.ParquetWriter(path, projected.schema)
-                    writer.write_table(projected)
+                    if not direct:
+                        if writer is None:
+                            writer = pq.ParquetWriter(path, projected.schema)
+                        writer.write_table(projected)
                     count += block.num_rows
             finally:
                 if writer is not None:
                     writer.close()
+            if direct:
+                # Metadata validation proved equality, including distinct clock names.
+                tables.append(replace(table, event_time=table.available_at))
+                files[table.name] = self.original.files[table.name]
+                self.direct_tables.add(table.name)
+                continue
             if writer is None:
                 empty = pa.Table.from_batches(
                     [], schema=pq.read_schema(self.original.files[table.name])
@@ -600,11 +667,35 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     if role.child == table.name:
                         empty = empty.append_column(f"__tfm_fk_{i}", pa.array([], type=pa.int64()))
                 pq.write_table(empty, path)
-            tables.append(replace(table, key=(ROW_ID,)))
+            tables.append(
+                replace(
+                    table,
+                    key=(ROW_ID,),
+                    event_time=table.available_at
+                    if table.name in self._direct_clocks
+                    else table.event_time,
+                )
+            )
             files[table.name] = path
         self.connection.commit()
+        relationships = tuple(
+            replace(
+                role,
+                columns=role.columns if role.child in self.direct_tables else (f"__tfm_fk_{i}",),
+                available_at=None,
+            )
+            for i, role in enumerate(self.original.relationships)
+        )
         return replace(
-            self.original, tables=tuple(tables), relationships=relationships, files=files
+            self.original,
+            tables=tuple(tables),
+            relationships=relationships,
+            files=files,
+            graph_metadata={
+                name: value
+                for name, value in self.original.graph_metadata.items()
+                if name in self.direct_tables
+            },
         )
 
     def close(self) -> None:

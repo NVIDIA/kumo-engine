@@ -237,6 +237,26 @@ its feature namespace without adding events to any root's history.
 
 ## Cold-start stages and direct bindings
 
+Graph-only stages can also bind metadata-ready timed files through
+[`TableSource.graph_metadata`](../contracts/relational-inputs.md#prepared-timed-graph-tables).
+The exporter supplies validated availability microseconds and inverse typed-key
+rank columns, compatible scalar row identities and FKs, and equal whole-second
+UTC event/availability clocks. The runner selects the graph-only plan; direct
+low-level callers declare `NativeInputs(..., graph_only=True)`. The feature
+Parquet is opened directly, while metadata is still scanned and validated.
+The shared/disjoint, six-hop fanout-ten contract tests compare exact graph
+tensors and edge order with normalization, and membership/clocks with Python.
+
+Ordinary raw timed files without that metadata continue to normalize. Native
+ingestion-time rank generation, compatible key mapping and validated metadata
+sidecars remain follow-up capabilities, not benefits established by this change.
+The pinned API cannot deliver raw timestamp fields as model tensors or rename
+physical DiskGraph columns. Availability therefore uses a supplied int64 field;
+the canonical-index wrapper binds the physical rank field directly. Sequence
+and hybrid retain the separate history projection until its parity is established.
+Use a new managed run when introducing supplied metadata: its declaration and
+the resulting physical native schema participate in checkpoint identity.
+
 Native source and anchor paths are literal filenames, including `[]`, `*` and
 `?` in filenames or directories. API bindings escape those characters before
 native path resolution; validation and fingerprints use the original paths.

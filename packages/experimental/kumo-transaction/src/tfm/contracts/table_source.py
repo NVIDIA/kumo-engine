@@ -16,6 +16,33 @@ from tfm.contracts.relational import RelationalForeignKey, RelationalTable
 
 
 @dataclass(frozen=True)
+class GraphTableMetadata:
+    """Pre-exported graph metadata, excluded from model features.
+
+    ``available_us`` contains non-null int64 UTC epoch microseconds equal to
+    the row's declared availability. ``canonical_order`` contains non-null
+    uint32 values: ``2**32 - 1 - rank``, where rank is the zero-based ascending
+    typed-key order across the complete source table. Adapters validate these
+    assertions; supplying columns does not waive key or temporal checks.
+
+    Example::
+
+        GraphTableMetadata(available_us="observed_us", canonical_order="recent_weight")
+    """
+
+    available_us: str
+    canonical_order: str
+
+    def __post_init__(self) -> None:
+        names = (self.available_us, self.canonical_order)
+        if (
+            any(not isinstance(name, str) or not name.strip() for name in names)
+            or len(set(names)) != 2
+        ):
+            raise ValueError("Graph metadata requires two distinct nonempty column names")
+
+
+@dataclass(frozen=True)
 class TableSource:
     """One schema over source Parquet files; never a list of prediction windows.
 
@@ -51,6 +78,8 @@ class TableSource:
     observed_through: datetime | None = None
     ownership_versions: Path | None = None
     """Optional versioned-ownership facts; unsupported native rules fail explicitly."""
+    graph_metadata: Mapping[str, GraphTableMetadata] = field(default_factory=dict)
+    """Optional validated row metadata for direct graph-only timed bindings."""
 
     def __post_init__(self) -> None:
         tables, roles = tuple(self.tables), tuple(self.relationships)
@@ -59,6 +88,26 @@ class TableSource:
             raise ValueError("Table sources require nonempty unique table names")
         if set(self.files) != set(names):
             raise ValueError("Source files must exactly match declared tables")
+        if set(self.graph_metadata) - set(names):
+            raise ValueError("Graph metadata references undeclared tables")
+        for name, metadata in self.graph_metadata.items():
+            table = next(table for table in tables if table.name == name)
+            if (
+                not isinstance(metadata, GraphTableMetadata)
+                or table.immutable
+                or table.role != "input"
+            ):
+                raise ValueError("Graph metadata requires a timed input table")
+            structural = {
+                *table.key,
+                table.event_time,
+                table.available_at,
+                *(column for role in roles if role.child == name for column in role.columns),
+            }
+            if {metadata.available_us, metadata.canonical_order} & structural:
+                raise ValueError(
+                    "Graph metadata columns cannot replace keys, FK bindings or clocks"
+                )
         if len({role.name for role in roles}) != len(roles):
             raise ValueError("Source relationship names must be unique")
         for role in roles:
@@ -108,6 +157,7 @@ class TableSource:
         if self.observed_through is not None and self.observed_through.tzinfo is None:
             raise ValueError("Source observation coverage requires a timezone")
         object.__setattr__(self, "event_labels", MappingProxyType(dict(self.event_labels)))
+        object.__setattr__(self, "graph_metadata", MappingProxyType(dict(self.graph_metadata)))
         object.__setattr__(
             self,
             "profile_paths",
@@ -135,6 +185,15 @@ class TableSource:
             }
 
         return {
+            **(
+                {
+                    "graph_metadata": {
+                        name: record(value) for name, value in self.graph_metadata.items()
+                    }
+                }
+                if self.graph_metadata
+                else {}
+            ),
             "tables": [record(table) for table in self.tables],
             "relationships": [record(role) for role in self.relationships],
             "feature_order": {

@@ -14,7 +14,12 @@ import pyarrow.parquet as pq
 
 from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.table_source import TableSource
-from tfm.data.native_source import AVAILABLE_US, EVENT_US, KEY_ORDER, validate_feature_bindings
+from tfm.data.native_source import (
+    AVAILABLE_US,
+    EVENT_US,
+    KEY_ORDER,
+    validate_feature_bindings,
+)
 from tfm.data.relational import key_token
 from tfm.data.validation.schema import PROHIBITED_INPUT_KEYS
 from tfm.extras.kumo_pytorch import native_api
@@ -128,6 +133,7 @@ def native_schema(source: TableSource) -> Any:
                 f"{table.name}.key: normalize composite keys in the table adapter before native ingestion"
             )
         schema = pq.read_schema(source.files[table.name])
+        metadata = source.graph_metadata.get(table.name)
         required = {
             *table.key,
             *table.numeric.values(),
@@ -143,6 +149,8 @@ def native_schema(source: TableSource) -> Any:
                 required.update(relation.columns)
         required.update(c for c in (table.available_at, table.event_time) if c)
         required.update(c for c in (AVAILABLE_US, EVENT_US, KEY_ORDER) if c in schema.names)
+        if metadata is not None:
+            required.update((metadata.available_us, metadata.canonical_order))
         missing = required - set(schema.names)
         if missing:
             raise SchemaError(f"{table.name}: missing declared source columns {sorted(missing)}")
@@ -174,7 +182,7 @@ def native_schema(source: TableSource) -> Any:
                     # source values; declare second units for native sort keys.
                     name: _dtype(
                         pa.timestamp("s", tz="UTC")
-                        if KEY_ORDER in schema.names
+                        if (KEY_ORDER in schema.names or metadata is not None)
                         and name in {table.event_time, table.available_at}
                         else schema.field(name).type,
                         f"{table.name}.{name}",
@@ -588,8 +596,12 @@ def with_graph(
         schema = pq.read_schema(source.files[name])
         numeric = table.numeric if source.graph_numeric is None else source.graph_numeric[name]
         fields = [*table.key, *numeric.values()]
-        fields += [c for c in (AVAILABLE_US, EVENT_US) if c in schema.names]
-        if not table.immutable and AVAILABLE_US not in fields:
+        fields += (
+            [source.graph_metadata[name].available_us]
+            if name in source.graph_metadata
+            else [c for c in (AVAILABLE_US, EVENT_US) if c in schema.names]
+        )
+        if not table.immutable and AVAILABLE_US not in fields and name not in source.graph_metadata:
             raise SchemaError(f"{name}: normalize source clocks before graph tensor delivery")
         graph_fields[name] = api.Fields(
             tuple(api.Encode(column, api.Raw()) for column in dict.fromkeys(fields))

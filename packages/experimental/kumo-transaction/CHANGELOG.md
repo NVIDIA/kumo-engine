@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Direct-bind validated metadata-ready timed Parquet in graph-only native
+  stages, retaining original PK/FK identities, availability checks and exact
+  typed-key tie ordering. Keep normalization for unsupported inputs and all
+  sequence/hybrid plans. Feature files remain unchanged; metadata validation
+  and registry construction still run.
+
 - Escape literal native source and anchor paths, including glob characters in
   directories, and reject native artifacts without the literal-binding policy.
   Limit lazy amount eligibility checks to new cache ranges while

@@ -14,6 +14,72 @@ from tfm.cli.recipe import REQUIRED_ARTIFACTS, run_command
 
 
 @pytest.mark.parametrize("variant", ["smoke", "graph_smoke", "hybrid_smoke"])
+def test_prepared_timed_metadata_uses_direct_graph_and_normalized_history(
+    tmp_path, monkeypatch, variant
+):
+    from dataclasses import replace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from tfm.contracts.table_source import GraphTableMetadata
+    from tfm.data.relational import key_token
+    from tfm.runtime import native
+
+    pytest.importorskip("kumo.pytorch.api")
+    pytest.importorskip("kumo_core.modeling.gnn.hetero")
+    base = native.table_source
+
+    def prepared(*args, **kwargs):
+        source = base(*args, **kwargs)
+        rows = {name: pq.read_table(path).to_pylist() for name, path in source.files.items()}
+        keys = {
+            table.name: {row[table.key[0]]: i for i, row in enumerate(rows[table.name])}
+            for table in source.tables
+            if table.role == "input"
+        }
+        for table in source.tables:
+            if table.role == "input":
+                for i, row in enumerate(rows[table.name]):
+                    row[table.key[0]] = i
+        for role in source.relationships:
+            for row in rows[role.child]:
+                row[role.columns[0]] = keys[role.parent][row[role.columns[0]]]
+        for row in rows["outcomes"]:
+            row["owner"] = keys["entities"][row["owner"]]
+        ranks = {
+            key: rank
+            for rank, key in enumerate(
+                sorted(range(len(rows["activity"])), key=lambda i: key_token((i,)))
+            )
+        }
+        for row in rows["activity"]:
+            row["prepared_us"] = int(row["known"].timestamp()) * 1_000_000
+            row["prepared_order"] = 2**32 - 1 - ranks[row["id"]]
+        for name, records in rows.items():
+            data = pa.Table.from_pylist(records)
+            if name == "activity":
+                data = data.set_column(
+                    data.schema.get_field_index("prepared_order"),
+                    "prepared_order",
+                    pa.array([row["prepared_order"] for row in records], type=pa.uint32()),
+                )
+            pq.write_table(data, source.files[name])
+        return replace(
+            source, graph_metadata={"activity": GraphTableMetadata("prepared_us", "prepared_order")}
+        )
+
+    monkeypatch.setattr(native, "table_source", prepared)
+    config = Path(f"recipes/relational_inputs/config.{variant}.yaml")
+    out = run_command("smoke", config_path=config, run_dir=tmp_path / "run", device="cpu")
+    profile = json.loads((out / "preparation_profile.json").read_text())
+    assert set(profile["direct_parquet_tables"]) == (
+        {"entities", "activity"} if variant == "graph_smoke" else {"entities"}
+    )
+    run_command("evaluate", config_path=config, run_dir=out, device="cpu", reuse_checkpoint=True)
+
+
+@pytest.mark.parametrize("variant", ["smoke", "graph_smoke", "hybrid_smoke"])
 def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
     variant, monkeypatch, tmp_path
 ):

@@ -47,7 +47,13 @@ def source_view(
         path = directory / f"table-{ordinal}.parquet"
         with pq.ParquetWriter(path, original.schema_arrow) as writer:
             for block in original.iter_batches(batch_size=4096):
-                writer.write_table(pa.Table.from_batches([select_source_rows(block, rule)]))
+                metadata = source.graph_metadata.get(name)
+                event_column = EVENT_US if metadata is None else metadata.available_us
+                writer.write_table(
+                    pa.Table.from_batches(
+                        [select_source_rows(block, rule, event_column=event_column)]
+                    )
+                )
         if pq.ParquetFile(path).metadata.num_rows == 0 and original.metadata.num_rows:
             # DiskGraph cannot index zero rows. Keep one unreachable physical
             # sentinel: its ID is outside the original registry and every
@@ -68,7 +74,12 @@ def source_view(
                     )
                     if field.name == declaration.key[0]
                     else pa.array([0], type=field.type)
-                    if field.name == KEY_ORDER
+                    if field.name
+                    == (
+                        source.graph_metadata[name].canonical_order
+                        if name in source.graph_metadata
+                        else KEY_ORDER
+                    )
                     else first.column(field.name)
                     if field.name in clocks
                     else pa.nulls(1, type=field.type)
@@ -81,11 +92,13 @@ def source_view(
     return replace(source, files=files)
 
 
-def select_source_rows(block: pa.RecordBatch, rule: SourceRows) -> pa.RecordBatch:
+def select_source_rows(
+    block: pa.RecordBatch, rule: SourceRows, *, event_column: str = EVENT_US
+) -> pa.RecordBatch:
     """Apply a physical row selector before constructing history associations."""
     selected = pa.array([True] * block.num_rows)
     if rule.before_us is not None:
-        selected = pc.and_(selected, pc.less(block.column(EVENT_US), rule.before_us))
+        selected = pc.and_(selected, pc.less(block.column(event_column), rule.before_us))
     if rule.partition_column is not None:
         selected = pc.and_(
             selected,

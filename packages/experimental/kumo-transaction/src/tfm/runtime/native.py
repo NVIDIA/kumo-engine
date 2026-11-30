@@ -235,6 +235,7 @@ def run_command(
         observation_seconds=observation_seconds,
         amount_key=config.data.amount_field,
         features=config.features,
+        graph_only=not needs_history,
     ) as inputs:
         if payload is not None:
             if payload["metadata"].get("format") != "tfm.source-native-experiment.v1" or payload[

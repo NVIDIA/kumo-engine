@@ -9,6 +9,7 @@ import hashlib
 import importlib
 import json
 import time
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,10 +52,17 @@ def _clock_anchor(table: dict[str, Any], column: str) -> int:
     return (lower + upper + 1) // 2
 
 
+def _column_expression(column: str) -> str:
+    # The pinned ingest parser supports backtick identifiers with these escapes.
+    literal = column.replace("\\", "\\\\").replace("`", "\\`")
+    literal = literal.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return f"`{literal}`"
+
+
 class CanonicalDiskGraphEngine:
     """Preserve native clocks and sort equal-time edges by canonical source key.
 
-    The source normalizer supplies a uint32 inverse canonical rank. DiskGraph
+    Source ingestion supplies a validated uint32 inverse canonical rank. DiskGraph
     packs it after the timestamp in its native edge sort key, before fanout is
     applied. It is metadata only; no encoder exposes it as a model feature.
     This adapter uses the matching pinned API's index compiler and public
@@ -65,6 +73,13 @@ class CanonicalDiskGraphEngine:
         self.engine = engine
         self._dataset_snapshot: Any = None
         self.ingest_seconds = 0.0
+        self._key_order_columns: dict[str, str] = {}
+
+    def bind_graph_metadata(self, columns: Mapping[str, str]) -> None:
+        """Select validated physical inverse-rank columns before opening an index."""
+        if self._dataset_snapshot is not None:
+            raise ValueError("Cannot replace graph metadata after native ingestion")
+        self._key_order_columns = dict(columns)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.engine, name)
@@ -118,7 +133,8 @@ class CanonicalDiskGraphEngine:
                     if ordering is None or "time" not in ordering:
                         continue
                     target = next(item for item in config["tables"] if item["name"] == destination)
-                    column = next((c for c in target["columns"] if c["name"] == KEY_ORDER), None)
+                    order_column = self._key_order_columns.get(destination, KEY_ORDER)
+                    column = next((c for c in target["columns"] if c["name"] == order_column), None)
                     if column is None or column["ingested_dtype"] != "u_int32":
                         raise SchemaError(
                             f"{destination}: native canonical order requires uint32 key metadata"
@@ -130,7 +146,7 @@ class CanonicalDiskGraphEngine:
                     ordering["time"].update(bitwidth=32, anchor_time=anchors[identity], unit="s")
                     ordering["weight"] = {
                         "table": destination,
-                        "expr": KEY_ORDER,
+                        "expr": _column_expression(order_column),
                         "dtype": "uint32",
                     }
         threads = self.engine.num_threads

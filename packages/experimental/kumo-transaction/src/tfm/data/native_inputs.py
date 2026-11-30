@@ -54,6 +54,8 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
     History controls open a history-only task, avoiding unused graph retrieval
     and transfer. Its fitted history state must exactly match the hybrid's.
     Shared native resources close after every producer, including on failure.
+    ``graph_only`` seals the plan to graph tasks and permits validated timed
+    metadata bindings; history-capable plans retain normalization/projection.
     """
 
     def __init__(
@@ -84,6 +86,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         amount_key: str = "amount",
         num_threads: int = 1,
         features: FeaturesConfig | None = None,
+        graph_only: bool = False,
     ) -> None:
         self._preparation_started = time.perf_counter()
         self.preparation_seconds: dict[str, float] = {}
@@ -101,6 +104,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         self.resources = ExitStack()
         self._closed = False
         self.root, self.depth, self.fanout = root, depth, fanout
+        self.graph_only = graph_only
         self.max_events, self.batch_size = max_events, batch_size
         self.fit_split = fit_split
         self.split_families = dict(split_families or {})
@@ -142,7 +146,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             )
             started = time.perf_counter()
             self.normalized = self.resources.enter_context(
-                NativeSourceFiles(source, self.directory / "tables")
+                NativeSourceFiles(source, self.directory / "tables", graph_only=graph_only)
             )
             self.preparation_seconds["normalization"] = time.perf_counter() - started
             started = time.perf_counter()
@@ -390,6 +394,10 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         if view != "full" and view not in self.views:
             raise ValueError(f"Unknown native source view {view!r}")
         base_name = "history" if mode in {"sequence", "history", "flat"} else mode
+        if self.graph_only and base_name != "graph":
+            raise UnsupportedCombinationError(
+                "Graph-only source binding cannot supply history/hybrid tasks; create NativeInputs with graph_only=False to normalize and project histories"
+            )
         name = base_name if view == self.fit_view else f"{base_name}@{view}"
         if name in self._tasks:
             return self._tasks[name]
@@ -503,6 +511,13 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             factory = self.loader.engine_factory
             assert factory is not None
             engine = factory(self.resources, work_dir=self.directory, num_threads=self._num_threads)
+            if source.graph_metadata:
+                bind = getattr(engine, "bind_graph_metadata", None)
+                if not callable(bind):
+                    raise UnsupportedCombinationError(
+                        f"graph metadata on {sorted(source.graph_metadata)} requires an engine with bind_graph_metadata()"
+                    )
+                bind({name: value.canonical_order for name, value in source.graph_metadata.items()})
         else:
             engine = self.api.DiskGraphEngine.from_snapshot(snapshot, num_threads=self._num_threads)
             dataset = None

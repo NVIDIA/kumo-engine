@@ -179,6 +179,50 @@ The pinned native relation contract does not support composite joins or
 row-aligned metadata sidecars. Native row order is never substituted for
 canonical tie-breaking before fanout.
 
+### Prepared timed graph tables
+
+An adapter can declare existing metadata columns on timed input tables:
+
+```python
+from tfm.contracts.table_source import GraphTableMetadata, TableSource
+
+# tables, relationships and files are the adapter's usual source declaration.
+source = TableSource(
+    tables=tables,
+    relationships=relationships,
+    files=files,
+    graph_metadata={
+        "transactions": GraphTableMetadata("available_us", "recent_weight"),
+        "daily_balances": GraphTableMetadata("available_us", "recent_weight"),
+    },
+)
+```
+
+`available_us` must be a non-null int64 UTC epoch-microsecond column matching
+the declared availability clock. `recent_weight` must be non-null uint32 and
+equal `2**32 - 1 - rank`, where rank is the zero-based ascending order of the
+complete typed primary-key tokens (`tfm.data.relational.key_token`) across the
+whole original table. This is an inverse rank, not a numeric-PK sort or an
+arbitrary monotone score. All supplied values are checked before ingestion.
+Metadata columns cannot overlap keys, relationships or clocks, cannot be model
+features, and use ordinary names outside the reserved `__tfm_` namespace.
+
+Graph-only native recipe stages can bind such files directly when scalar
+int64 PKs already equal zero-based physical row identities, FK columns refer
+to those same parent identities, event and availability clocks are equal
+whole-second UTC timestamps, and numeric inputs are finite or NULL. Separate
+clock column names are permitted after equality is validated. Event-label
+bindings, incompatible keys, dates or non-finite inputs retain normalization.
+Malformed declared metadata is rejected rather than trusted or silently ignored.
+
+The feature Parquet stays untouched. Graph validation receives the supplied
+microsecond clock; native recent selection uses the supplied inverse rank
+before fanout. Neither column becomes a model feature. Low-level `NativeInputs`
+callers select `graph_only=True`; that plan rejects history/hybrid requests.
+Sequence and hybrid plans keep normalization and their existing ownership,
+deduplication and truncation projection. This capability does not remove key,
+clock or relationship validation or the disk-backed metadata registry.
+
 Native bindings escape literal filenames, including glob characters in parent
 directories, so the indexed file is the one validated and fingerprinted.
 Recipe checkpoint identity records `path_binding_policy: literal_parquet_v1`;

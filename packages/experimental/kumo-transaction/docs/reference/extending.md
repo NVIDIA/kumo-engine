@@ -315,6 +315,14 @@ A different backend must implement those capabilities and preserve the declared
 clocks, ordering and feature contract. Merely accepting a loader name does not
 establish backend compatibility; unsupported capabilities fail before training.
 
+For graph-only timed sources with supplied `graph_metadata`, an engine must
+also expose `bind_graph_metadata(columns)`, accepting a table-to-physical
+inverse-rank-column mapping before ingestion. `CanonicalDiskGraphEngine`
+implements this hook and quotes the column as a literal native expression.
+Providers without it fail explicitly on the affected tables. The shared source
+adapter validates supplied ranks and availability before invoking the hook;
+providers must preserve the canonical ordering before fanout.
+
 Provider provenance is an immutable string mapping recorded in checkpoint
 identity. Include the implementation version and settings affecting tensors;
 change them when that behavior changes. Reuse rejects changed provenance.
