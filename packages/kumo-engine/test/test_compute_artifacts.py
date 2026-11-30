@@ -13,6 +13,7 @@ import kumo.engine as kumo
 import pyarrow as pa
 import pytest
 from kumo.engine._artifact_io import find_reference
+from kumo.engine._artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo.engine.cluster import _ArtifactWorker
 from kumo_core.distributed import ComputeWorker
@@ -162,7 +163,9 @@ def test_invalid_training_row_inventory_is_rejected(mode: str) -> None:
     from kumo_core.io.artifact import ArtifactFile
     from kumo_core.model_plan import TrainingTableGenerationPlan
 
-    snapshot = kumo.SnapshotArtifact("graph@version", "build", "snapshot", "id", None)
+    snapshot = SnapshotArtifact(
+        "graph@version", "build", "snapshot", "id", None, {}, "version"
+    )
     good = ArtifactFile("part.parquet", 1, "a" * 64)
     inventory: tuple[ArtifactFile, ...] = ()
     if mode == "duplicate":
@@ -171,7 +174,7 @@ def test_invalid_training_row_inventory_is_rejected(mode: str) -> None:
         inventory = (replace(good, sha256="invalid"),)
 
     with pytest.raises(ValueError, match="inventory"):
-        kumo.TrainingTableArtifact(
+        TrainingTableArtifact(
             "table",
             snapshot,
             "rows",
@@ -180,6 +183,7 @@ def test_invalid_training_row_inventory_is_rejected(mode: str) -> None:
             TrainingTableGenerationPlan(),
             (),
             None,
+            "native-table",
         )
 
 
@@ -287,7 +291,7 @@ def test_reference_roundtrip_and_independent_physical_caches(
             store,
             "training_table",
             f"{first.location}/{table.id}",
-            kumo.TrainingTableArtifact,
+            TrainingTableArtifact,
         )
         == table
     )
@@ -338,7 +342,8 @@ def test_partial_replication_retains_durable_publication_and_can_retry(
         for index, actor in enumerate(actors)
     ]
     cluster._runtime._active = True
-    healthy = kumo.ArtifactReplica("0", table)
+    table_handle = kumo.TrainingTable._from_artifact(table, store)
+    healthy = kumo.ArtifactReplica("0", table_handle)
     get = Mock(
         side_effect=[
             healthy,
@@ -350,20 +355,20 @@ def test_partial_replication_retains_durable_publication_and_can_retry(
     monkeypatch.setattr(ray, "get", get)
 
     with pytest.raises(kumo.ArtifactReplicationError) as failed:
-        cluster.replicate(table)
+        cluster.replicate(table_handle)
 
-    assert failed.value.artifact == table
+    assert failed.value.artifact == table_handle
     assert failed.value.failed_nodes == ("1",)
     assert (
         find_reference(
             store,
             "training_table",
             f"{snapshot.location}/{table.id}",
-            kumo.TrainingTableArtifact,
+            TrainingTableArtifact,
         )
         == table
     )
-    assert len(cluster.replicate(table)) == 2
+    assert len(cluster.replicate(table_handle)) == 2
     assert cluster._runtime._active
 
 
@@ -491,6 +496,24 @@ def test_real_ray_artifact_replication(
             artifact_graph, "PREDICT users.target FOR EACH users.id"
         )
         table = query.generate_training_table(snapshot)
+        assert type(snapshot) is kumo.GraphSnapshot
+        assert type(table) is kumo.TrainingTable
+        assert snapshot.graph_config == artifact_graph._graph_config
+        assert snapshot.manifest is not None
+        assert table.manifest is not None and table.tt_id
+        assert table.generation_plan is not None and table.required_stages
+        assert query.suggest_model_plan(snapshot) is not None
+        snapshot_query = kumo.PredictiveQuery._from_snapshot(snapshot, query.query)
+        assert snapshot_query.suggest_model_plan(snapshot) is not None
+        with pytest.raises(RuntimeError, match="materialize_local"):
+            _ = snapshot.index_path
+        with pytest.raises(RuntimeError, match="materialize_local"):
+            _ = table.staging_dir
+        output = kumo.FileConnector(root_dir=str(tmp_path / "exports"))
+        snapshot_location = snapshot.export(kumo.SnapshotOutputConfig(output, "graph"))
+        table_location = table.export(kumo.TrainingTableOutputConfig(output, "rows"))
+        assert snapshot_location and table_location
+        assert list((tmp_path / "exports" / "rows").glob("*.parquet"))
         assert ray.get(actors[1].warm_completions.remote()) == 2
         assert len(cluster.replicate(table)) == 2
         assert (
@@ -507,6 +530,20 @@ def test_real_ray_artifact_replication(
         ]
         cluster._runtime._active = True
         assert cluster.replicate(table)[0].artifact == table
+        cluster.close()
+        monkeypatch.setattr("kumo.engine.config._cluster", None)
+        with scoped_scratch_dir(tmp_path / "driver"):
+            local_snapshot = snapshot.materialize_local()
+            local_table = table.materialize_local()
+        assert type(local_snapshot) is kumo.GraphSnapshot
+        assert type(local_table) is kumo.TrainingTable
+        assert local_snapshot.id == snapshot.id
+        assert local_table.id == table.id
+        assert local_table.manifest == table.manifest
+        assert local_snapshot.index_path.is_relative_to(tmp_path / "driver")
+        assert local_table.staging_dir.is_relative_to(tmp_path / "driver")
+        assert local_snapshot.index_path.is_dir()
+        assert local_table.train_table_path.is_dir()
     finally:
         cluster.close()
         ray.shutdown()

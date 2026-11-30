@@ -69,6 +69,7 @@ from typing import (
 )
 from uuid import uuid4
 
+from kumo.engine._artifacts import SnapshotArtifact
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -90,13 +91,14 @@ from kumo.engine._scratch import (
 )
 from kumo.engine._storage import network_storage
 from kumo.engine._visualization import SVG
-from kumo.engine.artifacts import SnapshotArtifact
 from kumo.engine.connector.base import Connector
+from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.pquery import NativeGraph, normalize_graph
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
+from pydantic import ConfigDict
 
 if TYPE_CHECKING:
     from kumo.engine.trainer.output_config import SnapshotOutputConfig
@@ -475,12 +477,14 @@ def _place(entry: SourceTableEntry) -> tuple:
     return entry.connector, entry.location, entry.location_fingerprint
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class GraphSnapshot:
-    r"""The materialized artifact produced by `Graph.snapshot()`: an on-disk
-    `kumo-core` index plus column stats, analogous to `IngestResult` in the
-    cloud pipeline. Immutable -- re-running `snapshot()` produces a new
-    `GraphSnapshot`, never mutates this one.
+    r"""An immutable graph snapshot prepared locally or on a ComputeCluster.
+
+    Identity, graph metadata, and provenance are available in either mode.
+    Remote handles require `materialize_local()` before accessing `index_path`.
+    `export()` uses the existing local exporter on the worker for remote handles.
+    Re-running `snapshot()` produces a new handle without mutating this one.
 
     Deliberately does not hold a back-reference to the `Graph` it came from
     (that would make this class and `Graph` mutually referential); a caller
@@ -505,11 +509,102 @@ class GraphSnapshot:
             with; `None` when unknown (built elsewhere or loaded).
     """
 
+    __pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)
+
     id: str
-    index_path: Path
+    _index_path: Path | None
     graph_config: Dict[str, Any]
     record_sources: bool | None = field(default=None, compare=False)
     _version: str | None = field(default=None, compare=False, repr=False)
+
+    _artifact: SnapshotArtifact | None = field(default=None, repr=False)
+    _artifact_store: ArtifactStore | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    def __init__(
+        self,
+        id: str,
+        index_path: Path | None = None,
+        graph_config: dict[str, Any] | None = None,
+        record_sources: bool | None = None,
+        _version: str | None = None,
+        *,
+        _index_path: Path | None = None,
+        _artifact: SnapshotArtifact | None = None,
+        _artifact_store: ArtifactStore | None = None,
+    ) -> None:
+        """Create a local snapshot or an internal remote handle.
+
+        Args:
+            id: Logical snapshot identity.
+            index_path: Local native index, when materialized here.
+            graph_config: Portable graph schema.
+            record_sources: Source-recording policy.
+            _version: Full data version.
+            _index_path: Stored local path used by dataclass replacement.
+            _artifact: Internal durable publication metadata.
+            _artifact_store: Shared storage for the publication.
+        Raises:
+            ValueError: If graph metadata or an artifact location is absent.
+        """
+        if graph_config is None or (
+            index_path is None
+            and _index_path is None
+            and (_artifact is None or _artifact_store is None)
+        ):
+            raise ValueError(
+                "A snapshot requires graph metadata and a local or shared location"
+            )
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "_index_path", index_path or _index_path)
+        object.__setattr__(self, "graph_config", graph_config)
+        object.__setattr__(self, "record_sources", record_sources)
+        object.__setattr__(self, "_version", _version)
+        object.__setattr__(self, "_artifact", _artifact)
+        object.__setattr__(self, "_artifact_store", _artifact_store)
+
+    @classmethod
+    def _from_artifact(
+        cls, artifact: SnapshotArtifact, store: ArtifactStore
+    ) -> "GraphSnapshot":
+        return cls(
+            artifact.id,
+            graph_config=artifact.graph_config,
+            record_sources=(
+                None if artifact.manifest is None else artifact.manifest.record_sources
+            ),
+            _version=artifact.data_version,
+            _artifact=artifact,
+            _artifact_store=store,
+        )
+
+    @property
+    def index_path(self) -> Path:
+        """Return the caller-local index path.
+
+        Raises:
+            RuntimeError: If this snapshot needs explicit local materialization.
+        """
+        if self._index_path is None:
+            raise RuntimeError(
+                "This snapshot is remote; call snapshot.materialize_local() "
+                "to obtain caller-local paths"
+            )
+        return self._index_path
+
+    def materialize_local(self) -> "GraphSnapshot":
+        """Return a snapshot in the caller's configured scratch directory.
+
+        Returns:
+            This object when already local, otherwise a verified local snapshot.
+        Raises:
+            OSError: If shared storage cannot be read.
+            ValueError: If publication integrity validation fails.
+        """
+        if self._artifact is None or self._artifact_store is None:
+            return self
+        return self._artifact_store.restore_snapshot(self._artifact)
 
     @property
     def _graph_key(self) -> str:
@@ -524,7 +619,22 @@ class GraphSnapshot:
         return normalize_graph(self.graph_config)
 
     def export(self, output_config: 'SnapshotOutputConfig') -> str:
-        r"""Export the snapshot via ``output_config``; returns its location."""
+        """Export the snapshot locally or through its configured ComputeCluster.
+
+        Args:
+            output_config: Connector destination, accessible from the worker for
+                remote snapshots.
+        Returns:
+            Exported connector location.
+        Raises:
+            RuntimeError: If a remote handle has no active cluster.
+            ValueError: If the active cluster uses another artifact root.
+            OSError: If export fails.
+        """
+        if self._artifact is not None:
+            from kumo.engine.config import get_compute_cluster
+
+            return get_compute_cluster()._export(self, output_config)
         from kumo.engine._snapshot_io import export
 
         return export(self, output_config.connector, output_config.path)
@@ -606,6 +716,8 @@ class GraphSnapshot:
     @property
     def manifest(self) -> SnapshotManifest | None:
         """The stored snapshot manifest, if any."""
+        if self._artifact is not None:
+            return self._artifact.manifest
         return read_manifest(Path(self.index_path) / PROVENANCE_FILE,
                              SnapshotManifest)
 
@@ -845,7 +957,7 @@ class Graph:
                  record_sources: bool = True,
                  mlops: Optional[Any] = None,
                  callbacks: Sequence[Callable[[Event], None]] = ()
-                 ) -> GraphSnapshot | SnapshotArtifact:
+                 ) -> GraphSnapshot:
         r"""Materialize this graph: read each table's connector, run the
         result through `kumo-core` to build column stats and the on-disk
         index in the current scratch root. A reference keyed by both `self.id`
@@ -861,7 +973,7 @@ class Graph:
         clock is cached as a separate snapshot.
 
         A configured ComputeCluster performs this work on remote workers and
-        returns a SnapshotArtifact after all selected replicas are ready.
+        returns a GraphSnapshot after all selected replicas are ready.
 
         Args:
             mlops: also export the snapshot under this `kumo.MLOps` root.

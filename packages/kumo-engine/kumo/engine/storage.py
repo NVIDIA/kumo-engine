@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
-from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
+from kumo.engine._artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.connector import Connector
 from kumo.settings import ArtifactRoot as SharedArtifactRoot
 from kumo_core.io.artifact import ArtifactFile

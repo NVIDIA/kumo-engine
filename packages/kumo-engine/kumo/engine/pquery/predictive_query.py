@@ -55,7 +55,6 @@ from kumo.engine._scratch import (
     prediction_table_scratch_dir,
     train_table_scratch_dir,
 )
-from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.graph import Graph, GraphSnapshot
 from kumo.engine.pquery.prediction_table import (
     PredictionTable,
@@ -176,7 +175,7 @@ class PredictiveQuery:
         return self.graph.native_graph
 
     def _require_matching_snapshot(
-        self, snapshot: GraphSnapshot | SnapshotArtifact
+        self, snapshot: GraphSnapshot
     ) -> None:
         if isinstance(self.graph, GraphSnapshot):
             if snapshot.id == self.graph.id:
@@ -236,7 +235,7 @@ class PredictiveQuery:
 
     def suggest_model_plan(
         self,
-        snapshot: GraphSnapshot | SnapshotArtifact,
+        snapshot: GraphSnapshot,
         *,
         run_mode: RunMode = RunMode.FAST,
         train_table_spec: Optional[TrainingTableSpec] = None,
@@ -264,11 +263,11 @@ class PredictiveQuery:
 
     def generate_training_table(
         self,
-        snapshot: GraphSnapshot | SnapshotArtifact,
+        snapshot: GraphSnapshot,
         plan: TrainingTableGenerationPlan | None = None,
         *,
         mlops: Optional[Any] = None,
-    ) -> TrainingTable | TrainingTableArtifact:
+    ) -> TrainingTable:
         r"""Compiles this query into a `TrainingTable` against a materialized
         `snapshot` of this query's graph. Mirrors the cloud SDK's
         `PredictiveQuery.generate_training_table`.
@@ -286,7 +285,7 @@ class PredictiveQuery:
                 block), the table is also stored under the artifact root.
         """
         self._require_matching_snapshot(snapshot)
-        if isinstance(snapshot, SnapshotArtifact):
+        if snapshot._artifact is not None:
             from kumo.engine.config import _get_compute_cluster
 
             if mlops is not None:

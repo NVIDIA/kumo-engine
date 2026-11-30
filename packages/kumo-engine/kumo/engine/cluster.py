@@ -7,17 +7,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 from kumo.engine._artifact_io import find_reference
+from kumo.engine._artifacts import Artifact, SnapshotArtifact, TrainingTableArtifact
 from kumo.engine._manifest import write_manifest
 from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import scoped_scratch_dir
-from kumo.engine.artifacts import Artifact, SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.graph import Graph, GraphSnapshot, _lock, _snapshot_id
 from kumo.engine.pquery import PredictiveQuery, TrainingTable
 from kumo.engine.storage import ArtifactRoot, ArtifactStore
+from kumo.engine.trainer.output_config import (
+    SnapshotOutputConfig,
+    TrainingTableOutputConfig,
+)
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.distributed import ComputeClusterConfig, ComputeWorker, WorkerPool
 from kumo_core.distributed.replication import ReplicationWorker, Replicator
@@ -38,6 +42,12 @@ class ArtifactReplica:
     """
 
     node_id: str
+    artifact: GraphSnapshot | TrainingTable
+
+
+@dataclass(frozen=True)
+class _ArtifactReplica:
+    node_id: str
     artifact: Artifact
 
 
@@ -49,7 +59,9 @@ class ArtifactReplicationError(RuntimeError):
         failed_nodes: Nodes whose resolve operation failed.
     """
 
-    def __init__(self, artifact: Artifact, failed_nodes: tuple[str, ...]) -> None:
+    def __init__(
+        self, artifact: GraphSnapshot | TrainingTable, failed_nodes: tuple[str, ...]
+    ) -> None:
         self.artifact = artifact
         self.failed_nodes = failed_nodes
         super().__init__(
@@ -81,7 +93,7 @@ class _ArtifactWorker(ReplicationWorker):
         publication: str,
         files: tuple[ArtifactFile, ...],
         completion: object,
-    ) -> ArtifactReplica:
+    ) -> _ArtifactReplica:
         """Install a committed artifact from the files downloaded during upload.
 
         Args:
@@ -116,7 +128,7 @@ class _ArtifactWorker(ReplicationWorker):
                 self._tables[artifact.location] = restore_training_table(
                     store, artifact, snapshot, prefetched=prefetched
                 )
-        return ArtifactReplica(self.node_id, artifact)
+        return _ArtifactReplica(self.node_id, artifact)
 
     def identity(self) -> tuple[str, str]:
         """Return node placement and persistent scratch root.
@@ -138,7 +150,7 @@ class _ArtifactWorker(ReplicationWorker):
             write_manifest(snapshot.index_path / PROVENANCE_FILE, artifact.manifest)
         return snapshot
 
-    def ensure(self, store: ArtifactStore, artifact: Artifact) -> ArtifactReplica:
+    def ensure(self, store: ArtifactStore, artifact: Artifact) -> _ArtifactReplica:
         """Resolve and verify a durable publication on this worker.
 
         Args:
@@ -160,7 +172,7 @@ class _ArtifactWorker(ReplicationWorker):
                 self._tables[artifact.location] = restore_training_table(
                     store, artifact, snapshot
                 )
-        return ArtifactReplica(self.node_id, artifact)
+        return _ArtifactReplica(self.node_id, artifact)
 
     def snapshot(
         self,
@@ -252,9 +264,7 @@ class _ArtifactWorker(ReplicationWorker):
             )
             if existing is not None:
                 return existing
-            table = cast(
-                TrainingTable, predictive_query.generate_training_table(local, plan)
-            )
+            table = predictive_query.generate_training_table(local, plan)
             with Replicator(
                 peers or [], partial(_replica_filesystem, store)
             ) as transfer:
@@ -264,6 +274,36 @@ class _ArtifactWorker(ReplicationWorker):
                 self._tables[artifact.location] = table
                 transfer.finish(_CompletedArtifact(store, artifact))
             return artifact
+
+    def export(
+        self,
+        store: ArtifactStore,
+        artifact: Artifact,
+        output: SnapshotOutputConfig | TrainingTableOutputConfig,
+    ) -> str:
+        """Export worker-local artifacts through their existing SDK exporters.
+
+        Args:
+            store: Shared publication storage.
+            artifact: Committed snapshot or training table.
+            output: Destination matching the artifact type.
+        Returns:
+            Exported connector location.
+        Raises:
+            TypeError: If the destination type does not match the artifact.
+            OSError: If restoration or export fails.
+        """
+        with scoped_scratch_dir(self.root):
+            self.ensure(store, artifact)
+            if isinstance(artifact, SnapshotArtifact) and isinstance(
+                output, SnapshotOutputConfig
+            ):
+                return self._snapshot(store, artifact).export(output)
+            if isinstance(artifact, TrainingTableArtifact) and isinstance(
+                output, TrainingTableOutputConfig
+            ):
+                return self._tables[artifact.location].export(output)
+            raise TypeError("Export destination does not match the artifact type")
 
 
 class ComputeCluster:
@@ -311,14 +351,14 @@ class ComputeCluster:
         """Reject a second artifact location for remote operations.
 
         Args:
-            store: Store from active MLOps settings.
+            store: Store from active MLOps settings or an existing artifact handle.
         Raises:
-            ValueError: If MLOps and the cluster point at different configured roots.
+            ValueError: If the supplied store and cluster use different configured roots.
         """
         if not self.store.same_location(store):
             raise ValueError(
-                "MLOps artifact_root conflicts with the configured ComputeCluster; "
-                "use the same artifact_root for both"
+                "Artifact root conflicts with the configured ComputeCluster; "
+                "use the same artifact_root for MLOps, handles, and the cluster"
             )
 
     def _check_storage(self) -> None:
@@ -334,7 +374,7 @@ class ComputeCluster:
         *,
         timestamp_precision: TimestampPrecision = "seconds",
         record_sources: bool = True,
-    ) -> SnapshotArtifact:
+    ) -> GraphSnapshot:
         """Build or reuse a graph remotely and commit it to shared storage.
 
         Args:
@@ -342,7 +382,7 @@ class ComputeCluster:
             timestamp_precision: Native index timestamp resolution.
             record_sources: Include source locations and SQL in provenance.
         Returns:
-            Durable graph reference after selected workers have verified local copies.
+            GraphSnapshot handle after selected workers have verified local copies.
         Raises:
             RuntimeError: If the cluster is inactive.
             Exception: Propagates worker errors without invalidating the cluster.
@@ -359,15 +399,16 @@ class ComputeCluster:
                 peers=self._runtime.actors[1:],
             )
         )
-        self.replicate(artifact)
-        return artifact
+        snapshot = GraphSnapshot._from_artifact(artifact, self.store)
+        self.replicate(snapshot)
+        return snapshot
 
     def generate_training_table(
         self,
-        snapshot: SnapshotArtifact,
+        snapshot: GraphSnapshot,
         query: str,
         plan: TrainingTableGenerationPlan | None = None,
-    ) -> TrainingTableArtifact:
+    ) -> TrainingTable:
         """Generate portable rows remotely, reusing committed publications.
 
         Args:
@@ -375,7 +416,7 @@ class ComputeCluster:
             query: Predictive query to materialize.
             plan: Optional generation settings.
         Returns:
-            Durable training-table reference after selected workers are ready.
+            TrainingTable handle after selected workers are ready.
         Raises:
             RuntimeError: If the cluster is inactive.
             Exception: Propagates worker errors without invalidating other artifacts.
@@ -387,16 +428,19 @@ class ComputeCluster:
         artifact = ray.get(
             self.workers[0].actor.generate_training_table.remote(
                 self.store,
-                snapshot,
+                self._reference(snapshot),
                 query,
                 plan,
                 peers=self._runtime.actors[1:],
             )
         )
-        self.replicate(artifact)
-        return artifact
+        table = TrainingTable._from_artifact(artifact, self.store)
+        self.replicate(table)
+        return table
 
-    def replicate(self, artifact: Artifact) -> tuple[ArtifactReplica, ...]:
+    def replicate(
+        self, artifact: GraphSnapshot | TrainingTable
+    ) -> tuple[ArtifactReplica, ...]:
         """Resolve an artifact and its dependencies on all selected workers.
 
         Repeating this operation reuses ready copies. A failed worker does not
@@ -416,15 +460,17 @@ class ComputeCluster:
 
         self._runtime.require_active()
         self._check_storage()
+        reference = self._reference(artifact)
         pending = [
-            (worker, worker.actor.ensure.remote(self.store, artifact))
+            (worker, worker.actor.ensure.remote(self.store, reference))
             for worker in self.workers
         ]
         ready, failed = [], []
         first_error: RayError | None = None
         for worker, result in pending:
             try:
-                ready.append(ray.get(result))
+                receipt = ray.get(result)
+                ready.append(ArtifactReplica(receipt.node_id, artifact))
             except RayError as error:
                 failed.append(worker.node_id)
                 if first_error is None:
@@ -432,3 +478,25 @@ class ComputeCluster:
         if failed:
             raise ArtifactReplicationError(artifact, tuple(failed)) from first_error
         return tuple(ready)
+
+    def _reference(self, artifact: GraphSnapshot | TrainingTable) -> Artifact:
+        if artifact._artifact is None or artifact._artifact_store is None:
+            raise ValueError(
+                "This operation requires an artifact prepared by a ComputeCluster"
+            )
+        self.require_matching_store(artifact._artifact_store)
+        return artifact._artifact
+
+    def _export(
+        self,
+        artifact: GraphSnapshot | TrainingTable,
+        output: SnapshotOutputConfig | TrainingTableOutputConfig,
+    ) -> str:
+        import ray
+
+        self._runtime.require_active()
+        self._check_storage()
+        reference = self._reference(artifact)
+        return ray.get(
+            self.workers[0].actor.export.remote(self.store, reference, output)
+        )

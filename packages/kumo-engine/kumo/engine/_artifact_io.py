@@ -18,9 +18,9 @@ from uuid import uuid4
 
 from filelock import FileLock
 from kumo.engine import _snapshot_io
+from kumo.engine._artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine._manifest import write_manifest
 from kumo.engine._scratch import get_scratch_dir
-from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery import PredictiveQuery, TrainingTable
 from kumo.engine.storage import ArtifactStore
@@ -113,6 +113,8 @@ def publish_snapshot(
         location,
         _snapshot_io.export_identity(marker),
         snapshot.manifest,
+        snapshot.graph_config,
+        snapshot._data_version,
     )
     _write_reference(store, _reference_path("snapshot", snapshot.id), reference)
     return reference
@@ -221,6 +223,7 @@ def publish_training_table(
         table.generation_plan,
         table.required_stages,
         table.manifest,
+        table.tt_id,
     )
     _write_reference(store, _reference_path("training_table", key), reference)
     return reference
@@ -314,7 +317,7 @@ def restore_training_table(
         raise ValueError("Training table requires its exact physical graph build")
     rows = _download_rows(store, reference, prefetched)
     with FileLock(str(rows.with_suffix(".normalize.lock"))):
-        descriptor = rows / ".local-table.json"
+        descriptor = rows / ".local-table-v2.json"
         if descriptor.is_file():
             table = from_json_dict(json.loads(descriptor.read_bytes()), TrainingTable)
             if not all(

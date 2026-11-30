@@ -5,6 +5,7 @@
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from kumo.engine._manifest import SnapshotManifest, TrainingTableManifest
 from kumo_core.io.artifact import ArtifactFile, relative_path
@@ -21,6 +22,8 @@ class SnapshotArtifact:
         location: Store-relative immutable export location.
         identity: Snapshot export checksum identity.
         manifest: Portable provenance captured at publication.
+        graph_config: Portable schema for driver-side query metadata.
+        data_version: Full source-data version, independent of physical paths.
     """
 
     id: str
@@ -28,10 +31,8 @@ class SnapshotArtifact:
     location: str
     identity: str
     manifest: SnapshotManifest | None
-
-    @property
-    def _graph_key(self) -> str:
-        return self.id.partition("@")[0]
+    graph_config: dict[str, Any]
+    data_version: str
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,7 @@ class TrainingTableArtifact:
         generation_plan: Effective generation settings.
         required_stages: Required training splits.
         manifest: Portable provenance captured at publication.
+        tt_id: Producer-native training-table identity.
     """
 
     id: str
@@ -57,6 +59,7 @@ class TrainingTableArtifact:
     generation_plan: TrainingTableGenerationPlan
     required_stages: tuple[str, ...]
     manifest: TrainingTableManifest | None
+    tt_id: str
 
     def __post_init__(self) -> None:
         """Reject incomplete or unsafe row inventories before transfer.

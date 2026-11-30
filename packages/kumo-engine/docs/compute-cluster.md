@@ -39,17 +39,42 @@ pool. Explicit `cluster_config=None` closes it, retaining local caches and the
 caller-owned Ray runtime. `kumo.engine.configure` delegates to shared settings;
 `kumo.engine.init` defaults to selecting local execution.
 
-The normal graph/query APIs route through the singleton and return portable
-`SnapshotArtifact` and `TrainingTableArtifact` references. These contain durable
-identity, provenance, and generation settings without worker-local artifact
-paths. Both operations wait for selected workers to become ready.
+The normal graph/query APIs always return `GraphSnapshot` and `TrainingTable`.
+With a configured cluster, they prepare artifacts remotely and return handles
+after selected workers become ready. Durable references stay internal; identity,
+graph schema, provenance, and generation settings are available on the driver
+without downloading artifact files.
+
+```python
+snapshot = graph.snapshot()                       # GraphSnapshot in either mode
+query = kumo.PredictiveQuery(graph, "PREDICT users.target FOR EACH users.id")
+table = query.generate_training_table(snapshot)    # TrainingTable in either mode
+
+# export() runs where the artifact is prepared (on a worker in cluster mode).
+snapshot.export(kumo.SnapshotOutputConfig(destination, "snapshots/backup"))
+table.export(kumo.TrainingTableOutputConfig(destination, "training_rows"))
+
+# Explicitly download when caller-local files or local training are needed.
+local_snapshot = snapshot.materialize_local()
+local_table = table.materialize_local()
+```
+
+`materialize_local()` returns the same object when it is already local. Remote
+handles restore into the caller's current scratch directory through the existing
+verified loaders, even after the cluster closes. Local path properties
+(`index_path`, `train_table_path`, `manifest_path`, and `staging_dir`) raise a clear
+error on remote handles directing the caller to `materialize_local()`. Remote
+`export()` and query generation require an active cluster using the handle's
+original artifact root. Export destinations must be accessible from workers.
+`TrainingTable.tt_id` exposes the producer's native table ID; each restored copy
+has its own native ID, while the logical `id` stays unchanged.
 
 `kumo.get_compute_cluster()` exposes the configured pool for explicit operations
-and retries. Its `replicate(reference)` method restores an artifact and its graph
+and retries. Its `replicate(handle)` method restores an artifact and its graph
 dependency on every selected worker. It is safe to repeat. A failure raises
 `ArtifactReplicationError` with the committed `artifact` and `failed_nodes`;
 healthy copies and the pool remain usable. Reconfigure to select replacement
-nodes, then replicate the same durable reference.
+nodes, then replicate the same handle.
 
 ## Shared storage and MLOps
 
@@ -100,14 +125,9 @@ disk allocation. Table parts likewise move into their local cache before native
 normalization. A failed receiver can recover from the committed publication;
 failed producers abort and drain uncommitted receiver work.
 
-For caller-local preparation, publish directly with
-`store.publish_snapshot(local_snapshot)` and
-`store.publish_training_table(local_table, snapshot_reference)`, then pass the
-references to `kumo.get_compute_cluster().replicate` during remote execution.
-Conversely, explicitly materialize a local object with `store.restore_snapshot(reference)` or
-`store.restore_training_table(reference)`. Restoration uses the caller's
-configured scratch directory and the same native loading and normalization
-paths as remote workers.
+The store's publication and restoration methods also support low-level internal
+transport. Normal SDK code uses the handles above and passes them directly to
+`get_compute_cluster().replicate(handle)` when retrying placement.
 
 ## Identity, storage, and ownership
 

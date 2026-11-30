@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import kumo.engine as kumo
 import pytest
 from kumo.engine import config
+from kumo.engine._artifacts import SnapshotArtifact
 
 from kumo import settings
 
@@ -136,8 +137,17 @@ def test_graph_and_query_use_singleton_and_reject_mlops_overrides(
     """Normal graph/query APIs route through global compute without per-call roots."""
     cluster = Mock(spec=kumo.ComputeCluster)
     monkeypatch.setattr(config, "_cluster", cluster)
-    artifact = kumo.SnapshotArtifact(
-        f"{graph.id}@version", "build", "snapshot", "id", None
+    artifact = kumo.GraphSnapshot._from_artifact(
+        SnapshotArtifact(
+            f"{graph.id}@version",
+            "build",
+            "snapshot",
+            "id",
+            None,
+            graph._graph_config,
+            "version",
+        ),
+        kumo.ArtifactStore("/shared"),
     )
     cluster.snapshot.return_value = artifact
     assert graph.snapshot() == artifact

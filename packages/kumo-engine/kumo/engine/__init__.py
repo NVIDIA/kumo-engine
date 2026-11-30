@@ -20,7 +20,6 @@ from kumo.engine._manifest import (
 from kumo.engine._mlops import MLOps, mlops
 from kumo.engine._monitoring import DriftReport, EvaluationResult
 from kumo.engine._version import __version__
-from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.cluster import (
     ArtifactReplica,
     ArtifactReplicationError,
@@ -97,8 +96,6 @@ __all__ = [
     "ArtifactReplicationError",
     "ComputeCluster",
     "ComputeClusterConfig",
-    "SnapshotArtifact",
-    "TrainingTableArtifact",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",
