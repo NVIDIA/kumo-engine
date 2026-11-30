@@ -230,8 +230,13 @@ clock or relationship validation or the disk-backed metadata registry.
 For verified dense int64 row keys, inverse typed-key ranks are computed in bounded
 batches without a SQLite canonical-rank sort. This preserves the integer-token
 order (for example, `10` precedes `1`); other keys keep the existing sort.
-One bounded metadata pass validates clocks, supplied ranks and FKs while
-populating the direct registry. Declared feature validation remains separate,
+Keys and validated clocks are read in one bounded scan and inserted together
+into the identity registry, without a later indexed update per timed row.
+The metadata pass checks supplied ranks/clocks and records direct FK links.
+Verified dense int64 parents also allow nullable integer FKs to use Arrow bounds
+checks during ordinary normalization, including hybrid plans. Non-dense,
+composite and differently typed references retain the existing SQL mapping.
+Declared feature validation remains separate,
 without decoding undeclared payloads. Snapshot checks and the original feature
 Parquet are preserved. SQLite still serves anchors, amount eligibility, history
 projection and future targets; this does not eliminate registry construction.

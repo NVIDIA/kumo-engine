@@ -262,7 +262,15 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 continue
             count = 0
             row_identity = len(table.key) == 1
-            for block in self._blocks(table.name, list(table.key)):
+            columns = list(
+                dict.fromkeys(
+                    (
+                        *table.key,
+                        *(c for c in (table.available_at, table.event_time) if c is not None),
+                    )
+                )
+            )
+            for block in self._blocks(table.name, columns):
                 values = block.column(table.key[0])
                 if row_identity:
                     row_identity = (
@@ -286,15 +294,29 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     block, table.key, f"{table.name}.key", _key, canonical=True
                 )
                 assert ordered is not None
+                if table.immutable:
+                    available = event = [None] * block.num_rows
+                else:
+                    assert table.available_at is not None and table.event_time is not None
+                    known = _clocks(block, table.available_at, f"{table.name}.{table.available_at}")
+                    at = (
+                        known
+                        if table.event_time == table.available_at
+                        else _clocks(block, table.event_time, f"{table.name}.{table.event_time}")
+                    )
+                    if not pc.all(pc.greater_equal(known, at)).as_py():
+                        raise SchemaError(f"{table.name}: observation predates event time")
+                    available = known.to_pylist()
+                    event = available if at is known else at.to_pylist()
                 rows = (
-                    (table.name, value, count + i, canonical)
-                    for i, (value, canonical) in enumerate(
-                        zip(encoded.to_pylist(), ordered.to_pylist(), strict=True)
+                    (table.name, value, count + i, canonical, known, at)
+                    for i, (value, canonical, known, at) in enumerate(
+                        zip(encoded.to_pylist(), ordered.to_pylist(), available, event, strict=True)
                     )
                 )
                 try:
                     self.connection.executemany(
-                        "INSERT INTO identities(table_name,source_key,code,canonical_key) VALUES (?,?,?,?)",
+                        "INSERT INTO identities(table_name,source_key,code,canonical_key,available_us,event_us) VALUES (?,?,?,?,?,?)",
                         rows,
                     )
                 except sqlite3.IntegrityError as error:
@@ -488,23 +510,6 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             ((role, parent, degree) for parent, degree in counts.items()),
         )
 
-    def _record_clocks(
-        self,
-        name: str,
-        start: int,
-        available: pa.Array | pa.ChunkedArray,
-        event: pa.Array | pa.ChunkedArray,
-    ) -> None:
-        self.connection.executemany(
-            "UPDATE identities SET available_us=?,event_us=? WHERE table_name=? AND code=?",
-            (
-                (known, at, name, start + i)
-                for i, (known, at) in enumerate(
-                    zip(available.to_pylist(), event.to_pylist(), strict=True)
-                )
-            ),
-        )
-
     def _register_direct_metadata(
         self,
         table: RelationalTable,
@@ -529,19 +534,32 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     raise UnsupportedCombinationError(
                         f"{table.name}.{role.name}: native fixed-FK availability must equal row availability"
                     )
-            values = block.column(role.columns[0])
-            invalid = pc.fill_null(
-                pc.or_(pc.less(values, 0), pc.greater_equal(values, self.counts[role.parent])),
-                False,
+            self._record_links(
+                role.name,
+                self._dense_foreign_codes(block.column(role.columns[0]), role.parent),
+                start,
+                observed,
             )
-            if bool(pc.any(invalid).as_py()):
-                raise SchemaError(f"{role.parent}.key: reference to a missing source row")
-            self._record_links(role.name, values.to_pylist(), start, observed)
-        self._record_clocks(table.name, start, available, event)
+
+    def _dense_foreign_codes(self, values: pa.Array, parent: str) -> list[int | None]:
+        try:
+            values = pc.cast(values, pa.int64())
+        except pa.ArrowInvalid as error:
+            raise SchemaError(f"{parent}.key: reference to a missing source row") from error
+        invalid = pc.fill_null(
+            pc.or_(pc.less(values, 0), pc.greater_equal(values, self.counts[parent])), False
+        )
+        if bool(pc.any(invalid).as_py()):
+            raise SchemaError(f"{parent}.key: reference to a missing source row")
+        return values.to_pylist()
 
     def _foreign_codes(
         self, block: pa.RecordBatch, parent: str, columns: tuple[str, ...]
     ) -> list[int | None]:
+        if parent in self._row_identity_tables and len(columns) == 1:
+            values = block.column(columns[0])
+            if pa.types.is_integer(values.type):
+                return self._dense_foreign_codes(values, parent)
         encoded, _ordered = key_columns(block, columns, f"{parent}.key", _key, nullable=True)
         codes: list[int | None] = [None] * block.num_rows
         if encoded.null_count == len(encoded):
@@ -746,13 +764,6 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                 else projected.column(AVAILABLE_US).to_pylist()
                             )
                             self._record_links(role.name, codes, count, observed)
-                    if not table.immutable and not recorded:
-                        self._record_clocks(
-                            table.name,
-                            count,
-                            projected.column(AVAILABLE_US),
-                            projected.column(EVENT_US),
-                        )
                     if writer is None:
                         writer = pq.ParquetWriter(path, projected.schema)
                     writer.write_table(projected)

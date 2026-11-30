@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Insert validated observation/event clocks with source identities, eliminating
+  later per-row clock updates. Reuse Arrow FK bounds checks for verified dense
+  parents during hybrid/sequence normalization while retaining non-dense and
+  composite mappings and the existing history projection semantics.
+
 - Compute exact typed-key ranks for verified dense int64 row keys in bounded
   batches without a SQLite rank sort. Combine direct clock/rank/FK validation
   with registry population; retain snapshot checks, original feature files,

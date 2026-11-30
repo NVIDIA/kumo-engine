@@ -323,7 +323,8 @@ def test_direct_registry_reads_only_clocks_and_fks(tmp_path, relationship_clock)
     # Features are still validated in a separate projected scan.
     registry_reads = [columns for columns in reads if "account_id" in columns]
     assert len(registry_reads) == 2
-    assert len([columns for columns in reads if "at" in columns]) == 2
+    # Clocks are inserted alongside the keys before metadata/FK validation.
+    assert len([columns for columns in reads if "at" in columns]) == 4
     expected = {"at", "account_id", "clock_us", "key_order"}
     assert all(columns <= expected | {"fk_known_at"} for columns in registry_reads)
     if relationship_clock:

@@ -3,6 +3,7 @@
 
 """Bulk identities, direct bindings and lazy numeric observations retain contracts."""
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import patch
@@ -13,13 +14,126 @@ import pytest
 
 from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.relational import RelationalForeignKey, RelationalTable
-from tfm.contracts.table_source import TableSource
+from tfm.contracts.table_source import GraphTableMetadata, TableSource
 from tfm.data._native_keys import dense_integer_order, key_columns
 from tfm.data.native_source import KEY_ORDER, ROW_ID, NativeSourceFiles, _key
 from tfm.data.native_validation import require_training_amount
 from tfm.data.relational import key_token
 
 START = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("clock_kind", ["timestamp", "date"])
+@pytest.mark.parametrize("graph_only", [False, True])
+@pytest.mark.parametrize("block_size", [1, 3])
+def test_identity_inserts_include_exact_clocks_without_later_updates(
+    tmp_path, clock_kind, graph_only, block_size
+):
+    source = source_files(tmp_path, amount=(2.0, 3.0, 4.0, 5.0))
+    table = pq.read_table(source.files["events"])
+    events = [START + timedelta(days=i) for i in range(4)]
+    known = events if graph_only else [value + timedelta(days=1) for value in events]
+    dtype = pa.date32() if clock_kind == "date" else pa.timestamp("us", tz="UTC")
+    table = table.set_column(table.schema.get_field_index("at"), "at", pa.array(events, type=dtype))
+    table = table.append_column("known", pa.array(known, type=dtype))
+    micros = [int(value.timestamp()) * 1_000_000 for value in known]
+    if graph_only:
+        table = table.append_column("observed_us", pa.array(micros, type=pa.int64()))
+        table = table.append_column("rank", dense_integer_order(0, 4, 4))
+    pq.write_table(table, source.files["events"])
+    source = replace(
+        source,
+        tables=(source.tables[0], replace(source.tables[1], available_at="known")),
+        graph_metadata={"events": GraphTableMetadata("observed_us", "rank")} if graph_only else {},
+    )
+    expected = [(i, micros[i], int(events[i].timestamp()) * 1_000_000) for i in range(4)]
+
+    class CheckedSource(NativeSourceFiles):
+        def _write_sources(self):
+            assert (
+                list(
+                    self.connection.execute(
+                        "SELECT code,available_us,event_us FROM identities WHERE table_name='events' ORDER BY code"
+                    )
+                )
+                == expected
+            )
+            assert list(
+                self.connection.execute(
+                    "SELECT available_us,event_us FROM identities WHERE table_name='roots' ORDER BY code"
+                )
+            ) == [(None, None), (None, None)]
+            self.connection.set_authorizer(
+                lambda action, table, *_: (
+                    sqlite3.SQLITE_DENY
+                    if action == sqlite3.SQLITE_UPDATE and table == "identities"
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            return super()._write_sources()
+
+    with CheckedSource(
+        source, tmp_path / "work", graph_only=graph_only, block_size=block_size
+    ) as prepared:
+        assert (
+            list(
+                prepared.connection.execute(
+                    "SELECT code,available_us,event_us FROM identities WHERE table_name='events' ORDER BY code"
+                )
+            )
+            == expected
+        )
+
+
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.int32(), pa.int64(), pa.uint32(), pa.uint64()])
+def test_normalized_dense_fks_bypass_sql_staging_with_nullable_bounds(tmp_path, dtype):
+    source = source_files(tmp_path)
+    table = pq.read_table(source.files["events"])
+    values = [0, None, 1, 0]
+    table = table.set_column(
+        table.schema.get_field_index("owner"), "owner", pa.array(values, type=dtype)
+    )
+    pq.write_table(table, source.files["events"])
+
+    class CheckedSource(NativeSourceFiles):
+        def _write_sources(self):
+            self.connection.set_authorizer(
+                lambda action, table, *_: (
+                    sqlite3.SQLITE_DENY
+                    if table == "source_fk_batch"
+                    and action in {sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE}
+                    else sqlite3.SQLITE_OK
+                )
+            )
+            return super()._write_sources()
+
+    with CheckedSource(source, tmp_path / "work", graph_only=False, block_size=3) as prepared:
+        assert pq.read_table(prepared.source.files["events"])["__tfm_fk_0"].to_pylist() == values
+        assert list(
+            prepared.connection.execute("SELECT parent,degree FROM fanouts ORDER BY parent")
+        ) == [(0, 2), (1, 1)]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([-1, 0, 1, None]),
+        pa.array([0, 2, 1, None]),
+        pa.array([0, 2**64 - 1, 1, None], type=pa.uint64()),
+        pa.array([0.0, 1.0, 0.0, None]),
+        pa.array([False, True, False, None]),
+        pa.array(["0", "1", "0", None]),
+    ],
+)
+def test_normalized_dense_fks_reject_invalid_or_differently_typed_references(tmp_path, values):
+    source = source_files(tmp_path)
+    table = pq.read_table(source.files["events"])
+    pq.write_table(
+        table.set_column(table.schema.get_field_index("owner"), "owner", values),
+        source.files["events"],
+    )
+    with pytest.raises(SchemaError, match="missing source row"):
+        NativeSourceFiles(source, tmp_path / "work", graph_only=False)
 
 
 @pytest.mark.parametrize("count", [0, 1, 2, 10, 11, 20, 100, 101, 1000, 1001, 10000, 10001])
