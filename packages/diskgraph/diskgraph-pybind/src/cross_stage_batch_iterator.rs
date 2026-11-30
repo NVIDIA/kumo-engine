@@ -27,7 +27,7 @@ impl StageStream {
     ) -> PyResult<Option<(u64, u64)>> {
         let pool = &mut self.pools[index];
         if pool.is_empty() {
-            let Some(batch) = stage.inner.next_batch().map_err(map_runtime_err)? else {
+            let Some(batch) = stage.inner.next_sampling_batch().map_err(map_runtime_err)? else {
                 return Ok(None);
             };
             let planner = stage
@@ -36,9 +36,7 @@ impl StageStream {
                 .ok_or_else(|| length_error("missing stage planner"))?;
             planner.measure(
                 &batch,
-                stage
-                    .history
-                    .as_ref()
+                stage.inner.history()
                     .ok_or_else(|| length_error("missing history"))?,
             )?;
             if self.shuffle {
@@ -214,7 +212,7 @@ impl CrossStageBatchIterator {
             if !first.inner.can_combine_anchor_stage(&stage.inner)
                 || planning.contract != planner.contract
                 || planner.consumed != 0
-                || stage.history.is_none()
+                || stage.inner.history().is_none()
             {
                 return Err(length_error("cross-stage batching requires fresh iterators with the same anchor index and length contract"));
             }
@@ -293,7 +291,7 @@ impl CrossStageBatchIterator {
             .collect::<Result<Vec<_>, _>>()?;
         let mut stages: Vec<_> = guards.iter_mut().map(|guard| &mut **guard).collect();
         let plan = &mut self.plan;
-        let Some((mut batch, key)) = py.detach(|| {
+        let Some((batch, key)) = py.detach(|| {
             let Some(anchors) = plan.next(&mut stages)? else {
                 return Ok::<_, PyErr>(None);
             };
@@ -311,15 +309,7 @@ impl CrossStageBatchIterator {
         else {
             return Ok(None);
         };
-        let rows = batch
-            .raw_features
-            .remove(&key)
-            .ok_or_else(|| length_error("missing anchor rows"))?;
         let output = stages[0].batch_to_python(py, batch)?;
-        output.bind(py).set_item(
-            "anchor_record_batches",
-            py_record_batch_list(py, &rows.batches)?,
-        )?;
-        Ok(Some(output))
+        Ok(Some((output, key).into_pyobject(py)?.into_any().unbind()))
     }
 }
