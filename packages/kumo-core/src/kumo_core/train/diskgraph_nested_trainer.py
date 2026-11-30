@@ -48,7 +48,7 @@ from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
     TTNG_RHS_PRIMARY_KEY_INDEX_NAME,
 )
-from kumo_core.train.output import ArrowPredOutput, EvalFrames
+from kumo_core.train.output import ArrowPredOutput, EvalFrames, PredOutput
 from kumo_core.train.trainer import (
     _MAX_EVAL_TOP_K,
     Trainer,
@@ -1392,13 +1392,17 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
-    ) -> Any:
+    ) -> PredOutput | ArrowPredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
         Serves the model over the ``predict`` stage via the wheel iterator and
         writes to ``output_dir``. Mirrors the node-pred branch of
         ``Trainer.predict_v2`` but sources metadata from the bundle / ``self.task``
         and keys output on ``pkey`` (no ``arange``).
+
+        Returns:
+            The final batch in its native output representation. Arrow output
+            remains Arrow; legacy formatters return a pandas-backed PredOutput.
         """
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
@@ -1425,10 +1429,7 @@ class DiskgraphNestedTrainer(Trainer):
 
         # yapf: enable
         from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
-        from kumo_core.train.output import (
-            PredOutput,
-            StreamingPredOutputWriter,
-        )
+        from kumo_core.train.output import StreamingPredOutputWriter
         from kumo_core.train.trainer import temporary_callbacks
 
         DiskgraphNestedTrainer.set_runtime_worker_shard(
@@ -1794,9 +1795,6 @@ class DiskgraphNestedTrainer(Trainer):
             raise RuntimeError('[TT-NG] predict produced no batches')
         logger.info('[TT-NG] saved batch prediction output to %s', output_dir)
         assert writer.last_output is not None
-        if isinstance(writer.last_output, ArrowPredOutput):
-            return PredOutput(writer.last_output.table.to_pandas(
-                types_mapper=pd.ArrowDtype))
         return writer.last_output
 
     def _predict_lp(
@@ -1821,7 +1819,7 @@ class DiskgraphNestedTrainer(Trainer):
         | None = None,
         task_manifest: DiskgraphTaskManifest | None = None,
         prediction_counts: Counts | None = None,
-    ) -> Any:
+    ) -> ArrowPredOutput:
         """TT-NG batch prediction for link prediction (all 4 model families).
 
         Ranks RHS candidates per anchor (``predict_step`` -> ``pkey`` / ``target``
@@ -1831,6 +1829,10 @@ class DiskgraphNestedTrainer(Trainer):
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
         RHS catalog for two-tower/shallow-RHS).
+
+        Returns:
+            The final prediction batch and its optional LHS embeddings as Arrow.
+            Complete prediction and embedding streams are saved to output_dir.
         """
         import math
 
@@ -1843,10 +1845,7 @@ class DiskgraphNestedTrainer(Trainer):
             count_recommendations,
             count_top_scores,
         )
-        from kumo_core.train.output import (
-            PredOutput,
-            StreamingPredOutputWriter,
-        )
+        from kumo_core.train.output import StreamingPredOutputWriter
         from kumo_core.train.trainer import temporary_callbacks
 
         emit_embeddings = bool(return_embeddings)
@@ -2061,7 +2060,7 @@ class DiskgraphNestedTrainer(Trainer):
                 self.flush_every_batches = flush_every_batches
                 self.batch_count = 0
                 self.saved_output_count = 0
-                self.last_output: PredOutput | ArrowPredOutput | None = None
+                self.last_output: ArrowPredOutput | None = None
                 self.rhs_emb: torch.Tensor | None = None
                 self.rhs_node_ids: np.ndarray | None = None
                 self.stream: StreamingPredOutputWriter | None = None
@@ -2200,8 +2199,6 @@ class DiskgraphNestedTrainer(Trainer):
         logger.info('[TT-NG LP] saved batch prediction output to %s',
                     output_dir)
         assert writer.last_output is not None
-        if isinstance(writer.last_output, ArrowPredOutput):
-            return writer.last_output.to_pandas()
         return writer.last_output
 
     def _validate_mask(self, stage: Any) -> bool:

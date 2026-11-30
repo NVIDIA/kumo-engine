@@ -2862,9 +2862,13 @@ def test_predict_streams_multiple_batches_into_single_partition(
     output = pq.read_table(tmp_path / 'out' / 'predictions.parquet')
     expected = keys.to_pylist() if isinstance(keys, pa.Array) else keys
     assert output.column('CUSTOMER_ID').to_pylist() == expected
-    assert result.df['CUSTOMER_ID'].iloc[0] == expected[-1]
+    assert result is trainer.writer.last_output
     if isinstance(keys, pa.Array):
-        assert isinstance(trainer.writer.last_output, dg_nested_mod.ArrowPredOutput)
+        assert isinstance(result, dg_nested_mod.ArrowPredOutput)
+        assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
+        assert result.table.schema.field('CUSTOMER_ID').type == keys.type
+    else:
+        assert result.df['CUSTOMER_ID'].iloc[0] == expected[-1]
     assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
     if counts is not None:
         assert counts.arrays['predicted_positive'] == 3
@@ -3094,18 +3098,21 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
 
     # Predictions still written:
     assert (tmp_path / "out" / "predictions.parquet").exists()
-    assert list(out.df["CLASS"]) == ["item_a", "item_b", "item_c", "item_a"]
-    # Embeddings written + passed to PredOutput:
+    assert isinstance(out, dg_nested_mod.ArrowPredOutput)
+    assert out.table.column("CLASS").to_pylist() == [
+        "item_a", "item_b", "item_c", "item_a"
+    ]
+    # Embeddings written and returned as Arrow:
     assert model._got is False
     assert out.embedding is not None
     assert (tmp_path / "out" / "embeddings.parquet").exists()
-    assert list(out.embedding.columns[:2]) == ["ID", "TYPE"]
+    assert out.embedding.column_names[:2] == ["ID", "TYPE"]
     assert shutdown_events == [
         ('defer-enter', 'predict'),
         ('shutdown', 'predict', True),
         ('defer-exit', 'predict'),
     ]
-    assert "EMBEDDING" in out.embedding.columns
+    assert "EMBEDDING" in out.embedding.column_names
     # The returned value is the final bounded model batch; the persisted stream
     # contains all LHS anchors followed by the partition's RHS catalog.
     embedding_df = pd.read_parquet(tmp_path / "out" / "embeddings.parquet")
@@ -3114,7 +3121,7 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
     ]
     assert list(
         embedding_df["TYPE"]) == ["users", "users", "items", "items", "items"]
-    assert len(out.embedding["EMBEDDING"].iloc[0]) == 2
+    assert len(out.embedding.column("EMBEDDING")[0].as_py()) == 2
 
 
 @pytest.mark.parametrize('top_k', [None, 0, 5])
@@ -3160,9 +3167,9 @@ def test_predict_lp_embeddings_only_never_enters_mips(tmp_path, top_k,
         top_k=top_k,
     )
 
-    assert out.df.empty
+    assert out.table.num_rows == 0
     assert out.embedding is not None
-    assert list(out.embedding.columns) == ['ID', 'TYPE', 'EMBEDDING']
+    assert out.embedding.column_names == ['ID', 'TYPE', 'EMBEDDING']
     assert not (tmp_path / 'out' / 'predictions.parquet').exists()
     embedding_df = pd.read_parquet(tmp_path / 'out' / 'embeddings.parquet')
     assert list(embedding_df.columns) == ['ID', 'TYPE', 'EMBEDDING']
@@ -3676,7 +3683,7 @@ def test_predict_lp_chunks_lhs_and_rhs_embeddings_by_output_partition(
     assert list(pd.read_parquet(part_1)["ID"].astype(str)) == [
         "12", "item_d", "item_e"
     ]
-    assert list(out.embedding["ID"].astype(str)) == ["12"]
+    assert out.embedding.column("ID").to_pylist() == ["12"]
 
 
 def test_predict_lp_rejects_embeddings_when_family_has_no_embedding_hook(
@@ -3869,7 +3876,10 @@ def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
         task=task,
     )
 
-    assert (out.df["created_at"] == pd.Timestamp("2014-07-23 00:00:00")).all()
+    assert isinstance(out, dg_nested_mod.ArrowPredOutput)
+    assert out.table.column("created_at").to_pylist() == [
+        pd.Timestamp("2014-07-23 00:00:00")
+    ] * 4
 
 
 class _MetricListTrainer:
