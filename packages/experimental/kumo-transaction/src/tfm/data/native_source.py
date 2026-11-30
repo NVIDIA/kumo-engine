@@ -310,12 +310,24 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         self.connection.execute(
             "CREATE TABLE canonical_ranks (table_name TEXT,code INTEGER,rank INTEGER,PRIMARY KEY(table_name,code))"
         )
-        for table in self.original.tables:
-            if table.role != "labels" and table.name not in self._row_identity_tables:
-                self.connection.execute(
-                    "INSERT INTO canonical_ranks SELECT table_name,code,ROW_NUMBER() OVER (ORDER BY canonical_key)-1 FROM identities WHERE table_name=?",
-                    (table.name,),
-                )
+        rank_tables = tuple(
+            table.name
+            for table in self.original.tables
+            if table.role != "labels" and table.name not in self._row_identity_tables
+        )
+        if rank_tables:
+            # Keep the original grouped sort for non-dense inputs. Filter whole
+            # table partitions only when some verified dense tables can skip it.
+            predicate = (
+                " WHERE table_name IN (" + ",".join("?" for _ in rank_tables) + ")"
+                if self._row_identity_tables
+                else ""
+            )
+            self.connection.execute(
+                "INSERT INTO canonical_ranks SELECT table_name,code,ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY canonical_key)-1 FROM identities"
+                + predicate,
+                rank_tables if predicate else (),
+            )
         self.connection.commit()
 
     def _key_order(self, name: str, start: int, stop: int) -> pa.Array:
