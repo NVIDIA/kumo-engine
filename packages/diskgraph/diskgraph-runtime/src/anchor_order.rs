@@ -42,9 +42,12 @@ impl MappedAnchorOrder {
             ));
         }
         let record = &mut self.mapping.as_chunks_mut::<RECORD_BYTES>().0[self.len];
-        for (field, value) in record
-            .chunks_exact_mut(8)
-            .zip([key, ordinal, stage as u64, id])
+        for (field, value) in
+            record
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip([key, ordinal, stage as u64, id])
         {
             field.copy_from_slice(&value.to_be_bytes());
         }
