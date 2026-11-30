@@ -26,7 +26,7 @@ This skill provides reference docs for translating a validated, structured ML re
 
 ## Provenance of every claim
 
-**The legacy Kumo documentation (it predates Kumo Engine) is out of date for this version of the local SDK
+**The legacy Kumo documentation (any Kumo documentation other than the two Kumo Engine pages under *User documentation* below) is out of date for this version of the local SDK
 and is not a source here.** Do not cite it, link to it, fetch it, or reconcile against it. If a
 claim in these files has no `Source:` line, treat it as unverified and say so rather than filling
 the gap from other docs or from memory. For generated code and SDK facts, these files and the
