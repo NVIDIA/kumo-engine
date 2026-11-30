@@ -5,13 +5,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.distributed import (
+    ComputeClusterConfig,
+    ComputeWorker,
+    WorkerPool,
+)
+from kumo_core.distributed.replication import ReplicationWorker, Replicator
+from kumo_core.io.artifact import ArtifactFile
+from kumo_core.sources.transfer import discard_destination
+from kumoapi.model_plan import TrainingTableGenerationPlan
+from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
+from pyarrow.fs import FileSystem
+
 from kumo.engine._artifact_io import find_reference
-from kumo.engine._artifacts import Artifact, SnapshotArtifact, TrainingTableArtifact
+from kumo.engine._artifacts import (
+    Artifact,
+    SnapshotArtifact,
+    TrainingTableArtifact,
+)
 from kumo.engine._manifest import write_manifest
 from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import scoped_scratch_dir
@@ -22,14 +41,6 @@ from kumo.engine.trainer.output_config import (
     SnapshotOutputConfig,
     TrainingTableOutputConfig,
 )
-from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.distributed import ComputeClusterConfig, ComputeWorker, WorkerPool
-from kumo_core.distributed.replication import ReplicationWorker, Replicator
-from kumo_core.io.artifact import ArtifactFile
-from kumo_core.sources.transfer import discard_destination
-from kumoapi.model_plan import TrainingTableGenerationPlan
-from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
-from pyarrow.fs import FileSystem
 
 
 @dataclass(frozen=True)
@@ -79,14 +90,56 @@ def _replica_filesystem(store: ArtifactStore, name: str) -> FileSystem:
     return store.filesystem(name)[0]
 
 
-class _ArtifactWorker(ReplicationWorker):
+class _ArtifactWorker:
     def __init__(self, root: str) -> None:
-        super().__init__(root)
+        self._replication = ReplicationWorker(root)
         from kumo.settings import configure
 
         configure(scratch_dir=self.root)
         self._snapshots: dict[str, GraphSnapshot] = {}
         self._tables: dict[str, TrainingTable] = {}
+
+    @property
+    def root(self) -> Path:
+        """Return the persistent node-local artifact root."""
+        return self._replication.root
+
+    @property
+    def node_id(self) -> str:
+        """Return the Ray node containing this artifact producer."""
+        return self._replication.node_id
+
+    def begin(self, publication: str, filesystem: Callable[[str], FileSystem]) -> None:
+        """Open a receiver publication using worker-local authentication.
+
+        Args:
+            publication: Unique transfer identity.
+            filesystem: Serializable authenticated filesystem resolver.
+        Raises:
+            ValueError: If the publication is invalid or already open.
+        """
+        self._replication.begin(publication, filesystem)
+
+    def receive(self, publication: str, directory: str, entry: ArtifactFile) -> None:
+        """Delegate one upload notification to the composed receiver.
+
+        Args:
+            publication: Open transfer identity.
+            directory: Remote directory containing the uploaded file.
+            entry: Expected relative file name, size, and checksum.
+        Raises:
+            ValueError: If the file is unsafe or already scheduled.
+            KeyError: If the publication is not open.
+        """
+        self._replication.receive(publication, directory, entry)
+
+    def abort(self, publication: str) -> None:
+        """Drain an unfinished publication without changing installed artifacts.
+
+        Args:
+            publication: Transfer to cancel; closed transfers are ignored.
+        """
+        self._replication.abort(publication)
 
     def complete(
         self,
@@ -106,11 +159,14 @@ class _ArtifactWorker(ReplicationWorker):
             ValueError: If completion metadata or the inventory is inconsistent.
             OSError: If download or local installation fails.
         """
-        from kumo.engine._artifact_io import restore_snapshot, restore_training_table
+        from kumo.engine._artifact_io import (
+            restore_snapshot,
+            restore_training_table,
+        )
 
         if not isinstance(completion, _CompletedArtifact):
             raise TypeError("Invalid replica completion metadata")
-        prefetched = self.seal(publication, files)
+        prefetched = self._replication.seal(publication, files)
         artifact, store = completion.artifact, completion.store
         if not files:
             return self.ensure(store, artifact)
@@ -264,7 +320,9 @@ class _ArtifactWorker(ReplicationWorker):
             )
             if existing is not None:
                 return existing
-            table = predictive_query.generate_training_table(local, plan)
+            table = predictive_query.generate_training_table(
+                local, plan, mlops=MLOps(store, store=False)
+            )
             with Replicator(
                 peers or [], partial(_replica_filesystem, store)
             ) as transfer:

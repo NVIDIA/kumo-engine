@@ -9,15 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pyarrow as pa
 import pytest
+from kumo_core.distributed import ComputeWorker
+from pyarrow import parquet
+
+import kumo.engine as kumo
 from kumo.engine._artifact_io import find_reference
 from kumo.engine._artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo.engine.cluster import _ArtifactWorker
-from kumo_core.distributed import ComputeWorker
-from pyarrow import parquet
 
 
 @pytest.fixture
@@ -67,8 +68,9 @@ def test_mlops_and_cluster_share_one_storage_object(tmp_path: Path) -> None:
 
 def test_source_versions_are_stable_only_within_their_evidence() -> None:
     """Known versions reuse builds; unknown versions invalidate each new staging."""
-    from kumo.engine.graph import _SnapshotSources
     from kumo_core.sources.identity import SourceVersion
+
+    from kumo.engine.graph import _SnapshotSources
 
     known = _SnapshotSources({"users": SourceVersion("v1", "exact")}, {}, {})
     assert known.data_version("seconds") == replace(known).data_version("seconds")
@@ -115,7 +117,11 @@ def test_shared_store_preserves_training_weights_and_local_object_api(
 ) -> None:
     """Local publishers and restorers share the portable split and weight format."""
     from kumo_core.training.custom_table import contract
-    from kumo_core.training.export import export_train_table, read_spec, stage_parts
+    from kumo_core.training.export import (
+        export_train_table,
+        read_spec,
+        stage_parts,
+    )
     from kumoapi.train import TrainingTableSpec
 
     store = kumo.ArtifactStore(str(tmp_path / "shared"))
@@ -196,10 +202,11 @@ def test_cluster_table_uploads_are_parallel_and_bounded(
     from contextvars import ContextVar
     from threading import Barrier, Lock
 
-    from kumo.engine.pquery.training_table import _move_each
     from kumo_core.io import artifact
     from kumo_core.io.artifact import ArtifactFile
     from pyarrow.fs import FileSystem, LocalFileSystem
+
+    from kumo.engine.pquery.training_table import _move_each
 
     sources, destination = tmp_path / "source", tmp_path / "destination"
     sources.mkdir()
@@ -216,7 +223,9 @@ def test_cluster_table_uploads_are_parallel_and_bounded(
     together, lock = Barrier(2), Lock()
     active = peak = 0
 
-    def upload(filesystem: FileSystem, source: Path, target: str) -> ArtifactFile:
+    def upload(
+        filesystem: FileSystem, source: Path, target: str, *, checksum: bool = True
+    ) -> ArtifactFile:
         nonlocal active, peak
         assert context.get() == "caller"
         with lock:
@@ -224,13 +233,13 @@ def test_cluster_table_uploads_are_parallel_and_bounded(
             peak = max(peak, active)
         together.wait(timeout=10)
         try:
-            return original(filesystem, source, target)
+            return original(filesystem, source, target, checksum=checksum)
         finally:
             with lock:
                 active -= 1
 
     monkeypatch.setattr(artifact, "upload_file", upload)
-    notifications = []
+    notifications: list[ArtifactFile] = []
     try:
         _move_each(
             LocalFileSystem(),
@@ -547,3 +556,67 @@ def test_real_ray_artifact_replication(
     finally:
         cluster.close()
         ray.shutdown()
+
+
+def test_artifact_worker_composes_receiver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Producer RPCs delegate to a receiver without inheriting its implementation."""
+    from kumo_core.distributed.replication import ReplicationWorker
+    from kumo_core.io.artifact import ArtifactFile
+
+    worker = _worker(tmp_path / "worker", monkeypatch)
+    assert not isinstance(worker, ReplicationWorker)
+    assert isinstance(worker._replication, ReplicationWorker)
+    receiver = worker._replication
+    for method in ("begin", "receive", "abort"):
+        monkeypatch.setattr(receiver, method, Mock())
+    filesystem = Mock()
+    entry = ArtifactFile("data", 4, "digest")
+
+    worker.begin("publication", filesystem)
+    worker.receive("publication", "remote", entry)
+    worker.abort("publication")
+
+    receiver.begin.assert_called_once_with("publication", filesystem)
+    receiver.receive.assert_called_once_with("publication", "remote", entry)
+    receiver.abort.assert_called_once_with("publication")
+    assert worker.identity() == (receiver.node_id, str(receiver.root))
+
+
+def test_matching_mlops_does_not_duplicate_cluster_publication(
+    tmp_path: Path, artifact_graph: kumo.Graph, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ambient MLOps context cannot publish a second copy during worker generation."""
+    from kumo.engine import _snapshot_io
+
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    producer = _worker(tmp_path / "producer", monkeypatch)
+    upload = Mock(wraps=_snapshot_io.upload_files)
+    monkeypatch.setattr(_snapshot_io, "upload_files", upload)
+    monkeypatch.setattr(
+        _snapshot_io,
+        "store",
+        Mock(side_effect=AssertionError("Duplicate snapshot store")),
+    )
+    monkeypatch.setattr(
+        kumo.TrainingTable,
+        "_store",
+        Mock(side_effect=AssertionError("Duplicate training-table store")),
+    )
+    with kumo.mlops(kumo.MLOps(store)):
+        snapshot = producer.snapshot(store, artifact_graph, ("seconds", True))
+        table = producer.generate_training_table(
+            store, snapshot, "PREDICT users.target FOR EACH users.id", None
+        )
+        assert producer.snapshot(store, artifact_graph, ("seconds", True)) == snapshot
+        assert (
+            producer.generate_training_table(
+                store, snapshot, "PREDICT users.target FOR EACH users.id", None
+            )
+            == table
+        )
+
+    upload.assert_called_once()
+    assert len(list((tmp_path / "shared/snapshots").rglob("kumo_snapshot.json"))) == 1
+    assert len(list((tmp_path / "shared/training_tables").rglob("_SUCCESS"))) == 1

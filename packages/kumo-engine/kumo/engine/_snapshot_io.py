@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.io.artifact import ArtifactFile
+from kumo_core.io.artifact import ArtifactFile, upload_files
 from kumo_core.io.transfer import TransferWork
 from kumo_core.io.transfer import check_cancelled as _stopped
 from pyarrow.fs import FileSystem
@@ -169,6 +169,7 @@ def export(
         Exception: Propagates notification failures without retrying completed uploads.
     """
     from diskgraph import snapshot_range_checksums
+
     from kumo.engine._provenance import environment
     source = Path(snapshot.index_path)
     graph_key, data_version = snapshot._graph_key, snapshot._data_version
@@ -185,37 +186,17 @@ def export(
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
 
-    def upload(client: FileSystem, name: str,
-               stop: threading.Event) -> ArtifactFile | None:
-        size = sizes[name]
-        digest = hashlib.sha256() if on_file_uploaded is not None else None
-        with open(source / name, 'rb', buffering=0) as reader, _open_output(
-                client, f'{base}/index/{name}', size) as writer:
-            for offset in range(0, size, _CHUNK):
-                _stopped(stop)
-                chunk = reader.read(min(_CHUNK, size - offset))
-                if len(chunk) != min(_CHUNK, size - offset):
-                    raise OSError(f'{source / name} changed while it was '
-                                  'exported')
-                writer.write(chunk)
-                if digest is not None:
-                    digest.update(chunk)
-        return (None if digest is None else
-                ArtifactFile(f'index/{name}', size, digest.hexdigest()))
+    def uploaded(entry: ArtifactFile) -> None:
+        assert on_file_uploaded is not None
+        on_file_uploaded(base, ArtifactFile(f'index/{entry.name}',
+                                           entry.size, entry.sha256))
 
-    def uploaded(entry: ArtifactFile | None) -> None:
-        if on_file_uploaded is not None and entry is not None:
-            on_file_uploaded(base, entry)
-
-    names = sorted(sizes, key=lambda name: -sizes[name])
-    work = upload if on_file_uploaded is None else TransferWork(upload, uploaded)
     with ThreadPoolExecutor(1) as pool:
         checksums = pool.submit(snapshot_range_checksums, str(source),
                                 _RANGE_BYTES)
-        _transfer(connector, location, names,
-                  [sizes[name] for name in names],
-                  work,
-                  'export')
+        upload_files(lambda: _location(connector, location)[0], source,
+                     f'{base}/index', sizes,
+                     on_uploaded=None if on_file_uploaded is None else uploaded)
         crc32 = checksums.result()
     _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
     _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)

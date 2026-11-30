@@ -92,9 +92,12 @@ Authentication is resolved in each worker, with identities restored when
 connectors cross processes; no live filesystem client is shipped by the store.
 
 The cluster's configured `artifact_root` is authoritative for remote operations.
-Per-call `mlops=` arguments are rejected to keep the destination unambiguous.
-An active MLOps block may use the same root; a conflicting root is rejected before remote work. The
-same check runs when configuring a cluster inside an existing MLOps block.
+Per-call `mlops=` settings and active MLOps blocks may use the same root; a
+conflicting root is rejected before remote work. The same check runs when
+configuring a cluster inside an existing MLOps block. Cluster preparation owns
+publication, so matching MLOps settings do not trigger a second snapshot or table
+upload. Worker table generation disables automatic MLOps storage before the
+explicit cluster publication.
 Reuse one `ArtifactRoot` configuration for both, as above, so connector/account
 and path configuration agree. Creating an unused MLOps settings object does not
 change the cluster's storage.
@@ -110,6 +113,11 @@ relative path, byte size, and SHA-256 to every peer. Receiver RPCs queue work in
 bounded download pools and return without waiting for disk I/O. Receivers start
 while subsequent snapshot or training-table files are still uploading.
 
+Snapshot export uses the shared inventory uploader, with per-file notifications
+for cluster replication and no callbacks or per-file SHA-256 hashing for ordinary MLOps.
+Both paths retain the same retry, cancellation, and progress handling. Callback
+failures are outside upload retries.
+
 Snapshot files upload in parallel. Cluster table publication also uses bounded
 parallel uploads, keeping at most one extra produced part beyond the upload
 pool's capacity. Upload capacity follows the existing CPU/memory copy budget,
@@ -121,7 +129,11 @@ After upload, durable metadata commits independently of peer readiness. The
 producer then seals the complete download inventory, and receivers install the
 verified prefetched files through the existing native loader. Snapshot files
 move into native staging without a second bulk download or a second graph-sized
-disk allocation. Table parts likewise move into their local cache before native
+disk allocation. Native verification requires `_SUCCESS`, so it runs in a private
+`.loading` directory before an atomic directory rename exposes the import. A
+success marker alone is insufficient: the loader also checks file integrity and
+export identity. The rename moves directory entries without copying file bytes
+or rewriting embedded paths. Table parts likewise move into their local cache before native
 normalization. A failed receiver can recover from the committed publication;
 failed producers abort and drain uncommitted receiver work.
 
@@ -133,7 +145,10 @@ transport. Normal SDK code uses the handles above and passes them directly to
 
 Graph references distinguish logical source identity from the native physical
 build ID. Source staging resolves the data version once; unknown source
-versions invalidate each new staging operation. Workers load the published
+versions invalidate each new staging operation. An unknown version means the
+connector cannot prove whether the source changed, rather than that its rows
+cannot be read. It remains usable without cross-operation cache reuse; its fresh
+identity token stays stable for the lookup and ingest of that one operation. Workers load the published
 physical build, including when they already cached another build with the same
 logical identity. Training-table references bind to that physical build and its
 source-recording policy.

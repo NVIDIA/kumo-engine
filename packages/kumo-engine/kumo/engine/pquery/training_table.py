@@ -15,6 +15,15 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile
+from kumo_core.model_plan import TrainingTableGenerationPlan
+from kumo_core.training.table import TrainTableRequest
+from kumoapi.model_plan import \
+    TrainingTableGenerationPlan as PublicGenerationPlan
+from kumoapi.train import TrainingTableSpec
+from pydantic import ConfigDict
+
 from kumo.engine import _provenance as provenance
 from kumo.engine._artifacts import TrainingTableArtifact
 from kumo.engine._manifest import (
@@ -31,13 +40,6 @@ from kumo.engine._prep_cost import Start, build_cost, directory_bytes, start
 from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.storage import ArtifactStore
-from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.io.artifact import ArtifactFile
-from kumo_core.model_plan import TrainingTableGenerationPlan
-from kumo_core.training.table import TrainTableRequest
-from kumoapi.model_plan import TrainingTableGenerationPlan as PublicGenerationPlan
-from kumoapi.train import TrainingTableSpec
-from pydantic import ConfigDict
 
 if TYPE_CHECKING:
     from kumo.engine.pquery.predictive_query import PredictiveQuery
@@ -215,12 +217,13 @@ class TrainingTable:
             return get_compute_cluster()._export(self, output_config)
         import tempfile
 
-        from kumo.engine._scratch import get_scratch_dir
         from kumo_core.training.export import (
             export_train_table,
             identity,
             read_spec,
         )
+
+        from kumo.engine._scratch import get_scratch_dir
 
         connector = output_config.connector
         write_files = getattr(connector.sink_backend, "write_files", None)
@@ -238,8 +241,9 @@ class TrainingTable:
                                                        output_config))
 
     def _export_sidecars(self, connector, output_config) -> Dict[str, Any]:
-        from kumo.engine.connector import is_file_destination
         from kumo_core.sources import layout
+
+        from kumo.engine.connector import is_file_destination
 
         name = output_config.table_name
         if (not is_file_destination(connector, name)
@@ -271,10 +275,11 @@ class TrainingTable:
         """
         import shutil
 
+        from kumo_core.sources.object_store import _source_version
+
         from kumo.engine._mlops import MLOps, on_root
         from kumo.engine.connector import FileConnector
         from kumo.engine.trainer.trainer import _fetch_dir, fetch_parquet
-        from kumo_core.sources.object_store import _source_version
 
         location = (connector.root.uri(path.lstrip('/'))
                     if isinstance(connector, MLOps) else path)
@@ -303,8 +308,9 @@ class TrainingTable:
             shutil.rmtree(local, ignore_errors=True)
 
     def _store(self, settings: Any) -> None:
-        from kumo.engine.connector import file_store
         from pyarrow.fs import FileType
+
+        from kumo.engine.connector import file_store
 
         path = settings.root.location(f'training_tables/{self.id}/')
         try:
@@ -325,7 +331,6 @@ class TrainingTable:
     ) -> None:
         import tempfile
 
-        from kumo.engine._scratch import get_scratch_dir
         from kumo_core.artifact_export import export_selected_files
         from kumo_core.object_store_sink import _ArrowExportFiles
         from kumo_core.training.export import (
@@ -334,6 +339,8 @@ class TrainingTable:
             read_spec,
             stage_parts,
         )
+
+        from kumo.engine._scratch import get_scratch_dir
 
         root = get_scratch_dir()
         root.mkdir(parents=True, exist_ok=True)
@@ -396,11 +403,6 @@ class TrainingTable:
     ) -> "TrainingTable":
         # Local imports keep the immutable descriptor cheap to import and
         # avoid pquery -> trainer -> pquery cycles.
-        from kumo.engine._embeddings import no_encoder_inference_warnings
-        from kumo.engine._scratch import new_run_id, train_table_scratch_dir
-        from kumo.engine.connector._staging import stage_source_table
-        from kumo.engine.pquery._custom_source import validate_training_source
-        from kumo.engine.pquery.predictive_query import PredictiveQuery
         from kumo_core.io.json import from_json_dict
         from kumo_core.pquery import build_native_pquery_task_plan
         from kumo_core.training.table import (
@@ -412,6 +414,12 @@ class TrainingTable:
             TrainingWorkflowRequest,
         )
         from kumoapi.json_serde import to_json_dict
+
+        from kumo.engine._embeddings import no_encoder_inference_warnings
+        from kumo.engine._scratch import new_run_id, train_table_scratch_dir
+        from kumo.engine.connector._staging import stage_source_table
+        from kumo.engine.pquery._custom_source import validate_training_source
+        from kumo.engine.pquery.predictive_query import PredictiveQuery
 
         if not isinstance(pq, PredictiveQuery):
             raise TypeError("pq must be a kumo.engine PredictiveQuery")
@@ -512,9 +520,10 @@ class TrainingTable:
 
 def _stored_parts(connector: Any,
                   path: str) -> Optional[Tuple[Any, str, List[Any]]]:
+    from pyarrow.fs import FileType
+
     from kumo.engine.connector import file_store
     from kumo.engine.trainer.trainer import _require_success
-    from pyarrow.fs import FileType
 
     store = file_store(connector, path)
     if store is None:
@@ -550,16 +559,14 @@ def _move_each(
     on_uploaded: Callable[[ArtifactFile], None] | None = None,
     worker_ceiling: int = 32,
 ) -> None:
-    from kumo_core.object_store_sink import upload_file
+    from kumo_core.io.artifact import upload_file
 
     def move(part: str) -> None:
         destination = output + os.path.basename(part)
-        if on_uploaded is None:
-            upload_file(filesystem, part, destination)
-        else:
-            from kumo_core.io.artifact import upload_file as verified_upload
-
-            on_uploaded(verified_upload(filesystem, Path(part), destination))
+        entry = upload_file(filesystem, Path(part), destination,
+                            checksum=on_uploaded is not None)
+        if on_uploaded is not None:
+            on_uploaded(entry)
         os.remove(part)
 
     from kumo_core.sources.object_store import copies

@@ -69,6 +69,12 @@ from typing import (
 )
 from uuid import uuid4
 
+from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.pquery import NativeGraph, normalize_graph
+from kumoapi.graph import Edge
+from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
+from pydantic import ConfigDict
+
 from kumo.engine._artifacts import SnapshotArtifact
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
@@ -94,13 +100,9 @@ from kumo.engine._visualization import SVG
 from kumo.engine.connector.base import Connector
 from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
-from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.pquery import NativeGraph, normalize_graph
-from kumoapi.graph import Edge
-from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
-from pydantic import ConfigDict
 
 if TYPE_CHECKING:
+    from kumo.engine.cluster import ComputeCluster
     from kumo.engine.trainer.output_config import SnapshotOutputConfig
 
 logger = logging.getLogger(__name__)
@@ -380,17 +382,18 @@ def _loaded(store: Any, handle: Any) -> Optional[Any]:
 
 def _load_local(connector: Any, path: str, root: str,
                 manifest: Dict[str, Any], *, prefetched: Path | None = None) -> Any:
+    from kumo_core.diskgraph.snapshot import (
+        DiskgraphIngestResult,
+        DiskgraphSnapshotHandle,
+    )
+    from kumo_core.sources.transfer import discard_destination
+
     from kumo.engine._snapshot_io import (
         exported_build_id,
         holds_export,
         load_into,
         read,
     )
-    from kumo_core.diskgraph.snapshot import (
-        DiskgraphIngestResult,
-        DiskgraphSnapshotHandle,
-    )
-    from kumo_core.sources.transfer import discard_destination
 
     store = _store()
     handle = DiskgraphSnapshotHandle(
@@ -985,13 +988,31 @@ class Graph:
 
         cluster = _get_compute_cluster()
         if cluster is not None:
-            if mlops is not None:
-                raise ValueError("Remote operations use the configured cluster "
-                                 "artifact_root; per-call mlops is not supported")
-            if callbacks:
-                raise ValueError("Remote snapshot callbacks are not supported")
-            return cluster.snapshot(self, timestamp_precision=timestamp_precision,
-                                    record_sources=record_sources)
+            return self._snapshot_on_cluster(
+                cluster, (timestamp_precision, record_sources), mlops, callbacks)
+        return self._snapshot_local(timestamp_precision, record_sources,
+                                    mlops, callbacks)
+
+    def _snapshot_on_cluster(
+        self, cluster: 'ComputeCluster',
+        options: tuple[TimestampPrecision, bool],
+        mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+    ) -> GraphSnapshot:
+        from kumo.engine._mlops import resolve
+
+        settings = resolve(mlops)
+        if settings is not None:
+            cluster.require_matching_store(settings.root)
+        if callbacks:
+            raise ValueError("Remote snapshot callbacks are not supported")
+        timestamp_precision, record_sources = options
+        return cluster.snapshot(self, timestamp_precision=timestamp_precision,
+                                record_sources=record_sources)
+
+    def _snapshot_local(
+        self, timestamp_precision: TimestampPrecision, record_sources: bool,
+        mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+    ) -> GraphSnapshot:
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)
@@ -1050,9 +1071,10 @@ class Graph:
         self, persist_dir: Path, record_sources: bool,
         events: Optional['_SnapshotEvents'] = None,
     ) -> '_SnapshotSources':
-        from kumo.engine.connector.source_table import checked_sql
         from kumo_core.sources.layout import staging_dir
         from kumoapi.source_table import CustomSQLSourceTable
+
+        from kumo.engine.connector.source_table import checked_sql
 
         table_data_versions: Dict[str, str] = {}
         source_paths: Dict[str, str] = {}

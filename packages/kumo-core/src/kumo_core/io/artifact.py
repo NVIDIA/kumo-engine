@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import threading
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -54,7 +56,12 @@ def relative_path(name: str) -> Path:
 
 
 def upload_file(
-    filesystem: FileSystem, source: Path, destination: str, *, checksum: bool = True
+    filesystem: FileSystem,
+    source: Path,
+    destination: str,
+    *,
+    checksum: bool = True,
+    stop: threading.Event | None = None,
 ) -> ArtifactFile:
     """Upload once, optionally hashing the bytes in the same pass.
 
@@ -63,12 +70,14 @@ def upload_file(
         source: Local file to upload.
         destination: Resolved remote object path.
         checksum: Compute SHA-256; false preserves the inexpensive legacy copy path.
+        stop: Cooperative cancellation signal checked between stream chunks.
     Returns:
         Basename, byte size, and digest (empty when checksum is false).
     Raises:
         ValueError: If the source changes during upload.
         OSError: If reading or publishing fails.
     """
+    from kumo_core.io.transfer import check_cancelled
     from kumo_core.object_store_sink import open_sized
 
     before = source.stat()
@@ -79,6 +88,8 @@ def upload_file(
         open_sized(filesystem, destination, before.st_size) as writer,
     ):
         while chunk := reader.read(_CHUNK):
+            if stop is not None:
+                check_cancelled(stop)
             copied += len(chunk)
             if copied > before.st_size:
                 raise ValueError("Artifact changed during upload")
@@ -127,3 +138,73 @@ def download_file(
     if copied != entry.size or digest.hexdigest() != entry.sha256:
         raise ValueError("Artifact size or checksum mismatch")
     os.replace(temporary, target)
+
+
+def upload_files(
+    filesystem: FileSystem | Callable[[], FileSystem],
+    source: Path,
+    destination: str,
+    files: Mapping[str, int],
+    *,
+    on_uploaded: Callable[[ArtifactFile], None] | None = None,
+) -> tuple[ArtifactFile, ...]:
+    """Upload an inventory with shared retry, cancellation, and progress handling.
+
+    Args:
+        filesystem: Destination filesystem, or factory renewing authentication.
+        source: Immutable local root containing the relative inventory.
+        destination: Resolved remote directory containing the uploaded files.
+        files: Normalized relative file names and expected byte sizes.
+        on_uploaded: Optional notification after successful upload close, outside
+            retries. Omitting it avoids checksum work and per-file results.
+    Returns:
+        Uploaded identities in inventory scheduling order when a callback is set;
+        otherwise an empty tuple.
+    Raises:
+        ValueError: If a path escapes the root or the inventory changes.
+        OSError: If transfer fails after retries.
+        Exception: Propagates notification errors without retrying the upload.
+    """
+    from kumo_core.io.transfer import TransferWork, transfer_files
+    from kumo_core.object_store_sink import _ArrowExportFiles
+
+    if not files:
+        return ()
+    source = source.resolve(strict=True)
+    for name, size in files.items():
+        relative_path(name)
+        if size < 0:
+            raise ValueError("Artifact sizes must be nonnegative")
+
+    def upload(
+        client: FileSystem, name: str, stop: threading.Event
+    ) -> ArtifactFile | None:
+        local = source / relative_path(name)
+        if local.is_symlink() or not local.resolve(strict=True).is_relative_to(source):
+            raise ValueError("Artifact source escapes its root")
+        if local.stat().st_size != files[name]:
+            raise ValueError("Artifact size differs from its inventory")
+        target = f"{destination.rstrip('/')}/{name}"
+        _ArrowExportFiles(client, None).makedirs(target.rsplit("/", 1)[0])
+        entry = upload_file(
+            client, local, target, checksum=on_uploaded is not None, stop=stop
+        )
+        if entry.size != files[name]:
+            raise ValueError("Artifact size differs from its inventory")
+        return (
+            ArtifactFile(name, entry.size, entry.sha256)
+            if on_uploaded is not None
+            else None
+        )
+
+    def notify(entry: ArtifactFile | None) -> None:
+        if entry is not None and on_uploaded is not None:
+            on_uploaded(entry)
+
+    names = sorted(files, key=lambda name: -files[name])
+    resolve = filesystem if callable(filesystem) else lambda: filesystem
+    work = TransferWork(upload, notify) if on_uploaded is not None else upload
+    results = transfer_files(
+        resolve, names, [files[name] for name in names], work, "export"
+    )
+    return tuple(entry for entry in results if entry is not None)

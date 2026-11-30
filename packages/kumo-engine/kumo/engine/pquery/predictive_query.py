@@ -48,26 +48,14 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-from kumo.engine._embeddings import no_encoder_inference_warnings
-from kumo.engine._prep_cost import start
-from kumo.engine._scratch import (
-    new_run_id,
-    prediction_table_scratch_dir,
-    train_table_scratch_dir,
-)
-from kumo.engine.graph import Graph, GraphSnapshot
-from kumo.engine.pquery.prediction_table import (
-    PredictionTable,
-    _compile_prediction_table,
-)
-from kumo.engine.pquery.training_table import TrainingTable, finish_generated
 from kumo_core.model_plan import ModelPlan as CoreModelPlan
+from kumo_core.model_plan import ModelPlanValueError
+from kumo_core.model_plan import \
+    TrainingTableGenerationPlan as CoreGenerationPlan
 from kumo_core.model_plan import (
-    ModelPlanValueError,
     inferred_or_missing_type_to_none,
     unsupported_entity_candidate_errors,
 )
-from kumo_core.model_plan import TrainingTableGenerationPlan as CoreGenerationPlan
 from kumo_core.model_plan_conversion import public_model_plan_from_internal
 from kumo_core.pquery import (
     NativeGraph,
@@ -94,6 +82,20 @@ from kumoapi.model_plan import ModelPlan, RunMode, TrainingTableGenerationPlan
 from kumoapi.pquery import QueryType
 from kumoapi.task import TaskType
 from kumoapi.train import TrainingTableSpec
+
+from kumo.engine._embeddings import no_encoder_inference_warnings
+from kumo.engine._prep_cost import start
+from kumo.engine._scratch import (
+    new_run_id,
+    prediction_table_scratch_dir,
+    train_table_scratch_dir,
+)
+from kumo.engine.graph import Graph, GraphSnapshot
+from kumo.engine.pquery.prediction_table import (
+    PredictionTable,
+    _compile_prediction_table,
+)
+from kumo.engine.pquery.training_table import TrainingTable, finish_generated
 
 logger = logging.getLogger(__name__)
 
@@ -286,14 +288,15 @@ class PredictiveQuery:
         """
         self._require_matching_snapshot(snapshot)
         if snapshot._artifact is not None:
+            from kumo.engine._mlops import resolve
             from kumo.engine.config import _get_compute_cluster
 
-            if mlops is not None:
-                raise ValueError("Remote operations use the configured cluster "
-                                 "artifact_root; per-call mlops is not supported")
             cluster = _get_compute_cluster()
             if cluster is None:
                 raise RuntimeError("Configure a ComputeCluster to use remote snapshots")
+            settings = resolve(mlops)
+            if settings is not None:
+                cluster.require_matching_store(settings.root)
             return cluster.generate_training_table(snapshot, self.query, plan)
         options = self._generation_options(plan)
 

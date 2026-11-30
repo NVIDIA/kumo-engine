@@ -6,12 +6,12 @@
 from pathlib import Path
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
+
+import kumo.engine as kumo
+from kumo import settings
 from kumo.engine import config
 from kumo.engine._artifacts import SnapshotArtifact
-
-from kumo import settings
 
 
 @pytest.fixture(autouse=True)
@@ -130,7 +130,7 @@ def test_configuring_cluster_in_conflicting_mlops_keeps_existing_pool(
     previous.close.assert_not_called()
 
 
-def test_graph_and_query_use_singleton_and_reject_mlops_overrides(
+def test_graph_and_query_use_singleton_and_validate_mlops_roots(
     graph: kumo.Graph,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -158,10 +158,20 @@ def test_graph_and_query_use_singleton_and_reject_mlops_overrides(
         query.generate_training_table(artifact)
         is cluster.generate_training_table.return_value
     )
-    with pytest.raises(ValueError, match="per-call mlops"):
-        graph.snapshot(mlops=Mock())
-    with pytest.raises(ValueError, match="per-call mlops"):
-        query.generate_training_table(artifact, mlops=Mock())
+    mlops = Mock(spec=kumo.MLOps)
+    mlops.root = Mock()
+    assert graph.snapshot(mlops=mlops) == artifact
+    cluster.require_matching_store.assert_called_with(mlops.root)
+    assert (
+        query.generate_training_table(artifact, mlops=mlops)
+        is cluster.generate_training_table.return_value
+    )
+    cluster.require_matching_store.assert_called_with(mlops.root)
+    cluster.require_matching_store.side_effect = ValueError("Artifact root conflicts")
+    with pytest.raises(ValueError, match="conflicts"):
+        graph.snapshot(mlops=mlops)
+    with pytest.raises(ValueError, match="conflicts"):
+        query.generate_training_table(artifact, mlops=mlops)
 
 
 @pytest.mark.parametrize(
@@ -178,3 +188,24 @@ def test_incomplete_cluster_configuration_is_rejected(
     """Storage overrides cannot exist independently of a cluster selection."""
     with pytest.raises(ValueError):
         settings.configure(**arguments)
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_snapshot_only_dispatches_to_selected_execution_path(
+    graph: kumo.Graph, monkeypatch: pytest.MonkeyPatch, remote: bool
+) -> None:
+    """The public snapshot method delegates its complete execution to one helper."""
+    cluster = Mock() if remote else None
+    monkeypatch.setattr(config, "_get_compute_cluster", lambda: cluster)
+    local, distributed = Mock(), Mock()
+    monkeypatch.setattr(kumo.Graph, "_snapshot_local", local)
+    monkeypatch.setattr(kumo.Graph, "_snapshot_on_cluster", distributed)
+    result = graph.snapshot(timestamp_precision="milliseconds", record_sources=False)
+    if remote:
+        assert result is distributed.return_value
+        distributed.assert_called_once_with(cluster, ("milliseconds", False), None, ())
+        local.assert_not_called()
+    else:
+        assert result is local.return_value
+        local.assert_called_once_with("milliseconds", False, None, ())
+        distributed.assert_not_called()
