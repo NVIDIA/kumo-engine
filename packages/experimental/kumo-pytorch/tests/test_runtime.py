@@ -1,0 +1,343 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The runtime API: ambient resolution, lifecycle, refusals, leases, the store, attaching."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import kumo.settings
+from kumo.pytorch.runtime import Cluster, FaultPolicy, Runtime, current_runtime, set_runtime
+from kumo.pytorch.runtime.store import FileArtifactStore
+
+pytest.importorskip("diskgraph")
+pytest.importorskip("pyarrow.flight")
+
+from e2e.flows import hm_gnn  # noqa: E402
+from e2e.flows.common import TABLES  # noqa: E402
+from kumo.pytorch.api import (  # noqa: E402
+    AnchorTable,
+    Dataset,
+    Encode,
+    Fields,
+    InMemoryRows,
+    Input,
+    ValidationError,
+    ZScore,
+    prepare,
+)
+from proto.gate import assert_identical  # noqa: E402
+from proto.workload import PASSES, Workload, build  # noqa: E402
+
+PACKAGE = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="module")
+def workload(tmp_path_factory: pytest.TempPathFactory) -> Workload:
+    return build(tmp_path_factory.mktemp("hm-xs"))
+
+
+@pytest.fixture(autouse=True)
+def isolated_kumo_scratch(workload: Workload, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kumo.settings, "_configured", workload.scratch)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except FileNotFoundError:
+        return False
+    return "\nState:\tZ" not in status
+
+
+def _wait_gone(pids: list[int], timeout: float = 30.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not any(_alive(pid) for pid in pids):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def _pids(runtime: Runtime) -> list[int]:
+    assert runtime.topology is not None
+    return [
+        pid
+        for feeder in runtime.topology.feeders
+        for pid in (feeder.pid, *(producer.pid for producer in feeder.producers))
+    ]
+
+
+def _first_batch(workload: Workload) -> object:
+    with prepare(hm_gnn.contract(), None, workload.engine()) as plan:
+        task = plan.materialize(workload.anchors(), fit_split="train")
+        return next(task.batches(split="train", **PASSES["gnn"], output_format="model"))  # type: ignore[arg-type]
+
+
+# -- the current runtime ------------------------------------------------------------------
+
+
+def test_the_innermost_with_block_wins_then_the_session_runtime_then_local() -> None:
+    local = Runtime.local()
+    assert current_runtime() is local
+    session = Runtime(cluster=Cluster.subprocess())
+    outer = Runtime(cluster=Cluster.subprocess())
+    inner = Runtime(cluster=Cluster.subprocess())
+    set_runtime(session)
+    try:
+        assert current_runtime() is session
+        with outer:
+            assert current_runtime() is outer
+            with inner:
+                assert current_runtime() is inner
+                with local:
+                    assert current_runtime() is local
+                assert current_runtime() is inner
+            seen: list[Runtime] = []
+            thread = threading.Thread(target=lambda: seen.append(current_runtime()))
+            thread.start()
+            thread.join()
+            assert seen == [session]  # a with block is this context's, the session is everyone's
+            assert current_runtime() is outer
+        assert current_runtime() is session
+    finally:
+        set_runtime(None)
+    assert current_runtime() is local
+    # never started, so leaving the blocks shut them down without launching anything
+    assert not outer.running and not inner.running
+
+
+def test_prepare_captures_the_runtime_once(workload: Workload) -> None:
+    runtime = Runtime(cluster=Cluster.subprocess(), channels=["tcp"])
+    with runtime:
+        plan = prepare(hm_gnn.contract(), None, workload.engine())
+    assert plan.runtime is runtime
+    # leaving the owning block shut it down; the captured plan refuses rather than run locally
+    with pytest.raises(RuntimeError, match="runtime shut down"):
+        plan.materialize(workload.anchors(), fit_split="train")
+    local_plan = prepare(hm_gnn.contract(), None, workload.engine())
+    assert local_plan.runtime is Runtime.local()
+    local_plan.close()
+
+
+# -- lifecycle ----------------------------------------------------------------------------
+
+
+def test_a_with_block_owns_a_runtime_that_is_not_running_yet(workload: Workload) -> None:
+    expected = _first_batch(workload)
+    runtime = Runtime(cluster=Cluster.subprocess(), channels=["tcp"])
+    with runtime:
+        assert not runtime.running  # lazy: nothing launches until the first prepare
+        assert_identical(_first_batch(workload), expected)
+        assert runtime.running
+        pids = _pids(runtime)
+        assert all(_alive(pid) for pid in pids)
+    assert not runtime.running
+    assert _wait_gone(pids)
+    with pytest.raises(RuntimeError, match="shut down"):
+        runtime.start()
+    runtime.shutdown()  # idempotent
+
+
+def test_a_with_block_on_a_started_runtime_leaves_it_running(workload: Workload) -> None:
+    runtime = Runtime(cluster=Cluster.subprocess(), channels=["tcp"])
+    runtime.start()
+    runtime.start()  # a no-op when running
+    pids = _pids(runtime)
+    with runtime:
+        _first_batch(workload)
+    assert runtime.running
+    with runtime:  # one runtime, many plans
+        _first_batch(workload)
+    assert all(_alive(pid) for pid in pids)
+    runtime.shutdown()
+    assert _wait_gone(pids)
+
+
+def test_set_runtime_neither_starts_nor_stops(workload: Workload) -> None:
+    runtime = Runtime(cluster=Cluster.subprocess(), channels=["tcp"])
+    set_runtime(runtime)
+    try:
+        assert not runtime.running
+        _first_batch(workload)  # lazily started by prepare
+        assert runtime.running
+    finally:
+        set_runtime(None)
+    assert runtime.running
+    pids = _pids(runtime)
+    runtime.shutdown()
+    assert _wait_gone(pids)
+
+
+def test_a_killed_driver_leaves_no_feeder_behind(workload: Workload) -> None:
+    driver = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                f"""
+                import time, kumo.settings
+                kumo.settings.configure(scratch_dir={str(workload.scratch)!r})
+                from kumo.pytorch.runtime import Cluster, FaultPolicy, Runtime
+                runtime = Runtime(
+                    cluster=Cluster.subprocess(1, policy=FaultPolicy(lease_grace="3s")),
+                    producers_per_feeder=2,
+                )
+                runtime.start()
+                feeder = runtime.topology.feeders[0]
+                print(feeder.pid, *(p.pid for p in feeder.producers), flush=True)
+                time.sleep(600)
+                """
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(PACKAGE)},
+    )
+    assert driver.stdout is not None
+    pids = [int(pid) for pid in driver.stdout.readline().split()]
+    assert len(pids) == 3 and all(_alive(pid) for pid in pids)
+    os.kill(driver.pid, signal.SIGKILL)
+    driver.wait()
+    assert _wait_gone(pids, timeout=20), "the lease did not stop the feeder and its producers"
+
+
+# -- refused before anything launches -----------------------------------------------------
+
+
+def test_in_memory_rows_are_refused_before_a_feeder_starts(workload: Workload) -> None:
+    runtime = Runtime(cluster=Cluster.subprocess())
+    in_memory = Dataset({name: InMemoryRows(()) for name in TABLES})
+    with runtime:
+        with pytest.raises(ValidationError) as refused:
+            prepare(hm_gnn.contract(), in_memory, workload.engine())
+        assert not runtime.running
+    assert "RUNTIME-IN-MEMORY" in {issue.code for issue in refused.value.issues}
+
+
+def test_in_memory_anchors_are_refused_before_they_are_shipped(workload: Workload) -> None:
+    rows = [{"customer_id": 1, "cutoff": 0, "sample_id": 0, "split": "train"}]
+    table = replace(workload.anchors(), source=InMemoryRows(rows))
+    assert isinstance(table, AnchorTable)
+    with Runtime(cluster=Cluster.subprocess(), channels=["tcp"]):
+        with prepare(hm_gnn.contract(), None, workload.engine()) as plan:
+            with pytest.raises(ValidationError) as refused:
+                plan.materialize(table, fit_split="train")
+    assert {issue.code for issue in refused.value.issues} & {"RUNTIME-IN-MEMORY"}
+
+
+def test_custom_encoders_are_refused_before_a_feeder_starts(workload: Workload) -> None:
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class ClippedZScore(ZScore):
+        limit: float = 3.0
+
+    contract = hm_gnn.contract()
+    customer = contract.batch.inputs["customer"]
+    assert isinstance(customer.representation, Fields)
+    custom = replace(
+        customer.representation,
+        fields=(Encode("age", ClippedZScore()), *customer.representation.fields[1:]),
+    )
+    inputs = {**contract.batch.inputs, "customer": Input(customer.source, custom, customer.layout)}
+    contract = replace(contract, batch=replace(contract.batch, inputs=inputs))
+    runtime = Runtime(cluster=Cluster.subprocess())
+    with runtime:
+        with pytest.raises(ValidationError) as refused:
+            prepare(contract, None, workload.engine())
+        assert not runtime.running
+    assert any(
+        issue.code == "RUNTIME-CUSTOM-CODE" and "ClippedZScore" in issue.message
+        for issue in refused.value.issues
+    )
+
+
+# -- attached feeders ---------------------------------------------------------------------
+
+
+def test_endpoints_attach_and_shutdown_leaves_the_feeder_running(
+    workload: Workload, tmp_path: Path
+) -> None:
+    expected = _first_batch(workload)
+    report = tmp_path / "ready.json"
+    process = subprocess.Popen(
+        [
+            sys.executable, "-m", "kumo.pytorch.feeder",
+            "--listen", "127.0.0.1:0",
+            "--data-root", str(workload.scratch),
+            "--producers", "2",
+            "--channels", "tcp",
+            "--report", str(report),
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not report.exists():
+            assert time.monotonic() < deadline and process.poll() is None
+            time.sleep(0.1)
+        url = json.loads(report.read_text())["control"]
+        for _ in range(2):  # successive runtimes share the attached feeder
+            with Runtime(cluster=Cluster.endpoints([url]), producers_per_feeder=2):
+                assert_identical(_first_batch(workload), expected)
+            time.sleep(0.5)
+            assert process.poll() is None
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+# -- the artifact store -------------------------------------------------------------------
+
+
+def test_publish_commits_once_and_fetch_verifies(tmp_path: Path) -> None:
+    store = FileArtifactStore(tmp_path / "store")
+    first, second = tmp_path / "a", tmp_path / "b"
+    for directory, text in ((first, "one"), (second, "two")):
+        (directory / "nested").mkdir(parents=True)
+        (directory / "nested" / "file.bin").write_text(text)
+    assert store.committed("k") is None
+    winner = store.publish(str(first), "k")
+    assert store.publish(str(second), "k") == winner  # first commit wins; the loser adopts it
+    fetched = Path(store.fetch("k", str(tmp_path / "cache" / "k")))
+    assert (fetched / "nested" / "file.bin").read_text() == "one"
+    stamp = (fetched / "nested" / "file.bin").stat().st_mtime_ns
+    assert store.fetch("k", str(fetched)) == str(fetched)  # a matching local copy is reused
+    assert (fetched / "nested" / "file.bin").stat().st_mtime_ns == stamp
+    upload = tmp_path / "store" / "k" / "uploads" / winner.upload / "nested" / "file.bin"
+    upload.write_text("tampered")
+    with pytest.raises(ValueError, match="digest"):
+        store.fetch("k", str(tmp_path / "elsewhere" / "k"))
+    with pytest.raises(TimeoutError):
+        store.fetch("never", str(tmp_path / "never"), timeout=0.3)
+
+
+def test_replicas_fetch_the_index_through_the_store(workload: Workload, tmp_path: Path) -> None:
+    expected = _first_batch(workload)
+    store = f"file://{tmp_path / 'store'}"
+    with Runtime(cluster=Cluster.subprocess(2, store=store), channels=["tcp"]):
+        assert_identical(_first_batch(workload), expected)
+    committed = [path.parent.name for path in (tmp_path / "store").glob("*/MANIFEST.json")]
+    assert any(key.startswith("index-") for key in committed)
+    assert list((workload.scratch / "replicas").glob("index-*/.kumo-manifest.json"))
+
+
+def test_fault_policy_parses_lease_grace() -> None:
+    from kumo.pytorch.runtime.cluster import parse_duration
+
+    assert parse_duration(FaultPolicy().lease_grace) == 300
+    assert parse_duration("1.5s") == 1.5

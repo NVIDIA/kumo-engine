@@ -214,11 +214,16 @@ class Plan:
         source: SampleSource,
         *,
         inference: bool = False,
+        runtime: Any = None,
     ) -> None:
+        from kumo.pytorch.runtime.runtime import Runtime
+
         self.contract = contract
         self.dataset = dataset
         self.engine = engine
         self.inference = inference
+        #: The runtime `prepare` captured; iteration never looks it up again.
+        self.runtime = runtime if runtime is not None else Runtime.local()
         self._source: SampleSource | None = source
         self._tasks: weakref.WeakSet[Task] = weakref.WeakSet()
         self._dataset_fingerprint = (
@@ -293,18 +298,21 @@ class Plan:
         source = self._require_open()
         if isinstance(source, TaskHost):
             if isinstance(anchors, AnchorTable):
-                issues = check(
-                    self.contract,
-                    self.dataset,
-                    self.engine,
-                    anchors=anchors,
-                    inference=self.inference,
+                issues = (
+                    *self.runtime.check_anchors(anchors),
+                    *check(
+                        self.contract,
+                        self.dataset,
+                        self.engine,
+                        anchors=anchors,
+                        inference=self.inference,
+                    ),
                 )
                 if issues:
                     raise ValidationError(issues)
             if values is not None:
                 raise ValueError("values= is not available on a hosted plan")
-            return source.host_materialize(
+            hosted = source.host_materialize(
                 self.contract,
                 anchors,
                 fit_split=fit_split,
@@ -313,6 +321,8 @@ class Plan:
                 plan_inference=self.inference,
                 encoder_cutoff=encoder_cutoff,
             )
+            self._tasks.add(hosted)
+            return hosted
         logical_anchors = anchors  # Scalar materialization uses a temporary Parquet path.
         directory = None
         if (
@@ -712,16 +722,20 @@ def prepare(
     not the targets can score the contract. Its tasks are inference tasks.
     """
 
+    from kumo.pytorch.runtime.runtime import current_runtime
+
+    runtime = current_runtime()
     contract, issues = _check(contract, dataset, engine, inference=inference)
+    issues = (*runtime.check(contract, dataset), *issues)
     if issues:
         raise ValidationError(issues)
+    options: dict[str, Any] = {}
     if getattr(engine, "encoder_cutoffs", ()) and not inference:
         encoders = table_column_encoders(contract).values()
-        requests = [item for encoder in encoders for item in encoder.requests]
-        source = engine.open(dataset, contract.schema, column_stats=requests)
-    else:
-        source = engine.open(dataset, contract.schema)
-    return Plan(contract, dataset, engine, source, inference=inference)
+        options["column_stats"] = [item for encoder in encoders for item in encoder.requests]
+    source = runtime.open(engine, dataset, contract, inference, **options)
+    logger.info("prepare: runtime %r", runtime)
+    return Plan(contract, dataset, engine, source, inference=inference, runtime=runtime)
 
 
 @overload
