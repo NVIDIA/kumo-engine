@@ -30,8 +30,6 @@ MINUTES_PER_HOUR = 60
 HOURS_PER_DAY = 24
 DAYS_PER_WEEK = 7
 MONTHS_PER_YEAR = 12
-# Rows per metric update when re-scoring calibrated evaluation outputs.
-METRIC_UPDATE_CHUNK_SIZE = 65_536
 
 
 class BaseNodeLightningModule(BaseLightningModule, ABC):
@@ -129,8 +127,11 @@ class BaseNodeLightningModule(BaseLightningModule, ABC):
             logits = self.calibrator(logits)
 
             if not self.disable_eval_metrics:
-                for chunk in torch.arange(logits.size(0)).split(
-                        METRIC_UPDATE_CHUNK_SIZE):
+                # Follow the evaluation batch size so that `handle_gpu_oom`
+                # retries also shrink these GPU allocations.
+                datamodule = self.trainer.datamodule  # type: ignore
+                chunk_size = int(datamodule.eval_loader_kwargs['batch_size'])
+                for chunk in torch.arange(logits.size(0)).split(chunk_size):
                     self.update_metrics(stage, logits[chunk].to(self.device),
                                         target[chunk].to(self.device))
                 self.compute_metrics(stage)

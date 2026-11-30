@@ -94,6 +94,7 @@ def test_calibration_uses_registered_filesystem_for_adls_checkpoint(
     module._trainer = SimpleNamespace(
         ckpt_path=checkpoint_path,
         state=SimpleNamespace(fn=None),
+        datamodule=SimpleNamespace(eval_loader_kwargs={'batch_size': 2}),
     )
     source = BytesIO()
     torch.save({'state_dict': {}, 'optimizer_states': ['preserved']}, source)
@@ -128,6 +129,40 @@ def test_calibration_uses_registered_filesystem_for_adls_checkpoint(
     assert calibrator.reliability_diagram.call_args.args[-1] == (
         'abfss://data@account.dfs.core.windows.net/jobs/version_0/'
         'calibration/reliability_diagram_test.png')
+
+
+def test_calibrated_metrics_update_in_eval_batch_size_chunks(monkeypatch):
+    monkeypatch.setattr(BaseNodeLightningModule, '__abstractmethods__', set())
+    module = BaseNodeLightningModule(TaskType.BINARY_CLASSIFICATION)
+    module.setup(TrainerFn.TESTING)
+    calibrator = torch.nn.Identity()
+    calibrator.is_supported = True
+    calibrator.is_fitted = True
+    calibrator.reliability_diagram = Mock()
+    module.calibrator = calibrator
+    # `handle_gpu_oom` halves this batch size to retry after a GPU OOM.
+    module._trainer = SimpleNamespace(
+        ckpt_path='/jobs/version_0/checkpoints/best.ckpt',
+        state=SimpleNamespace(fn=None),
+        datamodule=SimpleNamespace(eval_loader_kwargs={'batch_size': 3}),
+    )
+    monkeypatch.setattr(module, 'log_epoch', Mock())
+    outputs = {
+        'logits': torch.linspace(-2.0, 2.0, 10).view(-1, 1),
+        'target': torch.tensor([0., 1.]).repeat(5).view(-1, 1),
+    }
+
+    with (
+            patch.object(BaseLightningModule, 'evaluation_epoch_end',
+                         return_value=outputs),
+            patch.object(fsutil, 'makedirs'),
+            patch.object(module, 'update_metrics',
+                         wraps=module.update_metrics) as update_mock,
+    ):
+        module.evaluation_epoch_end(TrainingStage.TEST, [])
+
+    assert [call.args[1].size(0)
+            for call in update_mock.call_args_list] == [3, 3, 3, 1]
 
 
 _THRESHOLDED_METRICS = ['acc', 'precision', 'recall', 'f1']
