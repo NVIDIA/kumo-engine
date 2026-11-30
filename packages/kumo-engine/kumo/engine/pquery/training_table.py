@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 import warnings
+from collections.abc import Callable
+from contextlib import nullcontext
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -13,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile
 from kumo_core.model_plan import TrainingTableGenerationPlan
 from kumo_core.training.table import TrainTableRequest
 from kumoapi.model_plan import \
@@ -188,7 +192,10 @@ class TrainingTable:
                 f"Could not store training table {self.id} under the "
                 f"artifact root: {error}") from error
 
-    def _upload(self, filesystem: Any, path: str) -> None:
+    def _upload(
+        self, filesystem: Any, path: str,
+        on_uploaded: Callable[[ArtifactFile], None] | None = None,
+    ) -> None:
         import tempfile
 
         from kumo_core.artifact_export import export_selected_files
@@ -197,18 +204,23 @@ class TrainingTable:
             identity,
             iter_export_parts,
             read_spec,
+            stage_parts,
         )
 
         from kumo.engine._scratch import get_scratch_dir
 
         root = get_scratch_dir()
         root.mkdir(parents=True, exist_ok=True)
+        spec = read_spec(str(self.staging_dir))
+        part_count = sum(len(parts) for parts in stage_parts(spec).values())
         with tempfile.TemporaryDirectory(dir=root) as spill:
             export_selected_files(
                 iter_export_parts(str(self.staging_dir), spill), path,
                 fs=_ArrowExportFiles(filesystem, None),
-                identity=identity(read_spec(str(self.staging_dir))),
-                copy_parquet=partial(_move_each, filesystem),
+                identity=identity(spec),
+                copy_parquet=partial(_move_each, filesystem,
+                                     on_uploaded=on_uploaded,
+                                     worker_ceiling=min(32, max(1, part_count))),
                 sidecars=self._sidecars())
 
     @classmethod
@@ -404,18 +416,30 @@ def _signature(files: List[Any]) -> List[Tuple[str, int, Any]]:
                   or info.base_name == '_SUCCESS')
 
 
-def _move_each(filesystem: Any, parts: Iterator[str], output: str) -> None:
-    from kumo_core.object_store_sink import upload_file
+def _move_each(
+    filesystem: Any, parts: Iterator[str], output: str,
+    on_uploaded: Callable[[ArtifactFile], None] | None = None,
+    worker_ceiling: int = 32,
+) -> None:
+    from kumo_core.io.artifact import upload_file
 
     def move(part: str) -> None:
-        upload_file(filesystem, part, output + os.path.basename(part))
+        destination = output + os.path.basename(part)
+        entry = upload_file(filesystem, Path(part), destination,
+                            checksum=on_uploaded is not None)
+        if on_uploaded is not None:
+            on_uploaded(entry)
         os.remove(part)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    from kumo_core.sources.object_store import copies
+
+    allocation = (nullcontext(1) if on_uploaded is None else
+                  copies(range(worker_ceiling)))
+    with allocation as workers, ThreadPoolExecutor(max_workers=workers) as pool:
         pending = []
         for part in parts:
-            pending.append(pool.submit(move, part))
-            if len(pending) > 1:
+            pending.append(pool.submit(copy_context().run, move, part))
+            if len(pending) >= workers + 1:
                 pending.pop(0).result()
         for upload in pending:
             upload.result()
