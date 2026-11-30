@@ -94,12 +94,18 @@ async function retryGpu({ github, context, core }, options = {}) {
     const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
       ...repo, workflow_id: WORKFLOW, head_sha: sha, branch: mirror, per_page: 100,
     });
-    const covered = runs.find(run => run.head_sha === sha && run.head_branch === mirror &&
-      ['push', 'workflow_dispatch'].includes(run.event) &&
+    const matching = runs.filter(run => run.head_sha === sha && run.head_branch === mirror &&
+      ['push', 'workflow_dispatch'].includes(run.event));
+    const covered = matching.find(run =>
       (run.conclusion === 'success' || run.status !== 'completed'));
     await validateCurrent();
     if (!await mirrorMatches()) {
       throw new ApprovalError('The mirror moved after approval. Review the current PR head and post a new command.');
+    }
+    const latest = (await reactions()).filter(reaction => isBot(reaction.user, BOT));
+    if (!latest.some(reaction => reaction.content === '+1') ||
+        latest.some(reaction => ['-1', 'confused'].includes(reaction.content))) {
+      throw new ApprovalError('copy-pr-bot approval changed. Resolve its reported problem and post a new command.');
     }
     if (covered) {
       await addReaction('+1');
@@ -108,25 +114,60 @@ async function retryGpu({ github, context, core }, options = {}) {
       return;
     }
 
-    // The receiving workflow checks github.sha before any build or GPU work.
-    await github.rest.actions.createWorkflowDispatch({
-      ...repo, workflow_id: WORKFLOW, ref: mirror, inputs: { expected_sha: sha },
-    });
-    acted = true;
+    const previous = matching.filter(run => run.status === 'completed')
+      .sort((a, b) => b.id - a.id)[0];
+    let runId;
+    if (previous) {
+      // A rerun preserves the original run's SHA even if the mirror advances.
+      await github.rest.actions.reRunWorkflow({ ...repo, run_id: previous.id });
+      acted = true;
+      runId = previous.id;
+    } else {
+      const response = await github.rest.actions.createWorkflowDispatch({
+        ...repo, workflow_id: WORKFLOW, ref: mirror,
+        return_run_details: true,
+        headers: { 'X-GitHub-Api-Version': '2022-11-28' },
+      });
+      acted = true;
+      runId = response.data?.workflow_run_id;
+      if (!Number.isSafeInteger(runId) || runId <= 0) {
+        // Never infer ownership from timing or cancel a possibly unrelated run.
+        throw new ApprovalError(`GitHub did not identify the dispatched run. Inspect [Actions](https://github.com/${repo.owner}/${repo.repo}/actions/workflows/${WORKFLOW}?query=branch%3A${encodeURIComponent(mirror)}) to verify its SHA before retrying; no run was cancelled automatically.`);
+      }
+    }
+    const verificationDeadline = now() + (options.verificationTimeoutMs ?? 60000);
+    let started;
+    while (!started) {
+      try {
+        started = (await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })).data;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        if (now() >= verificationDeadline) {
+          throw new ApprovalError(`Could not verify GPU run ${runId} within one minute. Inspect Actions to verify its SHA before retrying.`);
+        }
+        await sleep(Math.min(pollMs, verificationDeadline - now()));
+      }
+    }
+    if (started.head_sha !== sha) {
+      try {
+        await github.rest.actions.cancelWorkflowRun({ ...repo, run_id: runId });
+      } catch (error) {
+        throw new ApprovalError(`GPU run ${runId} selected a different SHA and cancellation failed (HTTP ${error.status || 'unknown'}). Inspect Actions immediately and cancel it if still active, then post a new command for the current head.`);
+      }
+      throw new ApprovalError('The retry selected a different SHA; cancellation was requested. Review the current PR head and post a new command.');
+    }
     await addReaction('rocket');
-    core.info(`Dispatched ${WORKFLOW} on ${mirror} for ${sha}.`);
+    core.info(`Started ${WORKFLOW} on ${mirror} for ${sha}: ${started.html_url}`);
   } catch (error) {
-    const detail = error.status === 422
-      ? 'GitHub rejected the request. Update the PR from main to include the expected_sha workflow guard, then post a new command.'
-      : error instanceof ApprovalError ? error.message
+    const detail = error instanceof ApprovalError ? error.message
         : 'Unexpected GitHub API failure; inspect the handler run and post a new command.';
     const suffix = acted
-      ? ' GPU CI was already dispatched or found; inspect Actions before retrying.'
+      ? ' GPU CI was already requested or found; inspect Actions before retrying.'
       : '';
     // Do not include API response bodies, credentials, or untrusted input in replies.
     const runUrl = `${context.serverUrl || 'https://github.com'}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
     const source = `${context.serverUrl || 'https://github.com'}/${repo.owner}/${repo.repo}/pull/${number}#issuecomment-${original.id}`;
-    const reason = error.status && error.status !== 422
+    const reason = error.status
       ? `GitHub API request failed (HTTP ${error.status}). Inspect the handler run and post a new command.`
       : detail;
     await github.rest.issues.createComment({

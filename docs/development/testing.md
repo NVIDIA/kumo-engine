@@ -56,11 +56,12 @@ up to ten minutes for copy-pr-bot's thumbs-up on that comment and for the copied
 `pull-request/<number>` branch to match. A changed PR head requires a new command.
 
 The handler acknowledges processing with 👀, then removes it and adds 🚀 after
-dispatching `Kumo Core GPU`, or 👍 when that commit already has an active or
-successful run. Rejections appear as PR comments linking to the command. A
-dispatch runs the full Core GPU suite and checks the approved SHA before building.
-The PR branch must include the Core GPU workflow's `expected_sha` input; update
-older branches from `main` before retrying.
+restarting `Kumo Core GPU`, or 👍 when that commit already has an active or
+successful run. It reruns an existing unsuccessful run for the approved SHA
+when available; otherwise, it dispatches the copied branch and verifies the
+resulting run's SHA. A branch move between the mirror check and dispatch can
+start a run for another commit; the handler requests cancellation and reports
+the rejection. Rejections appear as PR comments linking to the command.
 
 ## Finished Kumo Engine wheel
 
