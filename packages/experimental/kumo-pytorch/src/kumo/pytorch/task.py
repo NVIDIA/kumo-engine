@@ -103,8 +103,9 @@ class TaskBatches(Iterator[Batch]):
         """Batches ``first``, ``first + step``, ... of this pass, building only those if it can."""
         if first < 0 or step <= 0:
             raise ValueError("first must be non-negative and step positive")
-        if self._stride is not None:
+        if self._stride is not None and step > 1:
             return self._stride(first, step)
+        # one stripe is the whole pass: keep the engine's own (native) path
         return itertools.islice(self._produce(), first, None, step)
 
     def state_dict(self) -> dict[str, Any]:
@@ -661,17 +662,23 @@ class Task:
         Valid when every batch but a rank's last holds exactly ``max_samples`` anchors, so
         batch ``i`` is positions ``[i * max_samples, (i + 1) * max_samples)`` of the rank's pass.
         """
-        positions = padded_positions(
-            self._anchors.order(
-                selection,
-                seed=seed,
-                epoch=epoch,
-                shuffle=shuffle,
-                rank=rank,
-                world_size=world_size,
-            ),
-            count=self._anchors.count(selection),
-            world_size=world_size,
+        # Read the whole order now: no native iterator stays open between yields, while
+        # other passes over this task run (a producer serves several streams).
+        positions = iter(
+            list(
+                padded_positions(
+                    self._anchors.order(
+                        selection,
+                        seed=seed,
+                        epoch=epoch,
+                        shuffle=shuffle,
+                        rank=rank,
+                        world_size=world_size,
+                    ),
+                    count=self._anchors.count(selection),
+                    world_size=world_size,
+                )
+            )
         )
         drop = self.contract.batch.batching.drop_last if drop_last is None else drop_last
         base = 0

@@ -53,7 +53,13 @@ class ProducerHost:
         self._building: dict[tuple, threading.Event] = {}
         self._builders: dict[tuple, ChunkBuilder] = {}
         self._cache_chunks = cache_chunks
+        self._task_locks: dict[str, threading.Lock] = {}
         self.built = 0
+
+    def task_lock(self, key: str) -> threading.Lock:
+        """Builds of one task run one at a time: a DiskGraph source keeps per-call state."""
+        with self._lock:
+            return self._task_locks.setdefault(key, threading.Lock())
 
     def open_task(self, key: str, recipe: TaskRecipe) -> Mapping[str, str]:
         with self._lock:
@@ -98,7 +104,16 @@ class ProducerHost:
             builder = self._builders.get(ident)
         if builder is None:
             task = self.task(key)
-            builder = task._chunk_builder(
+            with self.task_lock(key):
+                builder = self._new_builder(task, arguments, chunk_anchors)
+            with self._lock:
+                builder = self._builders.setdefault(ident, builder)
+        return builder
+
+    def _new_builder(
+        self, task: Task, arguments: Mapping[str, Any], chunk_anchors: int
+    ) -> ChunkBuilder:
+        builder = task._chunk_builder(
                 split_selection(arguments["split"]),  # type: ignore[arg-type]
                 chunk_anchors=chunk_anchors,
                 batch_size=arguments["batch_size"],  # type: ignore[arg-type]
@@ -108,8 +123,7 @@ class ProducerHost:
                 drop_last=_drop_last(task, arguments),
                 output_format=arguments["output_format"],  # type: ignore[arg-type]
             )
-            with self._lock:
-                builder = self._builders.setdefault(ident, builder)
+        builder._positions()
         return builder
 
     def chunk(
@@ -134,7 +148,8 @@ class ProducerHost:
                 continue
             try:
                 builder = self.builder(key, arguments, chunk_anchors)
-                built = [wire.Payload(batch) for batch in builder.build(chunk)]
+                with self.task_lock(key):
+                    built = [wire.Payload(batch) for batch in builder.build(chunk)]
                 with self._lock:
                     self.built += 1
                     self._cache[ident] = built
@@ -147,7 +162,9 @@ class ProducerHost:
                 event.set()
 
     def padding(self, key: str, arguments: Mapping[str, Any], chunk_anchors: int) -> wire.Payload:
-        return wire.Payload(self.builder(key, arguments, chunk_anchors).padding())
+        builder = self.builder(key, arguments, chunk_anchors)
+        with self.task_lock(key):
+            return wire.Payload(builder.padding())
 
     def close(self) -> None:
         with self._lock:
@@ -157,7 +174,14 @@ class ProducerHost:
 
 
 def _freeze(arguments: Mapping[str, Any]) -> tuple:
-    return tuple(sorted((key, repr(value)) for key, value in arguments.items()))
+    """The pass's content key: a chunk is the same for every rank, so rank and W are left out."""
+    return tuple(
+        sorted(
+            (key, repr(value))
+            for key, value in arguments.items()
+            if key not in {"rank", "world_size"}
+        )
+    )
 
 
 def _drop_last(task: Task, arguments: Mapping[str, Any]) -> bool | None:
@@ -241,10 +265,12 @@ def _serve_stripes(
     first, step = int(request["first"]), int(request["step"])
     if faults.active("broken_resume") and int(request.get("start", 0)) > 0:
         first += step
+    lock = host.task_lock(request["task"])
     batches = task.batches(**request["arguments"])._strided(first, step)
     while credits.take():
         try:
-            batch = next(batches)
+            with lock:
+                batch = next(batches)
         except StopIteration:
             pipe.send(wire.DONE, {})
             return

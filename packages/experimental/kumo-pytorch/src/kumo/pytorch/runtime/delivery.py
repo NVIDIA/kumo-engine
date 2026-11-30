@@ -180,7 +180,9 @@ def striped_pass(
     try:
         for stream in itertools.cycle(streams):
             message = stream.take()
-            if message is None or message.kind == wire.DONE:
+            if message is None:
+                raise RuntimeError("a producer stream closed before its end marker")
+            if message.kind == wire.DONE:
                 return
             if message.kind != wire.BATCH:
                 raise RuntimeError(f"unexpected stream message {message.kind}")

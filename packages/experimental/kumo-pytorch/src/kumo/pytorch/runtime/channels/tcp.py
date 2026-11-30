@@ -16,12 +16,21 @@ from kumo.pytorch.runtime.channels import Handler, Pipe
 
 
 class SocketPipe(Pipe):
-    """Length-prefixed frames on one stream socket, both directions."""
+    """Length-prefixed frames on one stream socket, both directions.
+
+    ``close`` half-closes (sends FIN) and the reading thread, which reads until the peer
+    closes too, closes the descriptor. Two failure modes this avoids: closing with
+    unread bytes in the receive buffer makes the kernel send RST, which drops the tail
+    the peer has not read yet (its last batches and end marker); and closing under a
+    reader about to call ``recv`` lets a new socket reuse the descriptor number.
+    """
 
     def __init__(self, sock: socket.socket) -> None:
         super().__init__()
         self._sock = sock
-        self._closed = False
+        self._state = threading.Lock()
+        self._closing = False
+        self._ended = False
 
     def _send_frame(self, kind: int, header: dict, body: bytes | None) -> None:
         self._sock.sendall(b"".join(wire.frame(kind, header, body)))
@@ -34,11 +43,18 @@ class SocketPipe(Pipe):
             try:
                 count = self._sock.recv_into(view[got:])
             except OSError:
-                return None
+                count = 0
             if count == 0:
+                self._end()
                 return None
             got += count
         return buffer
+
+    def _end(self) -> None:
+        with self._state:
+            self._ended = True
+            if self._closing:
+                self._sock.close()
 
     def _recv_frame(self) -> tuple[int, dict, Any] | None:
         prefix = self._read(wire.FRAME_SIZE)
@@ -53,14 +69,16 @@ class SocketPipe(Pipe):
         return kind, header, memoryview(rest)[head:]
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        self._sock.close()
+        with self._state:
+            if self._closing:
+                return
+            self._closing = True
+            try:
+                self._sock.shutdown(socket.SHUT_WR)  # the reader drains until the peer closes
+            except OSError:
+                pass
+            if self._ended:
+                self._sock.close()
 
 
 def serve_socket(listener: socket.socket, handler: Handler, make_pipe: type[SocketPipe]) -> None:
