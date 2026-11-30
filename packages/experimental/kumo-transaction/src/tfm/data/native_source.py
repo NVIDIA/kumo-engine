@@ -739,12 +739,12 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                         projected = projected.append_column(
                             f"__tfm_fk_{i}", pa.array(codes, type=pa.int64())
                         )
-                        observed = (
-                            [None] * block.num_rows
-                            if table.immutable
-                            else projected.column(AVAILABLE_US).to_pylist()
-                        )
                         if not recorded:
+                            observed = (
+                                [None] * block.num_rows
+                                if table.immutable
+                                else projected.column(AVAILABLE_US).to_pylist()
+                            )
                             self._record_links(role.name, codes, count, observed)
                     if not table.immutable and not recorded:
                         self._record_clocks(

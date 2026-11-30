@@ -420,9 +420,11 @@ def test_cross_table_physical_names_normalize_affected_children(
             if collision == "cascade":
                 expected.add("daily___tfm_row")
             assert inputs.normalized.direct_tables == expected
-            assert {
-                row[0] for row in inputs.normalized.connection.execute("SELECT degree FROM fanouts")
-            } == {13}
+            assert list(
+                inputs.normalized.connection.execute(
+                    "SELECT role,parent,degree FROM fanouts ORDER BY role,parent"
+                )
+            ) == sorted((role.name, 0, 13) for role in roles)
             edge_count = 10 if sharing == "shared" else 20
             assert (
                 batch.edge_index[("accounts", "daily_balances_account", "daily_balances")].shape[1]
