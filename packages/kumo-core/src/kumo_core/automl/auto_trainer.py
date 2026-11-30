@@ -271,6 +271,8 @@ class AutoTrainer:
             'raise_fake_trial_error_msg', None)
 
         self.random_state_seed = kwargs.pop('random_state_seed', None)
+        self.binary_threshold: float | None = kwargs.pop(
+            'binary_threshold', None)
 
         # TT-NG: when set, ``_train`` dispatches to
         # ``DiskgraphNestedTrainer`` per AutoML trial.
@@ -669,6 +671,8 @@ class AutoTrainer:
         extra_trainer_kwargs: dict[str, Any] = {
             'random_state_seed': self.random_state_seed,
         }
+        if self.binary_threshold is not None:
+            extra_trainer_kwargs['binary_threshold'] = self.binary_threshold
         assert self.diskgraph_task_dataset_bundle_dir is not None, (
             "TT-NG requires a diskgraph task-dataset bundle")
         extra_trainer_kwargs['diskgraph_task_dataset_bundle_dir'] = (

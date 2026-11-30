@@ -296,6 +296,7 @@ def _create_auto_trainer(
         overwrite_train_table_edge=options.overwrite_train_table_edge,
         diskgraph_task_dataset_bundle_dir=(
             training_input.task_dataset_bundle_dir),
+        binary_threshold=options.binary_classification_threshold,
     )
 
 
