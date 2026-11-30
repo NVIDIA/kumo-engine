@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple, cast
 
 import pandas as pd
 from kumoapi.jobs import WriteMode
@@ -27,8 +27,9 @@ _OBJECT_STORES = frozenset({'s3', 'gcs', 'abfs'})
 
 
 def _chunked(filesystem: FileSystem) -> bool:
-    from kumo_core.chunked_fs import ChunkedFileHandler
     from pyarrow.fs import PyFileSystem
+
+    from kumo_core.chunked_fs import ChunkedFileHandler
 
     return isinstance(filesystem, PyFileSystem) and isinstance(
         filesystem.handler, ChunkedFileHandler)
@@ -45,9 +46,9 @@ def open_sized(filesystem: FileSystem, path: str, size: int) -> Any:
 
 def upload_file(filesystem: FileSystem, source: str,
                 destination: str) -> None:
-    with open(source, 'rb') as reader, open_sized(
-            filesystem, destination, os.path.getsize(source)) as writer:
-        shutil.copyfileobj(reader, writer, _CHUNK)
+    from kumo_core.io.artifact import upload_file as transfer_file
+
+    transfer_file(filesystem, Path(source), destination, checksum=False)
 
 
 def upload_bundle(filesystem: FileSystem, destination: str,
@@ -124,7 +125,11 @@ class ObjectStoreSinkBackend(ABC):
         if resolved is None:
             return self._destination(connector, coordinate)
         bucket, path, region = resolved
-        return self._filesystem(connector, bucket, region), path
+        from kumo_core.sources.object_store_sessions import ObjectStoreSessions
+
+        filesystem = cast(ObjectStoreSessions, self)._filesystem(
+            connector, bucket, region)
+        return filesystem, path
 
     def _uri(self, path: str) -> str:
         return f'{self.scheme}://{path}'
@@ -264,8 +269,9 @@ class ObjectStoreSinkBackend(ABC):
     ) -> PublishedModel:
         """Replace the local directory with the published bundle."""
         del project_id
-        from kumo_core.sources.layout import confined
         from pyarrow.fs import FileSelector, FileType
+
+        from kumo_core.sources.layout import confined
 
         if location is not None:
             raise NotImplementedError(
@@ -330,8 +336,9 @@ class ObjectStoreSinkBackend(ABC):
 
     def _occupied(self, filesystem: FileSystem, directory: str,
                   marker: Optional[str]) -> bool:
-        from kumo_core.artifact_export import EXPORT_MARKER_NAME
         from pyarrow.fs import FileSelector, FileType
+
+        from kumo_core.artifact_export import EXPORT_MARKER_NAME
 
         # A partitioned export can contain only directories here. Writing a
         # new part beside them would combine two exports when read as a dataset.
@@ -353,9 +360,10 @@ def _write_one(filesystem: FileSystem, frame: pd.DataFrame, path: str,
                kind: str) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from pyarrow import csv
+
     from kumo_core.artifact_export import flatten_arrays_for_csv
     from kumo_core.sources import layout
-    from pyarrow import csv
 
     # The frame may have a non-default index; never export it as a data column.
     if kind == layout.CSV:
@@ -392,8 +400,9 @@ def _prepared(filesystem: FileSystem, directory: str) -> None:
 
 
 def holds_export(filesystem: FileSystem, path: str, export_id: str) -> bool:
-    from kumo_core.artifact_export import EXPORT_MARKER_NAME
     from pyarrow.fs import FileType
+
+    from kumo_core.artifact_export import EXPORT_MARKER_NAME
 
     directory = path.rstrip('/')
     try:

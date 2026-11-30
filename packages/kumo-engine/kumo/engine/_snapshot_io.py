@@ -12,12 +12,12 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.transfer import check_cancelled as _stopped
 from pyarrow.fs import FileSystem
 
 _FORMAT = 1
@@ -25,11 +25,9 @@ _MANIFEST = 'kumo_snapshot.json'
 _INDEX_MANIFEST = '_MANIFEST.json'
 _RANGE_BYTES = 64 << 20
 _CHUNK = 8 << 20
-_ATTEMPTS = 3
 _KEY = re.compile('[0-9a-f]{64}')
 _GENERATION = re.compile('[0-9a-f]{32}')
 _EXPORT_IDENTITY = '.kumo_export'
-_PROGRESS_SECONDS = 30
 _DONE = '_DONE'
 _ABANDONED_SECONDS = 24 * 3600
 
@@ -62,89 +60,13 @@ def _check_key(graph_key: Any, data_version: Any, snapshot_id: Any) -> None:
         raise ValueError(f'{snapshot_id!r} is not a snapshot id.')
 
 
-class _Client:
-    def __init__(self, connector: Any, path: str) -> None:
-        self._make = lambda: _location(connector, path)[0]
-        self.current = self._make()
-        self._lock = threading.Lock()
-
-    def renew(self, stale: FileSystem) -> None:
-        with self._lock:
-            if self.current is stale:
-                self.current = self._make()
-
-
-class _Progress:
-    def __init__(self, action: str, path: str, total: int) -> None:
-        self.action, self.path, self.total = action, path, total
-        self.moved = 0
-        self.started = self.logged = time.monotonic()
-        self._lock = threading.Lock()
-
-    def add(self, size: int) -> None:
-        with self._lock:
-            self.moved += size
-            now = time.monotonic()
-            if (now - self.logged < _PROGRESS_SECONDS
-                    and self.moved < self.total):
-                return
-            self.logged = now
-        logger.info('Snapshot %s of %s: %d of %d bytes, %.2f GB/s',
-                    self.action, self.path, self.moved, self.total,
-                    self.moved / max(now - self.started, 1e-9) / 1e9)
-
-
 def _transfer(connector: Any, path: str, items: Sequence[Any],
               sizes: Sequence[int], work: Callable[..., Any],
               action: str) -> List[Any]:
-    from kumo_core.sources.object_store import copies
-    from kumo_core.sources.parallel import run_in_parallel
+    from kumo_core.io.transfer import transfer_files
 
-    if not items:
-        return []
-    stop = threading.Event()
-    with copies(items) as workers:
-        client = _Client(connector, path)
-        logger.info('Snapshot %s of %s: %d files, %d bytes, %d workers',
-                    action, path, len(items), sum(sizes), workers)
-        progress = _Progress(action, path, sum(sizes))
-
-        def run(item: Any, size: int) -> Any:
-            result = _retried(client, work, item, stop)
-            progress.add(size)
-            return result
-
-        # Separate caller contexts preserve scoped spool paths in concurrent jobs.
-        return run_in_parallel(
-            [partial(copy_context().run, run, item, size)
-             for item, size in zip(items, sizes)],
-            workers=workers, stop=stop)
-
-
-def _retried(client: _Client, work: Callable[..., Any], item: Any,
-             stop: threading.Event) -> Any:
-    attempt = 0
-    while True:
-        _stopped(stop)
-        current = client.current
-        try:
-            return work(current, item, stop)
-        except (FileNotFoundError, PermissionError):
-            raise
-        except OSError as error:
-            if attempt + 1 == _ATTEMPTS:
-                raise
-            logger.warning('Retrying a snapshot transfer after: %s', error)
-            client.renew(current)
-            stop.wait(2**attempt)
-            attempt += 1
-
-
-def _stopped(stop: threading.Event) -> None:
-    from kumo_core.sources.parallel import WorkCancelled
-
-    if stop.is_set():
-        raise WorkCancelled('abandoned after another transfer failed')
+    return transfer_files(lambda: _location(connector, path)[0], items,
+                          sizes, work, action)
 
 
 def _read_json(filesystem: FileSystem, path: str) -> Optional[Any]:
@@ -229,7 +151,6 @@ def store(snapshot: Any, settings: Any) -> None:
 
 def export(snapshot: Any, connector: Any, path: str) -> str:
     from diskgraph import snapshot_range_checksums
-
     from kumo.engine._provenance import environment
     source = Path(snapshot.index_path)
     graph_key, data_version = snapshot._graph_key, snapshot._data_version

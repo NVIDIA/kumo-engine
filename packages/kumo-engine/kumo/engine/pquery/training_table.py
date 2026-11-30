@@ -6,18 +6,12 @@ import hashlib
 import json
 import os
 import warnings
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
-
-from kumo_core.artifacts import PROVENANCE_FILE
-from kumo_core.model_plan import TrainingTableGenerationPlan
-from kumo_core.training.table import TrainTableRequest
-from kumoapi.model_plan import \
-    TrainingTableGenerationPlan as PublicGenerationPlan
-from kumoapi.train import TrainingTableSpec
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from kumo.engine import _provenance as provenance
 from kumo.engine._manifest import (
@@ -33,8 +27,15 @@ from kumo.engine._manifest import (
 from kumo.engine._prep_cost import Start, build_cost, directory_bytes, start
 from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
+from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile
+from kumo_core.model_plan import TrainingTableGenerationPlan
+from kumo_core.training.table import TrainTableRequest
+from kumoapi.model_plan import TrainingTableGenerationPlan as PublicGenerationPlan
+from kumoapi.train import TrainingTableSpec
 
 if TYPE_CHECKING:
+    from kumo.engine.pquery.predictive_query import PredictiveQuery
     from kumo.engine.trainer.output_config import TrainingTableOutputConfig
 
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
@@ -80,13 +81,12 @@ class TrainingTable:
         destination."""
         import tempfile
 
+        from kumo.engine._scratch import get_scratch_dir
         from kumo_core.training.export import (
             export_train_table,
             identity,
             read_spec,
         )
-
-        from kumo.engine._scratch import get_scratch_dir
 
         connector = output_config.connector
         write_files = getattr(connector.sink_backend, "write_files", None)
@@ -104,9 +104,8 @@ class TrainingTable:
                                                        output_config))
 
     def _export_sidecars(self, connector, output_config) -> Dict[str, Any]:
-        from kumo_core.sources import layout
-
         from kumo.engine.connector import is_file_destination
+        from kumo_core.sources import layout
 
         name = output_config.table_name
         if (not is_file_destination(connector, name)
@@ -129,7 +128,7 @@ class TrainingTable:
 
     @classmethod
     def load_from_connector(cls, connector: Any, *, path: str,
-                            pquery: "PredictiveQuery",  # noqa: F821
+                            pquery: "PredictiveQuery",
                             snapshot: GraphSnapshot) -> "TrainingTable":
         r"""Load a table written by :meth:`export` against ``snapshot``.
 
@@ -138,11 +137,10 @@ class TrainingTable:
         """
         import shutil
 
-        from kumo_core.sources.object_store import _source_version
-
         from kumo.engine._mlops import MLOps, on_root
         from kumo.engine.connector import FileConnector
         from kumo.engine.trainer.trainer import _fetch_dir, fetch_parquet
+        from kumo_core.sources.object_store import _source_version
 
         location = (connector.root.uri(path.lstrip('/'))
                     if isinstance(connector, MLOps) else path)
@@ -171,9 +169,8 @@ class TrainingTable:
             shutil.rmtree(local, ignore_errors=True)
 
     def _store(self, settings: Any) -> None:
-        from pyarrow.fs import FileType
-
         from kumo.engine.connector import file_store
+        from pyarrow.fs import FileType
 
         path = settings.root.location(f'training_tables/{self.id}/')
         try:
@@ -188,9 +185,13 @@ class TrainingTable:
                 f"Could not store training table {self.id} under the "
                 f"artifact root: {error}") from error
 
-    def _upload(self, filesystem: Any, path: str) -> None:
+    def _upload(
+        self, filesystem: Any, path: str,
+        on_uploaded: Callable[[ArtifactFile], None] | None = None,
+    ) -> None:
         import tempfile
 
+        from kumo.engine._scratch import get_scratch_dir
         from kumo_core.artifact_export import export_selected_files
         from kumo_core.object_store_sink import _ArrowExportFiles
         from kumo_core.training.export import (
@@ -199,8 +200,6 @@ class TrainingTable:
             read_spec,
         )
 
-        from kumo.engine._scratch import get_scratch_dir
-
         root = get_scratch_dir()
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as spill:
@@ -208,7 +207,8 @@ class TrainingTable:
                 iter_export_parts(str(self.staging_dir), spill), path,
                 fs=_ArrowExportFiles(filesystem, None),
                 identity=identity(read_spec(str(self.staging_dir))),
-                copy_parquet=partial(_move_each, filesystem),
+                copy_parquet=partial(_move_each, filesystem,
+                                     on_uploaded=on_uploaded),
                 sidecars=self._sidecars())
 
     @classmethod
@@ -217,7 +217,7 @@ class TrainingTable:
         source_table: SourceTable,
         spec: TrainingTableSpec,
         *,
-        pq: "PredictiveQuery",  # noqa: F821
+        pq: "PredictiveQuery",
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
@@ -246,10 +246,10 @@ class TrainingTable:
     @classmethod
     def _from_rows(
         cls,
-        source_table: SourceTable,
+        source_table: SourceTable | Path,
         spec: TrainingTableSpec,
         *,
-        pq: "PredictiveQuery",  # noqa: F821
+        pq: "PredictiveQuery",
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
@@ -258,6 +258,11 @@ class TrainingTable:
     ) -> "TrainingTable":
         # Local imports keep the immutable descriptor cheap to import and
         # avoid pquery -> trainer -> pquery cycles.
+        from kumo.engine._embeddings import no_encoder_inference_warnings
+        from kumo.engine._scratch import new_run_id, train_table_scratch_dir
+        from kumo.engine.connector._staging import stage_source_table
+        from kumo.engine.pquery._custom_source import validate_training_source
+        from kumo.engine.pquery.predictive_query import PredictiveQuery
         from kumo_core.io.json import from_json_dict
         from kumo_core.pquery import build_native_pquery_task_plan
         from kumo_core.training.table import (
@@ -269,12 +274,6 @@ class TrainingTable:
             TrainingWorkflowRequest,
         )
         from kumoapi.json_serde import to_json_dict
-
-        from kumo.engine._embeddings import no_encoder_inference_warnings
-        from kumo.engine._scratch import new_run_id, train_table_scratch_dir
-        from kumo.engine.connector._staging import stage_source_table
-        from kumo.engine.pquery._custom_source import validate_training_source
-        from kumo.engine.pquery.predictive_query import PredictiveQuery
 
         if not isinstance(pq, PredictiveQuery):
             raise TypeError("pq must be a kumo.engine PredictiveQuery")
@@ -293,12 +292,17 @@ class TrainingTable:
         started = start()
         run_id = new_run_id()
         run_dir = train_table_scratch_dir(run_id)
-        rows_path, staged = stage_source_table(source_table,
-                                               run_dir / "source-table")
-        version = version or staged
-        source = source or provenance.source_table(
-            source_table.connector, source_table.table_name, source_table.sql,
-            version, record_sources=_record_sources(snapshot))
+        if isinstance(source_table, Path):
+            if source is None:
+                raise ValueError("Downloaded training rows require source provenance")
+            rows_path = source_table
+        else:
+            rows_path, staged = stage_source_table(source_table,
+                                                  run_dir / "source-table")
+            version = version or staged
+            source = source or provenance.source_table(
+                source_table.connector, source_table.table_name, source_table.sql,
+                version, record_sources=_record_sources(snapshot))
         generation_plan = from_json_dict(
             to_json_dict(public_plan),
             TrainingTableGenerationPlan,
@@ -370,10 +374,9 @@ class TrainingTable:
 
 def _stored_parts(connector: Any,
                   path: str) -> Optional[Tuple[Any, str, List[Any]]]:
-    from pyarrow.fs import FileType
-
     from kumo.engine.connector import file_store
     from kumo.engine.trainer.trainer import _require_success
+    from pyarrow.fs import FileType
 
     store = file_store(connector, path)
     if store is None:
@@ -404,11 +407,20 @@ def _signature(files: List[Any]) -> List[Tuple[str, int, Any]]:
                   or info.base_name == '_SUCCESS')
 
 
-def _move_each(filesystem: Any, parts: Iterator[str], output: str) -> None:
+def _move_each(
+    filesystem: Any, parts: Iterator[str], output: str,
+    on_uploaded: Callable[[ArtifactFile], None] | None = None,
+) -> None:
     from kumo_core.object_store_sink import upload_file
 
     def move(part: str) -> None:
-        upload_file(filesystem, part, output + os.path.basename(part))
+        destination = output + os.path.basename(part)
+        if on_uploaded is None:
+            upload_file(filesystem, part, destination)
+        else:
+            from kumo_core.io.artifact import upload_file as verified_upload
+
+            on_uploaded(verified_upload(filesystem, Path(part), destination))
         os.remove(part)
 
     with ThreadPoolExecutor(max_workers=1) as pool:

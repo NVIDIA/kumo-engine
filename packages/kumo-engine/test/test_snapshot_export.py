@@ -228,7 +228,7 @@ def test_an_interrupted_reexport_leaves_the_last_export_loadable(
     rebuilt = _rebuilt(snapshot, tmp_path, 'rebuilt')
     with monkeypatch.context() as patch:
         patch.setattr(snapshot_io, '_open_output', interrupted)
-        patch.setattr(snapshot_io, '_ATTEMPTS', 1)
+        patch.setattr('kumo_core.io.transfer._ATTEMPTS', 1)
         with pytest.raises(OSError, match='connection reset'):
             _put(rebuilt, exports)
     assert _generation(exported) == first

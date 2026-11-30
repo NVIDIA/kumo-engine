@@ -1,0 +1,423 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Shared MLOps storage, exact physical builds, and recoverable replication."""
+
+import json
+from dataclasses import fields, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import kumo.engine as kumo
+import pyarrow as pa
+import pytest
+from kumo.engine._artifact_io import find_reference
+from kumo.engine._scratch import scoped_scratch_dir
+from kumo.engine.cluster import _ArtifactWorker
+from kumo_core.distributed import ComputeWorker
+from pyarrow import parquet
+
+
+@pytest.fixture
+def artifact_graph(tmp_path: Path) -> kumo.Graph:
+    """Provide a small real native graph without external services."""
+    source = tmp_path / "source"
+    source.mkdir()
+    parquet.write_table(
+        pa.table({"id": range(64), "target": [True, False] * 32}),
+        source / "users.parquet",
+    )
+    connector = kumo.FileConnector(root_dir=str(source))
+    return kumo.Graph(
+        tables={
+            "users": kumo.Table.from_source_table(
+                connector["users.parquet"], primary_key="id"
+            ).infer_metadata()
+        },
+        edges=[],
+    )
+
+
+def _worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> _ArtifactWorker:
+    import ray
+
+    monkeypatch.setattr(
+        ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: root.name),
+    )
+    return _ArtifactWorker(str(root))
+
+
+def test_mlops_and_cluster_share_one_storage_object(tmp_path: Path) -> None:
+    """Existing MLOps normalization also supplies cluster storage unchanged."""
+    store = kumo.ArtifactStore(str(tmp_path))
+    settings = kumo.MLOps(store)
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), settings)
+
+    assert settings.root is store and cluster.store is store
+    assert store.uri("snapshots") == f"{tmp_path}/snapshots"
+    assert not cluster.workers
+
+
+def test_source_versions_are_stable_only_within_their_evidence() -> None:
+    """Known versions reuse builds; unknown versions invalidate each new staging."""
+    from kumo.engine.graph import _SnapshotSources
+    from kumo_core.sources.identity import SourceVersion
+
+    known = _SnapshotSources({"users": SourceVersion("v1", "exact")}, {}, {})
+    assert known.data_version("seconds") == replace(known).data_version("seconds")
+    assert known.data_version("seconds") != known.data_version("milliseconds")
+    unknown = _SnapshotSources({"users": "v1"}, {}, {})
+    assert unknown.data_version("seconds") == unknown.data_version("seconds")
+    assert unknown.data_version("seconds") != _SnapshotSources(
+        {"users": "v1"}, {}, {}
+    ).data_version("seconds")
+
+
+def test_cluster_context_releases_workers_on_exception(tmp_path: Path) -> None:
+    """Explicit cluster ownership releases actors when user code raises."""
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path))
+    cluster._runtime = Mock()
+
+    with pytest.raises(ValueError, match="caller"), cluster as active:
+        assert active is cluster
+        raise ValueError("caller")
+
+    cluster._runtime.start.assert_called_once()
+    cluster._runtime.close.assert_called_once()
+
+
+def test_source_privacy_is_preserved_across_publication_reuse(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A private graph cannot reuse table provenance from a recorded publication."""
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    worker = _worker(tmp_path / "producer", monkeypatch)
+    public = worker.snapshot(store, artifact_graph, ("seconds", True))
+    query = "PREDICT users.target FOR EACH users.id"
+    first = worker.generate_training_table(store, public, query, None)
+    private = worker.snapshot(store, artifact_graph, ("seconds", False))
+    second = worker.generate_training_table(store, private, query, None)
+
+    assert private.build_id == public.build_id
+    assert private.location != public.location
+    assert second.snapshot == private
+    assert second.manifest.parents.snapshot.record_sources is False
+    assert first.location != second.location
+    assert str(tmp_path / "source") not in json.dumps(second.manifest.to_dict())
+
+
+def test_shared_store_preserves_training_weights_and_local_object_api(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+) -> None:
+    """Local publishers and restorers share the portable split and weight format."""
+    from kumo_core.training.custom_table import contract
+    from kumo_core.training.export import export_train_table, read_spec, stage_parts
+    from kumoapi.train import TrainingTableSpec
+
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    with scoped_scratch_dir(tmp_path / "producer"):
+        snapshot = artifact_graph.snapshot()
+        query = kumo.PredictiveQuery._from_snapshot(
+            snapshot, "PREDICT users.target FOR EACH users.id"
+        )
+        generated = query.generate_training_table(snapshot)
+        exported = export_train_table(
+            str(generated.staging_dir), str(tmp_path / "exported")
+        )
+        rows = parquet.read_table(exported[0])
+        weighted = rows.append_column(
+            "WEIGHT", pa.repeat(pa.scalar(2.5), rows.num_rows)
+        )
+        weighted_source = tmp_path / "weighted-source"
+        weighted_source.mkdir()
+        parquet.write_table(weighted, weighted_source / "weighted.parquet")
+        local = kumo.TrainingTable.from_source_table(
+            kumo.FileConnector(root_dir=str(weighted_source))["weighted.parquet"],
+            TrainingTableSpec(split_col="SPLIT", weight_col="WEIGHT"),
+            pq=query,
+            snapshot=snapshot,
+        )
+        snapshot_ref = store.publish_snapshot(snapshot)
+        table_ref = store.publish_training_table(local, snapshot_ref)
+    with scoped_scratch_dir(tmp_path / "consumer"):
+        restored = store.restore_training_table(table_ref)
+
+    parts = stage_parts(read_spec(str(restored.staging_dir)))
+    column = contract()["weight_output_column"]
+    for names in parts.values():
+        for name in names:
+            values = parquet.read_table(restored.staging_dir / name)[column]
+            assert values.to_pylist() == [2.5] * len(values)
+    assert restored.id == table_ref.id
+    assert restored.manifest == table_ref.manifest
+    assert restored.tt_id
+
+
+@pytest.mark.parametrize("mode", ["empty", "duplicate", "invalid_checksum"])
+def test_invalid_training_row_inventory_is_rejected(mode: str) -> None:
+    """Artifact references cannot authorize empty, duplicate, or unverified files."""
+    from kumo_core.io.artifact import ArtifactFile
+    from kumo_core.model_plan import TrainingTableGenerationPlan
+
+    snapshot = kumo.SnapshotArtifact("graph@version", "build", "snapshot", "id", None)
+    good = ArtifactFile("part.parquet", 1, "a" * 64)
+    inventory: tuple[ArtifactFile, ...] = ()
+    if mode == "duplicate":
+        inventory = (good, good)
+    elif mode == "invalid_checksum":
+        inventory = (replace(good, sha256="invalid"),)
+
+    with pytest.raises(ValueError, match="inventory"):
+        kumo.TrainingTableArtifact(
+            "table",
+            snapshot,
+            "rows",
+            inventory,
+            "query",
+            TrainingTableGenerationPlan(),
+            (),
+            None,
+        )
+
+
+def test_reference_roundtrip_and_independent_physical_caches(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workers share one physical build and table identity across fresh local roots."""
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    producer = _worker(tmp_path / "producer", monkeypatch)
+    receiver = _worker(tmp_path / "receiver", monkeypatch)
+    with scoped_scratch_dir(receiver.root):
+        independent = artifact_graph.snapshot()
+    first = producer.snapshot(store, artifact_graph, ("seconds", True))
+    original_build = independent.index_path
+    assert (
+        json.loads((original_build / "index_metadata.json").read_bytes())[
+            "index_build_id"
+        ]
+        != first.build_id
+    )
+    from kumo_core.diskgraph import ingest
+
+    monkeypatch.setattr(
+        ingest,
+        "execute_diskgraph_ingest",
+        Mock(side_effect=AssertionError("Rebuilt an existing durable snapshot")),
+    )
+    assert receiver.identity() == ("receiver", str(receiver.root))
+    assert receiver.ensure(store, first).artifact == first
+    assert receiver.snapshot(store, artifact_graph, ("seconds", True)) == first
+    resolved = receiver._snapshots[first.location]
+    assert resolved.index_path.is_relative_to(receiver.root)
+    assert (
+        json.loads((resolved.index_path / "index_metadata.json").read_bytes())[
+            "index_build_id"
+        ]
+        == first.build_id
+    )
+    assert original_build.is_dir()
+    query = "PREDICT users.target FOR EACH users.id"
+    table = producer.generate_training_table(store, first, query, None)
+    assert (
+        find_reference(
+            store,
+            "training_table",
+            f"{first.location}/{table.id}",
+            kumo.TrainingTableArtifact,
+        )
+        == table
+    )
+    receipt = receiver.ensure(store, table)
+    restored = receiver._tables[table.location]
+    assert receipt.artifact == table
+    assert restored.id == table.id
+    assert restored.generation_plan == table.generation_plan
+    assert restored.required_stages == table.required_stages
+    assert restored.manifest == table.manifest
+    assert restored.tt_id
+    assert restored.staging_dir.is_relative_to(receiver.root)
+    assert not {"index_path", "staging_dir", "train_table_path"} & {
+        field.name for field in fields(table)
+    }
+    from kumo.engine.pquery import predictive_query
+
+    monkeypatch.setattr(
+        predictive_query,
+        "generate_train_table",
+        Mock(side_effect=AssertionError("Regenerated existing published rows")),
+    )
+    assert receiver.generate_training_table(store, first, query, None) == table
+    restarted = _worker(receiver.root, monkeypatch)
+    assert restarted.ensure(store, table).artifact == table
+    assert restarted._tables[table.location].id == table.id
+
+
+def test_partial_replication_retains_durable_publication_and_can_retry(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A receiver failure does not invalidate committed rows or healthy copies."""
+    ray = pytest.importorskip("ray")
+    from ray.exceptions import RayError
+
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    producer = _worker(tmp_path / "producer", monkeypatch)
+    snapshot = producer.snapshot(store, artifact_graph, ("seconds", True))
+    table = producer.generate_training_table(
+        store, snapshot, "PREDICT users.target FOR EACH users.id", None
+    )
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), store)
+    actors = [Mock(), Mock()]
+    cluster._runtime._workers = [
+        ComputeWorker(str(index), str(tmp_path), 1, actor)
+        for index, actor in enumerate(actors)
+    ]
+    cluster._runtime._active = True
+    healthy = kumo.ArtifactReplica("0", table)
+    get = Mock(
+        side_effect=[
+            healthy,
+            RayError("unavailable"),
+            healthy,
+            kumo.ArtifactReplica("1", table),
+        ]
+    )
+    monkeypatch.setattr(ray, "get", get)
+
+    with pytest.raises(kumo.ArtifactReplicationError) as failed:
+        cluster.replicate(table)
+
+    assert failed.value.artifact == table
+    assert failed.value.failed_nodes == ("1",)
+    assert (
+        find_reference(
+            store,
+            "training_table",
+            f"{snapshot.location}/{table.id}",
+            kumo.TrainingTableArtifact,
+        )
+        == table
+    )
+    assert len(cluster.replicate(table)) == 2
+    assert cluster._runtime._active
+
+
+def test_corrupt_rows_are_rejected_before_native_normalization(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Published file hashes detect corruption before a receiver exposes the table."""
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    producer = _worker(tmp_path / "producer", monkeypatch)
+    receiver = _worker(tmp_path / "receiver", monkeypatch)
+    snapshot = producer.snapshot(store, artifact_graph, ("seconds", True))
+    artifact = producer.generate_training_table(
+        store, snapshot, "PREDICT users.target FOR EACH users.id", None
+    )
+    filesystem, path = store.filesystem(f"{artifact.location}/{artifact.files[0].name}")
+    with filesystem.open_output_stream(path) as writer:
+        writer.write(b"corrupt")
+
+    with pytest.raises(ValueError, match="checksum"):
+        receiver.ensure(store, artifact)
+
+    assert artifact.location not in receiver._tables
+    assert list((receiver.root / "artifacts").rglob("*.partial"))
+
+
+def test_physical_build_mismatch_is_rejected(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Logical graph identity alone cannot authorize a native table dependency."""
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    worker = _worker(tmp_path / "producer", monkeypatch)
+    artifact = worker.snapshot(store, artifact_graph, ("seconds", True))
+    with (
+        scoped_scratch_dir(tmp_path / "receiver"),
+        pytest.raises(ValueError, match="physical build"),
+    ):
+        store.restore_snapshot(replace(artifact, build_id="other-build"))
+
+
+def test_request_error_does_not_invalidate_worker(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid query leaves the worker usable for later valid requests."""
+    worker = _worker(tmp_path / "producer", monkeypatch)
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    snapshot = worker.snapshot(store, artifact_graph, ("seconds", True))
+    with pytest.raises(ValueError):
+        worker.generate_training_table(store, snapshot, "invalid", None)
+    artifact = worker.generate_training_table(
+        store, snapshot, "PREDICT users.target FOR EACH users.id", None
+    )
+    assert worker.ensure(store, artifact).artifact == artifact
+
+
+def test_real_ray_artifact_replication(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate processes produce once, replicate, and recover without driver paths."""
+    import tempfile
+
+    ray = pytest.importorskip("ray")
+    if ray.is_initialized():
+        pytest.skip("This test owns its Ray runtime")
+    monkeypatch.setenv("RAY_USAGE_STATS_ENABLED", "0")
+    ray.init(
+        address="local",
+        num_cpus=2,
+        include_dashboard=False,
+        object_store_memory=80 << 20,
+        _node_ip_address="127.0.0.1",
+        _temp_dir=tempfile.mkdtemp(prefix="kumo-artifacts-"),
+    )
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path / "shared"))
+    actor_type = ray.remote(num_cpus=1)(_ArtifactWorker)
+    actors = [
+        actor_type.remote(str(tmp_path / f"worker-{index}")) for index in range(2)
+    ]
+    cluster._runtime._workers = [
+        ComputeWorker(str(index), str(tmp_path), 1, actor)
+        for index, actor in enumerate(actors)
+    ]
+    cluster._runtime._active = True
+    try:
+        snapshot = cluster.snapshot(artifact_graph)
+        table = cluster.generate_training_table(
+            snapshot, "PREDICT users.target FOR EACH users.id"
+        )
+        assert len(cluster.replicate(table)) == 2
+        assert (
+            cluster.generate_training_table(
+                snapshot, "PREDICT users.target FOR EACH users.id"
+            )
+            == table
+        )
+        cluster.close()
+        assert ray.is_initialized()
+        replacement = actor_type.remote(str(tmp_path / "worker-1"))
+        cluster._runtime._workers = [
+            ComputeWorker("replacement", str(tmp_path), 1, replacement)
+        ]
+        cluster._runtime._active = True
+        assert cluster.replicate(table)[0].artifact == table
+    finally:
+        cluster.close()
+        ray.shutdown()

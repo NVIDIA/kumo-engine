@@ -17,23 +17,6 @@ mount.
 
 import sys
 
-from kumo_core.embedding_models import (
-    EmbeddingModelStore,
-    GloVeVectors,
-    TokenEmbeddingModel,
-)
-from kumo_core.prediction_explanation_result import (
-    PredictionExplanationCoverage,
-    PredictionExplanationOptions,
-)
-from kumo_core.utils.nofile import ensure_nofile
-from kumoapi.encoder import TextEmbedding
-from kumoapi.graph import Edge
-from kumoapi.jobs import WriteMode
-from kumoapi.model_plan import TrainingTableGenerationPlan
-from kumoapi.plugin import ModelRegistryLocation
-from kumoapi.table import Column
-
 from kumo.engine import _quiet  # noqa: F401
 from kumo.engine._manifest import (
     ModelManifest,
@@ -44,6 +27,13 @@ from kumo.engine._manifest import (
 from kumo.engine._mlops import MLOps, mlops
 from kumo.engine._monitoring import DriftReport, EvaluationResult
 from kumo.engine._version import __version__
+from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
+from kumo.engine.cluster import (
+    ArtifactReplica,
+    ArtifactReplicationError,
+    ComputeCluster,
+    ComputeClusterConfig,
+)
 from kumo.engine.config import configure
 from kumo.engine.connector import (
     ADLSConnector,
@@ -75,6 +65,7 @@ from kumo.engine.explain.results import (
 )
 from kumo.engine.graph import Graph, GraphSnapshot
 from kumo.engine.pquery import PredictionTable, PredictiveQuery, TrainingTable
+from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
 from kumo.engine.trainer import (
     ModelOutputConfig,
@@ -86,8 +77,31 @@ from kumo.engine.trainer import (
     TrainingResult,
     TrainingTableOutputConfig,
 )
+from kumo_core.embedding_models import (
+    EmbeddingModelStore,
+    GloVeVectors,
+    TokenEmbeddingModel,
+)
+from kumo_core.prediction_explanation_result import (
+    PredictionExplanationCoverage,
+    PredictionExplanationOptions,
+)
+from kumo_core.utils.nofile import ensure_nofile
+from kumoapi.encoder import TextEmbedding
+from kumoapi.graph import Edge
+from kumoapi.jobs import WriteMode
+from kumoapi.model_plan import TrainingTableGenerationPlan
+from kumoapi.plugin import ModelRegistryLocation
+from kumoapi.table import Column
 
 __all__ = [
+    "ArtifactStore",
+    "ArtifactReplica",
+    "ArtifactReplicationError",
+    "ComputeCluster",
+    "ComputeClusterConfig",
+    "SnapshotArtifact",
+    "TrainingTableArtifact",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",
