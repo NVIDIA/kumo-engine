@@ -26,6 +26,8 @@ from tfm.contracts.graph import (
     _has_duplicate_edges,
     utc_us,
 )
+from tfm.data._graph_union import _first_occurrences as _first_occurrences
+from tfm.data._graph_union import share_graph
 from tfm.data.adapters.kumo_graph import from_kumo_graph
 from tfm.data.graph import GraphSampler, RelationalGraph, order_graph_by_hop
 from tfm.extras.kumo_pytorch import SOURCE_REVISION, native_api, temporary_engine
@@ -33,21 +35,6 @@ from tfm.extras.kumo_pytorch import SOURCE_REVISION, native_api, temporary_engin
 
 def _clock(value: datetime | None) -> int:
     return STATIC_TIME if value is None else utc_us(value)
-
-
-def _first_occurrences(values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Stable first-row selection and inverse, with an integer-pair overflow fallback."""
-    _unique, inverse = (
-        torch.unique(values, return_inverse=True)
-        if values.ndim == 1
-        else torch.unique(values, dim=0, return_inverse=True)
-    )
-    first = torch.full((len(_unique),), len(values), dtype=torch.long)
-    first.scatter_reduce_(0, inverse, torch.arange(len(values)), reduce="amin")
-    order = first.argsort()
-    remap = torch.empty_like(order)
-    remap[order] = torch.arange(len(order))
-    return first[order], remap[inverse]
 
 
 @dataclass
@@ -425,33 +412,7 @@ class NativeGraphSampler(GraphSampler):
         return {"nodes": nodes, "edges": edges}
 
     def _union(self, batch: GraphBatch, nodes: dict[str, Any]) -> GraphBatch:
-        batch.assert_validated()
-        first, inverse = {}, {}
-        for name, node in nodes.items():
-            first[name], inverse[name] = _first_occurrences(node["ids"])
-        edges, clocks = {}, {}
-        for role, index in batch.edge_index.items():
-            source, _, target = role
-            remapped = torch.stack((inverse[source][index[0]], inverse[target][index[1]]))
-            source_size, target_size = len(first[source]), len(first[target])
-            keys = (
-                remapped[0] * target_size + remapped[1]
-                if source_size * target_size <= torch.iinfo(torch.int64).max
-                else remapped.T
-            )
-            chosen, _inverse = _first_occurrences(keys)
-            edges[role], clocks[role] = remapped[:, chosen], batch.edge_available_us[role][chosen]
-        return GraphBatch(
-            batch.anchors,
-            batch.root_type,
-            {n: batch.node_features[n][indices] for n, indices in first.items()},
-            {n: torch.zeros(len(indices), dtype=torch.long) for n, indices in first.items()},
-            {n: batch.node_available_us[n][indices] for n, indices in first.items()},
-            edges,
-            clocks,
-            inverse[batch.root_type][batch.root_index],
-            sharing="shared",
-        )
+        return share_graph(batch, nodes)
 
     @property
     def tie_policy(self) -> str:

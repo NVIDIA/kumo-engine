@@ -91,7 +91,14 @@ The tensor adapter consumes delivered features, masks and clocks directly. It
 does not look up Python events or invoke a Python tokenizer during model
 batching. Native graph deliveries still pass the graph contracts, including
 temporal validation, duplicate rejection, sample alignment and mutation guards.
-CPU validation metadata remains separate from the tensors needed for execution.
+CPU validation metadata remains separate from the tensors needed for execution. Shared native graph assembly uses the same stable tensor union as
+compatibility sampling, preserving first-occurrence node/edge order and clocks.
+The original disjoint graph is validated before sharing. Hop ordering uses
+bounded tensor distance propagation and stable shell ordering. Scalar feature
+buffers may be borrowed during assembly; masked and stacked output features
+own their storage. Native buffers are never modified, and non-finite/missing
+values and finite-to-float32 overflow retain their existing rules. Producer
+lookahead and worker count are unchanged.
 
 Undated profile attributes retain their static contract. Dated milestones are
 retrieved separately at the prediction cutoff and carry their own ages. They

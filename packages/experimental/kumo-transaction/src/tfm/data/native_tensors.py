@@ -26,6 +26,7 @@ from tfm.contracts.graph import (
 )
 from tfm.contracts.kvt import KeyValueTimeBatch
 from tfm.contracts.table_source import TableSource
+from tfm.data._graph_union import share_graph as _share_graph
 from tfm.data.adapters.kumo_graph import from_kumo_graph
 from tfm.data.graph import order_graph_by_hop
 from tfm.data.native_source import AVAILABLE_US
@@ -35,10 +36,14 @@ def _pad_events(value: Tensor) -> Tensor:
     return value if value.shape[1] else value.new_zeros((value.shape[0], 1, *value.shape[2:]))
 
 
-def _owned(value: Tensor) -> Tensor:
+def _borrow_cpu(value: Tensor) -> Tensor:
     if value.device.type != "cpu":
         raise SchemaError("Native tensor adaptation requires CPU delivery")
-    return value.detach().clone()
+    return value.detach()
+
+
+def _owned(value: Tensor) -> Tensor:
+    return _borrow_cpu(value).clone()
 
 
 def event_grid(history: Mapping[str, Any]) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
@@ -86,42 +91,6 @@ def _bindings(metadata: Mapping[str, Any]) -> tuple[tuple[GraphAnchor, ...], tup
 class _GraphDelivery:
     inputs: Mapping[str, Any]
     metadata: Mapping[str, Any]
-
-
-def _share_graph(batch: GraphBatch, nodes: Mapping[str, Any]) -> GraphBatch:
-    batch.assert_validated()
-    if len({anchor.cutoff for anchor in batch.anchors}) != 1:
-        raise SchemaError("Shared native graphs require identical anchor cutoffs")
-    first, inverse = {}, {}
-    for name, node in nodes.items():
-        seen, positions, remap = {}, [], []
-        for i, key in enumerate(node["ids"].tolist()):
-            if key not in seen:
-                seen[key] = len(positions)
-                positions.append(i)
-            remap.append(seen[key])
-        first[name] = torch.tensor(positions, dtype=torch.long)
-        inverse[name] = torch.tensor(remap, dtype=torch.long)
-    edges, clocks = {}, {}
-    for role, index in batch.edge_index.items():
-        source, _, target = role
-        remapped = torch.stack((inverse[source][index[0]], inverse[target][index[1]]))
-        selected = {}
-        for i, (send, receive) in enumerate(remapped.T.tolist()):
-            selected.setdefault((send, receive), i)
-        chosen = torch.tensor(list(selected.values()), dtype=torch.long)
-        edges[role], clocks[role] = remapped[:, chosen], batch.edge_available_us[role][chosen]
-    return GraphBatch(
-        batch.anchors,
-        batch.root_type,
-        {name: batch.node_features[name][indices] for name, indices in first.items()},
-        {name: torch.zeros(len(indices), dtype=torch.long) for name, indices in first.items()},
-        {name: batch.node_available_us[name][indices] for name, indices in first.items()},
-        edges,
-        clocks,
-        inverse[batch.root_type][batch.root_index],
-        sharing="shared",
-    )
 
 
 class NativeTensorAdapter:
@@ -320,8 +289,10 @@ class NativeTensorAdapter:
             )
             for alias, column in numeric.items():
                 raw_values = fields[column]["values"]
-                values = _owned(raw_values.float())
-                observed = _owned(fields[column]["valid"].bool())
+                # Borrow only until from_kumo_graph stacks fresh feature storage.
+                # Neither conversion, masking nor stacking mutates native buffers.
+                values = _borrow_cpu(raw_values).float()
+                observed = _borrow_cpu(fields[column]["valid"]).bool()
                 if bool((observed & torch.isfinite(raw_values) & ~torch.isfinite(values)).any()):
                     raise SchemaError(f"{name}.{column}: graph value overflows float32")
                 finite = observed & torch.isfinite(values)

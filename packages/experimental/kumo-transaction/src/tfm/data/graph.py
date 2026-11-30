@@ -526,49 +526,46 @@ def order_graph_by_hop(batch: GraphBatch, depth: int) -> GraphBatch:
     batch.assert_validated()
     if depth < 1 or any(x.device.type != "cpu" for x in batch.node_features.values()):
         raise ValueError("Build hop ordering on CPU with positive depth before device transfer")
-    adjacency: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    for (source, _, target), edges in batch.edge_index.items():
-        for send, receive in edges.t().tolist():
-            a, b = (source, send), (target, receive)
-            adjacency.setdefault(a, set()).add(b)
-            adjacency.setdefault(b, set()).add(a)
-    distances = {(batch.root_type, i): 0 for i in batch.root_index.tolist()}
-    queue = deque(distances)
-    while queue:
-        parent = queue.popleft()
-        for child in sorted(adjacency.get(parent, ())):
-            if child not in distances:
-                distances[child] = distances[parent] + 1
-                queue.append(child)
-    if (
-        len(distances) != sum(len(x) for x in batch.node_features.values())
-        or max(distances.values(), default=0) > depth
-    ):
+    # Bounded synchronous relaxation computes the same undirected minimum
+    # distances without materializing Python nodes, adjacency sets or queues.
+    distance = {
+        name: torch.full((len(x),), depth + 1, dtype=torch.long)
+        for name, x in batch.node_features.items()
+    }
+    distance[batch.root_type][batch.root_index] = 0
+    for _ in range(depth):
+        following = {name: value.clone() for name, value in distance.items()}
+        for (source, _, target), index in batch.edge_index.items():
+            following[target].scatter_reduce_(
+                0, index[1], distance[source][index[0]] + 1, reduce="amin"
+            )
+            following[source].scatter_reduce_(
+                0, index[0], distance[target][index[1]] + 1, reduce="amin"
+            )
+        if all(torch.equal(following[name], value) for name, value in distance.items()):
+            break
+        distance = following
+    if any(bool((value > depth).any()) for value in distance.values()):
         raise ValueError("Retrieved graph has unreachable nodes or exceeds requested hop depth")
     order, inverse, hops, node_counts = {}, {}, {}, {}
-    for name, features in batch.node_features.items():
-        indices = sorted(range(len(features)), key=lambda i: (distances[name, i], i))
-        order[name] = torch.tensor(indices, dtype=torch.long)
-        inverse[name] = torch.empty(len(features), dtype=torch.long)
-        inverse[name][order[name]] = torch.arange(len(features))
-        hops[name] = torch.tensor([distances[name, i] for i in indices], dtype=torch.long)
-        node_counts[name] = tuple(int((hops[name] == h).sum()) for h in range(depth + 1))
+    for name, value in distance.items():
+        order[name] = value.argsort(stable=True)
+        inverse[name] = torch.empty_like(order[name])
+        inverse[name][order[name]] = torch.arange(len(value))
+        hops[name] = value[order[name]]
+        node_counts[name] = tuple(torch.bincount(value, minlength=depth + 1).tolist())
     edges, clocks, edge_counts = {}, {}, {}
     for role, original in batch.edge_index.items():
         source, _, target = role
-        indices = [
-            i
-            for i, receive in enumerate(original[1].tolist())
-            if distances[target, receive] < depth
-        ]
-        indices.sort(key=lambda i: (distances[target, int(original[1, i])], i))
-        selected = torch.tensor(indices, dtype=torch.long)
+        receiver = distance[target][original[1]]
+        selected = (receiver < depth).nonzero().flatten()
+        selected = selected[receiver[selected].argsort(stable=True)]
         edges[role] = torch.stack(
             (inverse[source][original[0, selected]], inverse[target][original[1, selected]])
         )
         clocks[role] = batch.edge_available_us[role][selected]
-        receiver_hop = hops[target][edges[role][1]]
-        edge_counts[role] = tuple(int((receiver_hop == h).sum()) for h in range(depth))
+        receiver_hop = receiver[selected]
+        edge_counts[role] = tuple(torch.bincount(receiver_hop, minlength=depth).tolist())
     return replace(
         batch,
         node_features={name: x[order[name]] for name, x in batch.node_features.items()},

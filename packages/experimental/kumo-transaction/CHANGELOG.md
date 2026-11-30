@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Share stable tensor node/edge unions across native graph adapters, preserve
+  validation before unioning, and compute hop ordering with tensor distances
+  and stable sorting. Borrow scalar feature buffers only until fresh output
+  assembly, retaining missingness, overflow and buffer-ownership checks.
+
 - Validate every original native history path before unioning aliases; apply
   supported terminal source filters before projection and reject unsupported
   intermediate filters independently of declaration order. Retain populated
