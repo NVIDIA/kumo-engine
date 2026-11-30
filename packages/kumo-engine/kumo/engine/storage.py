@@ -5,18 +5,21 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
 from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.connector import Connector
+from kumo.settings import ArtifactRoot as SharedArtifactRoot
+from kumo_core.io.artifact import ArtifactFile
 from pyarrow.fs import FileSystem
 
 if TYPE_CHECKING:
     from kumo.engine.graph import GraphSnapshot
     from kumo.engine.pquery import TrainingTable
 
-ArtifactRoot: TypeAlias = str | tuple[Connector, str]
+ArtifactRoot: TypeAlias = str | tuple[Connector, str] | SharedArtifactRoot
 
 
 @dataclass(frozen=True, init=False)
@@ -38,6 +41,13 @@ class ArtifactStore:
     def __init__(self, root: ArtifactRoot) -> None:
         from kumo.engine.connector import connector_for_root, is_file_destination
 
+        if isinstance(root, SharedArtifactRoot):
+            if root.connector is None:
+                root = root.location
+            elif isinstance(root.connector, Connector):
+                root = (root.connector, root.location)
+            else:
+                raise TypeError("ArtifactRoot.connector must be an Engine connector")
         if not root:
             raise ValueError("Artifact storage needs an artifact_root")
         if isinstance(root, str):
@@ -56,6 +66,24 @@ class ArtifactStore:
         object.__setattr__(self, "connector", connector)
         object.__setattr__(self, "path", path)
         object.__setattr__(self, "_uri", uri)
+
+    def same_location(self, other: ArtifactStore) -> bool:
+        """Compare configured roots without opening clients or contacting storage.
+
+        Args:
+            other: MLOps or cluster store to compare.
+        Returns:
+            Whether connector configuration, account identity, and root agree.
+        """
+        identity = self.connector.identity
+        other_identity = other.connector.identity
+        return (
+            self.connector.source_type == other.connector.source_type
+            and self.connector.config == other.connector.config
+            and self.path.rstrip("/") == other.path.rstrip("/")
+            and (None if identity is None else identity._config)
+            == (None if other_identity is None else other_identity._config)
+        )
 
     def location(self, relative: str) -> str:
         """Return a connector-relative location.
@@ -96,11 +124,17 @@ class ArtifactStore:
             raise ValueError("Artifact storage requires a file destination")
         return resolved
 
-    def publish_snapshot(self, snapshot: GraphSnapshot) -> SnapshotArtifact:
+    def publish_snapshot(
+        self,
+        snapshot: GraphSnapshot,
+        *,
+        on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
+    ) -> SnapshotArtifact:
         """Publish a local graph using the MLOps snapshot format.
 
         Args:
             snapshot: Completed snapshot on the calling machine.
+            on_file_uploaded: Notification after each shared object closes successfully.
         Returns:
             Durable physical build reference containing no worker-local paths.
         Raises:
@@ -109,7 +143,7 @@ class ArtifactStore:
         """
         from kumo.engine._artifact_io import publish_snapshot
 
-        return publish_snapshot(self, snapshot)
+        return publish_snapshot(self, snapshot, on_file_uploaded)
 
     def restore_snapshot(self, artifact: SnapshotArtifact) -> GraphSnapshot:
         """Restore a verified physical graph into this process's scratch root.
@@ -127,13 +161,18 @@ class ArtifactStore:
         return restore_snapshot(self, artifact)
 
     def publish_training_table(
-        self, table: TrainingTable, snapshot: SnapshotArtifact
+        self,
+        table: TrainingTable,
+        snapshot: SnapshotArtifact,
+        *,
+        on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
     ) -> TrainingTableArtifact:
         """Publish portable rows with their exact graph dependency.
 
         Args:
             table: Completed local training rows.
             snapshot: Published graph against which the rows were generated.
+            on_file_uploaded: Notification after each portable part finishes upload.
         Returns:
             Durable row inventory, provenance, and generation settings.
         Raises:
@@ -142,7 +181,7 @@ class ArtifactStore:
         """
         from kumo.engine._artifact_io import publish_training_table
 
-        return publish_training_table(self, table, snapshot)
+        return publish_training_table(self, table, snapshot, on_file_uploaded)
 
     def restore_training_table(self, artifact: TrainingTableArtifact) -> TrainingTable:
         """Restore a graph and verified rows into local training-table staging.

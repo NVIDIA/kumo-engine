@@ -10,8 +10,9 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from contextvars import copy_context
+from dataclasses import dataclass
 from functools import partial
-from typing import TypeVar
+from typing import Generic, TypeVar
 
 from pyarrow.fs import FileSystem
 
@@ -23,6 +24,19 @@ Item = TypeVar("Item")
 Result = TypeVar("Result")
 _ATTEMPTS = 3
 _PROGRESS_SECONDS = 30
+
+
+@dataclass(frozen=True)
+class TransferWork(Generic[Item, Result]):
+    """Transfer work with a serialized notification outside the upload retry loop.
+
+    Args:
+        run: Filesystem I/O that may be retried.
+        completed: Called once after a successful stream close.
+    """
+
+    run: Callable[[FileSystem, Item, threading.Event], Result]
+    completed: Callable[[Result], None]
 
 
 def check_cancelled(stop: threading.Event) -> None:
@@ -75,7 +89,8 @@ def transfer_files(
     filesystem: Callable[[], FileSystem],
     items: Sequence[Item],
     sizes: Sequence[int],
-    work: Callable[[FileSystem, Item, threading.Event], Result],
+    work: Callable[[FileSystem, Item, threading.Event], Result]
+    | TransferWork[Item, Result],
     action: str,
 ) -> list[Result]:
     """Transfer files or ranges using the shared I/O and memory budget.
@@ -102,6 +117,9 @@ def transfer_files(
     moved = 0
     started = last_logged = time.monotonic()
     progress_lock = threading.Lock()
+    notification_lock = threading.Lock()
+    callback = work.completed if isinstance(work, TransferWork) else None
+    operation = work.run if isinstance(work, TransferWork) else work
     with copies(items) as workers:
         client = _Client(filesystem)
         logger.info(
@@ -114,7 +132,11 @@ def transfer_files(
 
         def run(item: Item, size: int) -> Result:
             nonlocal moved, last_logged
-            result = _retried(client, work, item, stop)
+            result = _retried(client, operation, item, stop)
+            if callback is not None:
+                with notification_lock:
+                    check_cancelled(stop)
+                    callback(result)
             with progress_lock:
                 moved += size
                 now = time.monotonic()

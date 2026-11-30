@@ -42,10 +42,13 @@ def artifact_graph(tmp_path: Path) -> kumo.Graph:
 def _worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> _ArtifactWorker:
     import ray
 
+    monkeypatch.setattr("kumo.settings._configured", None)
     monkeypatch.setattr(
         ray,
         "get_runtime_context",
-        lambda: SimpleNamespace(get_node_id=lambda: root.name),
+        lambda: SimpleNamespace(
+            get_node_id=lambda: root.name, get_assigned_resources=lambda: {"CPU": 1}
+        ),
     )
     return _ArtifactWorker(str(root))
 
@@ -76,17 +79,11 @@ def test_source_versions_are_stable_only_within_their_evidence() -> None:
     ).data_version("seconds")
 
 
-def test_cluster_context_releases_workers_on_exception(tmp_path: Path) -> None:
-    """Explicit cluster ownership releases actors when user code raises."""
+def test_cluster_lifecycle_is_not_a_context_manager(tmp_path: Path) -> None:
+    """Singleton configuration owns cluster lifecycle explicitly."""
     cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path))
-    cluster._runtime = Mock()
-
-    with pytest.raises(ValueError, match="caller"), cluster as active:
-        assert active is cluster
-        raise ValueError("caller")
-
-    cluster._runtime.start.assert_called_once()
-    cluster._runtime.close.assert_called_once()
+    assert not hasattr(cluster, "__enter__")
+    assert not hasattr(cluster, "__exit__")
 
 
 def test_source_privacy_is_preserved_across_publication_reuse(
@@ -184,6 +181,65 @@ def test_invalid_training_row_inventory_is_rejected(mode: str) -> None:
             (),
             None,
         )
+
+
+def test_cluster_table_uploads_are_parallel_and_bounded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Streaming table exports overlap file uploads within their allocated pool."""
+    from contextlib import nullcontext
+    from contextvars import ContextVar
+    from threading import Barrier, Lock
+
+    from kumo.engine.pquery.training_table import _move_each
+    from kumo_core.io import artifact
+    from kumo_core.io.artifact import ArtifactFile
+    from pyarrow.fs import FileSystem, LocalFileSystem
+
+    sources, destination = tmp_path / "source", tmp_path / "destination"
+    sources.mkdir()
+    destination.mkdir()
+    parts = [sources / f"part-{index}.parquet" for index in range(4)]
+    for part in parts:
+        part.write_bytes(part.name.encode())
+    monkeypatch.setattr(
+        "kumo_core.sources.object_store.copies", lambda found: nullcontext(2)
+    )
+    original = artifact.upload_file
+    context = ContextVar("table-upload-test", default="missing")
+    token = context.set("caller")
+    together, lock = Barrier(2), Lock()
+    active = peak = 0
+
+    def upload(filesystem: FileSystem, source: Path, target: str) -> ArtifactFile:
+        nonlocal active, peak
+        assert context.get() == "caller"
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        together.wait(timeout=10)
+        try:
+            return original(filesystem, source, target)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(artifact, "upload_file", upload)
+    notifications = []
+    try:
+        _move_each(
+            LocalFileSystem(),
+            iter(map(str, parts)),
+            f"{destination}/",
+            notifications.append,
+            worker_ceiling=2,
+        )
+    finally:
+        context.reset(token)
+    assert peak == 2
+    assert {entry.name for entry in notifications} == {part.name for part in parts}
+    assert len(list(destination.glob("*.parquet"))) == len(parts)
 
 
 def test_reference_roundtrip_and_independent_physical_caches(
@@ -375,6 +431,36 @@ def test_real_ray_artifact_replication(
 ) -> None:
     """Separate processes produce once, replicate, and recover without driver paths."""
     import tempfile
+    from unittest.mock import patch
+
+    from kumo_core.io.artifact import ArtifactFile
+
+    class _WarmOnlyWorker(_ArtifactWorker):
+        def __init__(self, root: str) -> None:
+            super().__init__(root)
+            self._warm_completions = 0
+
+        def complete(
+            self, publication: str, files: tuple[ArtifactFile, ...], completion: object
+        ) -> kumo.ArtifactReplica:
+            """Reject a second bulk download when installing prefetched files."""
+            with (
+                patch(
+                    "kumo.engine._snapshot_io._download",
+                    side_effect=AssertionError("Snapshot was downloaded twice"),
+                ),
+                patch(
+                    "kumo.engine._artifact_io.download_file",
+                    side_effect=AssertionError("Training rows were downloaded twice"),
+                ),
+            ):
+                result = super().complete(publication, files, completion)
+            self._warm_completions += 1
+            return result
+
+        def warm_completions(self) -> int:
+            """Return the number of successful warm-cache installations."""
+            return self._warm_completions
 
     ray = pytest.importorskip("ray")
     if ray.is_initialized():
@@ -389,7 +475,7 @@ def test_real_ray_artifact_replication(
         _temp_dir=tempfile.mkdtemp(prefix="kumo-artifacts-"),
     )
     cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path / "shared"))
-    actor_type = ray.remote(num_cpus=1)(_ArtifactWorker)
+    actor_type = ray.remote(num_cpus=1)(_WarmOnlyWorker)
     actors = [
         actor_type.remote(str(tmp_path / f"worker-{index}")) for index in range(2)
     ]
@@ -398,11 +484,14 @@ def test_real_ray_artifact_replication(
         for index, actor in enumerate(actors)
     ]
     cluster._runtime._active = True
+    monkeypatch.setattr("kumo.engine.config._cluster", cluster)
     try:
-        snapshot = cluster.snapshot(artifact_graph)
-        table = cluster.generate_training_table(
-            snapshot, "PREDICT users.target FOR EACH users.id"
+        snapshot = artifact_graph.snapshot()
+        query = kumo.PredictiveQuery(
+            artifact_graph, "PREDICT users.target FOR EACH users.id"
         )
+        table = query.generate_training_table(snapshot)
+        assert ray.get(actors[1].warm_completions.remote()) == 2
         assert len(cluster.replicate(table)) == 2
         assert (
             cluster.generate_training_table(

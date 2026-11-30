@@ -8,7 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TypeVar
@@ -74,12 +76,17 @@ def find_reference(
     return None if value is None else from_json_dict(value, expected)
 
 
-def publish_snapshot(store: ArtifactStore, snapshot: GraphSnapshot) -> SnapshotArtifact:
+def publish_snapshot(
+    store: ArtifactStore,
+    snapshot: GraphSnapshot,
+    on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
+) -> SnapshotArtifact:
     """Publish an immutable physical build using MLOps snapshot export.
 
     Args:
         store: Shared artifact storage.
         snapshot: Complete producer-local snapshot.
+        on_file_uploaded: Notify receivers after each successful object close.
     Returns:
         Portable reference after durable publication, independent of worker copies.
     Raises:
@@ -93,7 +100,12 @@ def publish_snapshot(store: ArtifactStore, snapshot: GraphSnapshot) -> SnapshotA
     revision = hashlib.sha256(provenance).hexdigest()
     base = f"snapshots/builds/{build_id}/{revision}"
     location = _snapshot_io.export_location(snapshot, base)
-    _snapshot_io.export(snapshot, store.connector, store.location(base))
+    _snapshot_io.export(
+        snapshot,
+        store.connector,
+        store.location(base),
+        on_file_uploaded=on_file_uploaded,
+    )
     _, marker = _snapshot_io.read(store.connector, store.location(location))
     reference = SnapshotArtifact(
         snapshot.id,
@@ -107,13 +119,17 @@ def publish_snapshot(store: ArtifactStore, snapshot: GraphSnapshot) -> SnapshotA
 
 
 def restore_snapshot(
-    store: ArtifactStore, reference: SnapshotArtifact
+    store: ArtifactStore,
+    reference: SnapshotArtifact,
+    *,
+    prefetched: Path | None = None,
 ) -> GraphSnapshot:
     """Resolve a physical build into the caller's local snapshot cache.
 
     Args:
         store: Shared storage holding the publication.
         reference: Expected immutable graph build.
+        prefetched: Verified receiver files already downloaded during publication.
     Returns:
         Verified snapshot with caller-local paths.
     Raises:
@@ -122,13 +138,24 @@ def restore_snapshot(
     """
     relative_path(reference.location)
     path = store.location(reference.location)
-    _, marker = _snapshot_io.read(store.connector, path)
+    root, marker = _snapshot_io.read(store.connector, path)
     if (
         marker["snapshot_id"] != reference.id
         or _snapshot_io.export_identity(marker) != reference.identity
     ):
         raise ValueError("Snapshot publication identity changed")
-    snapshot = GraphSnapshot.load_from_connector(store.connector, path=path)
+    if prefetched is None:
+        snapshot = GraphSnapshot.load_from_connector(store.connector, path=path)
+    else:
+        from kumo.engine.graph import _load_local
+
+        result = _load_local(store.connector, path, root, marker, prefetched=prefetched)
+        snapshot = GraphSnapshot(
+            marker["snapshot_id"],
+            Path(result.index_path),
+            marker["graph_config"],
+            _version=marker["data_version"],
+        )
     metadata = json.loads((snapshot.index_path / "index_metadata.json").read_bytes())
     if metadata["index_build_id"] != reference.build_id:
         raise ValueError("Snapshot physical build differs from its publication")
@@ -143,7 +170,10 @@ def restore_snapshot(
 
 
 def publish_training_table(
-    store: ArtifactStore, table: TrainingTable, snapshot: SnapshotArtifact
+    store: ArtifactStore,
+    table: TrainingTable,
+    snapshot: SnapshotArtifact,
+    on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
 ) -> TrainingTableArtifact:
     """Publish portable training rows through the MLOps streaming exporter.
 
@@ -151,6 +181,7 @@ def publish_training_table(
         store: Shared artifact storage.
         table: Producer-local generated rows and effective generation settings.
         snapshot: Exact physical graph against which the rows were generated.
+        on_file_uploaded: Notify receivers as portable parts finish uploading.
     Returns:
         Committed reference including checksums computed during upload.
     Raises:
@@ -174,7 +205,13 @@ def publish_training_table(
     location = f"training_tables/{table.id}/builds/{uuid4().hex}"
     filesystem, root = store.filesystem(location)
     files: list[ArtifactFile] = []
-    table._upload(filesystem, f"{root}/", files.append)
+
+    def uploaded(entry: ArtifactFile) -> None:
+        files.append(entry)
+        if on_file_uploaded is not None:
+            on_file_uploaded(root, entry)
+
+    table._upload(filesystem, f"{root}/", uploaded)
     reference = TrainingTableArtifact(
         table.id,
         snapshot,
@@ -203,7 +240,11 @@ def _verify_rows(root: Path, files: tuple[ArtifactFile, ...]) -> bool:
     return bool(files)
 
 
-def _download_rows(store: ArtifactStore, reference: TrainingTableArtifact) -> Path:
+def _download_rows(
+    store: ArtifactStore,
+    reference: TrainingTableArtifact,
+    prefetched: Path | None,
+) -> Path:
     relative_path(reference.location)
     identity = hashlib.sha256(
         json.dumps(to_json_dict(reference), sort_keys=True).encode()
@@ -226,6 +267,13 @@ def _download_rows(store: ArtifactStore, reference: TrainingTableArtifact) -> Pa
             client: FileSystem, entry: ArtifactFile, stop: threading.Event
         ) -> None:
             check_cancelled(stop)
+            if prefetched is not None:
+                source = prefetched / relative_path(entry.name)
+                if source.is_file() and source.stat().st_size == entry.size:
+                    target_file = staging / entry.name
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(source, target_file)
+                    return
             download_file(client, root, entry, staging)
 
         transfer_files(
@@ -240,7 +288,11 @@ def _download_rows(store: ArtifactStore, reference: TrainingTableArtifact) -> Pa
 
 
 def restore_training_table(
-    store: ArtifactStore, reference: TrainingTableArtifact, snapshot: GraphSnapshot
+    store: ArtifactStore,
+    reference: TrainingTableArtifact,
+    snapshot: GraphSnapshot,
+    *,
+    prefetched: Path | None = None,
 ) -> TrainingTable:
     """Restore verified portable rows into worker-local native staging.
 
@@ -248,6 +300,7 @@ def restore_training_table(
         store: Shared artifact storage.
         reference: Published training rows and their exact graph dependency.
         snapshot: Already resolved worker-local graph.
+        prefetched: Verified portable files downloaded during publication.
     Returns:
         Local training table preserving its published identity and settings.
     Raises:
@@ -259,7 +312,7 @@ def restore_training_table(
     metadata = json.loads((snapshot.index_path / "index_metadata.json").read_bytes())
     if metadata["index_build_id"] != reference.snapshot.build_id:
         raise ValueError("Training table requires its exact physical graph build")
-    rows = _download_rows(store, reference)
+    rows = _download_rows(store, reference, prefetched)
     with FileLock(str(rows.with_suffix(".normalize.lock"))):
         descriptor = rows / ".local-table.json"
         if descriptor.is_file():

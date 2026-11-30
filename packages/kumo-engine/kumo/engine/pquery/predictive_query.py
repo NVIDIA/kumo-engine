@@ -55,6 +55,7 @@ from kumo.engine._scratch import (
     prediction_table_scratch_dir,
     train_table_scratch_dir,
 )
+from kumo.engine.artifacts import SnapshotArtifact, TrainingTableArtifact
 from kumo.engine.graph import Graph, GraphSnapshot
 from kumo.engine.pquery.prediction_table import (
     PredictionTable,
@@ -174,7 +175,9 @@ class PredictiveQuery:
             return self.graph._native_graph
         return self.graph.native_graph
 
-    def _require_matching_snapshot(self, snapshot: GraphSnapshot) -> None:
+    def _require_matching_snapshot(
+        self, snapshot: GraphSnapshot | SnapshotArtifact
+    ) -> None:
         if isinstance(self.graph, GraphSnapshot):
             if snapshot.id == self.graph.id:
                 return
@@ -233,7 +236,7 @@ class PredictiveQuery:
 
     def suggest_model_plan(
         self,
-        snapshot: GraphSnapshot,
+        snapshot: GraphSnapshot | SnapshotArtifact,
         *,
         run_mode: RunMode = RunMode.FAST,
         train_table_spec: Optional[TrainingTableSpec] = None,
@@ -261,11 +264,11 @@ class PredictiveQuery:
 
     def generate_training_table(
         self,
-        snapshot: GraphSnapshot,
+        snapshot: GraphSnapshot | SnapshotArtifact,
         plan: TrainingTableGenerationPlan | None = None,
         *,
         mlops: Optional[Any] = None,
-    ) -> TrainingTable:
+    ) -> TrainingTable | TrainingTableArtifact:
         r"""Compiles this query into a `TrainingTable` against a materialized
         `snapshot` of this query's graph. Mirrors the cloud SDK's
         `PredictiveQuery.generate_training_table`.
@@ -283,6 +286,16 @@ class PredictiveQuery:
                 block), the table is also stored under the artifact root.
         """
         self._require_matching_snapshot(snapshot)
+        if isinstance(snapshot, SnapshotArtifact):
+            from kumo.engine.config import _get_compute_cluster
+
+            if mlops is not None:
+                raise ValueError("Remote operations use the configured cluster "
+                                 "artifact_root; per-call mlops is not supported")
+            cluster = _get_compute_cluster()
+            if cluster is None:
+                raise RuntimeError("Configure a ComputeCluster to use remote snapshots")
+            return cluster.generate_training_table(snapshot, self.query, plan)
         options = self._generation_options(plan)
 
         started = start()

@@ -29,6 +29,10 @@ class SnapshotArtifact:
     identity: str
     manifest: SnapshotManifest | None
 
+    @property
+    def _graph_key(self) -> str:
+        return self.id.partition("@")[0]
+
 
 @dataclass(frozen=True)
 class TrainingTableArtifact:

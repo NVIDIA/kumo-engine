@@ -90,6 +90,7 @@ from kumo.engine._scratch import (
 )
 from kumo.engine._storage import network_storage
 from kumo.engine._visualization import SVG
+from kumo.engine.artifacts import SnapshotArtifact
 from kumo.engine.connector.base import Connector
 from kumo.engine.table import Table
 from kumo_core.artifacts import PROVENANCE_FILE
@@ -376,7 +377,7 @@ def _loaded(store: Any, handle: Any) -> Optional[Any]:
 
 
 def _load_local(connector: Any, path: str, root: str,
-                manifest: Dict[str, Any]) -> Any:
+                manifest: Dict[str, Any], *, prefetched: Path | None = None) -> Any:
     from kumo.engine._snapshot_io import (
         exported_build_id,
         holds_export,
@@ -411,7 +412,11 @@ def _load_local(connector: Any, path: str, root: str,
                         return store.publish_import(handle, existing)
                 elif target != legacy:
                     raise ValueError('An ID-less export cannot replace a retained legacy snapshot or checkpoint')
-                load_into(connector, path, root, manifest, target)
+                if prefetched is None:
+                    load_into(connector, path, root, manifest, target)
+                else:
+                    load_into(connector, path, root, manifest, target,
+                              prefetched=prefetched)
             except FileNotFoundError:
                 newer_root, newer = read(connector, path)
                 if (newer_root == root
@@ -840,7 +845,7 @@ class Graph:
                  record_sources: bool = True,
                  mlops: Optional[Any] = None,
                  callbacks: Sequence[Callable[[Event], None]] = ()
-                 ) -> GraphSnapshot:
+                 ) -> GraphSnapshot | SnapshotArtifact:
         r"""Materialize this graph: read each table's connector, run the
         result through `kumo-core` to build column stats and the on-disk
         index in the current scratch root. A reference keyed by both `self.id`
@@ -855,12 +860,26 @@ class Graph:
         and a window shorter than one tick is a configuration error. Each
         clock is cached as a separate snapshot.
 
+        A configured ComputeCluster performs this work on remote workers and
+        returns a SnapshotArtifact after all selected replicas are ready.
+
         Args:
             mlops: also export the snapshot under this `kumo.MLOps` root.
             record_sources: if False, record sources without locations or
                 SQL text.
             callbacks: called with each progress `Event`.
         """
+        from kumo.engine.config import _get_compute_cluster
+
+        cluster = _get_compute_cluster()
+        if cluster is not None:
+            if mlops is not None:
+                raise ValueError("Remote operations use the configured cluster "
+                                 "artifact_root; per-call mlops is not supported")
+            if callbacks:
+                raise ValueError("Remote snapshot callbacks are not supported")
+            return cluster.snapshot(self, timestamp_precision=timestamp_precision,
+                                    record_sources=record_sources)
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)

@@ -1,8 +1,9 @@
 # ComputeCluster artifact distribution
 
 `ComputeCluster` prepares graph snapshots and training tables on Ray workers
-and distributes verified local copies. Publication commits to shared storage
-before replication starts. References remain usable after a cluster closes.
+and distributes verified local copies. Downloads overlap uploads. Durable
+publication commits independently of replica readiness, and references remain
+usable after a cluster closes.
 
 Install the `ray` extra of the candidate Engine wheel. Initialize Ray yourself;
 the cluster closes only its own actors. Workers need the same Engine and
@@ -12,41 +13,48 @@ and enough local disk for their graph and table copies.
 ```python
 import ray
 import kumo.engine as kumo
+import kumo.settings as settings
 
 ray.init(address="auto")
-store = kumo.ArtifactStore("s3://my-bucket/kumo-artifacts")
-settings = kumo.MLOps(store)
-
-with kumo.ComputeCluster(
-    kumo.ComputeClusterConfig(
+root = settings.ArtifactRoot(location="s3://my-bucket/kumo-artifacts")
+settings.configure(
+    cluster_config=settings.ComputeClusterConfig(
         num_workers=2,
         worker_root="/mnt/nvme/kumo",
         resources={"local_disk": 1},
     ),
-    artifact_store=settings,
-) as cluster:
-    snapshot = cluster.snapshot(graph)
-    table = cluster.generate_training_table(snapshot, query)
-    replicas = cluster.replicate(table)
+    artifact_root=root,
+)
+with kumo.mlops(kumo.MLOps(root)):
+    snapshot = graph.snapshot()
+    table = pquery.generate_training_table(snapshot)
+
+# Release owned actors and return future snapshots to local execution.
+settings.configure(cluster_config=None)
 ```
 
-`query` is a PQL string. An optional third argument to
-`generate_training_table` accepts `TrainingTableGenerationPlan`. Replicating a
-table also restores its exact graph dependency. These APIs return
-`SnapshotArtifact` and `TrainingTableArtifact`, not local `GraphSnapshot` or
-`TrainingTable` objects. References contain durable identity, provenance, and
-generation settings; they contain no worker-local artifact paths.
+`configure` owns one process-wide cluster; there is no
+`ComputeCluster` context manager. Scratch-only updates preserve the existing
+pool. Explicit `cluster_config=None` closes it, retaining local caches and the
+caller-owned Ray runtime. `kumo.engine.configure` delegates to shared settings;
+`kumo.engine.init` defaults to selecting local execution.
 
-`replicate` returns one `ArtifactReplica` acknowledgement per selected worker.
-It is safe to repeat. If a worker fails, `ArtifactReplicationError.artifact`
-retains the committed publication and `failed_nodes` identifies incomplete
-placements. Healthy copies and the cluster remain usable. Close and recreate
-the cluster to select replacement nodes, then replicate the same reference.
+The normal graph/query APIs route through the singleton and return portable
+`SnapshotArtifact` and `TrainingTableArtifact` references. These contain durable
+identity, provenance, and generation settings without worker-local artifact
+paths. Both operations wait for selected workers to become ready.
+
+`kumo.get_compute_cluster()` exposes the configured pool for explicit operations
+and retries. Its `replicate(reference)` method restores an artifact and its graph
+dependency on every selected worker. It is safe to repeat. A failure raises
+`ArtifactReplicationError` with the committed `artifact` and `failed_nodes`;
+healthy copies and the pool remain usable. Reconfigure to select replacement
+nodes, then replicate the same durable reference.
 
 ## Shared storage and MLOps
 
-An `ArtifactStore` accepts the same destinations as `MLOps`: a URI/path or a
-`(connector, path)` pair. A stage needs its connector, for example
+An `ArtifactStore` accepts the same destinations as `MLOps`: an `ArtifactRoot`,
+a URI/path, or a `(connector, path)` pair. A stage needs its connector, for example
 `ArtifactStore((snowflake_connector, "@DB.SCHEMA.STAGE/kumo"))`. A local path
 must refer to a filesystem shared by every worker; ordinary machine-local
 directories are suitable only for tests on one machine.
@@ -58,16 +66,45 @@ the split and weight columns. Checksums are computed during table uploads.
 Authentication is resolved in each worker, with identities restored when
 connectors cross processes; no live filesystem client is shipped by the store.
 
-MLOps tracking, registry integration, and `store`/`on_error` policies remain
-optional MLOps behavior. Required cluster publication and replication propagate
-failures independently of those policies. Existing local Engine calls and
-ordinary MLOps export locations retain their behavior.
+The cluster's configured `artifact_root` is authoritative for remote operations.
+Per-call `mlops=` arguments are rejected to keep the destination unambiguous.
+An active MLOps block may use the same root; a conflicting root is rejected before remote work. The
+same check runs when configuring a cluster inside an existing MLOps block.
+Reuse one `ArtifactRoot` configuration for both, as above, so connector/account
+and path configuration agree. Creating an unused MLOps settings object does not
+change the cluster's storage.
+
+Tracking and registry options remain MLOps policy. Required cluster publication
+and replication propagate failures independently of MLOps `store`/`on_error`
+settings. Existing local calls retain their behavior when no cluster is selected.
+
+## Pipelined transfer
+
+After each data file upload closes successfully, the producer broadcasts its
+relative path, byte size, and SHA-256 to every peer. Receiver RPCs queue work in
+bounded download pools and return without waiting for disk I/O. Receivers start
+while subsequent snapshot or training-table files are still uploading.
+
+Snapshot files upload in parallel. Cluster table publication also uses bounded
+parallel uploads, keeping at most one extra produced part beyond the upload
+pool's capacity. Upload capacity follows the existing CPU/memory copy budget,
+the table's part count, and a 32-worker cap. Ordinary MLOps table exports retain
+their existing streaming behavior. Each receiver's download pool is capped by
+its assigned Ray CPU budget and the shared 32-thread I/O limit.
+
+After upload, durable metadata commits independently of peer readiness. The
+producer then seals the complete download inventory, and receivers install the
+verified prefetched files through the existing native loader. Snapshot files
+move into native staging without a second bulk download or a second graph-sized
+disk allocation. Table parts likewise move into their local cache before native
+normalization. A failed receiver can recover from the committed publication;
+failed producers abort and drain uncommitted receiver work.
 
 For caller-local preparation, publish directly with
 `store.publish_snapshot(local_snapshot)` and
 `store.publish_training_table(local_table, snapshot_reference)`, then pass the
-references to `cluster.replicate`. Conversely, explicitly materialize a local
-object with `store.restore_snapshot(reference)` or
+references to `kumo.get_compute_cluster().replicate` during remote execution.
+Conversely, explicitly materialize a local object with `store.restore_snapshot(reference)` or
 `store.restore_training_table(reference)`. Restoration uses the caller's
 configured scratch directory and the same native loading and normalization
 paths as remote workers.

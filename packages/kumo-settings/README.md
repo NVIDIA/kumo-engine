@@ -16,3 +16,12 @@ kumo.settings.scratch_dir()  # PosixPath('/mnt/nvme/kumo')
 From the monorepo root, run the tests with:
 
     pytest packages/kumo-settings/tests -q
+
+## Remote artifact workers
+
+`configure(cluster_config=ComputeClusterConfig(...), artifact_root=ArtifactRoot(...))`
+creates one process-wide ComputeCluster. Initialize Ray first. Omitting
+`cluster_config` preserves the pool; passing `None` closes it and returns to local
+execution. Scratch-only configuration remains lightweight and imports neither
+Engine nor Ray. See [artifact distribution](../kumo-engine/docs/compute-cluster.md)
+for global routing, upload notifications, and shared MLOps artifact roots.

@@ -6,9 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
-from types import TracebackType
-from typing import Self
+from functools import partial
+from typing import Any, cast
 from uuid import uuid4
 
 from kumo.engine._artifact_io import find_reference
@@ -21,9 +20,12 @@ from kumo.engine.pquery import PredictiveQuery, TrainingTable
 from kumo.engine.storage import ArtifactRoot, ArtifactStore
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.distributed import ComputeClusterConfig, ComputeWorker, WorkerPool
+from kumo_core.distributed.replication import ReplicationWorker, Replicator
+from kumo_core.io.artifact import ArtifactFile
 from kumo_core.sources.transfer import discard_destination
 from kumoapi.model_plan import TrainingTableGenerationPlan
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
+from pyarrow.fs import FileSystem
 
 
 @dataclass(frozen=True)
@@ -55,15 +57,66 @@ class ArtifactReplicationError(RuntimeError):
         )
 
 
-class _ArtifactWorker:
-    def __init__(self, root: str) -> None:
-        import ray
+@dataclass(frozen=True)
+class _CompletedArtifact:
+    store: ArtifactStore
+    artifact: Artifact
 
-        self.root = Path(root)
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.node_id = ray.get_runtime_context().get_node_id()
+
+def _replica_filesystem(store: ArtifactStore, name: str) -> FileSystem:
+    return store.filesystem(name)[0]
+
+
+class _ArtifactWorker(ReplicationWorker):
+    def __init__(self, root: str) -> None:
+        super().__init__(root)
+        from kumo.settings import configure
+
+        configure(scratch_dir=self.root)
         self._snapshots: dict[str, GraphSnapshot] = {}
         self._tables: dict[str, TrainingTable] = {}
+
+    def complete(
+        self,
+        publication: str,
+        files: tuple[ArtifactFile, ...],
+        completion: object,
+    ) -> ArtifactReplica:
+        """Install a committed artifact from the files downloaded during upload.
+
+        Args:
+            publication: Transfer identity opened by the producer.
+            files: Complete uploaded inventory.
+            completion: Engine-owned store and durable reference.
+        Returns:
+            Ready worker acknowledgement after native validation.
+        Raises:
+            ValueError: If completion metadata or the inventory is inconsistent.
+            OSError: If download or local installation fails.
+        """
+        from kumo.engine._artifact_io import restore_snapshot, restore_training_table
+
+        if not isinstance(completion, _CompletedArtifact):
+            raise TypeError("Invalid replica completion metadata")
+        prefetched = self.seal(publication, files)
+        artifact, store = completion.artifact, completion.store
+        if not files:
+            return self.ensure(store, artifact)
+        with scoped_scratch_dir(self.root):
+            if isinstance(artifact, SnapshotArtifact):
+                self._snapshots[artifact.location] = restore_snapshot(
+                    store, artifact, prefetched=prefetched / "index"
+                )
+            else:
+                if set(files) != set(artifact.files):
+                    raise ValueError(
+                        "Published table inventory differs from its downloads"
+                    )
+                snapshot = self._snapshot(store, artifact.snapshot)
+                self._tables[artifact.location] = restore_training_table(
+                    store, artifact, snapshot, prefetched=prefetched
+                )
+        return ArtifactReplica(self.node_id, artifact)
 
     def identity(self) -> tuple[str, str]:
         """Return node placement and persistent scratch root.
@@ -114,6 +167,8 @@ class _ArtifactWorker:
         store: ArtifactStore,
         graph: Graph,
         options: tuple[TimestampPrecision, bool],
+        *,
+        peers: list[Any] | None = None,
     ) -> SnapshotArtifact:
         """Stage source identity, reuse a publication, or build and publish once.
 
@@ -121,6 +176,7 @@ class _ArtifactWorker:
             store: Shared artifact storage.
             graph: Connector-backed graph readable by this worker.
             options: Timestamp precision and source-recording policy.
+            peers: Other selected worker actors notified after each uploaded file.
         Returns:
             Committed graph reference independent of replica readiness.
         Raises:
@@ -151,8 +207,14 @@ class _ArtifactWorker:
                     prepared=sources,
                     timed=True,
                 )
-                artifact = store.publish_snapshot(snapshot)
-                self._snapshots[artifact.location] = snapshot
+                with Replicator(
+                    peers or [], partial(_replica_filesystem, store)
+                ) as transfer:
+                    artifact = store.publish_snapshot(
+                        snapshot, on_file_uploaded=transfer.uploaded
+                    )
+                    self._snapshots[artifact.location] = snapshot
+                    transfer.finish(_CompletedArtifact(store, artifact))
                 return artifact
             finally:
                 discard_destination(str(staging))
@@ -163,6 +225,8 @@ class _ArtifactWorker:
         snapshot: SnapshotArtifact,
         query: str,
         plan: TrainingTableGenerationPlan | None,
+        *,
+        peers: list[Any] | None = None,
     ) -> TrainingTableArtifact:
         """Generate missing rows where the exact physical graph is cached.
 
@@ -171,6 +235,7 @@ class _ArtifactWorker:
             snapshot: Required physical graph publication.
             query: Predictive query to materialize.
             plan: Generation settings, or None for defaults.
+            peers: Other selected worker actors notified as portable parts upload.
         Returns:
             Committed portable table reference.
         Raises:
@@ -187,14 +252,22 @@ class _ArtifactWorker:
             )
             if existing is not None:
                 return existing
-            table = predictive_query.generate_training_table(local, plan)
-            artifact = store.publish_training_table(table, snapshot)
-            self._tables[artifact.location] = table
+            table = cast(
+                TrainingTable, predictive_query.generate_training_table(local, plan)
+            )
+            with Replicator(
+                peers or [], partial(_replica_filesystem, store)
+            ) as transfer:
+                artifact = store.publish_training_table(
+                    table, snapshot, on_file_uploaded=transfer.uploaded
+                )
+                self._tables[artifact.location] = table
+                transfer.finish(_CompletedArtifact(store, artifact))
             return artifact
 
 
 class ComputeCluster:
-    """Own remote artifact workers without owning the caller's Ray runtime.
+    """Artifact worker pool owned by process-wide settings.
 
     Args:
         config: Node placement and local cache configuration.
@@ -234,19 +307,26 @@ class ComputeCluster:
         """Release owned actors, retaining durable artifacts, local caches, and Ray."""
         self._runtime.close()
 
-    def __enter__(self) -> Self:
-        """Start workers and return this explicitly owned cluster."""
-        self.start()
-        return self
+    def require_matching_store(self, store: ArtifactStore) -> None:
+        """Reject a second artifact location for remote operations.
 
-    def __exit__(
-        self,
-        exception_type: type[BaseException] | None,
-        exception: BaseException | None,
-        traceback: TracebackType | None,
-    ) -> None:
-        """Release workers on normal exit and when the caller raises."""
-        self.close()
+        Args:
+            store: Store from active MLOps settings.
+        Raises:
+            ValueError: If MLOps and the cluster point at different configured roots.
+        """
+        if not self.store.same_location(store):
+            raise ValueError(
+                "MLOps artifact_root conflicts with the configured ComputeCluster; "
+                "use the same artifact_root for both"
+            )
+
+    def _check_storage(self) -> None:
+        from kumo.engine._mlops import resolve
+
+        active = resolve()
+        if active is not None:
+            self.require_matching_store(active.root)
 
     def snapshot(
         self,
@@ -262,7 +342,7 @@ class ComputeCluster:
             timestamp_precision: Native index timestamp resolution.
             record_sources: Include source locations and SQL in provenance.
         Returns:
-            Durable graph reference; call replicate() to place worker copies.
+            Durable graph reference after selected workers have verified local copies.
         Raises:
             RuntimeError: If the cluster is inactive.
             Exception: Propagates worker errors without invalidating the cluster.
@@ -270,11 +350,17 @@ class ComputeCluster:
         import ray
 
         self._runtime.require_active()
-        return ray.get(
+        self._check_storage()
+        artifact = ray.get(
             self.workers[0].actor.snapshot.remote(
-                self.store, graph, (timestamp_precision, record_sources)
+                self.store,
+                graph,
+                (timestamp_precision, record_sources),
+                peers=self._runtime.actors[1:],
             )
         )
+        self.replicate(artifact)
+        return artifact
 
     def generate_training_table(
         self,
@@ -289,7 +375,7 @@ class ComputeCluster:
             query: Predictive query to materialize.
             plan: Optional generation settings.
         Returns:
-            Durable training-table reference; call replicate() to place copies.
+            Durable training-table reference after selected workers are ready.
         Raises:
             RuntimeError: If the cluster is inactive.
             Exception: Propagates worker errors without invalidating other artifacts.
@@ -297,11 +383,18 @@ class ComputeCluster:
         import ray
 
         self._runtime.require_active()
-        return ray.get(
+        self._check_storage()
+        artifact = ray.get(
             self.workers[0].actor.generate_training_table.remote(
-                self.store, snapshot, query, plan
+                self.store,
+                snapshot,
+                query,
+                plan,
+                peers=self._runtime.actors[1:],
             )
         )
+        self.replicate(artifact)
+        return artifact
 
     def replicate(self, artifact: Artifact) -> tuple[ArtifactReplica, ...]:
         """Resolve an artifact and its dependencies on all selected workers.
@@ -322,6 +415,7 @@ class ComputeCluster:
         from ray.exceptions import RayError
 
         self._runtime.require_active()
+        self._check_storage()
         pending = [
             (worker, worker.actor.ensure.remote(self.store, artifact))
             for worker in self.workers

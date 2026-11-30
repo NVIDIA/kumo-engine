@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile
+from kumo_core.io.transfer import TransferWork
 from kumo_core.io.transfer import check_cancelled as _stopped
 from pyarrow.fs import FileSystem
 
@@ -61,7 +63,7 @@ def _check_key(graph_key: Any, data_version: Any, snapshot_id: Any) -> None:
 
 
 def _transfer(connector: Any, path: str, items: Sequence[Any],
-              sizes: Sequence[int], work: Callable[..., Any],
+              sizes: Sequence[int], work: Callable[..., Any] | TransferWork[Any, Any],
               action: str) -> List[Any]:
     from kumo_core.io.transfer import transfer_files
 
@@ -149,7 +151,23 @@ def store(snapshot: Any, settings: Any) -> None:
                            f"artifact root: {error}") from error
 
 
-def export(snapshot: Any, connector: Any, path: str) -> str:
+def export(
+    snapshot: Any, connector: Any, path: str, *,
+    on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
+) -> str:
+    """Export a graph with optional per-file upload notifications.
+
+    Args:
+        snapshot: Completed producer-local graph.
+        connector: Shared-storage connector.
+        path: Connector-relative snapshot export parent.
+        on_file_uploaded: Called after successful upload close, outside upload retries.
+    Returns:
+        Committed connector-relative snapshot export location.
+    Raises:
+        OSError: If upload fails after retries.
+        Exception: Propagates notification failures without retrying completed uploads.
+    """
     from diskgraph import snapshot_range_checksums
     from kumo.engine._provenance import environment
     source = Path(snapshot.index_path)
@@ -167,8 +185,10 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
 
-    def upload(client: FileSystem, name: str, stop: threading.Event) -> None:
+    def upload(client: FileSystem, name: str,
+               stop: threading.Event) -> ArtifactFile | None:
         size = sizes[name]
+        digest = hashlib.sha256() if on_file_uploaded is not None else None
         with open(source / name, 'rb', buffering=0) as reader, _open_output(
                 client, f'{base}/index/{name}', size) as writer:
             for offset in range(0, size, _CHUNK):
@@ -178,16 +198,32 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
                     raise OSError(f'{source / name} changed while it was '
                                   'exported')
                 writer.write(chunk)
+                if digest is not None:
+                    digest.update(chunk)
+        return (None if digest is None else
+                ArtifactFile(f'index/{name}', size, digest.hexdigest()))
+
+    def uploaded(entry: ArtifactFile | None) -> None:
+        if on_file_uploaded is not None and entry is not None:
+            on_file_uploaded(base, entry)
 
     names = sorted(sizes, key=lambda name: -sizes[name])
+    work = upload if on_file_uploaded is None else TransferWork(upload, uploaded)
     with ThreadPoolExecutor(1) as pool:
         checksums = pool.submit(snapshot_range_checksums, str(source),
                                 _RANGE_BYTES)
         _transfer(connector, location, names,
-                  [sizes[name] for name in names], upload, 'export')
+                  [sizes[name] for name in names],
+                  work,
+                  'export')
         crc32 = checksums.result()
     _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
     _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+    if on_file_uploaded is not None:
+        for name, payload in ((f'index/{_INDEX_MANIFEST}', index_manifest),
+                              (PROVENANCE_FILE, snapshot_manifest)):
+            on_file_uploaded(base, ArtifactFile(name, len(payload),
+                                               hashlib.sha256(payload).hexdigest()))
     marker = {
         'format': _FORMAT,
         'snapshot_id': snapshot.id,
@@ -378,7 +414,20 @@ def exported_build_id(connector: Any, path: str, root: str) -> Optional[str]:
 
 
 def load_into(connector: Any, path: str, root: str, manifest: dict,
-              target: Path) -> None:
+              target: Path, *, prefetched: Path | None = None) -> None:
+    """Install a snapshot using verified prefetched files and missing remote ranges.
+
+    Args:
+        connector: Shared-storage connector.
+        path: Export location for authentication and errors.
+        root: Resolved committed generation directory.
+        manifest: Complete snapshot export metadata.
+        target: Local native import destination.
+        prefetched: Files downloaded during upload, or None for a normal load.
+    Raises:
+        ValueError: If native integrity or exported checksums differ.
+        OSError: If allocation, transfer, or installation fails.
+    """
     from kumo_core.diskgraph.snapshot import (
         DiskgraphIngestResult,
         write_diskgraph_success_marker,
@@ -393,9 +442,19 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
     discard_destination(str(target))
     discard_destination(str(staging))
     try:
-        _allocate(staging, files)
+        warmed = {}
+        if prefetched is not None:
+            for name, size in files:
+                source = prefetched / name
+                if source.is_file() and source.stat().st_size == size:
+                    warmed[name] = source
+        _allocate(staging, [(name, size) for name, size in files if name not in warmed])
+        for name, source in warmed.items():
+            (staging / name).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, staging / name)
         ranges = sorted(((name, offset, min(span, size - offset))
                          for name, size in files
+                         if name not in warmed
                          for offset in range(0, size, span)),
                         key=lambda item: -item[2])
         try:
