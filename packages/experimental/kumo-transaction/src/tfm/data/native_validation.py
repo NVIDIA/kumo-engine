@@ -76,13 +76,12 @@ def require_training_amount(
             partition_join = f"JOIN event_partitions p ON p.code={previous}"
             partition_where, partition_values = "AND p.partition=?", (event_partition,)
         query = f"SELECT 1 FROM anchors a {' '.join(joins)} JOIN numbers v ON v.table_name=? AND v.code={previous} AND v.field=? {partition_join} WHERE a.split=? AND v.value IS NOT NULL {lower} {upper} {partition_where} LIMIT 1"
-        if (
-            source.connection.execute(
-                query, (*parameters, current, amount_key, split, *partition_values)
-            ).fetchone()
-            is not None
-        ):
+        bindings = (*parameters, current, amount_key, split, *partition_values)
+        if source.connection.execute(query, bindings).fetchone() is not None:
             return
+        for _block in source.number_blocks(current, amount_key):
+            if source.connection.execute(query, bindings).fetchone() is not None:
+                return
     reason = (
         "No eligible training-history event has a finite"
         if declared

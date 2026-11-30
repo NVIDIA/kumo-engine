@@ -15,6 +15,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import time
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
@@ -28,9 +29,10 @@ import pyarrow.compute as arrow_compute
 import pyarrow.parquet as pq
 
 from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
+from tfm.contracts.relational import RelationalTable
 from tfm.contracts.schema import ensure_utc
 from tfm.contracts.table_source import TableSource
-from tfm.data.relational import key_token
+from tfm.data._native_keys import key_columns
 from tfm.data.validation.schema import PROHIBITED_INPUT_KEYS
 
 ROW_ID = "__tfm_row_id"
@@ -177,20 +179,36 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         self.connection.execute(
             "CREATE TABLE event_labels(table_name TEXT,code INTEGER,value REAL,available_us INTEGER,PRIMARY KEY(table_name,code))"
         )
+        self.connection.execute(
+            "CREATE TEMP TABLE source_fk_batch(position INTEGER PRIMARY KEY,source_key TEXT)"
+        )
+        self.preparation_seconds: dict[str, float] = {}
+        self._number_fields: set[tuple[str, str]] = set()
+        self._number_offsets: dict[tuple[str, str], int] = {}
+        self._row_identity_tables: set[str] = set()
+        self.direct_tables: set[str] = set()
         self.canonical_graph_order = False
         self.same_clocks: dict[str, bool] = {}
         self.counts: dict[str, int] = {}
         self.source_identity: dict[str, str] = {}
         self._source_stats: dict[str, tuple[int, ...]] = {}
         try:
+            started = time.perf_counter()
             self._index_keys()
+            indexed = time.perf_counter()
+            self.preparation_seconds["keys_and_ranks"] = indexed - started
             self.source = self._write_sources()
+            written = time.perf_counter()
+            self.preparation_seconds["tables_and_relations"] = written - indexed
             self._verify_snapshot()
+            verified = time.perf_counter()
+            self.preparation_seconds["snapshot_verification"] = verified - written
             self.connection.execute("CREATE INDEX links_forward ON links(role,parent)")
             self.connection.commit()
             self.forward_degrees = dict(
                 self.connection.execute("SELECT role,MAX(degree) FROM fanouts GROUP BY role")
             )
+            self.preparation_seconds["relation_indexes"] = time.perf_counter() - verified
         except BaseException:
             self.close()
             raise
@@ -228,16 +246,40 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 ).metadata.num_rows
                 continue
             count = 0
+            row_identity = len(table.key) == 1
             for block in self._blocks(table.name, list(table.key)):
-                values = zip(*(block.column(c).to_pylist() for c in table.key), strict=True)
-                rows = (
-                    (
-                        table.name,
-                        _key(tuple(value), f"{table.name}.key"),
-                        count + i,
-                        key_token(value),
+                values = block.column(table.key[0])
+                row_identity &= (
+                    pa.types.is_int64(values.type)
+                    and not values.null_count
+                    and (
+                        not len(values)
+                        or (
+                            values[0].as_py() == count
+                            and bool(
+                                pc.all(
+                                    pc.equal(
+                                        values,
+                                        pa.array(
+                                            range(count, count + len(values)), type=pa.int64()
+                                        ),
+                                    )
+                                ).as_py()
+                                if len(values) > 1
+                                else True
+                            )
+                        )
                     )
-                    for i, value in enumerate(values)
+                )
+                encoded, ordered = key_columns(
+                    block, table.key, f"{table.name}.key", _key, canonical=True
+                )
+                assert ordered is not None
+                rows = (
+                    (table.name, value, count + i, canonical)
+                    for i, (value, canonical) in enumerate(
+                        zip(encoded.to_pylist(), ordered.to_pylist(), strict=True)
+                    )
                 )
                 try:
                     self.connection.executemany(
@@ -252,6 +294,8 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     f"{table.name}.key: native canonical order requires at most 2**32 source rows"
                 )
             self.counts[table.name] = count
+            if row_identity and count:
+                self._row_identity_tables.add(table.name)
         self.connection.execute(
             "CREATE TABLE canonical_ranks (table_name TEXT,code INTEGER,rank INTEGER,PRIMARY KEY(table_name,code))"
         )
@@ -270,6 +314,108 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             raise SchemaError(f"{table}.key: reference to a missing source row")
         return int(row[0])
 
+    def assert_direct_sources(self) -> None:
+        """Raw Parquet remains read-only until its native index has been opened."""
+        for name in self.direct_tables:
+            if self._snapshot_stat(self.original.files[name]) != self._source_stats[name]:
+                raise SchemaError(f"{name}: direct source snapshot changed before ingestion")
+
+    def _can_bind_directly(self, table: RelationalTable) -> bool:
+        # Timed/composite/nonidentity keys still need canonical rank, clock or
+        # FK metadata. Never infer a weaker tie policy from native row order.
+        if (
+            table.name not in self._row_identity_tables
+            or not table.immutable
+            or table.event_time is not None
+            or table.available_at is not None
+            or table.name in self.original.event_labels
+            or any(role.child == table.name for role in self.original.relationships)
+        ):
+            return False
+        for block in self._blocks(table.name, list(set(table.numeric.values()))):
+            for column in set(table.numeric.values()):
+                values = block.column(column)
+                if bool(
+                    pc.any(pc.and_(pc.is_valid(values), pc.invert(pc.is_finite(values)))).as_py()
+                ):
+                    return False
+        return True
+
+    def _foreign_codes(
+        self, block: pa.RecordBatch, parent: str, columns: tuple[str, ...]
+    ) -> list[int | None]:
+        encoded, _ordered = key_columns(block, columns, f"{parent}.key", _key, nullable=True)
+        codes: list[int | None] = [None] * block.num_rows
+        if encoded.null_count == len(encoded):
+            return codes
+        self.connection.execute("DELETE FROM source_fk_batch")
+        self.connection.executemany(
+            "INSERT INTO source_fk_batch VALUES (?,?)",
+            (
+                (position, key)
+                for position, key in enumerate(encoded.to_pylist())
+                if key is not None
+            ),
+        )
+        rows = self.connection.execute(
+            "SELECT b.position,i.code FROM source_fk_batch b LEFT JOIN identities i "
+            "ON i.table_name=? AND i.source_key=b.source_key ORDER BY b.position",
+            (parent,),
+        )
+        for position, code in rows:
+            if code is None:
+                raise SchemaError(f"{parent}.key: reference to a missing source row")
+            codes[position] = code
+        return codes
+
+    def number_blocks(self, name: str, alias: str) -> Iterator[None]:
+        """Incrementally cache finite observations; a coverage guard can stop early."""
+        identity = name, alias
+        if identity in self._number_fields:
+            return
+        table = next((table for table in self.source.tables if table.name == name), None)
+        if table is None or alias not in table.numeric:
+            raise SchemaError(f"{name}.{alias}: undeclared numeric target field")
+        self.assert_direct_sources()
+        position = 0
+        started = time.perf_counter()
+        for block in pq.ParquetFile(self.source.files[name]).iter_batches(
+            batch_size=self.block_size, columns=[table.key[0], table.numeric[alias]]
+        ):
+            position += block.num_rows
+            if position <= self._number_offsets.get(identity, 0):
+                continue
+            values = block.column(table.numeric[alias])
+            selected = block.filter(pc.fill_null(pc.is_finite(values), False))
+            with self.connection:
+                self.connection.executemany(
+                    "INSERT INTO numbers VALUES (?,?,?,?)",
+                    (
+                        (name, code, alias, value)
+                        for code, value in zip(
+                            selected.column(table.key[0]).to_pylist(),
+                            selected.column(table.numeric[alias]).to_pylist(),
+                            strict=True,
+                        )
+                    ),
+                )
+                self.assert_direct_sources()
+            self._number_offsets[identity] = position
+            self.preparation_seconds["numeric_cache"] = (
+                self.preparation_seconds.get("numeric_cache", 0.0) + time.perf_counter() - started
+            )
+            if selected.num_rows:
+                yield None
+            started = time.perf_counter()
+        self._number_fields.add(identity)
+
+    def ensure_numbers(self, fields: dict[str, tuple[str, ...]]) -> None:
+        """Complete only numeric fields actually consumed by future statistics."""
+        for name, aliases in fields.items():
+            for alias in dict.fromkeys(aliases):
+                for _block in self.number_blocks(name, alias):
+                    pass
+
     def _write_sources(self) -> TableSource:
         tables, files = [], {}
         relationships = tuple(
@@ -282,6 +428,17 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 path = self.directory / f"labels-{len(tables)}.parquet"
                 shutil.copyfile(self.original.files[table.name], path)
                 files[table.name] = path
+                continue
+            if any(
+                name.startswith("__tfm_")
+                for name in pq.read_schema(self.original.files[table.name]).names
+            ):
+                raise SchemaError(f"{table.name}: __tfm_ columns are reserved for ingestion")
+            if self._can_bind_directly(table):
+                tables.append(table)
+                files[table.name] = self.original.files[table.name]
+                self.same_clocks[table.name] = True
+                self.direct_tables.add(table.name)
                 continue
             path = self.directory / f"table-{len(tables)}.parquet"
             writer = None
@@ -334,14 +491,6 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                     "INSERT INTO event_labels VALUES (?,?,?,?)",
                                     (table.name, count + i, value, known),
                                 )
-                    for alias, column in table.numeric.items():
-                        self.connection.executemany(
-                            "INSERT INTO numbers VALUES (?,?,?,?)",
-                            (
-                                (table.name, count + i, alias, value)
-                                for i, value in enumerate(projected.column(column).to_pylist())
-                            ),
-                        )
                     for column, output in (
                         (table.available_at, AVAILABLE_US),
                         (table.event_time, EVENT_US),
@@ -385,15 +534,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                 raise UnsupportedCombinationError(
                                     f"{table.name}.{role.name}: native fixed-FK availability must equal row availability"
                                 )
-                        keys = zip(
-                            *(block.column(c).to_pylist() for c in role.columns), strict=True
-                        )
-                        codes = [
-                            None
-                            if all(v is None for v in key)
-                            else self.code(role.parent, tuple(key))
-                            for key in keys
-                        ]
+                        codes = self._foreign_codes(block, role.parent, role.columns)
                         projected = projected.append_column(
                             f"__tfm_fk_{i}", pa.array(codes, type=pa.int64())
                         )

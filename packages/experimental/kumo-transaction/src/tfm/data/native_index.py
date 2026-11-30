@@ -64,6 +64,7 @@ class CanonicalDiskGraphEngine:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
         self._dataset_snapshot: Any = None
+        self.ingest_seconds = 0.0
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.engine, name)
@@ -180,6 +181,7 @@ class CanonicalDiskGraphEngine:
             "ingest_seconds": time.perf_counter() - started,
             "graph_order": "canonical_key_asc_uint32_v1",
         }
+        self.ingest_seconds = manifest["ingest_seconds"]
         staged = index / "index_manifest.json.partial"
         staged.write_text(json.dumps(manifest, sort_keys=True) + "\n")
         staged.replace(index / "index_manifest.json")

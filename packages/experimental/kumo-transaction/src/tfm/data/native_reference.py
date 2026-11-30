@@ -29,6 +29,7 @@ class ReferenceRows:
 
     def __init__(self, inputs: NativeInputs) -> None:
         self.inputs = inputs
+        inputs.normalized.assert_direct_sources()
         self.db = inputs.normalized.connection
         self.db.execute(
             "CREATE TABLE reference_rows(table_name TEXT,code INTEGER,numbers TEXT,categories TEXT,texts TEXT,event_id TEXT,PRIMARY KEY(table_name,code))"
@@ -53,12 +54,13 @@ class ReferenceRows:
                     rows.append(
                         (
                             table.name,
-                            row["__tfm_row_id"],
+                            row[table.key[0]],
                             *(json.dumps(value) for value in fields),
                             source_entity_id(tuple(row[column] for column in original.key)),
                         )
                     )
                 self.db.executemany("INSERT INTO reference_rows VALUES (?,?,?,?,?,?)", rows)
+        inputs.normalized.assert_direct_sources()
         self.db.commit()
 
     def rows(self, sample_ids: Sequence[str]) -> ReferenceSequences:

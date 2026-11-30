@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Profile native cold-start stages through the first owned CPU batch. Resolve
+  FK references with bounded joins, vectorize exact scalar identity encoding,
+  and load numeric SQL observations only when amount validation or future
+  statistics require them. Bind compatible static Parquet directly while
+  retaining snapshot checks, canonical ties and normalized fallback contracts.
+
 - Share stable tensor node/edge unions across native graph adapters, preserve
   validation before unioning, and compute hop ordering with tensor distances
   and stable sorting. Borrow scalar feature buffers only until fresh output

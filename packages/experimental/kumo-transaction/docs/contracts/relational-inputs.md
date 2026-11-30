@@ -160,6 +160,30 @@ before native feature fitting. Labels stay outside the model input schema.
 Only whole-second UTC native clocks are currently accepted. A source declaration
 can describe broader rules; the backend must reject rules it cannot express.
 
+Scalar integer, Boolean and UTF-8 identities use bounded Arrow serialization;
+composite and other supported scalar identities retain their exact typed rules.
+FK references are resolved in bounded joins, not individual Python lookups.
+The disk-backed metadata registry still supplies history ownership/clocks and
+future-target membership. Numeric observations are cached only as consumers
+need them: the finite-training-amount guard may stop after a prefix, while
+FutureSubgraph completes its declared statistic fields. The same eligible
+history, availability and label rules apply.
+
+Static tables can bind their original Parquet directly when their int64 keys
+already equal dense row identities, all declared numeric values are finite or
+NULL, and no clock or FK conversion is needed. Other tables still need bounded
+normalization, including timed tables requiring canonical secondary ranks.
+The pinned native relation contract does not support composite joins or
+row-aligned metadata sidecars. Native row order is never substituted for
+canonical tie-breaking before fanout.
+
+Directly bound source files must remain unchanged throughout preparation and raw reference reads;
+changed inode/size/timestamps fail before or after native index construction.
+Normalized tables and label sources retain owned copies. Task/index bindings
+and checkpoint fingerprints cover the selected physical schema. Use a new
+managed run and fitted artifacts when upgrading an earlier normalized schema
+to a direct binding.
+
 Native feature encoders fit selected training anchors, not all source rows
 before a date. Static root attributes and separately dated profile facts have
 distinct inputs. Trained weights bind source-content hashes, ordered schema,

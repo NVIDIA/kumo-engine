@@ -235,6 +235,37 @@ and filtered views cannot reuse each other's projected rows. A populated but
 unreachable optional stream uses an unreachable one-hop placeholder, retaining
 its feature namespace without adding events to any root's history.
 
+## Cold-start stages and direct bindings
+
+Native runs write `preparation_profile.json` beside their checkpoint metadata.
+It separates key/rank preparation, table/FK normalization, source verification,
+history projection, native prepare/fit, known DiskGraph ingestion time and
+optional future-target preparation. `first_batch` entries are milestones from
+input construction through an owned, adapted CPU batch. Ingest is contained in
+prepare/fit, and milestones include earlier work: do not sum all entries.
+These timings do not include source-adapter work before `NativeInputs` exists.
+A provider without separate ingestion timing leaves that measurement absent.
+
+Scalar identities are serialized with Arrow where byte parity is established;
+FK lookups use bounded bulk joins. Numeric SQL observations are lazy: normal
+input encoders read Parquet, finite-amount eligibility can stop after a prefix,
+and FutureSubgraph requests only its declared statistic fields. The existing
+clock/ownership eligibility query and missing-value masks remain in force.
+
+Raw Parquet is bound directly only when no metadata or missing-value conversion
+is needed: an untimed static table with dense int64 row keys, no child-side FK
+conversion, and finite-or-NULL declared numeric values. Those source files must
+remain read-only for the input preparation and raw-reference lifetime. Mutation is rejected rather
+than silently changing the declared source. Timed/composite/other-key tables
+retain bounded normalization so canonical sampling and identity are preserved.
+The pinned API's scalar relationships alone do not provide composite keys or
+the canonical rank metadata required for general raw-table bypass.
+
+Direct bindings can change the physical native contract fingerprint. Start a
+new run and regenerate fitted artifacts when upgrading a previously normalized
+run; existing checkpoint checks reject mismatched contracts before weights.
+This integration remains experimental and makes no universal cold-start claim.
+
 ## Compare loaders for your workload
 
 Match inputs/anchors, clock and tie rules, model, optimizer, seed, precision,

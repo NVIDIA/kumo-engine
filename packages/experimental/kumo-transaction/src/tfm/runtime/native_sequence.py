@@ -328,6 +328,7 @@ def run_command(
             )
         inputs.save_fitted(out / "native-fitted")
         inputs.save_anchors(out / "anchors.parquet")
+        write_json(out / "preparation_profile.json", inputs.preparation_profile())
         write_resolved_config(out, config.model_dump_resolved())
         write_environment_manifest(out, config, resolved_device)
         write_json(out / "tokenizer_manifest.json", {"backend": "kumo_pytorch", **expected})

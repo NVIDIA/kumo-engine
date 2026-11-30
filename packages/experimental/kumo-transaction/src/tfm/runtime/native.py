@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
@@ -336,6 +337,7 @@ def run_command(
         )
         cache, target_transform = None, None
         if future:
+            target_started = time.perf_counter()
             cache = inputs.resources.enter_context(
                 NativeFutureTargets(
                     inputs.normalized,
@@ -354,6 +356,9 @@ def run_command(
                 (*((ssl_train,) if isinstance(ssl_train, str) else ssl_train), ssl_validation)
             )
             target_transform = cache.fit(ssl_train)
+            inputs.preparation_seconds["future_targets_and_fit"] = (
+                time.perf_counter() - target_started
+            )
         encoder_schema = {
             "amount_field": config.data.amount_field,
             "feature_transform": "transaction-signed-log-v1"
@@ -684,6 +689,7 @@ def run_command(
             )
         inputs.save_fitted(out / "native-fitted")
         inputs.save_anchors(out / "anchors.parquet")
+        write_json(out / "preparation_profile.json", inputs.preparation_profile())
         write_resolved_config(out, config.model_dump_resolved())
         write_environment_manifest(out, config, resolved_device)
         write_json(out / "checkpoint_manifest.json", metadata)

@@ -10,6 +10,7 @@ import json
 import re
 import shutil
 import sqlite3
+import time
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import asdict, replace
@@ -83,6 +84,8 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         num_threads: int = 1,
         features: FeaturesConfig | None = None,
     ) -> None:
+        self._preparation_started = time.perf_counter()
+        self.preparation_seconds: dict[str, float] = {}
         if task is not None and task.labels is not None:
             label_table = next(
                 (table for table in source.tables if table.name == task.labels.table), None
@@ -136,9 +139,12 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                     TemporaryDirectory(prefix="source-native-", dir=work_dir)
                 )
             )
+            started = time.perf_counter()
             self.normalized = self.resources.enter_context(
                 NativeSourceFiles(source, self.directory / "tables")
             )
+            self.preparation_seconds["normalization"] = time.perf_counter() - started
+            started = time.perf_counter()
             self.normalized.canonical_graph_order = (
                 self.loader.provenance.get("graph_order") == "canonical_key_asc_uint32_v1"
             )
@@ -193,6 +199,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             self._history_state: dict[str, Any] | None = None
             self._history_sources: dict[str, TableSource] = {}
             self._history_view_options: dict[str, dict[str, Any]] = {}
+            self.preparation_seconds["anchors_and_setup"] = time.perf_counter() - started
         except BaseException:
             self.resources.close()
             raise
@@ -384,12 +391,14 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         name = base_name if view == self.fit_view else f"{base_name}@{view}"
         if name in self._tasks:
             return self._tasks[name]
+        self.normalized.assert_direct_sources()
         source, contract = self.source, None
         rules = {} if view == "full" else dict(self.views[view])
         if base_name != "graph":
             if view not in self._history_sources:
                 from tfm.data.native_projection import history_projection
 
+                started = time.perf_counter()
                 history_source, paths = history_projection(
                     self.normalized,
                     root=self.root,
@@ -404,6 +413,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                     rules=rules,
                     exclusive_terminal_paths=self.exclusive_terminal_paths,
                 )
+                self.preparation_seconds[f"projection:{view}"] = time.perf_counter() - started
                 # Aliases to the same physical terminal now resolve through
                 # one union projection. Both paths contribute associations,
                 # but each root/event enters the encoded stream only once.
@@ -500,16 +510,24 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             raise UnsupportedCombinationError(
                 f"data.loader {self.loader_name!r}: engine requires open() and source AnchorTable materialize_anchors()"
             )
+        started = time.perf_counter()
         plan = self.resources.enter_context(
             self.api.prepare(contract, dataset, anchor_fitted_engine(engine))
         )
+        self.preparation_seconds[f"prepare:{name}"] = time.perf_counter() - started
         if snapshot is None and self.loader_name == "kumo_pytorch":
             self._indexes[schema_key] = SimpleNamespace(index_path=engine.index, id=None)
+        started = time.perf_counter()
         task = self.resources.enter_context(
             plan.materialize(
                 self.binding, fit_split=self.fit_split if fitted is None else None, fitted=fitted
             )
         )
+        self.preparation_seconds[f"fit:{name}"] = time.perf_counter() - started
+        ingest = getattr(engine, "ingest_seconds", None)
+        if ingest is not None:
+            self.preparation_seconds[f"ingest:{name}"] = float(ingest)
+        self.normalized.assert_direct_sources()
         if expected is not None and task.fitted_state.fingerprint != expected["fitted_state"]:
             raise ValueError("Native fitted encodings differ from checkpoint identity")
         if base_name != "graph":
@@ -582,16 +600,38 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             target_level=self.target_level,
             history_limit=history_limit,
         )
+
+        def adapt(value: Any) -> Any:
+            batch = adapter(value)
+            batch = batch if decorate is None else decorate(batch)
+            key = f"first_batch:{mode}:{view}"
+            if key not in self.preparation_seconds:
+                self.preparation_seconds[key] = time.perf_counter() - self._preparation_started
+            return batch
+
         return self.resources.enter_context(
             NativeBatches(
                 task,
-                adapter if decorate is None else lambda value: decorate(adapter(value)),
+                adapt,
                 split=split,
                 batch_size=batch_size or self.batch_size,
                 seed=seed,
                 shuffle=shuffle,
             )
         )
+
+    def preparation_profile(self) -> dict[str, Any]:
+        """Wall-clock stages and first owned CPU batch, outside checkpoint identity.
+
+        Ingest is part of prepare/fit, and first_batch entries are milestones
+        since input construction, so these values must not be summed together.
+        """
+        return {
+            "normalization_seconds": dict(self.normalized.preparation_seconds),
+            "stage_seconds": dict(self.preparation_seconds),
+            "direct_parquet_tables": sorted(self.normalized.direct_tables),
+            "timing_semantics": "Wall times; ingest overlaps prepare/fit; first_batch is cumulative since NativeInputs construction",
+        }
 
     def manifest(self) -> dict[str, Any]:
         """Content and fitted-encoding identity, independent of temporary file paths."""

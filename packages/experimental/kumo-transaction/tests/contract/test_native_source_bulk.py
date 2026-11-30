@@ -1,0 +1,300 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Bulk identities, direct bindings and lazy numeric observations retain contracts."""
+
+from datetime import UTC, date, datetime, timedelta
+from unittest.mock import patch
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
+from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+from tfm.contracts.table_source import TableSource
+from tfm.data._native_keys import key_columns
+from tfm.data.native_source import KEY_ORDER, ROW_ID, NativeSourceFiles, _key
+from tfm.data.native_validation import require_training_amount
+from tfm.data.relational import key_token
+
+START = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pa.array([0, -1, 2**63 - 1, None], type=pa.int64()),
+        pa.array([0, 2**64 - 1, None], type=pa.uint64()),
+        pa.array([True, False, None]),
+        pa.array(["one", '"\\', None], type=pa.large_string()),
+        pa.array(["", "one", "a-1", '"\\', "".join(map(chr, range(32))), "é🙂", r"\u0000", None]),
+        pa.array([1.0, -0.0, 1e100, None], type=pa.float64()),
+        pa.array([date(2024, 1, 1), None]),
+        pa.array([START, START + timedelta(microseconds=1), None]),
+    ],
+)
+def test_arrow_key_bytes_match_scalar_oracle_including_nulls(values):
+    block = pa.record_batch([values], names=["id"])
+    actual, ordered = key_columns(
+        block, ("id",), "fixture.key", _key, nullable=True, canonical=True
+    )
+    rows = values.to_pylist()
+    assert actual.to_pylist() == [None if v is None else _key((v,), "fixture.key") for v in rows]
+    assert ordered.to_pylist() == [None if v is None else key_token((v,)) for v in rows]
+    with pytest.raises(SchemaError, match="null"):
+        key_columns(block, ("id",), "fixture.key", _key, canonical=True)
+
+
+def test_composite_key_rules_keep_partial_nulls_invalid():
+    block = pa.record_batch([pa.array([1, None]), pa.array(["x", None])], names=["tenant", "id"])
+    keys, ordered = key_columns(
+        block, ("tenant", "id"), "fixture.key", _key, nullable=True, canonical=True
+    )
+    assert keys.to_pylist() == [_key((1, "x"), "fixture.key"), None]
+    assert ordered.to_pylist() == [key_token((1, "x")), None]
+    invalid = pa.record_batch(
+        [pa.array([1]), pa.array([None], type=pa.string())], names=["tenant", "id"]
+    )
+    with pytest.raises(SchemaError, match="null"):
+        key_columns(invalid, ("tenant", "id"), "fixture.key", _key, nullable=True)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_bulk_float_keys_reject_nonfinite_like_scalar_validation(value):
+    with pytest.raises(UnsupportedCombinationError, match="finite"):
+        key_columns(pa.record_batch([[value]], names=["id"]), ("id",), "fixture.key", _key)
+
+
+def source_files(tmp_path, *, root_ids=(0, 1), amount=(2.0, 3.0, float("nan"), 5.0)):
+    roots = tmp_path / "roots.parquet"
+    events = tmp_path / "events.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array(root_ids, type=pa.int64()), "signal": [1.0, 2.0]}), roots
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1, 2, 3],
+                "owner": [root_ids[0], None, root_ids[1], root_ids[0]],
+                "at": [START] * 4,
+                "amount": amount,
+                "other": [9.0] * 4,
+            }
+        ),
+        events,
+    )
+    return TableSource(
+        (
+            RelationalTable("roots", ("id",), numeric={"signal": "signal"}, immutable=True),
+            RelationalTable(
+                "events",
+                ("id",),
+                numeric={"amount": "amount", "other": "other"},
+                event_time="at",
+                available_at="at",
+            ),
+        ),
+        (RelationalForeignKey("owns", "roots", "events", ("owner",)),),
+        {"roots": roots, "events": events},
+    )
+
+
+def test_bulk_foreign_key_join_never_calls_per_row_lookup(tmp_path, monkeypatch):
+    source = source_files(tmp_path)
+
+    def forbidden(*args):
+        raise AssertionError("Per-row FK lookup")
+
+    monkeypatch.setattr(NativeSourceFiles, "code", forbidden)
+    with NativeSourceFiles(source, tmp_path / "normalized", block_size=1) as prepared:
+        events = pq.read_table(prepared.source.files["events"])
+        assert events["__tfm_fk_0"].to_pylist() == [0, None, 1, 0]
+        assert prepared.connection.execute(
+            "SELECT parent,child FROM links ORDER BY child"
+        ).fetchall() == [(0, 0), (1, 2), (0, 3)]
+
+
+@pytest.mark.parametrize("root_ids", [(0, 1), (3, 2)])
+def test_direct_parquet_requires_exact_identity_without_clock_or_missingness_conversion(
+    tmp_path, root_ids
+):
+    source = source_files(tmp_path, root_ids=root_ids)
+    with NativeSourceFiles(source, tmp_path / "normalized", block_size=1) as prepared:
+        direct = root_ids == (0, 1)
+        assert (prepared.source.files["roots"] == source.files["roots"]) == direct
+        assert prepared.direct_tables == ({"roots"} if direct else set())
+        assert prepared.source.tables[0].key == (("id",) if direct else (ROW_ID,))
+        # Even identity-mapped timed keys need an explicit canonical secondary
+        # rank and normalized clocks; they must not silently use native ties.
+        assert prepared.source.files["events"] != source.files["events"]
+        assert KEY_ORDER in pq.read_schema(prepared.source.files["events"]).names
+
+
+def test_direct_source_mutation_is_rejected_before_native_ingestion(tmp_path):
+    source = source_files(tmp_path)
+    with NativeSourceFiles(source, tmp_path / "normalized") as prepared:
+        rows = pq.read_table(source.files["roots"])
+        pq.write_table(rows.set_column(1, "signal", pa.array([4.0, 5.0])), source.files["roots"])
+        with pytest.raises(SchemaError, match="direct source snapshot changed"):
+            prepared.assert_direct_sources()
+
+
+def test_identity_detection_preserves_extreme_nonidentity_integer_keys(tmp_path):
+    source = source_files(tmp_path)
+    pq.write_table(
+        pa.table({"id": pa.array([0, -(2**63)], type=pa.int64()), "signal": [1.0, 2.0]}),
+        source.files["roots"],
+    )
+    rows = pq.read_table(source.files["events"])
+    pq.write_table(
+        rows.set_column(1, "owner", pa.array([0, None, -(2**63), 0], type=pa.int64())),
+        source.files["events"],
+    )
+    with NativeSourceFiles(source, tmp_path / "normalized") as prepared:
+        assert not prepared.direct_tables
+        assert pq.read_table(prepared.source.files["events"])["__tfm_fk_0"].to_pylist() == [
+            0,
+            None,
+            1,
+            0,
+        ]
+
+
+def test_raw_nonfinite_numeric_values_use_owned_normalization(tmp_path):
+    source = source_files(tmp_path)
+    rows = pq.read_table(source.files["roots"])
+    pq.write_table(
+        rows.set_column(1, "signal", pa.array([float("inf"), 1.0])), source.files["roots"]
+    )
+    with NativeSourceFiles(source, tmp_path / "normalized") as prepared:
+        assert not prepared.direct_tables
+        assert pq.read_table(prepared.source.files["roots"])["signal"].to_pylist() == [None, 1.0]
+
+
+def test_amount_guard_stops_lazy_cache_early_and_future_fields_complete_once(tmp_path):
+    source = source_files(tmp_path)
+    with NativeSourceFiles(source, tmp_path / "normalized", block_size=2) as prepared:
+        db = prepared.connection
+        assert db.execute("SELECT COUNT(*) FROM numbers").fetchone()[0] == 0
+        db.execute("CREATE TABLE anchors(root INTEGER,cutoff INTEGER,split TEXT)")
+        db.execute("INSERT INTO anchors VALUES (0,1704067200,'train')")
+        db.commit()
+        require_training_amount(
+            prepared, root="roots", paths={"events": ("owns",)}, amount_key="amount"
+        )
+        assert db.execute("SELECT COUNT(*) FROM numbers").fetchone()[0] == 2
+        assert ("events", "amount") not in prepared._number_fields
+        prepared.ensure_numbers({"events": ("amount",)})
+        expected = [(0, 2.0), (1, 3.0), (3, 5.0)]
+        assert db.execute("SELECT code,value FROM numbers ORDER BY code").fetchall() == expected
+        prepared.ensure_numbers({"events": ("amount",)})
+        assert db.execute("SELECT code,value FROM numbers ORDER BY code").fetchall() == expected
+        assert db.execute("SELECT DISTINCT field FROM numbers").fetchall() == [("amount",)]
+
+
+@pytest.mark.parametrize("mode", ["graph", "hybrid", "history"])
+def test_direct_and_normalized_bindings_keep_exact_native_batches_and_labels(tmp_path, mode):
+    pytest.importorskip("kumo.pytorch.api")
+    from tfm.data.native_inputs import NativeInputs
+
+    source = source_files(tmp_path)
+    anchors = tmp_path / "anchors.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1],
+                "sample_id": ["one", "two"],
+                "cutoff": [START + timedelta(days=1)] * 2,
+                "split": ["train", "train"],
+                "target": [0.0, 1.0],
+                "label_available_us": [1704067200000000] * 2,
+                "label_cutoff_us": [1704153600000000] * 2,
+            }
+        ),
+        anchors,
+    )
+    results = []
+    for direct in (True, False):
+        with patch.object(
+            NativeSourceFiles,
+            "_can_bind_directly",
+            NativeSourceFiles._can_bind_directly if direct else lambda *args: False,
+        ):
+            with NativeInputs(
+                source,
+                root="roots",
+                history_paths={"events": ("owns",)},
+                anchors=anchors,
+                work_dir=tmp_path / f"work-{direct}",
+                max_events=8,
+                batch_size=2,
+                depth=2,
+            ) as inputs:
+                with inputs.batches(
+                    "train", mode=mode, shuffle=False, require_labels=True
+                ) as batches:
+                    batch = next(iter(batches))
+                results.append(batch)
+                assert bool(inputs.normalized.direct_tables) == direct
+                assert any(
+                    k.startswith("first_batch:")
+                    for k in inputs.preparation_profile()["stage_seconds"]
+                )
+    from collections.abc import Mapping
+    from dataclasses import fields, is_dataclass
+
+    import torch
+
+    def compare(left, right):
+        if isinstance(left, torch.Tensor):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        elif is_dataclass(left):
+            for field in fields(left):
+                if not field.name.startswith("_"):
+                    compare(getattr(left, field.name), getattr(right, field.name))
+        elif isinstance(left, Mapping):
+            assert list(left) == list(right)
+            for key in left:
+                compare(left[key], right[key])
+        else:
+            assert left == right
+
+    compare(*results)
+
+
+def test_empty_direct_view_uses_an_unreachable_declared_primary_key(tmp_path):
+    from tfm.data.native_views import SourceRows, source_view
+
+    source = source_files(tmp_path)
+    rows = pq.read_table(source.files["roots"]).append_column(
+        "partition", pa.array(["train", "train"])
+    )
+    pq.write_table(rows, source.files["roots"])
+    with NativeSourceFiles(source, tmp_path / "normalized") as prepared:
+        filtered = source_view(
+            prepared.source,
+            {"roots": SourceRows(partition_column="partition", partitions=("missing",))},
+            tmp_path / "view",
+        )
+        sentinel = pq.read_table(filtered.files["roots"])
+        assert sentinel["id"].to_pylist() == [2]
+        assert sentinel["signal"].to_pylist() == [None]
+
+
+def test_reference_rows_read_direct_keys_and_reject_mutated_sources(tmp_path):
+    from types import SimpleNamespace
+
+    from tfm.data.native_reference import ReferenceRows
+
+    source = source_files(tmp_path)
+    with NativeSourceFiles(source, tmp_path / "normalized") as prepared:
+        inputs = SimpleNamespace(normalized=prepared, source=prepared.source, original=source)
+        reader = ReferenceRows(inputs)
+        assert reader.db.execute(
+            "SELECT code FROM reference_rows WHERE table_name='roots' ORDER BY code"
+        ).fetchall() == [(0,), (1,)]
+        rows = pq.read_table(source.files["roots"])
+        pq.write_table(rows.set_column(1, "signal", pa.array([6.0, 7.0])), source.files["roots"])
+        with pytest.raises(SchemaError, match="direct source snapshot changed"):
+            ReferenceRows(inputs)

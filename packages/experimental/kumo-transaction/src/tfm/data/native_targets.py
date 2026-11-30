@@ -87,6 +87,14 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             else tuple(declaration.future_numeric.get(name, {}).items())
             for name, table in self.tables.items()
         }
+        numeric_tables = {item[3] for _hop, item in self.groups}
+        source.ensure_numbers(
+            {
+                name: tuple(field for _column, field in fields)
+                for name, fields in self.targets.items()
+                if name in numeric_tables
+            }
+        )
         self.columns = tuple(
             f"{hop}/{parent}/{name}/{child}/{field}"
             for hop, (_, _, parent, child, name) in self.groups
