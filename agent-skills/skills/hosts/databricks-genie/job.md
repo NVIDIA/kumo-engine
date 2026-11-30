@@ -34,7 +34,8 @@ scoring after a model is published. Never wrap a fit the user wants to inspect i
 A job runs one notebook task, a **job notebook** separate from any interactive one.
 
 - **Score a pinned model** (`batch_inference`). The model is a Unity Catalog registered model,
-  and the job notebook names an explicit integer version (`runtime.md` §5.2). Intake is
+  and the job notebook names an explicit version, a positive integer written as a string
+  (`'2'`) (`runtime.md` §5.2). Intake is
   `kumo-data-science/accept/batch_inference.md`; the load, rebuild and predict code is
   `kumo-model-persistence/references/reuse.md`. The notebook contains no `fit` and no training
   table. Ask for the model if the user has not named it, and for the version only as Node 1a
