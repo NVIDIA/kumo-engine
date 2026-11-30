@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Normalize timed tables with aliased physical FK bindings to preserve all
+  logical edge types. Project direct registry reads to clocks and FKs, avoiding
+  feature and undeclared-payload decoding during that pass.
+
 - Direct-bind validated metadata-ready timed Parquet in graph-only native
   stages, retaining original PK/FK identities, availability checks and exact
   typed-key tie ordering. Keep normalization for unsupported inputs and all

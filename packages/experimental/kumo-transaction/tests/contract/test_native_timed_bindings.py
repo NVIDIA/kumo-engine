@@ -244,6 +244,90 @@ def test_timed_binding_writes_no_feature_parquet(tmp_path):
             assert prepared.source.files == source.files
 
 
+@pytest.mark.parametrize("sharing", ["shared", "disjoint"])
+def test_shared_physical_fk_normalizes_only_affected_table(tmp_path, sharing):
+    pytest.importorskip("kumo.pytorch.api")
+    source, _ = fixture(tmp_path)
+    original = source.relationships[0]
+    alias = replace(original, name="transactions_account_alias")
+    source = replace(source, relationships=(*source.relationships, alias))
+    anchors = tmp_path / "anchors.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 0],
+                "sample_id": ["first", "repeat"],
+                "cutoff": [START + timedelta(days=2)] * 2,
+                "split": ["train"] * 2,
+            }
+        ),
+        anchors,
+    )
+    results = []
+    for direct in (False, True):
+        with NativeInputs(
+            source,
+            root="accounts",
+            history_paths={"transactions": (original.name,)},
+            anchors=anchors,
+            work_dir=tmp_path / f"work-{direct}",
+            max_events=32,
+            batch_size=2,
+            depth=6,
+            fanout=10,
+            graph_only=direct,
+        ) as inputs:
+            with inputs.batches("train", mode="graph", shuffle=False, sharing=sharing) as batches:
+                (batch,) = list(batches)
+            assert inputs.normalized.direct_tables == (
+                {"accounts", "daily_balances"} if direct else {"accounts"}
+            )
+            for role in (original, alias):
+                edges = batch.edge_index[(role.parent, role.name, role.child)]
+                assert edges.shape[1] == (10 if sharing == "shared" else 20)
+            results.append(batch)
+    same(*results)
+
+
+@pytest.mark.parametrize("relationship_clock", [False, True])
+def test_direct_registry_reads_only_clocks_and_fks(tmp_path, relationship_clock):
+    source, _ = fixture(tmp_path)
+    path = source.files["transactions"]
+    table = pq.read_table(path)
+    if relationship_clock:
+        table = table.append_column("fk_known_at", table["at"])
+        source = replace(
+            source,
+            relationships=tuple(
+                replace(role, available_at="fk_known_at") if role.child == "transactions" else role
+                for role in source.relationships
+            ),
+        )
+    pq.write_table(
+        table.append_column("undeclared_payload", pa.array(["unused"] * len(table))), path
+    )
+    reads = []
+    original = pq.ParquetFile.iter_batches
+
+    def observe(reader, *args, **kwargs):
+        for block in original(reader, *args, **kwargs):
+            reads.append(set(block.schema.names))
+            yield block
+
+    with patch.object(pq.ParquetFile, "iter_batches", observe):
+        with NativeSourceFiles(source, tmp_path / "work", graph_only=True) as prepared:
+            assert prepared.direct_tables == set(source.files)
+    assert reads
+    assert all("undeclared_payload" not in columns for columns in reads)
+    # Feature validation has its own projected scan, separate from the registry.
+    registry_reads = [columns for columns in reads if "account_id" in columns]
+    assert registry_reads
+    expected = {"at", "account_id"}
+    assert all(columns <= expected | {"fk_known_at"} for columns in registry_reads)
+    if relationship_clock:
+        assert expected | {"fk_known_at"} in registry_reads
+
+
 @pytest.mark.parametrize("parent", [-1, 2, None])
 def test_direct_identity_fks_are_validated_without_remapping(tmp_path, parent):
     source, _ = fixture(tmp_path)

@@ -343,8 +343,17 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         elif not self.graph_only or table.name not in self._direct_clocks:
             return False
         schema = pq.read_schema(self.original.files[table.name])
+        physical_fks: set[tuple[str, tuple[str, ...]]] = set()
         for role in self.original.relationships:
-            if role.child == table.name and (
+            if role.child != table.name:
+                continue
+            # Native relationship names depend on physical FK endpoints,
+            # not logical role names. Normalization gives aliases distinct columns.
+            identity = (role.parent, role.columns)
+            if identity in physical_fks:
+                return False
+            physical_fks.add(identity)
+            if (
                 role.parent not in self._row_identity_tables
                 or len(role.columns) != 1
                 or role.columns[0] == table.key[0]
@@ -508,8 +517,16 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             writer = None
             count = 0
             self.same_clocks[table.name] = True
+            registry_columns = None
+            if direct:
+                required = {table.available_at, table.event_time}
+                for role in self.original.relationships:
+                    if role.child == table.name:
+                        required.update(role.columns)
+                        required.add(role.available_at)
+                registry_columns = sorted(column for column in required if column is not None)
             try:
-                for block in self._blocks(table.name):
+                for block in self._blocks(table.name, registry_columns):
                     if any(name.startswith("__tfm_") for name in block.schema.names):
                         raise SchemaError(
                             f"{table.name}: __tfm_ columns are reserved for ingestion"

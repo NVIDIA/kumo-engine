@@ -213,6 +213,8 @@ to those same parent identities, event and availability clocks are equal
 whole-second UTC timestamps, and numeric inputs are finite or NULL. Separate
 clock column names are permitted after equality is validated. Event-label
 bindings, incompatible keys, dates or non-finite inputs retain normalization.
+Tables with multiple logical relationships sharing a physical FK binding also
+normalize, giving each edge type a distinct native FK column.
 Malformed declared metadata is rejected rather than trusted or silently ignored.
 
 The feature Parquet stays untouched. Graph validation receives the supplied
@@ -222,6 +224,8 @@ callers select `graph_only=True`; that plan rejects history/hybrid requests.
 Sequence and hybrid plans keep normalization and their existing ownership,
 deduplication and truncation projection. This capability does not remove key,
 clock or relationship validation or the disk-backed metadata registry.
+The direct registry pass reads only clocks and FK columns; declared feature
+validation runs in separate projected scans, without decoding undeclared payloads.
 
 Native bindings escape literal filenames, including glob characters in parent
 directories, so the indexed file is the one validated and fingerprinted.
