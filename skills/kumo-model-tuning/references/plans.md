@@ -17,8 +17,11 @@ for diagnostic runs, not for judging model quality.
 The suggestion fills unspecified fields from the task, graph and run mode, and some values (an
 `"inferred"` fanout, for example) are only resolved during training. Before training, present the
 suggested plan as suggested; after training, read the resolved plan
-(`version_*/model_plan.json`, see [diagnostics](../../kumo-training-diagnostics/references/diagnostics.md))
-before stating what a run actually used. `print(plan)` hides `manual_seed` and `disable_explain`;
+(`training_result.artifact_paths["resolved_model_plan"]`, `<bundle_dir>/model/resolved-model-plan.json`)
+before stating what a run actually used. It is the run's plan with the selected trial's column
+processing, model architecture and neighbor sampling. Each trial's `version_*/model_plan.json`
+(see [diagnostics](../../kumo-training-diagnostics/references/diagnostics.md)) records that one
+trial's sampled values with `num_experiments=1`; use it only to compare trials. `print(plan)` hides `manual_seed` and `disable_explain`;
 read them as attributes.
 
 `ModelPlan` has five public sections:
@@ -33,7 +36,7 @@ read them as attributes.
 
 Some tunable fields take lists of candidates, not scalar values: `base_lr=[0.001, 0.003]` offers
 two candidates, `base_lr=[0.001]` fixes one, and `num_neighbors=[[16, 8]]` is one two-hop
-candidate. Scalars (`max_epochs`, `num_experiments`, `manual_seed`) take one value. Public
+candidate in the legacy list form (see below). Scalars (`max_epochs`, `num_experiments`, `manual_seed`) take one value. Public
 dataclasses validate assignments, and task validation further restricts options. Do not copy
 arbitrary fields from an internal plan. Generation settings, split plans, lag settings and
 `forecast_length` belong to `TrainingTableGenerationPlan`, not `ModelPlan`; changing a model plan
@@ -42,8 +45,11 @@ does not regenerate an existing training table.
 ## Where to look first
 
 This section is tuning guidance, not a package fact: present it as typical effects. When the
-user asks why a suggested plan underperforms, check labels, evaluation and graph coverage in [training diagnostics](../../kumo-training-diagnostics/SKILL.md) before proposing settings: a
-missing relationship or a poor encoder usually costs more than any field below. Then, in order of
+user asks why a suggested plan underperforms, check evaluation in
+[training diagnostics](../../kumo-training-diagnostics/SKILL.md), graph coverage against
+[graph construction](../../kumoai-reference/references/graph_construction.md), and column and
+encoder evidence in [model explanations](../../kumo-model-explanations/SKILL.md) before proposing
+settings: a missing relationship or a poor encoder usually costs more than any field below. Then, in order of
 typical effect:
 
 1. `neighbor_sampling.num_neighbors`: hops and fanouts decide which rows the model can see. For
@@ -79,6 +85,11 @@ plan.optimization.batch_size = [256]
 plan.neighbor_sampling.num_neighbors = [[16, 8]]
 ```
 
+The list form replaces the suggested `NumNeighborsConfig`, including its data-derived
+`"inferred"` hop-1 entry: the target relationship then falls back to
+`max_target_neighbors_per_entity`, which suggested plans leave unset, so it gets the hop default.
+Say so, or edit the suggested config as in *Per-relationship fanouts*.
+
 For a requested GNN architecture candidate, use the public nested model shape:
 
 ```python
@@ -110,18 +121,14 @@ to hide source type errors or remove task-required label columns.
 
 To give one relationship more or less context than the hop default, use `NumNeighborsConfig`
 with one `HopConfig` per hop. Keys are `"<table>.<column>-><table>.<column>"` with the graph's
-table names and actual key columns; each direction is a separate key, and unlisted relationships
-use the hop's `default`. Assigning `num_neighbors` replaces the suggested value, including its
-data-derived `"inferred"` hop-1 entry; say so, or keep that entry in the new `hop1`.
+table names and actual key columns, from the table being expanded at that hop to the table
+whose rows are sampled; each direction is a separate key, and unlisted relationships use the
+hop's `default`. Edit the suggested config in place so its data-derived `"inferred"` hop-1 entry
+is kept; assigning a new `num_neighbors` replaces it.
 
 ```python
-from kumoapi.model_plan import HopConfig, NumNeighborsConfig
-
-hop1 = HopConfig(default=20)
-hop1["customers.customer_id->orders.customer_id"] = 40
-plan.neighbor_sampling.num_neighbors = [
-    NumNeighborsConfig(hop1=hop1, hop2=HopConfig(default=10)),
-]
+nn = plan.neighbor_sampling.num_neighbors[0]  # the suggested NumNeighborsConfig
+nn.hop1["customers.customer_id->sessions.customer_id"] = 40
 ```
 
 Hops are consecutive from `hop1`, at most six. `0` samples none and `-1` samples all, which can
@@ -138,7 +145,8 @@ different seeds: differences smaller than that spread are ties. The search selec
 does not ensemble trials.
 
 `training_job.pruning` (a `PruningConfig` with `min_epochs`, `k`, `min_delta`, `patience`, or
-`None`) stops a trial that trails the best `k` earlier trials. That is different from
+`None`) stops a trial that trails the best `k` earlier trials. Suggested plans enable it with
+`min_epochs=2`, `k=3`, `min_delta=0.0`, `patience=1`; `pruning=None` turns it off. That is different from
 `optimization.early_stopping` (`EarlyStoppingConfig(min_delta=..., patience=...)` candidates, or
 `[None]`), which watches one trial's own validation curve. Tight pruning can stop slow starters
 such as low-learning-rate trials.
@@ -196,7 +204,9 @@ Validation at `trainer.fit`, after the training table is built, rejects combinat
   classification or the training table has a weight column (not forecasting); leave it unset
   otherwise. Weighted link prediction allows only `"weighted_loss"` or `None`.
 - `majority_sampling_ratio` on any task but binary classification, or a numeric candidate while
-  any `weight_mode` candidate is `None`.
+  any `weight_mode` candidate is `None`. Suggested binary plans without a weight column use
+  `weight_mode=[None]`, so set `weight_mode=["sample"]` (or `["weighted_loss"]`) together with
+  a numeric ratio.
 - The `context` or `pairwise` link-prediction `module` on static link prediction.
 - `adaptive_sampling=True` with a `-1` fanout.
 - `handle_new_target_entities=True` with a `"lookup"` or `"fusion"` `target_embedding_mode` on the
@@ -207,7 +217,7 @@ Validation at `trainer.fit`, after the training table is built, rejects combinat
 ## Metrics and refits
 
 Metric names belong to `plan.training_job.metrics` and `tune_metric`; include `tune_metric` in
-`metrics`. Choose names supported by the actual task and keep tuning/evaluation direction
+`metrics` (or use `loss`, except for link prediction). Choose names supported by the actual task and keep tuning/evaluation direction
 explicit: AUROC/AP and ranking precision are maximized; RMSE/MAE are minimized. Preserve
 averaging, label, K and horizon. No universal metric set or arbitrary Python metric callable is
 supported here.
@@ -215,21 +225,18 @@ supported here.
 `refit_trainval=True` fits the selected configuration on train plus validation; `refit_full=True`
 includes test data too. Full refit metrics are not an independent test estimate. Explanation
 artifacts may use the selected train/validation refit. Record the selected trial and refit
-when comparing results. Preserve the selected trial's resolved `model_plan.json` with run metadata,
-without credential material; `plan.as_json()` holds only the suggested values. Execute exactly the requested experiments, then compare using diagnostics.
+when comparing results. Preserve the resolved plan (`model/resolved-model-plan.json` in the
+bundle) with run metadata, without credential material; `plan.as_json()` holds only the suggested
+values. Execute exactly the requested experiments, then compare using diagnostics.
 
 Source: shipped package (`kumoapi.model_plan`, `kumo_core.model_plan`,
-`kumo_core.evaluation.suite`)
+`kumo_core.automl.auto_trainer`, `kumo_core.callbacks.stopper`, `kumo_core.artifacts`,
+`kumo_core.evaluation.suite`, `kumo.engine.trainer.trainer`)
 
 ## User documentation
 
 The Kumo Engine **Model Plan Guide** is
 <https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>; link
-it when the user asks where model plans are documented. You may fetch it, or the user-guide
-overview page (<https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview>),
-to answer a user's conceptual question (what a field does, how settings trade off); fetch nothing
-else. Never fetch them or use their content while generating code, building or editing a plan, or
-choosing SDK names, signatures or values: the skill files and the shipped package are the only
-source for those. When you answer from
-the guide, say so; if it disagrees with this file or the shipped package, say that too and
-follow the package.
+it when the user asks where model plans are documented. When it may be fetched and how its
+content may be used is set once in
+[`kumoai-reference/SKILL.md`](../../kumoai-reference/SKILL.md) (*User documentation*).
