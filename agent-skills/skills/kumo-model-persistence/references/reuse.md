@@ -45,10 +45,12 @@ loaded = kumo.Trainer.load(RETAINED_BUNDLE_DIRECTORY)
 ```
 
 `RETAINED_BUNDLE_DIRECTORY` is the directory that directly holds `training-spec.json`, as the
-host's file listing shows it: for a copy laid out as `<bundle>/model/training-spec.json` next to
-`<bundle>/metadata.json`, that is `<bundle>/model`, not `<bundle>`. A record kept beside the bundle
-(its query, tables, columns, keys and edges) is read when the notebook is written, and the
-notebook carries those values as literals, so the rebuilt graph can be reviewed before it runs.
+host's file listing shows it. That is often a subdirectory of the copied bundle, not the bundle's
+top directory; take the path from the listing, never from the bundle's name. When the
+conversation shows the contents of a record kept beside the bundle (its query, tables, columns,
+keys and edges), the notebook carries those values as literals, so the rebuilt graph can be
+reviewed before it runs. When it does not, the notebook reads the record and prints the query,
+tables and edges it rebuilt before building the graph.
 
 Load only trusted publications. The loader checks bundle integrity and training metadata;
 hashes detect corruption, not publisher trust. Missing `training-spec.json`, incompatible
