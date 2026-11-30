@@ -15,17 +15,12 @@ from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from typing import Any, Literal
 
-import kumo_core.modeling.context as modeling_context
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytorch_lightning as pl
 import torch
-from kumo_core.train.checkpoint import load_kumo_checkpoint
-from kumo_core.types import TaskType, TrainModuleOutput
 from kumoapi.train import TrainingStage
-from kumo_core.explain.base import Explainer
-from kumo_core.evaluation.suite import MetricStore
-from kumo_core.encoders.target.base import TargetEncoder
 from pytorch_lightning.trainer.states import TrainerFn
 from torch import Tensor
 from torch.optim import Optimizer
@@ -38,6 +33,14 @@ from torch_geometric.nn.resolver import (
 )
 from torchmetrics import MetricCollection
 from torchmetrics.utilities.data import dim_zero_cat
+
+import kumo_core.modeling.context as modeling_context
+from kumo_core.diskgraph.arrow_keys import concatenate_keys
+from kumo_core.encoders.target.base import TargetEncoder
+from kumo_core.evaluation.suite import MetricStore
+from kumo_core.explain.base import Explainer
+from kumo_core.train.checkpoint import load_kumo_checkpoint
+from kumo_core.types import TaskType, TrainModuleOutput
 
 DEFAULT_OPTIMIZER = 'Adam'
 DEFAULT_LR_SCHEDULER = 'cosine_with_warmup_restarts'
@@ -447,6 +450,9 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     # Concatenate step outputs to single tensors:
                     self.outputs[key] = torch.cat(
                         [out[key] for out in step_outputs], dim=0)
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    self.outputs[key] = concatenate_keys(
+                        [out[key] for out in step_outputs])
                 elif isinstance(value, np.ndarray):
                     self.outputs[key] = np.concatenate(
                         [out[key] for out in step_outputs], axis=0)
@@ -1132,6 +1138,9 @@ class BaseLightningModule(pl.LightningModule, ABC):
                         [out[key] for out in step_outputs],
                         dim=0,
                     )
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    outputs[key] = concatenate_keys(
+                        [out[key] for out in step_outputs])
                 elif isinstance(value, np.ndarray):
                     outputs[key] = np.concatenate(
                         [out[key] for out in step_outputs], axis=0)
@@ -1189,6 +1198,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     values = values.detach().cpu()
                 if hasattr(values, "tolist"):
                     out = values.tolist()
+                elif isinstance(values, (pa.Array, pa.ChunkedArray)):
+                    out = values.to_pylist()
                 elif hasattr(values, "to_numpy"):
                     out = values.to_numpy().tolist()
                 elif isinstance(values, (list, tuple)):

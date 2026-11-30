@@ -13,8 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import os.path as osp
-from collections.abc import Iterator
-from typing import Any, ContextManager, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -22,6 +23,8 @@ import pyarrow as pa
 import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
+from kumo_core.diskgraph.arrow_keys import keys_to_numpy
+from kumo_core.diskgraph.arrow_prediction import binary_prediction_table
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     suppress_batch_indices_warning,
@@ -77,7 +80,7 @@ _EVAL_CHUNK_ROWS = 1 << 16
 
 
 def _defer_predict_worker_shutdown(
-        datamodule: DiskgraphLightningDataModule) -> ContextManager[None]:
+        datamodule: DiskgraphLightningDataModule) -> AbstractContextManager[None]:
     """Defer strict cleanup until prediction output has been committed."""
     return datamodule.defer_dataloader_worker_shutdown('predict')
 
@@ -102,7 +105,7 @@ def _forecasting_out_timestamps(pl_model: Any, time: Any) -> Any:
     return pl_model.get_future_unix(time).flatten()
 
 
-def _seed_time_to_datetime64_ns(time: Any) -> "np.ndarray":
+def _seed_time_to_datetime64_ns(time: Any) -> np.ndarray:
     """Read the prediction/eval-output seed time as ``datetime64[ns]``.
 
     The runtime adapter already normalizes the engine seed time (engine unit,
@@ -171,14 +174,22 @@ def _build_ttng_lp_chunk_output(
     def _np(value: Any) -> Any:
         if value is None:
             return None
+        if isinstance(value, (pa.Array, pa.ChunkedArray)):
+            return keys_to_numpy(value)
         return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) \
             else np.asarray(value)
 
-    lhs_pkey = _np(prediction.get('pkey'))
+    lhs_keys = prediction.get('pkey')
     time = _np(prediction.get('time'))
-    if lhs_pkey is None:
+    if lhs_keys is None:
         raise RuntimeError('[TT-NG LP] predict outputs missing pkey')
-    n_rows = lhs_pkey.shape[0]
+    arrow_keys = isinstance(lhs_keys, (pa.Array, pa.ChunkedArray))
+    lhs_pkey = _np(lhs_keys) if emit_embeddings or not arrow_keys else None
+    if arrow_keys:
+        n_rows = len(lhs_keys)
+    else:
+        assert lhs_pkey is not None
+        n_rows = lhs_pkey.shape[0]
 
     if emit_predictions:
         target = _np(prediction.get('target'))
@@ -214,10 +225,12 @@ def _build_ttng_lp_chunk_output(
                 ]
             class_values = pa.array(values, type=rhs_pk_type, mask=missing,
                                     from_pandas=True)
-        arrays: list[pa.Array] = [
-            pa.array(np.repeat(lhs_pkey, k)),
-            class_values,
-        ]
+        if arrow_keys:
+            repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
+                np.repeat(np.arange(n_rows, dtype=np.int64), k)))
+        else:
+            repeated_keys = pa.array(np.repeat(lhs_pkey, k))
+        arrays: list[pa.Array | pa.ChunkedArray] = [repeated_keys, class_values]
         names = [lhs_fkey_name, 'CLASS']
         if score is not None:
             arrays.append(pa.array(score.reshape(-1)))
@@ -242,6 +255,7 @@ def _build_ttng_lp_chunk_output(
 
     embedding: pa.Table | None = None
     if emit_embeddings:
+        assert lhs_pkey is not None
         lhs_emb = prediction.get('lhs_embedding')
         if lhs_emb is None:
             raise RuntimeError(
@@ -425,6 +439,11 @@ def _set_global_index(frame: pd.DataFrame, entity_start: int,
 
 
 def _pkey_frame(pkey: Any, fkey_names: list[str]) -> pd.DataFrame:
+    if isinstance(pkey, (pa.Array, pa.ChunkedArray)):
+        if len(fkey_names) != 1:
+            raise ValueError("An Arrow key array requires one key column")
+        return pa.table({fkey_names[0]: pkey}).to_pandas(
+            types_mapper=pd.ArrowDtype)
     pkey_arr = pkey if isinstance(pkey, np.ndarray) else np.asarray(pkey)
     pkey_arr = (pkey_arr.reshape(1, -1)
                 if pkey_arr.ndim == 1 else pkey_arr.transpose())
@@ -486,7 +505,7 @@ def _binary_distribution_from_stage_label_index(
     )
 
 
-def _has_train_table_weight_column(tm: "DiskgraphTaskManifest") -> bool:
+def _has_train_table_weight_column(tm: DiskgraphTaskManifest) -> bool:
     weight_column = (tm.train_table_columns or {}).get('weight_column')
     return bool(weight_column)
 
@@ -850,7 +869,7 @@ class DiskgraphNestedTrainer(Trainer):
         self,
         *,
         task_manifest: DiskgraphTaskManifest | None = None,
-    ) -> "DiskgraphNestedTrainer":
+    ) -> DiskgraphNestedTrainer:
         """Build the datamodule over the bundle, then the PL trainer + model.
 
         Idempotent: AutoTrainer appends a callback onto ``pl_trainer.callbacks``
@@ -1163,8 +1182,9 @@ class DiskgraphNestedTrainer(Trainer):
         (``_build_eval_frames`` builds the per-row frames from
         ``pl_model.outputs`` in chunks).
         """
-        from kumo_core.train.output import EvalOutput
         from kumoapi.train import TrainingStage
+
+        from kumo_core.train.output import EvalOutput
         assert stage in {
             TrainingStage.VAL, TrainingStage.TEST
         }, (f'[TT-NG] _eval received unexpected stage={stage!r}')
@@ -1389,6 +1409,8 @@ class DiskgraphNestedTrainer(Trainer):
         import math
 
         import torch
+        from pytorch_lightning.callbacks import BasePredictionWriter
+
         from kumo_core.callbacks import PredictionProgressLogger
         from kumo_core.prediction_counts import (
             count_predictions,
@@ -1400,6 +1422,7 @@ class DiskgraphNestedTrainer(Trainer):
             format_embeddings,
             format_prediction,
         )
+
         # yapf: enable
         from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
         from kumo_core.train.output import (
@@ -1407,7 +1430,6 @@ class DiskgraphNestedTrainer(Trainer):
             StreamingPredOutputWriter,
         )
         from kumo_core.train.trainer import temporary_callbacks
-        from pytorch_lightning.callbacks import BasePredictionWriter
 
         DiskgraphNestedTrainer.set_runtime_worker_shard(
             self,
@@ -1453,7 +1475,9 @@ class DiskgraphNestedTrainer(Trainer):
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
-        def _build_output(prediction: dict[str, Any]) -> PredOutput:
+        def _build_output(
+            prediction: dict[str, Any],
+        ) -> PredOutput | ArrowPredOutput:
             # predict_step emits decoded ``pred`` + ``prob`` just like the
             # legacy predict_v2 path.
             pkey = prediction.get('pkey')
@@ -1462,6 +1486,32 @@ class DiskgraphNestedTrainer(Trainer):
                 raise RuntimeError('[TT-NG] predict output missing pkey')
 
             fkey_names = list(task.train_table.foreign_key_columns)
+            if (isinstance(pkey, (pa.Array, pa.ChunkedArray))
+                    and self.task.task_type == TaskType.BINARY_CLASSIFICATION
+                    and emit_predictions and not return_embeddings):
+                if top_k is not None:
+                    raise ValueError("Binary prediction does not support top_k")
+                if len(fkey_names) != 1:
+                    raise ValueError("An Arrow key array requires one key column")
+                base = pa.table({fkey_names[0]: pkey})
+                seed_type = self.datamodule._seed_node_type
+                time_name = (pred_time_col_name
+                             or self.datamodule.time_col_dict.get(seed_type)
+                             or 'TIMESTAMP')
+                if time is not None and not ignore_time_col:
+                    base = base.append_column(
+                        time_name, pa.array(_seed_time_to_datetime64_ns(time)))
+                if job_start_time is not None:
+                    timestamp = pd.Timestamp(job_start_time).tz_localize(None)
+                    base = base.append_column(
+                        'JOB_TIMESTAMP', pa.repeat(
+                            pa.scalar(timestamp, type=pa.timestamp('ns')), len(pkey)))
+                pred = prediction.get('pred')
+                prob = prediction.get('prob')
+                if pred is None or prob is None:
+                    raise RuntimeError('[TT-NG] binary output missing pred/prob')
+                return ArrowPredOutput(binary_prediction_table(
+                    base, pred, prob, binary_labels=binary_labels))
             base_df = _pkey_frame(pkey, fkey_names)
 
             seed_node_type = self.datamodule._seed_node_type
@@ -1578,7 +1628,7 @@ class DiskgraphNestedTrainer(Trainer):
                              self.task.task_type, is_wide_format=True))
 
         def _count(counts: Counts, prediction: dict[str, Any],
-                   df: pd.DataFrame) -> None:
+                   df: pd.DataFrame | None) -> None:
             if self.task.task_type == TaskType.MULTILABEL_RANKING:
                 prob = prediction['prob']
                 k = min(top_k or prob.shape[1], prob.shape[1])
@@ -1587,14 +1637,17 @@ class DiskgraphNestedTrainer(Trainer):
                 count_top_scores(counts, top.values[:, 0].cpu().numpy())
                 return
             forecast = self.task.task_type == TaskType.FORECASTING
+            target_pred = horizon = None
+            if numerical:
+                assert df is not None
+                target_pred = df['TARGET_PRED'].to_numpy(
+                    dtype=np.float64, na_value=np.nan)
+                if forecast:
+                    horizon = df.groupby(level=0, sort=False).cumcount().to_numpy()
             count_predictions(
                 counts, self.task.task_type,
                 prob=prediction.get('prob'), pred=prediction.get('pred'),
-                target_pred=(df['TARGET_PRED'].to_numpy(
-                    dtype=np.float64, na_value=np.nan) if numerical else None),
-                columns=count_columns,
-                horizon=(df.groupby(level=0, sort=False).cumcount().to_numpy()
-                         if forecast else None))
+                target_pred=target_pred, columns=count_columns, horizon=horizon)
 
         datamodule = self.datamodule
 
@@ -1606,7 +1659,7 @@ class DiskgraphNestedTrainer(Trainer):
                 self.flush_every_batches = flush_every_batches
                 self.batch_count = 0
                 self.saved_output_count = 0
-                self.last_output: PredOutput | None = None
+                self.last_output: PredOutput | ArrowPredOutput | None = None
                 self.stream: StreamingPredOutputWriter | None = None
                 self.partition_idx: int | None = None
                 self.pending_prediction: dict[str, Any] | None = None
@@ -1647,7 +1700,9 @@ class DiskgraphNestedTrainer(Trainer):
                     self.saved_output_count += 1
                 out = _build_output(prediction)
                 if prediction_counts is not None and emit_predictions:
-                    _count(prediction_counts, prediction, out.df)
+                    _count(
+                        prediction_counts, prediction,
+                        out.df if isinstance(out, PredOutput) else None)
                 assert self.stream is not None
                 self.stream.write(out)
                 self.last_output = out
@@ -1739,6 +1794,9 @@ class DiskgraphNestedTrainer(Trainer):
             raise RuntimeError('[TT-NG] predict produced no batches')
         logger.info('[TT-NG] saved batch prediction output to %s', output_dir)
         assert writer.last_output is not None
+        if isinstance(writer.last_output, ArrowPredOutput):
+            return PredOutput(writer.last_output.table.to_pandas(
+                types_mapper=pd.ArrowDtype))
         return writer.last_output
 
     def _predict_lp(
@@ -1778,6 +1836,8 @@ class DiskgraphNestedTrainer(Trainer):
 
         import numpy as np
         import torch
+        from pytorch_lightning.callbacks import BasePredictionWriter
+
         from kumo_core.callbacks import PredictionProgressLogger
         from kumo_core.prediction_counts import (
             count_recommendations,
@@ -1788,7 +1848,6 @@ class DiskgraphNestedTrainer(Trainer):
             StreamingPredOutputWriter,
         )
         from kumo_core.train.trainer import temporary_callbacks
-        from pytorch_lightning.callbacks import BasePredictionWriter
 
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
@@ -1834,6 +1893,8 @@ class DiskgraphNestedTrainer(Trainer):
         def _np(x: Any) -> Any:
             if x is None:
                 return None
+            if isinstance(x, (pa.Array, pa.ChunkedArray)):
+                return keys_to_numpy(x)
             return x.cpu().numpy() if isinstance(x, torch.Tensor) \
                 else np.asarray(x)
 
@@ -2328,7 +2389,7 @@ class DiskgraphNestedTrainer(Trainer):
         diskgraph_task_dataset_bundle_dir: str,
         encoders: Any = None,
         **kwargs: Any,
-    ) -> "DiskgraphNestedTrainer":
+    ) -> DiskgraphNestedTrainer:
         """Load a trainer from a saved AutoML version directory.
 
         Load the saved configuration through ``Trainer``, then rebind the

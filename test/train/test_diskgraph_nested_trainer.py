@@ -10,14 +10,18 @@ in the smoke test against a real task-dataset bundle.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any
 
 import kumo_core.train.diskgraph_nested_trainer as dg_nested_mod
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 from diskgraph import RuntimeBatch, RuntimeTask
@@ -346,7 +350,8 @@ def _bank_feature_schema() -> dict[str, Any]:
 def test_mapper_bank_drops_null_encoded_columns() -> None:
     """``Null`` maps to a ZERO-WIDTH ``UnsupportedTensorMapper``.
 
-    ``_build_mapper_bank_from_encoders`` filters out Null encoders and drops it from the bank -- consumers
+    ``_build_mapper_bank_from_encoders`` filters out Null encoders and drops
+    them from the bank. Consumers
     (``DiskgraphLightningDataModule._feature_projection``, ``attach_tensor_frames``)
     then read the bank at face value, since keeping it would put a column that
     contributes no feature into the contract ``_record_batch_to_tf`` enforces
@@ -1017,6 +1022,7 @@ def test_load_rebinds_class_and_sets_bundle_dir(
     dir. This is the mechanism that makes ``trainer.init()`` resolve
     to the TT-NG override on a freshly loaded best trainer."""
     from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
+
     # Stand-in for the legacy load result. Plain Trainer instance
     # without going through the heavy constructor.
     from kumo_core.train.trainer import Trainer
@@ -2773,8 +2779,18 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
     ]
 
 
+@pytest.mark.parametrize("keys", [
+    ["cust_0", "cust_1", "cust_2"],
+    pa.array(["cust_0", None, "cust_2"]),
+    pa.array([7, None, 2**63 + 11], type=pa.uint64()),
+])
+@pytest.mark.parametrize("binary_labels", [True, False])
+@pytest.mark.parametrize("collect_counts", [True, False])
 def test_predict_streams_multiple_batches_into_single_partition(
-        tmp_path) -> None:
+    tmp_path: Path, keys: list[str] | pa.Array,
+    binary_labels: bool, collect_counts: bool,
+) -> None:
+    """Preserve streamed keys, labels and counts for legacy and Arrow batches."""
     class _PLModel:
         eval_top_k = None
         loss = object()
@@ -2790,7 +2806,9 @@ def test_predict_streams_multiple_batches_into_single_partition(
                 if callback.__class__.__name__ == '_ChunkedPredictionWriter')
             for batch_idx in range(3):
                 prediction = _bc_outputs(n=1)
-                prediction['pkey'] = np.asarray([f'cust_{batch_idx}'])
+                prediction['pkey'] = (keys.slice(batch_idx, 1)
+                                      if isinstance(keys, pa.Array) else
+                                      np.asarray([keys[batch_idx]]))
                 pred = prediction.pop('pred')
                 prob = prediction.pop('prob')
                 prediction['logits'] = np.asarray([0.0])
@@ -2829,15 +2847,28 @@ def test_predict_streams_multiple_batches_into_single_partition(
     task = SimpleNamespace(train_table=SimpleNamespace(
         foreign_key_columns=('CUSTOMER_ID', )))
 
-    DiskgraphNestedTrainer.predict(
+    from kumo_core.score_counts import PROBABILITY_EDGES, Counts
+
+    counts = Counts({"score": PROBABILITY_EDGES}) if collect_counts else None
+    result = DiskgraphNestedTrainer.predict(
         stub,  # type: ignore[arg-type]
         output_dir=str(tmp_path / 'out'),
         task=task,
         ignore_time_col=True,
+        binary_labels=binary_labels,
+        prediction_counts=counts,
     )
 
-    output = pd.read_parquet(tmp_path / 'out' / 'predictions.parquet')
-    assert list(output['CUSTOMER_ID']) == ['cust_0', 'cust_1', 'cust_2']
+    output = pq.read_table(tmp_path / 'out' / 'predictions.parquet')
+    expected = keys.to_pylist() if isinstance(keys, pa.Array) else keys
+    assert output.column('CUSTOMER_ID').to_pylist() == expected
+    assert result.df['CUSTOMER_ID'].iloc[0] == expected[-1]
+    if isinstance(keys, pa.Array):
+        assert isinstance(trainer.writer.last_output, dg_nested_mod.ArrowPredOutput)
+    assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
+    if counts is not None:
+        assert counts.arrays['predicted_positive'] == 3
+        assert counts.arrays['True_PROB'].sum() == 3
     assert trainer.writer.batch_count == 3
     assert not hasattr(trainer.writer, 'step_outputs')
 
@@ -3728,16 +3759,16 @@ def test_seed_time_to_datetime64_ns_moves_tensor_to_cpu() -> None:
             self.detached = False
             self.moved_to_cpu = False
 
-        def detach(self) -> "_AcceleratorTensor":
+        def detach(self) -> _AcceleratorTensor:
             self.detached = True
             return self
 
-        def cpu(self) -> "torch.Tensor":
+        def cpu(self) -> torch.Tensor:
             assert self.detached
             self.moved_to_cpu = True
             return torch.tensor([_NS_2014_07_23])
 
-        def numpy(self) -> "np.ndarray":
+        def numpy(self) -> np.ndarray:
             raise AssertionError("numpy() called before cpu()")
 
     time = _AcceleratorTensor()

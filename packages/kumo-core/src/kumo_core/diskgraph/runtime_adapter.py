@@ -364,12 +364,7 @@ def _attach_pkeys_and_times(
 
         pk_col = pk_col_dict.get(namespace)
         if attach_pkeys and pk_col is not None and pk_col in column_names:
-            pk_values = record_batch.column(pk_col)
-            # numpy object array (not a list): supports both SubgraphCollector
-            # patterns (fancy indexing + .tolist()) and string/numeric PKs.
-            import numpy as np
-            hetero[namespace].pkey = np.array(pk_values.to_pylist(),
-                                              dtype=object)
+            hetero[namespace].pkey = record_batch.column(pk_col)
 
         time_col = time_col_dict.get(namespace)
         if (time_col is not None and time_col in column_names
@@ -399,7 +394,6 @@ def _attach_pkeys_and_times(
     # per-table frame (correct: zero nodes in this subgraph) rather than
     # crashing on a missing attribute. Non-empty blocks are never fabricated:
     # if one lacks a pkey it is a real gap and left to surface loudly.
-    import numpy as np
     for namespace in hetero.node_types:
         block = hetero[namespace]
         if pk_col_dict.get(namespace) is None or "pkey" in block:
@@ -407,7 +401,7 @@ def _attach_pkeys_and_times(
         n_id = getattr(block, "n_id", None)
         num_rows = int(n_id.numel()) if n_id is not None else 0
         if num_rows == 0:
-            block.pkey = np.array([], dtype=object)
+            block.pkey = pa.nulls(0)
 
 
 def _attach_placeholder_tensor_frames(

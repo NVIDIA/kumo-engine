@@ -1,0 +1,212 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise the patched installed adapter and prediction/evaluation consumers."""
+
+import pickle
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import pyarrow as pa
+import pytest
+import torch
+import torch_geometric.data as geometric
+from kumo_core.diskgraph import runtime_adapter as adapter
+from kumo_core.explain import subgraph_collector as collector
+from kumo_core.train import base_module as base
+from kumo_core.train import diskgraph_nested_trainer as nested
+
+KEYS = [
+    pa.array([2**53 + 3, None, -9], type=pa.int64()),
+    pa.array([2**63 + 11, None, 9], type=pa.uint64()),
+    pa.array(["a", None, "c"], type=pa.string()),
+    pa.array(["a", None, "c"], type=pa.large_string()),
+]
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_adapter_ipc_and_tensor_transfer(keys: pa.Array) -> None:
+    """Keep exact Arrow keys through pickle and graph tensor transfer."""
+    graph = geometric.HeteroData()
+    graph["entity"].n_id = torch.arange(len(keys))
+    graph["empty"].n_id = torch.empty(0, dtype=torch.long)
+    rows = pa.record_batch({"id": keys})
+
+    adapter._attach_pkeys_and_times(
+        graph, {"entity": rows}, {"entity": "id", "empty": "id"}, {}
+    )
+    restored = pickle.loads(pickle.dumps(graph, protocol=5))
+    cpu_buffers = restored["entity"].pkey.buffers()
+    restored = restored.to("cpu")
+
+    assert isinstance(restored["entity"].pkey, pa.Array)
+    assert restored["entity"].pkey.equals(keys)
+    assert restored["entity"].pkey.buffers() == cpu_buffers
+    assert restored["entity"].n_id.device.type == "cpu"
+    assert restored["empty"].pkey.equals(pa.nulls(0))
+
+
+def test_training_omits_primary_keys() -> None:
+    """Preserve the training path's existing omission of unused keys."""
+    graph = geometric.HeteroData()
+    graph["entity"].n_id = torch.arange(2)
+
+    adapter._attach_pkeys_and_times(
+        graph,
+        {"entity": pa.record_batch({"id": [1, 2]})},
+        {"entity": "id"},
+        {},
+        attach_pkeys=False,
+    )
+
+    assert "pkey" not in graph["entity"]
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_evaluation_aggregation(keys: pa.Array) -> None:
+    """Keep keys when evaluation combines outputs from multiple batches."""
+    module = SimpleNamespace(compute_metrics=MagicMock(), outputs={})
+    outputs = [
+        {"pkey": keys.slice(0, 1), "logits": torch.zeros(1, 1)},
+        {"pkey": keys.slice(1), "logits": torch.ones(2, 1)},
+    ]
+
+    result = base.BaseLightningModule.evaluation_epoch_end(module, "val", outputs)
+
+    assert isinstance(result["pkey"], pa.ChunkedArray)
+    assert result["pkey"].combine_chunks().equals(keys)
+    assert result["logits"].shape == (3, 1)
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_output_formatter_preserves_key_type(keys: pa.Array) -> None:
+    """Keep nullable strings and large integers exact at the legacy frame boundary."""
+    frame = nested._pkey_frame(pa.chunked_array([keys]), ["entity_id"])
+
+    restored = pa.Table.from_pandas(frame, preserve_index=False).column("entity_id")
+
+    assert restored.combine_chunks().equals(keys)
+
+
+def test_output_formatter_rejects_multiple_names() -> None:
+    """Reject an ambiguous single-array mapping to multiple key columns."""
+    with pytest.raises(ValueError, match="one key column"):
+        nested._pkey_frame(pa.array([1]), ["first", "second"])
+
+
+def test_explainer_output_aggregation() -> None:
+    """Keep Arrow keys when prediction batches are combined for explainers."""
+    keys = pa.array(["first", None, "last"])
+    explainer = MagicMock()
+    trainer = SimpleNamespace(
+        datamodule=object(),
+        predict_loop=SimpleNamespace(
+            _predictions=[
+                [
+                    {"pkey": keys.slice(0, 1)},
+                    {"pkey": keys.slice(1)},
+                ]
+            ]
+        ),
+    )
+    module = SimpleNamespace(
+        explainers=[explainer], trainer=trainer, _embedding_step_outputs=None
+    )
+
+    base.BaseLightningModule.on_predict_end(module)
+
+    outputs = explainer.explain_end.call_args.kwargs["outputs"]
+    assert outputs["pkey"].combine_chunks().equals(keys)
+
+
+def test_collector_arrow_key_selection() -> None:
+    """Exercise collector key attachment, neighbor selection, and seed slicing."""
+    graph = geometric.HeteroData()
+    for name, keys in (
+        ("entity", ["seed-a", "seed-b"]),
+        ("neighbor", ["neighbor-a", "neighbor-b"]),
+    ):
+        graph[name].pkey = pa.array(keys)
+        graph[name].n_id = torch.arange(2)
+        graph[name].tf = SimpleNamespace()
+    graph["entity"].input_id = torch.arange(2)
+    graph["entity"].batch_size = 1
+    graph["entity", "neighbor_id", "neighbor"].edge_index = torch.tensor(
+        [[0, 1], [1, 0]]
+    )
+    feature_store = MagicMock()
+    feature_store.table_names = ["entity", "neighbor"]
+    feature_store.get_pkey_name.side_effect = ["entity_id", "neighbor_pk"]
+    feature_store.get_time_col_name.return_value = None
+    graph_store = MagicMock()
+    graph_store.get_foreign_keys.side_effect = [[("neighbor_id", "neighbor")], []]
+    datamodule = SimpleNamespace(data=(feature_store, graph_store))
+    feature_frame = pa.table({"unused": [0, 0]}).to_pandas()
+
+    with (
+        patch.object(collector, "_tf_to_df", return_value=feature_frame),
+        patch.object(
+            collector, "keys_to_list", side_effect=StopIteration("seed selection")
+        ) as seed_selection,
+        patch.object(collector.pd, "concat", wraps=collector.pd.concat) as frames,
+        pytest.raises(StopIteration, match="seed selection"),
+    ):
+        collector.SubgraphCollector._collect_batch(
+            SimpleNamespace(),
+            graph,
+            SimpleNamespace(),
+            datamodule,
+            {"logits": torch.zeros(1)},
+            "predict",
+            0,
+        )
+
+    assert seed_selection.call_args.args[0].to_pylist() == ["seed-a"]
+    entity_frame = pa.Table.from_pandas(frames.call_args_list[0].args[0][0])
+    assert entity_frame.column("neighbor_id").to_pylist() == [
+        "neighbor-b",
+        "neighbor-a",
+    ]
+
+
+@pytest.fixture
+def auto_setup_kumo_backend() -> bool:
+    """Keep adapter and consumer tests independent of external services."""
+    return False
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        pa.array(["left-a", None]),
+        pa.array([2**53 + 3, None], type=pa.int64()),
+        pa.array([2**63 + 11, None], type=pa.uint64()),
+    ],
+)
+@pytest.mark.parametrize("neighbors", [1, 2])
+def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
+    """Keep nullable link anchors exact when repeating recommendation rows."""
+    result = nested._build_ttng_lp_chunk_output(
+        {
+            "pkey": keys,
+            "target": torch.zeros(2, neighbors, dtype=torch.long),
+            "score": torch.full((2, neighbors), 0.9),
+        },
+        rhs_node_ids=np.array([0]),
+        rhs_pk_arr=np.array(["right-a"]),
+        rhs_pk_type=pa.string(),
+        lhs_fkey_name="ENTITY",
+        time_col="TIMESTAMP",
+        ignore_time_col=True,
+        job_start_time=None,
+        emit_predictions=True,
+        emit_embeddings=False,
+        lhs_table="left",
+        rhs_table="right",
+        embedding_extra_fields=set(),
+        embedding_ids_as_string=False,
+    )
+    expected = keys.take(np.repeat(np.arange(2), neighbors))
+    assert result.table.column("ENTITY").combine_chunks().equals(expected)

@@ -33,12 +33,9 @@ from torch_geometric.typing import EdgeType
 from torch_geometric.utils import cumsum, scatter
 from torch_geometric.utils.sparse import index2ptr
 
-from kumo_core.io import filesystem as fsutil
-from kumo_core.io.json import save_json
-from kumo_core.training.config import LinkPredModuleType
+from kumo_core.diskgraph.arrow_keys import keys_to_list, keys_to_numpy, take_keys
 from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper, MultiCategoricalTensorMapper
 from kumo_core.explain.base import Explainer, continue_on_error
-from kumo_core.features.time import to_datetime
 from kumo_core.explain.schemas import (
     ColumnData,
     EntityOutput,
@@ -49,6 +46,10 @@ from kumo_core.explain.schemas import (
     ResidualData,
 )
 from kumo_core.explain.schemas import Subgraph as OldSubgraph
+from kumo_core.features.time import to_datetime
+from kumo_core.io import filesystem as fsutil
+from kumo_core.io.json import save_json
+from kumo_core.training.config import LinkPredModuleType
 
 if TYPE_CHECKING:
     from kumo_core.diskgraph.metadata import DiskgraphSchema
@@ -189,7 +190,7 @@ class SubgraphCollector(Explainer):
             df = pd.DataFrame()
 
             if pkey_name := feature_store.get_pkey_name(table_name):
-                df[pkey_name] = batch[table_name].pkey
+                df[pkey_name] = keys_to_numpy(batch[table_name].pkey)
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
@@ -220,7 +221,7 @@ class SubgraphCollector(Explainer):
                     if dst_pkey is not None:
                         _set_column_values(
                             df, fkey_name, index.cpu().numpy(),
-                            dst_pkey[local_dst_node_id.cpu().numpy()])
+                            take_keys(dst_pkey, local_dst_node_id.cpu().numpy()))
 
             tf: TensorFrame = batch[table_name].tf
             feat_df = _tf_to_df(tf, table_name, feature_store)
@@ -246,7 +247,7 @@ class SubgraphCollector(Explainer):
         seed_table = batch.input_type
         assert isinstance(seed_table, str)
         batch_size = batch[seed_table].batch_size
-        seed_entities = batch[seed_table].pkey[:batch_size].tolist()
+        seed_entities = keys_to_list(batch[seed_table].pkey[:batch_size])
 
         # pred is the RHS target prediction
         pred: Tensor | None = None
@@ -1126,11 +1127,14 @@ def _set_column_values(
     rows: Any,
     values: Any,
 ) -> None:
-    r"""Sets ``df.loc[rows, column] = values``. DiskGraph attaches primary
-    keys as an object array; a numeric column is widened to ``object``
-    first, as pandas did implicitly with a deprecation warning before
-    pandas 3 rejects the assignment."""
-    if getattr(values, 'dtype', None) == object and df[column].dtype != object:
+    r"""Assign explanation keys, preserving nullable integers and strings.
+
+    Arrow keys become legacy objects only at this DataFrame boundary.
+    Numeric placeholder columns are widened before assigning object keys.
+    """
+    values = keys_to_numpy(values)
+    if (getattr(values, 'dtype', None) == np.dtype(object)
+            and df[column].dtype != np.dtype(object)):
         df[column] = df[column].astype(object)
     df.loc[rows, column] = values
 
