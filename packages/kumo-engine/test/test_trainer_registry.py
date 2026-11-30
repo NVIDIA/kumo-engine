@@ -19,6 +19,7 @@ from typing import Optional
 
 import pandas as pd
 import pytest
+from kumo_core.artifacts import add_bundle_file
 from kumoapi.model_plan import ModelPlan, TrainingTableGenerationPlan
 from kumoapi.plugin import ModelRegistryLocation, PublishedModel
 
@@ -308,17 +309,39 @@ def test_finish_fit_failure_does_not_expose_state(tmp_path: Path, monkeypatch,
     assert trainer._training_query is None
 
 
-@pytest.mark.parametrize('accelerator', ['cpu', 'gpu', 'mps', 'auto'])
+@pytest.mark.parametrize(('system', 'automatic'), [
+    ('Windows', 'cpu'), ('Linux', 'auto'), ('Darwin', 'auto'),
+])
+@pytest.mark.parametrize('accelerator', [None, 'cpu', 'gpu', 'mps', 'auto'])
+def test_constructor_resolves_accelerator(
+        monkeypatch, system, automatic, accelerator):
+    monkeypatch.setattr('kumo.engine.trainer.trainer.platform.system',
+                        lambda: system)
+    trainer = (Trainer(ModelPlan()) if accelerator is None else
+               Trainer(ModelPlan(), accelerator=accelerator))
+    assert trainer._accelerator == (automatic if accelerator in (None, 'auto')
+                                    else accelerator)
+
+
+@pytest.mark.parametrize(('system', 'automatic'), [
+    ('Windows', 'cpu'), ('Linux', 'auto'), ('Darwin', 'auto'),
+])
+@pytest.mark.parametrize('accelerator', [None, 'cpu', 'gpu', 'mps', 'auto'])
 def test_load_reconstructs_trainer_from_published_bundle(
-        tmp_path: Path, accelerator: str) -> None:
+        tmp_path: Path, monkeypatch, system: str, automatic: str,
+        accelerator: Optional[str]) -> None:
+    monkeypatch.setattr('kumo.engine.trainer.trainer.platform.system',
+                        lambda: system)
     bundle = _fake_published_bundle(tmp_path)
     model_plan = ModelPlan()
     write_training_spec(bundle, predictive_query='PREDICT COUNT(*)',
                         model_plan=model_plan, snapshot_id='snap-123',
                         training_table_generation=_generation_plan())
 
-    loaded = Trainer.load(bundle, accelerator=accelerator)
-    assert loaded._accelerator == accelerator
+    loaded = (Trainer.load(bundle) if accelerator is None else
+              Trainer.load(bundle, accelerator=accelerator))
+    assert loaded._accelerator == (automatic if accelerator in (None, 'auto')
+                                   else accelerator)
 
     assert loaded._snapshot_id == 'snap-123'
     assert loaded._training_result is not None
@@ -331,9 +354,16 @@ def test_load_reconstructs_trainer_from_published_bundle(
     assert loaded.training_table_generation_plan == _generation_plan()
 
 
-@pytest.mark.parametrize('accelerator', ['cpu', 'gpu', 'mps', 'auto'])
+@pytest.mark.parametrize(('system', 'automatic'), [
+    ('Windows', 'cpu'), ('Linux', 'auto'), ('Darwin', 'auto'),
+])
+@pytest.mark.parametrize('accelerator', [None, 'cpu', 'gpu', 'mps', 'auto'])
 def test_load_from_connector_fetches_then_uses_local_loader(
-        tmp_path: Path, accelerator: str) -> None:
+        tmp_path: Path, monkeypatch, system: str, automatic: str,
+        accelerator: Optional[str]) -> None:
+    monkeypatch.setattr('kumo.engine.trainer.trainer.platform.system',
+                        lambda: system)
+    monkeypatch.setattr('kumo.engine._scratch._root', tmp_path / 'scratch')
     bundle = _fake_published_bundle(tmp_path / 'source')
     write_training_spec(bundle, predictive_query='PREDICT COUNT(*)',
                         model_plan=ModelPlan(), snapshot_id='snap-123',
@@ -342,10 +372,12 @@ def test_load_from_connector_fetches_then_uses_local_loader(
     location = ModelRegistryLocation(model_name='CHURN_GNN')
     sink.publish_model(None, str(bundle), location=location)
 
-    loaded = Trainer.load_from_connector(_FakeConnector(sink),
-                                         location=location,
-                                         accelerator=accelerator)
-    assert loaded._accelerator == accelerator
+    connector = _FakeConnector(sink)
+    loaded = (Trainer.load_from_connector(connector, location=location)
+              if accelerator is None else Trainer.load_from_connector(
+                  connector, location=location, accelerator=accelerator))
+    assert loaded._accelerator == (automatic if accelerator in (None, 'auto')
+                                   else accelerator)
 
     assert loaded._snapshot_id == 'snap-123'
     assert loaded._training_result is not None
@@ -357,20 +389,31 @@ def test_load_from_connector_fetches_then_uses_local_loader(
     assert loaded.result.registered_alias is None
 
 
-def test_local_bundle_reloads_in_a_fresh_process(tmp_path: Path) -> None:
+@pytest.mark.parametrize('history', [None, {
+    'trial_progress': {'0': {'metrics': {
+        '0': {'train_metrics': {'train_loss': .8}},
+        '1': {'train_metrics': {'train_loss': .5}},
+    }}}
+}])
+def test_local_bundle_reloads_in_a_fresh_process(tmp_path: Path, history) -> None:
     bundle = _fake_published_bundle(tmp_path)
     write_training_spec(bundle, predictive_query='PREDICT COUNT(*)',
                         model_plan=ModelPlan(), snapshot_id='snap-123',
                         training_table_generation=_generation_plan())
+    if history is not None:
+        (bundle / 'metric-history.json').write_text(json.dumps(history))
+        add_bundle_file(bundle, 'metric_history', 'metric-history.json')
     code = """
 import json
 import sys
+sys.modules['mlflow'] = sys.modules['wandb'] = None
 from kumo.engine.trainer.trainer import Trainer
 trainer = Trainer.load(sys.argv[1])
 print(json.dumps({
     'snapshot_id': trainer._snapshot_id,
     'query': trainer._training_query,
     'metrics': trainer._training_result.metrics,
+    'metric_history': trainer.result.metric_history,
     'bundle_dir': str(trainer._training_result.bundle_dir),
 }))
 """
@@ -381,6 +424,7 @@ print(json.dumps({
         capture_output=True, text=True, env=env)
     restored = json.loads(completed.stdout)
     assert restored == {
+        'metric_history': history,
         'snapshot_id': 'snap-123',
         'query': 'PREDICT COUNT(*)',
         'metrics': {
@@ -554,7 +598,7 @@ def test_predict_works_after_load_without_refitting(snapshot: GraphSnapshot,
             task_type='binary_classification', stage_counts={'predict': 1}))
     monkeypatch.setattr(ResolvedNumericalTask, 'from_manifest',
                         lambda *a, **k: None)
-    monkeypatch.setattr('kumo_core.train.trainer.load_encoders',
+    monkeypatch.setattr('kumo_core.train.diskgraph_nested_trainer.load_encoders',
                         lambda *a: None)
 
     def fake_predict(**kwargs) -> None:
@@ -581,7 +625,7 @@ def test_predict_works_after_load_without_refitting(snapshot: GraphSnapshot,
             worker, {kind: writer.stats})
 
     monkeypatch.setattr(DiskgraphNestedTrainer, 'load',
-                        lambda *a, **k: SimpleNamespace(predict=fake_predict))
+                        lambda task, *a, **k: SimpleNamespace(task=task, predict=fake_predict))
 
     result = trainer.predict(table, snapshot=snapshot, output_config=output,
                              binary_classification_threshold=.5)

@@ -5,9 +5,12 @@
 """Public lifecycle and alignment obligations that need more than one batch."""
 
 import copy
+import statistics
 import warnings
 from dataclasses import replace
 from unittest.mock import patch
+
+import pytest
 
 from conformance.assertions import (
     assert_answer,
@@ -46,7 +49,7 @@ def test_calendar_timing_outputs_have_only_explicit_values(engine_name):
         prepare(case.contract, dataset, engine) as plan,
         plan.materialize(case.requests) as task,
     ):
-        batch = next(task.batches(case.requests, batch_size=3))
+        batch = next(task.request_batches(case.requests, batch_size=3))
         forbidden = {"timestamps", "elapsed_seconds", "auxiliary", "hour", "weekday", "day", "age"}
         assert not forbidden & set(batch.inputs["history"])
         assert not forbidden & set(batch.inputs["history"]["sequence"])
@@ -109,7 +112,7 @@ def test_complete_reuse_never_fits_or_grows(engine_name):
         ),
         plan.materialize(case.requests, fitted=saved) as task,
     ):
-        batch = next(task.batches(case.requests, batch_size=3))
+        batch = next(task.request_batches(case.requests, batch_size=3))
         assert task.fitted_state.to_dict() == before
         assert saved.to_dict() == before
         assert_projection(
@@ -122,7 +125,7 @@ def test_complete_reuse_never_fits_or_grows(engine_name):
         )
 
 
-def test_held_out_anchor_does_not_change_fitted_mean(engine_name):
+def test_a_stored_column_fits_on_its_table_rows_not_the_fitting_anchors(engine_name):
     case = discover_cases()["C-ENCODING-002"]
     tables = copy.deepcopy(case.tables)
     tables["users"][2]["amount"] = 1_000_000.0
@@ -136,13 +139,9 @@ def test_held_out_anchor_does_not_change_fitted_mean(engine_name):
         plan.materialize(requests, fit_split="train") as task,
     ):
         binding = task.output("entity").field(name="amount")
-        assert binding.encoder.mean == 2.0
-        assert binding.encoder.scale == 1.0
-        batch = next(task.batches(requests, batch_size=3))
-        assert_projection(
-            batch.inputs["entity"]["amount"]["values"],
-            {"dtype": "float32", "shape": [3], "values": [-1.0, 1.0, 999_998.0]},
-        )
+        amounts = [row["amount"] for row in tables["users"] if row["amount"] is not None]
+        assert binding.encoder.mean == pytest.approx(statistics.fmean(amounts), rel=1e-12)
+        assert binding.encoder.scale == pytest.approx(statistics.pstdev(amounts), rel=1e-12)
 
 
 def test_exposure_warning_names_overlap_and_masks_only_named_input(engine_name):
@@ -191,7 +190,7 @@ def test_exposure_warning_names_overlap_and_masks_only_named_input(engine_name):
                 plan.materialize(case.requests) as task,
             ):
                 with warnings.catch_warnings(record=True) as during_batches:
-                    batch = next(task.batches(case.requests, batch_size=2))
+                    batch = next(task.request_batches(case.requests, batch_size=2))
                 assert not during_batches
                 assert_projection(
                     batch.inputs["entity"]["value_ids"],

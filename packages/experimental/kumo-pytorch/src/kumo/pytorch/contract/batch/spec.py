@@ -180,6 +180,10 @@ def _field_groups(value: Input):
 class BatchSpec:
     """Named model inputs and targets, with explicit shared mappings.
 
+    The iteration order of ``inputs`` and ``targets`` is not specified and may differ
+    between a built contract and one read by ``Artifact.load``. Look entries up by name;
+    do not depend on order, e.g. ``torch.cat(list(batch.inputs.values()), -1)``.
+
     :param inputs: named inputs, each selecting sampled data, encoding ordered
         fields and choosing a layout.
     :param targets: named targets. Encoding a target never inserts it into an
@@ -346,9 +350,15 @@ class Batch:
     and ``valid``; token outputs use ``value_ids``, ``position_ids``, validity
     and source-event indices, with optional ``field_ids`` and ``field_valid``.
     Raw types without a tensor representation stay Arrow arrays in inspectable
-    output. Metadata carries ``sample_ids``, ``entity_ids``, ``as_of_time``,
-    ``splits``, ``is_padding``, request metadata, fingerprints and candidate
+    output. Columnar output holds `ColumnarGraph` objects with Arrow feature
+    tables and selected edge indexes. Metadata carries ``sample_ids``,
+    ``entity_ids``, ``as_of_time``, ``splits``, ``is_padding``, request metadata,
+    fingerprints and candidate
     identities; it is not a route for undeclared features.
+
+    The iteration order of ``inputs`` and ``targets`` is not specified and may differ
+    between a built contract and one read by ``Artifact.load``. Look entries up by name;
+    do not depend on order, e.g. ``torch.cat(list(batch.inputs.values()), -1)``.
     """
 
     inputs: Mapping[str, Any]

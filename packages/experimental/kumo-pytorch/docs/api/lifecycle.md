@@ -8,7 +8,7 @@ The contract, validation, preparation, anchors, fitting, batch iteration and pre
 
 ### `DataLoaderSpec`
 
-*class* · `kumo.pytorch.api.DataLoaderSpec`
+*class* · `kumo.pytorch.DataLoaderSpec`
 
 ```python
 class DataLoaderSpec(
@@ -139,13 +139,13 @@ A readable multi-line summary of the contract.
 
 ### `check`
 
-*function* · `kumo.pytorch.api.check`
+*function* · `kumo.pytorch.check`
 
 ```python
 def check(
     contract: DataLoaderSpec,
-    dataset: Dataset,
-    engine: Engine,
+    dataset: Dataset | None = None,
+    engine: Engine | None = None,
     *,
     anchors: AnchorTable | None = None,
     inference: bool = False,
@@ -164,19 +164,23 @@ The whole contract must still be well formed.
 
 ### `prepare`
 
-*function* · `kumo.pytorch.api.prepare`
+*function* · `kumo.pytorch.prepare`
 
 ```python
 def prepare(
     contract: DataLoaderSpec,
-    dataset: Dataset,
-    engine: Engine,
+    dataset: Dataset | None = None,
+    engine: Engine | None = None,
     *,
     inference: bool = False,
 ) -> Plan
 ```
 
-Validate, then bind the dataset through the engine.
+Validate, then bind sources or an existing index through the engine.
+
+Omit `dataset` only for a DiskGraphEngine created with
+`from_snapshot`. Its stored schema supplies omitted types; it never reads
+the original sources or rebuilds the base. `engine` is always required.
 
 Every check that does not need data happens first, so an unexecutable
 combination is refused before a row is read. Anchors, and everything fitted
@@ -188,7 +192,7 @@ not the targets can score the contract. Its tasks are inference tasks.
 
 ### `preview`
 
-*function* · `kumo.pytorch.api.preview`
+*function* · `kumo.pytorch.preview`
 
 ```python
 def preview(
@@ -216,12 +220,12 @@ Called as `preview(task, requests)` or
 
 ### `Plan`
 
-*class* · `kumo.pytorch.api.Plan`
+*class* · `kumo.pytorch.Plan`
 
 ```python
 class Plan(
     contract: DataLoaderSpec,
-    dataset: Dataset,
+    dataset: Dataset | None,
     engine: Engine,
     source: SampleSource,
     *,
@@ -237,6 +241,7 @@ score. `materialize` binds anchors and returns the `Task` that is iterated.
 
 Owns the opened binding: close it with `plan.close()` or use the plan as a
 context manager. Tasks read through it and are usable while it is open.
+Closing the plan also closes its live tasks before releasing the binding.
 
 `inference` is true for a plan prepared with `prepare(..., inference=True)`:
 its targets were not checked against the engine, so it only materializes
@@ -251,16 +256,19 @@ Plan.materialize(
     fit_split: str | Collection[str | None] | AllAnchors | None = None,
     fitted: FittedState | None = None,
     inference: bool | None = None,
+    encoder_cutoff: str | int | datetime | date | None = LATEST_ANCHOR,
+    values: Any = None,
 ) -> Task
 ```
 
 Bind anchors, fit what is still unfitted, and return the task.
 
-`anchors` is an `AnchorTable` when the anchors exist as data, or
-`SampleRequest` values built in code.
+Bind an `AnchorTable` to iterate its rows with `Task.batches`.
+A sequence of `SampleRequest` values can supply fitting examples.
+To batch Python requests, pass them explicitly to `Task.request_batches`.
 
 `fit_split` says which anchors fitting may read, and is never implied
-when the anchors carry splits — so held-out or unassigned rows cannot
+when the anchors carry splits — so held-out or unassigned anchors cannot
 reach fitted state without an explicit choice:
 
 - anchors that declare splits require it: a split name, a set of names
@@ -278,6 +286,12 @@ otherwise. It never fits, so it requires `fitted` state: the complete
 state, or `state.inputs` alone, since inference reads no target state.
 It defaults to the plan's mode; an inference plan refuses `inference=False`.
 
+Encoders over stored table columns fit on every table row created at or
+before `encoder_cutoff`, whatever `fit_split` selects: by default the
+latest anchor time `fit_split` selects; `None` reads every row. The
+cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
+seconds, a date or a datetime.
+
 Reused state applies unchanged: nothing refits, grows or renumbers.
 Complete state requires an equal `DataLoaderSpec.fingerprint`;
 `state.inputs` requires an equal `DataLoaderSpec.input_fingerprint`,
@@ -289,11 +303,11 @@ and new targets cannot add members to a reused final ID space.
 Plan.close() -> None
 ```
 
-Release the engine binding. Idempotent.
+Close live tasks, then release the engine binding. Idempotent.
 
 ### `Task`
 
-*class* · `kumo.pytorch.api.Task`
+*class* · `kumo.pytorch.Task`
 
 ```python
 class Task(
@@ -313,6 +327,9 @@ Anchors bound to a plan: what is iterated, served from, and written out.
 
 Produced by `Plan.materialize`. Reads through the plan's open binding, so it
 is usable while that plan is open.
+Close the task explicitly or use it as a context manager to release resources
+promptly. Unclosed tasks are also cleaned up on collection or normal Python
+exit, and when their plan closes.
 
 Attributes: `fitted_state` (a `FittedState`), `output_schema`, and
 `fingerprints`, covering the contract, inputs, dataset, anchors, input
@@ -370,7 +387,6 @@ Anchors in `split`: a name, a set of names, or every anchor when omitted.
 
 ```python
 Task.batches(
-    requests: Sequence[SampleRequest] | None = None,
     *,
     split: str | Collection[str | None] | AllAnchors | None = None,
     batch_size: int | None = None,
@@ -381,23 +397,35 @@ Task.batches(
     world_size: int = 1,
     drop_last: bool | None = None,
     chunk_batches: int = 8,
-    output_format: Literal['inspectable', 'model'] = 'inspectable',
+    output_format: Literal['inspectable', 'model', 'columnar'] = 'inspectable',
+    deduplicate_edges: bool = False,
 ) -> TaskBatches
 ```
 
-Emit batches over this task's anchors, or over requests built in code.
+Emit batches over this task's materialized `AnchorTable`.
 
-Without `requests`, iterates the materialized anchors of `split` — a
-name, a set of names (`None` selects anchors with no split), or every
-anchor when omitted — reading them a chunk at a time
-so memory follows batch size rather than anchor count. With
-`requests`, serves exactly those — the path a request handler or a
-preview has — through the same fitted state.
+`split` is a name, a set of names (`None` in the set selects anchors
+with no split), or every anchor when omitted. Rows are read in chunks.
+For production loading and benchmarks, use DiskGraph with a Parquet
+`AnchorTable` and `output_format="model"` to select native model iteration
+for eligible contracts. Use `Task.request_batches` for Python requests,
+including requests originally supplied for fitting.
 
 Every rank gets the same number of anchors: a short rank is topped up by
 repeating one of its own anchors, and `Batch.metadata["is_padding"]`
 marks those rows so a loss can exclude them. `drop_last` applies to
 the final batch of each rank's pass, not to every chunk.
+
+Native DiskGraph graph batches keep complete
+split-stage batches for refit: shuffle, rank partitioning, padding and
+`drop_last` apply separately to each selected split, without mixing
+partial tails. A split smaller than one batch may be dropped completely
+with `drop_last=True`, independently of graph topology.
+An empty stage shard pads from
+an anchor the rank owns in another selected split; only a rank owning
+no selected anchors borrows marked padding from another rank.
+Relations-inspectable contracts using Python fallback (for example,
+those with targets) retain their existing scheduling instead.
 
 Order is a pure function of `seed`, `epoch`, `shuffle`, `rank`
 and `world_size`; ranks are disjoint before padding. A token budget
@@ -405,6 +433,46 @@ and `world_size`; ranks are disjoint before padding. A token budget
 `output_format="model"` refuses raw types without a tensor
 representation before fetching a batch; `"inspectable"` keeps them
 as Arrow arrays. Both emit the same `Batch` structure.
+
+`"columnar"` emits `ColumnarGraph` inputs with Arrow feature tables
+and selected edge indexes, without tensor encoding. It requires
+materialized DiskGraph anchors, one graph input with explicit Raw
+fields and fixed sample counts. Both topologies support refit stages.
+Other sample values, targets, entity filters and availability checks
+are refused before iteration. Shuffle, sharding, padding, drop-last
+and resume retain their normal semantics. By default, selected edge pairs
+may repeat across native chunks. `deduplicate_edges=True` is available
+only for columnar output: it allocates edge arrays to retain the first
+occurrence of each pair per relation, preserving example isolation.
+
+#### `Task.request_batches`
+
+```python
+Task.request_batches(
+    requests: Sequence[SampleRequest],
+    *,
+    batch_size: int | None = None,
+    epoch: int = 0,
+    seed: int = 0,
+    shuffle: bool = False,
+    rank: int = 0,
+    world_size: int = 1,
+    drop_last: bool | None = None,
+    output_format: Literal['inspectable', 'model'] = 'inspectable',
+) -> TaskBatches
+```
+
+Batch explicitly supplied Python requests using this task's fitted state.
+
+Use this for debugging, tests, or small sets of requests supplied at
+runtime. Requests must be supplied on every call, including when they
+were used for fitting. Filter the sequence yourself to select a split.
+This path bypasses native AnchorTable iteration. For population loading
+and benchmarks, materialize a Parquet `AnchorTable` with DiskGraph and
+use `Task.batches` with `output_format="model"`.
+
+Without shuffling or length bucketing, requests are visited in the order
+supplied (within each rank), subject to padding and `drop_last`.
 
 #### `Task.preview`
 
@@ -444,7 +512,7 @@ Release the materialized anchors. The plan's binding stays open.
 
 ### `TaskBatches`
 
-*class* · `kumo.pytorch.api.TaskBatches`
+*class* · `kumo.pytorch.TaskBatches`
 
 ```python
 class TaskBatches(
@@ -486,7 +554,7 @@ Continue after the batches `state` records, before iteration starts.
 
 ### `PreviewResult`
 
-*class* · `kumo.pytorch.api.PreviewResult`
+*class* · `kumo.pytorch.PreviewResult`
 
 ```python
 class PreviewResult(
@@ -514,7 +582,7 @@ JSON-compatible form of the whole result.
 
 ### `PreparedBatchPlan`
 
-*class* · `kumo.pytorch.api.PreparedBatchPlan`
+*class* · `kumo.pytorch.PreparedBatchPlan`
 
 ```python
 class PreparedBatchPlan(
@@ -527,8 +595,6 @@ class PreparedBatchPlan(
     contract: Any = None,
     schema_fingerprint=None,
     contract_fingerprint=None,
-    fitting_values=(),
-    length_summary=None,
     inference=False,
 )
 ```
@@ -619,7 +685,7 @@ Encode `values` into batches under the frozen state; see `Task.batches`.
 
 ### `prepare_batch_spec`
 
-*function* · `kumo.pytorch.api.prepare_batch_spec`
+*function* · `kumo.pytorch.prepare_batch_spec`
 
 ```python
 def prepare_batch_spec(
@@ -641,7 +707,7 @@ The lower-level path behind `Plan.materialize`.
 
 ### `AnchorTable`
 
-*class* · `kumo.pytorch.api.AnchorTable`
+*class* · `kumo.pytorch.AnchorTable`
 
 ```python
 class AnchorTable(
@@ -668,12 +734,12 @@ are a nested column per named set, which is the relational form of
 **Parameters**
 
 - `source`: where the anchor rows are; the same source kinds `Dataset` binds.
-- `entity_id`: input column holding each entity's primary-key value; this maps request data, not the entity table's lookup column.
+- `entity_id`: input column holding each entity's primary-key value; this maps request data, not the entity table's lookup column. When the key is `int64`, `Plan.materialize` on the DiskGraph engine reads Parquet `int8`/`int16`/`int32` and scale-zero `decimal128`/`decimal256` ids as `int64`, and refuses a value outside its range. Every role bound to this column, including metadata and `sample_id`, sees the `int64` values.
 - `as_of_time`: column holding the prediction time. Required when any table in the contract declares a clock and refused, rather than ignored, when none does — see `DataLoaderSpec.requires_anchor_time`.
 - `sample_id`: column identifying each anchor. Omit to use the anchor's position in the table, which is stable because the order is.
 - `split`: column to filter on, so one table can hold every split.
 - `targets`: typed external target name to the column supplying it. Declare its dtype with `ExternalTarget` in `SampleSpec.targets`. A name also computed by the sample is refused, not resolved by precedence.
-- `metadata`: columns carried through to `Batch.metadata` untouched. Declared rather than free-form, so the table has one schema.
+- `metadata`: columns carried through to `Batch.metadata` untouched, apart from the `entity_id` column's `int64` reading described above. Declared rather than free-form, so the table has one schema.
 - `candidates`: candidate-set name to the nested column holding it.
 
 #### `AnchorTable.columns`
@@ -692,7 +758,7 @@ JSON-compatible form; refused for in-memory rows, which are not a storage refere
 
 ### `CandidateColumn`
 
-*class* · `kumo.pytorch.api.CandidateColumn`
+*class* · `kumo.pytorch.CandidateColumn`
 
 ```python
 class CandidateColumn(column: str, entity_id: str, targets: Mapping[str, str] = {})
@@ -724,7 +790,7 @@ Struct fields this binding reads, in a stable order.
 
 ### `ALL_ANCHORS`
 
-*constant* · `kumo.pytorch.api.ALL_ANCHORS`
+*constant* · `kumo.pytorch.ALL_ANCHORS`
 
 ```python
 ALL_ANCHORS: AllAnchors
@@ -734,7 +800,7 @@ The `AllAnchors` selector: pass it as `fit_split` or `split` to select every anc
 
 ### `AllAnchors`
 
-*class* · `kumo.pytorch.api.AllAnchors`
+*class* · `kumo.pytorch.AllAnchors`
 
 ```python
 class AllAnchors()
@@ -747,7 +813,7 @@ than a string such as `"all"`, which could be a real split name.
 
 ### `shard_positions`
 
-*function* · `kumo.pytorch.api.shard_positions`
+*function* · `kumo.pytorch.shard_positions`
 
 ```python
 def shard_positions(
@@ -777,7 +843,7 @@ table, seed, epoch and rank.
 
 ### `padded_positions`
 
-*function* · `kumo.pytorch.api.padded_positions`
+*function* · `kumo.pytorch.padded_positions`
 
 ```python
 def padded_positions(
@@ -798,7 +864,7 @@ repeat trains on that anchor twice.
 
 ### `ValidationError`
 
-*exception* · `kumo.pytorch.api.ValidationError`
+*exception* · `kumo.pytorch.ValidationError`
 
 All problems found before opening an engine's data source.
 
@@ -811,7 +877,7 @@ the same issues without raising.
 
 ### `ValidationIssue`
 
-*class* · `kumo.pytorch.api.ValidationIssue`
+*class* · `kumo.pytorch.ValidationIssue`
 
 ```python
 class ValidationIssue(

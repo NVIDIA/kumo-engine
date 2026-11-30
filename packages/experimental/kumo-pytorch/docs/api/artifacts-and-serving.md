@@ -8,7 +8,7 @@ Saving and loading fitted state, model weights, and serving from caller-supplied
 
 ### `Artifact`
 
-*class* · `kumo.pytorch.api.Artifact`
+*class* · `kumo.pytorch.Artifact`
 
 ```python
 class Artifact(
@@ -46,10 +46,10 @@ Write the contract, fitted state, identity and manifest; `Artifact.load` reads t
 The manifest written also records each file's SHA-256 digest (`artifact_digests`).
 
 Files: `contract.json`; `fitted-state.json` (fitted values, the
-length summary, the fingerprints the state was fitted for, and the
-`fit` record); `task.json` (fingerprints and output schema);
-`manifest.json` (summaries, fingerprints and digests). The digests
-catch files not written together; they are not a signature.
+fingerprints the state was fitted for, and the `fit` record);
+`task.json` (fingerprints and output schema); `manifest.json`
+(summaries, fingerprints and digests). The digests catch files not
+written together; they are not a signature.
 
 #### `Artifact.load`
 
@@ -68,11 +68,11 @@ contract's declared encodings.
 **Raises**
 
 - `FileNotFoundError`: when one of the four files is missing.
-- `ValueError`: naming the file and, where it applies, the field: a digest mismatch, or a manifest without digests; state fitted for another contract; a length summary missing, unexpected or different from the manifest's; target state for other targets; state that does not serialize back exactly, or an ID space numbering other IDs than its members produce; `manifest.json` or `task.json` disagreeing with the contract and state.
+- `ValueError`: naming the file and, where it applies, the field: a digest mismatch, or a manifest without digests; state fitted for another contract; target state for other targets; state that does not serialize back exactly, or an ID space numbering other IDs than its members produce; `manifest.json` or `task.json` disagreeing with the contract and state.
 
 ### `FittedState`
 
-*class* · `kumo.pytorch.api.FittedState`
+*class* · `kumo.pytorch.FittedState`
 
 ```python
 class FittedState(
@@ -81,7 +81,6 @@ class FittedState(
     _input_state: _InputState,
     _target_encoders: Mapping[str, Any] | None,
     _serialized: Mapping[str, Any],
-    _lengths: Mapping[str, Any] | None = None,
     _fit: Mapping[str, FitRecord | None] = {},
 )
 ```
@@ -94,10 +93,10 @@ because they are reused differently: a fine-tuning task keeps a pretrained
 task's input vocabularies and fits its own targets. `state.inputs` is that
 input-only half.
 
-Two states are equal when they hold the same fitted values and length
-summary for the same contract (for input-only states, the same inputs); the
-informational `fit` record is not compared. Compared with a plain mapping,
-only the fitted values are.
+Two states are equal when they hold the same fitted values for the same
+contract (for input-only states, the same inputs); the informational `fit`
+record is not compared. Compared with a plain mapping, only the fitted
+values are.
 
 **Parameters**
 
@@ -140,17 +139,24 @@ The fitted values, as `Artifact.save` writes them beside `fit`.
 
 ### `FitRecord`
 
-*class* · `kumo.pytorch.api.FitRecord`
+*class* · `kumo.pytorch.FitRecord`
 
 Where one half of a fitted state was fitted.
 
 Fitting takes no seed: the state is a function of these alone. The record
 is informational: reuse with `fitted=` keeps it, `Artifact.load` does
-not check it, and fitted-state equality ignores it.
+not check it, and fitted-state equality ignores it. `statistics` (inputs
+only) names the encoder cutoff, in epoch nanoseconds, the DiskGraph
+`col_stats/` files that encoders over stored columns were fitted from,
+and, with `Batching.length_input` set, `token_lengths`: for each event
+table that input reads, `{"constant": ..., "file": ...}`, its per-event
+cost of 1 per non-`Text` column and the `col_stats/` file of its
+per-node counts, `Text` pieces and the rows `Composite.required_fields`
+drops, `None` without either.
 
 ### `save_weights`
 
-*function* · `kumo.pytorch.api.save_weights`
+*function* · `kumo.pytorch.save_weights`
 
 ```python
 def save_weights(
@@ -173,7 +179,7 @@ The file is an ordinary `torch.save` of `{"format_version", "contract_fingerprin
 
 ### `load_weights`
 
-*function* · `kumo.pytorch.api.load_weights`
+*function* · `kumo.pytorch.load_weights`
 
 ```python
 def load_weights(
@@ -192,7 +198,7 @@ refused rather than silently misread.
 
 ### `ServingAssembler`
 
-*class* · `kumo.pytorch.api.ServingAssembler`
+*class* · `kumo.pytorch.ServingAssembler`
 
 ```python
 class ServingAssembler(artifact: Artifact)
@@ -247,7 +253,7 @@ request whose entity (or candidate) has no row. A table or column
 
 ### `ServingRowsSpec`
 
-*class* · `kumo.pytorch.api.ServingRowsSpec`
+*class* · `kumo.pytorch.ServingRowsSpec`
 
 ```python
 class ServingRowsSpec(

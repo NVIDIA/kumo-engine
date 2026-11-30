@@ -50,6 +50,7 @@ fn node_batcher_accepts_rows_larger_than_u16() {
 #[test]
 fn test_negative_int64_key() {
     let col = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Int64,
@@ -90,6 +91,7 @@ fn test_negative_int64_key() {
 #[test]
 fn test_negative_decimal128_key() {
     let col = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Decimal128,
@@ -132,6 +134,7 @@ fn test_negative_decimal128_key() {
 #[test]
 fn test_decimal256_key_as_string() {
     let col = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Decimal256,
@@ -258,6 +261,7 @@ fn single_col_table(ingested: IngestedType) -> TableSpec {
     TableSpec {
         name: "sample".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "id".to_string(),
             ingested_dtype: ingested,
             source_dtype: None,
@@ -379,6 +383,7 @@ fn convert_string_timestamp_to_rowpack_timestamp() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "created_at".to_string(),
             ingested_dtype: IngestedType::Timestamp,
             source_dtype: None,
@@ -417,6 +422,7 @@ fn convert_int_timestamp_with_unit() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "created_at".to_string(),
             ingested_dtype: IngestedType::Timestamp,
             source_dtype: None,
@@ -511,6 +517,7 @@ fn convert_string_date_to_rowpack_date() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "created_date".to_string(),
             ingested_dtype: IngestedType::Date,
             source_dtype: None,
@@ -557,6 +564,7 @@ fn convert_numeric_to_string_for_rowpack() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "id".to_string(),
             ingested_dtype: IngestedType::String,
             source_dtype: None,
@@ -598,6 +606,7 @@ fn convert_bytes_to_int_for_rowpack() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "id".to_string(),
             ingested_dtype: IngestedType::Int32,
             source_dtype: None,
@@ -715,6 +724,7 @@ fn int32_yyyymmdd_create_time_via_format() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "event_date".to_string(),
             ingested_dtype: IngestedType::Int32,
             source_dtype: Some("int".to_string()),
@@ -765,6 +775,7 @@ fn int32_epoch_secs_no_format_unchanged() {
     let table = TableSpec {
         name: "events".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "ts".to_string(),
             ingested_dtype: IngestedType::Int32,
             source_dtype: None,
@@ -894,4 +905,86 @@ fn shard_routing_matches_golden_values() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn indexed_time_range_accepts_production_encoded_in_window_rows() {
+    use diskgraph_core::metadata::{
+        EdgeSortKeyMetadata, EdgeSortKeyTimestampEncoding, EdgeSortKeyTimestampKind,
+        EdgeSortKeyTimestampMetadata, EdgeSortKeyWeightEncoding, EdgeSortKeyWeightKind,
+        EdgeSortKeyWeightMetadata,
+    };
+    use diskgraph_core::indexed_time_range::{unclipped_bucket_end, IndexedTimeRange};
+
+    for (bits, kind, metadata_kind) in [
+        (8, TimestampEncodingKind::Int8, EdgeSortKeyTimestampKind::Int8),
+        (
+            16,
+            TimestampEncodingKind::Int16,
+            EdgeSortKeyTimestampKind::Int16,
+        ),
+        (
+            32,
+            TimestampEncodingKind::Int32,
+            EdgeSortKeyTimestampKind::Int32,
+        ),
+    ] {
+        for step in [1, 60, 3600, 86400] {
+            for anchor in [-1_700_000_003i64, 0, 1_700_000_003] {
+                let encoding = TimestampEncodingSpec { kind, anchor, step };
+                let low = -(1i64 << (bits - 1));
+                let high = (1i64 << (bits - 1)) - 1;
+                for weight_bits in [0, 32] {
+                    let metadata = EdgeSortKeyMetadata {
+                        width_bits: bits + weight_bits,
+                        timestamp: Some(EdgeSortKeyTimestampMetadata {
+                            table: "events".into(),
+                            column: "time".into(),
+                            encoding: EdgeSortKeyTimestampEncoding {
+                                kind: metadata_kind.clone(),
+                                anchor,
+                                step,
+                            },
+                        }),
+                        weight: (weight_bits != 0).then(|| EdgeSortKeyWeightMetadata {
+                            table: "events".into(),
+                            expr: "amount".into(),
+                            encoding: EdgeSortKeyWeightEncoding {
+                                dtype: EdgeSortKeyWeightKind::Float32,
+                            },
+                        }),
+                    };
+                    let filter = IndexedTimeRange::matching(
+                        Some(&metadata),
+                        "events",
+                        "time",
+                    )
+                    .unwrap();
+                    for bucket in [
+                        low - 1, low, low + 1, -2, -1, 0, 1, 2, high - 1, high, high + 1,
+                    ] {
+                        for remainder in [-1, 0, 1, step - 1] {
+                            let time = anchor + bucket * step + remainder;
+                            // Exercise the ingest encoder itself, including clipping,
+                            // rather than reproducing its quantization in the test.
+                            let timestamp_key = crate::encode_timestamp_value(Some(time), &encoding);
+                            for weight in [0, (1u64 << weight_bits) - 1] {
+                                let key = (timestamp_key << weight_bits) | weight;
+                                assert!(filter.may_overlap(key, Some(time - 1), Some(time)));
+                                assert!(filter.may_overlap(key, None, Some(time)));
+                                assert!(filter.may_overlap(key, Some(time - 1), None));
+                                if let Some(end) = unclipped_bucket_end(filter.decoder(), key) {
+                                    assert!(time <= end && time > end - step);
+                                    assert!(!filter.may_overlap(key, Some(end), None));
+                                    assert!(!filter.may_overlap(key, None, Some(end - step)));
+                                }
+                            }
+                        }
+                    }
+                    let null = crate::encode_timestamp_value(None, &encoding) << weight_bits;
+                    assert!(filter.may_overlap(null, Some(100_000), Some(100_001)));
+                }
+            }
+        }
+    }
 }

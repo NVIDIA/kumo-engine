@@ -12,6 +12,7 @@ checked on the CPU job, with no DiskGraph wheel. It cannot check native semantic
 from __future__ import annotations
 
 import json
+import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -38,6 +39,7 @@ INGEST_OPTIONS: Mapping[str, IngestOption] = {
     "success_marker_content": None,
     "resume_from_phase": None,
     "parent_index_path": None,
+    "cutoff_col_stats": None,
 }
 THREAD_OPTIONS = (
     "context_threads",
@@ -68,6 +70,7 @@ class FKey(TypedDict, total=False):
 
 class ColumnConfig(TypedDict, total=False):
     name: str
+    source_name: str
     ingested_dtype: str
     precision: int
     scale: int
@@ -144,6 +147,8 @@ class FakeDiskGraph:
         edges_map_threads: int | None = None,
         index_threads: int | None = None,
         parent_index_path: str | None = None,
+        cutoff_col_stats: str | None = None,
+        index_build_id: str | None = None,
     ) -> None:
         """The parameters of the pinned ``diskgraph.ingest``; an unknown keyword fails."""
 
@@ -160,6 +165,8 @@ class FakeDiskGraph:
             "edges_map_threads": edges_map_threads,
             "index_threads": index_threads,
             "parent_index_path": parent_index_path,
+            "cutoff_col_stats": cutoff_col_stats,
+            "index_build_id": index_build_id,
         }
         call = IngestCall(config, Path(output_dir), options)
         self.calls.append(call)
@@ -167,11 +174,20 @@ class FakeDiskGraph:
         (call.output_dir / "diskgraph_config.json").write_text(config_json)
         if self.during is not None:
             self.during(call)
+        parent_build_id = None
+        if parent_index_path is not None:
+            parent_metadata = json.loads(
+                (Path(parent_index_path) / "index_metadata.json").read_text()
+            )
+            parent_build_id = parent_metadata.get("index_build_id")
         metadata = {
             "dataset_name": config["dataset_name"],
             "timestamp_unit": "seconds",
             "edge_relations": edge_relations(config),
+            "index_build_id": (index_build_id if index_build_id is not None else str(uuid.uuid4())),
         }
+        if parent_build_id is not None:
+            metadata["parent_index_build_id"] = parent_build_id
         (call.output_dir / "index_metadata.json").write_text(json.dumps(metadata))
         stats = {"stats": {"dropped_rows_counts": dict(self.dropped)}}
         (call.output_dir / "ingest_stats.json").write_text(json.dumps(stats))
@@ -278,8 +294,14 @@ def config_violations(
         columns = [column["name"] for column in table["columns"]]
         if columns != sorted(spec.columns):
             problems.append(f"{label}: columns {columns} != declared {sorted(spec.columns)}")
+        source = dataset.tables[label]
+        assert isinstance(source, Parquet)
+        physical_of = {source.columns.get(name, name): name for name in arrow_types[label]}
         for column in table["columns"]:
-            arrow = arrow_types[label].get(column["name"])
+            physical = column.get("source_name", column["name"])
+            if physical != physical_of.get(column["name"]):
+                problems.append(f"{label}.{column['name']}: source_name {physical}")
+            arrow = arrow_types[label].get(physical)
             expected = None if arrow is None else ingested_dtype(arrow)
             if expected is None:
                 problems.append(f"{label}.{column['name']}: Arrow type {arrow} is not in the table")
@@ -289,8 +311,6 @@ def config_violations(
             problems.append(f"{label}: primary key {table['primary_key']}")
         if table.get("create_time") != table_clock(spec):
             problems.append(f"{label}: create_time {table.get('create_time')}")
-        source = dataset.tables[label]
-        assert isinstance(source, Parquet)
         if table["source"] != {"type": "parquet", "paths": parquet_files(source)}:
             problems.append(f"{label}: source {table['source']}")
     declared = {foreign_key(relation, tables)[:2] for relation in schema.relations}

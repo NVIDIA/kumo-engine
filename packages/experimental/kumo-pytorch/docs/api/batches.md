@@ -8,7 +8,7 @@ Named model inputs: sources, ordered fields, row and history arrangements, layou
 
 ### `BatchSpec`
 
-*class* · `kumo.pytorch.api.BatchSpec`
+*class* · `kumo.pytorch.BatchSpec`
 
 ```python
 class BatchSpec(
@@ -23,6 +23,10 @@ class BatchSpec(
 
 Named model inputs and targets, with explicit shared mappings.
 
+The iteration order of `inputs` and `targets` is not specified and may differ
+between a built contract and one read by `Artifact.load`. Look entries up by name;
+do not depend on order, e.g. `torch.cat(list(batch.inputs.values()), -1)`.
+
 **Parameters**
 
 - `inputs`: named inputs, each selecting sampled data, encoding ordered fields and choosing a layout.
@@ -34,7 +38,7 @@ Named model inputs and targets, with explicit shared mappings.
 
 ### `Input`
 
-*class* · `kumo.pytorch.api.Input`
+*class* · `kumo.pytorch.Input`
 
 ```python
 class Input(
@@ -59,7 +63,7 @@ columns use `Padded()` or `Packed()`; grouped event tokens use
 
 ### `InputSpec`
 
-*class* · `kumo.pytorch.api.InputSpec`
+*class* · `kumo.pytorch.InputSpec`
 
 ```python
 class InputSpec(
@@ -84,7 +88,7 @@ columns use `Padded()` or `Packed()`; grouped event tokens use
 
 ### `InputSource`
 
-*type alias* · `kumo.pytorch.api.InputSource`
+*type alias* · `kumo.pytorch.InputSource`
 
 ```python
 InputSource = EntitySource | EventSource | EventsOf | OccurrencesOf | NeighborhoodSource | CandidateSource
@@ -94,7 +98,7 @@ One of: `EntitySource`, `EventSource`, `EventsOf`, `OccurrencesOf`, `Neighborhoo
 
 ### `EntitySource`
 
-*class* · `kumo.pytorch.api.EntitySource`
+*class* · `kumo.pytorch.EntitySource`
 
 ```python
 class EntitySource()
@@ -106,7 +110,7 @@ Dated entity values are also available to entity token inputs.
 
 ### `EventSource`
 
-*class* · `kumo.pytorch.api.EventSource`
+*class* · `kumo.pytorch.EventSource`
 
 ```python
 class EventSource(
@@ -130,7 +134,7 @@ Read ordered event components already declared by `SampleSpec`.
 
 ### `EventsOf`
 
-*class* · `kumo.pytorch.api.EventsOf`
+*class* · `kumo.pytorch.EventsOf`
 
 ```python
 class EventsOf(input: str)
@@ -150,7 +154,7 @@ Self, chained and cyclic references are refused before reading data.
 
 ### `OccurrencesOf`
 
-*class* · `kumo.pytorch.api.OccurrencesOf`
+*class* · `kumo.pytorch.OccurrencesOf`
 
 ```python
 class OccurrencesOf(input: str)
@@ -171,7 +175,7 @@ not decide what their own encoders learn.
 
 ### `CandidateSource`
 
-*class* · `kumo.pytorch.api.CandidateSource`
+*class* · `kumo.pytorch.CandidateSource`
 
 ```python
 class CandidateSource(name: str)
@@ -184,7 +188,7 @@ Candidates keep the caller's order. Use columns with a `Padded` or
 
 ### `NeighborhoodSource`
 
-*class* · `kumo.pytorch.api.NeighborhoodSource`
+*class* · `kumo.pytorch.NeighborhoodSource`
 
 ```python
 class NeighborhoodSource(name: str)
@@ -198,7 +202,7 @@ node.
 
 ### `Representation`
 
-*type alias* · `kumo.pytorch.api.Representation`
+*type alias* · `kumo.pytorch.Representation`
 
 ```python
 Representation = Fields | Graph
@@ -208,7 +212,7 @@ One of: `Fields`, `Graph`.
 
 ### `Fields`
 
-*class* · `kumo.pytorch.api.Fields`
+*class* · `kumo.pytorch.Fields`
 
 ```python
 class Fields(
@@ -239,7 +243,7 @@ dtypes must agree; `events/<component>/<field>` selects one.
 
 ### `Encode`
 
-*class* · `kumo.pytorch.api.Encode`
+*class* · `kumo.pytorch.Encode`
 
 ```python
 class Encode(field: str, encoding: ValueEncoding, id_space: str | None = None)
@@ -255,10 +259,13 @@ Encode one sampled field, optionally translating IDs into a final space.
 
 ### `Graph`
 
-*class* · `kumo.pytorch.api.Graph`
+*class* · `kumo.pytorch.Graph`
 
 ```python
-class Graph(node_fields: Mapping[str, Fields] = {})
+class Graph(
+    node_fields: Mapping[str, Fields] = {},
+    topology: Literal['relations', 'sampled'] = 'relations',
+)
 ```
 
 Node attributes use the same explicit field encodings as ordinary columns.
@@ -266,10 +273,97 @@ Node attributes use the same explicit field encodings as ordinary columns.
 **Parameters**
 
 - `node_fields`: table name to the `Fields` (scalar column encodings of physical columns) emitted for its nodes. Field-name IDs are not supported on graph nodes.
+- `topology`: `"relations"` keeps each declared relation's orientation; model and inspectable output deduplicate pairs, while columnar output keeps repeats unless `deduplicate_edges=True`. `"sampled"` preserves DiskGraph's directed edge occurrences, ordering and per-hop counts. It is currently implemented for fixed-size native AnchorTable batches. Selected split stages shuffle and batch independently; it does not reconstruct topology.
+
+### `ColumnarGraph`
+
+*class* · `kumo.pytorch.ColumnarGraph`
+
+```python
+class ColumnarGraph(
+    root_type: str,
+    nodes: Mapping[str, ColumnarNodes],
+    edges: Mapping[str, ColumnarEdges],
+    num_sampled_nodes: Mapping[str, tuple[int, ...]] = {},
+    num_sampled_edges: Mapping[str, tuple[int, ...]] = {},
+)
+```
+
+CPU Arrow graph buffers emitted by `Task.batches(output_format="columnar")`.
+
+`nodes` uses table names. With relations topology, `edges` uses declared
+relation names. Sampled topology uses native physical relation-name strings,
+retaining edge order and per-hop counts without reorienting or deduplicating
+edges. Its edge values expose the logical `relation` and traversal
+`direction`, alongside endpoint types. A model adapter can construct
+`(edge.source_type, key, edge.destination_type)` without changing arrays.
+Counts use the same string keys as edges and align with
+the native node and edge ordering, not a newly computed shortest-path order.
+The first `Batch.batch_size` rows of `nodes[root_type]` are the roots,
+in batch order, including repeated entities at distinct prediction times.
+Isolated roots and empty declared node/edge types are retained.
+
+Buffers remain valid after advancing or closing the iterator/task. Treat
+them as read-only. Compatible native Arrow buffers are shared; declared
+dtype restoration may allocate. `Batch.to` leaves these CPU buffers in
+Arrow form. This output avoids tensor encoding and is intended for callers
+that construct their own model representation, such as foundation models.
+
+### `ColumnarNodes`
+
+*class* · `kumo.pytorch.ColumnarNodes`
+
+```python
+class ColumnarNodes(ids: Array | ChunkedArray, owners: Array, features: Table)
+```
+
+Aligned columns for node occurrences, isolated per example.
+
+`ids` contains primary-key values (index-local row IDs when no primary
+key is declared). `owners` is a non-null uint32 or uint64 Arrow array of positions
+into `Batch.metadata["sample_ids"]`. The same entity may occur under
+several owners. `features` is an Arrow table containing exactly the
+declared Raw fields, in declaration order and declared dtypes. Arrow
+validity bitmaps retain NULLs; no separate masks or filled values are used.
+With no declared fields, the table has zero columns; use `len(ids)` for
+the node count. All three outputs otherwise have the same row order.
+
+### `ColumnarEdges`
+
+*class* · `kumo.pytorch.ColumnarEdges`
+
+```python
+class ColumnarEdges(
+    source_type: str,
+    destination_type: str,
+    index: Table,
+    relation: str | None = None,
+    direction: Literal['forward', 'reverse'] | None = None,
+)
+```
+
+Selected edges in the graph topology's declared orientation.
+
+`index` is an Arrow table with non-null uint32 or uint64 `source` and
+`destination` columns, indexing rows in the corresponding node tables.
+Endpoints always belong to the same example. Only edges selected by the
+sampling layers are included, never all links among returned nodes.
+In relations topology, reverse traversals are reoriented, including
+self-relations. Chunks may
+repeat a pair selected in both directions. Consumers must normalize these
+pairs or request `Task.batches(..., deduplicate_edges=True)` to retain
+the first occurrence per relation, at the cost of edge-array allocation.
+Deduplication uses node positions, preserving separate examples even when
+entity IDs repeat. Chunk order is not traversal provenance. Sampled
+topology instead preserves native direction/order and exposes hop counts
+on ColumnarGraph; deduplication is refused for that topology.
+Sampled edges also carry the declared logical `relation` and traversal
+`direction`. Those optional fields remain unset for relations output,
+whose logical identity is already the mapping key and orientation is normalized.
 
 ### `Columns`
 
-*class* · `kumo.pytorch.api.Columns`
+*class* · `kumo.pytorch.Columns`
 
 ```python
 class Columns()
@@ -283,7 +377,7 @@ offsets and text pieces carry piece offsets.
 
 ### `Tokens`
 
-*class* · `kumo.pytorch.api.Tokens`
+*class* · `kumo.pytorch.Tokens`
 
 ```python
 class Tokens(
@@ -310,7 +404,7 @@ stay explicit.
 
 ### `Composite`
 
-*class* · `kumo.pytorch.api.Composite`
+*class* · `kumo.pytorch.Composite`
 
 ```python
 class Composite(
@@ -338,7 +432,7 @@ repeated components are refused before reading data.
 
 ### `Grouped`
 
-*class* · `kumo.pytorch.api.Grouped`
+*class* · `kumo.pytorch.Grouped`
 
 ```python
 class Grouped()
@@ -348,7 +442,7 @@ Preserve each event as its own logical sequence.
 
 ### `Flatten`
 
-*class* · `kumo.pytorch.api.Flatten`
+*class* · `kumo.pytorch.Flatten`
 
 ```python
 class Flatten(
@@ -379,7 +473,7 @@ and have no source field or event. Sample boundaries are never removed.
 
 ### `SequenceLayout`
 
-*type alias* · `kumo.pytorch.api.SequenceLayout`
+*type alias* · `kumo.pytorch.SequenceLayout`
 
 ```python
 SequenceLayout = Padded | Packed
@@ -389,7 +483,7 @@ One of: `Padded`, `Packed`.
 
 ### `Padded`
 
-*class* · `kumo.pytorch.api.Padded`
+*class* · `kumo.pytorch.Padded`
 
 ```python
 class Padded()
@@ -401,7 +495,7 @@ Padding is storage: a padded position is never a real value or event.
 
 ### `Packed`
 
-*class* · `kumo.pytorch.api.Packed`
+*class* · `kumo.pytorch.Packed`
 
 ```python
 class Packed()
@@ -416,7 +510,7 @@ level sits under `sequence`.
 
 ### `Nested`
 
-*class* · `kumo.pytorch.api.Nested`
+*class* · `kumo.pytorch.Nested`
 
 ```python
 class Nested(fields: SequenceLayout, events: SequenceLayout)
@@ -431,7 +525,7 @@ Storage choices for fields within events and events within samples.
 
 ### `Separate`
 
-*class* · `kumo.pytorch.api.Separate`
+*class* · `kumo.pytorch.Separate`
 
 ```python
 class Separate()
@@ -441,7 +535,7 @@ Keep fixed entity fields as independently named arrays.
 
 ### `Batching`
 
-*class* · `kumo.pytorch.api.Batching`
+*class* · `kumo.pytorch.Batching`
 
 ```python
 class Batching(
@@ -465,7 +559,7 @@ Limits on samples and materialized token slots, independent of layout.
 
 ### `Batch`
 
-*class* · `kumo.pytorch.api.Batch`
+*class* · `kumo.pytorch.Batch`
 
 ```python
 class Batch(
@@ -482,9 +576,15 @@ never mixed. Separate columns sit under their field names with `values`
 and `valid`; token outputs use `value_ids`, `position_ids`, validity
 and source-event indices, with optional `field_ids` and `field_valid`.
 Raw types without a tensor representation stay Arrow arrays in inspectable
-output. Metadata carries `sample_ids`, `entity_ids`, `as_of_time`,
-`splits`, `is_padding`, request metadata, fingerprints and candidate
+output. Columnar output holds `ColumnarGraph` objects with Arrow feature
+tables and selected edge indexes. Metadata carries `sample_ids`,
+`entity_ids`, `as_of_time`, `splits`, `is_padding`, request metadata,
+fingerprints and candidate
 identities; it is not a route for undeclared features.
+
+The iteration order of `inputs` and `targets` is not specified and may differ
+between a built contract and one read by `Artifact.load`. Look entries up by name;
+do not depend on order, e.g. `torch.cat(list(batch.inputs.values()), -1)`.
 
 #### `Batch.to`
 

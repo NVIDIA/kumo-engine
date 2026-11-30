@@ -11,15 +11,23 @@ import json
 import tempfile
 import time
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from kumo.pytorch.column_stats import StatRequest, stats_request
 from kumo.pytorch.contract._frozen import FrozenMapping
 from kumo.pytorch.contract.dtypes import DType
 from kumo.pytorch.contract.schema import DataSchema, RelationSpec, table_clock
-from kumo.pytorch.dataset import Dataset, Parquet, _local_parquet_files
+from kumo.pytorch.dataset import (
+    Dataset,
+    Parquet,
+    _can_coerce_to_int64,
+    _float_integer_hint,
+    _local_parquet_files,
+    _MissingParquetColumns,
+)
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 
 _MANIFEST = "index_manifest.json"
@@ -72,14 +80,16 @@ def ensure_diskgraph_index(
     num_shards: int = 1,
     num_threads: int | None = None,
     dataset_name: str = "default",
-    if_missing: bool = True,
+    column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
+    index_build_id: str | None = None,
 ) -> _DiskGraphIndex:
     """Reuse or build the base index while opening a DiskGraph engine.
 
-    Accepts local Parquet with physical column names matching the logical
-    schema and PK/FK relations with exactly one primary-key side.
+    Accepts local Parquet with optional column renames and PK/FK relations
+    with exactly one primary-key side.
     A matching index is reused. An incompatible or incomplete index is never
-    overwritten. ``if_missing=False`` requires the index to exist already.
+    overwritten.
+    An ingest also computes ``column_stats``: requests at cutoffs in epoch nanoseconds.
     """
 
     if num_shards <= 0:
@@ -92,15 +102,17 @@ def ensure_diskgraph_index(
     output = Path(destination).resolve()
     if output.exists():
         artifact = _DiskGraphIndex.open(output)
+        if index_build_id is not None:
+            metadata = json.loads((output / "index_metadata.json").read_text())
+            if metadata.get("index_build_id") != index_build_id:
+                raise ValueError("index build ID mismatch")
         artifact.validate_binding(schema, dataset)
         _warn_dropped_rows(output)
         return artifact
-    if not if_missing:
-        raise FileNotFoundError(f"DiskGraph index does not exist: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
 
     diskgraph = _import_diskgraph()
-    source_snapshot = _dataset_payload(dataset)
+    physical_snapshot = _dataset_payload(dataset)
     config, relation_mapping, source_types = _compile_diskgraph_config(
         schema,
         dataset,
@@ -108,6 +120,20 @@ def ensure_diskgraph_index(
         dataset_name=dataset_name,
     )
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    stats_options = {}
+    if column_stats is not None:
+        requests, cutoffs = column_stats
+        clock = config.get("timestamp_unit", "seconds")
+        ticks = list(
+            dict.fromkeys(
+                None
+                if cutoff is None
+                else diskgraph.convert_ticks(cutoff, "nanoseconds", clock, rounding="floor")
+                for cutoff in cutoffs
+            )
+        )
+        request = stats_request(requests, ticks, clock)
+        stats_options = {"cutoff_col_stats": json.dumps(request)}
     started = time.perf_counter()
     thread_options = (
         {}
@@ -127,17 +153,19 @@ def ensure_diskgraph_index(
             str(build),
             col_stats=False,
             cat_count_strategy="none",
+            **stats_options,
             **thread_options,
+            **({"index_build_id": index_build_id} if index_build_id is not None else {}),
         )
         elapsed = time.perf_counter() - started
-        if _dataset_payload(dataset) != source_snapshot:
+        if _dataset_payload(dataset) != physical_snapshot:
             raise ValueError("Parquet files changed while DiskGraph was ingesting them")
 
         manifest = {
             "manifest_version": _MANIFEST_VERSION,
             "artifact_kind": "diskgraph_base_index",
             "schema_fingerprint": _fingerprint(_schema_payload(schema)),
-            "dataset_fingerprint": _fingerprint(source_snapshot),
+            "dataset_fingerprint": _fingerprint(physical_snapshot),
             "config_fingerprint": hashlib.sha256(config_json.encode()).hexdigest(),
             "relation_mapping": relation_mapping,
             "column_types": {
@@ -160,13 +188,25 @@ def _warn_dropped_rows(root: Path) -> None:
     stats_file = root / "ingest_stats.json"
     if not stats_file.is_file():
         return
-    counts = json.loads(stats_file.read_text()).get("stats", {}).get("dropped_rows_counts", {})
-    dropped = {table: count for table, count in counts.items() if count}
+    stats = json.loads(stats_file.read_text()).get("stats", {})
+    dropped = {
+        table: count for table, count in stats.get("dropped_rows_counts", {}).items() if count
+    }
     if dropped:
         warnings.warn(
             f"DiskGraph index {root} dropped source rows {dropped}; rows with NULL "
             "table clocks are excluded. Counts may include other ingest rejections; "
             "see ingest_stats.json.",
+            UserWarning,
+            stacklevel=3,
+        )
+    oversized = {
+        table: count for table, count in stats.get("oversized_rows_counts", {}).items() if count
+    }
+    if oversized:
+        warnings.warn(
+            f"DiskGraph index {root} has rows over the 64 MiB node-data limit {oversized}; "
+            "their features are stored as null.",
             UserWarning,
             stacklevel=3,
         )
@@ -205,32 +245,33 @@ def _compile_diskgraph_config(
             raise TypeError(
                 f"DiskGraph materialization requires Parquet for table {table.name!r}, got {kind!r}"
             )
-        if source.columns:
-            raise DISKGRAPH_UNSUPPORTED["DG-COLUMN-RENAME"].error(
-                "DiskGraph materialization requires matching physical column names; "
-                f"table {table.name!r} declares {dict(source.columns)!r}"
-            )
         if "://" in source.path:
             raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
                 f"local Parquet paths are required; got {source.path!r}"
             )
         paths = _local_parquet_files(source.path)
-        source_types[table.name] = {}
+        schemas = {}
         for path in paths:
             try:
-                physical = pq.read_schema(path)
+                schemas[path] = pq.read_schema(path)
             except Exception as error:
                 raise ValueError(
                     f"table {table.name!r}: cannot read Parquet schema from {path}: {error}"
                 ) from error
-            missing = sorted(set(table.columns) - set(physical.names))
-            if missing:
-                raise ValueError(
-                    f"Parquet table {table.name!r} in {path!r} is missing columns {missing}"
-                )
+        try:
+            binding = source._bind_columns(
+                tuple(table.columns),
+                file_columns={path: schema.names for path, schema in schemas.items()},
+            )
+        except _MissingParquetColumns as error:
+            raise ValueError(f"Parquet table {table.name!r} in {error.path!r} {error}") from error
+        except (ValueError, OSError) as error:
+            raise ValueError(f"bind {table.name} {error}") from error
+        source_types[table.name] = {}
+        for path, physical in schemas.items():
             source_types[table.name][path] = {}
             for name, declared in table.columns.items():
-                actual = physical.field(name).type
+                actual = physical.field(binding[name]).type
                 try:
                     resolved = DType.from_arrow(actual)
                 except (ValueError, TypeError) as error:
@@ -244,22 +285,32 @@ def _compile_diskgraph_config(
                         f"bind {table.name}.{name} in {path!r}: declared {declared!r}, "
                         f"physical {actual} resolves to {resolved!r}"
                     )
-                if resolved != declared:
+                if (
+                    resolved != declared
+                    and not (resolved.name == declared.name == "timestamp")
+                    and not _can_coerce_to_int64(resolved, declared)
+                ):
                     raise ValueError(
                         f"bind {table.name}.{name} in {path!r}: declared {declared!r}, "
                         f"physical {actual} resolves to {resolved!r}; supply matching typed data"
+                        + _float_integer_hint(resolved, declared)
                     )
                 source_types[table.name][path][name] = str(actual)
         configs[table.name] = {
             "name": table.name,
             "columns": [
-                {"name": name, **_diskgraph_dtype(pa, dtype.to_arrow())}
+                {
+                    "name": name,
+                    **({"source_name": binding[name]} if binding[name] != name else {}),
+                    **_diskgraph_dtype(pa, dtype.to_arrow()),
+                }
                 for name, dtype in sorted(table.columns.items())
             ],
-            "primary_key": table.primary_key,
             "source": {"type": "parquet", "paths": paths},
             "fkeys": [],
         }
+        if table.primary_key is not None:
+            configs[table.name]["primary_key"] = table.primary_key
         clock = table_clock(table)
         if clock is not None:
             configs[table.name]["create_time"] = clock
@@ -299,6 +350,25 @@ def _compile_diskgraph_config(
             "tables": [configs[name] for name in sorted(configs)],
             "num_shards": num_shards,
             "edge_format": "binary",
+            # Keep declared event precision in the shared graph clock. Whole-
+            # second schemas retain the historical seconds default.
+            "timestamp_unit": {
+                "s": "seconds",
+                "ms": "milliseconds",
+                "us": "microseconds",
+                "ns": "nanoseconds",
+            }[
+                max(
+                    (
+                        dtype.unit
+                        for table in schema.tables
+                        for dtype in table.columns.values()
+                        if dtype.name == "timestamp"
+                    ),
+                    key={"s": 0, "ms": 1, "us": 2, "ns": 3}.get,
+                    default="s",
+                )
+            ],
         },
         relation_mapping,
         source_types,

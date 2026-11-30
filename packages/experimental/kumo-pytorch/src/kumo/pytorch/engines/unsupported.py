@@ -113,21 +113,10 @@ _ENTRIES = (
         "candidate table, anchored at the same times, and pair them in your own code",
     ),
     Unsupported(
-        "DG-UNIFORM-GRAPH",
-        "Uniform graph sampling isn't supported yet: DiskGraph's native uniform mode "
-        "doesn't yet keep each example to rows at or before its own prediction time.",
-        'use `strategy="recent"`',
-    ),
-    Unsupported(
         "DG-GRAPH-CLOCK-OVERRIDE",
         "The DiskGraph engine doesn't support a graph traversal `time_column` other "
         "than the destination table's clock yet.",
         "use the destination table's declared clock",
-    ),
-    Unsupported(
-        "DG-STATIC-TIMED-TRAVERSAL",
-        'A graph traversal into a table with a clock can\'t be `temporal="static"`.',
-        'use `temporal="inherit"`',
     ),
     Unsupported(
         "DG-REDUCTION-OPERAND",
@@ -137,11 +126,10 @@ _ENTRIES = (
         "key, before writing the Parquet files",
     ),
     Unsupported(
-        "DG-COLUMN-RENAME",
-        "`Parquet(columns=...)` renames in a table binding are refused; physical "
-        "column names must match the declared ones. Anchor tables accept renames.",
-        "rename the columns in the Parquet files to the declared names",
-        refused_at="prepare()",
+        "DG-TOKEN-LENGTH-ALIAS",
+        "For token budgets or length bucketing, two fields of one event component "
+        "in the length input can't alias the same stored column.",
+        "select the column once in the length input, or batch by sample count alone",
     ),
     Unsupported(
         "DG-INT64-CLOCK",

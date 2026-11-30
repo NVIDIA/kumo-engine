@@ -22,6 +22,7 @@ import kumo.pytorch.engines  # noqa: F401  (registers the built-in engines)
 from kumo.pytorch.anchors import AnchorTable
 from kumo.pytorch.artifact import FittedState
 from kumo.pytorch.assembly import restore_fitted_state
+from kumo.pytorch.column_stats import LATEST_ANCHOR
 from kumo.pytorch.dataset import Dataset, Parquet
 from kumo.pytorch.engine import engine_from_name
 from kumo.pytorch.engines.distributed import wire
@@ -35,7 +36,6 @@ class ShippedState:
     """Fitted state as data: the written values, length summary and fit record."""
 
     values: Mapping[str, object]
-    lengths: Mapping[str, object] | None
     fit: Mapping[str, object]
     has_targets: bool
     input_fingerprint: str
@@ -70,7 +70,6 @@ class _Session:
 def ship_state(state: FittedState) -> ShippedState:
     return ShippedState(
         values=state.to_dict(),
-        lengths=state._lengths,
         fit=dict(state._fit),
         has_targets=state.has_targets,
         input_fingerprint=state.input_fingerprint,
@@ -79,16 +78,13 @@ def ship_state(state: FittedState) -> ShippedState:
 
 
 def restore_state(contract: DataLoaderSpec, shipped: ShippedState) -> FittedState:
-    input_state, target_encoders, _, _ = restore_fitted_state(
-        contract, shipped.values, shipped.lengths
-    )
+    input_state, target_encoders, _, _ = restore_fitted_state(contract, shipped.values)
     return FittedState(
         input_fingerprint=shipped.input_fingerprint,
         contract_fingerprint=shipped.contract_fingerprint,
         _input_state=input_state,
         _target_encoders=target_encoders if shipped.has_targets else None,
         _serialized=shipped.values,
-        _lengths=shipped.lengths,
         _fit=shipped.fit,  # type: ignore[arg-type]
     )
 
@@ -250,6 +246,11 @@ class FeederServer(flight.FlightServerBase):
             fit_split=body["fit_split"],  # type: ignore[arg-type]
             fitted=fitted,
             inference=bool(body["inference"]),
+            encoder_cutoff=(
+                LATEST_ANCHOR
+                if body.get("encoder_cutoff", wire.LATEST) == wire.LATEST
+                else body["encoder_cutoff"]
+            ),
         )
         task_id = uuid.uuid4().hex
         session.tasks[task_id] = task

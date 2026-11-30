@@ -8,7 +8,7 @@ What one example may read at its prediction time: rows, values, calculations, hi
 
 ### `SampleSpec`
 
-*class* · `kumo.pytorch.api.SampleSpec`
+*class* · `kumo.pytorch.SampleSpec`
 
 ```python
 class SampleSpec(
@@ -35,7 +35,7 @@ see `DataLoaderSpec.requires_anchor_time`.
 
 - `entity`: the table each sample is about.
 - `entity_values`: named scalar values: fields, constants, aggregates, comparisons and calculations.
-- `events`: named historical event components. Several components can merge into one batch input; equal-time events then order by component name and primary key.
+- `events`: named historical event components. Several components can merge into one batch input; equal-time events then order by component name and primary key, or local occurrence identity for a keyless table.
 - `dated_entity_values`: repeated timestamped facts, as opposed to the single values in `entity_values`.
 - `current_events`: events kept apart from `events` so an objective can distinguish the event being predicted from its history. Each requires `TimeWindow(column=..., start=-1, stop=0)` and `limit=1`, selecting the event at the anchor's stored second; a historical window ending at zero still includes that event too.
 - `neighborhoods`: named graph neighborhoods around the entity.
@@ -44,7 +44,7 @@ see `DataLoaderSpec.requires_anchor_time`.
 
 ### `EntitySpec`
 
-*class* · `kumo.pytorch.api.EntitySpec`
+*class* · `kumo.pytorch.EntitySpec`
 
 ```python
 class EntitySpec(
@@ -70,7 +70,7 @@ lookup column.
 
 ### `Rows`
 
-*class* · `kumo.pytorch.api.Rows`
+*class* · `kumo.pytorch.Rows`
 
 ```python
 class Rows(
@@ -93,11 +93,11 @@ with the historical window ending at the sample time.
 - `time`: the window relative to the anchor; its column must be a `timestamp` or `date32`.
 - `filters`: typed comparisons on destination columns.
 - `active`: restricts to rows whose validity interval contains the prediction time, which is a different question from when they occurred.
-- `distinct`: after traversal, keep one row per destination table and primary key; fan-out through a join can otherwise repeat a row.
+- `distinct`: after traversal, keep one visit per destination row, identified by its primary key or its occurrence when keyless. Separate identical source rows remain separate; joins can revisit the same row.
 
 ### `TimeWindow`
 
-*class* · `kumo.pytorch.api.TimeWindow`
+*class* · `kumo.pytorch.TimeWindow`
 
 ```python
 class TimeWindow(column: str, start: int | None = None, stop: int | None = 0)
@@ -117,7 +117,7 @@ every column compared with an anchor time, must be a `timestamp` or
 
 ### `RowFilter`
 
-*class* · `kumo.pytorch.api.RowFilter`
+*class* · `kumo.pytorch.RowFilter`
 
 ```python
 class RowFilter(column: str, operation: FilterOperation, value: Any = None)
@@ -139,7 +139,7 @@ Whether `row` passes this filter; the row must hold the column.
 
 ### `ActiveInterval`
 
-*class* · `kumo.pytorch.api.ActiveInterval`
+*class* · `kumo.pytorch.ActiveInterval`
 
 ```python
 class ActiveInterval(start_column: str, end_column: str)
@@ -153,7 +153,7 @@ is absent or strictly after it. Both columns must be `timestamp` or
 
 ### `Field`
 
-*class* · `kumo.pytorch.api.Field`
+*class* · `kumo.pytorch.Field`
 
 ```python
 class Field(
@@ -180,7 +180,7 @@ see the limitations page.
 
 ### `Constant`
 
-*class* · `kumo.pytorch.api.Constant`
+*class* · `kumo.pytorch.Constant`
 
 ```python
 class Constant(value: Scalar | None, dtype: DType)
@@ -193,7 +193,7 @@ against `dtype`, never converted.
 
 ### `Derived`
 
-*class* · `kumo.pytorch.api.Derived`
+*class* · `kumo.pytorch.Derived`
 
 ```python
 class Derived(
@@ -224,7 +224,7 @@ rounding and overflow, including infinity.
 
 ### `CalendarPart`
 
-*class* · `kumo.pytorch.api.CalendarPart`
+*class* · `kumo.pytorch.CalendarPart`
 
 ```python
 class CalendarPart(
@@ -240,7 +240,7 @@ result is `int64`. `date32` inputs accept date components only.
 
 ### `MapValues`
 
-*class* · `kumo.pytorch.api.MapValues`
+*class* · `kumo.pytorch.MapValues`
 
 ```python
 class MapValues(
@@ -264,7 +264,7 @@ than selecting a group or the fallback.
 
 ### `EventTimeDelta`
 
-*class* · `kumo.pytorch.api.EventTimeDelta`
+*class* · `kumo.pytorch.EventTimeDelta`
 
 ```python
 class EventTimeDelta(
@@ -291,7 +291,7 @@ Seconds in one `unit`.
 
 ### `Aggregate`
 
-*class* · `kumo.pytorch.api.Aggregate`
+*class* · `kumo.pytorch.Aggregate`
 
 ```python
 class Aggregate(
@@ -335,7 +335,7 @@ negative zero differ. DiskGraph refuses reductions over bytes and decimals.
 
 ### `GroupBy`
 
-*class* · `kumo.pytorch.api.GroupBy`
+*class* · `kumo.pytorch.GroupBy`
 
 ```python
 class GroupBy(
@@ -359,7 +359,7 @@ counts without adding a model-specific feature class.
 
 ### `Reduce`
 
-*class* · `kumo.pytorch.api.Reduce`
+*class* · `kumo.pytorch.Reduce`
 
 ```python
 class Reduce(
@@ -382,7 +382,7 @@ Takes the same operations, result types and missing-value rules as
 
 ### `Compare`
 
-*class* · `kumo.pytorch.api.Compare`
+*class* · `kumo.pytorch.Compare`
 
 ```python
 class Compare(
@@ -400,7 +400,7 @@ The result is a typed boolean; a missing aggregate stays missing.
 
 ### `DatedEntityValue`
 
-*class* · `kumo.pytorch.api.DatedEntityValue`
+*class* · `kumo.pytorch.DatedEntityValue`
 
 ```python
 class DatedEntityValue(
@@ -424,7 +424,7 @@ The DiskGraph engine doesn't support this yet; see the limitations page.
 
 ### `EventSpec`
 
-*class* · `kumo.pytorch.api.EventSpec`
+*class* · `kumo.pytorch.EventSpec`
 
 ```python
 class EventSpec(
@@ -450,7 +450,7 @@ emitted only when declared as fields.
 
 ### `CandidateSetSpec`
 
-*class* · `kumo.pytorch.api.CandidateSetSpec`
+*class* · `kumo.pytorch.CandidateSetSpec`
 
 ```python
 class CandidateSetSpec(
@@ -481,7 +481,7 @@ Use normal sample construction for each caller-supplied candidate.
 
 ### `NeighborhoodSpec`
 
-*class* · `kumo.pytorch.api.NeighborhoodSpec`
+*class* · `kumo.pytorch.NeighborhoodSpec`
 
 ```python
 class NeighborhoodSpec(layers: tuple[GraphLayer, ...])
@@ -489,13 +489,17 @@ class NeighborhoodSpec(layers: tuple[GraphLayer, ...])
 
 Rows belonging to one sampled neighborhood around the entity.
 
-Layers expand in order from the entity. A row or edge reached more than once
-appears once per sample. Node attributes are chosen in `BatchSpec` through
+Layers expand in order from the entity. Relations topology emits one node
+per sample/row and deduplicates edge pairs in model and inspectable output.
+Columnar relations output can retain repeated pairs unless
+`deduplicate_edges=True`. `Graph(topology="sampled")` retains native
+directed edge occurrences, discovery order and hop counts.
+Node attributes are chosen in `BatchSpec` through
 a `Graph` representation, not here.
 
 ### `GraphLayer`
 
-*class* · `kumo.pytorch.api.GraphLayer`
+*class* · `kumo.pytorch.GraphLayer`
 
 ```python
 class GraphLayer(samples: tuple[GraphSample, ...])
@@ -505,36 +509,35 @@ Relationship traversals performed from one neighborhood frontier.
 
 ### `GraphSample`
 
-*class* · `kumo.pytorch.api.GraphSample`
+*class* · `kumo.pytorch.GraphSample`
 
 ```python
 class GraphSample(
     relation: str,
     fanout: int,
     direction: Literal['forward', 'reverse'] = 'forward',
-    strategy: Literal['recent', 'uniform'] = 'recent',
+    strategy: Literal['recent', 'uniform'] | None = None,
     time_column: str | None = None,
-    temporal: Literal['inherit', 'static'] = 'inherit',
 )
 ```
 
 One bounded relationship traversal used to select neighboring rows.
 
-Emitted edges keep the relation's left-to-right orientation whatever the
-traversal direction, self-relations included.
+Relations-topology edges keep the declared left-to-right orientation whatever
+the traversal direction, self-relations included. Sampled topology retains
+the native traversal direction instead.
 
 **Parameters**
 
 - `fanout`: maximum neighbors kept per frontier row.
 - `direction`: which way to follow the relation; `"forward"` is left table to right as written in `RelationSpec`.
 - `relation`: the declared relation followed.
-- `strategy`: how to choose when more neighbors exist than `fanout`: `"recent"` (the default) keeps the most recent and needs a clock, even when `temporal="static"`; `"uniform"` draws evenly among the candidates. Which tied neighbors at the fanout limit are kept is unspecified (G-GRAPH-001). The DiskGraph engine supports `"recent"` only.
+- `strategy`: `None` selects `"recent"` when the destination table declares a clock, otherwise `"uniform"`. Recent keeps the newest rows at or before the anchor and requires a declared clock. Uniform samples without replacement, ignoring the real-time anchor even on timed tables. Which equally recent neighbors are kept is unspecified (G-GRAPH-001).
 - `time_column`: overrides the destination table's declared clock.
-- `temporal`: `"inherit"` filters by the resolved clock; `"static"` states that this traversal is deliberately unfiltered.
 
 ### `ExternalTarget`
 
-*class* · `kumo.pytorch.api.ExternalTarget`
+*class* · `kumo.pytorch.ExternalTarget`
 
 ```python
 class ExternalTarget(dtype: DType)
@@ -548,7 +551,7 @@ external label alone does not make a contract temporal.
 
 ### `RowTarget`
 
-*class* · `kumo.pytorch.api.RowTarget`
+*class* · `kumo.pytorch.RowTarget`
 
 ```python
 class RowTarget(
@@ -568,7 +571,7 @@ Select one future row and expose configured fields as one target event.
 
 ### `SampleRequest`
 
-*class* · `kumo.pytorch.api.SampleRequest`
+*class* · `kumo.pytorch.SampleRequest`
 
 ```python
 class SampleRequest(
@@ -596,7 +599,7 @@ One requested entity/time pair and any already-derived target values.
 
 ### `CandidateRequest`
 
-*class* · `kumo.pytorch.api.CandidateRequest`
+*class* · `kumo.pytorch.CandidateRequest`
 
 ```python
 class CandidateRequest(entity_id: int, targets: tuple[TargetValue, ...] = ())
@@ -611,7 +614,7 @@ One caller-chosen candidate and any label already known for it.
 
 ### `TargetValue`
 
-*class* · `kumo.pytorch.api.TargetValue`
+*class* · `kumo.pytorch.TargetValue`
 
 ```python
 class TargetValue(name: str, value: Any)
@@ -626,7 +629,7 @@ A target carried beside a sample and never inserted into its inputs.
 
 ### `BuiltSample`
 
-*class* · `kumo.pytorch.api.BuiltSample`
+*class* · `kumo.pytorch.BuiltSample`
 
 ```python
 class BuiltSample(

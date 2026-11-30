@@ -6,7 +6,7 @@
 
 [API reference index](README.md)
 
-Also re-exported from `kumo.pytorch.api`: [`NON_TEMPORAL`](schema.md#non_temporal), [`Batching`](batches.md#batching).
+Also re-exported from `kumo.pytorch`: [`NON_TEMPORAL`](schema.md#non_temporal), [`Batching`](batches.md#batching).
 
 ### `Batch`
 
@@ -24,6 +24,10 @@ class Batch(
 ```
 
 Named inputs and the same shared resources as BatchSpec.
+
+The iteration order of `inputs` and `targets` is not specified and may differ
+between a built contract and one read by `Artifact.load`. Look entries up by name;
+do not depend on order, e.g. `torch.cat(list(batch.inputs.values()), -1)`.
 
 #### `Batch.lower`
 
@@ -67,7 +71,7 @@ def Count(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `CountDistinct`
 
@@ -93,7 +97,7 @@ def CountDistinct(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Events`
 
@@ -132,17 +136,16 @@ The equivalent `EventSpec`, starting from `table`.
 class Hop(
     link: Link,
     fanout: int,
-    strategy: Literal['recent', 'uniform'] = 'recent',
+    strategy: Literal['recent', 'uniform'] | None = None,
     direction: Literal['forward', 'reverse'] = 'forward',
     time: str | None = None,
-    temporal: Literal['inherit', 'static'] = 'inherit',
 )
 ```
 
 One explicitly configured graph traversal.
 
-Inherits the destination clock unless `time` overrides it or
-`temporal="static"` disables filtering; see `GraphSample`.
+Defaults to recent for a destination with a clock, otherwise uniform;
+see `GraphSample`.
 
 #### `Hop.lower`
 
@@ -230,7 +233,7 @@ def Max(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Mean`
 
@@ -256,7 +259,7 @@ def Mean(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Min`
 
@@ -282,7 +285,7 @@ def Min(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Mode`
 
@@ -308,7 +311,7 @@ def Mode(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Neighborhood`
 
@@ -375,7 +378,7 @@ def Recency(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Sample`
 
@@ -467,7 +470,7 @@ def StdPopulation(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `StdSample`
 
@@ -493,7 +496,7 @@ def StdSample(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Sum`
 
@@ -519,7 +522,7 @@ def Sum(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `Table`
 
@@ -528,7 +531,7 @@ def Sum(
 ```python
 class Table(
     name: str,
-    key: str,
+    key: str | None,
     columns: Mapping[str, DType | None] | None = None,
     *,
     time: str | NonTemporal,
@@ -543,7 +546,7 @@ undeclared column is an `AttributeError`. As with `TableSpec`, omit
 
 **Parameters**
 
-- `key`: the primary key.
+- `key`: the primary key, or `None` for a non-entity table.
 - `time`: the clock column or `NON_TEMPORAL`; required.
 
 #### `Table.lower`
@@ -578,7 +581,7 @@ def VariancePopulation(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `VarianceSample`
 
@@ -604,7 +607,7 @@ def VarianceSample(
 - `dtype`: optional checked result type; inferred when omitted.
 - `since`: exclusive window start in seconds from the anchor; open when None.
 - `until`: inclusive window end in seconds from the anchor; the destination clock is inherited.
-- `distinct`: keep one row per destination primary key.
+- `distinct`: keep one visit per destination row, using its primary key or local occurrence identity for a keyless table.
 
 ### `contract`
 

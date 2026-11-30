@@ -17,8 +17,16 @@ from typing import Any
 
 import numpy as np
 
-from kumo.pytorch.anchors import AllAnchors, AnchorTable, PositionalAnchors, SplitSelection
+from kumo.pytorch.anchors import (
+    ALL_ANCHORS,
+    AllAnchors,
+    AnchorTable,
+    PositionalAnchors,
+    SplitSelection,
+)
+from kumo.pytorch.contract.dtypes import DType, _arrow_scalar_value, _arrow_values
 from kumo.pytorch.contract.sample import SampleRequest, TargetValue
+from kumo.pytorch.dataset import _can_coerce_to_int64, _MissingParquetColumns
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 from kumo.pytorch.spec import ValidationIssue
 
@@ -34,9 +42,53 @@ def _files(path: str) -> list[str]:
 def _physical(table: AnchorTable) -> dict[str, str]:
     """Logical anchor column -> physical Parquet column (honouring `Parquet.columns` renames)."""
 
-    logical_of = dict(getattr(table.source, "columns", {}) or {})
-    physical_of = {logical: physical for physical, logical in logical_of.items()}
-    return {name: physical_of.get(name, name) for name in table.columns}
+    return table.source._bind_columns(tuple(table.columns))
+
+
+def _anchor_key_array(values: Any, dtype: DType) -> Any:
+    """Keep already-typed integer/string keys columnar; normalize other inputs."""
+    import pyarrow as pa
+
+    arrow_type = dtype.to_arrow()
+    if (dtype.integer or dtype.name == "string") and values.type == arrow_type:
+        return values
+    return pa.array(
+        [dtype.normalize(value, path="anchors.entity_id") for value in values.to_pylist()],
+        type=arrow_type,
+    )
+
+
+def _entity_id_type(physical: Any, key: DType) -> Any:
+    """The Arrow type that entity ids stored as ``physical`` are read as, for this key.
+
+    An ``int64`` key reads narrower signed integers and scale-zero decimals as
+    ``int64``, the same physical types a declared ``int64`` table column
+    accepts. Every other type is kept, and its values are checked one by one.
+    """
+
+    try:
+        coerced = _can_coerce_to_int64(DType.from_arrow(physical), key)
+    except (TypeError, ValueError):
+        return physical
+    return key.to_arrow() if coerced else physical
+
+
+def _entity_ids(values: Any, key: DType, file: str) -> Any:
+    """Read one batch of entity ids as `_entity_id_type` says, refusing values outside the key."""
+
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    target = _entity_id_type(values.type, key)
+    if target == values.type:
+        return values
+    try:
+        return pc.cast(values, target, safe=True)
+    except pa.ArrowInvalid as error:
+        raise ValueError(
+            f"anchors.entity_id in {file!r}: a {values.type} id is outside the "
+            f"{key.name} primary key's range ({error})"
+        ) from error
 
 
 def check_parquet_anchors(table: AnchorTable) -> tuple[ValidationIssue, ...]:
@@ -57,25 +109,27 @@ def check_parquet_anchors(table: AnchorTable) -> tuple[ValidationIssue, ...]:
     if "://" in table.source.path:
         return ()  # DiskGraphEngine.check_sources refuses it (DG-REMOTE-PARQUET)
     try:
-        files = _files(table.source.path)
+        _files(table.source.path)
     except (FileNotFoundError, ValueError) as error:
         return (ValidationIssue("anchors.source.path", str(error), "point at local Parquet files"),)
-    import pyarrow.parquet as pq
-
-    required = _physical(table)
-    for file in files:
-        present = set(pq.read_schema(file).names)
-        missing = sorted(
-            logical for logical, physical in required.items() if physical not in present
+    try:
+        _physical(table)
+    except _MissingParquetColumns as error:
+        return (
+            ValidationIssue(
+                "anchors.columns",
+                f"anchor Parquet file {error.path!r} lacks columns {error.columns}",
+                "write those columns or rename them through Parquet(columns=...)",
+            ),
         )
-        if missing:
-            return (
-                ValidationIssue(
-                    "anchors.columns",
-                    f"anchor Parquet file {file!r} lacks columns {missing}",
-                    "write those columns or rename them through Parquet(columns=...)",
-                ),
-            )
+    except (ValueError, OSError) as error:
+        return (
+            ValidationIssue(
+                "anchors.columns",
+                f"anchor Parquet {error}",
+                "write those columns or rename them through Parquet(columns=...)",
+            ),
+        )
     return ()
 
 
@@ -148,7 +202,9 @@ class ParquetAnchors(PositionalAnchors):
         if not selected:
             return []
         indices = pa.array(selected, type=pa.int64())
-        columns = {name: values.take(indices).to_pylist() for name, values in self._columns.items()}
+        columns = {
+            name: _arrow_values(values.take(indices)) for name, values in self._columns.items()
+        }
         table = self._table
         targets = sorted(table.targets.items())
         return [
@@ -165,8 +221,24 @@ class ParquetAnchors(PositionalAnchors):
             for index, row in enumerate(selected)
         ]
 
+    def latest_time(self, selection: SplitSelection = ALL_ANCHORS) -> Any:
+        """The latest ``as_of_time`` of the selected anchors, as `fetch` returns it."""
+        import pyarrow.compute as pc
+
+        rows = self._rows(selection)
+        if not len(rows):
+            raise ValueError("no anchors selected")
+        if self._table.as_of_time is None:
+            return 0
+        times = self._columns[self._table.as_of_time]
+        if not isinstance(selection, AllAnchors):
+            times = times.take(rows)
+        if times.null_count:
+            raise ValueError("anchor prediction times cannot be NULL")
+        return _arrow_scalar_value(pc.max(times))
+
     def _value(self, name: str, row: int) -> Any:
-        return self._columns[name][row].as_py()
+        return _arrow_scalar_value(self._columns[name][row])
 
     def _request(self, position: int) -> SampleRequest:
         row = int(position)

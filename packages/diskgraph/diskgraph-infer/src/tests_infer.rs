@@ -5,6 +5,58 @@
 use super::{map_kumo_dtype, unify_types, IngestedType};
 
 #[test]
+fn parses_local_root_paths() {
+    let root = tempfile::tempdir().unwrap();
+    for input in [
+        root.path().to_str().unwrap().to_string(),
+        url::Url::from_directory_path(root.path())
+            .unwrap()
+            .to_string(),
+    ] {
+        let crate::RootSource::Local(path) = crate::parse_root_source(&input).unwrap() else {
+            panic!("expected local source for {input}");
+        };
+        assert_eq!(path, root.path());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn preserves_windows_root_paths() {
+    for input in [
+        r"C:\data with spaces\100%raw",
+        "c:/data/input",
+        r"D:relative\input",
+        r"\\server\share\input",
+        r"\\?\C:\long\input",
+        r"\\?\UNC\server\share\input",
+    ] {
+        let crate::RootSource::Local(path) = crate::parse_root_source(input).unwrap() else {
+            panic!("expected local source for {input}");
+        };
+        assert_eq!(path, std::path::Path::new(input));
+    }
+}
+
+#[test]
+fn retains_source_url_schemes() {
+    assert!(
+        matches!(crate::parse_root_source("s3://bucket/input").unwrap(),
+        crate::RootSource::S3 { bucket, prefix } if bucket == "bucket" && prefix == "input")
+    );
+    assert!(
+        matches!(crate::parse_root_source("gs://bucket/input").unwrap(),
+        crate::RootSource::Gcs { bucket, prefix } if bucket == "bucket" && prefix == "input")
+    );
+    assert!(
+        matches!(crate::parse_root_source("az://account/container/input").unwrap(),
+        crate::RootSource::Adls { account, container, prefix }
+            if account == "account" && container == "container" && prefix == "input")
+    );
+    assert!(crate::parse_root_source("https://example.com/input").is_err());
+}
+
+#[test]
 fn test_map_kumo_dtype() {
     assert_eq!(map_kumo_dtype("int"), Ok(IngestedType::Int64));
     assert_eq!(map_kumo_dtype("float"), Ok(IngestedType::Float32));
@@ -46,6 +98,7 @@ fn table(name: &str, cols: &[(&str, IngestedType)]) -> TableSpec {
         columns: cols
             .iter()
             .map(|(n, t)| ColumnSpec {
+                source_name: None,
                 name: n.to_string(),
                 ingested_dtype: t.clone(),
                 source_dtype: None,
@@ -125,6 +178,7 @@ fn infer_pk_prefers_customer_id_over_postal_code() {
         name: "kaggle_hm_customers".to_string(),
         columns: vec![
             ColumnSpec {
+                source_name: None,
                 name: "customer_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -137,6 +191,7 @@ fn infer_pk_prefers_customer_id_over_postal_code() {
                 multicategorical_delimiter: None,
             },
             ColumnSpec {
+                source_name: None,
                 name: "postal_code".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -468,6 +523,7 @@ fn infer_fk_relationship() {
         TableSpec {
             name: "users".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "user_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -496,6 +552,7 @@ fn infer_fk_relationship() {
         TableSpec {
             name: "orders".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "user_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -536,6 +593,7 @@ fn infer_fk_skips_incompatible() {
         TableSpec {
             name: "devices".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "device_id".to_string(),
                 ingested_dtype: IngestedType::Uuid,
                 source_dtype: None,
@@ -564,6 +622,7 @@ fn infer_fk_skips_incompatible() {
         TableSpec {
             name: "sessions".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "device_id".to_string(),
                 ingested_dtype: IngestedType::Bytes,
                 source_dtype: None,
@@ -621,6 +680,7 @@ fn infer_fk_prefers_best_token_match() {
         TableSpec {
             name: "d_items".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -649,6 +709,7 @@ fn infer_fk_prefers_best_token_match() {
         TableSpec {
             name: "d_lab".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -677,6 +738,7 @@ fn infer_fk_prefers_best_token_match() {
         TableSpec {
             name: "labevents".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -717,6 +779,7 @@ fn infer_fk_self_reference_suffix() {
         name: "poe".to_string(),
         columns: vec![
             ColumnSpec {
+                source_name: None,
                 name: "poe_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -729,6 +792,7 @@ fn infer_fk_self_reference_suffix() {
                 multicategorical_delimiter: None,
             },
             ColumnSpec {
+                source_name: None,
                 name: "discontinue_of_poe_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -825,6 +889,7 @@ fn infer_fk_base_match_allows_code() {
         TableSpec {
             name: "d_hcpcs".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "code".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -853,6 +918,7 @@ fn infer_fk_base_match_allows_code() {
         TableSpec {
             name: "hcpcs".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "hcpcs_cd".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -893,6 +959,7 @@ fn infer_fk_avoids_generic_code_match() {
         TableSpec {
             name: "d_hcpcs".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "code".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -921,6 +988,7 @@ fn infer_fk_avoids_generic_code_match() {
         TableSpec {
             name: "d_icd_diag".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "icd_code".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -974,6 +1042,7 @@ fn infer_fk_prefers_shorter_table_on_tie() {
         TableSpec {
             name: "poe".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "poe_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -1002,6 +1071,7 @@ fn infer_fk_prefers_shorter_table_on_tie() {
         TableSpec {
             name: "poe_detail".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "poe_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -1030,6 +1100,7 @@ fn infer_fk_prefers_shorter_table_on_tie() {
         TableSpec {
             name: "emar".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "poe_id".to_string(),
                 ingested_dtype: IngestedType::String,
                 source_dtype: None,
@@ -1069,6 +1140,7 @@ fn infer_fk_exact_pk_name_match() {
         TableSpec {
             name: "admits".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "hadm_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1097,6 +1169,7 @@ fn infer_fk_exact_pk_name_match() {
         TableSpec {
             name: "services".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "hadm_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1136,6 +1209,7 @@ fn infer_fk_itemid_prefers_lab_table() {
         TableSpec {
             name: "d_items".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1164,6 +1238,7 @@ fn infer_fk_itemid_prefers_lab_table() {
         TableSpec {
             name: "d_lab".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1192,6 +1267,7 @@ fn infer_fk_itemid_prefers_lab_table() {
         TableSpec {
             name: "labevents".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "itemid".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1231,6 +1307,7 @@ fn infer_pk_pk_relationship_when_table_names_overlap() {
         TableSpec {
             name: "user".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "user_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1259,6 +1336,7 @@ fn infer_pk_pk_relationship_when_table_names_overlap() {
         TableSpec {
             name: "user_profile".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "user_id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1299,6 +1377,7 @@ fn infer_pk_pk_skips_generic_id() {
         TableSpec {
             name: "alpha".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1327,6 +1406,7 @@ fn infer_pk_pk_skips_generic_id() {
         TableSpec {
             name: "beta".to_string(),
             columns: vec![ColumnSpec {
+                source_name: None,
                 name: "id".to_string(),
                 ingested_dtype: IngestedType::Int64,
                 source_dtype: None,
@@ -1657,6 +1737,7 @@ fn infer_create_time_prefers_in_over_out() {
 #[test]
 fn compatible_numeric_to_var_string() {
     let a = ColumnSpec {
+        source_name: None,
         name: "user_id".to_string(),
         ingested_dtype: IngestedType::Int64,
         source_dtype: None,
@@ -1669,6 +1750,7 @@ fn compatible_numeric_to_var_string() {
         multicategorical_delimiter: None,
     };
     let b = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         ingested_dtype: IngestedType::String,
         source_dtype: None,
@@ -1686,6 +1768,7 @@ fn compatible_numeric_to_var_string() {
 #[test]
 fn incompatible_uuid_and_bytes() {
     let a = ColumnSpec {
+        source_name: None,
         name: "device_id".to_string(),
         ingested_dtype: IngestedType::Uuid,
         source_dtype: None,
@@ -1698,6 +1781,7 @@ fn incompatible_uuid_and_bytes() {
         multicategorical_delimiter: None,
     };
     let b = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         ingested_dtype: IngestedType::Bytes,
         source_dtype: None,
@@ -1715,6 +1799,7 @@ fn incompatible_uuid_and_bytes() {
 #[test]
 fn compatible_uuid() {
     let a = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         ingested_dtype: IngestedType::Uuid,
         source_dtype: None,
@@ -1727,6 +1812,7 @@ fn compatible_uuid() {
         multicategorical_delimiter: None,
     };
     let b = ColumnSpec {
+        source_name: None,
         name: "id".to_string(),
         ingested_dtype: IngestedType::Uuid,
         source_dtype: None,

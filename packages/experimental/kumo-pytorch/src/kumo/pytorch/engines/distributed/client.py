@@ -19,6 +19,7 @@ import pyarrow.flight as flight
 from kumo.pytorch.anchors import AnchorTable, SplitSelection
 from kumo.pytorch.artifact import FittedState
 from kumo.pytorch.assembly import _fingerprint, fit_plan
+from kumo.pytorch.column_stats import LATEST_ANCHOR
 from kumo.pytorch.contract.batch import Batch
 from kumo.pytorch.contract.sample import BuiltSample, SampleRequest, SampleSpec
 from kumo.pytorch.data.model import ModelSourceBatch
@@ -308,6 +309,7 @@ class DistributedSource:
         fitted: FittedState | None,
         inference: bool,
         plan_inference: bool,
+        encoder_cutoff: object = LATEST_ANCHOR,
     ) -> Task:
         if self._closed:
             raise ValueError("this plan is closed")
@@ -323,6 +325,7 @@ class DistributedSource:
                 fit_split=split,
                 fitted=state,
                 inference=inference,
+                encoder_cutoff=wire.LATEST if encoder_cutoff is LATEST_ANCHOR else encoder_cutoff,
             )
             assert isinstance(info, HostedTaskInfo)
             return info
@@ -423,7 +426,6 @@ def _rebuild_task(
         contract=contract,
         input_state=state._input_state,
         target_encoders=state._target_encoders if state.has_targets else {},
-        length_summary=state._lengths,
         inference=info.inference,
     )
     return Task(

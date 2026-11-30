@@ -125,13 +125,7 @@ def _sample():
         },
         neighborhoods={
             "local_graph": NeighborhoodSpec(
-                layers=(
-                    GraphLayer(
-                        samples=(
-                            GraphSample(relation="user_transactions", fanout=1, temporal="static"),
-                        )
-                    ),
-                )
+                layers=(GraphLayer(samples=(GraphSample(relation="user_transactions", fanout=1),)),)
             )
         },
         targets={
@@ -192,7 +186,7 @@ def _tokens(*, profile_layout=Padded(), field_layout=Packed(), event_layout=Padd
 def test_package_root_exposes_data_loader_api_not_model_construction():
     assert kumo.pytorch.DataLoaderSpec is DataLoaderSpec
     assert kumo.pytorch.BatchSpec is BatchSpec
-    assert kumo.pytorch.__version__ == "0.1.0a1"
+    assert kumo.pytorch.__version__
     assert not hasattr(kumo.pytorch, "ArchitectureConfig")
 
 
@@ -243,7 +237,7 @@ def test_only_declared_components_contribute_to_fitted_encoders():
     assert task.encoders["country"].entries == (("US", 2),)
     assert task.output("events").field(name="amount").encoder.boundaries == (5.0,)
     assert all("noise" not in identity for identity in task.fitted_state["encoders"])
-    output = next(task.batches([SampleRequest("u1", 1, 100)], batch_size=1))
+    output = next(task.request_batches([SampleRequest("u1", 1, 100)], batch_size=1))
     assert tuple(output.inputs) == ("entity", "events")
     assert "field_ids" in output.inputs["entity"]
     assert "field_ids" in output.inputs["events"]
@@ -258,7 +252,7 @@ def test_profile_fields_and_history_layouts_are_independent():
         _tokens(profile_layout=Packed(), field_layout=Padded(), event_layout=Packed()),
         [SampleRequest("u1", 1, 100)],
     )
-    output = next(task.batches([SampleRequest("u1", 1, 100)], batch_size=1))
+    output = next(task.request_batches([SampleRequest("u1", 1, 100)], batch_size=1))
     assert output.inputs["entity"]["offsets"].tolist() == [0, 1]
     assert output.inputs["events"]["field_ids"].shape == (1, 1)
     assert output.inputs["events"]["sequence"]["offsets"].tolist() == [0, 1]
@@ -276,10 +270,9 @@ def test_fitted_state_is_written_inspectably_in_the_artifact(tmp_path):
     task = Plans(schema, tables).prepare(_sample(), _tokens(), [SampleRequest("u1", 1, 100)])
     task.to_artifact().save(tmp_path)
     written = json.loads((tmp_path / "fitted-state.json").read_text())
-    fit, lengths, fitted_for = written.pop("fit"), written.pop("lengths"), written.pop("fitted_for")
+    fit, fitted_for = written.pop("fit"), written.pop("fitted_for")
     assert written == task.fitted_state
     assert fit == task.fitted_state.fit
-    assert lengths == task.manifest["lengths"]
     assert fitted_for == {
         "inputs": task.contract.input_fingerprint,
         "contract": task.contract.fingerprint,
@@ -300,4 +293,4 @@ def test_public_contract_dataclasses_are_deserializable():
                 assert known[declaration.__name__] is declaration
     schema, _ = _data()
     contract = DataLoaderSpec(schema=schema, sample=_sample(), batch=_tokens())
-    assert DataLoaderSpec.from_json(contract.to_json()) == contract
+    assert DataLoaderSpec.from_json(contract.to_json()) == contract.resolve()

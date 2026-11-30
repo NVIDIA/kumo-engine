@@ -13,8 +13,13 @@ through a run.
 
 from __future__ import annotations
 
+import datetime as dt
+import logging
+import time
+import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any, overload
 
 from kumo.pytorch.anchors import (
@@ -28,25 +33,84 @@ from kumo.pytorch.anchors import (
     split_selection,
 )
 from kumo.pytorch.artifact import FitRecord, FittedState
-from kumo.pytorch.assembly import PreviewResult, _fingerprint, _InputState, fit_plan
-from kumo.pytorch.contract.sample import SampleRequest
-from kumo.pytorch.dataset import Dataset, TableSource
-from kumo.pytorch.engine import AnchorTask, Engine, SampleSource, TaskHost
+from kumo.pytorch.assembly import (
+    PreviewResult,
+    _chunks,
+    _fingerprint,
+    _InputState,
+    _Mapped,
+    fit_plan,
+)
+from kumo.pytorch.column_stats import (
+    LATEST_ANCHOR,
+    _LatestAnchor,
+    cutoff_nanos,
+    fit_from_stats,
+    table_column_encoders,
+    token_length_columns,
+)
+from kumo.pytorch.contract.batch.encodings import Text
+from kumo.pytorch.contract.sample import Aggregate, Compare, SampleRequest
+from kumo.pytorch.dataset import Dataset, Parquet, TableSource
+from kumo.pytorch.encoding import FittedEncoder
+from kumo.pytorch.engine import (
+    AnchorTask,
+    ArtifactIdentitySource,
+    Engine,
+    ExistingIndexEngine,
+    SampleSource,
+    TaskHost,
+)
 from kumo.pytorch.spec import (
     DataLoaderSpec,
     ValidationError,
     ValidationIssue,
+    _entity_key_issues,
     sample_without_targets,
 )
 from kumo.pytorch.task import Task
 
 __all__ = ["Plan", "check", "prepare", "preview"]
 
+logger = logging.getLogger(__name__)
 
+
+@overload
 def check(
     contract: DataLoaderSpec,
     dataset: Dataset,
     engine: Engine,
+    *,
+    anchors: AnchorTable | None = None,
+    inference: bool = False,
+) -> tuple[ValidationIssue, ...]: ...
+
+
+@overload
+def check(
+    contract: DataLoaderSpec,
+    dataset: None,
+    engine: Engine,
+    *,
+    anchors: AnchorTable | None = None,
+    inference: bool = False,
+) -> tuple[ValidationIssue, ...]: ...
+
+
+@overload
+def check(
+    contract: DataLoaderSpec,
+    *,
+    engine: Engine,
+    anchors: AnchorTable | None = None,
+    inference: bool = False,
+) -> tuple[ValidationIssue, ...]: ...
+
+
+def check(
+    contract: DataLoaderSpec,
+    dataset: Dataset | None = None,
+    engine: Engine | None = None,
     *,
     anchors: AnchorTable | None = None,
     inference: bool = False,
@@ -67,17 +131,25 @@ def check(
 
 def _check(
     contract: DataLoaderSpec,
-    dataset: Dataset,
+    dataset: Dataset | None,
     engine: Engine,
     *,
     anchors: AnchorTable | None = None,
     inference: bool = False,
 ) -> tuple[DataLoaderSpec, tuple[ValidationIssue, ...]]:
+    if engine is None:
+        raise TypeError("engine is required")
+    entity_issues = _entity_key_issues(contract)
+    if entity_issues:
+        return contract, entity_issues
     issues: list[ValidationIssue] = []
     issues.extend(_binding_issues(contract, dataset, engine))
     try:
         # Keep reporting declaration issues for a bad binding when types are
         # already known, but never read metadata through a missing binding.
+        if dataset is None and not issues:
+            assert isinstance(engine, ExistingIndexEngine)
+            contract = replace(contract, schema=engine._resolve_index_schema(contract.schema))
         contract = contract.resolve(dataset=None if issues else dataset)
     except (ValueError, KeyError, OSError) as error:
         if not issues:
@@ -127,6 +199,7 @@ class Plan:
 
     Owns the opened binding: close it with ``plan.close()`` or use the plan as a
     context manager. Tasks read through it and are usable while it is open.
+    Closing the plan also closes its live tasks before releasing the binding.
 
     ``inference`` is true for a plan prepared with ``prepare(..., inference=True)``:
     its targets were not checked against the engine, so it only materializes
@@ -136,7 +209,7 @@ class Plan:
     def __init__(
         self,
         contract: DataLoaderSpec,
-        dataset: Dataset,
+        dataset: Dataset | None,
         engine: Engine,
         source: SampleSource,
         *,
@@ -147,7 +220,12 @@ class Plan:
         self.engine = engine
         self.inference = inference
         self._source: SampleSource | None = source
-        self._dataset_fingerprint = _fingerprint(dataset)
+        self._tasks: weakref.WeakSet[Task] = weakref.WeakSet()
+        self._dataset_fingerprint = (
+            source.artifact_identity
+            if isinstance(source, ArtifactIdentitySource) and source.artifact_identity
+            else _fingerprint(dataset)
+        )
 
     def materialize(
         self,
@@ -156,14 +234,17 @@ class Plan:
         fit_split: str | Collection[str | None] | AllAnchors | None = None,
         fitted: FittedState | None = None,
         inference: bool | None = None,
+        encoder_cutoff: str | int | dt.datetime | dt.date | None = LATEST_ANCHOR,
+        values: Any = None,
     ) -> Task:
         """Bind anchors, fit what is still unfitted, and return the task.
 
-        ``anchors`` is an `AnchorTable` when the anchors exist as data, or
-        `SampleRequest` values built in code.
+        Bind an `AnchorTable` to iterate its rows with `Task.batches`.
+        A sequence of `SampleRequest` values can supply fitting examples.
+        To batch Python requests, pass them explicitly to `Task.request_batches`.
 
         ``fit_split`` says which anchors fitting may read, and is never implied
-        when the anchors carry splits — so held-out or unassigned rows cannot
+        when the anchors carry splits — so held-out or unassigned anchors cannot
         reach fitted state without an explicit choice:
 
         - anchors that declare splits require it: a split name, a set of names
@@ -180,6 +261,12 @@ class Plan:
         otherwise. It never fits, so it requires ``fitted`` state: the complete
         state, or ``state.inputs`` alone, since inference reads no target state.
         It defaults to the plan's mode; an inference plan refuses ``inference=False``.
+
+        Encoders over stored table columns fit on every table row created at or
+        before ``encoder_cutoff``, whatever ``fit_split`` selects: by default the
+        latest anchor time ``fit_split`` selects; ``None`` reads every row. The
+        cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
+        seconds, a date or a datetime.
 
         Reused state applies unchanged: nothing refits, grows or renumbers.
         Complete state requires an equal `DataLoaderSpec.fingerprint`;
@@ -202,18 +289,21 @@ class Plan:
             )
         if inference and fit_split is not None:
             raise ValueError("fit_split has nothing to fit in inference")
+        cutoff = encoder_cutoff if encoder_cutoff is LATEST_ANCHOR else cutoff_nanos(encoder_cutoff)
         source = self._require_open()
-        if isinstance(anchors, AnchorTable):
-            issues = check(
-                self.contract,
-                self.dataset,
-                self.engine,
-                anchors=anchors,
-                inference=self.inference,
-            )
-            if issues:
-                raise ValidationError(issues)
         if isinstance(source, TaskHost):
+            if isinstance(anchors, AnchorTable):
+                issues = check(
+                    self.contract,
+                    self.dataset,
+                    self.engine,
+                    anchors=anchors,
+                    inference=self.inference,
+                )
+                if issues:
+                    raise ValidationError(issues)
+            if values is not None:
+                raise ValueError("values= is not available on a hosted plan")
             return source.host_materialize(
                 self.contract,
                 anchors,
@@ -221,11 +311,90 @@ class Plan:
                 fitted=fitted,
                 inference=inference,
                 plan_inference=self.inference,
+                encoder_cutoff=encoder_cutoff,
             )
+        logical_anchors = anchors  # Scalar materialization uses a temporary Parquet path.
+        directory = None
+        if (
+            values is None
+            and isinstance(anchors, AnchorTable)
+            and isinstance(anchors.source, Parquet)
+        ):
+            import pyarrow.parquet as pq
+
+            from kumo.pytorch.aggregate_materialization import _META, MaterializedValues
+            from kumo.pytorch.materialization import _local_parquet_files
+
+            files = _local_parquet_files(anchors.source.path)
+            if _META in (pq.read_schema(files[0]).metadata or {}):
+                values = MaterializedValues.open(anchors.source.path)
+        if (
+            values is None
+            and isinstance(anchors, AnchorTable)
+            and isinstance(anchors.source, Parquet)
+            and hasattr(source, "materialize_scalar_batches")
+            and (
+                self.contract.sample.entity_values
+                or not inference
+                and any(
+                    isinstance(target, (Aggregate, Compare))
+                    for target in self.contract.sample.targets.values()
+                )
+            )
+        ):
+            from pathlib import Path
+
+            from kumo.pytorch.aggregate_materialization import materialize_values
+
+            directory = source.new_task_directory()
+            try:
+                values = materialize_values(
+                    self,
+                    anchors,
+                    Path(directory.name) / "values",
+                    inference=inference,
+                    stats_split=self._fit_selection(
+                        split_selection(fit_split), anchors.split is not None
+                    )
+                    if not inference
+                    and (fitted is None or not fitted.has_targets and self.contract.batch.targets)
+                    else None,
+                )
+                anchors = values.anchors
+            except BaseException:
+                directory.cleanup()
+                raise
+        if values is not None:
+            source = values._bind(self.contract, source, anchors, self._dataset_fingerprint)
+        if isinstance(anchors, AnchorTable):
+            issues = check(
+                self.contract,
+                self.dataset,
+                self.engine,
+                anchors=anchors if values is None else None,
+                inference=self.inference,
+            )
+            if issues:
+                raise ValidationError(issues)
         if isinstance(anchors, AnchorTable):
             declares_splits = anchors.split is not None
-            task_anchors: AnchorTask = self.engine.materialize_anchors(anchors)
-            anchors_fingerprint = _fingerprint(anchors)
+            materializer = getattr(source, "materialize_anchors", None)
+            if materializer is not None:
+                task_anchors: AnchorTask = (
+                    materializer(anchors, self.contract.sample, directory=directory)
+                    if directory is not None
+                    else materializer(anchors, self.contract.sample)
+                )
+            elif values is None:
+                task_anchors = self.engine.materialize_anchors(anchors)
+            else:
+                from kumo.pytorch.engines.parquet_anchors import ParquetAnchors
+
+                task_anchors = ParquetAnchors(anchors)
+            snapshot = getattr(task_anchors, "snapshot_digest", None)
+            anchors_fingerprint = _fingerprint(
+                (logical_anchors, snapshot) if snapshot is not None else logical_anchors
+            )
         else:
             requests = tuple(anchors)
             declares_splits = any(request.split is not None for request in requests)
@@ -238,20 +407,36 @@ class Plan:
             input_only = inference and fitted is not None and not fitted.has_targets
             if input_only:
                 target_encoders = {}
-            fitting: Sequence[SampleRequest] = ()
+            fitting: Sequence[SampleRequest] | _Mapped = ()
             record: FitRecord | None = None
             if input_state is None or target_encoders is None:
                 chosen = self._fit_selection(selection, declares_splits)
-                fitting = task_anchors.fetch(chosen, range(task_anchors.count(chosen)))
+                fitting = _Mapped(
+                    partial(task_anchors.fetch, chosen), range(task_anchors.count(chosen))
+                )
                 record = {
                     "contract": self.contract.fingerprint,
                     "dataset": self._dataset_fingerprint,
                     "anchors": anchors_fingerprint,
                     "fit_split": describe_selection(chosen),
                 }
+            pinned, statistics = (
+                ({}, {})
+                if input_state is not None and target_encoders is not None
+                else self._pinned_from_stats(
+                    source,
+                    fitting,
+                    cutoff,
+                    exclude=() if input_state is None else input_state.encoders,
+                    chosen=chosen,
+                    anchors=task_anchors,
+                )
+            )
             reused = {} if fitted is None else fitted.fit
             fit = {
-                "inputs": record if input_state is None else reused.get("inputs"),
+                "inputs": ({**record, "statistics": statistics} if statistics else record)
+                if input_state is None
+                else reused.get("inputs"),
                 "targets": record if target_encoders is None else reused.get("targets"),
             }
             assembler = fit_plan(
@@ -264,13 +449,41 @@ class Plan:
                 contract=self.contract,
                 input_state=input_state,
                 target_encoders=target_encoders,
-                length_summary=None if fitted is None else fitted._lengths,
                 inference=inference,
+                pinned=pinned,
             )
+            token_lengths = getattr(source, "token_lengths", None)
+            if token_lengths is not None and self.contract.batch.batching.length_input is not None:
+                previous = (fit.get("inputs") or {}).get("statistics") or {}
+                length_cutoff = statistics.get("cutoff", previous.get("cutoff"))
+                lengths = {}
+                columns = token_length_columns(self.contract, assembler)
+                for table, (constant, per_node, required) in columns.items():
+                    file = (
+                        token_lengths(table, per_node, required, length_cutoff)
+                        if per_node or required
+                        else None
+                    )
+                    lengths[table] = {"constant": constant, "file": file}
+                if lengths:
+                    fit["inputs"] = {
+                        **(fit.get("inputs") or {}),
+                        "statistics": {
+                            "cutoff": None,
+                            **previous,
+                            **statistics,
+                            "token_lengths": lengths,
+                        },
+                    }
+            bind_lengths = getattr(task_anchors, "bind_token_lengths", None)
+            if bind_lengths is not None:
+                bind_lengths(
+                    assembler, self.contract, (fit.get("inputs") or {}).get("statistics") or {}
+                )
         except BaseException:
             task_anchors.close()
             raise
-        return Task(
+        task = Task(
             contract=self.contract,
             assembler=assembler,
             anchors=task_anchors,
@@ -278,6 +491,99 @@ class Plan:
             anchors_fingerprint=anchors_fingerprint,
             fit=fit,
             has_targets=not input_only,
+        )
+        self._tasks.add(task)
+        return task
+
+    def _pinned_from_stats(
+        self,
+        source: SampleSource,
+        fitting: Sequence[SampleRequest] | _Mapped,
+        cutoff: int | None | _LatestAnchor,
+        *,
+        exclude=(),
+        chosen=None,
+        anchors: AnchorTask,
+    ) -> tuple[dict[str, FittedEncoder], dict[str, Any]]:
+        column_stats = getattr(source, "column_stats", None)
+        column_text = getattr(source, "column_text", None)
+        materialized = getattr(source, "_materialized_values", None)
+        candidates = (
+            materialized.encoder_columns(self.contract)
+            if materialized is not None and materialized.feature_stats
+            else table_column_encoders(self.contract)
+        )
+        if materialized is not None and materialized.feature_stats:
+            expected = describe_selection(chosen)
+            if materialized.feature_stats["fit_split"] != expected:
+                raise ValueError("materialized statistics belong to a different fit split")
+        encoders = {
+            identity: encoder
+            for identity, encoder in candidates.items()
+            if identity not in exclude
+            if (column_text if isinstance(encoder.config, Text) else column_stats) is not None
+        }
+        if not encoders or not fitting:
+            return {}, {}
+        latest = None
+        if self.contract.requires_anchor_time:
+            # Anchor tasks that record their latest time spare building every fitting request.
+            latest_time = getattr(anchors, "latest_time", None)
+            latest = cutoff_nanos(
+                latest_time(chosen)
+                if latest_time is not None
+                else max(request.as_of_time for chunk in _chunks(fitting) for request in chunk)
+            )
+        if cutoff is LATEST_ANCHOR:
+            cutoff = latest
+        elif latest is not None and (cutoff is None or cutoff > latest):
+            logger.warning(
+                "encoder_cutoff %s is after the latest fitting anchor %s: encoders learn "
+                "from rows the training anchors cannot see",
+                "None (every row)" if cutoff is None else _iso(cutoff),
+                _iso(latest),
+            )
+        started = time.perf_counter()
+        requests = [item for encoder in encoders.values() for item in encoder.requests]
+        stats = column_stats(requests, cutoff) if requests else None
+        pinned, files = {}, list(stats.files) if stats else []
+        for identity, encoder in encoders.items():
+            if isinstance(encoder.config, Text):
+                tokenizer, path = column_text(encoder, cutoff)
+                pinned[identity] = FittedEncoder(
+                    identity=identity,
+                    config=encoder.config,
+                    dtype=encoder.dtype,
+                    tokenizer_json=tokenizer,
+                )
+                files.extend([path] if path else [])
+            elif stats is not None and all(item in stats.columns for item in encoder.requests):
+                pinned[identity] = fit_from_stats(identity, encoder, stats)
+        logger.info(
+            "pinned %d encoders from DiskGraph column statistics (cutoff %s) in %.2fs",
+            len(pinned),
+            "none" if cutoff is None else _iso(cutoff),
+            time.perf_counter() - started,
+        )
+        return pinned, {"cutoff": cutoff, "col_stats": files}
+
+    def _materialize_values(
+        self, anchors: AnchorTable, destination, *, batch_size: int = 1024, stats_split=None
+    ):
+        """Compute scalar features/targets once, separately from binding/fitting.
+
+        The output is bounded-batch Parquet. Reuse it with
+        ``plan.materialize(values.anchors, ...)``; event histories
+        still load online, while fitting and later epochs reuse scalar values.
+
+        ``stats_split`` optionally selects training anchors for feature/label
+        statistics using the shared DiskGraph collectors. This computes fitting
+        inputs, not fitted encoders, and does not fetch event histories.
+        """
+        from kumo.pytorch.aggregate_materialization import materialize_values
+
+        return materialize_values(
+            self, anchors, destination, batch_size=batch_size, stats_split=stats_split
         )
 
     @staticmethod
@@ -303,11 +609,16 @@ class Plan:
         return self._source
 
     def close(self) -> None:
-        """Release the engine binding. Idempotent."""
+        """Close live tasks, then release the engine binding. Idempotent."""
 
         source, self._source = self._source, None
         if source is not None:
-            source.close()
+            try:
+                for task in tuple(self._tasks):
+                    task.close()
+            finally:
+                self._tasks.clear()
+                source.close()
 
     def __enter__(self) -> Plan:
         return self
@@ -350,14 +661,47 @@ def reused_state(
     return fitted._input_state, fitted._target_encoders
 
 
+@overload
 def prepare(
     contract: DataLoaderSpec,
     dataset: Dataset,
     engine: Engine,
     *,
     inference: bool = False,
+) -> Plan: ...
+
+
+@overload
+def prepare(
+    contract: DataLoaderSpec,
+    dataset: None,
+    engine: Engine,
+    *,
+    inference: bool = False,
+) -> Plan: ...
+
+
+@overload
+def prepare(
+    contract: DataLoaderSpec,
+    *,
+    engine: Engine,
+    inference: bool = False,
+) -> Plan: ...
+
+
+def prepare(
+    contract: DataLoaderSpec,
+    dataset: Dataset | None = None,
+    engine: Engine | None = None,
+    *,
+    inference: bool = False,
 ) -> Plan:
-    """Validate, then bind the dataset through the engine.
+    """Validate, then bind sources or an existing index through the engine.
+
+    Omit ``dataset`` only for a DiskGraphEngine created with
+    ``from_snapshot``. Its stored schema supplies omitted types; it never reads
+    the original sources or rebuilds the base. ``engine`` is always required.
 
     Every check that does not need data happens first, so an unexecutable
     combination is refused before a row is read. Anchors, and everything fitted
@@ -371,9 +715,13 @@ def prepare(
     contract, issues = _check(contract, dataset, engine, inference=inference)
     if issues:
         raise ValidationError(issues)
-    return Plan(
-        contract, dataset, engine, engine.open(dataset, contract.schema), inference=inference
-    )
+    if getattr(engine, "encoder_cutoffs", ()) and not inference:
+        encoders = table_column_encoders(contract).values()
+        requests = [item for encoder in encoders for item in encoder.requests]
+        source = engine.open(dataset, contract.schema, column_stats=requests)
+    else:
+        source = engine.open(dataset, contract.schema)
+    return Plan(contract, dataset, engine, source, inference=inference)
 
 
 @overload
@@ -434,10 +782,17 @@ def preview(
 
 def _binding_issues(
     contract: DataLoaderSpec,
-    dataset: Dataset,
+    dataset: Dataset | None,
     engine: Engine,
 ) -> list[ValidationIssue]:
     issues: list[ValidationIssue] = []
+    existing_index = isinstance(engine, ExistingIndexEngine)
+    if existing_index:
+        issues.extend(engine._check_binding(dataset, contract.schema))
+    if dataset is None:
+        if not existing_index:
+            issues.append(ValidationIssue("dataset", "this engine requires a Dataset"))
+        return issues
     declared = [table.name for table in contract.schema.tables]
     missing = dataset.missing_for(declared)
     if missing:
@@ -466,3 +821,9 @@ def _source_issues(
 ) -> tuple[ValidationIssue, ...]:
     check_sources = getattr(engine, "check_sources", None)
     return () if check_sources is None else tuple(check_sources(sources, path))
+
+
+def _iso(nanos: int) -> str:
+    return (
+        dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(microseconds=nanos // 1_000)
+    ).isoformat()

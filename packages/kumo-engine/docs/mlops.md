@@ -202,6 +202,7 @@ Jobs that load `alias="champion"` pick up the new version on their next run.
 - The registered version carries the bundle; load it with `Trainer.load_from_connector`.
 - It needs `CREATE EXPERIMENT` on the schema, or `MODIFY` on an existing experiment.
 - `serving_options` sets how a registered version runs in Snowflake (see [Batch inference in Snowflake](#batch-inference-in-snowflake)).
+- Run context cleanup stays on the tracking worker, including after a model-logging timeout. If a provider call is blocked, cleanup waits for it to return.
 
 ### What you'll see in MLflow and Snowsight
 
@@ -223,6 +224,12 @@ Every value comes from exact counts over all rows, with no sampling. Numbers you
 - Then one sentence says what the run is. A fit names its model, task, the trial and the epoch its curves and holdout
   metrics come from (the epoch with the best validation tune metric, tag `kumo.best_epoch`). A prediction names its
   model and the fit run that trained it.
+- A fit's heading ends with a link to its training report, so the link stays clickable while MLflow shows the
+  Description collapsed. The report is `training-report.html`, the `result.visualize()` widget
+  as a standalone page in the run's artifacts. MLflow's Description cannot run the widget, so the link opens it in the
+  Artifacts tab, where it is interactive. On Databricks the card names the file instead. If the report cannot be
+  rendered, the fit logs a warning and is recorded without it. Snowflake runs carry the file but their card does not
+  mention it.
 - Problems, when there are any, come right after the sentence.
 - Then tables: holdout metrics (fit; `ap`, `auprc`, `loss` and `logloss` with their meanings, as under Metrics); the 2x2
   matrix at the binary threshold; the training data; data preparation; notes; "Lineage"; "Where things are", with
@@ -544,6 +551,7 @@ A text column `infer_metadata()` reads as categorical (short values from a small
 - **Transfer:** parallel, with a CRC32 per range. Each export commits by writing `kumo_snapshot.json` last, so the previous export stays loadable and concurrent exports never mix: the last commit wins. Superseded generations are removed best-effort. A load completes or leaves nothing, and follows a newer export that commits meanwhile.
 - **Reuse:** a load reuses the local copy only if it holds the export's bytes and passes DiskGraph's integrity check; an export skips the upload when the destination holds a complete export with the same bytes.
 - **Staleness:** `snapshot.source_changes(graph)` reports each table as `unchanged`, `changed` or `unknown`; `load_from_connector(..., graph=graph)` warns about another graph's schema or changed tables.
+- **Local root:** loading imports into the current scratch root, even when `graph=` was constructed under another root. That argument compares schema and sources; it does not choose the destination. Snapshot calls also use the current scratch root, while existing snapshot handles keep their physical paths.
 - **Trust:** load only from paths whose writers you trust; checksums detect corruption, not tampering. A warehouse connector cannot hold a snapshot.
 
 ### Drift statistics
@@ -565,7 +573,10 @@ The score is `True_PROB` (binary), `confidence`, the top class's probability (mu
 A statistic is absent, with a note, when the two sides counted on different bins, as for a previous run of another model version.
 
 **Input columns vs training data.** `score_drift` compares each column the model encodes using the statistics
-DiskGraph wrote when the training and scoring snapshots were built. It reads no data again. A tracked
+DiskGraph wrote when the training and scoring snapshots were built. ID-only lookup searches the current
+scratch root, then the supplied MLOps artifact root. After
+`configure(scratch_dir=...)` changes the root, pass `snapshot=` and `training_snapshot=` handles to read
+their original local statistics, or supply the MLOps root holding their exports. It reads no source data again. A tracked
 `score_drift` writes one table per source table, `drift/inputs/<table>.json`: one row per column, most shifted
 first (by PSI, then by null-rate change). A table leaves out measures that none of its rows has.
 

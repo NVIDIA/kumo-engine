@@ -22,6 +22,7 @@ BATCH = 0
 ERROR = 1
 STREAM_SCHEMA = pa.schema([("kind", pa.int8()), ("payload", pa.large_binary())])
 LISTENING = "KUMO_FEEDER_LISTENING"
+LATEST = "__latest_anchor__"
 
 JSONValue = str | int | float | bool | None | list["JSONValue"] | dict[str, "JSONValue"]
 
