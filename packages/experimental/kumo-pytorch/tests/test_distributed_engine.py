@@ -16,9 +16,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
+
+import kumo.settings
 
 pytest.importorskip("diskgraph")
 pytest.importorskip("pyarrow.flight")
@@ -59,11 +62,14 @@ CONTRACTS: Mapping[str, Callable[[], DataLoaderSpec]] = {
 
 @dataclass(frozen=True)
 class Workload:
+    root: Path
     data: Path
     index: Path
 
     def inner(self) -> DiskGraphEngine:
-        return DiskGraphEngine(index=self.index, num_threads=4)
+        return DiskGraphEngine.from_snapshot(
+            SimpleNamespace(index_path=str(self.index), id=None), num_threads=4
+        )
 
 
 @dataclass
@@ -77,7 +83,20 @@ class Run:
 def workload(tmp_path_factory: pytest.TempPathFactory) -> Workload:
     root = tmp_path_factory.mktemp("hm-xs")
     hm(root / "data", "xs")
-    return Workload(root / "data", root / "index")
+    saved = kumo.settings._configured
+    kumo.settings._configured = root / "kumo"
+    try:
+        engine = DiskGraphEngine(num_threads=4)
+        with prepare(hm_gnn.contract(), dataset(root / "data"), engine):
+            pass
+    finally:
+        kumo.settings._configured = saved
+    return Workload(root, root / "data", Path(engine.index))
+
+
+@pytest.fixture(autouse=True)
+def isolated_kumo_scratch(workload: Workload, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kumo.settings, "_configured", workload.root / "kumo")
 
 
 def run(
@@ -103,7 +122,7 @@ def run(
         }
 
     batches: list[Batch] = []
-    with prepare(contract, dataset(data), engine) as plan:
+    with prepare(contract, None, engine) as plan:
         task = plan.materialize(anchors(data), fit_split="train")
         for epoch in (0, 1):
             for rank in range(world_size):
@@ -221,7 +240,7 @@ def test_strided_passes_build_only_their_batches(
             built.append(1)
             yield batch
 
-    with prepare(CONTRACTS[contract_name](), dataset(workload.data), workload.inner()) as plan:
+    with prepare(CONTRACTS[contract_name](), None, workload.inner()) as plan:
         task = plan.materialize(anchors(workload.data), fit_split="train")
         for world_size, drop_last, (first, step) in itertools.product(
             (1, 7), (False, True), ((0, 1), (3, 1), (1, 4), (5, 3), (2, 2))
@@ -248,9 +267,17 @@ def test_strided_passes_build_only_their_batches(
                 assert_identical(left, right, f"{world_size}/{drop_last}/{first}/{step}[{index}]")
 
 
-def _start_feeder() -> tuple[subprocess.Popen[str], str]:
+def _start_feeder(root: Path) -> tuple[subprocess.Popen[str], str]:
     process = subprocess.Popen(
-        [sys.executable, "-m", "kumo.pytorch.feeder", "--listen", "127.0.0.1:0"],
+        [
+            sys.executable,
+            "-m",
+            "kumo.pytorch.feeder",
+            "--listen",
+            "127.0.0.1:0",
+            "--data-root",
+            str(root),
+        ],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -261,7 +288,7 @@ def _start_feeder() -> tuple[subprocess.Popen[str], str]:
 
 
 def _first_batch(engine: Engine, workload: Workload) -> Batch:
-    with prepare(hm_gnn.contract(), dataset(workload.data), engine) as plan:
+    with prepare(hm_gnn.contract(), None, engine) as plan:
         task = plan.materialize(anchors(workload.data), fit_split="train")
         return next(task.batches(split="train", batch_size=BATCH_SIZE, output_format="model"))
 
@@ -270,7 +297,7 @@ def test_endpoints_attach_to_a_running_feeder_and_close_leaves_it_running(
     workload: Workload,
 ) -> None:
     expected = _first_batch(workload.inner(), workload)
-    process, url = _start_feeder()
+    process, url = _start_feeder(workload.root / "kumo")
     try:
         for _ in range(2):
             with DistributedEngine(workload.inner(), cluster=Cluster.endpoints([url])) as engine:
@@ -319,9 +346,7 @@ def test_killing_the_driver_does_not_orphan_its_feeder(workload: Workload) -> No
                 import time
                 from kumo.pytorch.api import DiskGraphEngine
                 from kumo.pytorch.engines.distributed import Cluster, DistributedEngine
-                engine = DistributedEngine(
-                    DiskGraphEngine(index={str(workload.index)!r}), cluster=Cluster.subprocess(1)
-                )
+                engine = DistributedEngine(DiskGraphEngine(), cluster=Cluster.subprocess(1))
                 engine.start()
                 print(engine.feeder_pids[0], flush=True)
                 time.sleep(600)
@@ -354,7 +379,7 @@ def test_in_memory_anchors_are_refused_before_they_are_shipped(workload: Workloa
     table = replace(anchors(workload.data), source=InMemoryRows(rows))
     assert isinstance(table, AnchorTable)
     with DistributedEngine(workload.inner(), cluster=Cluster.subprocess(feeders=1)) as engine:
-        with prepare(hm_gnn.contract(), dataset(workload.data), engine) as plan:
+        with prepare(hm_gnn.contract(), None, engine) as plan:
             with pytest.raises(ValidationError) as refused:
                 plan.materialize(table, fit_split="train")
     assert "DISTRIBUTED-IN-MEMORY" in {issue.code for issue in refused.value.issues}
@@ -379,7 +404,7 @@ def test_custom_encoders_are_refused_before_a_feeder_starts(workload: Workload) 
     contract = replace(contract, batch=replace(contract.batch, inputs=inputs))
     engine = DistributedEngine(workload.inner(), cluster=Cluster.subprocess(feeders=1))
     with pytest.raises(ValidationError) as refused:
-        prepare(contract, dataset(workload.data), engine)
+        prepare(contract, None, engine)
     codes = {issue.code for issue in refused.value.issues}
     assert "DISTRIBUTED-CUSTOM-CODE" in codes
     paths = [issue.path for issue in refused.value.issues if issue.code in codes]

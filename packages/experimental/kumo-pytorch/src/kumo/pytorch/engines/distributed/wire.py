@@ -33,6 +33,7 @@ class EngineSpec:
 
     name: str
     config: Mapping[str, JSONValue]
+    snapshot: str | None = None
 
 
 @dataclass(frozen=True)

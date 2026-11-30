@@ -108,7 +108,7 @@ class DistributedEngine:
         feeders = () if self._topology is None else self._topology.feeders
         return tuple(feeder.producer_pids for feeder in feeders)
 
-    def open(self, dataset: Dataset, schema: DataSchema) -> DistributedSource:
+    def open(self, dataset: Dataset | None, schema: DataSchema) -> DistributedSource:
         self.start()
         return DistributedSource(
             self._grid,
@@ -116,6 +116,13 @@ class DistributedEngine:
             dataset,
             self.prefetch,
         )
+
+    def _check_binding(self, dataset: Dataset | None, schema: DataSchema) -> tuple[object, ...]:
+        check = getattr(self.inner, "_check_binding", None)
+        return () if check is None else tuple(check(dataset, schema))
+
+    def _resolve_index_schema(self, schema: DataSchema) -> DataSchema:
+        return self.inner._resolve_index_schema(schema)  # type: ignore[attr-defined]
 
     def materialize_anchors(self, table: AnchorTable) -> AnchorTask:
         raise ValueError("a distributed engine materializes anchors on its feeders")
@@ -175,8 +182,19 @@ class DistributedEngine:
 
 
 def _engine_spec(engine: Engine) -> wire.EngineSpec:
-    """The engine as its registry name and constructor keywords, read back from the instance."""
+    """The engine as its registry name and constructor keywords, read back from the instance.
 
+    A DiskGraph engine bound to an existing index ships as a snapshot reference, so
+    feeders open that index instead of ingesting their own.
+    """
+
+    binding = getattr(engine, "_binding", None)
+    if binding is not None:
+        return wire.EngineSpec(
+            engine.name,
+            {"num_threads": engine.num_threads, "random_seed": engine.random_seed},  # type: ignore[attr-defined]
+            snapshot=str(Path(binding.artifact.path)),
+        )
     config: dict[str, wire.JSONValue] = {}
     for name, parameter in inspect.signature(type(engine).__init__).parameters.items():
         if name == "self" or parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
@@ -189,7 +207,9 @@ def _engine_spec(engine: Engine) -> wire.EngineSpec:
         value = getattr(engine, name)
         if isinstance(value, Path):
             value = str(value)
-        if not isinstance(value, str | int | float | bool | type(None)):
+        if isinstance(value, tuple):
+            value = list(value)
+        if not isinstance(value, str | int | float | bool | list | type(None)):
             raise TypeError(f"engine option {name!r} is not plain data: {value!r}")
         config[name] = value
     return wire.EngineSpec(engine.name, config)

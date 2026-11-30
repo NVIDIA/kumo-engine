@@ -12,11 +12,14 @@ import sys
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 import pyarrow as pa
 import pyarrow.flight as flight
+
+import kumo.settings
 
 import kumo.pytorch.engines  # noqa: F401  (registers the built-in engines)
 from kumo.pytorch.anchors import AnchorTable
@@ -98,6 +101,23 @@ def _dataset(tables: Mapping[str, Mapping[str, object]]) -> Dataset:
     )
 
 
+def open_engine(
+    spec: wire.EngineSpec, dataset: Mapping[str, Mapping[str, object]] | None
+) -> tuple[object, Dataset | None]:
+    """The engine a spec describes, and the dataset to prepare with (none for a snapshot)."""
+
+    if spec.snapshot is not None:
+        from kumo.pytorch.engines.diskgraph import DiskGraphEngine
+
+        engine = DiskGraphEngine.from_snapshot(
+            SimpleNamespace(index_path=spec.snapshot, id=None), **spec.config  # type: ignore[arg-type]
+        )
+        return engine, None
+    return engine_from_name(spec.name, **spec.config), (
+        None if dataset is None else _dataset(dataset)
+    )
+
+
 def launch_feeder(host: str, parent_pid: int) -> tuple[subprocess.Popen[str], str]:
     """Start ``python -m kumo.pytorch.feeder`` on ``host``; return it and the URL it serves."""
 
@@ -110,6 +130,8 @@ def launch_feeder(host: str, parent_pid: int) -> tuple[subprocess.Popen[str], st
             f"{host}:0",
             "--parent-pid",
             str(parent_pid),
+            "--data-root",
+            str(kumo.settings.scratch_dir()),
         ],
         stdout=subprocess.PIPE,
         text=True,
@@ -218,13 +240,8 @@ class FeederServer(flight.FlightServerBase):
         assert isinstance(contract, DataLoaderSpec)
         spec = body["engine"]
         assert isinstance(spec, wire.EngineSpec)
-        engine = engine_from_name(spec.name, **spec.config)
-        plan = prepare(
-            contract,
-            _dataset(body["dataset"]),  # type: ignore[arg-type]
-            engine,
-            inference=bool(body["inference"]),
-        )
+        engine, dataset = open_engine(spec, body["dataset"])  # type: ignore[arg-type]
+        plan = prepare(contract, dataset, engine, inference=bool(body["inference"]))
         if plan.contract.fingerprint != contract.fingerprint:
             plan.close()
             raise ValueError("the feeder resolved the contract differently from the driver")

@@ -590,7 +590,22 @@ class Task:
             ]
             if not spans:
                 continue
-            if any(padding for _, padding in chunk):
+            if any(padding for _, padding in chunk) and callable(
+                getattr(self._anchors, "batches", None)
+            ):
+                # native anchor batches number padding IDs within the final batch
+                groups = [
+                    list(
+                        _mark_padding(
+                            self._anchors.fetch(
+                                selection, [position for position, _ in chunk[start:stop]]
+                            ),
+                            [padding for _, padding in chunk[start:stop]],
+                        )
+                    )
+                    for start, stop in spans
+                ]
+            elif any(padding for _, padding in chunk):
                 # padding IDs are numbered within the whole chunk, as _anchor_batches marks them
                 marked = _mark_padding(
                     self._anchors.fetch(selection, [position for position, _ in chunk]),

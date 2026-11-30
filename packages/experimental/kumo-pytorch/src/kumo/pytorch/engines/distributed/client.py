@@ -11,7 +11,7 @@ import queue
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TypeVar
 
 import pyarrow.flight as flight
@@ -353,8 +353,8 @@ class DistributedSource:
                 contract,
                 info,
                 hosted_anchors,
-                dataset_fingerprint=_fingerprint(self._dataset),
-                anchors_fingerprint=_fingerprint(shipped_anchors),
+                dataset_fingerprint=info.fingerprints["dataset"],
+                anchors_fingerprint=info.fingerprints["anchors"],
                 hosted=_HostedTask(producers, task_ids, self._prefetch),
             )
             if dict(task.fingerprints) != dict(info.fingerprints):
@@ -375,7 +375,7 @@ class DistributedSource:
                 plan_id = client.call(
                     "open_plan",
                     contract=contract,
-                    dataset=self._dataset.to_dict(),
+                    dataset=None if self._dataset is None else self._dataset.to_dict(),
                     engine=engine,
                     inference=inference,
                 )
@@ -383,12 +383,9 @@ class DistributedSource:
                 return plan_id
 
             owner = open_plan(self._producers.primary, self._engine)
-            replica = (
-                replace(self._engine, config={**self._engine.config, "ingest": "never"})
-                if "ingest" in self._engine.config
-                else self._engine
+            replicas = _each(
+                self._producers.all[1:], lambda client: open_plan(client, self._engine)
             )
-            replicas = _each(self._producers.all[1:], lambda client: open_plan(client, replica))
             self._plans[key] = (owner, *replicas)
         return self._plans[key]
 
