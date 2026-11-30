@@ -14,6 +14,7 @@ import pytest
 
 from kumo.pytorch import api
 from kumo.pytorch.engines.native_anchors import NativeAnchors
+from tests.test_preview import _equal
 
 pytest.importorskip("diskgraph")
 
@@ -27,21 +28,25 @@ def _history_case(
     *,
     budgeted_graph=False,
     history_events=("events", "web"),
+    event_users=(1,),
 ):
     sources = {}
     users = tmp_path / "users.parquet"
     pq.write_table(pa.table({"id": [1, 2]}), users)
     sources["users"] = api.Parquet(str(users))
+    event_ids = range(64 * len(event_users))
     for component, name in enumerate(("events", "web")):
         path = tmp_path / f"{name}.parquet"
         pq.write_table(
             pa.table(
                 {
-                    "id": list(range(64)),
-                    "user": [1] * 64,
-                    "time": pa.array(list(range(64)), type=pa.timestamp("s", tz="UTC")),
-                    "value": [float(component * 1000 + i) for i in range(64)],
-                    "label": [None if i == 63 else i for i in range(64)],
+                    "id": list(event_ids),
+                    "user": [user for user in event_users for _ in range(64)],
+                    "time": pa.array(
+                        list(range(64)) * len(event_users), type=pa.timestamp("s", tz="UTC")
+                    ),
+                    "value": [float(component * 1000 + i) for i in event_ids],
+                    "label": [None if i % 64 == 63 else i for i in event_ids],
                 }
             ),
             path,
@@ -276,6 +281,7 @@ def test_budgeted_drop_last_across_splits(tmp_path, with_graph, splits, max_toke
 )
 def test_budgeted_batches_cross_read_chunks(
     tmp_path,
+    monkeypatch,
     with_graph,
     history_events,
     cutoffs,
@@ -293,6 +299,7 @@ def test_budgeted_batches_cross_read_chunks(
         False,
         budgeted_graph=with_graph,
         history_events=history_events,
+        event_users=(1, 2),
     )
     batching = api.Batching(
         max_samples=max_samples,
@@ -303,18 +310,29 @@ def test_budgeted_batches_cross_read_chunks(
     contract = replace(contract, batch=replace(contract.batch, batching=batching))
     path = tmp_path / "anchors.parquet"
     splits = ["train"] * train_count + ["val"] * (len(cutoffs) - train_count)
-    pq.write_table(pa.table({"user": [1] * len(splits), "at": cutoffs, "split": splits}), path)
+    users = [1 if split == "train" else 2 for split in splits]
+    pq.write_table(pa.table({"user": users, "at": cutoffs, "split": splits}), path)
     anchors = api.AnchorTable(api.Parquet(str(path)), "user", "at", split="split")
     with (
         api.prepare(contract, dataset, api.DiskGraphEngine(num_threads=1)) as plan,
         plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task,
     ):
         requests = task._anchors.fetch(api.ALL_ANCHORS, range(len(splits)))
-        for drop_last in (False, True):
-            kept = expected[:-1] if drop_last and len(expected[-1]) < max_samples else expected
-            reference = list(
+        references = {
+            drop_last: list(
                 task.request_batches(requests, drop_last=drop_last, output_format="model")
             )
+            for drop_last in (False, True)
+        }
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("cross-split batches must plan lengths and sample graphs in DiskGraph")
+
+        monkeypatch.setattr(task._anchors, "_requests", forbidden)
+        monkeypatch.setattr(task._assembler, "_model_batch_lengths", forbidden)
+        monkeypatch.setattr(plan._require_open(), "_sample_graph_events", forbidden)
+        for drop_last, reference in references.items():
+            kept = expected[:-1] if drop_last and len(expected[-1]) < max_samples else expected
             assert [list(batch.metadata["sample_ids"]) for batch in reference] == kept
             for chunk_batches in (8, 1, 16):
                 actual = task.batches(
@@ -324,20 +342,95 @@ def test_budgeted_batches_cross_read_chunks(
                     output_format="model",
                 )
                 for batch, expected_batch in zip(actual, reference, strict=True):
-                    expected_ids = list(expected_batch.metadata["sample_ids"])
-                    assert list(batch.metadata["sample_ids"]) == expected_ids
-                    if with_graph:
-                        nodes = batch.inputs["graph"]["nodes"]["events"]
-                        expected_nodes = expected_batch.inputs["graph"]["nodes"]["events"]
-                        assert nodes["ids"].equal(expected_nodes["ids"])
-                        assert nodes["batch"].equal(expected_nodes["batch"])
+                    assert batch.metadata["sample_ids"] == expected_batch.metadata["sample_ids"]
+                    assert batch.metadata["splits"] == expected_batch.metadata["splits"]
+                    _equal(batch.metadata["entity_ids"], expected_batch.metadata["entity_ids"])
+                    _equal(batch.metadata["as_of_time"], expected_batch.metadata["as_of_time"])
+                    _equal(batch.inputs, expected_batch.inputs)
+                    _equal(batch.targets, expected_batch.targets)
 
 
-def test_task_close_releases_suspended_bucket_sorts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_bucketed_split_subset_preserves_order_and_metadata(tmp_path, shuffle):
     contract, dataset = _history_case(tmp_path, "last", "ascending", api.Packed(), False)
     batching = api.Batching(
         max_samples=2, max_tokens=6, length_input="history", bucket_by_length=True
     )
+    contract = replace(contract, batch=replace(contract.batch, batching=batching))
+    path = tmp_path / "anchors.parquet"
+    splits = ["train", "val", None, "train", None, "val", "train", None]
+    sample_ids = list("abcdefgh")
+    pq.write_table(
+        pa.table({"user": [1] * 8, "at": [60] * 8, "split": splits, "sid": sample_ids}), path
+    )
+    anchors = api.AnchorTable(api.Parquet(str(path)), "user", "at", split="split", sample_id="sid")
+    selected = frozenset({"train", None})
+    with api.prepare(contract, dataset, api.DiskGraphEngine(num_threads=1)) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            # All lengths tie. Bucketing must therefore retain the selected pass order.
+            options = dict(seed=17, epoch=1, shuffle=shuffle)
+            if shuffle:
+                order = list(task._anchors.order(selected, **options, rank=0, world_size=1))
+                expected = [row.sample_id for row in task._anchors.fetch(selected, order)]
+            else:
+                expected = [sid for sid, split in zip(sample_ids, splits) if split in selected]
+            passes = [
+                task.batches(split=selected, **options, chunk_batches=chunk, output_format="model")
+                for chunk in (1, 8)
+            ]
+            by_id = dict(zip(sample_ids, splits, strict=True))
+            for start in range(0, len(expected), 2):
+                want_ids = tuple(expected[start : start + 2])
+                for stream in passes:
+                    batch = next(stream)
+                    assert batch.metadata["sample_ids"] == want_ids
+                    assert batch.metadata["splits"] == tuple(by_id[sid] for sid in want_ids)
+            for stream in passes:
+                assert next(stream, None) is None
+            assert task._anchors._last_length_planning_stats == (0, len(expected))
+
+            suspended = task.batches(split=selected, **options, output_format="model")
+            next(suspended)
+            scratch = task._anchors.path
+
+        assert not scratch.exists()
+        assert next(suspended, None) is None
+
+
+def test_cross_split_batch_preserves_mixed_parquet_metadata_types(tmp_path):
+    contract, dataset = _history_case(
+        tmp_path, "last", "ascending", api.Packed(), False, budgeted_graph=True
+    )
+    batching = api.Batching(max_samples=2, max_tokens=5, length_input="history")
+    contract = replace(contract, batch=replace(contract.batch, batching=batching))
+    path = tmp_path / "anchors"
+    path.mkdir()
+    for split, cutoff, tag, dtype in (("train", 100, 11, pa.int32()), ("val", 0, 22, pa.int64())):
+        rows = pa.table(
+            {"user": [1], "at": [cutoff], "split": [split], "tag": pa.array([tag], dtype)}
+        )
+        pq.write_table(rows, path / f"{split}.parquet")
+    anchors = api.AnchorTable(
+        api.Parquet(str(path)), "user", "at", split="split", metadata=("tag",)
+    )
+    with (
+        api.prepare(contract, dataset, api.DiskGraphEngine(num_threads=1)) as plan,
+        plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task,
+    ):
+        requests = task._anchors.fetch(api.ALL_ANCHORS, [0, 1])
+        (reference,) = task.request_batches(requests, output_format="model")
+        (batch,) = task.batches(split=api.ALL_ANCHORS, drop_last=True, output_format="model")
+        assert batch.metadata["splits"] == ("train", "val")
+        assert [row["tag"] for row in batch.metadata["request_metadata"]] == [11, 22]
+        _equal(batch.inputs, reference.inputs)
+        _equal(batch.targets, reference.targets)
+
+
+def test_task_close_releases_suspended_fallback_bucket_sorts(tmp_path, monkeypatch):
+    contract, dataset = _history_case(
+        tmp_path, "last", "ascending", api.Packed(), False, budgeted_graph=True
+    )
+    batching = api.Batching(max_samples=2, max_tokens=6, length_input="ages", bucket_by_length=True)
     contract = replace(contract, batch=replace(contract.batch, batching=batching))
     path = tmp_path / "anchors.parquet"
     pq.write_table(pa.table({"user": [1] * 8, "at": [60] * 8, "split": ["train", "val"] * 4}), path)

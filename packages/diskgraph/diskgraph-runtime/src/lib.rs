@@ -11,7 +11,9 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Arc};
 
+mod anchor_order;
 mod errors;
+pub use anchor_order::MappedAnchorOrder;
 pub use errors::{Result, RuntimeError};
 
 /// Native traversal plans and feature projections keyed by neighborhood name.
@@ -1793,6 +1795,52 @@ impl RuntimeBatchIterator {
             self.pseudo_time.as_ref().map(PseudoTimeSeed::filter),
             Some(std::sync::Arc::clone(&self.feature_projection)),
         ).map_err(RuntimeError::from)
+    }
+
+    /// Catalog key for this iterator's stage rowpack.
+    pub fn stage_table_key(&self) -> &str {
+        &self.stage_table_catalog_key
+    }
+
+    /// Cross-split anchors share one task extension and one graph sampler.
+    pub fn can_combine_anchor_stage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reader, &other.reader)
+            && Arc::ptr_eq(&self.engine, &other.engine)
+            && self.entity_node_type == other.entity_node_type
+            && self.use_seed_timestamps == other.use_seed_timestamps
+            && self.plan == other.plan
+            && other.seeds.cursor == 0
+            && !other.seeds.drop_last
+            && other.seeds.bucket_schedule.is_none()
+            && other.seeds.weighted_stage_node_ids.is_none()
+            && other.seeds.selected_stage_node_ids.is_none()
+            && other.pseudo_time.is_none()
+            && other.negatives.is_none()
+            && other.target_node_type.is_none()
+            && other.rhs_seed_node_type.is_none()
+    }
+
+    pub fn sample_cross_stage_anchors(
+        &self,
+        stages: &[&str],
+        anchors: &[(usize, u64)],
+    ) -> Result<RuntimeBatch> {
+        let root = self
+            .entity_node_type
+            .as_deref()
+            .ok_or_else(|| RuntimeError::config("anchor entity type required"))?;
+        self.engine
+            .sample_cross_stage_anchors(
+                &self.reader,
+                stages,
+                anchors,
+                &self.plan,
+                &self.flags,
+                root,
+                self.use_seed_timestamps,
+                Arc::clone(&self.feature_projection),
+            )
+            .map_err(RuntimeError::from)
     }
 
     /// Select the next logical batch without touching graph features or adjacency.

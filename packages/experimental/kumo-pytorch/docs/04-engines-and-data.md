@@ -241,12 +241,11 @@ the original source tables.
 
 Closing a plan or task keeps `indexes/<index_build_id>/` and
 `cache/<index_build_id>/`. Close tasks explicitly or use context managers for
-prompt cleanup. Closing a task also releases the temporary SQLite sort used by
-a length-bucketed, multi-stage token-budget pass, even if its iterator is only
-partly consumed. Closing a plan closes its live tasks before releasing the engine
-binding. Unclosed tasks also release their native readers and remove their task
-and scratch directories on collection or normal Python exit; empty parent
-directories can remain. There is no automatic garbage collection
+prompt cleanup. Closing a task releases the temporary sort storage for
+partly consumed length-bucketed passes. Closing a plan closes its live
+tasks before releasing the engine binding. Unclosed tasks also release their
+native readers and remove their task and scratch directories on collection or
+normal Python exit; empty parent directories can remain. There is no automatic garbage collection
 for unused bases, caches or abandoned builds, so repeated runs accumulate disk
 usage.
 
@@ -319,6 +318,15 @@ training, evaluation, offline scoring, and benchmarks, materialize a Parquet
 This selects native model iteration for eligible contracts. Benchmarks of
 that iterator should verify the execution route because some contracts
 fall back to reconstructing requests.
+
+When the token budget uses an event history whose length DiskGraph can compute
+from metadata, DiskGraph plans one pass across the selected splits. A batch can
+span Parquet read boundaries and include anchors from several splits. DiskGraph
+samples graph neighborhoods for the completed batch. Length bucketing sorts
+the selected pass in a temporary mapped file under task scratch and preserves
+input order for ties. Selections whose split tables have different Arrow
+schemas, and inputs whose lengths require Python encoding, use request-based
+batching with a temporary SQLite sort when bucketing is enabled.
 
 Use Python `SampleRequest` objects for tests, debugging, or small sets of
 requests supplied at runtime. Pass them to `task.request_batches(requests)`

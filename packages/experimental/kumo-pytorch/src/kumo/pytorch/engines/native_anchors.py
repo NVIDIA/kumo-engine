@@ -68,6 +68,10 @@ def _column_values(pa: Any, values: Any, dtype: Any) -> list[Any]:
     ]
 
 
+class _UnsupportedLengthContract(ValueError):
+    """The fitted input needs a cost that DiskGraph cannot compute from metadata."""
+
+
 class NativeAnchors:
     """An AnchorTask backed by a TT-NG seed extension, with bounded reads.
 
@@ -95,7 +99,7 @@ class NativeAnchors:
         )
         self.path = Path(self._scratch.name)
         self._closed = False
-        self._bucketed_passes = WeakSet()
+        self._active_passes = WeakSet()
         self._length_caches = {}
         self._last_length_planning_stats = (0, 0)
         try:
@@ -230,12 +234,13 @@ class NativeAnchors:
         if self._stages:
             specs = []
             for stage in self._stages:
+                stage["schema"] = pq.read_schema(stage["path"] / "part-00000.parquet")
                 specs.append(
                     {
                         "name": stage["name"],
                         "columns": [
                             {"name": field.name, **_diskgraph_dtype(pa, field.type)}
-                            for field in pq.read_schema(stage["path"] / "part-00000.parquet")
+                            for field in stage["schema"]
                         ],
                         "primary_key": None,
                         "create_time": "TIMESTAMP" if table.as_of_time is not None else None,
@@ -411,8 +416,11 @@ class NativeAnchors:
         from kumo.pytorch.data.model import ModelSourceBatch
 
         pa = self._pa
-        key = next(k for k in runtime["raw_features"] if k.endswith("/" + stage["name"]))
-        data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+        if stage is None:
+            data = pa.Table.from_batches(runtime["anchor_record_batches"])
+        else:
+            key = next(k for k in runtime["raw_features"] if k.endswith("/" + stage["name"]))
+            data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
         columns = {}
         for name, alias in self._aliases.items():
             values = data[alias]
@@ -426,6 +434,11 @@ class NativeAnchors:
             columns[name] = values
         table = self._table
         n = data.num_rows
+        splits = (
+            tuple(columns[table.split].cast(pa.string()).to_pylist())
+            if stage is None
+            else (stage["split"],) * n
+        )
         bound = getattr(self._source, "_materialized_values", None)
         internal = {
             *getattr(bound, "features", {}).values(),
@@ -463,10 +476,9 @@ class NativeAnchors:
             events={},
             row_targets={},
             targets=targets,
-            splits=(stage["split"],) * n,
+            splits=splits,
             request_metadata=tuple(
-                {"split": stage["split"], **{k: v[i] for k, v in metadata.items()}}
-                for i in range(n)
+                {"split": splits[i], **{k: v[i] for k, v in metadata.items()}} for i in range(n)
             ),
         )
 
@@ -552,14 +564,16 @@ class NativeAnchors:
         prepared = assembler._prepared_inputs[policy.length_input]
         spec = prepared.spec
         if not isinstance(spec.source, EventSource) or compiled is None:
-            raise ValueError(
+            raise _UnsupportedLengthContract(
                 "native length planning currently requires an EventSource length input"
             )
         if (
             not isinstance(spec.layout, (Packed, Nested))
             and spec.layout.__class__.__name__ != "Padded"
         ):
-            raise ValueError("native length planning requires Packed/Padded or Nested layout")
+            raise _UnsupportedLengthContract(
+                "native length planning requires Packed/Padded or Nested layout"
+            )
         event_source = spec.source
         selection_key = (
             tuple(event_source.events),
@@ -628,7 +642,7 @@ class NativeAnchors:
                 elif set(declared_columns) != set(stored_costs["columns"]) or len(
                     declared_columns
                 ) != len(set(declared_columns)):
-                    raise ValueError(
+                    raise _UnsupportedLengthContract(
                         "event token metadata does not match this component's stored fields"
                     )
                 if stored_costs and spec.representation.row.missing == "emit":
@@ -738,13 +752,13 @@ class NativeAnchors:
                             and row.missing == "omit"
                         ):
                             continue
-                        raise ValueError(
+                        raise _UnsupportedLengthContract(
                             "native length planning needs validity metadata for this derived field"
                         )
                     metadata = None
                     column = None if supplied and not composite else value.column
                     if column is None and metadata is None:
-                        raise ValueError(
+                        raise _UnsupportedLengthContract(
                             f"post-fit text token lengths missing for {logical}.{local}"
                         )
                     costs.append(
@@ -813,7 +827,7 @@ class NativeAnchors:
     def _typed_batches(
         self,
         assembler,
-        stage,
+        stages,
         *,
         plan,
         projections,
@@ -903,11 +917,10 @@ class NativeAnchors:
             seed=seed,
             epoch=epoch,
         )
-        owned = max(0, (stage["count"] - rank + world_size - 1) // world_size)
-        missing = -(-stage["count"] // world_size) - owned
 
-        def runtime_batches():
-            remaining = missing
+        def stage_batches(stage):
+            owned = max(0, (stage["count"] - rank + world_size - 1) // world_size)
+            remaining = -(-stage["count"] // world_size) - owned
             first = None
             emitted = 0
             iterator = self._iter(
@@ -942,7 +955,26 @@ class NativeAnchors:
                     padding_stage,
                 )
 
-        for runtime, padded, runtime_stage in runtime_batches():
+        def cross_stage_batches():
+            iterator = source._diskgraph._CrossStageBatchIterator(
+                [self._iter(stage, **options, shuffle=shuffle) for stage in stages],
+                shuffle,
+                str(self.path) if policy.bucket_by_length else None,
+            )
+            try:
+                for runtime in iterator:
+                    yield runtime, 0, None
+                self._last_length_planning_stats = iterator.length_planning_stats()
+            finally:
+                iterator.close()
+
+        if policy.max_tokens is not None and len(stages) > 1:
+            batches = cross_stage_batches()
+            self._active_passes.add(batches)
+        else:
+            batches = (batch for stage in stages for batch in stage_batches(stage))
+
+        for runtime, padded, runtime_stage in batches:
             anchors = self._batch_values(runtime_stage, runtime)
             if length_planning is None and anchors.batch_size < size and drop_last:
                 continue
@@ -1160,8 +1192,8 @@ class NativeAnchors:
     def close(self) -> None:
         if not getattr(self, "_closed", True):
             self._closed = True
-            for chunks in list(self._bucketed_passes):
-                chunks.close()
+            for stream in list(self._active_passes):
+                stream.close()
             sampler = getattr(self, "_history_engine", None)
             self._source._release_sampler(sampler)
             self._runtime = None
@@ -1242,9 +1274,8 @@ class NativeAnchors:
         Fixed-size GNN batches reuse TT-NG topology/features directly. Boundary
         batches spanning two split stages use the normal sampler, since their
         topology cannot be concatenated without changing local node indices.
-        For a single split stage with a history token budget, sample neighborhoods
-        after native length planning selects the anchors for each model batch.
-        Multiple stages share a batching pass over the combined anchor stream.
+        For history token budgets, DiskGraph plans one pass across the selected
+        splits and samples neighborhoods for each completed model batch.
         """
         from kumo.pytorch.contract.batch import EventSource, Graph
         from kumo.pytorch.contract.sample import Field
@@ -1285,14 +1316,15 @@ class NativeAnchors:
             assembler.spec.inputs[policy.length_input].source, EventSource
         )
         stages = self._selection(selection)
-        # A native length planner can only group anchors within one split stage.
-        # A multi-stage token budget needs the combined stream to fill boundary
-        # batches and apply drop_last once to the tail of the pass.
         native_lengths = (
             output_format == "model"
             and world_size == 1
-            and (not neighborhoods or budgeted_history)
-            and (policy.max_tokens is None or len(stages) == 1)
+            and (
+                budgeted_history
+                and all(stage["schema"] == stages[0]["schema"] for stage in stages[1:])
+                or not neighborhoods
+                and (policy.max_tokens is None or len(stages) == 1)
+            )
         )
         native_schedule = assembler._source is source and (fixed or native_lengths)
         name = next(iter(neighborhoods)) if fixed and len(neighborhoods) == 1 else None
@@ -1391,10 +1423,12 @@ class NativeAnchors:
                 return first_owned
 
             projections[self._sample.entity.table].extend(entity_columns)
-            for stage in stages:
+            if not stages:
+                return
+            try:
                 yield from self._typed_batches(
                     assembler,
-                    stage,
+                    stages,
                     plan=plan,
                     projections=projections,
                     size=size,
@@ -1410,7 +1444,13 @@ class NativeAnchors:
                     deduplicate_edges=deduplicate_edges,
                     padding_anchor=padding_anchor,
                 )
-            return
+                return
+            except _UnsupportedLengthContract:
+                if len(stages) == 1 or policy.max_tokens is None:
+                    raise
+                # Some multi-split inputs require encoded values to determine cost.
+                # Keep their existing request-based planner.
+                named = {}
 
         pending: list[SampleRequest] = []
         first = None
@@ -1451,7 +1491,7 @@ class NativeAnchors:
                 chunks = self._bucketed_request_chunks(
                     stages, assembler, selection, size=size, seed=seed, epoch=epoch, shuffle=shuffle
                 )
-                self._bucketed_passes.add(chunks)
+                self._active_passes.add(chunks)
             else:
                 chunks = (requests for _, requests in streams())
             for batch in assembler._budgeted_model_batches(

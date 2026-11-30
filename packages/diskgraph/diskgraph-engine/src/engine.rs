@@ -1428,9 +1428,6 @@ impl DiskGraphEngine {
         // keeps every existing caller and test working unchanged.
         projection: Option<Arc<ResolvedProjection>>,
     ) -> Result<crate::output::RuntimeBatch> {
-        use crate::output::InMemoryOutput;
-        use std::collections::HashSet;
-
         let cutoff = pseudo_time.map(|f| self.node_cutoff(f)).transpose()?;
         // `None` => select-all. The projection is supplied by the caller that
         // knows which columns it will consume (the pybind iterator, once at
@@ -1463,13 +1460,136 @@ impl DiskGraphEngine {
             );
         }
 
-        // 1. Resolve seed type id from the merged catalog.
-        let seed_type_id = *self.node_type_to_id.get(stage_table).ok_or_else(|| {
-            EngineError::InvalidRequest(format!(
-                "stage_table `{stage_table}` not in engine catalog"
-            ))
-        })?;
+        let rows = self.stage_rows(stage_table, batch_row_ids)?;
+        self.sample_stage_rows(
+            reader,
+            stage_table,
+            batch_row_ids,
+            rows,
+            dataset_id,
+            plan,
+            flags,
+            negatives,
+            entity_node_type,
+            target_node_type,
+            use_seed_timestamps,
+            projection,
+            cutoff.as_ref(),
+        )
+    }
 
+    /// Read all seed columns, including reserved root, clock, and target columns.
+    fn stage_rows(&self, stage: &str, ids: &[u64]) -> Result<Option<arrow_array::RecordBatch>> {
+        let type_id = *self.node_type_to_id.get(stage).ok_or_else(|| {
+            EngineError::InvalidRequest(format!("stage_table `{stage}` not in engine catalog"))
+        })?;
+        let mut output = crate::output::InMemoryOutput::new();
+        self.fetch_seed_rowpack_full(type_id, ids, &mut output)?;
+        if output.feature_batches.is_empty() {
+            return Ok(None);
+        }
+        let schema = output.schema.ok_or_else(|| {
+            EngineError::Internal("seed feature schema missing after fetch".into())
+        })?;
+        arrow_select::concat::concat_batches(&schema, &output.feature_batches)
+            .map(Some)
+            .map_err(|e| EngineError::Internal(format!("concat seed batches: {e}")))
+    }
+
+    /// Gather the selected rows from each split and run the usual graph/label
+    /// delivery once, in the planner's order. Stage-local IDs can overlap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_cross_stage_anchors(
+        &self,
+        reader: &diskgraph_index::graph::GraphIndexReader,
+        stages: &[&str],
+        anchors: &[(usize, u64)],
+        plan: &SamplingPlan,
+        flags: &SamplingFlags,
+        entity_node_type: &str,
+        use_seed_timestamps: bool,
+        projection: Arc<ResolvedProjection>,
+    ) -> Result<crate::output::RuntimeBatch> {
+        let first_stage = anchors
+            .first()
+            .and_then(|&(stage, _)| stages.get(stage))
+            .ok_or_else(|| EngineError::InvalidRequest("missing first anchor stage".into()))?;
+        let mut groups = Vec::<(&str, Vec<u64>)>::new();
+        let mut by_stage = HashMap::new();
+        let mut indices = Vec::with_capacity(anchors.len());
+        for &(stage, id) in anchors {
+            let &name = stages
+                .get(stage)
+                .ok_or_else(|| EngineError::InvalidRequest("unknown anchor stage".into()))?;
+            let group = *by_stage.entry(stage).or_insert_with(|| {
+                groups.push((name, Vec::new()));
+                groups.len() - 1
+            });
+            let ids = &mut groups[group].1;
+            indices.push((group, ids.len()));
+            ids.push(id);
+        }
+        let mut batches = Vec::<arrow_array::RecordBatch>::new();
+        for (stage, ids) in groups {
+            let batch = self.stage_rows(stage, &ids)?.ok_or_else(|| {
+                EngineError::DataCorruption(format!("anchor stage `{stage}` produced no rows"))
+            })?;
+            if batch.num_rows() != ids.len()
+                || batches
+                    .first()
+                    .is_some_and(|first| first.schema().fields() != batch.schema().fields())
+            {
+                return Err(EngineError::DataCorruption(
+                    "incompatible anchor stage rows".into(),
+                ));
+            }
+            batches.push(batch);
+        }
+        let rows = if batches.len() == 1 {
+            batches.pop().unwrap()
+        } else {
+            arrow_select::interleave::interleave_record_batch(
+                &batches.iter().collect::<Vec<_>>(),
+                &indices,
+            )
+            .map_err(|e| EngineError::Internal(format!("interleave anchor rows: {e}")))?
+        };
+        let ids = anchors.iter().map(|&(_, id)| id).collect::<Vec<_>>();
+        self.sample_stage_rows(
+            reader,
+            first_stage,
+            &ids,
+            Some(rows),
+            diskgraph_core::dataset::DatasetId::nil(),
+            plan,
+            flags,
+            None,
+            Some(entity_node_type),
+            None,
+            use_seed_timestamps,
+            projection,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_stage_rows(
+        &self,
+        reader: &diskgraph_index::graph::GraphIndexReader,
+        stage_table: &str,
+        batch_row_ids: &[u64],
+        seed_target_batch: Option<arrow_array::RecordBatch>,
+        dataset_id: diskgraph_core::dataset::DatasetId,
+        plan: &SamplingPlan,
+        flags: &SamplingFlags,
+        negatives: Option<&diskgraph_core::sampling::NegativeSamplingSpec>,
+        entity_node_type: Option<&str>,
+        target_node_type: Option<&str>,
+        use_seed_timestamps: bool,
+        projection: Arc<ResolvedProjection>,
+        cutoff: Option<&NodeCutoff<'_>>,
+    ) -> Result<crate::output::RuntimeBatch> {
+        use std::collections::HashSet;
         // The stage table is namespaced as `<tt_id>/<bare_table_name>`.
         let tt_id = stage_table.split('/').next().unwrap_or("");
 
@@ -1533,30 +1653,6 @@ impl DiskGraphEngine {
                 ),
             );
         }
-
-        // 4. Read seed rowpack for the batch → seed RecordBatch + (optional)
-        //    seed_timestamps. We collect into an in-memory output, then concat
-        //    the per-chunk batches into one. This is fetched FIRST (it only
-        //    depends on `seed_type_id` + `batch_row_ids`) so the FK-free
-        //    resolution path can read the `entity_node_id` / `target_node_ids`
-        //    columns off it to build the seed set + labels.
-        // Unfiltered fetch: the consumed seed batch must retain reserved columns
-        // (see `fetch_seed_rowpack_full`).
-        let mut seed_feat_out = InMemoryOutput::new();
-        self.fetch_seed_rowpack_full(seed_type_id, batch_row_ids, &mut seed_feat_out)?;
-        let seed_target_batch = if seed_feat_out.feature_batches.is_empty() {
-            None
-        } else {
-            let schema = seed_feat_out.schema.clone().ok_or_else(|| {
-                EngineError::Internal("seed feature schema missing after fetch".into())
-            })?;
-            let combined = arrow_select::concat::concat_batches(
-                &schema,
-                seed_feat_out.feature_batches.iter(),
-            )
-            .map_err(|e| EngineError::Internal(format!("concat seed batches: {e}")))?;
-            Some(combined)
-        };
 
         // 4b. Orphan invariant: orphans are dropped at ingest, so `entity_node_id`
         //     is never null here. O(1) guard (arrow precomputes `null_count`).
@@ -1809,7 +1905,7 @@ impl DiskGraphEngine {
             rel_id_to_names,
             seed_type_ids,
             projection,
-            cutoff.as_ref(),
+            cutoff,
         )?;
 
         // 8. Stitch task fields. Project the seed rowpack RecordBatch into:
