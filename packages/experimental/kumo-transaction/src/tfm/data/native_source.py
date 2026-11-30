@@ -163,6 +163,8 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         if database.exists():
             raise ValueError(f"Native source directory already has a key registry: {directory}")
         self.connection = sqlite3.connect(database)
+        # Keep registry/index pages hot without a cache proportional to source size.
+        self.connection.execute("PRAGMA cache_size = -65536")
         self.connection.execute(
             "CREATE TABLE identities (table_name TEXT, source_key TEXT, code INTEGER, "
             "available_us INTEGER, event_us INTEGER, canonical_key TEXT, PRIMARY KEY(table_name,source_key), UNIQUE(table_name,code))"

@@ -164,8 +164,10 @@ Scalar integer, Boolean and UTF-8 identities use bounded Arrow serialization;
 composite and other supported scalar identities retain their exact typed rules.
 FK references are resolved in bounded joins, not individual Python lookups.
 The disk-backed metadata registry still supplies history ownership/clocks and
-future-target membership. Numeric observations are cached only as consumers
-need them: the finite-training-amount guard may stop after a prefix, while
+future-target membership. Its SQLite page-cache budget is 64 MiB, independent
+of source cardinality; Arrow and native allocations are separate. Numeric
+observations are cached only as consumers need them: the finite-training-amount
+guard may stop after a prefix, while
 FutureSubgraph completes its declared statistic fields. The same eligible
 history, availability and label rules apply.
 
