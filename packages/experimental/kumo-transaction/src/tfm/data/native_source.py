@@ -32,7 +32,7 @@ from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.relational import RelationalTable
 from tfm.contracts.schema import ensure_utc
 from tfm.contracts.table_source import TableSource
-from tfm.data._native_keys import key_columns
+from tfm.data._native_keys import dense_integer_order, key_columns
 from tfm.data.validation.schema import PROHIBITED_INPUT_KEYS
 
 ROW_ID = "__tfm_row_id"
@@ -200,6 +200,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         self._number_offsets: dict[tuple[str, str], int] = {}
         self._row_identity_tables: set[str] = set()
         self._direct_clocks: set[str] = set()
+        self._metadata_registry: set[str] = set()
         self.direct_tables: set[str] = set()
         self.canonical_graph_order = False
         self.same_clocks: dict[str, bool] = {}
@@ -263,14 +264,13 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             row_identity = len(table.key) == 1
             for block in self._blocks(table.name, list(table.key)):
                 values = block.column(table.key[0])
-                row_identity &= (
-                    pa.types.is_int64(values.type)
-                    and not values.null_count
-                    and (
-                        not len(values)
-                        or (
-                            values[0].as_py() == count
-                            and bool(
+                if row_identity:
+                    row_identity = (
+                        pa.types.is_int64(values.type)
+                        and not values.null_count
+                        and (
+                            not len(values)
+                            or bool(
                                 pc.all(
                                     pc.equal(
                                         values,
@@ -279,12 +279,9 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                         ),
                                     )
                                 ).as_py()
-                                if len(values) > 1
-                                else True
                             )
                         )
                     )
-                )
                 encoded, ordered = key_columns(
                     block, table.key, f"{table.name}.key", _key, canonical=True
                 )
@@ -313,10 +310,22 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         self.connection.execute(
             "CREATE TABLE canonical_ranks (table_name TEXT,code INTEGER,rank INTEGER,PRIMARY KEY(table_name,code))"
         )
-        self.connection.execute(
-            "INSERT INTO canonical_ranks SELECT table_name,code,ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY canonical_key)-1 FROM identities"
-        )
+        for table in self.original.tables:
+            if table.role != "labels" and table.name not in self._row_identity_tables:
+                self.connection.execute(
+                    "INSERT INTO canonical_ranks SELECT table_name,code,ROW_NUMBER() OVER (ORDER BY canonical_key)-1 FROM identities WHERE table_name=?",
+                    (table.name,),
+                )
         self.connection.commit()
+
+    def _key_order(self, name: str, start: int, stop: int) -> pa.Array:
+        if name in self._row_identity_tables:
+            return dense_integer_order(start, stop, self.counts[name])
+        ranks = self.connection.execute(
+            "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
+            (name, start, stop),
+        )
+        return pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32())
 
     def code(self, table: str, key: tuple[Any, ...]) -> int:
         """Resolve an anchor/FK through the persisted source identity registry."""
@@ -334,14 +343,12 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             if self._snapshot_stat(self.original.files[name]) != self._source_stats[name]:
                 raise SchemaError(f"{name}: direct source snapshot changed before ingestion")
 
-    def _can_bind_directly(self, table: RelationalTable) -> bool:
+    def _has_direct_keys(self, table: RelationalTable) -> bool:
         if table.name not in self._row_identity_tables or table.name in self.original.event_labels:
             return False
         if table.immutable:
             if any(role.child == table.name for role in self.original.relationships):
                 return False
-        elif not self.graph_only or table.name not in self._direct_clocks:
-            return False
         schema = pq.read_schema(self.original.files[table.name])
         for role in self.original.relationships:
             if role.child != table.name:
@@ -353,6 +360,13 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 or schema.field(role.columns[0]).type != pa.int64()
             ):
                 return False
+        return True
+
+    def _can_bind_directly(self, table: RelationalTable) -> bool:
+        if not self._has_direct_keys(table):
+            return False
+        if not table.immutable and (not self.graph_only or table.name not in self._direct_clocks):
+            return False
         for block in self._blocks(table.name, list(set(table.numeric.values()))):
             for column in set(table.numeric.values()):
                 values = block.column(column)
@@ -411,10 +425,16 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             pa.types.is_timestamp(schema.field(column).type)
             for column in (table.event_time, table.available_at)
         )
+        record = self.graph_only and self._has_direct_keys(table)
+        columns = {table.event_time, table.available_at, *expected}
+        if record:
+            for role in self.original.relationships:
+                if role.child == table.name:
+                    columns.update(role.columns)
+                    if role.available_at is not None:
+                        columns.add(role.available_at)
         count = 0
-        for block in self._blocks(
-            table.name, list(dict.fromkeys((table.event_time, table.available_at, *expected)))
-        ):
+        for block in self._blocks(table.name, sorted(columns)):
             if not block.num_rows:
                 continue
             available = _clocks(block, table.available_at, f"{table.name}.{table.available_at}")
@@ -424,20 +444,88 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 raise SchemaError(
                     f"{table.name}.{metadata.available_us}: graph availability differs from declared clock"
                 )
-            ranks = self.connection.execute(
-                "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
-                (table.name, count, count + block.num_rows),
-            )
-            wanted = pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32())
+            wanted = self._key_order(table.name, count, count + block.num_rows)
             order = block.column(metadata.canonical_order)
             if order.null_count or not bool(pc.all(pc.equal(order, wanted)).as_py()):
                 raise SchemaError(
                     f"{table.name}.{metadata.canonical_order}: graph order differs from inverse typed-key rank"
                 )
             compatible &= bool(pc.all(pc.equal(available, event)).as_py())
+            if record:
+                self._register_direct_metadata(table, block, count, available, event)
             count += block.num_rows
+        if record:
+            self._metadata_registry.add(table.name)
         if compatible:
             self._direct_clocks.add(table.name)
+
+    def _record_links(
+        self, role: str, codes: list[int | None], start: int, observed: list[int | None]
+    ) -> None:
+        self.connection.executemany(
+            "INSERT INTO links VALUES (?,?,?,?)",
+            (
+                (role, parent, start + i, known)
+                for i, (parent, known) in enumerate(zip(codes, observed, strict=True))
+                if parent is not None
+            ),
+        )
+        counts = Counter(code for code in codes if code is not None)
+        self.connection.executemany(
+            "INSERT INTO fanouts VALUES (?,?,?) ON CONFLICT(role,parent) DO UPDATE SET degree=degree+excluded.degree",
+            ((role, parent, degree) for parent, degree in counts.items()),
+        )
+
+    def _record_clocks(
+        self,
+        name: str,
+        start: int,
+        available: pa.Array | pa.ChunkedArray,
+        event: pa.Array | pa.ChunkedArray,
+    ) -> None:
+        self.connection.executemany(
+            "UPDATE identities SET available_us=?,event_us=? WHERE table_name=? AND code=?",
+            (
+                (known, at, name, start + i)
+                for i, (known, at) in enumerate(
+                    zip(available.to_pylist(), event.to_pylist(), strict=True)
+                )
+            ),
+        )
+
+    def _register_direct_metadata(
+        self,
+        table: RelationalTable,
+        block: pa.RecordBatch,
+        start: int,
+        available: pa.Array,
+        event: pa.Array,
+    ) -> None:
+        if not pc.all(pc.greater_equal(available, event)).as_py():
+            raise SchemaError(f"{table.name}: observation predates event time")
+        observed = available.to_pylist()
+        for role in self.original.relationships:
+            if role.child != table.name:
+                continue
+            if role.available_at is not None:
+                known = (
+                    available
+                    if role.available_at == table.available_at
+                    else _clocks(block, role.available_at, f"{table.name}.{role.name}")
+                )
+                if not pc.all(pc.equal(known, available)).as_py():
+                    raise UnsupportedCombinationError(
+                        f"{table.name}.{role.name}: native fixed-FK availability must equal row availability"
+                    )
+            values = block.column(role.columns[0])
+            invalid = pc.fill_null(
+                pc.or_(pc.less(values, 0), pc.greater_equal(values, self.counts[role.parent])),
+                False,
+            )
+            if bool(pc.any(invalid).as_py()):
+                raise SchemaError(f"{role.parent}.key: reference to a missing source row")
+            self._record_links(role.name, values.to_pylist(), start, observed)
+        self._record_clocks(table.name, start, available, event)
 
     def _foreign_codes(
         self, block: pa.RecordBatch, parent: str, columns: tuple[str, ...]
@@ -530,8 +618,11 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                 files[table.name] = path
                 continue
             direct = table.name in direct_tables
-            if direct and table.immutable:
-                tables.append(table)
+            if direct:
+                assert table.immutable or table.name in self._metadata_registry
+                tables.append(
+                    table if table.immutable else replace(table, event_time=table.available_at)
+                )
                 files[table.name] = self.original.files[table.name]
                 self.same_clocks[table.name] = True
                 self.direct_tables.add(table.name)
@@ -540,38 +631,23 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             writer = None
             count = 0
             self.same_clocks[table.name] = True
-            registry_columns = None
-            if direct:
-                required = {table.available_at, table.event_time}
-                for role in self.original.relationships:
-                    if role.child == table.name:
-                        required.update(role.columns)
-                        required.add(role.available_at)
-                registry_columns = sorted(column for column in required if column is not None)
+            recorded = table.name in self._metadata_registry
             try:
-                for block in self._blocks(table.name, registry_columns):
+                for block in self._blocks(table.name):
                     if any(name.startswith("__tfm_") for name in block.schema.names):
                         raise SchemaError(
                             f"{table.name}: __tfm_ columns are reserved for ingestion"
                         )
                     projected = pa.Table.from_batches([block])
-                    if not direct:
-                        projected = projected.append_column(
-                            ROW_ID, pa.array(range(count, count + block.num_rows), type=pa.int64())
-                        )
-                    if not direct:
-                        ranks = self.connection.execute(
-                            "SELECT rank FROM canonical_ranks WHERE table_name=? AND code>=? AND code<? ORDER BY code",
-                            (table.name, count, count + block.num_rows),
-                        )
-                        projected = projected.append_column(
-                            KEY_ORDER,
-                            pa.array((MAX_KEY_ORDER - row[0] for row in ranks), type=pa.uint32()),
-                        )
+                    projected = projected.append_column(
+                        ROW_ID, pa.array(range(count, count + block.num_rows), type=pa.int64())
+                    ).append_column(
+                        KEY_ORDER, self._key_order(table.name, count, count + block.num_rows)
+                    )
                     # Native numeric encoders distinguish NULL (missing) from
                     # non-finite observations. Normalize only declared numeric
                     # inputs; their presence masks remain explicit at delivery.
-                    for column in () if direct else set(table.numeric.values()):
+                    for column in set(table.numeric.values()):
                         values = projected.column(column)
                         projected = projected.set_column(
                             projected.schema.get_field_index(column),
@@ -630,7 +706,7 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                     for i, role in enumerate(self.original.relationships):
                         if role.child != table.name:
                             continue
-                        if role.available_at is not None:
+                        if role.available_at is not None and not recorded:
                             known = _clocks(block, role.available_at, f"{table.name}.{role.name}")
                             if (
                                 table.available_at is None
@@ -641,24 +717,13 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                                 raise UnsupportedCombinationError(
                                     f"{table.name}.{role.name}: native fixed-FK availability must equal row availability"
                                 )
-                        if direct:
-                            # Parent keys were proved to be exactly 0..N-1.
-                            # Their native FK values need validation, not a second lookup.
-                            values = block.column(role.columns[0])
-                            invalid = pc.fill_null(
-                                pc.or_(
-                                    pc.less(values, 0),
-                                    pc.greater_equal(values, self.counts[role.parent]),
-                                ),
-                                False,
-                            )
-                            if bool(pc.any(invalid).as_py()):
-                                raise SchemaError(
-                                    f"{role.parent}.key: reference to a missing source row"
-                                )
-                            codes = values.to_pylist()
-                        else:
-                            codes = self._foreign_codes(block, role.parent, role.columns)
+                        # Validated logical metadata survives physical-name or
+                        # feature normalization. Reuse it without double recording.
+                        codes = (
+                            block.column(role.columns[0]).to_pylist()
+                            if recorded
+                            else self._foreign_codes(block, role.parent, role.columns)
+                        )
                         projected = projected.append_column(
                             f"__tfm_fk_{i}", pa.array(codes, type=pa.int64())
                         )
@@ -667,49 +732,22 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
                             if table.immutable
                             else projected.column(AVAILABLE_US).to_pylist()
                         )
-                        self.connection.executemany(
-                            "INSERT INTO links VALUES (?,?,?,?)",
-                            (
-                                (role.name, parent, count + i, known)
-                                for i, (parent, known) in enumerate(
-                                    zip(codes, observed, strict=True)
-                                )
-                                if parent is not None
-                            ),
+                        if not recorded:
+                            self._record_links(role.name, codes, count, observed)
+                    if not table.immutable and not recorded:
+                        self._record_clocks(
+                            table.name,
+                            count,
+                            projected.column(AVAILABLE_US),
+                            projected.column(EVENT_US),
                         )
-                        counts = Counter(code for code in codes if code is not None)
-                        self.connection.executemany(
-                            "INSERT INTO fanouts VALUES (?,?,?) ON CONFLICT(role,parent) DO UPDATE SET degree=degree+excluded.degree",
-                            ((role.name, parent, degree) for parent, degree in counts.items()),
-                        )
-                    if not table.immutable:
-                        self.connection.executemany(
-                            "UPDATE identities SET available_us=?,event_us=? WHERE table_name=? AND code=?",
-                            (
-                                (known, event, table.name, count + i)
-                                for i, (known, event) in enumerate(
-                                    zip(
-                                        projected.column(AVAILABLE_US).to_pylist(),
-                                        projected.column(EVENT_US).to_pylist(),
-                                        strict=True,
-                                    )
-                                )
-                            ),
-                        )
-                    if not direct:
-                        if writer is None:
-                            writer = pq.ParquetWriter(path, projected.schema)
-                        writer.write_table(projected)
+                    if writer is None:
+                        writer = pq.ParquetWriter(path, projected.schema)
+                    writer.write_table(projected)
                     count += block.num_rows
             finally:
                 if writer is not None:
                     writer.close()
-            if direct:
-                # Metadata validation proved equality, including distinct clock names.
-                tables.append(replace(table, event_time=table.available_at))
-                files[table.name] = self.original.files[table.name]
-                self.direct_tables.add(table.name)
-                continue
             if writer is None:
                 empty = pa.Table.from_batches(
                     [], schema=pq.read_schema(self.original.files[table.name])

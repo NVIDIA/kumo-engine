@@ -319,10 +319,12 @@ def test_direct_registry_reads_only_clocks_and_fks(tmp_path, relationship_clock)
             assert prepared.direct_tables == set(source.files)
     assert reads
     assert all("undeclared_payload" not in columns for columns in reads)
-    # Feature validation has its own projected scan, separate from the registry.
+    # Clock/rank/FK validation and registry population share one bounded pass.
+    # Features are still validated in a separate projected scan.
     registry_reads = [columns for columns in reads if "account_id" in columns]
-    assert registry_reads
-    expected = {"at", "account_id"}
+    assert len(registry_reads) == 2
+    assert len([columns for columns in reads if "at" in columns]) == 2
+    expected = {"at", "account_id", "clock_us", "key_order"}
     assert all(columns <= expected | {"fk_known_at"} for columns in registry_reads)
     if relationship_clock:
         assert expected | {"fk_known_at"} in registry_reads
@@ -418,6 +420,9 @@ def test_cross_table_physical_names_normalize_affected_children(
             if collision == "cascade":
                 expected.add("daily___tfm_row")
             assert inputs.normalized.direct_tables == expected
+            assert {
+                row[0] for row in inputs.normalized.connection.execute("SELECT degree FROM fanouts")
+            } == {13}
             edge_count = 10 if sharing == "shared" else 20
             assert (
                 batch.edge_index[("accounts", "daily_balances_account", "daily_balances")].shape[1]

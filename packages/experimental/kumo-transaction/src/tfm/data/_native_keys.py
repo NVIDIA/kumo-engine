@@ -6,6 +6,7 @@
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as arrow_compute
 
@@ -13,6 +14,36 @@ from tfm.contracts.errors import SchemaError
 from tfm.data.relational import key_token
 
 pc: Any = arrow_compute
+
+
+def dense_integer_order(start: int, stop: int, count: int) -> pa.Array:
+    """Inverse typed-key ranks for a bounded slice of dense int64 row keys.
+
+    Decimal prefixes precede their closing JSON delimiter: 10 sorts before 1.
+    Count smaller prefixes and descendants by digit length, without enumerating
+    the table or sorting. All intermediates fit int64 for the uint32 row limit.
+    """
+    if not 0 <= start <= stop <= count <= 2**32:
+        raise ValueError("Dense key ranks require a bounded slice of at most 2**32 rows")
+    result = np.empty(stop - start, dtype=np.uint32)
+    digits = len(str(max(count - 1, 0)))
+    for width in range(1, digits + 1):
+        begin = max(start, 0 if width == 1 else 10 ** (width - 1))
+        end = min(stop, 10**width)
+        if begin >= end:
+            continue
+        keys = np.arange(begin, end, dtype=np.int64)
+        ranks = np.zeros(end - begin, dtype=np.int64)
+        for length in range(1, digits + 1):
+            lower = 0 if length == 1 else 10 ** (length - 1)
+            bound = (
+                keys // 10 ** (width - length)
+                if length <= width
+                else (keys + 1) * 10 ** (length - width)
+            )
+            ranks += np.clip(bound - lower, 0, min(count, 10**length) - lower)
+        result[begin - start : end - start] = (2**32 - 1 - ranks).astype(np.uint32)
+    return pa.array(result, type=pa.uint32())
 
 
 def _surround(values: pa.Array, left: str, right: str) -> pa.Array:

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Compute exact typed-key ranks for verified dense int64 row keys in bounded
+  batches without a SQLite rank sort. Combine direct clock/rank/FK validation
+  with registry population; retain snapshot checks, original feature files,
+  normalized fallbacks and SQLite's existing downstream consumers.
+
 - Normalize affected tables when compiled forward/reverse relationship names
   collide anywhere in the native plan, including distinct cross-table FKs and
   collisions introduced by fallback PK names. Preserve all logical edge types.

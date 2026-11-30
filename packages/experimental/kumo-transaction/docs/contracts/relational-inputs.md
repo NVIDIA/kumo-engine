@@ -227,8 +227,14 @@ callers select `graph_only=True`; that plan rejects history/hybrid requests.
 Sequence and hybrid plans keep normalization and their existing ownership,
 deduplication and truncation projection. This capability does not remove key,
 clock or relationship validation or the disk-backed metadata registry.
-The direct registry pass reads only clocks and FK columns; declared feature
-validation runs in separate projected scans, without decoding undeclared payloads.
+For verified dense int64 row keys, inverse typed-key ranks are computed in bounded
+batches without a SQLite canonical-rank sort. This preserves the integer-token
+order (for example, `10` precedes `1`); other keys keep the existing sort.
+One bounded metadata pass validates clocks, supplied ranks and FKs while
+populating the direct registry. Declared feature validation remains separate,
+without decoding undeclared payloads. Snapshot checks and the original feature
+Parquet are preserved. SQLite still serves anchors, amount eligibility, history
+projection and future targets; this does not eliminate registry construction.
 
 Native bindings escape literal filenames, including glob characters in parent
 directories, so the indexed file is the one validated and fingerprinted.

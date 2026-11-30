@@ -14,12 +14,84 @@ import pytest
 from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.relational import RelationalForeignKey, RelationalTable
 from tfm.contracts.table_source import TableSource
-from tfm.data._native_keys import key_columns
+from tfm.data._native_keys import dense_integer_order, key_columns
 from tfm.data.native_source import KEY_ORDER, ROW_ID, NativeSourceFiles, _key
 from tfm.data.native_validation import require_training_amount
 from tfm.data.relational import key_token
 
 START = datetime(2024, 1, 1, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 10, 11, 20, 100, 101, 1000, 1001, 10000, 10001])
+def test_dense_key_ranks_match_typed_json_order_in_bounded_blocks(count):
+    ordered = sorted(range(count), key=lambda key: key_token((key,)))
+    expected = {key: 2**32 - 1 - rank for rank, key in enumerate(ordered)}
+    assert dense_integer_order(0, 0, count).to_pylist() == []
+    for start in range(0, count, 37):
+        stop = min(start + 37, count)
+        assert dense_integer_order(start, stop, count).to_pylist() == [
+            expected[key] for key in range(start, stop)
+        ]
+
+
+def test_dense_key_ranks_at_uint32_limit_match_decimal_trie_oracle():
+    def subtree(prefix, count):
+        if prefix == 0:
+            return 1
+        low, high, size = prefix, prefix + 1, 0
+        while low < count:
+            size += min(count, high) - low
+            low, high = low * 10, high * 10
+        return size
+
+    def rank(key, count):
+        if key == 0:
+            return 0
+        result, prefix = 1, ""
+        for digit in str(key):
+            for earlier in range(1 if not prefix else 0, int(digit)):
+                result += subtree(int(prefix + str(earlier)), count)
+            prefix += digit
+        return result + subtree(key, count) - 1
+
+    for count in (2**32 - 1, 2**32):
+        for start in (0, 8, 98, 998, 9998, 99998, 999998, 9999998, 99999998, 999999998, count - 3):
+            stop = min(start + 5, count)
+            assert dense_integer_order(start, stop, count).to_pylist() == [
+                2**32 - 1 - rank(key, count) for key in range(start, stop)
+            ]
+
+
+@pytest.mark.parametrize("kind", ["dense", "permuted", "gapped", "string", "composite"])
+@pytest.mark.parametrize("block_size", [1, 3, 65536])
+def test_dense_sources_skip_sql_rank_rows_without_changing_normalized_order(
+    tmp_path, kind, block_size
+):
+    source = source_files(tmp_path)
+    table = pq.read_table(source.files["events"])
+    keys = {
+        "dense": [0, 1, 2, 3],
+        "permuted": [1, 0, 2, 3],
+        "gapped": [0, 1, 2, 4],
+        "string": ["0", "1", "2", "3"],
+        "composite": [0, 1, 2, 3],
+    }[kind]
+    table = table.set_column(table.schema.get_field_index("id"), "id", pa.array(keys))
+    columns = ("id",)
+    if kind == "composite":
+        table = table.append_column("tenant", pa.array([0] * 4))
+        columns = ("tenant", "id")
+    pq.write_table(table, source.files["events"])
+    source = replace(source, tables=(source.tables[0], replace(source.tables[1], key=columns)))
+    expected_keys = [tuple(row[column] for column in columns) for row in table.to_pylist()]
+    order = {key: 2**32 - 1 - i for i, key in enumerate(sorted(expected_keys, key=key_token))}
+    with NativeSourceFiles(source, tmp_path / "work", block_size=block_size) as prepared:
+        assert prepared.connection.execute(
+            "SELECT COUNT(*) FROM canonical_ranks WHERE table_name='events'"
+        ).fetchone()[0] == (0 if kind == "dense" else 4)
+        assert pq.read_table(prepared.source.files["events"])[KEY_ORDER].to_pylist() == [
+            order[key] for key in expected_keys
+        ]
 
 
 @pytest.mark.parametrize(
