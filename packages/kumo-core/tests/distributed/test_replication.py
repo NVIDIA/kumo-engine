@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from kumo_core.distributed.replication import ReplicationWorker, Replicator
+from kumo_core.distributed.replication import ArtifactReceiver, Replicator
 from kumo_core.io.artifact import ArtifactFile
 from pyarrow.fs import FileSystem, LocalFileSystem
 
@@ -20,7 +20,7 @@ def _filesystem(name: str) -> FileSystem:
     return LocalFileSystem()
 
 
-def _receiver(root: Path, monkeypatch: pytest.MonkeyPatch) -> ReplicationWorker:
+def _receiver(root: Path, monkeypatch: pytest.MonkeyPatch) -> ArtifactReceiver:
     ray = pytest.importorskip("ray")
     monkeypatch.setattr(
         ray,
@@ -29,7 +29,7 @@ def _receiver(root: Path, monkeypatch: pytest.MonkeyPatch) -> ReplicationWorker:
             get_node_id=lambda: "receiver", get_assigned_resources=lambda: {"CPU": 1}
         ),
     )
-    return ReplicationWorker(str(root))
+    return ArtifactReceiver(str(root))
 
 
 def test_notifications_download_while_later_files_are_still_uploading(

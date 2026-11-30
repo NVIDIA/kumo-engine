@@ -16,11 +16,10 @@ from types import TracebackType
 from typing import Any, Self
 from uuid import uuid4
 
-from pyarrow.fs import FileSystem
-
 from kumo_core.io.artifact import ArtifactFile, download_file, relative_path
 from kumo_core.sources.cpu import DOWNLOAD_OVERSUBSCRIPTION, download_workers
 from kumo_core.sources.parallel import WorkCancelled
+from pyarrow.fs import FileSystem
 
 logger = logging.getLogger(__name__)
 
@@ -153,8 +152,11 @@ class _Downloads:
     files: dict[str, tuple[ArtifactFile, Future[None]]] = field(default_factory=dict)
 
 
-class ReplicationWorker:
-    """Receive verified files in a bounded pool while uploads continue.
+class ArtifactReceiver:
+    """Receive verified files inside a worker actor while uploads continue.
+
+    This regular Python component owns publication-scoped download pools; it is
+    not a Ray actor. The containing actor forwards its replication RPCs here.
 
     Args:
         root: Persistent node-local scratch root.

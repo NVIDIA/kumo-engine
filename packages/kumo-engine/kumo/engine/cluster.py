@@ -18,7 +18,7 @@ from kumo_core.distributed import (
     ComputeWorker,
     WorkerPool,
 )
-from kumo_core.distributed.replication import ReplicationWorker, Replicator
+from kumo_core.distributed.replication import ArtifactReceiver, Replicator
 from kumo_core.io.artifact import ArtifactFile
 from kumo_core.sources.transfer import discard_destination
 from kumoapi.model_plan import TrainingTableGenerationPlan
@@ -91,8 +91,10 @@ def _replica_filesystem(store: ArtifactStore, name: str) -> FileSystem:
 
 
 class _ArtifactWorker:
+    """Engine artifact actor containing the shared core download receiver."""
+
     def __init__(self, root: str) -> None:
-        self._replication = ReplicationWorker(root)
+        self._receiver = ArtifactReceiver(root)
         from kumo.settings import configure
 
         configure(scratch_dir=self.root)
@@ -102,12 +104,12 @@ class _ArtifactWorker:
     @property
     def root(self) -> Path:
         """Return the persistent node-local artifact root."""
-        return self._replication.root
+        return self._receiver.root
 
     @property
     def node_id(self) -> str:
         """Return the Ray node containing this artifact producer."""
-        return self._replication.node_id
+        return self._receiver.node_id
 
     def begin(self, publication: str, filesystem: Callable[[str], FileSystem]) -> None:
         """Open a receiver publication using worker-local authentication.
@@ -118,7 +120,7 @@ class _ArtifactWorker:
         Raises:
             ValueError: If the publication is invalid or already open.
         """
-        self._replication.begin(publication, filesystem)
+        self._receiver.begin(publication, filesystem)
 
     def receive(self, publication: str, directory: str, entry: ArtifactFile) -> None:
         """Delegate one upload notification to the composed receiver.
@@ -131,7 +133,7 @@ class _ArtifactWorker:
             ValueError: If the file is unsafe or already scheduled.
             KeyError: If the publication is not open.
         """
-        self._replication.receive(publication, directory, entry)
+        self._receiver.receive(publication, directory, entry)
 
     def abort(self, publication: str) -> None:
         """Drain an unfinished publication without changing installed artifacts.
@@ -139,7 +141,7 @@ class _ArtifactWorker:
         Args:
             publication: Transfer to cancel; closed transfers are ignored.
         """
-        self._replication.abort(publication)
+        self._receiver.abort(publication)
 
     def complete(
         self,
@@ -166,7 +168,7 @@ class _ArtifactWorker:
 
         if not isinstance(completion, _CompletedArtifact):
             raise TypeError("Invalid replica completion metadata")
-        prefetched = self._replication.seal(publication, files)
+        prefetched = self._receiver.seal(publication, files)
         artifact, store = completion.artifact, completion.store
         if not files:
             return self.ensure(store, artifact)

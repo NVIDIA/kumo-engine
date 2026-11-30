@@ -108,6 +108,11 @@ settings. Existing local calls retain their behavior when no cluster is selected
 
 ## Pipelined transfer
 
+Each selected node runs one Engine `_ArtifactWorker` actor. It contains core's
+`ArtifactReceiver`, a regular Python object managing download pools and transfer
+state. The actor forwards replication RPCs to this receiver; the receiver is not
+a separate actor or worker process.
+
 After each data file upload closes successfully, the producer broadcasts its
 relative path, byte size, and SHA-256 to every peer. Receiver RPCs queue work in
 bounded download pools and return without waiting for disk I/O. Receivers start

@@ -562,15 +562,16 @@ def test_artifact_worker_composes_receiver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Producer RPCs delegate to a receiver without inheriting its implementation."""
-    from kumo_core.distributed.replication import ReplicationWorker
+    from kumo_core.distributed.replication import ArtifactReceiver
     from kumo_core.io.artifact import ArtifactFile
 
     worker = _worker(tmp_path / "worker", monkeypatch)
-    assert not isinstance(worker, ReplicationWorker)
-    assert isinstance(worker._replication, ReplicationWorker)
-    receiver = worker._replication
-    for method in ("begin", "receive", "abort"):
-        monkeypatch.setattr(receiver, method, Mock())
+    assert not isinstance(worker, ArtifactReceiver)
+    assert isinstance(worker._receiver, ArtifactReceiver)
+    receiver = worker._receiver
+    methods = {name: Mock() for name in ("begin", "receive", "abort")}
+    for name, method in methods.items():
+        monkeypatch.setattr(receiver, name, method)
     filesystem = Mock()
     entry = ArtifactFile("data", 4, "digest")
 
@@ -578,9 +579,9 @@ def test_artifact_worker_composes_receiver(
     worker.receive("publication", "remote", entry)
     worker.abort("publication")
 
-    receiver.begin.assert_called_once_with("publication", filesystem)
-    receiver.receive.assert_called_once_with("publication", "remote", entry)
-    receiver.abort.assert_called_once_with("publication")
+    methods["begin"].assert_called_once_with("publication", filesystem)
+    methods["receive"].assert_called_once_with("publication", "remote", entry)
+    methods["abort"].assert_called_once_with("publication")
     assert worker.identity() == (receiver.node_id, str(receiver.root))
 
 
