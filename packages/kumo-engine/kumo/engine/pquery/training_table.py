@@ -39,6 +39,7 @@ from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
 
 if TYPE_CHECKING:
+    from kumo.engine.pquery.predictive_query import PredictiveQuery
     from kumo.engine.trainer.output_config import TrainingTableOutputConfig
 
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
@@ -258,10 +259,10 @@ class TrainingTable:
     @classmethod
     def _from_rows(
         cls,
-        source_table: SourceTable,
+        source_table: SourceTable | Path,
         spec: TrainingTableSpec,
         *,
-        pq: "PredictiveQuery",  # noqa: F821
+        pq: "PredictiveQuery",
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
@@ -305,12 +306,17 @@ class TrainingTable:
         started = start()
         run_id = new_run_id()
         run_dir = train_table_scratch_dir(run_id)
-        rows_path, staged = stage_source_table(source_table,
-                                               run_dir / "source-table")
-        version = version or staged
-        source = source or provenance.source_table(
-            source_table.connector, source_table.table_name, source_table.sql,
-            version, record_sources=_record_sources(snapshot))
+        if isinstance(source_table, Path):
+            if source is None:
+                raise ValueError("Downloaded training rows require source provenance")
+            rows_path = source_table
+        else:
+            rows_path, staged = stage_source_table(source_table,
+                                                  run_dir / "source-table")
+            version = version or staged
+            source = source or provenance.source_table(
+                source_table.connector, source_table.table_name, source_table.sql,
+                version, record_sources=_record_sources(snapshot))
         generation_plan = from_json_dict(
             to_json_dict(public_plan),
             TrainingTableGenerationPlan,
