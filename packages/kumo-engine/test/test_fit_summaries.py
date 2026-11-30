@@ -85,6 +85,18 @@ def test_binary_test_summaries_count_every_holdout_row(graph):
     assert set(stored.arrays) == {'True_PROB'}
 
 
+def test_holdout_predictions_use_the_scoring_default_threshold(graph):
+    _, summaries, holdout = _fit(
+        graph, 'PREDICT COUNT(events.*, 0, 7, days) > 0 FOR EACH ents.ID',
+        threshold=0.9)
+
+    p = holdout['True_PROB'].to_numpy()
+    y = holdout['TARGET'].to_numpy(dtype=bool)
+    pred = holdout['TARGET_PRED'].to_numpy(dtype=bool)
+    assert (pred == (p > 0.9)).all()
+    assert summaries['test/accuracy'].value == pytest.approx(np.mean(pred == y))
+
+
 def test_regression_test_summaries_count_every_holdout_row(graph):
     result, summaries, holdout = _fit(
         graph, 'PREDICT SUM(events.V, 0, 7, days) FOR EACH ents.ID')
