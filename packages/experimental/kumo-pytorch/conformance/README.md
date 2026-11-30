@@ -387,10 +387,13 @@ those dimensions.
 | `sequence_permutation` | a second run, and row and request order, give the same sequences |
 
 [G-GRAPH-001](spec/guarantees/G-GRAPH-001/guarantee.md) states the graph rules.
-A layer-by-layer expansion is rebuilt from the engine's own output, so it holds
+The conformance reference rebuilds a layer-by-layer expansion from the engine's own output, so it holds
 whichever tied neighbor was kept: layer 0's frontier is the root, a frontier
 node's kept neighbors are the traversal's edges at it, and the next frontier is
-every kept neighbor, expanded again if reached before, as the in-memory engine does. At
+every kept neighbor in the in-memory reference. DiskGraph uses a first-discovery
+frontier by default. Its explicit `revisit_nodes=True` setting permits later-hop
+expansion. The cyclic regression in `tests/test_graph_edge_uniqueness.py`
+exercises both policies with different fanouts. At
 each frontier node the kept neighbors must be candidates (keys join, dated at or
 before the cutoff unless static) with the clocks of the `fanout` most recent candidates;
 every node is the root or an edge's end, and every edge leaves the frontier. A
