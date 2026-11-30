@@ -34,8 +34,8 @@ def test_retry_budget_reaches_the_trainer_constructor(tmp_path, monkeypatch,
     cfg.optimization.batch_size = [65]
     cfg.optimization.max_val_steps, cfg.optimization.max_test_steps = steps
     trainer = SimpleNamespace(
-        log_dir=str(tmp_path), random_state_seed=0, num_experiments=1,
-        max_tries=3, min_retry_batch_size=16, max_epochs=1,
+        log_dir=str(tmp_path), random_state_seed=0, binary_threshold=None,
+        num_experiments=1, max_tries=3, min_retry_batch_size=16, max_epochs=1,
         min_steps_per_epoch=1, max_steps_per_epoch=1, tune_metric='auroc',
         disable_compilation=True, _raise_fake_trial_error_msg=None,
         checkpoint_path=None, encoders=None,
