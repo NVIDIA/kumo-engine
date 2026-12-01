@@ -703,6 +703,21 @@ def retained_execution(modules, tmp_path):
                            pipeline=pipeline)
 
 
+@pytest.mark.parametrize('producer,observed', [
+    (None, 'native'), ('native', None), ('native', 'isolated'),
+    ('isolated', 'native'), ('unknown', 'unknown'),
+])
+def test_verdict_rejects_unverified_package_environment(
+        modules, retained_execution, producer, observed):
+    e = retained_execution
+    if producer is not None:
+        e.spec['package_environment'] = producer
+    if observed is not None:
+        e.report['package_environment'] = observed
+    with pytest.raises(ValueError, match='package environment differs'):
+        modules.run.verdict(e.report, e.spec, e.job, e.pipeline)
+
+
 @pytest.mark.parametrize('state',
                          ['Failed', 'Stopped', 'Stopping', 'Executing'])
 def test_completed_job_cannot_qualify_failed_pipeline(modules,
@@ -1581,42 +1596,71 @@ def test_studio_input_keeps_original_code_outputs_and_receipt(
             upload.read_bytes()) != modules.evidence.digest(before)
 
 
+@pytest.mark.parametrize('isolated', [False, True])
 @pytest.mark.parametrize('custom', [False, True])
-def test_bootstrap_separates_tool_lock_and_candidate_product_dependencies(tmp_path, custom):
+def test_bootstrap_installs_candidate_with_the_selected_python(tmp_path, isolated, custom):
     import ast
     tree = ast.parse((HERE / 'bootstrap.py').read_text())
-    loop = next(node for node in ast.walk(tree)
-                if isinstance(node, ast.For) and isinstance(node.target, ast.Tuple)
-                and [n.id for n in node.target.elts] == ['name', 'requirements'])
+    install = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.With)
+        and "'product-install.log'" in ast.unparse(node.items[0].context_expr))
     captured = []
-    calls = []
-    evidence = tmp_path / 'evidence'
-    evidence.mkdir()
-
-    def remaining(root, cap):
-        calls.append(cap)
-        return min(2000, cap)
-    scope = dict(sys=sys, payload=tmp_path, python=tmp_path / 'venv/bin/python',
-                 root=tmp_path, evidence=evidence,
-                 config={'candidate': {'wheel_file': 'candidate.whl'}},
-                 subprocess=subprocess, budget=SimpleNamespace(remaining=remaining),
-                 helpers=SimpleNamespace(execute=lambda command, cwd, log, timeout:
-                                         captured.append((command, timeout)) or 0))
+    (tmp_path / 'evidence').mkdir()
+    python = str(tmp_path / 'venv/bin/python') if isolated else sys.executable
+    scope = dict(
+        sys=sys, payload=tmp_path, python=python, root=tmp_path,
+        evidence=tmp_path / 'evidence',
+        package_environment='isolated' if isolated else 'native',
+        config={'candidate': {
+            'wheel_file': 'candidate.whl'
+        }}, budget=SimpleNamespace(remaining=lambda root, cap: cap),
+        helpers=SimpleNamespace(execute=lambda command, cwd, log, timeout:
+                                captured.append((command, timeout)) or 0))
     if custom:
-        scope['config']['workload'] = dict(wheels=['diskgraph.whl', 'kumo_pytorch.whl'])
-    exec(compile(ast.Module(body=[loop], type_ignores=[]), '<bootstrap-install>', 'exec'), scope)
-    assert calls == [1200, 1200]
-    kernel, product = captured
-    assert '--require-hashes' in kernel[0]
-    assert str(tmp_path / 'kernel-requirements.txt') in kernel[0]
-    assert '--require-hashes' not in product[0]
+        scope['config']['workload'] = dict(wheels=['customer.whl'])
+    exec(
+        compile(ast.Module(body=[install], type_ignores=[]),
+                '<bootstrap-install>', 'exec'), scope)
+    [(command, timeout)] = captured
+    assert command[:8] == [sys.executable, '-I', '-m', 'pip', '--isolated',
+                           '--python', python, 'install']
     extras = '[sagemaker,pytorch]' if custom else '[sagemaker]'
-    assert str(tmp_path / 'candidate.whl') + extras in product[0]
-    assert product[0][product[0].index('--index-url') + 1] == 'https://pypi.org/simple'
-    if custom:
-        for name in ('diskgraph.whl', 'kumo_pytorch.whl'):
-            assert str(tmp_path / name) in product[0]
-            assert str(tmp_path / name) not in kernel[0]
+    assert str(tmp_path / 'candidate.whl') + extras in command
+    assert (str(tmp_path / 'customer.whl') in command) is custom
+    assert '--require-hashes' not in command
+    assert timeout == 1200
+
+
+def test_ui_replay_does_not_label_legacy_evidence_native(modules, tmp_path, monkeypatch):
+    monkeypatch.setattr(modules.run, 'verify_existing',
+                        lambda args, root: {'status': 'passed'})
+    output = tmp_path / 'output'
+    assert modules.run.main([
+        '--execute', '--ui-run', str(tmp_path / 'retained'),
+        '--producer-commit', 'a' * 40, '--output-dir', str(output),
+    ]) == 0
+    assert 'package_environment' not in json.loads(
+        (output / 'summary.json').read_text())
+
+
+def test_bootstrap_registers_an_isolated_native_kernel(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location('bootstrap', HERE / 'bootstrap.py')
+    bootstrap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bootstrap)
+    write = Mock(return_value=str(tmp_path / 'kernel-spec'))
+    install = Mock()
+    monkeypatch.setitem(sys.modules, 'ipykernel.kernelspec',
+                        SimpleNamespace(write_kernel_spec=write))
+    monkeypatch.setitem(sys.modules, 'jupyter_client.kernelspec',
+                        SimpleNamespace(KernelSpecManager=lambda: SimpleNamespace(
+                            install_kernel_spec=install)))
+    monkeypatch.setattr(sys, 'argv', ['-c', str(tmp_path / 'kernel-spec'), 'candidate'])
+    exec(compile(bootstrap.REGISTER_KERNEL, '<register-kernel>', 'exec'), {})
+    write.assert_called_once_with(str(tmp_path / 'kernel-spec'),
+                                  overrides={'display_name': 'Kumo test candidate'},
+                                  python_arguments=['-I'])
+    install.assert_called_once_with(str(tmp_path / 'kernel-spec'),
+                                    kernel_name='candidate', user=True)
 
 
 def test_phase_caps_are_retained_within_shared_work_deadline(tmp_path, monkeypatch):
@@ -2032,6 +2076,7 @@ def test_actions_dispatch_selects_customer_workload(tmp_path, monkeypatch, selec
     monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
     monkeypatch.setenv('SAGEMAKER_TEST_CANDIDATE', str(candidate))
     monkeypatch.setenv('WORKLOAD', selected)
+    monkeypatch.setenv('PACKAGE_ENVIRONMENT', 'isolated')
     monkeypatch.setenv('SCENARIO', 'engine')
     monkeypatch.setenv('ENGINE_ONLY', 'true')
     commands = []
@@ -2040,6 +2085,7 @@ def test_actions_dispatch_selects_customer_workload(tmp_path, monkeypatch, selec
         exec(compile(script, '<actions-dispatch>', 'exec'), {})
     assert exit_info.value.code == 0
     command, = commands
+    assert command[command.index('--package-environment') + 1] == 'isolated'
     assert '--engine-checks-only' in command
     if selected == 'pytorch':
         assert command[command.index('--workload') + 1].endswith('/wheel_mlops_pytorch.py')

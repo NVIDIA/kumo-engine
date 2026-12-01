@@ -509,7 +509,7 @@ def test_all_cloud_jobs_get_pat_only_from_protected_environment_secret():
         assert found
     triggers = workflow.get('on', workflow.get(True))
     assert set(
-        triggers['workflow_dispatch']['inputs']) == {'mode', 'cluster_id'}
+        triggers['workflow_dispatch']['inputs']) == {'mode', 'cluster_id', 'package_environment'}
 
 
 @pytest.mark.parametrize('host', [

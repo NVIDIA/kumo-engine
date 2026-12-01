@@ -5,6 +5,7 @@
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import uuid
@@ -36,10 +37,49 @@ def notebook(spec, kernel_source=None):
         kernel_source = (HERE / 'lifecycle_kernel.py').read_text()
     code = 'CONFIG = ' + repr(
         spec) + '\n' + kernel_source + '\nexecute(CONFIG, dbutils)'
-    codes = [
-        "import platform; assert platform.machine() == 'x86_64', platform.machine()",
-        code
+    candidate = spec['candidate']
+    wheel = spec['assets'][candidate['wheel_file']]['path']
+    requirements = [
+        'kumo-engine[databricks,mlflow,s3,pytorch] @ ' +
+        Path(wheel).as_uri() + '#sha256=' + candidate['wheel_sha256']
     ]
+    for name in spec.get('workload', {}).get('wheels', ()):
+        asset = spec['assets'][name]
+        requirements.append(Path(asset['path']).as_uri() + '#sha256=' + asset['sha256'])
+    codes = [
+        'import hashlib, platform\n'
+        'from pathlib import Path\n'
+        "assert platform.machine() == 'x86_64', platform.machine()\n"
+        f"with Path({wheel!r}).open('rb') as candidate:\n"
+        f"    assert hashlib.file_digest(candidate, 'sha256').hexdigest() == "
+        f"{candidate['wheel_sha256']!r}",
+        '%pip install ' + shlex.join(requirements),
+        'dbutils.library.restartPython()',
+        code,
+    ]
+    if spec['package_environment'] == 'native':
+        asset = spec['assets']['wheel_mlops_lifecycle.py']
+        before_name = 'kumo-databricks-pip-' + spec['attempt']
+        codes[0] += (
+            '\nimport os, sys, tempfile\n'
+            f'helper_path = Path({asset["path"]!r})\n'
+            'helper_source = helper_path.read_bytes()\n'
+            f"assert hashlib.sha256(helper_source).hexdigest() == {asset['sha256']!r}\n"
+            "helper_scope = dict(__name__='lifecycle_pip', __file__=str(helper_path))\n"
+            "exec(compile(helper_source, str(helper_path), 'exec'), helper_scope)\n"
+            f'before = Path(tempfile.gettempdir()) / {before_name!r}\n'
+            'before.mkdir(mode=0o700)\n'
+            "pip_env = dict(os.environ, PYTHONPATH=os.pathsep.join(\n"
+            "    path for path in sys.path if Path(path).is_absolute()\n"
+            "    and Path(path).name in ('site-packages', 'dist-packages')))\n"
+            "pip_env.pop('DATABRICKS_TOKEN', None)\n"
+            "helper_scope['capture_pip_check'](sys.executable, '-Ps',\n"
+            "    before / 'pip-check-before.log', env=pip_env)\n"
+            "print((before / 'pip-check-before.log').read_text())"
+        )
+    else:
+        # The kernel stages and installs the verified wheel in an attempt venv.
+        codes = [codes[0], code]
     return dict(
         nbformat=4, nbformat_minor=5, metadata=dict(kernelspec=dict(
             name='python3', language='python', display_name='Python 3')),
@@ -85,7 +125,9 @@ def collect(client, run, spec, submitted, root):
             raise ValueError('Lifecycle output checksum mismatch: ' + name)
         (output / name).write_bytes(content)
     report = json.loads((output / 'lifecycle-result.json').read_text())
-    if (report.get('attempt') != spec['attempt']
+    if (spec.get('package_environment') not in ('native', 'isolated')
+            or report.get('package_environment') != spec['package_environment']
+            or report.get('attempt') != spec['attempt']
             or report.get('source_commit') != spec['source_commit']
             or report.get('wheel_sha256') != spec['candidate']['wheel_sha256']
             or report.get('payload') != spec['assets']
@@ -102,6 +144,8 @@ def collect(client, run, spec, submitted, root):
 
 
 def engine_verdict(report):
+    if report.get('package_environment') not in ('native', 'isolated'):
+        raise ValueError('Lifecycle report lacks its package environment')
     if report.get('lifecycle_status') not in ('passed', 'blocked'):
         raise ValueError('Lifecycle harness failed or lacks its overall status')
     custom = report.get('workload')
@@ -135,8 +179,16 @@ def engine_verdict(report):
     positive = all(states[n] == 'passed' for n in positive_names)
     complete = set(phases) == expected and all(s == 'passed'
                                                for s in states.values())
-    if (positive or complete) and report.get('pip_check_returncode') != 0:
-        raise ValueError('Lifecycle dependency admission did not pass')
+    if positive or complete:
+        if report.get('pip_check_returncode') != 0:
+            raise ValueError('Lifecycle dependency admission did not pass')
+        if (report['package_environment'] == 'native'
+                and (report.get('environment', {}).get('sha256')
+                     != report['wheel_sha256'] or report.get(
+                         'native_imports', {}).get('pytorch') != 'kumo.pytorch'
+                     or not report.get('native_imports', {}).get('transformers'))):
+            raise ValueError(
+                'Native Databricks notebook imports were not verified')
     return dict(positive_lifecycle='passed' if positive else 'incomplete',
                 engine_checks='passed' if complete else 'incomplete',
                 phases=states, full_qualification='incomplete',
@@ -243,8 +295,9 @@ def execute(args, root):
     folder = '/Shared/kumo_test_catalogue/KUMO_TEST/lifecycle'
     spec = dict(
         attempt=attempt, candidate=candidate, assets=assets,
-        expected_user=config['expected_user'], denied_storage=storage,
-        source_commit=commit, test_sources=sources,
+        package_environment=args.package_environment,
+        expected_user=config['expected_user'],
+        denied_storage=storage, source_commit=commit, test_sources=sources,
         cluster_id=config['cluster_id'],
         notebook_path=folder + '/kumo-test-lifecycle-' + attempt,
         experiment=folder + '/KUMO_TEST_MLOPS',
@@ -290,6 +343,8 @@ def main():
     parser.add_argument('--accelerator', choices=('cpu', 'gpu'), default='cpu')
     parser.add_argument('--cluster-id', required=True,
                         type=lambda value: configuration(value)['cluster_id'])
+    parser.add_argument('--package-environment', choices=('native', 'isolated'),
+                        default='native')
     parser.add_argument('--wheel', type=Path)
     parser.add_argument(
         '--workload', type=Path,
@@ -306,12 +361,13 @@ def main():
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
     report = dict(
         status='planned',
-        scope='Shared platform lifecycle in an isolated notebook environment')
+        scope='Shared lifecycle inside a Databricks notebook')
     try:
         if args.execute:
             report = execute(args, root)
     except Exception as error:
         report = dict(status='failed', error=str(error))
+    report['package_environment'] = args.package_environment
     save(root / 'summary.json', report)
     print('Result:', report['status'], 'Summary:', root / 'summary.json')
     if args.engine_checks_only and report.get(

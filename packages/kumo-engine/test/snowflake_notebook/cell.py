@@ -110,7 +110,13 @@ try:
     assert set(
         references
     ) == required | wheel_names | extra_sources, 'Unexpected cached payload files'
-    receipt.update(mode=config['mode'], wheel_sha256=config['wheel_sha256'])
+    package_environment = config['package_environment']
+    native = package_environment == 'native'
+    profile = json.loads((payload / 'snowflake.json').read_text())
+    if profile['environment'] != ('managed' if native else 'venv'):
+        raise ValueError('Lifecycle profile differs from the selected package environment')
+    receipt.update(mode=config['mode'], wheel_sha256=config['wheel_sha256'],
+                   package_environment=package_environment)
     if custom is not None:
         receipt['workload'] = custom
     wheel = payload / config['wheel_file']
@@ -140,28 +146,42 @@ try:
         )) == custom['phases'], 'Workload phase declaration differs'
         tools.check_workload_wheels(
             wheel, [wheelhouse / name for name in custom['wheels']])
-    venv = local / 'venv'
-    with (evidence / 'venv.log').open('w') as log:
-        subprocess.run([sys.executable, '-m', 'venv',
-                        str(venv)], stdout=log, stderr=subprocess.STDOUT,
-                       check=True, timeout=60)
-    python = venv / 'bin/python'
-    install = [
-        str(python), '-I', '-m', 'pip', '--isolated', 'install', '--no-index',
-        '--find-links',
-        str(wheelhouse),
-        str(wheel) + ('[snowflake,pytorch]' if dependencies.get('pytorch') else '[snowflake]')
-    ]
+    lifecycle_source = payload / 'wheel_mlops_lifecycle.py'
+    lifecycle_spec = importlib.util.spec_from_file_location('lifecycle_helpers',
+                                                            lifecycle_source)
+    helpers = importlib.util.module_from_spec(lifecycle_spec)
+    lifecycle_spec.loader.exec_module(helpers)
+    python = sys.executable
+    baseline = None
+    if native:
+        baseline = evidence / 'pip-check-before.log'
+        helpers.capture_pip_check(python, '-I', baseline, timeout=60)
+        with (evidence / 'packages-before.json').open('w') as inventory:
+            subprocess.run([
+                sys.executable, '-I', '-m', 'pip', '--isolated', 'list',
+                '--format=json', '--disable-pip-version-check',
+            ], stdout=inventory, check=True, timeout=60)
+        support.claim_runtime(attempt)
+    else:
+        venv = local / 'venv'
+        with (evidence / 'venv.log').open('w') as log:
+            subprocess.run([python, '-I', '-m', 'venv', str(venv)],
+                           stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=60)
+        python = str(venv / 'bin/python')
+    extras = '[snowflake,pytorch]' if dependencies.get('pytorch') else '[snowflake]'
+    install = [python, '-I', '-m', 'pip', '--isolated', 'install',
+               '--no-index', '--find-links', str(wheelhouse), str(wheel) + extras]
     if custom is not None:
         install += [str(wheelhouse / name) for name in custom['wheels']]
     with (evidence / 'install.log').open('w') as log:
         subprocess.run(install, stdout=log, stderr=subprocess.STDOUT,
                        check=True, timeout=600)
-    with (evidence / 'pip-check.log').open('w') as log:
-        pip_check = subprocess.run(
-            [str(python), '-I', '-m', 'pip', '--isolated', 'check'], stdout=log,
-            stderr=subprocess.STDOUT, check=False, timeout=60)
-    receipt['pip_check_returncode'] = pip_check.returncode
+    check_log = evidence / 'pip-check.log'
+    pip_returncode = helpers.capture_pip_check(python, '-I', check_log, timeout=60)
+    receipt['dependency_conflicts'] = helpers.pip_conflicts(check_log, baseline=baseline)
+    receipt['pip_check_returncode'] = int(
+        bool(receipt['dependency_conflicts']) or (not native and pip_returncode))
     child_code = """import json, os
 from pathlib import Path
 import snowflake.connector
@@ -173,7 +193,7 @@ try:
 finally: connection.close()
 """
     with (evidence / 'child-auth.stderr.log').open('w') as log:
-        child = subprocess.run([str(python), '-I', '-c', child_code],
+        child = subprocess.run([python, '-I', '-c', child_code],
                                stdout=subprocess.PIPE, stderr=log, text=True,
                                check=False, timeout=90)
     receipt['child_auth_returncode'] = child.returncode
@@ -189,7 +209,7 @@ finally: connection.close()
         receipt[
             'reason'] = 'Fresh-process authentication failed; inspect retained logs'
     if config['mode'] == 'preflight':
-        if pip_check.returncode:
+        if receipt['pip_check_returncode']:
             receipt['status'] = 'blocked'
             receipt[
                 'reason'] = 'Candidate dependencies are not satisfied; inspect pip-check.log'
@@ -198,10 +218,10 @@ finally: connection.close()
                 str(payload / 'wheel_mlops_lifecycle.py')
             ) + "); s=importlib.util.spec_from_file_location('lifecycle',p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.check_install(Path(" + repr(
                 str(wheel)) + "), " + repr(
-                    config['expected_version']) + ", managed=True)))"
+                    config['expected_version']) + f", managed={native!r})))"
             with (evidence / 'candidate-admission.stderr.log').open('w') as log:
                 admission = subprocess.run(
-                    [str(python), '-I', '-c', check_code],
+                    [python, '-I', '-c', check_code],
                     stdout=subprocess.PIPE, stderr=log, text=True, check=False,
                     timeout=90, env=dict(os.environ, MPLBACKEND='Agg'))
             (evidence / 'candidate-admission.json').write_text(admission.stdout)
@@ -211,7 +231,7 @@ finally: connection.close()
             if admission.returncode:
                 receipt[
                     'reason'] = 'Candidate import/admission failed; inspect retained logs'
-    elif pip_check.returncode == 0 and child.returncode == 0:
+    elif receipt['pip_check_returncode'] == 0 and child.returncode == 0:
         spec = importlib.util.spec_from_file_location(
             'platform_lifecycle', payload / 'wheel_mlops_platform.py')
         runner = importlib.util.module_from_spec(spec)
@@ -223,7 +243,7 @@ finally: connection.close()
             config=payload / 'snowflake.json', wheel=wheel,
             expected_version=config['expected_version'],
             output_dir=evidence / 'lifecycle', python_executable=python,
-            attempt=attempt,
+            attempt=attempt, pip_check_baseline=baseline,
             phase='negative' if config['mode'] == 'negative' else None,
             **options)
         receipt['lifecycle'] = result

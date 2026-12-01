@@ -138,8 +138,7 @@ def validate(config):
         if config.get('role'):
             identifier(config['role'])
         if (config.get('identity') != 'notebook'
-                or config['execution_context'] != 'snowflake_notebook'
-                or config['environment'] != 'managed'):
+                or config['execution_context'] != 'snowflake_notebook'):
             raise ValueError(
                 'Snowflake requires the managed notebook execution path')
         stage = r'@[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*\.[A-Za-z][A-Za-z0-9_]*/[A-Za-z0-9_/-]+'
@@ -640,7 +639,7 @@ def drift_record(profile, cfg, run, drift):
 
 def run_notebook(*, config, wheel, expected_version, output_dir,
                  python_executable=None, phase=None, attempt=None,
-                 workload=None):
+                 workload=None, pip_check_baseline=None):
     """Launch fresh lifecycle processes from a Snowflake Container Runtime notebook."""
     profile = validate(json.loads(Path(config).read_text()))
     if profile['platform'] != 'snowflake':
@@ -686,6 +685,8 @@ def run_notebook(*, config, wheel, expected_version, output_dir,
         '--output-dir',
         str(Path(output_dir).resolve())
     ]
+    if pip_check_baseline is not None and phase is None:
+        command += ['--pip-check-baseline', str(pip_check_baseline)]
     if workload is not None:
         command += ['--workload', str(Path(workload).resolve(strict=True))]
     if phase == 'negative':

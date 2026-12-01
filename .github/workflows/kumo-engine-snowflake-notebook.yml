@@ -6,6 +6,11 @@ name: Snowflake notebook platform checks
 on:  # yamllint disable-line rule:truthy
   workflow_dispatch:
     inputs:
+      package_environment:
+        description: Native runtime compatibility, isolated platform execution, or both
+        type: choice
+        default: isolated
+        options: [native, isolated, both]
       workload:
         description: Engine lifecycle workload (PyTorch requires engine mode/checks only)
         type: choice
@@ -65,6 +70,13 @@ jobs:
       id-token: write
 
   engine-lifecycle:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        package_environment: >-
+          ${{ fromJSON(inputs.package_environment == 'both' &&
+            '["native","isolated"]' || format('["{0}"]', inputs.package_environment)) }}
     needs: [configuration, wheel]
     name: Snowflake notebook engine checks (UI excluded)
     if: >-
@@ -134,6 +146,7 @@ jobs:
         run: python packages/kumo-engine/test/snowflake_notebook/retention.py --execute
       - name: Prepare this revision's notebook tests
         env:
+          PACKAGE_ENVIRONMENT: ${{ matrix.package_environment }}
           WORKLOAD: ${{ inputs.workload }}
         run: |
           workload_args=()
@@ -143,6 +156,7 @@ jobs:
           fi
           python packages/kumo-engine/test/snowflake_notebook/prepare.py \
             --output-dir "$RUNNER_TEMP/snowflake-payload" \
+            --package-environment "$PACKAGE_ENVIRONMENT" \
             --candidate "$SNOWFLAKE_TEST_CANDIDATE" "${workload_args[@]}"
       - name: Execute the installed-wheel notebook lifecycle
         env:
@@ -181,7 +195,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: snowflake-engine-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          name: snowflake-engine-evidence-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.package_environment == 'both' && format('-{0}', matrix.package_environment) || '' }}
           path: ${{ runner.temp }}/snowflake-engine-public/
           if-no-files-found: warn
           retention-days: 7

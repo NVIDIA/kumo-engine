@@ -19,7 +19,7 @@ def digest(path):
 
 
 def prepare(output, candidate_path, workload=None, workload_helpers=None,
-            accelerator='cpu'):
+            accelerator='cpu', *, package_environment='isolated'):
     source = Path(__file__).resolve().parent
     test = source.parent
     candidate = json.loads(candidate_path.read_text())
@@ -89,8 +89,10 @@ def prepare(output, candidate_path, workload=None, workload_helpers=None,
         artifact_root=launch.STAGE + '/mlops-validation', denied_artifact_root=(
             '@KUMO_TEST_DB.KUMO_TEST.KUMO_TEST_DENIED_STAGE/mlops-validation'))
     profile.update(target)
+    profile['environment'] = 'managed' if package_environment == 'native' else 'venv'
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     manifest = dict(candidate=identity, remote_assets=assets,
+                    package_environment=package_environment,
                     profile_target=target, modes={})
     if custom is not None:
         manifest['workload'] = custom
@@ -106,7 +108,7 @@ def prepare(output, candidate_path, workload=None, workload_helpers=None,
                         folder / 'offline_support.py')
         (folder / 'wheelhouse-manifest.json'
          ).write_text(json.dumps(dependencies, indent=2) + '\n')
-        config = dict(identity, mode=mode)
+        config = dict(identity, mode=mode, package_environment=package_environment)
         if custom is not None:
             config['workload'] = custom
         (folder / 'lifecycle-config.json').write_text(json.dumps(config) + '\n')
@@ -139,6 +141,8 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--accelerator', choices=('cpu', 'gpu'), default='cpu')
     parser.add_argument('--candidate', type=Path)
+    parser.add_argument('--package-environment', choices=('native', 'isolated'),
+                        default='isolated')
     parser.add_argument('--workload', type=Path,
                         help='Committed native customer workload module')
     parser.add_argument(
@@ -146,7 +150,8 @@ def main():
         help='Committed sibling Python helper; repeat as needed')
     args = parser.parse_args()
     candidate = admit_candidate(path=args.candidate or default_candidate_path())
-    prepare(args.output_dir, candidate, args.workload, args.workload_helper, args.accelerator)
+    prepare(args.output_dir, candidate, args.workload, args.workload_helper,
+            args.accelerator, package_environment=args.package_environment)
     print('Prepared:', args.output_dir)
 
 

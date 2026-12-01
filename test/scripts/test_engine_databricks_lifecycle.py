@@ -23,8 +23,11 @@ def runner(monkeypatch):
 
 def passed_report():
     return dict(
-        identity='test-principal', wheel_sha256='a' * 64,
-        lifecycle_status='blocked', pip_check_returncode=0, phases={
+        package_environment='native', identity='test-principal', wheel_sha256='a' * 64,
+        lifecycle_status='blocked', pip_check_returncode=0,
+        environment=dict(sha256='a' * 64),
+        native_imports=dict(pytorch='kumo.pytorch', transformers='4.51.3'),
+        phases={
             n:
             dict(
                 status='passed', returncode=0,
@@ -41,7 +44,8 @@ def test_engine_success_preserves_full_qualification_gap(runner):
     assert result['remaining_requirements']['native_ui']['status'] == 'blocked'
 
 
-@pytest.mark.parametrize('field', ['identity', 'wheel', 'context', 'pip'])
+@pytest.mark.parametrize(
+    'field', ['identity', 'wheel', 'context', 'pip', 'native_imports'])
 def test_passed_phase_requires_real_admission_evidence(runner, field):
     report = passed_report()
     phase = report['phases']['fit']
@@ -51,10 +55,26 @@ def test_passed_phase_requires_real_admission_evidence(runner, field):
         phase['platform']['placement']['context'] = 'client'
     elif field == 'wheel':
         phase['environment']['sha256'] = 'b' * 64
-    else:
+    elif field == 'pip':
         report['pip_check_returncode'] = 1
+    else:
+        del report['native_imports']
     with pytest.raises(ValueError):
         runner.engine_verdict(report)
+
+
+def test_databricks_verdict_requires_explicit_package_environment(runner):
+    report = passed_report()
+    del report['package_environment']
+    with pytest.raises(ValueError, match='lacks its package environment'):
+        runner.engine_verdict(report)
+
+
+def test_isolated_databricks_reports_do_not_require_bundled_transformers(runner):
+    report = passed_report()
+    report['package_environment'] = 'isolated'
+    del report['native_imports']
+    assert runner.engine_verdict(report)['engine_checks'] == 'passed'
 
 
 def test_permission_block_does_not_qualify_all_engine_checks(runner):
@@ -68,15 +88,19 @@ def test_permission_block_does_not_qualify_all_engine_checks(runner):
 @pytest.fixture
 def evidence(runner, tmp_path):
     spec = dict(
-        attempt='a' * 12, source_commit='b' * 40,
-        candidate=dict(wheel_sha256='c' * 64), assets={}, test_sources={},
-        expected_user='test-principal',
+        attempt='a' * 12, source_commit='b' * 40, package_environment='native',
+        candidate=dict(wheel_sha256='c' * 64, wheel_file='candidate.whl'),
+        assets={'candidate.whl': dict(path='/Volumes/test/candidate.whl'),
+                'wheel_mlops_lifecycle.py': dict(
+                    path='/Volumes/test/wheel_mlops_lifecycle.py', sha256='e' * 64)}, test_sources={}, expected_user='test-principal',
         output='/Volumes/kumo_test_catalogue/kumo_test/test_stage/test-only',
         notebook_path='/Shared/test-only')
     report = dict(status='blocked', attempt=spec['attempt'],
+                  package_environment=spec['package_environment'],
                   source_commit=spec['source_commit'],
-                  wheel_sha256=spec['candidate']['wheel_sha256'], payload={},
-                  test_sources={}, notebook_path=spec['notebook_path'],
+                  wheel_sha256=spec['candidate']['wheel_sha256'],
+                  payload=spec['assets'], test_sources={},
+                  notebook_path=spec['notebook_path'],
                   identity='test-principal', execution_id='d' * 12)
     content = json.dumps(report).encode()
     receipt = dict(attempt=spec['attempt'], source_commit=spec['source_commit'],
@@ -160,17 +184,45 @@ def test_dirty_lifecycle_source_is_rejected_before_auth_or_cloud_calls(
         runner.execute(SimpleNamespace(cluster_id='0101-010101-test'), tmp_path)
 
 
-def test_notebook_keeps_committed_kernel_after_working_source_changes(
-        runner, monkeypatch):
+def test_notebook_installs_pytorch_before_running_the_committed_kernel(
+        evidence, monkeypatch):
+    runner, spec, *_ = evidence
+
     def no_read(path, *args, **kwargs):
         raise AssertionError(
             'Frozen notebook construction must not reread working source')
 
     monkeypatch.setattr(Path, 'read_text', no_read)
-    value = runner.notebook(dict(attempt='a' * 12),
+    value = runner.notebook(spec,
                             kernel_source='COMMITTED_KERNEL_SENTINEL = True')
-    code = ''.join(value['cells'][-1]['source'])
+    verify, install, restart, code = [
+        ''.join(cell['source']) for cell in value['cells']
+    ]
+    assert spec['candidate']['wheel_sha256'] in verify
+    assert 'pip-check-before.log' in verify
+    assert install.startswith('%pip install ')
+    assert ('kumo-engine[databricks,mlflow,s3,pytorch] @ '
+            'file:///Volumes/test/candidate.whl#sha256='
+            + spec['candidate']['wheel_sha256']) in install
+    assert restart == 'dbutils.library.restartPython()'
     assert 'COMMITTED_KERNEL_SENTINEL = True' in code
+
+    custom_wheel = 'customer-1.0-py3-none-any.whl'
+    custom_spec = dict(spec, workload={'wheels': [custom_wheel]},
+                       assets=dict(spec['assets']))
+    custom_spec['assets'][custom_wheel] = dict(
+        path='/Volumes/test/' + custom_wheel, sha256='f' * 64)
+    custom = runner.notebook(custom_spec, kernel_source='pass')
+    assert ('file:///Volumes/test/' + custom_wheel + '#sha256=' + 'f' * 64
+            in ''.join(custom['cells'][1]['source']))
+
+    isolated = runner.notebook(dict(spec, package_environment='isolated'),
+                               kernel_source='COMMITTED_KERNEL_SENTINEL = True')
+    assert len(isolated['cells']) == 2
+    isolated_code = ''.join(isolated['cells'][-1]['source'])
+    assert 'COMMITTED_KERNEL_SENTINEL = True' in isolated_code
+    assert 'restartPython' not in isolated_code
+    assert '%pip' not in isolated_code
 
 
 @pytest.mark.parametrize('http', [403, 404])
@@ -236,10 +288,14 @@ def test_denied_storage_setup_cannot_be_substituted_in_collected_report(
         collect(mutated)
 
 
-@pytest.mark.parametrize('failure', ['worker_crash', 'scratch_cleanup'])
-def test_native_worker_crash_retains_and_redacts_phase_log(
-        monkeypatch, tmp_path, failure):
+@pytest.mark.parametrize('failure,package_environment', [
+    ('runtime_import', 'native'), ('worker_crash', 'native'),
+    ('scratch_cleanup', 'native'), ('worker_crash', 'isolated')
+])
+def test_worker_crash_retains_and_redacts_phase_log(
+        monkeypatch, tmp_path, failure, package_environment):
     import hashlib
+    import importlib.metadata
     import subprocess
     import sys
     import tempfile
@@ -248,9 +304,33 @@ def test_native_worker_crash_retains_and_redacts_phase_log(
     kernel = importlib.import_module('lifecycle_kernel')
     runtime = tmp_path / 'runtime'
     runtime.mkdir()
+    notebook_site = tmp_path / 'notebook-site'
+    monkeypatch.setattr(
+        importlib.metadata, 'distribution',
+        lambda name: SimpleNamespace(locate_file=lambda _: notebook_site))
     monkeypatch.setattr(tempfile, 'mkdtemp', lambda **kwargs: str(runtime))
     monkeypatch.setenv('DATABRICKS_RUNTIME_VERSION', 'test-runtime')
-    monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(tmp_path))
+    if package_environment == 'native':
+        baseline = tmp_path / ('kumo-databricks-pip-' + 'a' * 12)
+        baseline.mkdir()
+        (baseline / 'pip-check-before.log').write_text('No broken requirements found.')
+
+    def run(command, *, env, **kwargs):
+        assert 'DATABRICKS_TOKEN' not in env
+        if package_environment == 'native':
+            assert env['PYTHONPATH'] == str(notebook_site)
+        else:
+            assert command[1] == '-I'
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+    transformers = (None if failure == 'runtime_import' else SimpleNamespace(
+        __version__='4.51.3'))
+    monkeypatch.setitem(sys.modules, 'transformers', transformers)
+    pytorch = SimpleNamespace(__name__='kumo.pytorch')
+    monkeypatch.setitem(sys.modules, 'kumo', SimpleNamespace(pytorch=pytorch))
+    monkeypatch.setitem(sys.modules, 'kumo.pytorch', pytorch)
     workspace = SimpleNamespace(
         current_user=SimpleNamespace(
             me=lambda: SimpleNamespace(user_name='test-user')),
@@ -269,14 +349,35 @@ def test_native_worker_crash_retains_and_redacts_phase_log(
     source.write_text('''import json
 from pathlib import Path
 
+def capture_pip_check(python, flag, log, *, env):
+    assert 'DATABRICKS_TOKEN' not in env
+    log.write_text('No broken requirements found.')
+    return 0
+
+def pip_conflicts(log, *, baseline, platform):
+    if WORKER_FLAG == '-Ps':
+        assert baseline.is_file()
+    return []
+
+def check_install(wheel, expected_version, *, managed):
+    assert managed
+    return {}
+
 def execute(command, root, log, timeout, env=None):
     if '--execute-platform' in command:
+        assert command[1] == WORKER_FLAG
+        if WORKER_FLAG == '-Ps':
+            assert env['PYTHONPATH'] == NOTEBOOK_SITE
+        else:
+            assert command[0].endswith('/venv/bin/python')
         output = Path(command[command.index('--output-dir') + 1])
         output.mkdir()
         (output / 'fit.log').write_text('native worker crash: ' + env['DATABRICKS_TOKEN'])
         FAILURE_ACTION
     return 0
-'''.replace(
+'''.replace('WORKER_FLAG',
+            repr('-Ps' if package_environment == 'native' else '-I')).replace(
+        'NOTEBOOK_SITE', repr(str(notebook_site))).replace(
         'FAILURE_ACTION', "raise RuntimeError('Worker produced no receipt')"
         if failure == 'worker_crash' else
         "(output / 'summary.json').write_text(json.dumps(dict(status='failed', "
@@ -295,6 +396,7 @@ def execute(command, root, log, timeout, env=None):
     kernel.execute(
         dict(
             attempt='a' * 12, source_commit='b' * 40,
+            package_environment=package_environment,
             candidate=dict(wheel_file=wheel.name,
                            wheel_sha256=assets[wheel.name]['sha256'],
                            expected_version='1.0'),
@@ -304,6 +406,11 @@ def execute(command, root, log, timeout, env=None):
             output=str(output)), dbutils)
     report = json.loads((output / 'lifecycle-result.json').read_text())
     assert report['status'] == 'failed'
+    assert report['package_environment'] == package_environment
+    if failure == 'runtime_import':
+        assert 'import of transformers halted' in report['error']
+        assert not (output / 'fit.log').exists()
+        return
     if failure == 'worker_crash':
         assert 'Worker produced no receipt' in report['error']
     else:

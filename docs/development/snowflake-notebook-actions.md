@@ -33,8 +33,23 @@ These resource names are deliberate test-only allowlist entries, not production
 resources. Keep the browser bot limited to this role and test resources because
 its credential JSON contains both the password and TOTP enrollment secret.
 
-The lifecycle uses 60 users, 1,500 events and two fits of two epochs each. See
-[local lifecycle testing](mlops-validation.md) for the shared fixture and runner.
+For Snowflake Container Runtime V2.9 CPU, `isolated` is the default and
+qualifies the platform lifecycle. Native compatibility remains unverified for
+this runtime. The wheel requires Torch 2.7 or later and the image's TorchVision
+requires Torch 2.6. [PR #530](https://github.com/NVIDIA/kumo-engine/pull/530)
+does not change that requirement. Select **both** in the workflow to run the modes
+independently against one wheel.
+
+Locally, select the mode with `--package-environment` on `prepare.py`. The resulting manifest
+binds preflight and lifecycle to the same package environment.
+
+Native admission installs the staged wheel into the Container Runtime's Python
+environment. It rejects reuse of the package directory and retains the package
+inventory and before-and-after `pip check` logs. New or changed conflicts block
+the native run. Isolated admission installs into a clean venv and requires a
+clean `pip check`. Lifecycle workers use the admitted interpreter and verify the
+candidate wheel. The fixture uses 60 users, 1,500 events, and two fits of two
+epochs each. See [local lifecycle testing](mlops-validation.md).
 The graph UI scenario uses two binary trials and one trial each for multiclass,
 multilabel and regression, with two epochs and train/validation refit. It does not
 repeat the registry lifecycle.
