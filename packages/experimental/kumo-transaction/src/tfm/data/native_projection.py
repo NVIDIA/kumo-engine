@@ -158,10 +158,28 @@ def history_projection(
         if current not in ranked:
             # Reference IDs nest the typed primary-key token inside another
             # typed identity. Escaping changes lexical order (e.g. a/a-1).
-            normalized.connection.execute(
-                "INSERT INTO history_ranks SELECT table_name,code,ROW_NUMBER() OVER (ORDER BY tfm_history_identity(table_name,canonical_key))-1 FROM identities WHERE table_name=?",
-                (current,),
+            original_table = next(t for t in normalized.original.tables if t.name == current)
+            integer_key = len(original_table.key) == 1 and pa.types.is_integer(
+                pq.read_schema(normalized.original.files[current]).field(original_table.key[0]).type
             )
+            if integer_key and current not in normalized._row_identity_tables:
+                normalized.connection.execute(
+                    "INSERT INTO history_ranks SELECT table_name,code,rank FROM canonical_ranks WHERE table_name=?",
+                    (current,),
+                )
+            else:
+                # Integer identity tokens retain lexical order when nested.
+                # Dense tables have no stored canonical ranks; use the existing
+                # typed source-key index instead of formatting every key again.
+                order = (
+                    "source_key"
+                    if integer_key
+                    else "tfm_history_identity(table_name,canonical_key)"
+                )
+                normalized.connection.execute(
+                    f"INSERT INTO history_ranks SELECT table_name,code,ROW_NUMBER() OVER (ORDER BY {order})-1 FROM identities WHERE table_name=?",
+                    (current,),
+                )
             ranked.add(current)
         queries, parameters = [], []
         for _name, path, destinations in entries:
