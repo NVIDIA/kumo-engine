@@ -55,6 +55,10 @@ The synthetic industry notebooks below generate their own related tables and use
 | [Screen accounts for money muling](fsi/notebooks/databricks_kumo_engine_money_muling_detection.ipynb) | Databricks | Model workflow |
 | [Screen synthetic transactions for review](fsi/notebooks/local_kumo_engine_synthetic_transaction_screening.ipynb) | Local | Synthetic binary classification |
 | [Detect money mule activity in synthetic accounts](fsi/notebooks/local_kumo_engine_synthetic_money_muling_detection.ipynb) | Local | Synthetic account classification with a baseline and new-account scoring |
+| [Detect credit card fraud from card and merchant history](fsi/notebooks/local_kumo_engine_synthetic_credit_card_fraud_detection.ipynb) | Local | Synthetic binary classification |
+| [Detect fraudulent chargebacks from account dispute history](fsi/notebooks/local_kumo_engine_synthetic_chargeback_fraud_detection.ipynb) | Local | Synthetic binary classification |
+| [Predict money laundering reports in the next 30 days](fsi/notebooks/local_kumo_engine_synthetic_money_laundering_detection.ipynb) | Local | Synthetic temporal binary classification |
+| [Detect buy-now-pay-later payback abuse](fsi/notebooks/local_kumo_engine_synthetic_payback_abuse_detection.ipynb) | Local | Synthetic binary classification |
 
 ### SDK code examples
 
