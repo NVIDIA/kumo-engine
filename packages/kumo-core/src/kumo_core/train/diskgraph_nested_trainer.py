@@ -23,7 +23,6 @@ import pyarrow as pa
 import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
-from kumo_core.diskgraph.arrow_prediction import binary_prediction_table
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     suppress_batch_indices_warning,
@@ -1477,33 +1476,6 @@ class DiskgraphNestedTrainer(Trainer):
                 raise RuntimeError('[TT-NG] predict output missing pkey')
 
             fkey_names = list(task.train_table.foreign_key_columns)
-            if (self.task.task_type == TaskType.BINARY_CLASSIFICATION
-                    and emit_predictions and not return_embeddings):
-                if top_k is not None:
-                    raise ValueError("Binary prediction does not support top_k")
-                if len(fkey_names) != 1:
-                    raise ValueError("An Arrow key array requires one key column")
-                base = pa.table({fkey_names[0]: pkey})
-                seed_type = self.datamodule._seed_node_type
-                time_name = (pred_time_col_name
-                             or self.datamodule.time_col_dict.get(seed_type)
-                             or 'TIMESTAMP')
-                if time is not None and not ignore_time_col:
-                    base = base.append_column(
-                        time_name, pa.array(_seed_time_to_datetime64_ns(time)))
-                if job_start_time is not None:
-                    timestamp = pd.Timestamp(job_start_time).tz_localize(None)
-                    base = base.append_column(
-                        'JOB_TIMESTAMP', pa.repeat(
-                            pa.scalar(timestamp, type=pa.timestamp('ns')), len(pkey)))
-                pred = prediction.get('pred')
-                prob = prediction.get('prob')
-                if pred is None or prob is None:
-                    raise RuntimeError('[TT-NG] binary output missing pred/prob')
-                if prediction_counts is not None:
-                    _count(prediction_counts, prediction, None)
-                return PredOutput(binary_prediction_table(
-                    base, pred, prob, binary_labels=binary_labels))
             base_df = _pkey_frame(pkey, fkey_names)
 
             seed_node_type = self.datamodule._seed_node_type
@@ -1622,7 +1594,7 @@ class DiskgraphNestedTrainer(Trainer):
                              self.task.task_type, is_wide_format=True))
 
         def _count(counts: Counts, prediction: dict[str, Any],
-                   df: pd.DataFrame | None) -> None:
+                   df: pd.DataFrame) -> None:
             if self.task.task_type == TaskType.MULTILABEL_RANKING:
                 prob = prediction['prob']
                 k = min(top_k or prob.shape[1], prob.shape[1])
@@ -1633,7 +1605,6 @@ class DiskgraphNestedTrainer(Trainer):
             forecast = self.task.task_type == TaskType.FORECASTING
             target_pred = horizon = None
             if numerical:
-                assert df is not None
                 target_pred = df['TARGET_PRED'].to_numpy(
                     dtype=np.float64, na_value=np.nan)
                 if forecast:

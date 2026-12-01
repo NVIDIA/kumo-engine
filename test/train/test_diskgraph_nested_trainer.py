@@ -2792,6 +2792,8 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
     pa.chunked_array([["cust_0", None], ["cust_2"]]),
     pa.array(["cust_0", None, "cust_2"]),
     pa.array([7, None, 2**63 + 11], type=pa.uint64()),
+    pa.array([2**53 + 3, None, -9], type=pa.int64()),
+    pa.array(["cust_0", None, "cust_2"], type=pa.large_string()),
 ])
 @pytest.mark.parametrize("binary_labels", [True, False])
 @pytest.mark.parametrize("collect_counts", [True, False])
@@ -2874,6 +2876,10 @@ def test_predict_streams_multiple_batches_into_single_partition(
     assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
     assert result.table.schema.field('CUSTOMER_ID').type == keys.type
     assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
+    assert output.schema.field('TARGET_PRED').type == pa.bool_()
+    for name, probability in [('False_PROB', 0.3), ('True_PROB', 0.7)]:
+        assert output.schema.field(name).type == pa.float32()
+        assert output.column(name).to_pylist() == pytest.approx([probability] * 3)
     if counts is not None:
         assert counts.arrays['predicted_positive'] == 3
         assert counts.arrays['True_PROB'].sum() == 3
