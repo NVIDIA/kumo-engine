@@ -151,8 +151,8 @@ def test_collector_arrow_key_selection(keys: pa.Array, chunked: bool) -> None:
     with (
         patch.object(collector, "_tf_to_df", return_value=features),
         patch.object(
-            collector, "keys_to_numpy", wraps=collector.keys_to_numpy
-        ) as convert,
+            collector, "_set_column_values", wraps=collector._set_column_values
+        ) as assign,
     ):
         collector.SubgraphCollector._collect_batch(
             instance,
@@ -172,8 +172,10 @@ def test_collector_arrow_key_selection(keys: pa.Array, chunked: bool) -> None:
     assert column.chunk(0).buffers()[-1].address == keys.buffers()[-1].address
     assert frame["neighbor_id"].tolist() == [keys[2].as_py(), keys[0].as_py(), -1]
     assert formatter.call_args.args[1] == keys.slice(0, 1).to_pylist()
-    assert convert.call_count == 1
-    assert len(convert.call_args.args[0]) == 2
+    assert assign.call_count == 1
+    assigned_keys = assign.call_args.args[3]
+    assert isinstance(assigned_keys, (pa.Array, pa.ChunkedArray))
+    assert assigned_keys.to_pylist() == keys.take([2, 0]).to_pylist()
 
 
 @pytest.mark.parametrize("keys", KEYS)
@@ -252,3 +254,18 @@ def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
     )
     expected = keys.take(np.repeat(np.arange(2), neighbors))
     assert result.table.column("ENTITY").combine_chunks().equals(expected)
+
+
+@pytest.mark.parametrize("keys", KEYS)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_set_column_values_arrow_keys(keys: pa.Array, chunked: bool) -> None:
+    """Preserve nulls, placeholders, and last-write behavior for Arrow keys."""
+    frame = collector.pd.DataFrame({"neighbor_id": [-1, -1, -1]})
+    values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
+
+    collector._set_column_values(
+        frame, "neighbor_id", np.array([1, 0, 1], dtype=np.int64), values
+    )
+
+    assert frame["neighbor_id"].tolist() == [None, keys[2].as_py(), -1]
+    assert frame["neighbor_id"].dtype == object

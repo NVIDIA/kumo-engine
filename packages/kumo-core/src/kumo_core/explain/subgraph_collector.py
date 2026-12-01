@@ -11,6 +11,7 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import pyarrow as pa
 import torch
@@ -34,7 +35,7 @@ from torch_geometric.typing import EdgeType
 from torch_geometric.utils import cumsum, scatter
 from torch_geometric.utils.sparse import index2ptr
 
-from kumo_core.diskgraph.arrow_keys import keys_to_list, keys_to_numpy, take_keys
+from kumo_core.diskgraph.arrow_keys import keys_to_list
 from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper, MultiCategoricalTensorMapper
 from kumo_core.explain.base import Explainer, continue_on_error
 from kumo_core.explain.schemas import (
@@ -226,7 +227,7 @@ class SubgraphCollector(Explainer):
                     if dst_pkey is not None:
                         _set_column_values(
                             df, fkey_name, index.cpu().numpy(),
-                            take_keys(dst_pkey, local_dst_node_id.cpu().numpy()))
+                            dst_pkey.take(local_dst_node_id.cpu().numpy()))
 
             tf: TensorFrame = batch[table_name].tf
             feat_df = _tf_to_df(tf, table_name, feature_store)
@@ -1128,19 +1129,24 @@ def requires_grad(step_output: dict[str, Tensor]) -> bool:
 def _set_column_values(
     df: pd.DataFrame,
     column: str,
-    rows: Any,
-    values: Any,
+    rows: npt.NDArray[np.int64],
+    values: pa.Array | pa.ChunkedArray,
 ) -> None:
-    r"""Assign explanation keys, preserving nullable integers and strings.
+    """Assign Arrow foreign keys without losing nullable integers or strings.
 
-    Arrow keys become legacy objects only at this DataFrame boundary.
-    Numeric placeholder columns are widened before assigning object keys.
+    Args:
+        df: Explanation frame to update in place.
+        column: Foreign-key column containing unresolved -1 placeholders.
+        rows: Destination row positions, in assignment order.
+        values: Selected Arrow keys, one per destination row.
+
+    Returns:
+        None. The column retains placeholders for unassigned rows.
     """
-    values = keys_to_numpy(values)
-    if (getattr(values, 'dtype', None) == np.dtype(object)
-            and df[column].dtype != np.dtype(object)):
+    if df[column].dtype != np.dtype(object):
         df[column] = df[column].astype(object)
-    df.loc[rows, column] = values
+    df.loc[rows, column] = values.to_pandas(types_mapper=pd.ArrowDtype).to_numpy(
+        dtype=object, na_value=None)
 
 
 def _tf_to_df(

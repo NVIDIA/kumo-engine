@@ -43,24 +43,6 @@ def concatenate_keys(values: Sequence[ArrowKeys]) -> pa.ChunkedArray:
     return pa.chunked_array(chunks, type=data_type)
 
 
-def take_keys(values: KeyArray, indices: npt.NDArray[np.int64]) -> KeyArray:
-    """Select keys using local node indices for explanation output.
-
-    Args:
-        values: Arrow keys or legacy NumPy keys.
-        indices: One-dimensional nonnegative local node indices.
-
-    Returns:
-        Selected keys in the same representation as the input.
-
-    Raises:
-        IndexError: If an index is outside the key array.
-    """
-    if isinstance(values, (pa.Array, pa.ChunkedArray)):
-        return values.take(indices)
-    return values[indices]
-
-
 def keys_to_list(values: KeyArray) -> list[object]:
     """Materialize keys only where explanation output needs Python scalars.
 

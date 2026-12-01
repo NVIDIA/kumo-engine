@@ -11,7 +11,6 @@ from kumo_core.diskgraph.arrow_keys import (
     concatenate_keys,
     keys_to_list,
     keys_to_numpy,
-    take_keys,
 )
 
 
@@ -28,7 +27,7 @@ def test_key_operations(values: pa.Array | pa.ChunkedArray) -> None:
     """Preserve exact values, nulls, types, and buffer sharing across operations."""
     expected = values.to_pylist()
 
-    selected = take_keys(values, np.array([2, 0, 2], dtype=np.int64))
+    selected = values.take(np.array([2, 0, 2], dtype=np.int64))
     joined = concatenate_keys([values.slice(0, 1), values.slice(1)])
 
     assert keys_to_list(selected) == [expected[2], expected[0], expected[2]]
@@ -47,14 +46,14 @@ def test_empty_keys(dtype: pa.DataType) -> None:
     result = concatenate_keys([values])
 
     assert result.type == dtype
-    assert keys_to_list(take_keys(result, np.array([], dtype=np.int64))) == []
+    assert keys_to_list(result.take(np.array([], dtype=np.int64))) == []
 
 
 def test_legacy_numpy_keys() -> None:
     """Retain in-memory loader compatibility for existing NumPy key arrays."""
     values = np.array(["a", "b", "c"], dtype=object)
 
-    selected = take_keys(values, np.array([2, 0], dtype=np.int64))
+    selected = values[[2, 0]]
 
     assert keys_to_list(selected) == ["c", "a"]
 
