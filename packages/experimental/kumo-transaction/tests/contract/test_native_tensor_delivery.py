@@ -1279,3 +1279,57 @@ def test_union_projection_cache_keeps_full_and_filtered_rows_separate(tmp_path, 
             inputs.task(mode).fitted_state.fingerprint
             == inputs.task(mode, view="full").fitted_state.fingerprint
         )
+
+
+@pytest.mark.parametrize("mode", ["history", "sequence", "hybrid"])
+def test_direct_native_event_layout_matches_default(tmp_path, mode):
+    """One fitted encoder serves either layout; final model values stay identical."""
+    from collections.abc import Mapping
+    from dataclasses import fields, is_dataclass
+
+    def equal(left, right):
+        if isinstance(left, torch.Tensor):
+            assert left.dtype == right.dtype and left.shape == right.shape
+            assert torch.equal(left, right)
+        elif is_dataclass(left):
+            assert type(left) is type(right)
+            for field in fields(left):
+                if field.init:
+                    equal(getattr(left, field.name), getattr(right, field.name))
+        elif isinstance(left, Mapping):
+            assert left.keys() == right.keys()
+            for key in left:
+                equal(left[key], right[key])
+        elif isinstance(left, (tuple, list)):
+            assert len(left) == len(right)
+            for a, b in zip(left, right, strict=True):
+                equal(a, b)
+        else:
+            assert left == right
+
+    with ExitStack() as stack:
+        normalized = stack.enter_context(
+            NativeSourceFiles(source_files(tmp_path), tmp_path / "normalized")
+        )
+        task = task_for(stack, tmp_path, normalized.source)
+        adapter = NativeTensorAdapter(
+            normalized.source, root="users", mode=mode, depth=2, require_labels=True
+        )
+        before = task.fitted_state.to_dict()
+        for split in ("train", "test"):
+            kwargs = dict(split=split, batch_size=1, output_format="model", seed=41)
+            native_source = task._anchors._source
+            assert native_source is task._assembler._source
+            # Reproduce the previous wrapper identity mismatch without changing
+            # fitted state, the reader, or the ordinary fallback implementation.
+            task._anchors._source = native_source.source
+            try:
+                expected = [adapter(batch) for batch in task.batches(**kwargs)]
+            finally:
+                task._anchors._source = native_source
+            actual = []
+            for batch in task.batches(**kwargs, retrieval_group_size=3, model_adapter=adapter):
+                assert type(batch.inputs["history"]).__name__ == "_NativeEventGrid"
+                actual.append(adapter(batch))
+            equal(expected, actual)
+        assert task.fitted_state.to_dict() == before

@@ -46,8 +46,34 @@ def _owned(value: Tensor) -> Tensor:
     return _borrow_cpu(value).clone()
 
 
+@dataclass(frozen=True)
+class _NativeEventGrid:
+    """Final event tensors, encoded once without generic layout then regather."""
+
+    keys: Tensor
+    values: Tensor
+    positions: Tensor
+    valid: Tensor
+    events: Tensor
+
+    def slice_samples(self, start: int, stop: int) -> _NativeEventGrid:
+        events = self.events[start:stop]
+        width = max(1, int(events.sum(1).max())) if stop > start else 1
+        valid = self.valid[start:stop, :width]
+        fields = max(1, int(valid.sum(-1).max())) if valid.numel() else 1
+        return _NativeEventGrid(
+            self.keys[start:stop, :width, :fields],
+            self.values[start:stop, :width, :fields],
+            self.positions[start:stop, :width, :fields],
+            valid[:, :, :fields],
+            events[:, :width],
+        )
+
+
 def event_grid(history: Mapping[str, Any]) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Gather native retained events into owned [batch,event,field] tensors."""
+    if isinstance(history, _NativeEventGrid):
+        return history.keys, history.values, history.positions, history.valid, history.events
     event_mask = _pad_events(history["sequence"]["valid"].bool()).clone()
     values = history["value_ids"]
     if not values.numel():
@@ -125,6 +151,51 @@ class NativeTensorAdapter:
         if history_limit is not None and history_limit < 1:
             raise ValueError("Native history limit must be positive")
         self.history_limit = history_limit
+
+    def encode_input(self, name: str, spec: Any, encode_tokens: Any, boundaries: Any) -> Any:
+        """Reuse fitted kumo.pytorch token encoding, constructing final event axes once.
+
+        Other input forms keep their existing adapter. No fitting, token cache,
+        history selection or graph sampling is implemented here.
+        """
+        import numpy as np
+        from kumo.pytorch.contract.batch import Grouped, Nested, Padded, Tokens
+
+        if (
+            name not in {"history", "profile_facts"}
+            or not isinstance(spec.representation.row, Tokens)
+            or not isinstance(spec.representation.history, Grouped)
+            or not isinstance(spec.layout, Nested)
+            or not isinstance(spec.layout.events, Padded)
+            or not isinstance(spec.layout.fields, Padded)
+        ):
+            return NotImplemented
+        tokens = encode_tokens()
+        lengths = np.diff(boundaries)
+        event_count = len(tokens.boundaries) - 1
+        events = max(1, int(lengths.max(initial=0)))
+        fields = max(1, int(np.diff(tokens.boundaries).max(initial=0)))
+        shape = (len(lengths), events, fields)
+        keys = torch.zeros(shape, dtype=torch.long)
+        values = torch.zeros_like(keys)
+        positions = torch.zeros_like(keys)
+        valid = torch.zeros(shape, dtype=torch.bool)
+        event_mask = torch.arange(events)[None, :] < torch.from_numpy(lengths)[:, None]
+        owners = np.repeat(np.arange(len(lengths)), lengths)
+        event_positions = np.arange(event_count) - np.repeat(boundaries[:-1], lengths)
+        counts = np.diff(tokens.boundaries)
+        token_events = np.repeat(np.arange(event_count), counts)
+        slots = np.arange(len(tokens.values)) - np.repeat(tokens.boundaries[:-1], counts)
+        index = (
+            torch.from_numpy(owners[token_events]),
+            torch.from_numpy(event_positions[token_events]),
+            torch.from_numpy(slots),
+        )
+        keys[index] = torch.from_numpy(tokens.fields)
+        values[index] = torch.from_numpy(tokens.values)
+        positions[index] = torch.from_numpy(tokens.positions)
+        valid[index] = True
+        return _NativeEventGrid(keys, values, positions, valid, event_mask)
 
     def history(
         self, inputs: Mapping[str, Any], anchors: tuple[GraphAnchor, ...]

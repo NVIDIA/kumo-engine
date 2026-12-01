@@ -56,10 +56,13 @@ class NativeBatches[BatchT: TrainableBatch]:
         shuffle: bool = True,
         rank: int = 0,
         world_size: int = 1,
+        retrieval_group_size: int = 1,
+        direct_adapter: bool = False,
     ) -> None:
         if batch_size < 1 or world_size < 1 or not 0 <= rank < world_size:
             raise ValueError("Native batches require positive sizes and a valid rank")
         self.task, self.adapter = task, adapter
+        self.retrieval_group_size, self.direct_adapter = retrieval_group_size, direct_adapter
         self.split, self.batch_size = split, batch_size
         self.seed, self.shuffle = seed, shuffle
         self.rank, self.world_size = rank, world_size
@@ -95,6 +98,8 @@ class NativeBatches[BatchT: TrainableBatch]:
             shuffle=self.shuffle,
             rank=rank,
             world_size=world_size,
+            retrieval_group_size=self.retrieval_group_size,
+            direct_adapter=self.direct_adapter,
         )
 
     def __iter__(self) -> Iterator[BatchT]:
@@ -135,6 +140,12 @@ class NativeBatches[BatchT: TrainableBatch]:
                                 rank=self.rank,
                                 world_size=self.world_size,
                                 output_format="model",
+                                **(
+                                    {"retrieval_group_size": self.retrieval_group_size}
+                                    if self.retrieval_group_size > 1
+                                    else {}
+                                ),
+                                **({"model_adapter": self.adapter} if self.direct_adapter else {}),
                             )
                         )
                         try:
