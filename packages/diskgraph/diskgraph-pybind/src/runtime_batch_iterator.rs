@@ -63,6 +63,8 @@ fn py_bool_array<'py>(py: Python<'py>, values: Vec<bool>) -> PyResult<Bound<'py,
 use diskgraph_engine::output::{GraphChannel, RawFeatureBank, SamplingBatch, TaskBag};
 use diskgraph_runtime::{RuntimeBatch, RuntimeHistory};
 
+type PythonHistoryGroup = (Py<PyAny>, Vec<usize>, Vec<Py<PyAny>>);
+
 /// Construct DiskGraph-owned Python records while retaining Arrow buffer owners.
 fn runtime_batch_to_python<'py>(
     py: Python<'py>,
@@ -1239,7 +1241,7 @@ impl RuntimeBatchIterator {
         py: Python<'_>,
         max_batches: usize,
         minimum_samples: usize,
-    ) -> PyResult<Option<(Py<PyAny>, Vec<usize>, Vec<Py<PyAny>>)>> {
+    ) -> PyResult<Option<PythonHistoryGroup>> {
         if max_batches == 0 {
             return Err(length_error("max_batches must be positive"));
         }
