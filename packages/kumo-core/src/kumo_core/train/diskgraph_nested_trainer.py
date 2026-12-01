@@ -15,11 +15,13 @@ import logging
 import os.path as osp
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
+from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
@@ -257,6 +259,60 @@ def _build_ttng_lp_chunk_output(
         embedding = pa.Table.from_arrays(embedding_arrays,
                                          names=embedding_names)
     return PredOutput(table, embedding)
+
+
+def _classification_prediction_table(
+    base: pa.Table,
+    prediction: dict[str, Any],
+    classes: pa.Array,
+    task_type: TaskType,
+    top_k: int,
+) -> pa.Table:
+    """Build scored class rows without materializing data frames.
+
+    Args:
+        base: Entity keys and metadata, one row per entity.
+        prediction: Model probabilities and predicted class indicators.
+        classes: Output labels indexed by the model's class indices.
+        task_type: Multiclass, multilabel classification, or multilabel ranking.
+        top_k: Maximum number of classes to emit per entity.
+
+    Returns:
+        Entity-major rows in descending score order within each entity.
+
+    Raises:
+        ValueError: If top_k is not positive or indicator shapes disagree.
+    """
+    prob = prediction['prob']
+    top_k = min(top_k, prob.shape[1])
+    if top_k <= 0:
+        raise ValueError(f"'top_k' must be greater than 0. Got top_k={top_k}.")
+    scores, indices = prob.topk(top_k, dim=1)
+    table = (
+        base
+        if top_k == 1
+        else base.take(pa.array(np.repeat(np.arange(base.num_rows), top_k)))
+    )
+    if task_type == TaskType.MULTICLASS_CLASSIFICATION:
+        predicted = np.tile(np.arange(top_k) == 0, base.num_rows)
+        table = table.append_column('PREDICTED', pa.array(predicted))
+    elif task_type == TaskType.MULTILABEL_CLASSIFICATION:
+        pred = prediction['pred']
+        if prob.shape != pred.shape:
+            raise ValueError(
+                f'prob and pred must have the same shape. Got {prob.shape} '
+                f'and {pred.shape}.'
+            )
+        predicted = torch.gather(pred.to(bool), 1, indices)
+        table = table.append_column(
+            'PREDICTED', pa.array(predicted.detach().cpu().numpy().reshape(-1))
+        )
+    table = table.append_column(
+        'CLASS', classes.take(pa.array(indices.detach().cpu().numpy().reshape(-1)))
+    )
+    return table.append_column(
+        'SCORE', pa.array(scores.detach().cpu().numpy().reshape(-1), from_pandas=True)
+    )
 
 
 def _build_mapper_bank_from_encoders(
@@ -1393,11 +1449,7 @@ class DiskgraphNestedTrainer(Trainer):
             count_recommendations,
             count_top_scores,
         )
-        from kumo_core.train.formatting import (
-            _get_col_names,
-            format_embeddings,
-            format_prediction,
-        )
+        from kumo_core.train.formatting import _get_col_names
 
         # yapf: enable
         from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
@@ -1448,6 +1500,36 @@ class DiskgraphNestedTrainer(Trainer):
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
+        class_tasks = {
+            TaskType.MULTICLASS_CLASSIFICATION,
+            TaskType.MULTILABEL_CLASSIFICATION,
+            TaskType.MULTILABEL_RANKING,
+        }
+        classes = None
+        if emit_predictions and self.task.task_type in class_tasks:
+            mapping = self.target_encoder.tensor_mapper.mapping
+            values = mapping.to_numpy()
+            if mapping.dtype == object:
+                values = values.astype(str)
+            classes = pa.array(values, mask=np.asarray(mapping.isna()))
+        binary_classes = None
+        if emit_predictions and self.task.task_type == TaskType.BINARY_CLASSIFICATION:
+            binary_classes = pa.array(
+                self.target_encoder.tensor_mapper.mapping, from_pandas=True
+            )
+        job_timestamp = None
+        if job_start_time is not None:
+            job_time = (
+                datetime.fromisoformat(job_start_time)
+                if isinstance(job_start_time, str)
+                else job_start_time
+            )
+            job_array = pa.array([job_time])
+            if (pa.types.is_timestamp(job_array.type)
+                    and job_array.type.tz is not None):
+                job_array = pc.local_timestamp(job_array)
+            job_timestamp = job_array.cast(pa.timestamp('ns'))[0]
+
         def _build_output(
             prediction: dict[str, Any],
         ) -> PredOutput:
@@ -1455,127 +1537,179 @@ class DiskgraphNestedTrainer(Trainer):
             time = prediction.get('time')
             if pkey is None:
                 raise RuntimeError('[TT-NG] predict output missing pkey')
-
             fkey_names = list(task.train_table.foreign_key_columns)
-            base_df = _pkey_frame(pkey, fkey_names)
-
+            if len(fkey_names) != 1:
+                raise ValueError('An Arrow key array requires one key column')
+            base = pa.table({fkey_names[0]: pkey})
             seed_node_type = self.datamodule._seed_node_type
-            time_col = (pred_time_col_name
-                        or self.datamodule.time_col_dict.get(seed_node_type)
-                        or 'TIMESTAMP')
+            time_col = (
+                pred_time_col_name
+                or self.datamodule.time_col_dict.get(seed_node_type)
+                or 'TIMESTAMP'
+            )
             if time is not None and not ignore_time_col:
-                # ``time`` is adapter-normalized canonical ns; read it directly
-                # (see ``_seed_time_to_datetime64_ns``).
-                base_df[time_col] = _seed_time_to_datetime64_ns(time)
-            if job_start_time is not None:
-                base_df['JOB_TIMESTAMP'] = pd.Timestamp(
-                    job_start_time).tz_localize(None)
+                base = base.append_column(
+                    time_col, pa.array(_seed_time_to_datetime64_ns(time))
+                )
+            if job_timestamp is not None:
+                base = base.append_column(
+                    'JOB_TIMESTAMP', pa.repeat(job_timestamp, len(pkey))
+                )
 
-            main_df = base_df.copy()
-            if self.task.task_type == TaskType.FORECASTING:
-                if ('ANCHOR_TIMESTAMP' in embedding_extra_fields
-                        and time_col in main_df):
-                    main_df['ANCHOR_TIMESTAMP'] = main_df[time_col]
-                main_df = main_df.drop(columns=[time_col], errors='ignore')
-            if not emit_predictions:
-                df = pd.DataFrame()
-            else:
+            forecast = self.task.task_type == TaskType.FORECASTING
+            embedding_base = base
+            if forecast and time_col in embedding_base.column_names:
+                if 'ANCHOR_TIMESTAMP' in embedding_extra_fields:
+                    embedding_base = embedding_base.append_column(
+                        'ANCHOR_TIMESTAMP', embedding_base.column(time_col)
+                    )
+                embedding_base = embedding_base.drop([time_col])
+
+            table = pa.table({})
+            horizon = None
+            if emit_predictions:
                 pred = prediction.get('pred')
                 prob = prediction.get('prob')
                 if pred is None:
                     raise RuntimeError('[TT-NG] predict output missing pred')
-                df = base_df
-
-            if (emit_predictions and self.task.task_type
-                    == TaskType.MULTICLASS_CLASSIFICATION):
-                if top_k is None:
-                    raise RuntimeError(
-                        '[TT-NG] multiclass prediction requires top_k')
-                df = create_multiclass_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    top_k=top_k,
-                )
-            elif (emit_predictions and self.task.task_type
-                  == TaskType.MULTILABEL_CLASSIFICATION):
-                df = create_multilabel_classification_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    pred=pred,
-                    target=None,
-                    top_k=top_k or self.target_encoder.num_categories,
-                )
-            elif (emit_predictions
-                  and self.task.task_type == TaskType.MULTILABEL_RANKING):
-                df = create_multilabel_ranking_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    target=None,
-                    top_k=top_k or self.target_encoder.num_categories,
-                )
-            elif emit_predictions:
-                quantiles = quantile_names = None
-                if isinstance(self.pl_model.loss, DistributionLoss):
-                    pred = self.pl_model.loss.to_prediction(pred)
-                    quantiles = prob
-                    quantile_names = [
-                        str(n)
-                        for n in self.pl_model.loss.distribution.quantiles
-                    ]
-                elif isinstance(self.pl_model.loss, MultiQuantileLoss):
-                    quantiles = prob
-                    quantile_names = [
-                        str(n) for n in self.pl_model.loss.quantiles
-                    ]
-
-                out_timestamps = None
-                if self.task.task_type == TaskType.FORECASTING:
-                    out_timestamps = _forecasting_out_timestamps(
-                        self.pl_model, time)
-
-                df = format_prediction(
-                    df=df,
-                    target_col_name='TARGET',
-                    target_encoder=self.target_encoder,
-                    task_type=self.task.task_type,
-                    pred=pred,
-                    prob=prob,
-                    quantiles=quantiles,
-                    quantile_names=quantile_names,
-                    top_k=top_k,
-                    time_col_name=time_col,
-                    out_timestamps=out_timestamps,
-                    array_targets=allow_array_targets(),
-                )
-                if (not binary_labels and self.task.task_type
-                        == TaskType.BINARY_CLASSIFICATION):
-                    df['TARGET_PRED'] = pd.Series(pd.NA, index=df.index,
-                                                  dtype='boolean')
+                if self.task.task_type in class_tasks:
+                    if (
+                        self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION
+                        and top_k is None
+                    ):
+                        raise RuntimeError(
+                            '[TT-NG] multiclass prediction requires top_k'
+                        )
+                    assert classes is not None
+                    table = _classification_prediction_table(
+                        base,
+                        prediction,
+                        classes,
+                        self.task.task_type,
+                        top_k if top_k is not None else len(classes),
+                    )
+                else:
+                    quantiles = quantile_names = None
+                    if isinstance(self.pl_model.loss, DistributionLoss):
+                        pred = self.pl_model.loss.to_prediction(pred)
+                        quantiles = prob
+                        quantile_names = [
+                            str(n) for n in self.pl_model.loss.distribution.quantiles
+                        ]
+                    elif isinstance(self.pl_model.loss, MultiQuantileLoss):
+                        quantiles = prob
+                        quantile_names = [str(n) for n in self.pl_model.loss.quantiles]
+                    decoded = (
+                        pred
+                        if pred.dtype == torch.bool
+                        else self.target_encoder.decode_tensor(pred)
+                    )
+                    values = decoded.detach().cpu().numpy().reshape(-1)
+                    table = base
+                    if forecast:
+                        if time_col == 'ANCHOR_TIMESTAMP':
+                            raise ValueError(
+                                'Forecast time column ANCHOR_TIMESTAMP conflicts '
+                                'with anchor metadata. Rename the time column '
+                                'before forecasting.'
+                            )
+                        steps = decoded.shape[1] if decoded.ndim > 1 else 1
+                        if prediction_counts is not None:
+                            horizon = np.tile(np.arange(steps), len(pkey))
+                        if steps != 1:
+                            indices: np.ndarray = np.repeat(np.arange(len(pkey)), steps)
+                            table = base.take(pa.array(indices))
+                    if (
+                        not binary_labels
+                        and self.task.task_type == TaskType.BINARY_CLASSIFICATION
+                    ):
+                        target_values = pa.nulls(len(values), type=pa.bool_())
+                    elif (
+                        self.task.task_type == TaskType.BINARY_CLASSIFICATION
+                        and pred.dtype != torch.bool
+                    ):
+                        assert binary_classes is not None
+                        target_values = binary_classes.take(
+                            pa.array(values, mask=values < 0)
+                        )
+                    else:
+                        target_values = pa.array(values, from_pandas=True)
+                    table = table.append_column('TARGET_PRED', target_values)
+                    if quantiles is not None and quantile_names is not None:
+                        decoded_quantiles = (
+                            self.target_encoder.decode_tensor(quantiles)
+                            .sort(dim=-1)
+                            .values
+                        )
+                        for index, name in enumerate(quantile_names):
+                            values = decoded_quantiles[:, :, index]
+                            values = values.detach().cpu().numpy().reshape(-1)
+                            if forecast and steps > 1:
+                                values = values.astype(np.float64, copy=False)
+                            table = table.append_column(
+                                'q_' + name, pa.array(values, from_pandas=True)
+                            )
+                    if forecast:
+                        table = table.append_column(
+                            'ANCHOR_TIMESTAMP', table.column(time_col)
+                        )
+                        timestamps = _seed_time_to_datetime64_ns(
+                            _forecasting_out_timestamps(self.pl_model, time)
+                        )
+                        table = table.set_column(
+                            table.schema.get_field_index(time_col),
+                            time_col,
+                            pa.array(timestamps),
+                        )
+                    elif self.task.task_type == TaskType.BINARY_CLASSIFICATION:
+                        assert prob is not None
+                        probabilities = prob.detach().cpu().numpy()
+                        for index, name in enumerate(('False_PROB', 'True_PROB')):
+                            table = table.append_column(
+                                name,
+                                pa.array(probabilities[:, index], from_pandas=True),
+                            )
 
             embedding = None
-            if return_embeddings:
-                embedding_arr = prediction.get('embedding')
-                if embedding_arr is None:
+            if emit_embeddings:
+                matrix = prediction.get('embedding')
+                if matrix is None:
                     raise RuntimeError(
-                        '[TT-NG] predict output missing requested embeddings')
-                if isinstance(embedding_arr, torch.Tensor):
-                    embedding_arr = embedding_arr.detach().cpu().numpy()
-                embedding = format_embeddings(embedding_arr, main_df)
+                        '[TT-NG] predict output missing requested embeddings'
+                    )
+                if isinstance(matrix, torch.Tensor):
+                    matrix = matrix.detach().cpu().numpy()
+                matrix = np.asarray(matrix)
+                offsets = pa.array(
+                    np.arange(matrix.shape[0] + 1, dtype=np.int32) * matrix.shape[1]
+                )
+                embedding = embedding_base.append_column(
+                    'EMBEDDING',
+                    pa.ListArray.from_arrays(
+                        offsets, pa.array(matrix.reshape(-1), from_pandas=True)
+                    ),
+                )
             if prediction_counts is not None and emit_predictions:
-                _count(prediction_counts, prediction, df)
-            return PredOutput.from_pandas(df, embedding)
+                _count(prediction_counts, prediction, table, horizon)
+            return PredOutput(table, embedding)
 
         numerical = self.task.task_type.has_numerical_target
-        count_columns = ([] if prediction_counts is None or numerical else
-                         _get_col_names(
-                             self.target_encoder.tensor_mapper.mapping,
-                             self.task.task_type, is_wide_format=True))
+        count_columns = (
+            []
+            if prediction_counts is None or numerical
+            else _get_col_names(
+                self.target_encoder.tensor_mapper.mapping,
+                self.task.task_type,
+                is_wide_format=True,
+            )
+        )
 
-        def _count(counts: Counts, prediction: dict[str, Any],
-                   df: pd.DataFrame) -> None:
+        def _count(
+            counts: Counts,
+            prediction: dict[str, Any],
+            table: pa.Table,
+            horizon: np.ndarray | None,
+        ) -> None:
             if self.task.task_type == TaskType.MULTILABEL_RANKING:
                 prob = prediction['prob']
                 k = min(top_k or prob.shape[1], prob.shape[1])
@@ -1583,17 +1717,22 @@ class DiskgraphNestedTrainer(Trainer):
                 count_recommendations(counts, top.indices, prob.shape[1])
                 count_top_scores(counts, top.values[:, 0].cpu().numpy())
                 return
-            forecast = self.task.task_type == TaskType.FORECASTING
-            target_pred = horizon = None
+            target_pred = None
             if numerical:
-                target_pred = df['TARGET_PRED'].to_numpy(
-                    dtype=np.float64, na_value=np.nan)
-                if forecast:
-                    horizon = df.groupby(level=0, sort=False).cumcount().to_numpy()
+                target_pred = (
+                    table.column('TARGET_PRED')
+                    .to_numpy()
+                    .astype(np.float64, copy=False)
+                )
             count_predictions(
-                counts, self.task.task_type,
-                prob=prediction.get('prob'), pred=prediction.get('pred'),
-                target_pred=target_pred, columns=count_columns, horizon=horizon)
+                counts,
+                self.task.task_type,
+                prob=prediction.get('prob'),
+                pred=prediction.get('pred'),
+                target_pred=target_pred,
+                columns=count_columns,
+                horizon=horizon,
+            )
 
         datamodule = self.datamodule
 

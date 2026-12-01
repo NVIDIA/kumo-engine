@@ -807,41 +807,6 @@ class PredOutput:
     embedding: pa.Table | None = None
     max_size_per_file: int = _ONE_GB
 
-    @classmethod
-    def from_pandas(
-        cls,
-        frame: pd.DataFrame,
-        embedding: pd.DataFrame | None = None,
-        max_size_per_file: int = _ONE_GB,
-    ) -> Self:
-        """Convert completed formatting frames into Arrow output tables.
-
-        Args:
-            frame: Formatted prediction rows. Object-backed classes are
-                stringified to keep their schema stable across batches.
-            embedding: Optional embedding rows. Object-backed IDs are
-                stringified while preserving nulls.
-            max_size_per_file: Target logical byte size of each Parquet part.
-
-        Returns:
-            Prediction output containing only Arrow tables, without frame indexes.
-
-        Raises:
-            pa.ArrowInvalid: If a column cannot be converted to its Arrow type.
-        """
-        if "CLASS" in frame and frame["CLASS"].dtype == object:
-            frame = _class_to_str(frame)
-        table = pa.Table.from_pandas(frame, preserve_index=False)
-        embedding_table = None
-        if embedding is not None:
-            if "ID" in embedding and embedding["ID"].dtype == object:
-                embedding = embedding.copy(deep=False)
-                embedding["ID"] = embedding["ID"].map(
-                    lambda value: None if pd.isna(value) else str(value)
-                )
-            embedding_table = pa.Table.from_pandas(embedding, preserve_index=False)
-        return cls(table, embedding_table, max_size_per_file)
-
     def save(self, folder: str, partition_id: int = 0) -> None:
         """Save Arrow tables as bounded Parquet parts for one partition.
 

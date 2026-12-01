@@ -35,7 +35,7 @@ def test_streaming_prediction_uses_interoperable_timestamp_precision(tmp_path):
     })
 
     with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(PredOutput.from_pandas(frame, None))
+        writer.write(PredOutput(pa.Table.from_pandas(frame, preserve_index=False), None))
 
     paths = [path for path in tmp_path.rglob("*.parquet") if path.is_file()]
     assert len(paths) == 1
@@ -836,12 +836,18 @@ def test_ttng_lp_nullable_integer_class_matches_declared_schema(tmp_path):
         embedding_extra_fields=set(),
         embedding_ids_as_string=False,
     )
-    legacy_output = PredOutput.from_pandas(
-        pd.DataFrame({
-            "USER_ID": ["lhs-a", "lhs-b", "lhs-c"],
-            "CLASS": pd.Series([10, None, 30], dtype=pd.Int64Dtype()),
-            "SCORE": np.array([0.9, 0.8, 0.7], dtype=np.float32),
-        }))
+    legacy_output = PredOutput(
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                {
+                    "USER_ID": ["lhs-a", "lhs-b", "lhs-c"],
+                    "CLASS": pd.Series([10, None, 30], dtype=pd.Int64Dtype()),
+                    "SCORE": np.array([0.9, 0.8, 0.7], dtype=np.float32),
+                }
+            ),
+            preserve_index=False,
+        )
+    )
 
     legacy_dir = tmp_path / "legacy"
     arrow_dir = tmp_path / "arrow"
@@ -974,14 +980,19 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     assert arrow_output.table.column("SCORE").to_pylist()[0] == 0.
     legacy_frame["EVENT_TIME"] = np.repeat(time_values.astype("datetime64[ns]"),
                                            2)
-    legacy_output = PredOutput.from_pandas(
-        legacy_frame,
-        pd.DataFrame({
-            "ID": ["lhs-a", "lhs-b"],
-            "TYPE": ["users", "users"],
-            "EMBEDDING": [row for row in embeddings],
-            "ANCHOR_TIMESTAMP": time_values.astype("datetime64[ns]"),
-        }),
+    legacy_output = PredOutput(
+        pa.Table.from_pandas(legacy_frame, preserve_index=False),
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                {
+                    "ID": ["lhs-a", "lhs-b"],
+                    "TYPE": ["users", "users"],
+                    "EMBEDDING": [row for row in embeddings],
+                    "ANCHOR_TIMESTAMP": time_values.astype("datetime64[ns]"),
+                }
+            ),
+            preserve_index=False,
+        ),
     )
     extra_fields = {
         "PREDICTIONS": ["JOB_TIMESTAMP"],
@@ -1000,7 +1011,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
             following = legacy_frame.copy()
             following["CLASS"] = pd.array([rhs_keys[0]] * 4,
                                           dtype=legacy_frame.CLASS.dtype)
-            writer.write(PredOutput.from_pandas(following))
+            writer.write(PredOutput(pa.Table.from_pandas(following, preserve_index=False)))
     with StreamingPredOutputWriter(
             str(arrow_dir),
             0,
@@ -1060,37 +1071,6 @@ def test_pred_output_save_preserves_arrow_keys_and_embedding_tables(
     assert pq.read_table(embedding_parts).equals(embeddings)
     assert output.table is predictions
     assert output.embedding is embeddings
-
-
-def test_pred_output_from_pandas_normalizes_objects_without_mutating_frames() -> None:
-    """Convert formatting frames once, preserving nulls and excluding indexes."""
-    frame = pd.DataFrame({"CLASS": [1, "two", None]}, index=["a", "b", "c"])
-    embedding = pd.DataFrame({"ID": [1, "two", None], "EMBEDDING": [[1.0]] * 3})
-
-    output = PredOutput.from_pandas(frame, embedding, max_size_per_file=128)
-
-    assert isinstance(output.table, pa.Table)
-    assert isinstance(output.embedding, pa.Table)
-    assert output.table.column_names == ["CLASS"]
-    assert output.table.column("CLASS").to_pylist() == ["1", "two", None]
-    assert output.embedding.column("ID").to_pylist() == ["1", "two", None]
-    assert frame["CLASS"].tolist() == [1, "two", None]
-    assert embedding["ID"].tolist() == [1, "two", None]
-    assert output.max_size_per_file == 128
-
-
-def test_pred_output_from_pandas_stabilizes_object_classes_across_batches(
-    tmp_path: Path,
-) -> None:
-    """Normalize numeric object classes before later batches introduce strings."""
-    numeric = pd.DataFrame({"CLASS": pd.Series([1, None], dtype=object)})
-    strings = pd.DataFrame({"CLASS": ["other"]})
-
-    with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(PredOutput.from_pandas(numeric))
-        writer.write(PredOutput.from_pandas(strings))
-
-    assert _read_parts(tmp_path).column("CLASS").to_pylist() == ["1", None, "other"]
 
 
 @pytest.mark.parametrize("size", [0, -1])
