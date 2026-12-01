@@ -18,23 +18,23 @@ from kumo_core.train import output
 from kumo_core.train.output import EvalFrames, EvalOutput
 from kumo_core.types import TaskType
 from kumoapi.train import TrainingStage
+from numpy.typing import NDArray
 
 
 def test_save_eval_output(tmp_path: pathlib.Path):
     temp_path = tmp_path.resolve().as_posix()
     original = EvalOutput(
         metrics={'a': 1, 'b': 2},
-        df=pd.DataFrame(
+        df=pa.table(
             {
                 'ID': [1, 2],
-                'TIMESTAMP': [
-                    pd.Timestamp('2026-07-21'),
-                    pd.Timestamp('2026-07-22'),
-                ],
-                'CLASS': [1, 'two'],
+                'TIMESTAMP': np.array(
+                    ['2026-07-21', '2026-07-22'], dtype='datetime64[ns]'
+                ),
+                'CLASS': ['1', 'two'],
             }
         ),
-        embedding=pd.DataFrame({'ID': [1], 'EMB': [2]}),
+        embedding=pa.table({'ID': [1], 'EMB': [2]}),
     )
 
     original.save(temp_path, TrainingStage.VAL)
@@ -43,29 +43,30 @@ def test_save_eval_output(tmp_path: pathlib.Path):
     assert original.metrics == loaded.metrics
     assert isinstance(loaded.df, pa.Table)
     assert loaded.df['CLASS'].to_pylist() == ['1', 'two']
+    assert original.df is not None
     assert original.df.equals(loaded.df)
+    assert original.embedding is not None
     assert original.embedding.equals(loaded.embedding)
 
 
-def _spooled(frame: pd.DataFrame, chunk_rows: int) -> EvalFrames:
+def _spooled(frame: pa.Table, chunk_rows: int) -> EvalFrames:
     frames = EvalFrames()
     for start in range(0, len(frame), chunk_rows):
-        frames.append(output._as_arrow(frame.iloc[start : start + chunk_rows]))
+        frames.append(frame.slice(start, chunk_rows))
     return frames
 
 
 def test_numeric_and_string_class_chunks_save_as_strings(tmp_path: pathlib.Path):
-    frame = pd.DataFrame({'CLASS': [1, 2, 'three', 'four']})
-    frames = _spooled(frame.iloc[:2].astype({'CLASS': int}), 2)
-    frames.append(output._as_arrow(frame.iloc[2:]))
+    frames = _spooled(pa.table({'CLASS': [1, 2]}), 2)
+    frames.append(pa.table({'CLASS': ['three', 'four']}))
     EvalOutput({}, frames=frames).save_df(str(tmp_path), TrainingStage.TEST)
 
-    saved = pd.read_parquet(tmp_path / 'test_df.parquet')
-    assert saved['CLASS'].tolist() == ['1', '2', 'three', 'four']
+    saved = pq.read_table(tmp_path / 'test_df.parquet')
+    assert saved['CLASS'].to_pylist() == ['1', '2', 'three', 'four']
 
 
 def test_iterator_keeps_spool_alive():
-    frames = _spooled(pd.DataFrame({'SCORE': [1.0, 2.0]}), 1)
+    frames = _spooled(pa.table({'SCORE': [1.0, 2.0]}), 1)
     it = iter(frames)
     del frames
     gc.collect()
@@ -77,7 +78,8 @@ def test_materialized_table_does_not_mutate_stored_frames(
     tmp_path: pathlib.Path,
 ) -> None:
     """Arrow transformations leave the stored evaluation rows unchanged."""
-    out = EvalOutput({}, frames=_spooled(pd.DataFrame({'SCORE': [1.0, 2.0]}), 1))
+    out = EvalOutput({}, frames=_spooled(pa.table({'SCORE': [1.0, 2.0]}), 1))
+    assert out.df is not None
     changed = out.df.set_column(0, 'SCORE', pa.array([3.0, 4.0]))
     out.save_df(str(tmp_path), TrainingStage.TEST)
 
@@ -91,23 +93,23 @@ def test_materialized_table_does_not_mutate_stored_frames(
 
 
 def test_holdout_keeps_leading_rows_that_fit(tmp_path: pathlib.Path):
-    sizes = np.repeat([200, 100, 1], 1000)
-    frame = pd.DataFrame({'ENTITY': ['x' * int(k) for k in sizes]})
-    cap = pa.Table.from_pandas(frame, preserve_index=True).nbytes // 4
+    sizes: NDArray[np.int64] = np.repeat([200, 100, 1], 1000)
+    frame = pa.table({'ENTITY': ['x' * int(k) for k in sizes]})
+    cap = frame.nbytes // 4
 
     EvalOutput({}, frames=_spooled(frame, 256)).save_df(
         str(tmp_path), TrainingStage.TEST, max_size=cap
     )
 
-    saved = pd.read_parquet(tmp_path / 'test_df.parquet')
-    pd.testing.assert_frame_equal(saved, frame.head(len(saved)))
-    assert pa.Table.from_pandas(saved, preserve_index=True).nbytes <= cap
+    saved = pq.read_table(tmp_path / 'test_df.parquet')
+    assert saved.equals(frame.slice(0, saved.num_rows))
+    assert saved.nbytes <= cap
     meta = json.loads((tmp_path / 'test_df_meta.json').read_text())
     assert meta == {'total_rows': 3000, 'saved_rows': len(saved), 'truncated': True}
 
 
 def _save_peak(tmp_path: pathlib.Path, num_chunks: int) -> int:
-    chunk = pd.DataFrame(
+    chunk = pa.table(
         {
             'ENTITY': [f'cust_{i}' for i in range(20_000)],
             'SCORE': np.random.rand(20_000),
@@ -115,7 +117,7 @@ def _save_peak(tmp_path: pathlib.Path, num_chunks: int) -> int:
     )
     frames = EvalFrames()
     for _ in range(num_chunks):
-        frames.append(output._as_arrow(chunk))
+        frames.append(chunk)
     default_pool = pa.default_memory_pool()
     pool = pa.proxy_memory_pool(default_pool)
     pa.set_memory_pool(pool)
@@ -140,7 +142,7 @@ def test_save_memory_does_not_grow_with_rows(tmp_path: pathlib.Path, monkeypatch
 
 def test_regression_stats_match_whole_frame(tmp_path: pathlib.Path):
     rng = np.random.default_rng(0)
-    frame = pd.DataFrame(
+    frame = pa.table(
         {
             'ENTITY': np.arange(30_000),
             'TARGET': rng.normal(size=30_000),
@@ -194,27 +196,25 @@ def test_regression_stats_match_whole_frame(tmp_path: pathlib.Path):
 
 
 def test_zero_row_holdout_keeps_readable_schema(tmp_path: pathlib.Path):
-    frame = pd.DataFrame({'ENTITY': ['large row'], 'SCORE': [1.0]})
+    frame = pa.table({'ENTITY': ['large row'], 'SCORE': [1.0]})
     EvalOutput({}, frame).save_df(str(tmp_path), TrainingStage.TEST, max_size=1)
 
-    saved = pd.read_parquet(tmp_path / 'test_df.parquet')
-    assert saved.empty
-    assert list(saved.dtypes) == [object, np.float64]
+    saved = pq.read_table(tmp_path / 'test_df.parquet')
+    assert saved.num_rows == 0
+    assert saved.schema == frame.schema
     meta = json.loads((tmp_path / 'test_df_meta.json').read_text())
     assert meta['saved_rows'] == 0
     assert meta['truncated']
 
 
 def test_empty_frames_sample_and_heatmap_keep_schema(tmp_path: pathlib.Path):
-    frame = pd.DataFrame(
+    frame = pa.table(
         {
-            'TARGET': pd.Series([], dtype=float),
-            'TARGET_PRED': pd.Series([], dtype=float),
+            'TARGET': pa.array([], type=pa.float64()),
+            'TARGET_PRED': pa.array([], type=pa.float64()),
         }
     )
-    assert EvalFrames.of(output._as_arrow(frame)).sample(0).schema == (
-        pa.Table.from_pandas(frame, preserve_index=True).schema
-    )
+    assert EvalFrames.of(frame).sample(0).schema == frame.schema
 
     stage_stats = SimpleNamespace(
         target_distribution={
@@ -237,11 +237,11 @@ def test_empty_frames_sample_and_heatmap_keep_schema(tmp_path: pathlib.Path):
         str(tmp_path), TrainingStage.TEST, task
     )
 
-    sampled = pd.read_parquet(
+    sampled = pq.read_table(
         tmp_path / 'test_target_prediction_heatmap' / 'sampled_df.parquet'
     )
-    assert sampled.empty
-    assert list(sampled.columns) == ['TARGET', 'TARGET_PRED']
+    assert sampled.num_rows == 0
+    assert sampled.column_names == ['TARGET', 'TARGET_PRED']
 
 
 @pytest.mark.parametrize('spool', [False, True])
@@ -272,6 +272,7 @@ def test_arrow_rows_stay_arrow_through_save_load(
     monkeypatch.setattr(pd.DataFrame, 'to_parquet', reject_pandas)
     assert all(isinstance(chunk, pa.Table) for chunk in frames)
     assert frames.column('ENTITY').equals(table['ENTITY'])
+    assert out.df is not None
     assert out.df.equals(table)
     np.random.seed(0)
     sampled = frames.sample(2)
@@ -282,7 +283,9 @@ def test_arrow_rows_stay_arrow_through_save_load(
     loaded = EvalOutput.load(str(tmp_path / 'test_output.pt'))
 
     assert loaded.metrics == out.metrics
+    assert loaded.df is not None
     assert loaded.df.equals(table)
+    assert loaded.embedding is not None
     assert loaded.embedding.equals(table)
     assert pq.read_table(tmp_path / 'test_df.parquet').equals(table)
 

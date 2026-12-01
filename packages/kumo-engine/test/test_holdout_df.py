@@ -5,20 +5,20 @@
 import re
 from pathlib import Path
 
+import kumo.engine as kumo
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
+from kumo.engine._scratch import get_scratch_dir
+from kumo.engine.explain import TrainingExplanations
+from kumo.engine.trainer._provenance import embedded_model
+from kumo.engine.trainer.trainer import _find_holdout
 from kumo_core.train.output import EvalOutput
 from kumoapi.graph import Edge
 from kumoapi.model_plan import ModelPlan
 from kumoapi.train import TrainingStage
 from kumoapi.typing import Stype
-
-import kumo.engine as kumo
-from kumo.engine._scratch import get_scratch_dir
-from kumo.engine.explain import TrainingExplanations
-from kumo.engine.trainer._provenance import embedded_model
-from kumo.engine.trainer.trainer import _find_holdout
 
 
 @pytest.fixture(scope='module')
@@ -182,11 +182,11 @@ def test_a_bundle_without_a_holdout_says_so(graph, monkeypatch):
 
 
 def test_truncation_is_recorded(tmp_path):
-    frame = pd.DataFrame({'ENTITY': np.arange(1000), 'x': np.zeros(1000)})
+    frame = pa.table({'ENTITY': np.arange(1000), 'x': np.zeros(1000)})
     output = EvalOutput(metrics={}, df=frame)
 
     output.save_df(str(tmp_path), TrainingStage.TEST,
-                   max_size=int(frame.memory_usage(deep=True).sum() / 4))
+                   max_size=frame.nbytes // 4)
     path, truncated = _find_holdout(str(tmp_path))
 
     assert truncated
@@ -212,7 +212,7 @@ def test_fit_reports_truncation(graph, monkeypatch, caplog):
 
 @pytest.mark.parametrize('content', ['{not json', '{}', None])
 def test_unreadable_size_record_does_not_fail_fit(tmp_path, caplog, content):
-    EvalOutput(metrics={}, df=pd.DataFrame({'ENTITY': [1, 2]})).save_df(
+    EvalOutput(metrics={}, df=pa.table({'ENTITY': [1, 2]})).save_df(
         str(tmp_path), TrainingStage.TEST)
     meta = tmp_path / 'test_df_meta.json'
     if content is None:

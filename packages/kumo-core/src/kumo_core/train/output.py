@@ -86,20 +86,6 @@ _EVAL_OUTPUT_EMBEDDING_FILE: Final[str] = 'embedding.parquet'
 logger = logging.getLogger(__name__)
 
 
-def _normalize_mixed_type_class_column(df: pd.DataFrame) -> pd.DataFrame:
-    if 'CLASS' not in df.columns or df['CLASS'].dtype != object:
-        return df
-
-    inferred_dtype = pd.api.types.infer_dtype(df['CLASS'], skipna=True)
-    if not inferred_dtype.startswith('mixed'):
-        return df
-
-    df = df.copy(deep=False)
-    df['CLASS'] = df['CLASS'].map(lambda value: None
-                                  if pd.isna(value) else str(value))
-    return df
-
-
 @dataclass(repr=False)
 class TargetPredictionHeatMap:
     r"""A dataclass that represents the label value vs prediction value
@@ -149,15 +135,6 @@ class TargetPredictionHeatMap:
                 f'  counts={self.counts},\n'
                 f'  home_dir={self.home_dir},\n'
                 f')')
-
-
-def _as_arrow(frame: pa.Table | pd.DataFrame) -> pa.Table:
-    """Convert legacy formatter output once, preserving its row index."""
-    if isinstance(frame, pa.Table):
-        return frame
-    return pa.Table.from_pandas(
-        _normalize_mixed_type_class_column(frame), preserve_index=True
-    )
 
 
 @dataclass(frozen=True)
@@ -423,12 +400,9 @@ class EvalOutput:
 
     Args:
         metrics: Dictionary mapping metric name to metric value.
-        df: Arrow prediction table (or legacy pandas input), with target and time
-            (if exists), prediction outputs, and prediction probabilities. See
-            formatting.py/format_prediction for more details.
-        embedding: Arrow embedding table (or legacy pandas input) with metadata
-            and embedding outputs. See formatting.py/format_embeddings for
-            more details.
+        df: Arrow prediction table containing entity keys, targets, optional
+            timestamps, predicted values and probabilities.
+        embedding: Arrow table containing embedding metadata and values.
         counts: Exact counts of the test scores, the holdout baseline.
         frames: Arrow prediction chunks, optionally spooled, in place of ``df``.
     """
@@ -436,16 +410,16 @@ class EvalOutput:
     def __init__(
         self,
         metrics: dict[str, float],
-        df: pa.Table | pd.DataFrame | None = None,
-        embedding: pa.Table | pd.DataFrame | None = None,
+        df: pa.Table | None = None,
+        embedding: pa.Table | None = None,
         counts: Any = None,
         *,
         frames: EvalFrames | None = None,
     ) -> None:
         self.metrics = metrics
-        self.embedding = None if embedding is None else _as_arrow(embedding)
+        self.embedding = embedding
         self.counts = counts
-        self._frames = EvalFrames.of(_as_arrow(df)) if df is not None else frames
+        self._frames = EvalFrames.of(df) if df is not None else frames
 
     @property
     def frames(self) -> EvalFrames | None:
