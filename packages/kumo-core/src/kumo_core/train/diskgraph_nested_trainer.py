@@ -2278,6 +2278,7 @@ class DiskgraphNestedTrainer(Trainer):
         binary_threshold: float | None = None,
         embedding_models: EmbeddingModelStore | None = None,
         accelerator: str = 'auto',
+        cpu_threads: int | None = None,
         device: int | None = None,
         explain_runtime: ExplainRuntime | None = None,
     ) -> DiskgraphNestedTrainer:
@@ -2299,6 +2300,7 @@ class DiskgraphNestedTrainer(Trainer):
             explain_runtime=explain_runtime,
             embedding_models=embedding_models,
             accelerator=accelerator,
+            cpu_threads=cpu_threads,
             **load_options,
         )
 

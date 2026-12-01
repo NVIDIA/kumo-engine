@@ -131,9 +131,13 @@ def test_fit_logs_registers_and_serves_the_model(table_and_snapshot,
             pd.DataFrame({'ENTITY': [7, 10**9]}),
             params={'snapshot': str(tmp_path / 'exports' / location)})
     assert list(partial['ENTITY']) == [7]
-    assert load_model('models:/m@champion').result.id == result.id
+    restored = load_model('models:/m@champion', cpu_threads=2)
+    assert restored.result.id == result.id
+    assert restored._cpu_threads == 2
     champion = kumo.Trainer.load_from_connector(
-        cfg, location=kumo.ModelRegistryLocation('m', alias='champion'))
+        cfg, location=kumo.ModelRegistryLocation('m', alias='champion'),
+        cpu_threads=3)
+    assert champion._cpu_threads == 3
     assert champion.result.id == result.id
     registered = champion.result.registered_model
     assert (registered.name, registered.version, registered.uri) == (

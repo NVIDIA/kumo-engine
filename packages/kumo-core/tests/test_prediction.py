@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -555,13 +556,14 @@ def test_forecast_materialization_keeps_checkpoint_table_identity(
         "feature_columns"] == [FUTURE_LABELS_COL, AUTOREGRESSION_COL]
 
 
-def _score_shard_on_device(monkeypatch, tmp_path, devices, worker_id,
-                          accelerator='auto'):
+def _score_shard_on_device(
+        monkeypatch, tmp_path, devices, worker_id,
+        accelerator='auto', cpu_threads=None):
     r"""Run one real prediction-worker load into ``create_pl_trainer``."""
     from kumo_core.encoders.tensor_frame_encoder import (
         HeteroTensorFrameEncoder,
     )
-    from kumo_core.io.json import save_json
+    from kumo_core.io.json import load_json, save_json
     from kumo_core.modeling.gnn.hetero import HeteroGNN
     from kumo_core.modeling.heads.node_prediction import NodePredHead
     from kumo_core.resolved_task import (
@@ -586,11 +588,13 @@ def _score_shard_on_device(monkeypatch, tmp_path, devices, worker_id,
                                        weight_column=None),
     )
     model_dir = tmp_path / "model"
-    save_json(
-        Trainer(task=task, encoder=HeteroTensorFrameEncoder(),
-                model=HeteroGNN(channels=8, num_mp_layers=1),
-                head=NodePredHead(), root_dir=str(model_dir)).config(),
-        str(model_dir / "config.json"))
+    original = Trainer(
+        task=task, encoder=HeteroTensorFrameEncoder(),
+        model=HeteroGNN(channels=8, num_mp_layers=1),
+        head=NodePredHead(), root_dir=str(model_dir), cpu_threads=7)
+    assert not hasattr(original.config(), 'cpu_threads')
+    save_json(original.config(), str(model_dir / "config.json"))
+    assert 'cpu_threads' not in load_json(str(model_dir / 'config.json'), dict)
     monkeypatch.setattr(DiskgraphTaskManifest, "load", lambda *_:
                         SimpleNamespace(task_type=task.task_type.value))
     monkeypatch.setattr(ResolvedNumericalTask, "from_manifest",
@@ -618,9 +622,45 @@ def _score_shard_on_device(monkeypatch, tmp_path, devices, worker_id,
             attempt_id="attempt", graph_snapshot_id="snapshot",
             source_config_sha256="0" * 64, runtime_config_sha256="1" * 64,
             binary_threshold=None, task_options=None,
-            accelerator=accelerator),
+            accelerator=accelerator, cpu_threads=cpu_threads),
     )
     return trainers
+
+
+@pytest.mark.parametrize('cpu_threads', [None, 2])
+@pytest.mark.parametrize('accelerator', ['cpu', 'auto'])
+def test_cpu_worker_thread_budget(
+        monkeypatch, tmp_path, accelerator, cpu_threads):
+    previous = torch.get_num_threads()
+    interop = torch.get_num_interop_threads()
+    monkeypatch.setenv('OMP_NUM_THREADS', '7')
+    monkeypatch.setenv('MKL_NUM_THREADS', '9')
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(torch.backends.mps, 'is_available', lambda: False)
+    try:
+        torch.set_num_threads(3)
+        trainers = _score_shard_on_device(
+            monkeypatch, tmp_path, (None,), 0, accelerator=accelerator,
+            cpu_threads=cpu_threads)
+        assert all(t.strategy.root_device.type == 'cpu' for t in trainers)
+        assert torch.get_num_threads() == (3 if cpu_threads is None else 2)
+        assert torch.get_num_interop_threads() == interop
+        assert os.environ['OMP_NUM_THREADS'] == '7'
+        assert os.environ['MKL_NUM_THREADS'] == '9'
+    finally:
+        torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize('device', ['cuda', 'mps'])
+def test_non_cpu_worker_keeps_threads(monkeypatch, tmp_path, device):
+    import pytorch_lightning as pl
+
+    monkeypatch.setattr(pl, 'Trainer', lambda **_: SimpleNamespace(
+        strategy=SimpleNamespace(root_device=torch.device(device))))
+    monkeypatch.setattr(torch, 'set_num_threads', lambda _: pytest.fail(
+        'non-CPU execution must not change the CPU thread count'))
+    _score_shard_on_device(monkeypatch, tmp_path, (None,), 0,
+                           cpu_threads=2)
 
 
 def test_prediction_worker_pins_lightning_to_its_device(monkeypatch, tmp_path):
@@ -640,15 +680,15 @@ def test_prediction_worker_accelerator_overrides_environment(
     import pytorch_lightning as pl
     monkeypatch.setenv('KUMO_ACCELERATOR', 'cpu')
     monkeypatch.setattr(pl, 'Trainer', lambda **kwargs: kwargs)
-    trainers = _score_shard_on_device(monkeypatch, tmp_path, (None,), 0,
-                                    accelerator=accelerator)
+    trainers = _score_shard_on_device(
+        monkeypatch, tmp_path, (None,), 0, accelerator=accelerator)
     assert [trainer['accelerator'] for trainer in trainers] == [accelerator] * 2
 
 
 def test_explicit_cpu_runs_lightning_on_cpu(monkeypatch, tmp_path):
     monkeypatch.setenv('KUMO_ACCELERATOR', 'mps')
-    trainers = _score_shard_on_device(monkeypatch, tmp_path, (None,), 0,
-                                    accelerator='cpu')
+    trainers = _score_shard_on_device(
+        monkeypatch, tmp_path, (None,), 0, accelerator='cpu')
     assert all(trainer.strategy.root_device.type == 'cpu'
                for trainer in trainers)
 

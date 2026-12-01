@@ -84,6 +84,13 @@ def _producers(output):
     return cohort, sample
 
 
+def test_replay_forwards_cpu_threads(replay):
+    trainer, load, _, run = replay
+    trainer.explain.return_value = ()
+    run(cpu_threads=4)
+    assert load.call_args.kwargs['cpu_threads'] == 4
+
+
 def test_prediction_requires_producer_completion(replay):
     trainer, _, output, run = replay
     producers = _producers(output)

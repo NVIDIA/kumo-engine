@@ -272,8 +272,9 @@ def test_disabled_replay_is_retained(tmp_path, replay):
 
 def test_options_and_public_coverage_live_and_reopened(tmp_path, replay):
     options = PredictionExplanationOptions(cohort_rows=12, sample_rows=5)
-    xai = _replay(tmp_path, explanations=options)
+    xai = _replay(tmp_path, explanations=options, cpu_threads=4)
     assert replay.call_args.kwargs['options'] is options
+    assert replay.call_args.kwargs['cpu_threads'] == 4
     assert xai.coverage == _complete().coverage
     reopened = PredictionExplanations.load(tmp_path)
     assert reopened.coverage == xai.coverage

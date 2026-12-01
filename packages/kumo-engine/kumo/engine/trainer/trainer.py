@@ -34,6 +34,7 @@ from typing import (
 
 import pandas as pd
 from kumo_core.artifacts import PROVENANCE_FILE, bundle_task_options
+from kumo_core.cpu_threads import validate_cpu_threads
 from kumo_core.embedding_models import EmbeddingModelStore
 from kumo_core.evaluation_counts import (
     at_k_summaries,
@@ -306,7 +307,8 @@ class TrainingResult:
                 f"Could not record the parent model in _provenance.json: "
                 f"{error}", UserWarning, stacklevel=2)
         result = Trainer._load_bundle(bundle_dir,
-                                      self._trainer._embedding_models).result
+                                      self._trainer._embedding_models,
+                                      cpu_threads=self._trainer._cpu_threads).result
         assert result is not None
         return result
 
@@ -327,7 +329,8 @@ class TrainingResult:
         if current is None or current.bundle_dir != self.bundle_dir:
             trainer = Trainer._load_bundle(self.bundle_dir,
                                            trainer._embedding_models,
-                                           accelerator=trainer._accelerator)
+                                           accelerator=trainer._accelerator,
+                                           cpu_threads=trainer._cpu_threads)
             self._trainer = trainer
         return trainer
 
@@ -1150,6 +1153,13 @@ class Trainer:
         accelerator: Lightning device selection: ``auto`` (default), ``cpu``,
             ``gpu``, or ``mps``. Applies to training and prediction.
             On native Windows, ``auto`` selects CPU.
+        cpu_threads: Optional positive PyTorch intra-op thread count, applied
+            when execution resolves to CPU. ``None`` leaves the current count
+            unchanged. This changes process-global PyTorch state and remains
+            in effect after the operation, including for unrelated PyTorch work.
+            Trainers sharing a process must coordinate this setting.
+            With multiple prediction workers, the count applies per process.
+            Inter-op threads and data-loader workers are configured separately.
     """
     def __init__(
         self,
@@ -1157,7 +1167,9 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        cpu_threads: int | None = None,
     ):
+        validate_cpu_threads(cpu_threads)
         if accelerator not in ('cpu', 'gpu', 'mps', 'auto'):
             raise ValueError(
                 "accelerator must be one of 'cpu', 'gpu', 'mps', or 'auto'")
@@ -1172,6 +1184,7 @@ class Trainer:
                 f'accelerator={accelerator!r} needs macOS 15 or later, but '
                 f"this Mac runs macOS {release}. Use accelerator='cpu'.")
         self._accelerator = accelerator
+        self._cpu_threads = cpu_threads
         self._model_plan = model_plan
         self._embedding_models = (embedding_models if embedding_models
                                   is not None else EmbeddingModelStore())
@@ -1500,7 +1513,8 @@ class Trainer:
             bindings=local_training_bindings(
                 training_input, run_name=run_id,
                 embedding_models=self._embedding_models,
-                accelerator=self._accelerator, instrumentation=events),
+                accelerator=self._accelerator, instrumentation=events,
+                cpu_threads=self._cpu_threads),
             options=CallableTrainingOptions(
                 binary_classification_threshold=threshold,
                 target_edges=edges),
@@ -1870,6 +1884,7 @@ class Trainer:
             embedding_models=self._embedding_models,
             encoders=encoders,
             accelerator=self._accelerator,
+            cpu_threads=self._cpu_threads,
             count_edges=count_edges(training_result.manifest, task_type),
         )
 
@@ -1908,7 +1923,7 @@ class Trainer:
                 explanations=explanations, top_k=num_classes_to_return,
                 binary_threshold=threshold, task_options=task_options,
                 embedding_models=self._embedding_models, encoders=encoders,
-                accelerator=self._accelerator)
+                accelerator=self._accelerator, cpu_threads=self._cpu_threads)
         finally:
             del encoders
             _collect_garbage('predict')
@@ -1980,6 +1995,7 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        cpu_threads: int | None = None,
     ) -> Self:
         r"""Restore a trainer from an existing local model bundle.
 
@@ -1988,9 +2004,12 @@ class Trainer:
         ``accelerator`` selects the device for this instance, defaulting to
         ``auto`` independently of the device used to train the model.
         On native Windows, ``auto`` selects CPU.
+        ``cpu_threads`` has the process-global behavior described by
+        :class:`Trainer`. It is chosen for this instance, not restored from
+        the model bundle.
         """
         return cls._load_bundle(Path(bundle_path), embedding_models,
-                                accelerator=accelerator)
+                                accelerator=accelerator, cpu_threads=cpu_threads)
 
     @classmethod
     def load_from_connector(
@@ -2001,6 +2020,7 @@ class Trainer:
         location: Optional[ModelRegistryLocation] = None,
         embedding_models: Optional[EmbeddingModelStore] = None,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        cpu_threads: int | None = None,
     ) -> Self:
         r"""Fetch a trusted publication, then restore its training state.
 
@@ -2014,9 +2034,12 @@ class Trainer:
         from trusted publishers; checkpoint deserialization happens at predict.
         ``accelerator`` selects the device for this instance (default: ``auto``).
         On native Windows, ``auto`` selects CPU.
+        ``cpu_threads`` has the process-global behavior described by
+        :class:`Trainer` and is not restored from the model bundle.
         A `kumo.MLOps` ``model_registry`` reads ``path`` under its artifact
         root (``models/<id>``) and ``location`` in its tracker's registry.
         """
+        validate_cpu_threads(cpu_threads)
         from kumo.engine._mlops import MLOps, on_root
 
         if isinstance(model_registry, MLOps) and location is not None:
@@ -2028,7 +2051,7 @@ class Trainer:
                     'location= and its tracking=MlflowTracking(...) or '
                     'SnowflakeTracking(connector, ...).')
             return load(location, embedding_models=embedding_models,
-                        accelerator=accelerator)
+                        accelerator=accelerator, cpu_threads=cpu_threads)
         if path is not None:
             model_registry, path = on_root(model_registry, path)
         address = ModelOutputConfig(model_registry, path=path,
@@ -2051,7 +2074,8 @@ class Trainer:
                     f'pass a {reader}(...) with an identity that reads it '
                     f'as Trainer.load_from_connector(model_registry, ...)')):
             trainer = cls._load_bundle(bundle_dir, embedding_models,
-                                       accelerator=accelerator)
+                                       accelerator=accelerator,
+                                       cpu_threads=cpu_threads)
         warn_if_other_bundle(published.metadata, trainer)
         if location is not None:
             trainer._from_registry(published, alias)
@@ -2072,7 +2096,9 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        cpu_threads: int | None = None,
     ) -> Self:
+        validate_cpu_threads(cpu_threads)
         bundle_dir = bundle_dir.resolve()
         paths, bundle_id = read_bundle_artifact_paths(bundle_dir)
         spec = read_training_spec(bundle_dir)
@@ -2081,7 +2107,8 @@ class Trainer:
         metrics_path = bundle_dir / 'metrics.json'
         metrics = (json.loads(metrics_path.read_text(
             encoding='utf-8')) if metrics_path.is_file() else {})
-        trainer = cls(plan, embedding_models, accelerator=accelerator)
+        trainer = cls(plan, embedding_models, accelerator=accelerator,
+                      cpu_threads=cpu_threads)
         trainer._snapshot_id = spec.snapshot_id
         trainer._graph_config = spec.graph_config
         trainer._timestamp_precision = spec.timestamp_precision
