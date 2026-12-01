@@ -134,8 +134,7 @@ def _build_ttng_lp_chunk_output(
     prediction: dict[str, Any],
     *,
     rhs_node_ids: np.ndarray,
-    rhs_pk_arr: np.ndarray,
-    rhs_pk_type: pa.DataType,
+    rhs_pk_arr: pa.Array | pa.ChunkedArray,
     lhs_fkey_name: str,
     time_col: str,
     ignore_time_col: bool,
@@ -146,7 +145,6 @@ def _build_ttng_lp_chunk_output(
     rhs_table: str,
     embedding_extra_fields: set[str],
     class_metadata: dict[bytes, bytes] | None = None,
-    rhs_pk_mixed: bool = False,
 ) -> PredOutput:
     """Build TT-NG LP output directly as Arrow without pandas frames."""
     import torch
@@ -186,17 +184,7 @@ def _build_ttng_lp_chunk_output(
         if not bool((valid | missing).all()):
             raise RuntimeError(
                 '[TT-NG LP] prediction contains a non-canonical RHS node ID')
-        if missing.all():
-            class_values = pa.nulls(flat.size, type=rhs_pk_type)
-        else:
-            values = rhs_pk_arr[np.where(missing, 0, positions)]
-            if rhs_pk_mixed:
-                values = [
-                    None if value is None or pd.isna(value) else str(value)
-                    for value in values
-                ]
-            class_values = pa.array(values, type=rhs_pk_type, mask=missing,
-                                    from_pandas=True)
+        class_values = rhs_pk_arr.take(pa.array(positions, mask=missing))
         repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
             np.repeat(np.arange(n_rows, dtype=np.int64), k)))
         arrays: list[pa.Array | pa.ChunkedArray] = [repeated_keys, class_values]
@@ -234,7 +222,8 @@ def _build_ttng_lp_chunk_output(
                 f'[TT-NG LP] LHS embedding rows ({matrix.shape[0]}) '
                 f'do not match anchors ({n_rows})')
         embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
-            lhs_keys.cast(pa.string()),
+            (lhs_keys if lhs_keys.type == rhs_pk_arr.type
+             else lhs_keys.cast(pa.string())),
             pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
@@ -563,7 +552,7 @@ def _uses_rhs_lookup(module_kwargs: Any) -> bool:
 
 
 def _rhs_primary_key_index_map(
-    primary_keys: np.ndarray,
+    primary_keys: pa.Array | pa.ChunkedArray,
     node_ids: np.ndarray,
     expected_count: int,
 ) -> pd.DataFrame:
@@ -613,53 +602,50 @@ def _rhs_primary_key_catalog(
     rhs_node_type: str,
     expected_count: int,
     batch_size: int = 50_000,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Materialize one ordered catalog through bounded PK-only rowpack reads."""
-    primary_keys: np.ndarray | None = None
+) -> tuple[np.ndarray, pa.ChunkedArray]:
+    """Collect canonical keys as Arrow chunks through bounded PK-only reads."""
+    chunks: list[pa.Array] = []
     node_ids = np.empty(expected_count, dtype=np.int64)
     offset = 0
-    for raw_node_ids, raw_batch in iter_primary_key_batches(
-            index_path, rhs_node_type, stop=expected_count,
-            batch_size=batch_size):
+    for raw_node_ids, batch in iter_primary_key_batches(
+        index_path, rhs_node_type, stop=expected_count, batch_size=batch_size
+    ):
         batch_node_ids = np.asarray(raw_node_ids)
-        batch = np.asarray(raw_batch)
-        if batch.ndim != 1:
+        if batch.null_count:
+            raise RuntimeError('[TT-NG LP] RHS primary-key catalog contains nulls')
+        if not (
+            pa.types.is_integer(batch.type)
+            or pa.types.is_string(batch.type)
+            or pa.types.is_large_string(batch.type)
+            or pa.types.is_binary(batch.type)
+            or pa.types.is_large_binary(batch.type)
+            or pa.types.is_decimal(batch.type)
+        ):
             raise RuntimeError(
-                '[TT-NG LP] RHS primary-key reader returned a non-vector batch')
-        if batch.dtype.kind not in {'i', 'u', 'O', 'S', 'U'}:
-            raise RuntimeError('[TT-NG LP] unsupported RHS primary-key dtype: '
-                               f'{batch.dtype}')
-        if batch.dtype.kind == 'O':
-            inferred = pd.api.types.infer_dtype(batch, skipna=True)
-            if inferred not in {
-                    'integer', 'string', 'bytes', 'decimal', 'empty'
-            }:
-                raise RuntimeError(
-                    '[TT-NG LP] unsupported RHS primary-key object dtype: '
-                    f'{inferred}')
-        if bool(pd.isna(batch).any()):
-            raise RuntimeError(
-                '[TT-NG LP] RHS primary-key catalog contains nulls')
+                f'[TT-NG LP] unsupported RHS primary-key dtype: {batch.type}'
+            )
         if batch_node_ids.ndim != 1 or len(batch_node_ids) != len(batch):
             raise RuntimeError(
-                '[TT-NG LP] RHS primary-key reader returned misaligned IDs')
+                '[TT-NG LP] RHS primary-key reader returned misaligned IDs'
+            )
         if offset + len(batch) > expected_count:
             raise RuntimeError(
                 '[TT-NG LP] RHS primary-key reader returned more canonical '
-                f'rows than the DiskGraph node count ({expected_count})')
-        if primary_keys is None:
-            primary_keys = np.empty(expected_count, dtype=batch.dtype)
-        elif batch.dtype != primary_keys.dtype:
+                f'rows than the DiskGraph node count ({expected_count})'
+            )
+        if chunks and batch.type != chunks[0].type:
             raise RuntimeError(
                 '[TT-NG LP] RHS primary-key reader changed dtype between '
-                f'batches: {primary_keys.dtype} then {batch.dtype}')
-        node_ids[offset:offset + len(batch)] = batch_node_ids
-        primary_keys[offset:offset + len(batch)] = batch
+                f'batches: {chunks[0].type} then {batch.type}'
+            )
+        node_ids[offset : offset + len(batch)] = batch_node_ids
+        chunks.append(batch)
         offset += len(batch)
 
-    if primary_keys is None:
-        primary_keys = np.empty(0, dtype=np.int64)
-    return node_ids[:offset], primary_keys[:offset]
+    primary_keys = pa.chunked_array(
+        chunks, type=chunks[0].type if chunks else pa.int64()
+    )
+    return node_ids[:offset], primary_keys
 
 
 def _build_runtime_feature_store(
@@ -1926,7 +1912,8 @@ class DiskgraphNestedTrainer(Trainer):
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
         RHS catalog for two-tower/shallow-RHS). Both entity tables export
-        embedding IDs as strings while prediction keys retain their types.
+        embedding IDs in their original Arrow type when both sides match,
+        or as strings when the types differ. Prediction keys retain their types.
 
         Returns:
             The final prediction batch and its optional LHS embeddings as Arrow.
@@ -1993,7 +1980,7 @@ class DiskgraphNestedTrainer(Trainer):
             return x.cpu().numpy() if isinstance(x, torch.Tensor) \
                 else np.asarray(x)
 
-        def _rhs_pkeys() -> tuple[np.ndarray, np.ndarray]:
+        def _rhs_pkeys() -> tuple[np.ndarray, pa.Array | pa.ChunkedArray]:
             # Canonical RHS node-id -> raw PK, materialized once per process.
             rhs_name = self.datamodule.task_manifest.target_node_type
             catalog = getattr(self, '_rhs_primary_key_catalog', None)
@@ -2031,18 +2018,7 @@ class DiskgraphNestedTrainer(Trainer):
             # current raw-key map so the module's post-load hook can reorder
             # old learned rows and mean-initialize genuinely new entities.
             self.pl_model.set_rhs_index_map(rhs_index_map)
-        # Infer once without retaining another copy of the full RHS catalog.
-        rhs_pk_mixed = (emit_predictions and rhs_pk_arr.dtype.kind == 'O'
-                        and pd.api.types.infer_dtype(
-                            rhs_pk_arr, skipna=True).startswith('mixed'))
-        if not emit_predictions:
-            rhs_pk_type = pa.null()
-        elif rhs_pk_mixed:
-            rhs_pk_type = pa.string()
-        elif rhs_pk_arr.dtype.kind == 'O':
-            rhs_pk_type = pa.infer_type(rhs_pk_arr, from_pandas=True)
-        else:
-            rhs_pk_type = pa.from_numpy_dtype(rhs_pk_arr.dtype)
+        rhs_pk_type = rhs_pk_arr.type
         class_metadata = None
         if pa.types.is_integer(rhs_pk_type):
             class_dtype = (pd.UInt64Dtype()
@@ -2066,8 +2042,6 @@ class DiskgraphNestedTrainer(Trainer):
                 prediction,
                 rhs_node_ids=catalog_node_ids,
                 rhs_pk_arr=rhs_pk_arr,
-                rhs_pk_type=rhs_pk_type,
-                rhs_pk_mixed=rhs_pk_mixed,
                 lhs_fkey_name=lhs_fkey_name,
                 time_col=time_col,
                 ignore_time_col=ignore_time_col,
@@ -2094,6 +2068,7 @@ class DiskgraphNestedTrainer(Trainer):
             output_partition_id: int,
             rhs_emb: torch.Tensor,
             rhs_node_ids: np.ndarray,
+            embedding_id_type: pa.DataType,
         ) -> Iterator[pa.Table]:
             rhs_count = rhs_emb.shape[0]
             if rhs_node_ids.shape != (rhs_count, ):
@@ -2122,10 +2097,11 @@ class DiskgraphNestedTrainer(Trainer):
                 if not bool(valid.all()):
                     raise RuntimeError(
                         '[TT-NG LP] filtered RHS node IDs are not canonical')
-                raw_pkeys = rhs_pk_arr[positions]
                 count = frame_end - frame_start
-                rhs_keys = pa.array(raw_pkeys, from_pandas=True).cast(pa.string())
-                arrays: list[pa.Array] = [
+                rhs_keys = rhs_pk_arr.take(pa.array(positions))
+                if rhs_keys.type != embedding_id_type:
+                    rhs_keys = rhs_keys.cast(embedding_id_type)
+                arrays: list[pa.Array | pa.ChunkedArray] = [
                     rhs_keys,
                     pa.array(np.full(count, rhs_table)),
                 ]
@@ -2176,8 +2152,13 @@ class DiskgraphNestedTrainer(Trainer):
                 if emit_embeddings and self.rhs_emb is not None:
                     assert self.rhs_node_ids is not None
                     part_id = self.partition_ids[self.partition_idx]
+                    assert self.last_output is not None
+                    assert self.last_output.embedding is not None
+                    embedding_id_type = (
+                        self.last_output.embedding.schema.field('ID').type)
                     for table in _rhs_embedding_tables(part_id, self.rhs_emb,
-                                                       self.rhs_node_ids):
+                                                       self.rhs_node_ids,
+                                                       embedding_id_type):
                         self.stream.write_embedding(table)
                 self.stream.close()
                 if artifact_stats_collector is not None:

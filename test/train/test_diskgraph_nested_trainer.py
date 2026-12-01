@@ -556,7 +556,7 @@ def _run_init(
         rhs_node_ids = getattr(stub, 'rhs_node_ids', range(len(stub.rhs_pkeys)))
         return iter([(
             np.asarray(rhs_node_ids, dtype=np.uint64),
-            np.asarray(stub.rhs_pkeys),
+            pa.array(np.asarray(stub.rhs_pkeys)),
         )])
 
     monkeypatch.setattr(
@@ -1699,77 +1699,91 @@ def test_init_skips_runtime_filter_for_dense_canonical_catalog(
 
 def test_rhs_primary_key_index_map_rejects_duplicate_catalog() -> None:
     with pytest.raises(RuntimeError, match="duplicates"):
-        _rhs_primary_key_index_map(np.asarray(["dup", "dup"]),
+        _rhs_primary_key_index_map(pa.array(["dup", "dup"]),
                                    np.asarray([0, 1]), 2)
 
 
 def test_rhs_primary_key_index_map_preserves_sparse_node_ids() -> None:
-    catalog = np.asarray(["item-c", "item-a", "item-b"])
+    catalog = pa.array(["item-c", "item-a", "item-b"])
 
     index_map = _rhs_primary_key_index_map(catalog, np.asarray([0, 2, 4]), 5)
 
-    assert list(index_map.index) == list(catalog)
+    assert list(index_map.index) == catalog.to_pylist()
     assert index_map.index.name == TTNG_RHS_PRIMARY_KEY_INDEX_NAME
     assert list(index_map[NODE_INDEX_COLUMN]) == [0, 2, 4]
 
 
 def test_rhs_primary_key_index_map_rejects_unsorted_node_ids() -> None:
     with pytest.raises(RuntimeError, match="not ordered"):
-        _rhs_primary_key_index_map(np.asarray(["a", "b", "c"]),
+        _rhs_primary_key_index_map(pa.array(["a", "b", "c"]),
                                    np.asarray([0, 4, 2]), 5)
 
 
 def test_rhs_primary_key_catalog_reads_bounded_batches_without_sampling(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[Any, ...]] = []
+    key_batches = [pa.array([11, 12], type=pa.int64()), pa.array([13], type=pa.int64())]
 
     def _batches(*args: Any, **kwargs: Any) -> Any:
         calls.append((*args, kwargs))
-        yield np.asarray([0, 2], dtype=np.uint64), np.asarray([11, 12],
-                                                              dtype=np.int64)
-        yield np.asarray([4], dtype=np.uint64), np.asarray([13], dtype=np.int64)
+        yield np.asarray([0, 2], dtype=np.uint64), key_batches[0]
+        yield np.asarray([4], dtype=np.uint64), key_batches[1]
 
     monkeypatch.setattr(dg_nested_mod, 'iter_primary_key_batches', _batches)
 
-    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5,
-                                                 batch_size=2)
+    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5, batch_size=2)
 
     assert node_ids.tolist() == [0, 2, 4]
     assert node_ids.dtype == np.int64
-    assert catalog.tolist() == [11, 12, 13]
-    assert calls == [('/index', 'items', {
-        'stop': 5,
-        'batch_size': 2,
-    })]
+    assert catalog.type == pa.int64()
+    assert catalog.num_chunks == 2
+    assert catalog.to_pylist() == [11, 12, 13]
+    for source, chunk in zip(key_batches, catalog.chunks):
+        assert chunk.buffers()[1].address == source.buffers()[1].address
+    assert calls == [
+        (
+            '/index',
+            'items',
+            {
+                'stop': 5,
+                'batch_size': 2,
+            },
+        )
+    ]
 
 
 def test_rhs_primary_key_catalog_preserves_decimal_values(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def _batches(*_args: Any, **_kwargs: Any) -> Any:
-        yield np.asarray([0, 2], dtype=np.uint64), np.asarray(
-            [Decimal('1.00'), Decimal('-2.50')], dtype=object)
-        yield np.asarray([4], dtype=np.uint64), np.asarray(
-            [Decimal('12345678901234567890.1234')], dtype=object)
+        yield (
+            np.asarray([0, 2], dtype=np.uint64),
+            pa.array([Decimal('1.00'), Decimal('-2.50')], type=pa.decimal128(30, 4)),
+        )
+        yield (
+            np.asarray([4], dtype=np.uint64),
+            pa.array([Decimal('12345678901234567890.1234')], type=pa.decimal128(30, 4)),
+        )
 
     monkeypatch.setattr(dg_nested_mod, 'iter_primary_key_batches', _batches)
 
-    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5,
-                                                 batch_size=2)
+    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5, batch_size=2)
     index_map = _rhs_primary_key_index_map(catalog, node_ids, 5)
 
     assert node_ids.tolist() == [0, 2, 4]
-    assert catalog.dtype == object
-    assert catalog.tolist() == [
+    assert catalog.type == pa.decimal128(30, 4)
+    assert catalog.to_pylist() == [
         Decimal('1.00'),
         Decimal('-2.50'),
         Decimal('12345678901234567890.1234'),
     ]
-    assert list(index_map.index) == catalog.tolist()
+    assert list(index_map.index) == catalog.to_pylist()
     assert list(index_map[NODE_INDEX_COLUMN]) == [0, 2, 4]
 
 
 def test_rhs_primary_key_index_map_rejects_scale_equivalent_decimals() -> None:
-    catalog = np.asarray([Decimal('1.0'), Decimal('1.00')], dtype=object)
+    catalog = pa.array([Decimal('1.0'), Decimal('1.00')])
 
     with pytest.raises(RuntimeError, match='duplicates'):
         _rhs_primary_key_index_map(catalog, np.asarray([0, 1]), 2)
@@ -1813,14 +1827,14 @@ def test_rhs_canonical_node_ids_match_the_primary_key_catalog(
 @pytest.mark.parametrize(
     'batch,error',
     [
-        (np.asarray(['a', None], dtype=object), 'contains nulls'),
-        (np.asarray([1.5, 2.5]), 'unsupported.*dtype'),
-        (np.asarray([object()], dtype=object), 'unsupported.*object dtype'),
+        (pa.array(['a', None]), 'contains nulls'),
+        (pa.array([1.5, 2.5]), 'unsupported.*dtype'),
+        (pa.array([{'value': 1}]), 'unsupported.*dtype'),
     ],
 )
 def test_rhs_primary_key_catalog_rejects_invalid_values(
     monkeypatch: pytest.MonkeyPatch,
-    batch: np.ndarray,
+    batch: pa.Array,
     error: str,
 ) -> None:
     monkeypatch.setattr(
@@ -2957,7 +2971,11 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
             "embeddings.parquet").exists() is return_embeddings
 
 
-def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any] | np.ndarray) -> Any:
+def _lp_stub(
+    pl_model: Any,
+    *,
+    rhs_pkeys: list[Any] | np.ndarray | pa.Array | pa.ChunkedArray,
+) -> Any:
     """Build a stub trainer for ``_predict_lp`` with a fake RHS dataloader."""
     rhs_name = "items"
 
@@ -2990,7 +3008,9 @@ def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any] | np.ndarray) -> Any:
         pl_trainer=SimpleNamespace(callbacks=[]),
         best_ckpt="/tmp/ckpt",
         init=lambda **_: None,
-        _rhs_primary_key_catalog=np.asarray(rhs_pkeys),
+        _rhs_primary_key_catalog=(
+            rhs_pkeys if isinstance(rhs_pkeys, (pa.Array, pa.ChunkedArray))
+            else pa.array(np.asarray(rhs_pkeys), from_pandas=True)),
         _rhs_primary_key_node_ids=np.arange(len(rhs_pkeys), dtype=np.uint64),
     )
 
@@ -3065,7 +3085,7 @@ class _LPCallbackTrainer:
         return None
 
 
-@pytest.mark.parametrize('lhs_key_type', [pa.int64(), pa.uint64()])
+@pytest.mark.parametrize('lhs_key_type', [pa.int64(), pa.uint64(), pa.large_string()])
 @pytest.mark.parametrize(
     'rhs_pkeys',
     [
@@ -3076,20 +3096,28 @@ class _LPCallbackTrainer:
         np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=np.uint64),
         np.array([-1, 0, 1], dtype=np.int32),
         np.array([-(2**63), -1, 2**63 - 1], dtype=np.int64),
+        pa.chunked_array([["item_a"], ["item_b", "item_c"]], type=pa.large_string()),
     ],
 )
 def test_predict_lp_emits_embeddings_when_requested(
     tmp_path: Path,
-    rhs_pkeys: np.ndarray,
+    rhs_pkeys: np.ndarray | pa.ChunkedArray,
     lhs_key_type: pa.DataType,
 ) -> None:
-    """Export both embedding ID streams as strings, preserving prediction key types."""
+    """Keep matching embedding ID types and stringify mismatched entity key types."""
     import torch
 
-    lhs_values = (
+    lhs_values: list[int | str] = (
         [-10, -11]
         if pa.types.is_signed_integer(lhs_key_type)
         else [2**63 + 10, 2**63 + 11]
+        if pa.types.is_unsigned_integer(lhs_key_type)
+        else ["user_a", "user_b"]
+    )
+    rhs_values = (
+        rhs_pkeys.to_pylist()
+        if isinstance(rhs_pkeys, pa.ChunkedArray)
+        else rhs_pkeys.tolist()
     )
     step_outputs = [
         {
@@ -3135,7 +3163,7 @@ def test_predict_lp_emits_embeddings_when_requested(
     # Predictions still written:
     assert (tmp_path / "out" / "predictions.parquet").exists()
     assert isinstance(out, dg_nested_mod.PredOutput)
-    assert out.table.column("CLASS").to_pylist() == [*rhs_pkeys, rhs_pkeys[0]]
+    assert out.table.column("CLASS").to_pylist() == [*rhs_values, rhs_values[0]]
     # Embeddings written and returned as Arrow:
     assert model._got is False
     assert out.embedding is not None
@@ -3150,12 +3178,14 @@ def test_predict_lp_emits_embeddings_when_requested(
     # The returned value is the final bounded model batch; the persisted stream
     # contains all LHS anchors followed by the partition's RHS catalog.
     embedding_table = pq.read_table(tmp_path / "out" / "embeddings.parquet")
-    assert embedding_table.schema.field('ID').type == pa.string()
-    assert out.embedding.schema.field('ID').type == pa.string()
-    assert embedding_table.column("ID").to_pylist() == [
-        *map(str, lhs_values),
-        *map(str, rhs_pkeys),
-    ]
+    same_type = lhs_key_type == stub._rhs_primary_key_catalog.type
+    expected_type = lhs_key_type if same_type else pa.string()
+    assert embedding_table.schema.field('ID').type == expected_type
+    assert out.embedding.schema.field('ID').type == expected_type
+    expected_ids = [*lhs_values, *rhs_values]
+    if not same_type:
+        expected_ids = [str(value) for value in expected_ids]
+    assert embedding_table.column("ID").to_pylist() == expected_ids
     assert embedding_table.column("TYPE").to_pylist() == [
         "users",
         "users",
@@ -3167,11 +3197,13 @@ def test_predict_lp_emits_embeddings_when_requested(
 
 
 @pytest.mark.parametrize("key_type", [pa.decimal128(10, 2), pa.decimal256(40, 2)])
+@pytest.mark.parametrize("same_type", [False, True])
 def test_predict_lp_decimal_lhs_embeddings_preserve_ids(
     tmp_path: Path,
     key_type: pa.DataType,
+    same_type: bool,
 ) -> None:
-    """Keep decimal LHS keys exact with an integer RHS embedding catalog."""
+    """Preserve matching decimal types and stringify decimal/integer pairs."""
     keys = pa.array([Decimal("1.25"), None, Decimal("-2.50")], type=key_type)
     prediction = {
         "pkey": keys,
@@ -3180,7 +3212,17 @@ def test_predict_lp_decimal_lhs_embeddings_preserve_ids(
         "lhs_embedding": torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
     }
     model = _TwoTowerStubModel([prediction])
-    stub = _lp_stub(model, rhs_pkeys=np.array([100, -200, 300], dtype=np.int64))
+    rhs_keys = (
+        pa.chunked_array(
+            [
+                pa.array([Decimal("100.00")], type=key_type),
+                pa.array([Decimal("-200.00"), Decimal("300.00")], type=key_type),
+            ]
+        )
+        if same_type
+        else pa.array([100, -200, 300], type=pa.int64())
+    )
+    stub = _lp_stub(model, rhs_pkeys=rhs_keys)
     stub.pl_trainer = _LPCallbackTrainer([prediction])
 
     output = DiskgraphNestedTrainer._predict_lp(
@@ -3194,18 +3236,21 @@ def test_predict_lp_decimal_lhs_embeddings_preserve_ids(
 
     assert output.table.column("USER_ID").combine_chunks().equals(keys)
     assert output.embedding is not None
-    assert output.embedding.schema.field("ID").type == pa.string()
-    assert output.embedding.column("ID").to_pylist() == ["1.25", None, "-2.50"]
+    expected_type = key_type if same_type else pa.string()
+    assert output.embedding.schema.field("ID").type == expected_type
+    expected_lhs = keys if same_type else keys.cast(pa.string())
+    assert output.embedding.column("ID").combine_chunks().equals(expected_lhs)
+    if same_type:
+        assert (
+            output.embedding.column("ID").chunk(0).buffers()[1].address
+            == keys.buffers()[1].address
+        )
     embeddings = pq.read_table(tmp_path / "embeddings.parquet")
-    assert embeddings.schema.field("ID").type == pa.string()
-    assert embeddings.column("ID").to_pylist() == [
-        "1.25",
-        None,
-        "-2.50",
-        "100",
-        "-200",
-        "300",
-    ]
+    assert embeddings.schema.field("ID").type == expected_type
+    expected_ids = keys.to_pylist() + rhs_keys.to_pylist()
+    if not same_type:
+        expected_ids = [None if value is None else str(value) for value in expected_ids]
+    assert embeddings.column("ID").to_pylist() == expected_ids
     assert embeddings.column("TYPE").to_pylist() == ["users"] * 3 + ["items"] * 3
 
 
