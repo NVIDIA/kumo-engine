@@ -10,6 +10,7 @@ import torch
 
 from tfm.contracts.batch import TransactionBatch
 from tfm.data.native_batches import NativeBatches
+from tfm.data.native_tensors import NativeTensorAdapter
 
 
 class Task:
@@ -77,6 +78,53 @@ def test_adapter_failure_closes_native_iterator_and_propagates():
         with pytest.raises(RuntimeError, match="tensor adapter failed"):
             next(iter(batches))
     assert len(task.closed) == 1
+
+
+@pytest.mark.parametrize("fail", (False, True))
+def test_grouped_direct_hybrid_overlaps_read_and_preserves_reader_close(monkeypatch, fail):
+    read_next = Event()
+    reader_threads, adapter_threads = [], []
+
+    class HybridTask(Task):
+        def batches(self, **kwargs):
+            self.calls.append(kwargs)
+            reader_threads.append(get_ident())
+            assert not torch.is_grad_enabled()
+            try:
+                yield 0
+                read_next.set()
+                yield 1
+            finally:
+                self.closed.append(get_ident())
+
+    def adapt_hybrid(self, value):
+        adapter_threads.append(get_ident())
+        assert not torch.is_grad_enabled()
+        if value == 0:
+            assert read_next.wait(3), "next read did not overlap adaptation"
+            if fail:
+                raise RuntimeError("hybrid adapter failed")
+        return adapt(value)
+
+    task = HybridTask()
+    adapter = object.__new__(NativeTensorAdapter)
+    adapter.mode = "hybrid"
+    monkeypatch.setattr(NativeTensorAdapter, "__call__", adapt_hybrid)
+    with torch.inference_mode():
+        with NativeBatches(
+            task, adapter, batch_size=2, seed=0, retrieval_group_size=8, direct_adapter=True
+        ) as batches:
+            iterator = iter(batches)
+            if fail:
+                with pytest.raises(RuntimeError, match="hybrid adapter failed"):
+                    next(iterator)
+            else:
+                first = next(iterator)
+                assert first.input_ids[0, 0] == 0
+                assert not first.input_ids.is_inference()
+    assert task.closed == reader_threads
+    assert len(reader_threads) == 1 and adapter_threads
+    assert all(thread != reader_threads[0] for thread in adapter_threads)
 
 
 def test_rank_selection_and_validation_order_are_native():
