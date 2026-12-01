@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -46,8 +47,79 @@ def _owned(value: Tensor) -> Tensor:
     return _borrow_cpu(value).clone()
 
 
-def event_grid(history: Mapping[str, Any]) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+@dataclass(frozen=True)
+class _NativeEventGrid:
+    """Final event tensors, encoded once without generic layout then regather."""
+
+    keys: Tensor
+    values: Tensor
+    positions: Tensor
+    valid: Tensor
+    events: Tensor
+    event_lengths: np.ndarray
+    field_widths: np.ndarray
+
+    def slice_samples(self, start: int, stop: int) -> _NativeEventGrid:
+        event_lengths = self.event_lengths[start:stop]
+        field_widths = self.field_widths[start:stop]
+        width = int(event_lengths.max(initial=1))
+        fields = int(field_widths.max(initial=1))
+        return _NativeEventGrid(
+            self.keys[start:stop, :width, :fields],
+            self.values[start:stop, :width, :fields],
+            self.positions[start:stop, :width, :fields],
+            self.valid[start:stop, :width, :fields],
+            self.events[start:stop, :width],
+            event_lengths,
+            field_widths,
+        )
+
+
+@dataclass(frozen=True)
+class _HistoryView:
+    history: KeyValueTimeBatch
+    anchors: tuple[GraphAnchor, ...]
+
+
+@dataclass(frozen=True)
+class _HistoryGroup:
+    history: KeyValueTimeBatch
+    anchors: tuple[GraphAnchor, ...]
+    widths: dict[int, tuple[int, int]]
+
+    def slice_samples(self, start: int, stop: int) -> _HistoryView:
+        fields, profile = self.widths[start]
+        rows = slice(start, stop)
+        history = self.history
+        assert history.elapsed_log is not None and history.numeric_features is not None
+        view = replace(
+            history,
+            key_ids=history.key_ids[rows, :, :fields],
+            value_ids=history.value_ids[rows, :, :fields],
+            positions=history.positions[rows, :, :fields],
+            token_mask=history.token_mask[rows, :, :fields],
+            event_mask=history.event_mask[rows],
+            time_log=history.time_log[rows],
+            elapsed_log=history.elapsed_log[rows],
+            events={name: values[rows] for name, values in history.events.items()},
+            prof_key_ids=history.prof_key_ids[rows, :profile],
+            prof_value_ids=history.prof_value_ids[rows, :profile],
+            prof_positions=history.prof_positions[rows, :profile],
+            prof_mask=history.prof_mask[rows, :profile],
+            prof_time_log=history.prof_time_log[rows, :profile],
+            entity_ids=history.entity_ids[rows],
+            sequence_ids=history.sequence_ids[rows],
+            numeric_features=history.numeric_features[rows],
+        )
+        return _HistoryView(view, self.anchors[rows])
+
+
+def event_grid(
+    history: Mapping[str, Any] | _NativeEventGrid,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Gather native retained events into owned [batch,event,field] tensors."""
+    if isinstance(history, _NativeEventGrid):
+        return history.keys, history.values, history.positions, history.valid, history.events
     event_mask = _pad_events(history["sequence"]["valid"].bool()).clone()
     values = history["value_ids"]
     if not values.numel():
@@ -125,6 +197,91 @@ class NativeTensorAdapter:
         if history_limit is not None and history_limit < 1:
             raise ValueError("Native history limit must be positive")
         self.history_limit = history_limit
+
+    def encode_input(self, name: str, spec: Any, encode_tokens: Any, boundaries: Any) -> Any:
+        """Reuse fitted kumo.pytorch token encoding, constructing final event axes once.
+
+        Other input forms keep their existing adapter. No fitting, token cache,
+        history selection or graph sampling is implemented here.
+        """
+        from kumo.pytorch.contract.batch import Grouped, Nested, Padded, Tokens
+
+        if (
+            name not in {"history", "profile_facts"}
+            or not isinstance(spec.representation.row, Tokens)
+            or not isinstance(spec.representation.history, Grouped)
+            or not isinstance(spec.layout, Nested)
+            or not isinstance(spec.layout.events, Padded)
+            or not isinstance(spec.layout.fields, Padded)
+        ):
+            return NotImplemented
+        tokens = encode_tokens()
+        lengths = np.diff(boundaries)
+        event_count = len(tokens.boundaries) - 1
+        events = max(1, int(lengths.max(initial=0)))
+        fields = max(1, int(np.diff(tokens.boundaries).max(initial=0)))
+        shape = (len(lengths), events, fields)
+        keys = torch.zeros(shape, dtype=torch.long)
+        values = torch.zeros_like(keys)
+        positions = torch.zeros_like(keys)
+        valid = torch.zeros(shape, dtype=torch.bool)
+        event_mask = torch.arange(events)[None, :] < torch.from_numpy(lengths)[:, None]
+        owners = np.repeat(np.arange(len(lengths)), lengths)
+        event_positions = np.arange(event_count) - np.repeat(boundaries[:-1], lengths)
+        counts = np.diff(tokens.boundaries)
+        field_widths = np.ones(len(lengths), dtype=np.intp)
+        nonempty = lengths != 0
+        field_widths[nonempty] = np.maximum(
+            1, np.maximum.reduceat(counts, boundaries[:-1][nonempty])
+        )
+        token_events = np.repeat(np.arange(event_count), counts)
+        slots = np.arange(len(tokens.values)) - np.repeat(tokens.boundaries[:-1], counts)
+        index = (
+            torch.from_numpy(owners[token_events]),
+            torch.from_numpy(event_positions[token_events]),
+            torch.from_numpy(slots),
+        )
+        keys[index] = torch.from_numpy(tokens.fields)
+        values[index] = torch.from_numpy(tokens.values)
+        positions[index] = torch.from_numpy(tokens.positions)
+        valid[index] = True
+        return _NativeEventGrid(keys, values, positions, valid, event_mask, lengths, field_widths)
+
+    def prepare_group(self, batch: Any, sizes: list[int]) -> Any:
+        """Finalize compatible sequence histories once before logical delivery."""
+        inputs = batch.inputs
+        history = inputs.get("history")
+        profile_input = inputs.get("profile")
+        if (
+            type(self) is not NativeTensorAdapter
+            or self.mode != "sequence"
+            or len(sizes) < 2
+            or not isinstance(history, _NativeEventGrid)
+            or "profile_facts" in inputs
+            or batch.targets
+            or (profile_input is not None and profile_input["valid"].ndim != 2)
+        ):
+            return NotImplemented
+
+        starts = np.cumsum([0, *sizes[:-1]])
+        # A different event width can change floating-point reduction order.
+        # Keep the existing minibatch path for groups with different widths.
+        event_widths = np.maximum(1, np.maximum.reduceat(history.event_lengths, starts))
+        if np.any(event_widths != history.events.shape[1]):
+            return NotImplemented
+        fields = np.maximum.reduceat(history.field_widths, starts)
+        profiles = (
+            np.maximum.reduceat(np.count_nonzero(profile_input["valid"].numpy(), axis=1), starts)
+            if profile_input is not None
+            else np.ones(len(starts), dtype=np.intp)
+        )
+        anchors, _ = _bindings(batch.metadata)
+        prepared = self.history(inputs, anchors)
+        widths = {
+            int(start): (int(field_width), int(profile_width))
+            for start, field_width, profile_width in zip(starts, fields, profiles, strict=True)
+        }
+        return {"history": _HistoryGroup(prepared, anchors, widths)}
 
     def history(
         self, inputs: Mapping[str, Any], anchors: tuple[GraphAnchor, ...]
@@ -371,7 +528,11 @@ class NativeTensorAdapter:
     @torch.inference_mode(False)
     @torch.no_grad()
     def __call__(self, delivered: Any) -> Any:
-        anchors, roots = _bindings(delivered.metadata)
+        prepared = delivered.inputs.get("history")
+        if isinstance(prepared, _HistoryView):
+            anchors, roots = prepared.anchors, ()
+        else:
+            anchors, roots = _bindings(delivered.metadata)
         # Padded distributed anchors must be excluded/weighted by a dedicated
         # distributed adapter; ordinary losses cannot silently count them.
         padding = delivered.metadata.get("is_padding")
@@ -413,7 +574,11 @@ class NativeTensorAdapter:
             return GraphSupervisedBatch(
                 graph, target, available, cutoff, target_level=self.target_level
             )
-        history = self.history(delivered.inputs, anchors)
+        history = (
+            prepared.history
+            if isinstance(prepared, _HistoryView)
+            else self.history(delivered.inputs, anchors)
+        )
         if self.mode == "flat":
             # Preserve complete events when enforcing a flat token budget.
             rows = []

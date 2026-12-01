@@ -256,3 +256,15 @@ original source Parquet tables again. Keep the managed index in its scratch root
 An index outside the selected scratch root is rejected before preparation; this
 flag does not import arbitrary external index directories. Restore/select the
 original scratch root rather than moving only the index directory.
+
+With a matching Engine build, `NativeBatches(..., retrieval_group_size=8,
+direct_adapter=True)` groups sequence retrieval while preserving logical model
+batches and uses the fitted native token encoder to construct TxFM event tensors
+directly. This avoids generic event layout followed by a second gather. Other
+input forms retain their existing adapter; no encoded-row cache is required.
+For compatible sequence groups with the same padded history width across their
+minibatches, TxFM also computes time and summary tensors once for the group and
+delivers minibatch views. Groups with different widths retain per-minibatch
+finalization to preserve numerical results.
+Graph sampling remains per model minibatch. Both options are opt-in, and the
+normal bounded producer lookahead remains in use.

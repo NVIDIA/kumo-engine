@@ -56,6 +56,12 @@ class _AnchorFitSource:
     def sample_graph(self, *args: Any, **kwargs: Any) -> Any:
         return self.source.sample_graph(*args, **kwargs)
 
+    def materialize_anchors(self, table: Any, sample: Any, *, directory: Any = None) -> Any:
+        # Keep the same fitting view on the assembler and native iterator.
+        from kumo.pytorch.engines.native_anchors import NativeAnchors
+
+        return NativeAnchors(self, sample, table, directory=directory)
+
     @property
     def artifact_identity(self) -> Any:
         return self.source.artifact_identity

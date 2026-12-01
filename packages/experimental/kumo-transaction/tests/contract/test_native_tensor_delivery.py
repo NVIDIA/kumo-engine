@@ -60,7 +60,7 @@ def source_files(tmp_path, *, late=False):
     )
 
 
-def task_for(stack, tmp_path, source, *, graph=True):
+def task_for(stack, tmp_path, source, *, graph=True, repeats=1, vary_width=False):
     api = native_api()
     spec = history_contract(
         source,
@@ -75,15 +75,24 @@ def task_for(stack, tmp_path, source, *, graph=True):
     pq.write_table(
         pa.table(
             {
-                "sid": ["train-at-two", "test-at-two"],
-                "root": [0, 1],
+                "sid": [
+                    f"{split}-at-two-{i}" for i in range(repeats) for split in ("train", "test")
+                ]
+                if repeats > 1
+                else ["train-at-two", "test-at-two"],
+                "root": [0, 1] * repeats,
                 "at": pa.array(
-                    [START + timedelta(seconds=2)] * 2, type=pa.timestamp("s", tz="UTC")
+                    [
+                        START + timedelta(seconds=1 if vary_width and i == 1 else 2)
+                        for i in range(repeats)
+                        for _ in range(2)
+                    ],
+                    type=pa.timestamp("s", tz="UTC"),
                 ),
-                "split": ["train", "test"],
-                "target": [0.0, 1.0],
-                "label_available_us": [1704067200000000] * 2,
-                "label_cutoff_us": [1704067202000000] * 2,
+                "split": ["train", "test"] * repeats,
+                "target": [0.0, 1.0] * repeats,
+                "label_available_us": [1704067200000000] * (2 * repeats),
+                "label_cutoff_us": [1704067202000000] * (2 * repeats),
             }
         ),
         tmp_path / "anchors.parquet",
@@ -1279,3 +1288,68 @@ def test_union_projection_cache_keeps_full_and_filtered_rows_separate(tmp_path, 
             inputs.task(mode).fitted_state.fingerprint
             == inputs.task(mode, view="full").fitted_state.fingerprint
         )
+
+
+@pytest.mark.parametrize(
+    "mode,repeats,vary_width",
+    [
+        ("history", 1, False),
+        ("sequence", 1, False),
+        ("hybrid", 1, False),
+        ("sequence", 3, False),
+        ("sequence", 3, True),
+    ],
+)
+def test_direct_native_event_layout_matches_default(tmp_path, mode, repeats, vary_width):
+    """One fitted encoder serves either layout; final model values stay identical."""
+    from collections.abc import Mapping
+    from dataclasses import fields, is_dataclass
+
+    def equal(left, right):
+        if isinstance(left, torch.Tensor):
+            assert left.dtype == right.dtype and left.shape == right.shape
+            assert torch.equal(left, right)
+        elif is_dataclass(left):
+            assert type(left) is type(right)
+            for field in fields(left):
+                if field.init:
+                    equal(getattr(left, field.name), getattr(right, field.name))
+        elif isinstance(left, Mapping):
+            assert left.keys() == right.keys()
+            for key in left:
+                equal(left[key], right[key])
+        elif isinstance(left, (tuple, list)):
+            assert len(left) == len(right)
+            for a, b in zip(left, right, strict=True):
+                equal(a, b)
+        else:
+            assert left == right
+
+    with ExitStack() as stack:
+        normalized = stack.enter_context(
+            NativeSourceFiles(source_files(tmp_path), tmp_path / "normalized")
+        )
+        task = task_for(stack, tmp_path, normalized.source, repeats=repeats, vary_width=vary_width)
+        adapter = NativeTensorAdapter(
+            normalized.source, root="users", mode=mode, depth=2, require_labels=True
+        )
+        before = task.fitted_state.to_dict()
+        for split in ("train", "test"):
+            kwargs = dict(split=split, batch_size=1, output_format="model", seed=41)
+            native_source = task._anchors._source
+            assert native_source is task._assembler._source
+            # Reproduce the previous wrapper identity mismatch without changing
+            # fitted state, the reader, or the ordinary fallback implementation.
+            task._anchors._source = native_source.source
+            try:
+                expected = [adapter(batch) for batch in task.batches(**kwargs)]
+            finally:
+                task._anchors._source = native_source
+            actual = []
+            for batch in task.batches(**kwargs, retrieval_group_size=3, model_adapter=adapter):
+                grouped = repeats > 1 and (not vary_width or split == "test")
+                expected_type = "_HistoryView" if grouped else "_NativeEventGrid"
+                assert type(batch.inputs["history"]).__name__ == expected_type
+                actual.append(adapter(batch))
+            equal(expected, actual)
+        assert task.fitted_state.to_dict() == before
