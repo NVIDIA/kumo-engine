@@ -38,12 +38,10 @@ pub(crate) struct WeightedFile {
 
 impl WeightedFile {
     pub(crate) fn open(dir: &Path, offsets: &[u8], edges_len: usize) -> Result<Option<Self>> {
-        let Some(tag) = offsets
-            .last_chunk::<TAG>()
-            .filter(|tag| tag.starts_with(MAGIC))
-        else {
+        let tag = &offsets[offsets.len().saturating_sub(TAG)..];
+        if tag.len() != TAG || !tag.starts_with(MAGIC) {
             return Ok(None);
-        };
+        }
         let file = match File::open(dir.join(WEIGHTED_FILENAME)) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -56,8 +54,7 @@ impl WeightedFile {
         );
         let directory = usize::try_from(u64_at(&map[TAG + 8..]))?;
         ensure!(
-            (HEADER..=map.len()).contains(&directory)
-                && (map.len() - directory).is_multiple_of(ENTRY),
+            (HEADER..=map.len()).contains(&directory) && (map.len() - directory) % ENTRY == 0,
             "invalid weighted directory"
         );
         crate::reader::advise_random(&map);
@@ -65,11 +62,20 @@ impl WeightedFile {
     }
 
     pub(crate) fn row(&self, edge_offset: usize, count: u32) -> Option<WeightedRow<'_>> {
-        let entries = self.map[self.directory..].as_chunks::<ENTRY>().0;
-        let i = entries
-            .binary_search_by_key(&(edge_offset as u64), |entry| u64_at(entry))
-            .ok()?;
-        let entry = &entries[i];
+        // Bisect the fixed-size directory records in place.
+        let mut entry = &self.map[self.directory..];
+        while entry.len() > ENTRY {
+            let middle = (entry.len() / ENTRY / 2) * ENTRY;
+            let (lower, upper) = entry.split_at(middle);
+            entry = if (edge_offset as u64) < u64_at(upper) {
+                lower
+            } else {
+                upper
+            };
+        }
+        if entry.is_empty() || u64_at(entry) != edge_offset as u64 {
+            return None;
+        }
         let width = u32_at(&entry[36..]) as usize;
         if u32_at(&entry[32..]) != count || !matches!(width, 4 | 8) {
             return None;

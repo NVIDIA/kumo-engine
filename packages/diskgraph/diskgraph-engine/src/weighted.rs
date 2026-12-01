@@ -169,7 +169,7 @@ where
         let mut i = pos + 1;
         while i < self.nodes.len() {
             self.nodes[i] -= weight;
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
     }
 
@@ -283,7 +283,7 @@ fn complete_from_packed(
     })?;
     let mut remaining: BigUint = nodes.iter().sum();
     for i in 1..nodes.len() {
-        let parent = i + (i & i.wrapping_neg());
+        let parent = i + i.isolate_lowest_one();
         if parent < nodes.len() {
             let (left, right) = nodes.split_at_mut(parent);
             right[0] += &left[i];
