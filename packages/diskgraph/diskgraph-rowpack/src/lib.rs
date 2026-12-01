@@ -7535,6 +7535,21 @@ pub fn make_arrow_builder(
     Ok((arrow_schema::Field::new(name, arrow_type, true), builder))
 }
 
+fn append_float_array<T: arrow_array::ArrowPrimitiveType, const N: usize>(
+    builder: &mut arrow_array::builder::PrimitiveBuilder<T>,
+    bytes: &[u8],
+    decode: impl Fn([u8; N]) -> T::Native,
+) {
+    let start = builder.values_slice().len();
+    builder.append_value_n(T::Native::default(), bytes.len() / N);
+    for (value, encoded) in builder.values_slice_mut()[start..]
+        .iter_mut()
+        .zip(bytes.chunks_exact(N))
+    {
+        *value = decode(encoded.try_into().unwrap());
+    }
+}
+
 fn decode_and_append_to_builder(
     builder: &mut dyn arrow_array::builder::ArrayBuilder,
     col: &ColumnContext,
@@ -7743,31 +7758,52 @@ fn decode_and_append_to_builder(
         | ColumnEncoding::FixedFloatArray { storage, .. } => {
             let fixed_len = float_array_encoding(&col.encoding).and_then(|(_, len)| len);
             let len = read_float_array_len(data, *storage, fixed_len, false)?;
+            // read_float_array_len checked the whole payload. Decode directly
+            // into Arrow, choosing the storage representation once per array.
+            let (bytes, rest) = data.split_at(len * float_storage_bytes(*storage));
+            *data = rest;
             match col.logical_type {
                 IngestedType::Float16Array | IngestedType::Float32Array => {
-                    scratch.float32.clear();
-                    for _ in 0..len {
-                        let v = decode_float(data, *storage)?;
-                        scratch.float32.push(v as f32);
-                    }
                     let b = builder
                         .as_any_mut()
                         .downcast_mut::<ListBuilder<Float32Builder>>()
                         .unwrap();
-                    b.values().append_slice(&scratch.float32);
+                    match storage {
+                        FloatStorage::F16 => append_float_array(b.values(), bytes, |encoded| {
+                            f16::from_bits(u16::from_le_bytes(encoded)).to_f32()
+                        }),
+                        FloatStorage::F32 => append_float_array(b.values(), bytes, |encoded| {
+                            let bits = u32::from_le_bytes(encoded);
+                            // The scalar decoder's f32 -> f64 -> f32 conversion
+                            // quiets signaling NaNs while preserving their payload.
+                            f32::from_bits(if bits & 0x7fff_ffff > 0x7f80_0000 {
+                                bits | 0x0040_0000
+                            } else {
+                                bits
+                            })
+                        }),
+                        FloatStorage::F64 => append_float_array(b.values(), bytes, |encoded| {
+                            f64::from_le_bytes(encoded) as f32
+                        }),
+                    }
                     b.append(true);
                 }
                 IngestedType::Float64Array => {
-                    scratch.float64.clear();
-                    for _ in 0..len {
-                        let v = decode_float(data, *storage)?;
-                        scratch.float64.push(v);
-                    }
                     let b = builder
                         .as_any_mut()
                         .downcast_mut::<ListBuilder<Float64Builder>>()
                         .unwrap();
-                    b.values().append_slice(&scratch.float64);
+                    match storage {
+                        FloatStorage::F16 => append_float_array(b.values(), bytes, |encoded| {
+                            f16::from_bits(u16::from_le_bytes(encoded)).to_f32() as f64
+                        }),
+                        FloatStorage::F32 => append_float_array(b.values(), bytes, |encoded| {
+                            f32::from_le_bytes(encoded) as f64
+                        }),
+                        FloatStorage::F64 => {
+                            append_float_array(b.values(), bytes, f64::from_le_bytes)
+                        }
+                    }
                     b.append(true);
                 }
                 _ => return Err(anyhow!("rowpack invalid array type")),
