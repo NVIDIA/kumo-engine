@@ -48,6 +48,7 @@ from kumo_core.train.formatting import (
     _arrow_target_classes,
     _classification_prediction_table,
     _decode_arrow_target,
+    _seed_time_to_datetime64_ns,
 )
 from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
@@ -106,27 +107,6 @@ def _forecasting_out_timestamps(pl_model: Any, time: Any) -> Any:
     return pl_model.get_future_unix(time).flatten()
 
 
-def _seed_time_to_datetime64_ns(time: Any) -> np.ndarray:
-    """Read the prediction/eval-output seed time as ``datetime64[ns]``.
-
-    The runtime adapter already normalizes the engine seed time (engine unit,
-    default seconds) to canonical ns at the batch boundary (see
-    ``diskgraph_runtime_adapter.engine_int64_to_ns`` / ``#29499``), so ``time``
-    is ALREADY int64 ns -- read it directly. Re-applying a seconds
-    interpretation (the prior ``datetime64[s]`` via ``index_np_time_unit``)
-    overflowed the ~1.4e18 ns value and wrapped the output to year ~1730.
-    """
-    # Seed time may be a device tensor that still tracks grad; detach and move
-    # it to host before numpy() (which rejects grad-tracking or non-CPU
-    # tensors).
-    if hasattr(time, 'detach'):
-        time = time.detach()
-    if hasattr(time, 'cpu'):
-        time = time.cpu()
-    arr = time.numpy() if hasattr(time, 'numpy') else np.asarray(time)
-    return arr.astype('int64').astype('datetime64[ns]')
-
-
 def _arrow_timestamp_us(values: Any) -> pa.Array:
     return pa.array(values).cast(pa.timestamp('us'), safe=False)
 
@@ -153,14 +133,27 @@ def _build_ttng_lp_chunk_output(
     def _np(value: Any) -> Any:
         if value is None:
             return None
-        return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) \
+        return (
+            value.detach().cpu().numpy()
+            if isinstance(value, torch.Tensor)
             else np.asarray(value)
+        )
 
     lhs_keys: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
-    time = _np(prediction.get('time'))
+    time = prediction.get('time')
     if lhs_keys is None:
         raise RuntimeError('[TT-NG LP] predict outputs missing pkey')
     n_rows = len(lhs_keys)
+    timestamps = None
+    if (
+        time is not None
+        and time.shape[0] == n_rows
+        and (
+            (emit_predictions and not ignore_time_col)
+            or (emit_embeddings and 'ANCHOR_TIMESTAMP' in embedding_extra_fields)
+        )
+    ):
+        timestamps = _seed_time_to_datetime64_ns(time)
 
     if emit_predictions:
         target = _np(prediction.get('target'))
@@ -173,31 +166,38 @@ def _build_ttng_lp_chunk_output(
         if target_rows != n_rows:
             raise RuntimeError(
                 f'[TT-NG LP] prediction rows ({target_rows}) do not match '
-                f'anchors ({n_rows})')
+                f'anchors ({n_rows})'
+            )
 
         flat = target.reshape(-1)
         missing = flat < 0
         positions = np.searchsorted(rhs_node_ids, flat)
         valid = positions < rhs_node_ids.shape[0]
         if rhs_node_ids.shape[0]:
-            valid &= rhs_node_ids[np.minimum(positions,
-                                             rhs_node_ids.shape[0] - 1)] == flat
+            valid &= (
+                rhs_node_ids[np.minimum(positions, rhs_node_ids.shape[0] - 1)] == flat
+            )
         if not bool((valid | missing).all()):
             raise RuntimeError(
-                '[TT-NG LP] prediction contains a non-canonical RHS node ID')
+                '[TT-NG LP] prediction contains a non-canonical RHS node ID'
+            )
         class_values = rhs_pk_arr.take(pa.array(positions, mask=missing))
-        repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
-            np.repeat(np.arange(n_rows, dtype=np.int64), k)))
+        row_indices = (
+            None
+            if k == 1
+            else pa.array(np.repeat(np.arange(n_rows, dtype=np.int64), k))
+        )
+        repeated_keys = lhs_keys if row_indices is None else lhs_keys.take(row_indices)
         arrays: list[pa.Array | pa.ChunkedArray] = [repeated_keys, class_values]
         names = [lhs_fkey_name, 'CLASS']
         if score is not None:
             arrays.append(pa.array(score.reshape(-1)))
             names.append('SCORE')
-        if (time is not None and time.shape[0] == n_rows
-                and not ignore_time_col):
-            arrays.append(
-                _arrow_timestamp_us(
-                    np.repeat(_seed_time_to_datetime64_ns(time), k)))
+        if timestamps is not None and not ignore_time_col:
+            repeated_time = (
+                timestamps if row_indices is None else timestamps.take(row_indices)
+            )
+            arrays.append(repeated_time.cast(pa.timestamp('us'), safe=False))
             names.append(time_col)
         if job_start_time is not None:
             job_time = pd.Timestamp(job_start_time).tz_localize(
@@ -223,8 +223,11 @@ def _build_ttng_lp_chunk_output(
                 f'[TT-NG LP] LHS embedding rows ({matrix.shape[0]}) '
                 f'do not match anchors ({n_rows})')
         embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
-            (lhs_keys if lhs_keys.type == rhs_pk_arr.type
-             else lhs_keys.cast(pa.string())),
+            (
+                lhs_keys
+                if lhs_keys.type == rhs_pk_arr.type
+                else lhs_keys.cast(pa.string())
+            ),
             pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
@@ -238,9 +241,9 @@ def _build_ttng_lp_chunk_output(
         embedding_arrays.append(
             pa.ListArray.from_arrays(offsets, flat_embedding))
         embedding_names.append('EMBEDDING')
-        if ('ANCHOR_TIMESTAMP' in embedding_extra_fields and time is not None
-                and time.shape[0] == n_rows):
-            embedding_arrays.append(pa.array(_seed_time_to_datetime64_ns(time)))
+        if ('ANCHOR_TIMESTAMP' in embedding_extra_fields
+                and timestamps is not None):
+            embedding_arrays.append(timestamps)
             embedding_names.append('ANCHOR_TIMESTAMP')
         embedding = pa.Table.from_arrays(embedding_arrays,
                                          names=embedding_names)
@@ -1234,7 +1237,7 @@ class DiskgraphNestedTrainer(Trainer):
         table = pa.table({columns['seed_id_column']: outputs['pkey']})
         if outputs.get('time') is not None and time_col is not None:
             table = table.append_column(
-                time_col, pa.array(_seed_time_to_datetime64_ns(outputs['time']))
+                time_col, _seed_time_to_datetime64_ns(outputs['time'])
             )
 
         if not task_type.has_numerical_target:
@@ -1315,7 +1318,7 @@ class DiskgraphNestedTrainer(Trainer):
                 _forecasting_out_timestamps(self.pl_model, outputs['time'])
             )
             table = table.set_column(
-                table.schema.get_field_index(time_col), time_col, pa.array(timestamps)
+                table.schema.get_field_index(time_col), time_col, timestamps
             )
         elif task_type == TaskType.BINARY_CLASSIFICATION:
             probabilities = outputs['prob'].detach().cpu().numpy()
@@ -1502,7 +1505,7 @@ class DiskgraphNestedTrainer(Trainer):
             )
             if time is not None and not ignore_time_col:
                 base = base.append_column(
-                    time_col, pa.array(_seed_time_to_datetime64_ns(time))
+                    time_col, _seed_time_to_datetime64_ns(time)
                 )
             if job_timestamp is not None:
                 base = base.append_column(
@@ -1612,7 +1615,7 @@ class DiskgraphNestedTrainer(Trainer):
                         table = table.set_column(
                             table.schema.get_field_index(time_col),
                             time_col,
-                            pa.array(timestamps),
+                            timestamps,
                         )
                     elif self.task.task_type == TaskType.BINARY_CLASSIFICATION:
                         assert prob is not None

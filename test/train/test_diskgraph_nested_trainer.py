@@ -34,7 +34,6 @@ from kumo_core.train.diskgraph_nested_trainer import (
     _rhs_canonical_node_ids,
     _rhs_primary_key_catalog,
     _rhs_primary_key_index_map,
-    _seed_time_to_datetime64_ns,
 )
 from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
@@ -3869,53 +3868,6 @@ def test_predict_lp_rejects_embeddings_when_family_has_no_embedding_hook(
 # 2014-07-23 00:00:00 UTC expressed in nanoseconds since the unix epoch.
 # This is exactly the value the adapter-normalized ``outputs['time']`` carries.
 _NS_2014_07_23 = 1_406_073_600_000_000_000
-
-
-def test_seed_time_to_datetime64_ns_preserves_year() -> None:
-    """The helper reads an already-ns int64 time directly as ns; a 2014 ns
-    value must round-trip to 2014 (the old seconds-rescale overflowed to
-    ~1730)."""
-    import torch
-
-    out = _seed_time_to_datetime64_ns(torch.tensor([_NS_2014_07_23]))
-    ts = pd.Timestamp(np.asarray(out)[0])
-    assert ts == pd.Timestamp("2014-07-23 00:00:00")
-
-    # Demonstrate the old (buggy) seconds-rescale on the SAME ns value lands in
-    # year 1730 -- this is the artifact the fix removes.
-    buggy = (np.asarray(
-        [_NS_2014_07_23],
-        dtype='int64').astype('datetime64[s]').astype('datetime64[ns]'))
-    assert pd.Timestamp(buggy[0]).year == 1730
-
-
-def test_seed_time_to_datetime64_ns_moves_tensor_to_cpu() -> None:
-    """Accelerator-backed output must reach CPU before NumPy conversion."""
-    import torch
-
-    class _AcceleratorTensor:
-        def __init__(self) -> None:
-            self.detached = False
-            self.moved_to_cpu = False
-
-        def detach(self) -> _AcceleratorTensor:
-            self.detached = True
-            return self
-
-        def cpu(self) -> torch.Tensor:
-            assert self.detached
-            self.moved_to_cpu = True
-            return torch.tensor([_NS_2014_07_23])
-
-        def numpy(self) -> np.ndarray:
-            raise AssertionError("numpy() called before cpu()")
-
-    time = _AcceleratorTensor()
-    out = _seed_time_to_datetime64_ns(time)
-
-    assert time.detached
-    assert time.moved_to_cpu
-    assert pd.Timestamp(out[0]) == pd.Timestamp("2014-07-23 00:00:00")
 
 
 def test_build_eval_df_timestamp_is_ns_not_overflowed() -> None:

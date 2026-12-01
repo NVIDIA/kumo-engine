@@ -2,7 +2,10 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Arrow target decoding and scored classification rows, without a trainer."""
+"""Arrow evaluation formatting without a trainer runtime."""
+
+import gc
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -15,6 +18,7 @@ from kumo_core.train.formatting import (
     _arrow_target_classes,
     _classification_prediction_table,
     _decode_arrow_target,
+    _seed_time_to_datetime64_ns,
 )
 from kumo_core.types import TaskType
 
@@ -153,3 +157,61 @@ def test_empty_arrow_class_rows_keep_typed_schema() -> None:
     assert table['ENTITY'].type == pa.uint64()
     assert table['LABEL'].type == pa.bool_()
     assert table['CLASS'].type == pa.string()
+
+
+@pytest.mark.parametrize('values', [[], [0, 1, -1], [1_406_073_600_000_000_001]])
+def test_seed_time_to_datetime64_ns_preserves_nanoseconds(values: list[int]) -> None:
+    """Seed timestamps preserve epoch values, signed offsets and ns precision."""
+    time = torch.tensor(values, dtype=torch.int64)
+
+    timestamps = _seed_time_to_datetime64_ns(time)
+
+    assert isinstance(timestamps, pa.Array)
+    assert timestamps.type == pa.timestamp('ns')
+    assert timestamps.cast(pa.int64()).to_pylist() == values
+
+
+def test_seed_time_to_datetime64_ns_moves_tensor_to_cpu() -> None:
+    """Accelerator-backed output is detached and moved to CPU before conversion."""
+    time = Mock(spec=torch.Tensor)
+    time.detach.return_value.cpu.return_value = torch.tensor(
+        [1_406_073_600_000_000_001]
+    )
+
+    timestamps = _seed_time_to_datetime64_ns(time)
+
+    time.detach.assert_called_once_with()
+    time.detach.return_value.cpu.assert_called_once_with()
+    time.numpy.assert_not_called()
+    assert timestamps.cast(pa.int64()).to_pylist() == [1_406_073_600_000_000_001]
+
+
+def test_seed_time_to_datetime64_ns_shares_cpu_buffer() -> None:
+    """Arrow retains a contiguous CPU tensor buffer without copying its values."""
+    time = torch.tensor([1_406_073_600_000_000_001], dtype=torch.int64)
+
+    timestamps = _seed_time_to_datetime64_ns(time)
+    assert timestamps.buffers()[1].address == time.data_ptr()
+    del time
+    gc.collect()
+
+    assert timestamps.cast(pa.int64()).to_pylist() == [1_406_073_600_000_000_001]
+
+
+def test_seed_time_to_datetime64_ns_accepts_strided_tensor() -> None:
+    """Strided CPU tensor views preserve selected nanosecond timestamps."""
+    time = torch.tensor([0, 1, 2, 3], dtype=torch.int64)[::2]
+
+    timestamps = _seed_time_to_datetime64_ns(time)
+
+    assert timestamps.cast(pa.int64()).to_pylist() == [0, 2]
+
+
+def test_seed_time_to_datetime64_ns_preserves_missing_timestamps() -> None:
+    """The int64 NaT sentinel retains its existing meaning as a missing time."""
+    time = torch.tensor([0, torch.iinfo(torch.int64).min], dtype=torch.int64)
+
+    timestamps = _seed_time_to_datetime64_ns(time)
+
+    assert timestamps.type == pa.timestamp('ns')
+    assert timestamps.cast(pa.int64()).to_pylist() == [0, None]

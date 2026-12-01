@@ -24,6 +24,21 @@ from kumo_core.train.mapping import from_index_to_raw
 from kumo_core.types import TaskType
 
 
+def _seed_time_to_datetime64_ns(time: Tensor) -> pa.Array:
+    """Read canonical nanosecond seed times as an Arrow timestamp array.
+
+    Args:
+        time: One-dimensional int64 tensor of nanoseconds since the Unix epoch.
+
+    Returns:
+        Arrow timestamp[ns] values, sharing the CPU tensor buffer when contiguous.
+        Accelerator tensors are detached and copied to CPU before conversion.
+        Missing NaT sentinels become Arrow nulls.
+    """
+    values = time.detach().cpu().numpy().view('datetime64[ns]')
+    return pa.array(values, type=pa.timestamp('ns'))
+
+
 def _arrow_target_classes(target_encoder: TargetEncoder) -> pa.Array:
     """Build an Arrow vocabulary, normalizing mixed class labels to strings."""
     mapper = target_encoder.tensor_mapper
