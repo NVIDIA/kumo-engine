@@ -35,7 +35,6 @@ from torch_geometric.typing import EdgeType
 from torch_geometric.utils import cumsum, scatter
 from torch_geometric.utils.sparse import index2ptr
 
-from kumo_core.diskgraph.arrow_keys import keys_to_list
 from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper, MultiCategoricalTensorMapper
 from kumo_core.explain.base import Explainer, continue_on_error
 from kumo_core.explain.schemas import (
@@ -193,10 +192,7 @@ class SubgraphCollector(Explainer):
 
             if pkey_name := feature_store.get_pkey_name(table_name):
                 pkeys = batch[table_name].pkey
-                if isinstance(pkeys, (pa.Array, pa.ChunkedArray)):
-                    df[pkey_name] = pkeys.to_pandas(types_mapper=pd.ArrowDtype)
-                else:
-                    df[pkey_name] = pkeys
+                df[pkey_name] = pkeys.to_pandas(types_mapper=pd.ArrowDtype)
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
@@ -253,7 +249,7 @@ class SubgraphCollector(Explainer):
         seed_table = batch.input_type
         assert isinstance(seed_table, str)
         batch_size = batch[seed_table].batch_size
-        seed_entities = keys_to_list(batch[seed_table].pkey[:batch_size])
+        seed_entities = batch[seed_table].pkey[:batch_size]
 
         # pred is the RHS target prediction
         pred: Tensor | None = None
@@ -343,7 +339,7 @@ class SubgraphCollector(Explainer):
     def format_csv(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
@@ -379,7 +375,7 @@ class SubgraphCollector(Explainer):
     def format_subgraph_json(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
@@ -510,14 +506,14 @@ class SubgraphCollector(Explainer):
                     col_data = Feature(
                         table_name=table_name,
                         name=time_col_name,
-                        value=ser[time_col_name],
+                        value=frame[time_col_name].iloc[query_id],
                         stype=Stype.timestamp,
                         score=grad_score,
                     )
                 else:
                     col_data = ColumnData(
                         name=time_col_name,
-                        value=ser[time_col_name],
+                        value=frame[time_col_name].iloc[query_id],
                         stype=Stype.timestamp,
                         grad_score=grad_score,
                     )
@@ -648,6 +644,7 @@ class SubgraphCollector(Explainer):
             rhs_pkey_name = feature_store.get_pkey_name(rhs_name)
 
         for seed_id, seed_entity in enumerate(seed_entities):
+            seed_entity = seed_entity.as_py()
             seed: datetime | None = None
             if seed_time is not None:
                 seed = seed_time[seed_id].to_pydatetime()
@@ -851,7 +848,7 @@ class SubgraphCollector(Explainer):
         seed_table: str,
         feature_store: FeatureStore,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         stage: TrainingStage,
         step_output: dict[str, Tensor],
         module: torch.nn.Module,
@@ -884,7 +881,7 @@ class SubgraphCollector(Explainer):
                 rhs_table_name = _strip_edge_type(paths[1][0])[2]
                 rhs_idx = batch[rhs_table_name].n_id.cpu()[rhs_idx]
 
-        for seed_id, _ in enumerate(seed_entities):
+        for seed_id in range(len(seed_entities)):
             rfm = get_default_rfm(seed_table, self.task_type, edge_types,
                                   batch, seed_id, seed_times)
             if self.task_type.is_node_pred:
@@ -905,7 +902,7 @@ class SubgraphCollector(Explainer):
     def format_output(
         self,
         module: torch.nn.Module,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         step_output: dict[str, Tensor],
         stage: TrainingStage,
         feature_store: FeatureStore,
@@ -1068,7 +1065,7 @@ class SubgraphCollector(Explainer):
     def format_historical_items(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         stage: TrainingStage,
         feature_store: FeatureStore,

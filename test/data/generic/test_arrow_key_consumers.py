@@ -171,7 +171,11 @@ def test_collector_arrow_key_selection(keys: pa.Array, chunked: bool) -> None:
     assert column.combine_chunks().equals(keys)
     assert column.chunk(0).buffers()[-1].address == keys.buffers()[-1].address
     assert frame["neighbor_id"].tolist() == [keys[2].as_py(), keys[0].as_py(), -1]
-    assert formatter.call_args.args[1] == keys.slice(0, 1).to_pylist()
+    seeds = formatter.call_args.args[1]
+    assert isinstance(seeds, (pa.Array, pa.ChunkedArray))
+    assert seeds.to_pylist() == keys.slice(0, 1).to_pylist()
+    first_chunk = seeds.chunk(0) if isinstance(seeds, pa.ChunkedArray) else seeds
+    assert first_chunk.buffers()[-1].address == keys.buffers()[-1].address
     assert assign.call_count == 1
     assigned_keys = assign.call_args.args[3]
     assert isinstance(assigned_keys, (pa.Array, pa.ChunkedArray))
@@ -186,6 +190,7 @@ def test_historical_items_preserves_arrow_dataframe_keys(keys: pa.Array) -> None
     frame["category"] = [2**53 + 1, 2**53 + 3, 2**53 + 5]
     store = MagicMock()
     store.get_pkey_name.return_value = "id"
+    store.get_time_col_name.return_value = None
     store.get_tensor_mapper.return_value.stype = collector.Stype.numerical
     instance = SimpleNamespace(
         root_dir="/unused",
@@ -204,7 +209,7 @@ def test_historical_items_preserves_arrow_dataframe_keys(keys: pa.Array) -> None
         collector.SubgraphCollector.format_historical_items(
             instance,
             geometric.HeteroData(),
-            ["seed"],
+            pa.array(["seed"]),
             {"history": frame},
             collector.TrainingStage.PRED,
             store,
@@ -269,3 +274,55 @@ def test_set_column_values_arrow_keys(keys: pa.Array, chunked: bool) -> None:
 
     assert frame["neighbor_id"].tolist() == [None, keys[2].as_py(), -1]
     assert frame["neighbor_id"].dtype == object
+
+
+@pytest.mark.parametrize("keys", KEYS)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_nested_json_formats_arrow_seed_entities(keys: pa.Array, chunked: bool) -> None:
+    """Materialize exact nullable seed scalars only when constructing JSON output."""
+    graph = geometric.HeteroData()
+    graph["entity"].pkey = keys
+    graph["entity"].n_id = torch.arange(3)
+    graph["entity"].input_id = torch.arange(3)
+    graph["entity"].batch_size = 3
+    graph["entity"].batch = torch.arange(3)
+    graph["entity"].num_sampled_nodes = [3]
+    frame = pa.table({"id": keys}).to_pandas(types_mapper=collector.pd.ArrowDtype)
+    frame["value"] = [1.0, 2.0, 3.0]
+    store = MagicMock()
+    store.get_pkey_name.return_value = "id"
+    store.get_time_col_name.return_value = None
+    store.get_tensor_mapper.return_value.stype = collector.Stype.numerical
+    schema = MagicMock()
+    schema.get_foreign_keys.return_value = []
+    instance = SimpleNamespace(
+        root_dir="/unused",
+        _idx=0,
+        max_num_facts=16,
+        task_type=collector.TaskType.BINARY_CLASSIFICATION,
+    )
+    seeds = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
+
+    with (
+        patch.object(collector.fsutil, "makedirs"),
+        patch.object(collector, "save_json") as save,
+    ):
+        collector.SubgraphCollector.format_subgraph_json(
+            instance,
+            graph,
+            seeds,
+            {"entity": frame},
+            {},
+            collector.TrainingStage.PRED,
+            store,
+            schema,
+            SimpleNamespace(),
+        )
+
+    nested = [call.args[0] for call in save.call_args_list[::2]]
+    assert [subgraph.id for subgraph in nested] == keys.to_pylist()
+    graphs = [call.args[0] for call in save.call_args_list[1::2]]
+    assert [
+        subgraph.subgraph_store.nodes[index].pkey
+        for index, subgraph in enumerate(graphs)
+    ] == keys.to_pylist()

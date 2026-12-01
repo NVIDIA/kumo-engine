@@ -43,20 +43,6 @@ def concatenate_keys(values: Sequence[ArrowKeys]) -> pa.ChunkedArray:
     return pa.chunked_array(chunks, type=data_type)
 
 
-def keys_to_list(values: KeyArray) -> list[object]:
-    """Materialize keys only where explanation output needs Python scalars.
-
-    Args:
-        values: Selected Arrow or legacy NumPy keys.
-
-    Returns:
-        Python values in input order, preserving nulls.
-    """
-    if isinstance(values, (pa.Array, pa.ChunkedArray)):
-        return values.to_pylist()
-    return values.tolist()
-
-
 def keys_to_numpy(values: KeyArray) -> npt.NDArray[np.generic]:
     """Convert keys at a legacy NumPy boundary without losing nullable integers.
 
