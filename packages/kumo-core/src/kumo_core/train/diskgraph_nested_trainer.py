@@ -145,7 +145,6 @@ def _build_ttng_lp_chunk_output(
     lhs_table: str,
     rhs_table: str,
     embedding_extra_fields: set[str],
-    embedding_ids_as_string: bool,
     class_metadata: dict[bytes, bytes] | None = None,
     rhs_pk_mixed: bool = False,
 ) -> PredOutput:
@@ -234,17 +233,8 @@ def _build_ttng_lp_chunk_output(
             raise RuntimeError(
                 f'[TT-NG LP] LHS embedding rows ({matrix.shape[0]}) '
                 f'do not match anchors ({n_rows})')
-        string_ids = (embedding_ids_as_string
-                      or pa.types.is_string(lhs_keys.type)
-                      or pa.types.is_large_string(lhs_keys.type)
-                      or pa.types.is_decimal(lhs_keys.type))
-        embedding_keys = lhs_keys
-        if string_ids:
-            embedding_keys = lhs_keys.cast(pa.string())
-        elif lhs_keys.type != pa.int64():
-            embedding_keys = lhs_keys.cast(pa.int64(), safe=True)
         embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
-            embedding_keys,
+            lhs_keys.cast(pa.string()),
             pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
@@ -1935,15 +1925,12 @@ class DiskgraphNestedTrainer(Trainer):
         legacy LP table (LHS fkey / ``CLASS`` / ``SCORE``, one row per anchor,k)
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
-        RHS catalog for two-tower/shallow-RHS). Integer embedding IDs use
-        signed int64; decimal and string embedding IDs use strings.
+        RHS catalog for two-tower/shallow-RHS). Both entity tables export
+        embedding IDs as strings while prediction keys retain their types.
 
         Returns:
             The final prediction batch and its optional LHS embeddings as Arrow.
             Complete prediction and embedding streams are saved to output_dir.
-
-        Raises:
-            pa.ArrowInvalid: If an integer embedding ID is outside the int64 range.
         """
         import math
 
@@ -2064,7 +2051,6 @@ class DiskgraphNestedTrainer(Trainer):
             class_metadata = pa.Table.from_pandas(
                 pd.DataFrame({'CLASS': pd.Series(dtype=class_dtype)}),
                 preserve_index=False).schema.metadata
-        embedding_ids_as_string = rhs_pk_arr.dtype.kind in {'O', 'S', 'U'}
         fkey_columns = list(task.train_table.foreign_key_columns)
         lhs_fkey_name = fkey_columns[0] if fkey_columns else 'ENTITY'
         seed_node_type = self.datamodule._seed_node_type
@@ -2091,7 +2077,6 @@ class DiskgraphNestedTrainer(Trainer):
                 lhs_table=lhs_table,
                 rhs_table=rhs_table,
                 embedding_extra_fields=embedding_extra_fields,
-                embedding_ids_as_string=embedding_ids_as_string,
                 class_metadata=class_metadata,
             )
 
@@ -2139,11 +2124,7 @@ class DiskgraphNestedTrainer(Trainer):
                         '[TT-NG LP] filtered RHS node IDs are not canonical')
                 raw_pkeys = rhs_pk_arr[positions]
                 count = frame_end - frame_start
-                rhs_keys = pa.array(raw_pkeys, from_pandas=True)
-                rhs_keys = rhs_keys.cast(
-                    pa.string() if embedding_ids_as_string else pa.int64(),
-                    safe=True,
-                )
+                rhs_keys = pa.array(raw_pkeys, from_pandas=True).cast(pa.string())
                 arrays: list[pa.Array] = [
                     rhs_keys,
                     pa.array(np.full(count, rhs_table)),

@@ -793,7 +793,6 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
             lhs_table="users",
             rhs_table="items",
             embedding_extra_fields=set(),
-            embedding_ids_as_string=True,
         )
     if invalid_id is not None:
         return
@@ -834,7 +833,6 @@ def test_ttng_lp_nullable_integer_class_matches_declared_schema(tmp_path):
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields=set(),
-        embedding_ids_as_string=False,
     )
     legacy_output = PredOutput(
         pa.Table.from_pandas(
@@ -892,7 +890,6 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields={"ANCHOR_TIMESTAMP"},
-        embedding_ids_as_string=True,
     )
     assert output.embedding is not None
     legacy = pd.DataFrame({
@@ -955,7 +952,6 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields={"ANCHOR_TIMESTAMP", "JOB_TIMESTAMP"},
-        embedding_ids_as_string=True,
         class_metadata=(pa.Table.from_pandas(
             pd.DataFrame({'CLASS': pd.Series(
                 dtype=class_dtype)}), preserve_index=False).schema.metadata

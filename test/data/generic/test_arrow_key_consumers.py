@@ -5,7 +5,6 @@
 """Exercise the patched installed adapter and prediction/evaluation consumers."""
 
 import pickle
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -275,49 +274,37 @@ def test_link_prediction_arrow_keys(
 ) -> None:
     """Keep nullable link anchors exact in recommendation and embedding rows."""
     values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
-    out_of_range = (
-        emit_embeddings
-        and pa.types.is_unsigned_integer(keys.type)
-        and keys[0].as_py() > np.iinfo(np.int64).max
+    result = nested._build_ttng_lp_chunk_output(
+        {
+            "pkey": values,
+            "target": torch.zeros(2, neighbors, dtype=torch.long),
+            "score": torch.full((2, neighbors), 0.9),
+            "lhs_embedding": torch.ones(2, 3),
+        },
+        rhs_node_ids=np.array([0]),
+        rhs_pk_arr=np.array(["right-a"]),
+        rhs_pk_type=pa.string(),
+        lhs_fkey_name="ENTITY",
+        time_col="TIMESTAMP",
+        ignore_time_col=True,
+        job_start_time=None,
+        emit_predictions=True,
+        emit_embeddings=emit_embeddings,
+        lhs_table="left",
+        rhs_table="right",
+        embedding_extra_fields=set(),
     )
-    context = (
-        pytest.raises(pa.ArrowInvalid, match='not in range')
-        if out_of_range
-        else nullcontext()
-    )
-    with context:
-        result = nested._build_ttng_lp_chunk_output(
-            {
-                "pkey": values,
-                "target": torch.zeros(2, neighbors, dtype=torch.long),
-                "score": torch.full((2, neighbors), 0.9),
-                "lhs_embedding": torch.ones(2, 3),
-            },
-            rhs_node_ids=np.array([0]),
-            rhs_pk_arr=np.array(["right-a"]),
-            rhs_pk_type=pa.string(),
-            lhs_fkey_name="ENTITY",
-            time_col="TIMESTAMP",
-            ignore_time_col=True,
-            job_start_time=None,
-            emit_predictions=True,
-            emit_embeddings=emit_embeddings,
-            lhs_table="left",
-            rhs_table="right",
-            embedding_extra_fields=set(),
-            embedding_ids_as_string=False,
-        )
-    if out_of_range:
-        return
 
     expected = keys.take(np.repeat(np.arange(2), neighbors))
     assert result.table.column("ENTITY").combine_chunks().equals(expected)
     if emit_embeddings:
         assert result.embedding is not None
-        embedding_keys = (
-            keys.cast(pa.int64()) if pa.types.is_integer(keys.type) else keys
+        assert result.embedding.column("ID").type == pa.string()
+        assert (
+            result.embedding.column("ID")
+            .combine_chunks()
+            .equals(keys.cast(pa.string()))
         )
-        assert result.embedding.column("ID").combine_chunks().equals(embedding_keys)
         assert result.embedding.column("EMBEDDING").to_pylist() == [[1.0] * 3] * 2
     else:
         assert result.embedding is None
