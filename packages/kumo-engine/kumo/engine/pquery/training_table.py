@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 import warnings
+from collections.abc import Callable
+from contextlib import nullcontext
+from contextvars import copy_context
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -13,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile
 from kumo_core.model_plan import TrainingTableGenerationPlan
 from kumo_core.training.table import TrainTableRequest
 from kumoapi.model_plan import \
@@ -35,6 +39,7 @@ from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
 
 if TYPE_CHECKING:
+    from kumo.engine.pquery.predictive_query import PredictiveQuery
     from kumo.engine.trainer.output_config import TrainingTableOutputConfig
 
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
@@ -170,25 +175,18 @@ class TrainingTable:
         finally:
             shutil.rmtree(local, ignore_errors=True)
 
-    def _store(self, settings: Any) -> None:
-        from pyarrow.fs import FileType
-
-        from kumo.engine.connector import file_store
-
-        path = settings.root.location(f'training_tables/{self.id}/')
+    def _store(self, settings: Any, snapshot: GraphSnapshot) -> None:
         try:
-            settings.locate(self.staging_dir / PROVENANCE_FILE,
-                            TrainingTableManifest, f'training_tables/{self.id}')
-            filesystem, root = file_store(settings.root.connector, path)
-            if filesystem.get_file_info(
-                    f'{root}/_SUCCESS').type is not FileType.File:
-                self._upload(filesystem, f'{root}/')
+            settings.root.publish_training_table(self, snapshot)
         except Exception as error:
             raise RuntimeError(
                 f"Could not store training table {self.id} under the "
                 f"artifact root: {error}") from error
 
-    def _upload(self, filesystem: Any, path: str) -> None:
+    def _upload(
+        self, filesystem: Any, path: str,
+        on_uploaded: Callable[[ArtifactFile], None] | None = None,
+    ) -> None:
         import tempfile
 
         from kumo_core.artifact_export import export_selected_files
@@ -197,18 +195,23 @@ class TrainingTable:
             identity,
             iter_export_parts,
             read_spec,
+            stage_parts,
         )
 
         from kumo.engine._scratch import get_scratch_dir
 
         root = get_scratch_dir()
         root.mkdir(parents=True, exist_ok=True)
+        spec = read_spec(str(self.staging_dir))
+        part_count = sum(len(parts) for parts in stage_parts(spec).values())
         with tempfile.TemporaryDirectory(dir=root) as spill:
             export_selected_files(
                 iter_export_parts(str(self.staging_dir), spill), path,
                 fs=_ArrowExportFiles(filesystem, None),
-                identity=identity(read_spec(str(self.staging_dir))),
-                copy_parquet=partial(_move_each, filesystem),
+                identity=identity(spec),
+                copy_parquet=partial(_move_each, filesystem,
+                                     on_uploaded=on_uploaded,
+                                     worker_ceiling=min(32, max(1, part_count))),
                 sidecars=self._sidecars())
 
     @classmethod
@@ -246,10 +249,10 @@ class TrainingTable:
     @classmethod
     def _from_rows(
         cls,
-        source_table: SourceTable,
+        source_table: SourceTable | Path,
         spec: TrainingTableSpec,
         *,
-        pq: "PredictiveQuery",  # noqa: F821
+        pq: "PredictiveQuery",
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
@@ -293,12 +296,17 @@ class TrainingTable:
         started = start()
         run_id = new_run_id()
         run_dir = train_table_scratch_dir(run_id)
-        rows_path, staged = stage_source_table(source_table,
-                                               run_dir / "source-table")
-        version = version or staged
-        source = source or provenance.source_table(
-            source_table.connector, source_table.table_name, source_table.sql,
-            version, record_sources=_record_sources(snapshot))
+        if isinstance(source_table, Path):
+            if source is None:
+                raise ValueError("Downloaded training rows require source provenance")
+            rows_path = source_table
+        else:
+            rows_path, staged = stage_source_table(source_table,
+                                                  run_dir / "source-table")
+            version = version or staged
+            source = source or provenance.source_table(
+                source_table.connector, source_table.table_name, source_table.sql,
+                version, record_sources=_record_sources(snapshot))
         generation_plan = from_json_dict(
             to_json_dict(public_plan),
             TrainingTableGenerationPlan,
@@ -404,18 +412,30 @@ def _signature(files: List[Any]) -> List[Tuple[str, int, Any]]:
                   or info.base_name == '_SUCCESS')
 
 
-def _move_each(filesystem: Any, parts: Iterator[str], output: str) -> None:
-    from kumo_core.object_store_sink import upload_file
+def _move_each(
+    filesystem: Any, parts: Iterator[str], output: str,
+    on_uploaded: Callable[[ArtifactFile], None] | None = None,
+    worker_ceiling: int = 32,
+) -> None:
+    from kumo_core.io.artifact import upload_file
 
     def move(part: str) -> None:
-        upload_file(filesystem, part, output + os.path.basename(part))
+        destination = output + os.path.basename(part)
+        entry = upload_file(filesystem, Path(part), destination,
+                            checksum=on_uploaded is not None)
+        if on_uploaded is not None:
+            on_uploaded(entry)
         os.remove(part)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    from kumo_core.sources.object_store import copies
+
+    allocation = (nullcontext(1) if on_uploaded is None else
+                  copies(range(worker_ceiling)))
+    with allocation as workers, ThreadPoolExecutor(max_workers=workers) as pool:
         pending = []
         for part in parts:
-            pending.append(pool.submit(move, part))
-            if len(pending) > 1:
+            pending.append(pool.submit(copy_context().run, move, part))
+            if len(pending) >= workers + 1:
                 pending.pop(0).result()
         for upload in pending:
             upload.result()
@@ -447,7 +467,7 @@ def finish_generated(table: TrainingTable, snapshot: GraphSnapshot,
         from kumo.engine._mlops import raise_on_error
 
         try:
-            table._store(settings)
+            table._store(settings, snapshot)
         except Exception as error:
             raise_on_error(settings, error, 'Training table generation',
                            stacklevel=3)

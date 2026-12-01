@@ -12,12 +12,14 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.io.artifact import ArtifactFile, upload_files
+from kumo_core.io.transfer import TransferWork
+from kumo_core.io.transfer import check_cancelled as _stopped
 from pyarrow.fs import FileSystem
 
 _FORMAT = 1
@@ -25,11 +27,9 @@ _MANIFEST = 'kumo_snapshot.json'
 _INDEX_MANIFEST = '_MANIFEST.json'
 _RANGE_BYTES = 64 << 20
 _CHUNK = 8 << 20
-_ATTEMPTS = 3
 _KEY = re.compile('[0-9a-f]{64}')
 _GENERATION = re.compile('[0-9a-f]{32}')
 _EXPORT_IDENTITY = '.kumo_export'
-_PROGRESS_SECONDS = 30
 _DONE = '_DONE'
 _ABANDONED_SECONDS = 24 * 3600
 
@@ -62,89 +62,13 @@ def _check_key(graph_key: Any, data_version: Any, snapshot_id: Any) -> None:
         raise ValueError(f'{snapshot_id!r} is not a snapshot id.')
 
 
-class _Client:
-    def __init__(self, connector: Any, path: str) -> None:
-        self._make = lambda: _location(connector, path)[0]
-        self.current = self._make()
-        self._lock = threading.Lock()
-
-    def renew(self, stale: FileSystem) -> None:
-        with self._lock:
-            if self.current is stale:
-                self.current = self._make()
-
-
-class _Progress:
-    def __init__(self, action: str, path: str, total: int) -> None:
-        self.action, self.path, self.total = action, path, total
-        self.moved = 0
-        self.started = self.logged = time.monotonic()
-        self._lock = threading.Lock()
-
-    def add(self, size: int) -> None:
-        with self._lock:
-            self.moved += size
-            now = time.monotonic()
-            if (now - self.logged < _PROGRESS_SECONDS
-                    and self.moved < self.total):
-                return
-            self.logged = now
-        logger.info('Snapshot %s of %s: %d of %d bytes, %.2f GB/s',
-                    self.action, self.path, self.moved, self.total,
-                    self.moved / max(now - self.started, 1e-9) / 1e9)
-
-
 def _transfer(connector: Any, path: str, items: Sequence[Any],
-              sizes: Sequence[int], work: Callable[..., Any],
+              sizes: Sequence[int], work: Callable[..., Any] | TransferWork[Any, Any],
               action: str) -> List[Any]:
-    from kumo_core.sources.object_store import copies
-    from kumo_core.sources.parallel import run_in_parallel
+    from kumo_core.io.transfer import transfer_files
 
-    if not items:
-        return []
-    stop = threading.Event()
-    with copies(items) as workers:
-        client = _Client(connector, path)
-        logger.info('Snapshot %s of %s: %d files, %d bytes, %d workers',
-                    action, path, len(items), sum(sizes), workers)
-        progress = _Progress(action, path, sum(sizes))
-
-        def run(item: Any, size: int) -> Any:
-            result = _retried(client, work, item, stop)
-            progress.add(size)
-            return result
-
-        # Separate caller contexts preserve scoped spool paths in concurrent jobs.
-        return run_in_parallel(
-            [partial(copy_context().run, run, item, size)
-             for item, size in zip(items, sizes)],
-            workers=workers, stop=stop)
-
-
-def _retried(client: _Client, work: Callable[..., Any], item: Any,
-             stop: threading.Event) -> Any:
-    attempt = 0
-    while True:
-        _stopped(stop)
-        current = client.current
-        try:
-            return work(current, item, stop)
-        except (FileNotFoundError, PermissionError):
-            raise
-        except OSError as error:
-            if attempt + 1 == _ATTEMPTS:
-                raise
-            logger.warning('Retrying a snapshot transfer after: %s', error)
-            client.renew(current)
-            stop.wait(2**attempt)
-            attempt += 1
-
-
-def _stopped(stop: threading.Event) -> None:
-    from kumo_core.sources.parallel import WorkCancelled
-
-    if stop.is_set():
-        raise WorkCancelled('abandoned after another transfer failed')
+    return transfer_files(lambda: _location(connector, path)[0], items,
+                          sizes, work, action)
 
 
 def _read_json(filesystem: FileSystem, path: str) -> Optional[Any]:
@@ -205,29 +129,30 @@ def export_location(snapshot: Any, path: str) -> str:
 
 
 def store(snapshot: Any, settings: Any) -> None:
-    from kumo.engine._manifest import SnapshotManifest
-    from kumo.engine._mlops import snapshot_path
-
     try:
-        settings.locate(Path(snapshot.index_path) / PROVENANCE_FILE,
-                        SnapshotManifest, snapshot_path(snapshot))
-        connector = settings.root.connector
-        path = settings.root.location('snapshots')
-        filesystem, root = _location(connector,
-                                     export_location(snapshot, path))
-        try:
-            marker = _read_json(filesystem, f'{root}/{_MANIFEST}')
-        except ValueError:
-            marker = None
-        if not (isinstance(marker, dict) and marker.get('format') == _FORMAT
-                and marker.get('snapshot_id') == snapshot.id):
-            export(snapshot, connector, path)
+        settings.root.publish_snapshot(snapshot)
     except Exception as error:
         raise RuntimeError(f"Could not store snapshot {snapshot.id} under the "
                            f"artifact root: {error}") from error
 
 
-def export(snapshot: Any, connector: Any, path: str) -> str:
+def export(
+    snapshot: Any, connector: Any, path: str, *,
+    on_file_uploaded: Callable[[str, ArtifactFile], None] | None = None,
+) -> str:
+    """Export a graph with optional per-file upload notifications.
+
+    Args:
+        snapshot: Completed producer-local graph.
+        connector: Shared-storage connector.
+        path: Connector-relative snapshot export parent.
+        on_file_uploaded: Called after successful upload close, outside upload retries.
+    Returns:
+        Committed connector-relative snapshot export location.
+    Raises:
+        OSError: If upload fails after retries.
+        Exception: Propagates notification failures without retrying completed uploads.
+    """
     from diskgraph import snapshot_range_checksums
 
     from kumo.engine._provenance import environment
@@ -246,27 +171,25 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
 
-    def upload(client: FileSystem, name: str, stop: threading.Event) -> None:
-        size = sizes[name]
-        with open(source / name, 'rb', buffering=0) as reader, _open_output(
-                client, f'{base}/index/{name}', size) as writer:
-            for offset in range(0, size, _CHUNK):
-                _stopped(stop)
-                chunk = reader.read(min(_CHUNK, size - offset))
-                if len(chunk) != min(_CHUNK, size - offset):
-                    raise OSError(f'{source / name} changed while it was '
-                                  'exported')
-                writer.write(chunk)
+    def uploaded(entry: ArtifactFile) -> None:
+        assert on_file_uploaded is not None
+        on_file_uploaded(base, ArtifactFile(f'index/{entry.name}',
+                                           entry.size, entry.sha256))
 
-    names = sorted(sizes, key=lambda name: -sizes[name])
     with ThreadPoolExecutor(1) as pool:
         checksums = pool.submit(snapshot_range_checksums, str(source),
                                 _RANGE_BYTES)
-        _transfer(connector, location, names,
-                  [sizes[name] for name in names], upload, 'export')
+        upload_files(lambda: _location(connector, location)[0], source,
+                     f'{base}/index', sizes,
+                     on_uploaded=None if on_file_uploaded is None else uploaded)
         crc32 = checksums.result()
     _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
     _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+    if on_file_uploaded is not None:
+        for name, payload in ((f'index/{_INDEX_MANIFEST}', index_manifest),
+                              (PROVENANCE_FILE, snapshot_manifest)):
+            on_file_uploaded(base, ArtifactFile(name, len(payload),
+                                               hashlib.sha256(payload).hexdigest()))
     marker = {
         'format': _FORMAT,
         'snapshot_id': snapshot.id,
@@ -457,7 +380,20 @@ def exported_build_id(connector: Any, path: str, root: str) -> Optional[str]:
 
 
 def load_into(connector: Any, path: str, root: str, manifest: dict,
-              target: Path) -> None:
+              target: Path, *, prefetched: Path | None = None) -> None:
+    """Install a snapshot using verified prefetched files and missing remote ranges.
+
+    Args:
+        connector: Shared-storage connector.
+        path: Export location for authentication and errors.
+        root: Resolved committed generation directory.
+        manifest: Complete snapshot export metadata.
+        target: Local native import destination.
+        prefetched: Files downloaded during upload, or None for a normal load.
+    Raises:
+        ValueError: If native integrity or exported checksums differ.
+        OSError: If allocation, transfer, or installation fails.
+    """
     from kumo_core.diskgraph.snapshot import (
         DiskgraphIngestResult,
         write_diskgraph_success_marker,
@@ -472,9 +408,19 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
     discard_destination(str(target))
     discard_destination(str(staging))
     try:
-        _allocate(staging, files)
+        warmed = {}
+        if prefetched is not None:
+            for name, size in files:
+                source = prefetched / name
+                if source.is_file() and source.stat().st_size == size:
+                    warmed[name] = source
+        _allocate(staging, [(name, size) for name, size in files if name not in warmed])
+        for name, source in warmed.items():
+            (staging / name).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, staging / name)
         ranges = sorted(((name, offset, min(span, size - offset))
                          for name, size in files
+                         if name not in warmed
                          for offset in range(0, size, span)),
                         key=lambda item: -item[2])
         try:

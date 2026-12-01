@@ -339,7 +339,7 @@ def _loaded(store: Any, handle: Any) -> Optional[Any]:
 
 
 def _load_local(connector: Any, path: str, root: str,
-                manifest: Dict[str, Any]) -> Any:
+                manifest: Dict[str, Any], *, prefetched: Path | None = None) -> Any:
     from kumo_core.diskgraph.snapshot import (
         DiskgraphIngestResult,
         DiskgraphSnapshotHandle,
@@ -375,7 +375,11 @@ def _load_local(connector: Any, path: str, root: str,
                         return store.publish_import(handle, existing)
                 elif target != legacy:
                     raise ValueError('An ID-less export cannot replace a retained legacy snapshot or checkpoint')
-                load_into(connector, path, root, manifest, target)
+                if prefetched is None:
+                    load_into(connector, path, root, manifest, target)
+                else:
+                    load_into(connector, path, root, manifest, target,
+                              prefetched=prefetched)
             except FileNotFoundError:
                 newer_root, newer = read(connector, path)
                 if (newer_root == root

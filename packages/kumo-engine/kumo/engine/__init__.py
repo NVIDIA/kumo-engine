@@ -17,6 +17,8 @@ mount.
 
 import sys
 
+from kumo.engine.storage import ArtifactStore
+
 from kumo_core.embedding_models import (
     EmbeddingModelStore,
     GloVeVectors,
@@ -88,6 +90,7 @@ from kumo.engine.trainer import (
 )
 
 __all__ = [
+    "ArtifactStore",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",

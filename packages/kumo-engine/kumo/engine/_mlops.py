@@ -21,24 +21,9 @@ from typing import (
     Union,
 )
 
-from kumoapi.plugin import ModelRegistryLocation, check_model_alias
-
 from kumo.engine._manifest import KINDS, M, read_manifest, write_manifest
-
-
-@dataclass(frozen=True)
-class _Root:
-    connector: Any
-    path: str
-    _uri: str
-
-    def location(self, relative: str) -> str:
-        base = self.path.rstrip('/')
-        return f'{base}/{relative}' if base else relative
-
-    def uri(self, relative: str) -> str:
-        base = self._uri.rstrip('/')
-        return f'{base}/{relative}' if base else relative
+from kumo.engine.storage import ArtifactRootLike, ArtifactStore
+from kumoapi.plugin import ModelRegistryLocation, check_model_alias
 
 
 @dataclass(frozen=True)
@@ -46,46 +31,26 @@ class MLOps:
     r"""MLOps settings.
 
     Args:
-        artifact_root: a URI, local path or ``(connector, path)`` pair.
+        artifact_root: a URI, local path, ``(connector, path)`` pair, or ArtifactStore.
         registry: where each fit registers its model, through the tracker.
         store: artifact kinds to store; ``True`` for all, ``False`` none.
         on_error: ``'warn'`` or ``'raise'`` when MLOps fails.
     """
 
-    artifact_root: Union[str, Tuple[Any, str]]
+    artifact_root: ArtifactRootLike | ArtifactStore
     tracking: Any = field(default=None, kw_only=True)
     registry: Any = field(default=None, kw_only=True)
     store: Union[bool, Iterable[str]] = field(default=True, kw_only=True)
     on_error: Literal['warn', 'raise'] = field(default='warn', kw_only=True)
-    root: _Root = field(init=False, repr=False, compare=False)
+    root: ArtifactStore = field(init=False, repr=False, compare=False)
     kinds: FrozenSet[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        from kumo.engine.connector import (
-            connector_for_root,
-            is_file_destination,
-        )
-
-        if not self.artifact_root:
-            raise ValueError('MLOps needs an artifact_root.')
         if self.on_error not in ('warn', 'raise'):
             raise ValueError(f"on_error must be 'warn' or 'raise', not "
                              f"{self.on_error!r}.")
-        if isinstance(self.artifact_root, str):
-            if self.artifact_root.startswith('@'):
-                raise ValueError(
-                    'A stage artifact_root needs its connector: pass '
-                    f'(SnowflakeConnector(...), {self.artifact_root!r}).')
-            root = _Root(connector_for_root(self.artifact_root), '',
-                         self.artifact_root)
-        else:
-            connector, path = self.artifact_root
-            if not is_file_destination(connector, path):
-                raise ValueError(
-                    f'{type(connector).__name__} cannot hold files at '
-                    f'{path!r}; artifact_root needs a file location.')
-            _require_within_root(connector, path)
-            root = _Root(connector, path, path)
+        root = (self.artifact_root if isinstance(self.artifact_root, ArtifactStore)
+                else ArtifactStore(self.artifact_root))
         kinds = (frozenset(KINDS) if self.store is True else
                  frozenset() if self.store is False else frozenset(self.store))
         unknown = sorted(kinds - set(KINDS))
@@ -146,25 +111,7 @@ class MLOps:
         return manifest
 
 
-def _require_within_root(connector: Any, path: str) -> None:
-    from kumo_core.sources.object_store_sessions import ObjectStoreSessions
-
-    sink = connector.sink_backend
-    if not isinstance(sink, ObjectStoreSessions):
-        return
-    try:
-        sink._resolved_directory(connector, path)
-    except ValueError as error:
-        target = sink._root_for(connector)
-        within = (f'root_dir {sink.scheme}://{target.path}'
-                  if target is not None else 'target')
-        name = type(connector).__name__
-        raise ValueError(
-            f'Invalid artifact_root {path!r} for {name} ({within}): '
-            f'{error}') from error
-
-
-def _require_writable(root: _Root) -> None:
+def _require_writable(root: ArtifactStore) -> None:
     from uuid import uuid4
 
     from kumo.engine.connector import file_store

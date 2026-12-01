@@ -459,7 +459,7 @@ def test_no_sidecar_for_warehouse_or_csv_exports(graph):
 
 
 def test_the_store_spills_at_most_two_parts(graph, tmp_path, monkeypatch):
-    from kumo_core import object_store_sink
+    from kumo_core.io import artifact
     from kumo_core.training import export
 
     stage_parts = export.stage_parts
@@ -468,14 +468,14 @@ def test_the_store_spills_at_most_two_parts(graph, tmp_path, monkeypatch):
             split: parts * 4
             for split, parts in stage_parts(spec).items()
         })
-    upload_file = object_store_sink.upload_file
+    upload_file = artifact.upload_file
     spilled = []
 
-    def upload(filesystem, source, destination):
+    def upload(filesystem, source, destination, *, checksum=True):
         spilled.append(len(os.listdir(os.path.dirname(source))))
-        upload_file(filesystem, source, destination)
+        return upload_file(filesystem, source, destination, checksum=checksum)
 
-    monkeypatch.setattr(object_store_sink, 'upload_file', upload)
+    monkeypatch.setattr(artifact, 'upload_file', upload)
     _, table = _generate(graph, mlops=kumo.MLOps(artifact_root=str(tmp_path)))
     stored = tmp_path / 'training_tables' / table.id
     assert len(spilled) == len(list(stored.glob('part-*.parquet'))) >= 8
@@ -513,7 +513,7 @@ def _volume_root(tmp_path):
 
     (tmp_path / 'volume').mkdir()
     files = SubTreeFileSystem(str(tmp_path / 'volume'), LocalFileSystem())
-    volume = SimpleNamespace(
+    volume = Mock(spec=kumo.Connector,
         source_type='databricks', sink_backend=SimpleNamespace(
             holds_files=lambda connector, path: path.startswith('/Volumes/'),
             filesystem=lambda connector, path: (files, path.lstrip('/'))))
@@ -556,7 +556,7 @@ def test_a_string_root_records_the_full_uri(graph, tmp_path, monkeypatch):
     from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
 
     files = SubTreeFileSystem(str(tmp_path), LocalFileSystem())
-    store = SimpleNamespace(source_type='s3', sink_backend=SimpleNamespace(
+    store = Mock(spec=kumo.Connector, source_type='s3', sink_backend=SimpleNamespace(
         holds_files=lambda connector, path: True,
         filesystem=lambda connector, path: (files, path)))
     monkeypatch.setattr('kumo.engine.connector.connector_for_root',

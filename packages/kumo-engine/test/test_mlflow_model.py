@@ -62,7 +62,7 @@ def test_fit_logs_registers_and_serves_the_model(table_and_snapshot,
                      tracking=MlflowTracking(log_system_metrics=False),
                      registry=kumo.ModelRegistryLocation(
                          'm', alias='champion', comment='Mine.'))
-    table._store(resolve(cfg))
+    table._store(resolve(cfg), snapshot)
     trainer = kumo.Trainer(quick_plan)
     result = trainer.fit(table, snapshot=snapshot, mlops=cfg)
 

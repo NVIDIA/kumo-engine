@@ -215,7 +215,9 @@ def test_an_interrupted_reexport_leaves_the_last_export_loadable(
     snapshot = graph.snapshot()
     location, exported = _export(snapshot, exports, tmp_path)
     first = _generation(exported)
-    open_output, finished = snapshot_io._open_output, threading.Event()
+    from kumo_core import object_store_sink
+
+    open_output, finished = object_store_sink.open_sized, threading.Event()
 
     def interrupted(client, path, size):
         if path.endswith('diskgraph_config.json'):
@@ -227,8 +229,8 @@ def test_an_interrupted_reexport_leaves_the_last_export_loadable(
 
     rebuilt = _rebuilt(snapshot, tmp_path, 'rebuilt')
     with monkeypatch.context() as patch:
-        patch.setattr(snapshot_io, '_open_output', interrupted)
-        patch.setattr(snapshot_io, '_ATTEMPTS', 1)
+        patch.setattr(object_store_sink, 'open_sized', interrupted)
+        patch.setattr('kumo_core.io.transfer._ATTEMPTS', 1)
         with pytest.raises(OSError, match='connection reset'):
             _put(rebuilt, exports)
     assert _generation(exported) == first
@@ -245,7 +247,7 @@ def test_reexporting_an_identical_snapshot_reuses_the_export(
     snapshot = graph.snapshot()
     location, exported = _export(snapshot, exports, tmp_path)
     first = _generation(exported)
-    monkeypatch.setattr(snapshot_io, '_transfer',
+    monkeypatch.setattr(snapshot_io, 'upload_files',
                         Mock(side_effect=AssertionError('uploaded again')))
     with caplog.at_level('INFO', logger=snapshot_io.__name__):
         assert _put(snapshot, exports) == location
@@ -259,15 +261,15 @@ def test_reexporting_an_identical_snapshot_reuses_the_export(
 def test_concurrent_exports_of_one_snapshot_both_succeed(
         tmp_path, scratch, graph, exports, monkeypatch):
     snapshot = graph.snapshot()
-    transfer, raced = snapshot_io._transfer, []
+    transfer, raced = snapshot_io.upload_files, []
 
-    def racing(*args):
+    def racing(*args, **kwargs):
         if not raced:
             raced.append(None)
             raced[0] = _put(snapshot, exports)
-        return transfer(*args)
+        return transfer(*args, **kwargs)
 
-    monkeypatch.setattr(snapshot_io, '_transfer', racing)
+    monkeypatch.setattr(snapshot_io, 'upload_files', racing)
     assert raced == [_put(snapshot, exports)]
     assert _load(exports, raced[0]).id == snapshot.id
 
@@ -428,7 +430,9 @@ def test_loading_an_export_on_the_exporting_machine_skips_the_checksum_pass(
 
 def test_failed_upload_is_retried_with_a_fresh_client(
         scratch, graph, exports, monkeypatch):
-    open_output, clients = snapshot_io._open_output, []
+    from kumo_core import object_store_sink
+
+    open_output, clients = object_store_sink.open_sized, []
 
     def expiring(client, path, size):
         if path.endswith('col_stats.json'):
@@ -437,7 +441,7 @@ def test_failed_upload_is_retried_with_a_fresh_client(
                 raise OSError('ExpiredToken')
         return open_output(client, path, size)
 
-    monkeypatch.setattr(snapshot_io, '_open_output', expiring)
+    monkeypatch.setattr(object_store_sink, 'open_sized', expiring)
     _put(graph.snapshot(), exports)
     assert len(clients) == 2 and clients[0] is not clients[1]
 
@@ -887,7 +891,9 @@ def test_a_mlops_block_stores_each_snapshot_once(tmp_path, scratch, graph,
     graph_id, data_version = snapshot.id.split('@')
     stored = root / 'snapshots' / graph_id / data_version
     assert (stored / 'kumo_snapshot.json').is_file()
-    assert (_generation(stored) / '_provenance.json').is_file()
+    physical, _ = snapshot_io.read(cfg.root.connector, cfg.root.location(
+        f'snapshots/{graph_id}/{data_version}'))
+    assert (Path(physical) / '_provenance.json').is_file()
     assert _load(kumo.FileConnector(root_dir=str(root)),
                  f'snapshots/{graph_id}/{data_version}') == snapshot
     assert GraphSnapshot.load_from_connector(cfg, id=snapshot.id) == snapshot
