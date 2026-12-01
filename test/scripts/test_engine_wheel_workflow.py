@@ -217,13 +217,17 @@ def test_all_platforms_require_validation_and_release_environment() -> None:
         "|| (github.event_name == 'workflow_dispatch' "
         "&& github.ref == 'refs/heads/main') }}"
     )
-    assert 'secrets' not in PORTAL_WORKFLOW[True]['workflow_call']
+    assert PORTAL_WORKFLOW[True]['workflow_call']['secrets'] == {
+        'KITMAKER_API_TOKEN': {'required': False}
+    }
     assert portal["env"]["KITMAKER_API_TOKEN"] == "${{ secrets.KITMAKER_API_TOKEN }}"
     glove = yaml.safe_load(
         (WORKFLOW.parent / "kumo-glove-6b-50d-wheel.yml").read_text()
     )
     for caller in [JOBS["kitmaker"], glove["jobs"]["kitmaker"]]:
-        assert 'secrets' not in caller
+        assert caller['secrets'] == {
+            'KITMAKER_API_TOKEN': '${{ secrets.KITMAKER_API_TOKEN }}'
+        }
     assert portal["env"]["RELEASE_TAG"] == "${{ inputs.release_tag }}"
     assert JOBS["kitmaker"]["with"]["release_tag"] == (
         "${{ github.event.release.tag_name }}"

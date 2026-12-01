@@ -167,8 +167,9 @@ platform's `release-version`.
 5. **Publish through Kitmaker.** The `kitmaker` job runs in the
    `kumo-engine-release` environment and waits for approval from
    `kumo-engineers`. The person who starts the run cannot approve it.
-   The Portal job reads `KITMAKER_API_TOKEN` from that environment after
-   approval; reusable-workflow callers do not need access to the token.
+   The caller passes `KITMAKER_API_TOKEN` to the Portal workflow by name, and
+   the Portal job receives the value from that environment after approval.
+   Without the pass, GitHub gives the reusable workflow an empty string.
    It checks that the Portal project
    has the expected name and owner and that the attached wheel is the one this
    run built, has Kitmaker dry-run it, and only then publishes it to PyPI and
@@ -285,9 +286,9 @@ The engine and GloVe release jobs call
 [Kitmaker Portal via Charon](../../.github/workflows/kitmaker-portal.yml).
 It runs on GitHub-hosted Ubuntu, opens a Teleport application tunnel to Charon
 Ferry, and authenticates each Portal request with a fresh GitHub OIDC token
-plus the Kitmaker bearer token. Callers do not forward the token.
-The approved Portal job resolves `KITMAKER_API_TOKEN` solely from
-the protected `kumo-engine-release` environment. Charon/Teleport must authorize this repository,
+plus the Kitmaker bearer token. Each caller passes `KITMAKER_API_TOKEN` by
+name. The approved Portal job receives its value from the protected
+`kumo-engine-release` environment. Charon/Teleport must authorize this repository,
 workflow, and ref; authorization for cuOpt does not grant access to Kumo.
 The tunnel uses `ext-nv-prd-apps.teleport.sh:443`. The original cuOpt PR
 used an older staging proxy; its replacement is documented in

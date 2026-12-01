@@ -6,6 +6,9 @@ name: Kitmaker Portal via Charon
 
 on:  # yamllint disable-line rule:truthy
   workflow_call:
+    secrets:
+      KITMAKER_API_TOKEN:
+        required: false
     inputs:
       project:
         type: string
