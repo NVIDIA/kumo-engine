@@ -746,3 +746,37 @@ def test_temporal_query_filters_sort_keys_before_rowpack_decode(sorted_orders_gr
     # Binary-search probes do not unpack edges; the future edge is skipped.
     assert result["stats"]["edges_visited"] == 2
     assert result["stats"]["rows_decoded"] == 2
+
+
+@pytest.mark.parametrize("node_type,pattern,arrow_type", [
+    ("signed_ids", [-5, 7, 999], pa.int64()),
+    ("unsigned_ids", [7, 2**63 + 1, 99], pa.uint64()),
+    ("string_ids", ["  a ", "0xAB", "missing"], pa.string()),
+    ("bytes_ids", [b"\x00\xff", b"raw", b"missing"], pa.binary()),
+    ("uuid_ids", ["00000000-0000-0000-0000-000000000001",
+                  "00000000-0000-0000-0000-000000000002"], pa.string()),
+    ("decimal128_ids", [Decimal("123.0000"), Decimal("7.0000"),
+                        Decimal("999.0000")], pa.decimal128(38, 4)),
+])
+def test_parallel_pk_lookup_preserves_arrow_views(
+        typed_primary_key_graph, node_type, pattern, arrow_type):
+    serial = diskgraph_py.SamplerEngine(typed_primary_key_graph, num_threads=1)
+    parallel = diskgraph_py.SamplerEngine(typed_primary_key_graph, num_threads=4)
+    # Uneven worker partitions and nonzero Arrow offsets must retain exact order,
+    # repeated keys, verified missing keys and integer/decimal physical types.
+    values = pa.array([pattern[0]] + [pattern[i % len(pattern)] for i in range(4097)]
+                      + [pattern[0]], type=arrow_type).slice(1, 4097)
+    assert parallel.lookup_node_ids(node_type, values) == serial.lookup_node_ids(node_type, values)
+
+
+def test_parallel_pk_lookup_preserves_first_error(typed_primary_key_graph):
+    serial = diskgraph_py.SamplerEngine(typed_primary_key_graph, num_threads=1)
+    parallel = diskgraph_py.SamplerEngine(typed_primary_key_graph, num_threads=4)
+    values = [7] * 4097
+    values[101] = values[2800] = None
+    errors = []
+    for engine in [serial, parallel]:
+        with pytest.raises(DiskgraphDataError) as error:
+            engine.lookup_node_ids("signed_ids", pa.array(values, type=pa.int64()))
+        errors.append(str(error.value))
+    assert errors[0] == errors[1] == "null primary key at batch offset 101"
