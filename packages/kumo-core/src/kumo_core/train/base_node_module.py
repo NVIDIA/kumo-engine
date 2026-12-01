@@ -127,13 +127,13 @@ class BaseNodeLightningModule(BaseLightningModule, ABC):
             logits = self.calibrator(logits)
 
             if not self.disable_eval_metrics:
-                # Follow the evaluation batch size so that `handle_gpu_oom`
-                # retries also shrink these GPU allocations.
-                datamodule = self.trainer.datamodule  # type: ignore
-                chunk_size = int(datamodule.eval_loader_kwargs['batch_size'])
-                for chunk in torch.arange(logits.size(0)).split(chunk_size):
-                    self.update_metrics(stage, logits[chunk].to(self.device),
-                                        target[chunk].to(self.device))
+                # Re-score in the evaluated batch sizes so that
+                # `handle_gpu_oom` retries also shrink these GPU allocations.
+                sizes = [len(out['target']) for out in step_outputs]
+                for batch_logits, batch_target in zip(logits.split(sizes),
+                                                      target.split(sizes)):
+                    self.update_metrics(stage, batch_logits.to(self.device),
+                                        batch_target.to(self.device))
                 self.compute_metrics(stage)
 
             # Save reliability diagrams to the `version_*/` folder:
