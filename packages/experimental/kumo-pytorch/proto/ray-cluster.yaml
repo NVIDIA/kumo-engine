@@ -1,0 +1,65 @@
+# Ray's own cluster launcher on EC2 for stage 2 (T4, T5): `ray up`, then `ray down`.
+# Account-specific values are placeholders; fill them with envsubst:
+#   envsubst "$(env | sed -n "s/^\([A-Z_]*\)=.*/\${\1}/p" | grep -v RAY_HEAD_IP)" < proto/ray-cluster.yaml > /tmp/ray.yaml
+#   ray up -y /tmp/ray.yaml
+# ($RAY_HEAD_IP is Ray's own, filled in on each worker.)
+# BOOTSTRAP is a local script that puts the kumo-pytorch environment on a node
+# (the same one the EC2 launcher's user data runs). The head has no CPUs, so feeder
+# actors land on the two workers.
+cluster_name: arch04-proto
+max_workers: 2
+upscaling_speed: 1.0
+idle_timeout_minutes: 30
+
+provider:
+  type: aws
+  region: ${AWS_REGION}
+  availability_zone: ${AVAILABILITY_ZONE}
+  use_internal_ips: true
+  cache_stopped_nodes: false
+
+auth:
+  ssh_user: ubuntu
+  ssh_private_key: ${SSH_KEY}
+
+available_node_types:
+  head:
+    resources: {"CPU": 0}
+    node_config: &node
+      InstanceType: m6i.xlarge
+      ImageId: ${IMAGE_ID}
+      KeyName: ${KEY_NAME}
+      SubnetIds: [${SUBNET_ID}]
+      SecurityGroupIds: [${SECURITY_GROUP_ID}]
+      IamInstanceProfile: {Name: ${INSTANCE_PROFILE}}
+      BlockDeviceMappings:
+        - {DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}
+      TagSpecifications:
+        - {ResourceType: instance, Tags: [{Key: purpose, Value: arch04-proto}]}
+  feeder:
+    min_workers: 2
+    max_workers: 2
+    resources: {}
+    node_config:
+      <<: *node
+      InstanceType: ${WORKER_TYPE}
+
+head_node_type: head
+
+file_mounts:
+  /tmp/kumo-bootstrap.sh: ${BOOTSTRAP}
+
+setup_commands:
+  - test -x ${PYTHON} || sudo bash /tmp/kumo-bootstrap.sh
+
+# Replaces Ray's default `pip install boto3`: the kumo environment already has it.
+head_setup_commands:
+  - ${PYTHON} -c "import boto3"
+
+head_start_ray_commands:
+  - ${RAY} stop
+  - ulimit -n 65536; ${RAY} start --head --port=6379 --dashboard-host=0.0.0.0 --autoscaling-config=~/ray_bootstrap_config.yaml --disable-usage-stats
+
+worker_start_ray_commands:
+  - ${RAY} stop
+  - ulimit -n 65536; ${RAY} start --address=$RAY_HEAD_IP:6379 --disable-usage-stats

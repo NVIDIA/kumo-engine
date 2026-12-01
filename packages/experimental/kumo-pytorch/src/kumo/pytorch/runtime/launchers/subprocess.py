@@ -10,12 +10,13 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
 
 import kumo.settings
-from kumo.pytorch.runtime.cluster import FeederLabels, FeederSpec, LaunchHandle
+from kumo.pytorch.runtime.cluster import PYTHON, FeederLabels, FeederSpec, LaunchHandle
 
 
 def _alive(pid: int) -> bool:
@@ -46,8 +47,10 @@ class SubprocessLauncher:
     def launch(self, specs: Sequence[FeederSpec]) -> list[LaunchHandle]:
         handles = []
         for spec in specs:
+            command = [sys.executable if part == PYTHON else part for part in spec.command]
+            command += ["--data-root", str(kumo.settings.scratch_dir())]
             process = subprocess.Popen(
-                list(spec.command),
+                command,
                 env={**os.environ, **spec.env},
                 stdout=subprocess.DEVNULL,
                 start_new_session=True,  # a feeder outlives its driver only by its lease

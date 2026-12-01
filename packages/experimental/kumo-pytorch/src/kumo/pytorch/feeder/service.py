@@ -42,9 +42,14 @@ from kumo.pytorch.runtime.shipping import (
     restore_state,
     ship_state,
 )
-from kumo.pytorch.runtime.store import FileArtifactStore
+from kumo.pytorch.runtime.store import ArtifactStore, open_store
 from kumo.pytorch.spec import DataLoaderSpec
 from kumo.pytorch.task import Task
+
+
+def index_key(path: str) -> str:
+    """A base index's store key: its build ID, the last component of its path (F5)."""
+    return f"index-{path.rstrip('/').rsplit('/', 1)[-1]}"
 
 
 @dataclass
@@ -70,12 +75,17 @@ class FeederService(flight.FlightServerBase):
         location: str,
         *,
         host: str,
+        advertise: str,
         data_root: str,
         labels: Mapping[str, object],
         lease_ttl: float,
+        store: str | None = None,
     ) -> None:
         super().__init__(location)
         self._host = host
+        self._advertise = advertise
+        self._store_uri = store
+        self._store: ArtifactStore | None = open_store(store)
         self._data_root = data_root
         self._labels = dict(labels)
         self._sessions: dict[str, _Session] = {}
@@ -95,6 +105,7 @@ class FeederService(flight.FlightServerBase):
             "count": self._count,
             "publish": self._publish,
             "fetch": self._fetch,
+            "stage_input": self._stage_input,
             "close_task": self._close_task,
             "close_session": self._close_session,
             "producer_stats": self._producer_stats,
@@ -111,6 +122,8 @@ class FeederService(flight.FlightServerBase):
                     "kumo.pytorch.feeder.producers",
                     "--host",
                     self._host,
+                    "--advertise",
+                    self._advertise,
                     "--data-root",
                     self._data_root,
                     "--channels",
@@ -137,16 +150,22 @@ class FeederService(flight.FlightServerBase):
             self._clients.append(ControlClient(info["control"]))
 
     def report(self, path: str | None) -> dict[str, Any]:
-        """Tell the cluster where this feeder listens; a launcher never discovers ports."""
+        """Tell the cluster where this feeder listens; a launcher never discovers ports.
+
+        With a store, the report goes there (``path`` is relative to it): the one place
+        both the feeder and rank 0 can reach. Without one, ``path`` is a local file.
+        """
         ready = {
             **self._labels,
-            "control": f"grpc+tcp://{self._host}:{self.port}",
+            "control": f"grpc+tcp://{self._advertise}:{self.port}",
             "host": here(),
             "pid": os.getpid(),
             "version": __version__,
             "producers": self._producers,
         }
-        if path:
+        if path and self._store is not None:
+            self._store.put_text(path, json.dumps(ready))
+        elif path:
             temporary = f"{path}.{os.getpid()}.tmp"
             Path(temporary).write_text(json.dumps(ready))
             os.replace(temporary, path)
@@ -193,14 +212,43 @@ class FeederService(flight.FlightServerBase):
     def _renew_lease(self, body: Mapping[str, Any]) -> None:
         self._renewed = time.monotonic()
 
+    def _store_for(self, body: Mapping[str, Any]) -> ArtifactStore:
+        uri = body.get("store") or self._store_uri
+        store = open_store(None if uri is None else str(uri))
+        if store is None:
+            raise ValueError("this feeder was started without an artifact store")
+        return store
+
     def _publish(self, body: Mapping[str, Any]) -> str:
-        store = FileArtifactStore.from_uri(str(body["store"]))
-        return store.publish(str(body["path"]), str(body["key"])).digest
+        return self._store_for(body).publish(str(body["path"]), str(body["key"])).digest
 
     def _fetch(self, body: Mapping[str, Any]) -> str:
-        store = FileArtifactStore.from_uri(str(body["store"]))
         local = Path(self._data_root) / "replicas" / str(body["key"])
-        return store.fetch(str(body["key"]), str(local))
+        return self._store_for(body).fetch(str(body["key"]), str(local))
+
+    def _stage_input(self, body: Mapping[str, Any]) -> str:
+        """Write files rank 0 sent inline (its local anchors); returns their path here."""
+        root = Path(self._data_root) / "inputs" / str(body["name"])
+        files: Mapping[str, bytes] = body["files"]
+        if not root.exists():
+            staging = root.with_name(f".{root.name}.{uuid.uuid4().hex[:8]}")
+            staging.mkdir(parents=True)
+            for name, data in files.items():
+                (staging / Path(name).name).write_bytes(data)
+            os.replace(staging, root)
+        return str(root / next(iter(files))) if body.get("single") else str(root)
+
+    def _local_engine(self, spec: EngineSpec) -> EngineSpec:
+        """An index outside this feeder's data root comes from the store, keyed by build ID.
+
+        Outside covers both "not on this host" and "visible, but under another Kumo root",
+        which DiskGraph refuses to open (F5).
+        """
+        if spec.snapshot is None or self._store is None:
+            return spec
+        if Path(spec.snapshot).resolve().is_relative_to(Path(self._data_root).resolve()):
+            return spec
+        return spec.at(self._fetch({"key": index_key(spec.snapshot)}))
 
     def _producer_stats(self, body: Mapping[str, Any]) -> list[object]:
         return each(self._clients, lambda client: client.call("stats"))  # type: ignore[union-attr]
@@ -229,6 +277,8 @@ class FeederService(flight.FlightServerBase):
         assert isinstance(contract, DataLoaderSpec)
         spec = body["engine"]
         assert isinstance(spec, EngineSpec)
+        key = None if spec.snapshot is None else index_key(spec.snapshot)
+        spec = self._local_engine(spec)
         engine = open_engine(spec)
         plan = prepare(
             contract,
@@ -241,7 +291,8 @@ class FeederService(flight.FlightServerBase):
             raise ValueError("the feeder resolved the contract differently from the driver")
         plan_id = uuid.uuid4().hex
         self._session(body).plans[plan_id] = (plan, spec)
-        return {"plan": plan_id, "index": str(Path(engine.index).resolve())}  # type: ignore[attr-defined]
+        index = str(Path(engine.index).resolve())  # type: ignore[attr-defined]
+        return {"plan": plan_id, "index": index, "key": key or index_key(index)}
 
     def _materialize(self, body: Mapping[str, Any]) -> Materialized:
         session = self._session(body)

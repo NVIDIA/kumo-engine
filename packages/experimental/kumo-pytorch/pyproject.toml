@@ -39,8 +39,10 @@ dependencies = [
 urls = {Homepage = "https://github.com/NVIDIA/kumo-engine/tree/main/packages/experimental/kumo-pytorch", Issues = "https://github.com/NVIDIA/kumo-engine/issues", Repository = "https://github.com/NVIDIA/kumo-engine"}
 
 [project.optional-dependencies]
+aws = ["boto3>=1.34"]
 dev = ["pytest>=8"]
 examples = ["torch-geometric>=2.7,<3"]
+ray = ["ray[default]>=2.40"]
 
 [tool.uv.sources]
 diskgraph = {workspace = true}

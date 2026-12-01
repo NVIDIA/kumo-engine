@@ -360,6 +360,7 @@ def _serve_deal(
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m kumo.pytorch.feeder.producers")
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--advertise", default=None, help="address reported to ranks; default --host")
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--channels", default="tcp")
     parser.add_argument("--parent-pid", type=int, required=True)
@@ -403,13 +404,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             yield flight.Result(pa.py_buffer(wire.dumps(reply)))
 
     control = Control(f"grpc+tcp://{args.host}:0")
+    advertise = args.advertise or args.host
     endpoints: dict[str, str] = {}
     served = []
     for name in [name for name in args.channels.split(",") if name]:
         channel = get_channel(name)
-        endpoints[name] = channel.serve(
-            lambda request, pipe: serve_stream(host, request, pipe), args.host
-        )
+        endpoint = channel.serve(lambda request, pipe: serve_stream(host, request, pipe), args.host)
+        endpoints[name] = endpoint.replace(f"//{args.host}:", f"//{advertise}:", 1)
         served.append(channel)
     _watch_parent(args.parent_pid)
     print(
@@ -417,7 +418,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         + " "
         + json.dumps(
             {
-                "control": f"grpc+tcp://{args.host}:{control.port}",
+                "control": f"grpc+tcp://{advertise}:{control.port}",
                 "pid": os.getpid(),
                 "host": here(),
                 "endpoints": endpoints,

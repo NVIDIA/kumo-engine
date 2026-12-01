@@ -18,6 +18,8 @@ the task to the other ranks through the group's store; they attach.
 from __future__ import annotations
 
 import contextvars
+import dataclasses
+import hashlib
 import logging
 import threading
 import uuid
@@ -25,6 +27,7 @@ import warnings
 import weakref
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from kumo.pytorch.anchors import AnchorTable, SplitSelection, split_selection
@@ -35,7 +38,7 @@ from kumo.pytorch.contract.batch import Batch
 from kumo.pytorch.contract.sample import BuiltSample, SampleRequest, SampleSpec
 from kumo.pytorch.contract.schema import DataSchema
 from kumo.pytorch.data.model import ModelSourceBatch
-from kumo.pytorch.dataset import Dataset, TableSource
+from kumo.pytorch.dataset import Dataset, Parquet, TableSource, _local_parquet_files
 from kumo.pytorch.dealing import DealIterator, DealState
 from kumo.pytorch.engine import Engine
 from kumo.pytorch.runtime import wire
@@ -46,6 +49,7 @@ from kumo.pytorch.runtime.cluster import (
     Cluster,
     FeederRef,
     ReplicaManifest,
+    Resources,
     Topology,
 )
 from kumo.pytorch.runtime.control import each
@@ -126,12 +130,18 @@ class Runtime:
         kind = cluster.pop("kind")
         if kind == "local":
             return Runtime.local()
-        if kind == "subprocess":
-            built = Cluster.subprocess(**cluster)
-        elif kind == "endpoints":
-            built = Cluster.endpoints(**cluster)
-        else:
-            raise ValueError(f"unknown cluster kind {kind!r}")
+        if isinstance(cluster.get("resources"), Mapping):
+            cluster["resources"] = Resources(**cluster["resources"])
+        factories = {
+            "subprocess": Cluster.subprocess,
+            "endpoints": Cluster.endpoints,
+            "ray": Cluster.ray,
+            "k8s": Cluster.k8s,
+            "ec2": Cluster.ec2,
+        }
+        if kind not in factories:
+            raise ValueError(f"unknown cluster kind {kind!r}; known: {sorted(factories)}")
+        built = factories[kind](**cluster)
         return Runtime(
             cluster=built,
             prefetch=config.get("prefetch", "2Gi"),
@@ -398,7 +408,7 @@ class HostedSource:
             )
             assert isinstance(opened, Mapping)
             self._plan_id, self._index = str(opened["plan"]), str(opened["index"])
-            index = Artifact(f"index-{self._index.rstrip('/').rsplit('/', 1)[-1]}", self._index)
+            index = Artifact(str(opened["key"]), self._index)
             self._replicas = active.replicate(
                 ArtifactSet((index,)), owner, topology.replicas_of(owner)
             )
@@ -465,10 +475,11 @@ class HostedSource:
         runtime = self._runtime
         _, topology, active = runtime._require_running()
         owner = topology.owner()
+        staged = _stage_anchors(runtime, topology, anchors)
         info = runtime._control(owner).call(
             "materialize",
             plan=self._plan_id,
-            anchors=anchors,
+            anchors=staged.get(owner.id, anchors),
             fit_split=fit_split,
             fitted=None if fitted is None else ship_state(fitted),
             inference=inference,
@@ -480,6 +491,10 @@ class HostedSource:
             feeder.id: dict(self._replicas.locations.get(feeder.id, {})) if self._replicas else {}
             for feeder in topology.feeders
         }
+        if owner.id in staged:
+            owner_path = staged[owner.id].source.path  # type: ignore[union-attr]
+            for feeder in topology.feeders:
+                locations[feeder.id][owner_path] = staged[feeder.id].source.path  # type: ignore[union-attr]
         enriched = info.artifacts.get("anchors")  # type: ignore[attr-defined]
         if enriched is not None:
             item = Artifact(f"anchors-{info.fingerprints['task'][:24]}", enriched)  # type: ignore[attr-defined]
@@ -665,6 +680,33 @@ class _NoSource:
 
     def build_model(self, spec: SampleSpec, requests: Sequence[SampleRequest]) -> ModelSourceBatch:
         raise ValueError(f"building samples {_NOT_HOSTED}")
+
+
+def _stage_anchors(runtime: Runtime, topology: Topology, anchors: AnchorTable) -> dict[str, AnchorTable]:
+    """Copy local anchor Parquet to feeders on other hosts; each gets its own path (F27).
+
+    Empty when every feeder shares this host. Files go inline over the control face, keyed
+    by their digest, so a feeder that already holds them keeps its copy.
+    """
+    source = anchors.source
+    if not isinstance(source, Parquet) or all(f.host == here() for f in topology.feeders):
+        return {}
+    paths = _local_parquet_files(source.path)
+    files = {Path(path).name: Path(path).read_bytes() for path in paths}
+    digest = hashlib.sha256(b"".join(files[name] for name in sorted(files))).hexdigest()[:24]
+    single = len(paths) == 1 and not Path(source.path).is_dir()
+
+    def stage(feeder: object) -> str:
+        assert isinstance(feeder, FeederRef)
+        if feeder.host == here():
+            return source.path
+        return str(runtime._control(feeder).call("stage_input", name=f"anchors-{digest}", files=files, single=single))
+
+    staged = each(list(topology.feeders), stage)
+    return {
+        feeder.id: dataclasses.replace(anchors, source=dataclasses.replace(source, path=path))
+        for feeder, path in zip(topology.feeders, staged, strict=True)
+    }
 
 
 def _rebuild_task(contract: DataLoaderSpec, handoff: _Handoff, hosted: _HostedTask) -> Task:

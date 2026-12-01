@@ -402,6 +402,9 @@ class Plan:
 
                 task_anchors = ParquetAnchors(anchors)
             snapshot = getattr(task_anchors, "snapshot_digest", None)
+            if snapshot is not None and isinstance(logical_anchors.source, Parquet):
+                # The digest names the content; where the file sits is not identity (F27).
+                logical_anchors = replace(logical_anchors, source=replace(logical_anchors.source, path="<by-digest>"))
             anchors_fingerprint = _fingerprint(
                 (logical_anchors, snapshot) if snapshot is not None else logical_anchors
             )

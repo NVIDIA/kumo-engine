@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 import threading
 import time
 import uuid
@@ -27,9 +26,11 @@ from typing import Literal, Protocol
 import kumo.settings
 from kumo.pytorch.__about__ import __version__
 from kumo.pytorch.runtime.control import ControlClient, each
-from kumo.pytorch.runtime.store import open_store
+from kumo.pytorch.runtime.store import ArtifactStore, open_store
 
 _START_TIMEOUT = 180.0
+#: The interpreter a feeder command names; each launcher maps it to its environment's.
+PYTHON = "python"
 
 
 def parse_duration(value: str | float) -> float:
@@ -84,7 +85,11 @@ class FeederLabels:
 
 @dataclass(frozen=True)
 class FeederSpec:
-    """What every launcher has to start: one command, labelled."""
+    """What every launcher has to start: one command, labelled.
+
+    The command is host-neutral: it starts with `PYTHON` and leaves out ``--data-root``;
+    the launcher supplies its environment's interpreter and its local disk (F26).
+    """
 
     command: Sequence[str]
     env: Mapping[str, str]
@@ -92,6 +97,7 @@ class FeederSpec:
     labels: FeederLabels
     version: str
     channels: Sequence[str]
+    producers: int = 1
 
 
 @dataclass(frozen=True)
@@ -108,7 +114,11 @@ class LaunchEvent:
 
 
 class Launcher(Protocol):
-    """The per-platform adapter: start one command per spec, stop, list by label."""
+    """The per-platform adapter: start one command per spec, stop, list by label.
+
+    Optional, read with ``getattr``: ``alive(handle) -> bool``, ``events(handles)``,
+    ``start_timeout`` (seconds a feeder may take to report ready; booting a machine is slow).
+    """
 
     def launch(self, specs: Sequence[FeederSpec]) -> Sequence[LaunchHandle]: ...
 
@@ -190,7 +200,9 @@ class Cluster:
         job_id: str | None = None,
         policy: FaultPolicy | None = None,
         channels: Sequence[str] = ("tcp", "flight"),
-        host: str = "127.0.0.1",
+        host: str = "0.0.0.0",
+        advertise: str = "auto",
+        resources: Resources | None = None,
         urls: Sequence[str] = (),
         topology: Topology | None = None,
     ) -> None:
@@ -205,6 +217,10 @@ class Cluster:
         self.policy = policy or FaultPolicy()
         self.channels = tuple(channels)
         self.host = host
+        self.advertise = advertise
+        self.resources = resources or Resources()
+        self._store: ArtifactStore | None = open_store(store)
+        self._nonce = uuid.uuid4().hex[:8]
         self._urls = tuple(urls)
         self._topology = topology
         self._started = _Started()
@@ -226,7 +242,70 @@ class Cluster:
 
         return Cluster(
             SubprocessLauncher(), replicas=replicas, store=store, job_id=job_id, policy=policy,
-            channels=channels,
+            channels=channels, host="127.0.0.1", advertise="127.0.0.1",
+        )
+
+    @staticmethod
+    def ray(
+        replicas: int,
+        *,
+        store: str,
+        resources: Resources | None = None,
+        job_id: str | None = None,
+        policy: FaultPolicy | None = None,
+        channels: Sequence[str] = ("tcp", "flight"),
+        **launcher: object,
+    ) -> Cluster:
+        """Feeders as Ray actors (``max_restarts=0``) on an existing Ray cluster."""
+        from kumo.pytorch.runtime.launchers.ray import RayLauncher  # optional dependency: ray
+
+        return Cluster(
+            RayLauncher(**launcher),  # type: ignore[arg-type]
+            replicas=replicas, store=store, job_id=job_id, policy=policy, channels=channels,
+            resources=resources,
+        )
+
+    @staticmethod
+    def k8s(
+        replicas: int,
+        *,
+        image: str,
+        context: str,
+        store: str,
+        resources: Resources | None = None,
+        job_id: str | None = None,
+        policy: FaultPolicy | None = None,
+        channels: Sequence[str] = ("tcp", "flight"),
+        **launcher: object,
+    ) -> Cluster:
+        """Feeders as bare pods (``restartPolicy: Never``) in one kube context."""
+        from kumo.pytorch.runtime.launchers.k8s import K8sLauncher
+
+        return Cluster(
+            K8sLauncher(image=image, context=context, **launcher),  # type: ignore[arg-type]
+            replicas=replicas, store=store, job_id=job_id, policy=policy, channels=channels,
+            resources=resources,
+        )
+
+    @staticmethod
+    def ec2(
+        replicas: int,
+        *,
+        instance_type: str,
+        store: str,
+        resources: Resources | None = None,
+        job_id: str | None = None,
+        policy: FaultPolicy | None = None,
+        channels: Sequence[str] = ("tcp", "flight"),
+        **launcher: object,
+    ) -> Cluster:
+        """Feeders on plain EC2 instances, tagged, terminated when the feeder exits."""
+        from kumo.pytorch.runtime.launchers.ec2 import Ec2Launcher  # optional dependency: boto3
+
+        return Cluster(
+            Ec2Launcher(instance_type=instance_type, **launcher),  # type: ignore[arg-type]
+            replicas=replicas, store=store, job_id=job_id, policy=policy, channels=channels,
+            resources=resources,
         )
 
     @staticmethod
@@ -257,49 +336,66 @@ class Cluster:
         stale = self.launcher.find(self.job_id)
         if stale:
             self.launcher.stop(stale)  # no re-adoption yet: anything left over is an orphan
-        rendezvous = self._report_dir()
         ttl = parse_duration(self.policy.lease_grace)
-        specs = [
-            self._spec(slot, 1, producers, rendezvous / f"slot-{slot}.1.json", ttl)
-            for slot in range(self.replicas)
-        ]
+        labels = [FeederLabels(self.job_id, slot, 1) for slot in range(self.replicas)]
+        specs = [self._spec(label, producers, ttl) for label in labels]
         self._started.handles = list(self.launcher.launch(specs))
-        reports = [self._wait_report(rendezvous / f"slot-{s}.1.json", h) for s, h in enumerate(self._started.handles)]
+        reports = each(list(self._started.handles), self._wait_report)  # type: ignore[arg-type]
         topology = self._adopt(reports, owned=True)
         self._start_leases(ttl)
         return topology
 
-    def _spec(self, slot: int, incarnation: int, producers: int, report: Path, ttl: float) -> FeederSpec:
-        labels = FeederLabels(self.job_id, slot, incarnation)
+    def _report_path(self, labels: FeederLabels) -> str:
+        """Where a feeder leaves its ready report: in the store, else in this host's scratch.
+
+        The launch nonce keeps a restarted job (same ID, incarnation 1 again) from reading
+        a report its predecessor left behind.
+        """
+        name = f"jobs/{self.job_id}/ready/{labels.name()}.{self._nonce}.json"
+        if self._store is not None:
+            return name
+        path = Path(kumo.settings.scratch_dir()) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return str(path)
+
+    def _read_report(self, path: str) -> str | None:
+        if self._store is not None:
+            return self._store.get_text(path)
+        return Path(path).read_text() if Path(path).exists() else None
+
+    def _spec(self, labels: FeederLabels, producers: int, ttl: float) -> FeederSpec:
         command = [
-            sys.executable, "-m", "kumo.pytorch.feeder",
+            PYTHON, "-m", "kumo.pytorch.feeder",
             "--listen", f"{self.host}:0",
-            "--data-root", str(kumo.settings.scratch_dir()),
+            "--advertise", self.advertise,
             "--job-id", self.job_id,
-            "--slot", str(slot),
-            "--incarnation", str(incarnation),
+            "--slot", str(labels.slot),
+            "--incarnation", str(labels.incarnation),
             "--producers", str(producers),
             "--channels", ",".join(self.channels),
-            "--report", str(report),
+            "--report", self._report_path(labels),
             "--lease-ttl", str(ttl),
         ]
-        return FeederSpec(command, {}, Resources(), labels, __version__, self.channels)
+        if self.store is not None:
+            command += ["--store", self.store]
+        resources = self.resources
+        if resources.cpus == 0:
+            resources = Resources(producers + 1, resources.memory, resources.local_disk)
+        return FeederSpec(command, {}, resources, labels, __version__, self.channels, producers)
 
-    def _report_dir(self) -> Path:
-        path = Path(kumo.settings.scratch_dir()) / "jobs" / self.job_id / "ready"
-        path.mkdir(parents=True, exist_ok=True)
-        return path
-
-    def _wait_report(self, path: Path, handle: LaunchHandle) -> Mapping[str, object]:
-        deadline = time.monotonic() + _START_TIMEOUT
-        while not path.exists():
+    def _wait_report(self, handle: LaunchHandle) -> Mapping[str, object]:
+        path = self._report_path(handle.labels)
+        timeout = float(getattr(self.launcher, "start_timeout", _START_TIMEOUT))
+        interval = 0.05 if self._store is None else 1.0
+        deadline = time.monotonic() + timeout
+        alive = getattr(self.launcher, "alive", None)
+        while (text := self._read_report(path)) is None:
             if time.monotonic() > deadline:
-                raise TimeoutError(f"feeder {handle.labels.name()} did not report ready")
-            alive = getattr(self.launcher, "alive", None)
+                raise TimeoutError(f"feeder {handle.labels.name()} did not report ready in {timeout:.0f}s")
             if alive is not None and not alive(handle):
                 raise RuntimeError(f"feeder {handle.labels.name()} exited before reporting ready")
-            time.sleep(0.05)
-        return json.loads(path.read_text())
+            time.sleep(interval)
+        return json.loads(text)
 
     def _adopt(self, reports: Sequence[Mapping[str, object]], *, owned: bool) -> Topology:
         feeders = []

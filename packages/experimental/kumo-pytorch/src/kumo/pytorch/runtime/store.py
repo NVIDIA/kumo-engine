@@ -9,7 +9,8 @@ conditional create: the manifest is the commit, and the first commit for a key w
 Fetch waits for the manifest, downloads into a temporary directory, verifies every
 digest and renames into place; a local copy with the same manifest digest is reused.
 
-This prototype backs it with a POSIX path (a shared filesystem used only as a store).
+Backed by a POSIX path (a shared filesystem used only as a store) or S3 (`s3store`).
+Feeders also leave their ready reports in the store, under ``jobs/<job_id>/ready/``.
 """
 
 from __future__ import annotations
@@ -25,8 +26,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-_MANIFEST = "MANIFEST.json"
-_LOCAL = ".kumo-manifest.json"
+MANIFEST = "MANIFEST.json"
+LOCAL_MANIFEST = ".kumo-manifest.json"
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,10 @@ class ArtifactStore(Protocol):
 
     def fetch(self, key: str, local_dir: str, *, timeout: float = 600.0) -> str: ...
 
+    def put_text(self, path: str, text: str) -> None: ...
+
+    def get_text(self, path: str) -> str | None: ...
+
 
 def digest_file(path: Path) -> str:
     hasher = hashlib.sha256()
@@ -66,19 +71,19 @@ def digest_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _files(root: Path) -> dict[str, str]:
+def local_files(root: Path) -> dict[str, str]:
     return {
         str(path.relative_to(root)): digest_file(path)
         for path in sorted(root.rglob("*"))
-        if path.is_file() and path.name != _LOCAL
+        if path.is_file() and path.name != LOCAL_MANIFEST
     }
 
 
-def _manifest_digest(files: Mapping[str, str]) -> str:
+def manifest_digest(files: Mapping[str, str]) -> str:
     return hashlib.sha256(json.dumps(dict(files), sort_keys=True).encode()).hexdigest()
 
 
-def _safe_key(key: str) -> str:
+def safe_key(key: str) -> str:
     if not key or "/" in key or key in {".", ".."}:
         raise ValueError(f"artifact key {key!r} must be one path component")
     return key
@@ -97,8 +102,19 @@ class FileArtifactStore:
             return FileArtifactStore(uri)
         raise ValueError(f"unsupported artifact store {uri!r}; this prototype has file:// only")
 
+    def put_text(self, path: str, text: str) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+        temporary.write_text(text)
+        os.replace(temporary, target)
+
+    def get_text(self, path: str) -> str | None:
+        target = self.root / path
+        return target.read_text() if target.exists() else None
+
     def committed(self, key: str) -> Manifest | None:
-        path = self.root / _safe_key(key) / _MANIFEST
+        path = self.root / safe_key(key) / MANIFEST
         if not path.exists():
             return None
         return Manifest.from_json(path.read_text())
@@ -109,18 +125,18 @@ class FileArtifactStore:
         if existing is not None:
             return existing
         source = Path(local_dir)
-        files = _files(source)
+        files = local_files(source)
         upload = uuid.uuid4().hex
-        target = self.root / _safe_key(key) / "uploads" / upload
+        target = self.root / safe_key(key) / "uploads" / upload
         for relative in files:
             destination = target / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / relative, destination)
-        manifest = Manifest(key, files, _manifest_digest(files), upload)
+        manifest = Manifest(key, files, manifest_digest(files), upload)
         temporary = self.root / key / f".manifest-{upload}"
         temporary.write_text(manifest.to_json())
         try:
-            os.link(temporary, self.root / key / _MANIFEST)  # conditional create
+            os.link(temporary, self.root / key / MANIFEST)  # conditional create
         except FileExistsError:
             shutil.rmtree(target, ignore_errors=True)  # the first commit won; adopt it
             winner = self.committed(key)
@@ -140,7 +156,7 @@ class FileArtifactStore:
             time.sleep(0.2)
             manifest = self.committed(key)
         destination = Path(local_dir)
-        marker = destination / _LOCAL
+        marker = destination / LOCAL_MANIFEST
         if marker.exists() and Manifest.from_json(marker.read_text()).digest == manifest.digest:
             return str(destination)
         staging = destination.parent / f".fetch-{destination.name}-{uuid.uuid4().hex[:8]}"
@@ -152,7 +168,7 @@ class FileArtifactStore:
             if digest_file(path) != expected:
                 shutil.rmtree(staging, ignore_errors=True)
                 raise ValueError(f"artifact {key!r}: {relative} does not match its digest")
-        (staging / _LOCAL).write_text(manifest.to_json())
+        (staging / LOCAL_MANIFEST).write_text(manifest.to_json())
         if destination.exists():
             shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -160,5 +176,11 @@ class FileArtifactStore:
         return str(destination)
 
 
-def open_store(uri: str | None) -> FileArtifactStore | None:
-    return None if uri is None else FileArtifactStore.from_uri(uri)
+def open_store(uri: str | None) -> ArtifactStore | None:
+    if uri is None:
+        return None
+    if uri.startswith("s3://"):
+        from kumo.pytorch.runtime.s3store import S3ArtifactStore  # optional dependency: boto3
+
+        return S3ArtifactStore.from_uri(uri)
+    return FileArtifactStore.from_uri(uri)

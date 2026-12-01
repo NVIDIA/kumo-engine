@@ -29,6 +29,7 @@ class _ServerPipe(Pipe):
         super().__init__()
         self._writer = writer
         self._inbox: queue.Queue = queue.Queue()
+        self._drained = threading.Event()
 
         def pump() -> None:
             while True:
@@ -39,6 +40,7 @@ class _ServerPipe(Pipe):
                 if chunk.app_metadata is not None:
                     self._inbox.put(wire.split_frame(chunk.app_metadata.to_pybytes()))
             self._inbox.put(None)
+            self._drained.set()
 
         threading.Thread(target=pump, daemon=True).start()
 
@@ -54,6 +56,10 @@ class _ServerPipe(Pipe):
 
     def close(self) -> None:
         pass
+
+    def wait_drained(self, timeout: float) -> None:
+        """Hold the call open until the rank half-closes: the reader dies with the call (F31)."""
+        self._drained.wait(timeout)
 
 
 class _ClientPipe(Pipe):
@@ -98,7 +104,11 @@ class _Server(flight.FlightServerBase):
         request = wire.loads(descriptor.command)
         assert isinstance(request, Mapping)
         writer.begin(_SCHEMA)
-        self._handler(request, _ServerPipe(reader, writer))
+        pipe = _ServerPipe(reader, writer)
+        try:
+            self._handler(request, pipe)
+        finally:
+            pipe.wait_drained(timeout=60.0)
 
 
 class _Connection:
