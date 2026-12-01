@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 from kumo_core.encoders.target.base import TargetEncoder
@@ -99,6 +100,8 @@ def _predict(
     "labels",
     [
         ["one", "two", "three"],
+        [b"one", b"two", b"three"],
+        [b"\xff", b"\xfe", b"\x80"],
         [1, "two", 3],
         [10, 20, 30],
         [True, False],
@@ -348,3 +351,40 @@ def test_binary_output_without_pandas_frames(
     assert output.table.column("False_PROB").to_pylist() == pytest.approx([0.1, 0.8])
     assert output.table.column("True_PROB").to_pylist() == pytest.approx([0.9, 0.2])
     forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "job_start_time",
+    [
+        pd.Timestamp("2026-06-04T12:00:00.123456789"),
+        pd.Timestamp("2026-06-04T12:00:00.123456789+03:00"),
+        "2026-06-04T12:00:00.123456789",
+        "2026-06-04T12:00:00.123456789+03:00",
+        "2026-06-04T12:00:00.123456789Z",
+        np.datetime64("2026-06-04T12:00:00.123456789"),
+    ],
+)
+def test_prediction_job_timestamp_preserves_nanoseconds(
+    tmp_path: Path,
+    job_start_time: pd.Timestamp | str | np.datetime64,
+) -> None:
+    """Keep nanoseconds and local wall time in prediction and embedding metadata."""
+    output = _predict(
+        tmp_path,
+        {
+            "pkey": pa.array([1, 2]),
+            "pred": torch.tensor([[1.0], [2.0]]),
+            "embedding": torch.tensor([[1.0], [2.0]]),
+        },
+        NumericalTargetEncoder(offset=0.0, scale=1.0),
+        TaskType.REGRESSION,
+        {"job_start_time": job_start_time, "return_embeddings": True},
+    )
+
+    expected = pd.Timestamp("2026-06-04T12:00:00.123456789").value
+    assert output.embedding is not None
+    saved_embeddings = pq.read_table(tmp_path / "embeddings.parquet")
+    for table in (output.table, output.embedding, saved_embeddings):
+        timestamps = table.column("JOB_TIMESTAMP")
+        assert timestamps.type == pa.timestamp("ns")
+        assert timestamps.cast(pa.int64()).to_pylist() == [expected, expected]

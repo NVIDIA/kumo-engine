@@ -1509,9 +1509,17 @@ class DiskgraphNestedTrainer(Trainer):
         if emit_predictions and self.task.task_type in class_tasks:
             mapping = self.target_encoder.tensor_mapper.mapping
             values = mapping.to_numpy()
+            missing = np.asarray(mapping.isna())
             if mapping.dtype == object:
-                values = values.astype(str)
-            classes = pa.array(values, mask=np.asarray(mapping.isna()))
+                classes = pa.array(
+                    (
+                        None if is_null else str(value)
+                        for value, is_null in zip(values, missing)
+                    ),
+                    type=pa.string(),
+                )
+            else:
+                classes = pa.array(values, mask=missing)
         binary_classes = None
         if emit_predictions and self.task.task_type == TaskType.BINARY_CLASSIFICATION:
             binary_classes = pa.array(
@@ -1519,16 +1527,20 @@ class DiskgraphNestedTrainer(Trainer):
             )
         job_timestamp = None
         if job_start_time is not None:
-            job_time = (
-                datetime.fromisoformat(job_start_time)
+            job_timezone = (
+                datetime.fromisoformat(job_start_time).tzinfo
                 if isinstance(job_start_time, str)
-                else job_start_time
+                else getattr(job_start_time, 'tzinfo', None)
             )
-            job_array = pa.array([job_time])
-            if (pa.types.is_timestamp(job_array.type)
-                    and job_array.type.tz is not None):
+            job_type = pa.timestamp('ns', tz=job_timezone)
+            job_array = (
+                pa.array([job_start_time]).cast(job_type)
+                if isinstance(job_start_time, str)
+                else pa.array([job_start_time], type=job_type)
+            )
+            if job_type.tz is not None:
                 job_array = pc.local_timestamp(job_array)
-            job_timestamp = job_array.cast(pa.timestamp('ns'))[0]
+            job_timestamp = job_array[0]
 
         def _build_output(
             prediction: dict[str, Any],
