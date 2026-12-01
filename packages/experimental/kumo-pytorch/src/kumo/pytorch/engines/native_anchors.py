@@ -956,6 +956,7 @@ class NativeAnchors:
                 stage, **options, shuffle=shuffle, rank=rank, world_size=world_size
             )
             minimum = size if drop_last and length_planning is None else 0
+            prepare_group = getattr(model_adapter, "prepare_group", None)
             while (group := iterator.next_history_group(group_size, minimum)) is not None:
                 runtime, sizes, graph_batches = group
                 anchors = self._batch_values(stage, runtime)
@@ -981,7 +982,10 @@ class NativeAnchors:
                         skip_graphs=True,
                         model_adapter=model_adapter,
                     )
-                for index, batch in enumerate(batch_views(wide, sizes, row_bounds, assembler.spec)):
+                views = batch_views(
+                    wide, sizes, row_bounds, assembler.spec, prepare_group=prepare_group
+                )
+                for index, batch in enumerate(views):
                     if length_planning is None and batch.batch_size < size and drop_last:
                         continue
                     if graph_batches:

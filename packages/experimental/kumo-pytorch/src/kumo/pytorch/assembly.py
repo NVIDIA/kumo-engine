@@ -2392,9 +2392,9 @@ class PreparedBatchPlan:
                 )
                 for name in self.sample.candidate_sets
             }
-        return Batch(
-            inputs=kernel_metadata(result), targets=kernel_metadata(targets), metadata=metadata
-        )
+        if row_boundaries is None:
+            result, targets = kernel_metadata(result), kernel_metadata(targets)
+        return Batch(inputs=result, targets=targets, metadata=metadata)
 
     def _input_length(self, value: HistoryInput, input_name: str | None) -> int:
         if input_name is None:
