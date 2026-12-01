@@ -467,10 +467,12 @@ class GraphCapture:
 class WalkComputation:
     """One seed's captured forward, as the frozen method protocol sees it.
 
-    All tensors are float64 copies of captured values, so the object is
-    deep-copyable; treat it as read-only. Tests may deep-copy a computation
-    and edit `pre_activation`, `hidden` or op tensors to inject sign flips or
-    exact zeros, since masks and `forward_piece` read these attributes.
+    All tensors are detached and on CPU: floating tensors are float64 and may
+    share storage with the capture, while edge indices are independent integer
+    copies. The object is deep-copyable and independent of the scoring device;
+    treat it as read-only. Tests may deep-copy a computation and edit
+    `pre_activation`, `hidden` or op tensors to inject sign flips or exact
+    zeros, since masks and `forward_piece` read these attributes.
 
     Attributes: `seed` (entity table, seed occurrence), `T`, `channels`,
     `train_table_name`, `entity_table_name`, `activation` ('relu' or None),
