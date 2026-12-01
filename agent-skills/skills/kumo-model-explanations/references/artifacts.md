@@ -196,7 +196,11 @@ up to 50 entities are drawn from the processed test batches. `strategy_mappings.
 `mappings` (strategy to ordinals, the file stems, as strings) and `orig_mappings` (strategy to
 entity primary keys). An entity can appear under several strategies.
 
-Each file is a `kumoapi.explain.Subgraph`:
+Each file is a `kumoapi.explain.Subgraph`. Below, `{...}` is the raw JSON shape; through the API
+every part is a typed object read by attribute, never with `[...]` or `.get()`: `SubgraphNode`
+(`.id`, `.pkey_name`, `.pkey`), `AggregatedNodes` (`.id`, `.count`, `.start_time`, `.end_time`,
+`.pkey_name`) and `Feature` (`.table_name`, `.name`, `.value`, `.stype`, `.score`); the stores'
+`nodes`, `edges`, `tables` and `features` are plain dicts keyed by integer node id.
 
 - `subgraph_store`: `root_id` (the entity's node), `task_type`, `seed_time`, `nodes`, `edges`,
   `tables`. `nodes` maps node id to `{id, pkey_name, pkey}`. `edges` maps a source node id to
@@ -247,7 +251,13 @@ if reference is None:
     print("Sample ID was not recorded:", artifact_id)
 elif reference.available:
     graph = explanations.sample(reference.artifact_id)  # typed kumoapi Subgraph
-    print(graph.subgraph_store, graph.feature_store)
+    store, features = graph.subgraph_store, graph.feature_store
+    if store is not None:
+        root = store.nodes[store.root_id]                   # SubgraphNode: attributes, not keys
+        print("root", root.pkey_name, root.pkey, "seed time", store.seed_time)
+    if features is not None:
+        for column, feature in features.features.get(store.root_id if store else -1, {}).items():
+            print(column, feature.table_name, feature.value, feature.score)
 else:
     print("Sample unavailable:", reference.path)
 ```
