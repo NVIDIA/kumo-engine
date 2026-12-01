@@ -236,9 +236,15 @@ def _build_ttng_lp_chunk_output(
                 f'do not match anchors ({n_rows})')
         string_ids = (embedding_ids_as_string
                       or pa.types.is_string(lhs_keys.type)
-                      or pa.types.is_large_string(lhs_keys.type))
+                      or pa.types.is_large_string(lhs_keys.type)
+                      or pa.types.is_decimal(lhs_keys.type))
+        embedding_keys = lhs_keys
+        if string_ids:
+            embedding_keys = lhs_keys.cast(pa.string())
+        elif lhs_keys.type != pa.int64():
+            embedding_keys = lhs_keys.cast(pa.int64(), safe=True)
         embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
-            lhs_keys.cast(pa.string() if string_ids else pa.int64(), safe=True),
+            embedding_keys,
             pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
@@ -1929,15 +1935,15 @@ class DiskgraphNestedTrainer(Trainer):
         legacy LP table (LHS fkey / ``CLASS`` / ``SCORE``, one row per anchor,k)
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
-        RHS catalog for two-tower/shallow-RHS). Numeric embedding IDs use
-        signed int64; string embedding IDs retain their existing representation.
+        RHS catalog for two-tower/shallow-RHS). Integer embedding IDs use
+        signed int64; decimal and string embedding IDs use strings.
 
         Returns:
             The final prediction batch and its optional LHS embeddings as Arrow.
             Complete prediction and embedding streams are saved to output_dir.
 
         Raises:
-            pa.ArrowInvalid: If a numeric embedding ID is outside the int64 range.
+            pa.ArrowInvalid: If an integer embedding ID is outside the int64 range.
         """
         import math
 

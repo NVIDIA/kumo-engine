@@ -1082,3 +1082,81 @@ def test_pred_output_save_rejects_nonpositive_size(tmp_path: Path, size: int) ->
         output.save(str(tmp_path))
 
     assert not any(path.is_file() for path in tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_pred_output_rejected_save_preserves_existing_partition(
+    tmp_path: Path,
+    size: int,
+) -> None:
+    """Reject invalid save limits without removing existing prediction artifacts."""
+    output = PredOutput(
+        pa.table({"ID": [1]}),
+        pa.table({"ID": [1], "EMBEDDING": [[1.0]]}),
+    )
+    output.save(str(tmp_path), partition_id=7)
+    before = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    invalid = PredOutput(output.table, output.embedding, max_size_per_file=size)
+
+    with pytest.raises(ValueError, match="positive"):
+        invalid.save(str(tmp_path), partition_id=7)
+
+    after = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    assert after == before
+    assert len(after) == 2
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        (0, 32, 2),
+        (-1, 32, 2),
+        (32, 0, 2),
+        (32, -1, 2),
+        (32, 32, 0),
+        (32, 32, -1),
+    ],
+)
+@pytest.mark.parametrize("write_predictions", [False, True])
+def test_prediction_writer_validates_before_cleanup(
+    tmp_path: Path,
+    limits: tuple[int, int, int],
+    write_predictions: bool,
+) -> None:
+    """Preserve both artifact streams when writer configuration is rejected."""
+    output = PredOutput(
+        pa.table({"ID": [1]}),
+        pa.table({"ID": [1], "EMBEDDING": [[1.0]]}),
+    )
+    output.save(str(tmp_path), partition_id=7)
+    before = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+
+    with pytest.raises(ValueError, match="positive"):
+        StreamingPredOutputWriter(
+            str(tmp_path),
+            7,
+            write_predictions=write_predictions,
+            max_size_per_file=limits[0],
+            max_buffer_size=limits[1],
+            upload_workers=limits[2],
+        )
+
+    after = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    assert after == before
+    assert len(after) == 2

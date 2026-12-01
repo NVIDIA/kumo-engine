@@ -3172,6 +3172,49 @@ def test_predict_lp_emits_embeddings_when_requested(
     assert len(out.embedding.column("EMBEDDING")[0].as_py()) == 2
 
 
+@pytest.mark.parametrize("key_type", [pa.decimal128(10, 2), pa.decimal256(40, 2)])
+def test_predict_lp_decimal_lhs_embeddings_preserve_ids(
+    tmp_path: Path,
+    key_type: pa.DataType,
+) -> None:
+    """Keep decimal LHS keys exact with an integer RHS embedding catalog."""
+    keys = pa.array([Decimal("1.25"), None, Decimal("-2.50")], type=key_type)
+    prediction = {
+        "pkey": keys,
+        "target": torch.tensor([[0], [1], [2]]),
+        "score": torch.tensor([[0.9], [0.8], [0.7]]),
+        "lhs_embedding": torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+    }
+    model = _TwoTowerStubModel([prediction])
+    stub = _lp_stub(model, rhs_pkeys=np.array([100, -200, 300], dtype=np.int64))
+    stub.pl_trainer = _LPCallbackTrainer([prediction])
+
+    output = DiskgraphNestedTrainer._predict_lp(
+        stub,
+        output_dir=str(tmp_path),
+        task=SimpleNamespace(
+            train_table=SimpleNamespace(foreign_key_columns=("USER_ID", "ITEM_ID"))
+        ),
+        return_embeddings=True,
+    )
+
+    assert output.table.column("USER_ID").combine_chunks().equals(keys)
+    assert output.embedding is not None
+    assert output.embedding.schema.field("ID").type == pa.string()
+    assert output.embedding.column("ID").to_pylist() == ["1.25", None, "-2.50"]
+    embeddings = pq.read_table(tmp_path / "embeddings.parquet")
+    assert embeddings.schema.field("ID").type == pa.string()
+    assert embeddings.column("ID").to_pylist() == [
+        "1.25",
+        None,
+        "-2.50",
+        "100",
+        "-200",
+        "300",
+    ]
+    assert embeddings.column("TYPE").to_pylist() == ["users"] * 3 + ["items"] * 3
+
+
 @pytest.mark.parametrize('top_k', [None, 0, 5])
 @pytest.mark.parametrize('rhs_pkeys', [[], ['item_a', 'item_b']])
 def test_predict_lp_embeddings_only_never_enters_mips(tmp_path, top_k,

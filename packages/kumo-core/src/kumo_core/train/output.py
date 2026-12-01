@@ -845,6 +845,10 @@ class StreamingPredOutputWriter:
         artifact_stats_sample_rows: Mapping[PredictionArtifactType, int]
         | None = None,
     ) -> None:
+        if max_size_per_file <= 0 or max_buffer_size <= 0:
+            raise ValueError("Parquet stream size limits must be positive")
+        if upload_workers <= 0:
+            raise ValueError("upload_workers must be positive")
         makedirs(folder, exist_ok=True)
         prediction_dir = osp.join(
             folder, PredictionArtifactType.PREDICTIONS.output_file_name)
