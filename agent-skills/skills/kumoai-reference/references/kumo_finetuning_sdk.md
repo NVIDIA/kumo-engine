@@ -533,6 +533,9 @@ Trainer.fit(train_table, *, snapshot, export_config=None, warm_start=None)
 - Train on the suggested plan as returned. Change it only for a setting the user asked for,
   following `kumo-model-tuning/references/plans.md` (which also covers an explicitly requested
   smoke test); never shrink epochs, experiments or refits on your own.
+- A suggested plan is a full search, not a smoke test. Before the user runs the notebook, tell
+  them so, and print the budget before `fit`: `model_plan.training_job.num_experiments`,
+  `model_plan.optimization.max_epochs` and `model_plan.optimization.max_steps_per_epoch`.
 - `TrainingResult` exposes `.metrics` (a `Dict[str, float]` **attribute**, not a call),
   `.artifact_paths`, `.bundle_dir`, `.published_model`.
 - `export_config=ModelOutputConfig(...)` publishes the bundle during `fit`.
