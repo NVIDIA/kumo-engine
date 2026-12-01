@@ -8,6 +8,14 @@ title = "Kumo secret scanning"
 useDefault = true
 
 [[allowlists]]
+description = "This historical test mock passes a function reference, not a credential."
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^wraps=collector\.keys_to_numpy$''']
+paths = ['''^test/data/generic/test_arrow_key_consumers\.py$''']
+
+[[allowlists]]
 description = "The public RFC 6238 TOTP seed is a test vector, not a live credential."
 targetRules = ["generic-api-key"]
 condition = "AND"

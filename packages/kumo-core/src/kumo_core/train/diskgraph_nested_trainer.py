@@ -13,12 +13,15 @@ from __future__ import annotations
 import json
 import logging
 import os.path as osp
-from collections.abc import Iterator
-from typing import Any, ContextManager, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager
+from datetime import datetime
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
@@ -45,7 +48,7 @@ from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
     TTNG_RHS_PRIMARY_KEY_INDEX_NAME,
 )
-from kumo_core.train.output import ArrowPredOutput, EvalFrames
+from kumo_core.train.output import EvalFrames, PredOutput
 from kumo_core.train.trainer import (
     _MAX_EVAL_TOP_K,
     Trainer,
@@ -77,7 +80,7 @@ _EVAL_CHUNK_ROWS = 1 << 16
 
 
 def _defer_predict_worker_shutdown(
-        datamodule: DiskgraphLightningDataModule) -> ContextManager[None]:
+        datamodule: DiskgraphLightningDataModule) -> AbstractContextManager[None]:
     """Defer strict cleanup until prediction output has been committed."""
     return datamodule.defer_dataloader_worker_shutdown('predict')
 
@@ -102,7 +105,7 @@ def _forecasting_out_timestamps(pl_model: Any, time: Any) -> Any:
     return pl_model.get_future_unix(time).flatten()
 
 
-def _seed_time_to_datetime64_ns(time: Any) -> "np.ndarray":
+def _seed_time_to_datetime64_ns(time: Any) -> np.ndarray:
     """Read the prediction/eval-output seed time as ``datetime64[ns]``.
 
     The runtime adapter already normalizes the engine seed time (engine unit,
@@ -127,31 +130,11 @@ def _arrow_timestamp_us(values: Any) -> pa.Array:
     return pa.array(values).cast(pa.timestamp('us'), safe=False)
 
 
-def _arrow_string_array(values: Any) -> pa.Array:
-    """Build the explicitly string-typed embedding ID representation."""
-    array = np.asarray(values)
-    if array.dtype.kind != 'O':
-        return pa.array(array).cast(pa.string())
-
-    inferred_dtype = pd.api.types.infer_dtype(array, skipna=True)
-    if inferred_dtype.startswith('mixed'):
-        # Arrow cannot infer a common type for genuinely mixed objects.
-        return pa.array([
-            None if value is None or pd.isna(value) else str(value)
-            for value in array
-        ], type=pa.string())
-
-    # Homogeneous strings/nulls and other homogeneous scalar IDs stay inside
-    # Arrow. Casting also fixes all-null batches to a stable string schema.
-    return pa.array(array, from_pandas=True).cast(pa.string())
-
-
 def _build_ttng_lp_chunk_output(
     prediction: dict[str, Any],
     *,
     rhs_node_ids: np.ndarray,
-    rhs_pk_arr: np.ndarray,
-    rhs_pk_type: pa.DataType,
+    rhs_pk_arr: pa.Array | pa.ChunkedArray,
     lhs_fkey_name: str,
     time_col: str,
     ignore_time_col: bool,
@@ -161,10 +144,8 @@ def _build_ttng_lp_chunk_output(
     lhs_table: str,
     rhs_table: str,
     embedding_extra_fields: set[str],
-    embedding_ids_as_string: bool,
     class_metadata: dict[bytes, bytes] | None = None,
-    rhs_pk_mixed: bool = False,
-) -> ArrowPredOutput:
+) -> PredOutput:
     """Build TT-NG LP output directly as Arrow without pandas frames."""
     import torch
 
@@ -174,11 +155,11 @@ def _build_ttng_lp_chunk_output(
         return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) \
             else np.asarray(value)
 
-    lhs_pkey = _np(prediction.get('pkey'))
+    lhs_keys: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
     time = _np(prediction.get('time'))
-    if lhs_pkey is None:
+    if lhs_keys is None:
         raise RuntimeError('[TT-NG LP] predict outputs missing pkey')
-    n_rows = lhs_pkey.shape[0]
+    n_rows = len(lhs_keys)
 
     if emit_predictions:
         target = _np(prediction.get('target'))
@@ -203,21 +184,10 @@ def _build_ttng_lp_chunk_output(
         if not bool((valid | missing).all()):
             raise RuntimeError(
                 '[TT-NG LP] prediction contains a non-canonical RHS node ID')
-        if missing.all():
-            class_values = pa.nulls(flat.size, type=rhs_pk_type)
-        else:
-            values = rhs_pk_arr[np.where(missing, 0, positions)]
-            if rhs_pk_mixed:
-                values = [
-                    None if value is None or pd.isna(value) else str(value)
-                    for value in values
-                ]
-            class_values = pa.array(values, type=rhs_pk_type, mask=missing,
-                                    from_pandas=True)
-        arrays: list[pa.Array] = [
-            pa.array(np.repeat(lhs_pkey, k)),
-            class_values,
-        ]
+        class_values = rhs_pk_arr.take(pa.array(positions, mask=missing))
+        repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
+            np.repeat(np.arange(n_rows, dtype=np.int64), k)))
+        arrays: list[pa.Array | pa.ChunkedArray] = [repeated_keys, class_values]
         names = [lhs_fkey_name, 'CLASS']
         if score is not None:
             arrays.append(pa.array(score.reshape(-1)))
@@ -247,21 +217,19 @@ def _build_ttng_lp_chunk_output(
             raise RuntimeError(
                 '[TT-NG LP] predict output missing requested LHS embeddings')
         matrix = torch.as_tensor(lhs_emb).detach().cpu().numpy()
-        if matrix.shape[0] != lhs_pkey.shape[0]:
+        if matrix.shape[0] != n_rows:
             raise RuntimeError(
                 f'[TT-NG LP] LHS embedding rows ({matrix.shape[0]}) '
-                f'do not match anchors ({lhs_pkey.shape[0]})')
-        string_ids = (embedding_ids_as_string
-                      or lhs_pkey.dtype.kind in {'O', 'S', 'U'})
-        embedding_arrays: list[pa.Array] = [
-            (_arrow_string_array(lhs_pkey)
-             if string_ids else pa.array(lhs_pkey)),
-            pa.array(np.full(lhs_pkey.shape[0], lhs_table)),
+                f'do not match anchors ({n_rows})')
+        embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
+            (lhs_keys if lhs_keys.type == rhs_pk_arr.type
+             else lhs_keys.cast(pa.string())),
+            pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
         if lhs_table == rhs_table:
             embedding_arrays.append(
-                pa.array(np.full(lhs_pkey.shape[0], lhs_fkey_name)))
+                pa.array(np.full(n_rows, lhs_fkey_name)))
             embedding_names.append('NAME')
         flat_embedding = pa.array(matrix.reshape(-1))
         offsets = pa.array(
@@ -275,7 +243,61 @@ def _build_ttng_lp_chunk_output(
             embedding_names.append('ANCHOR_TIMESTAMP')
         embedding = pa.Table.from_arrays(embedding_arrays,
                                          names=embedding_names)
-    return ArrowPredOutput(table, embedding)
+    return PredOutput(table, embedding)
+
+
+def _classification_prediction_table(
+    base: pa.Table,
+    prediction: dict[str, Any],
+    classes: pa.Array,
+    task_type: TaskType,
+    top_k: int,
+) -> pa.Table:
+    """Build scored class rows without materializing data frames.
+
+    Args:
+        base: Entity keys and metadata, one row per entity.
+        prediction: Model probabilities and predicted class indicators.
+        classes: Output labels indexed by the model's class indices.
+        task_type: Multiclass, multilabel classification, or multilabel ranking.
+        top_k: Maximum number of classes to emit per entity.
+
+    Returns:
+        Entity-major rows in descending score order within each entity.
+
+    Raises:
+        ValueError: If top_k is not positive or indicator shapes disagree.
+    """
+    prob = prediction['prob']
+    top_k = min(top_k, prob.shape[1])
+    if top_k <= 0:
+        raise ValueError(f"'top_k' must be greater than 0. Got top_k={top_k}.")
+    scores, indices = prob.topk(top_k, dim=1)
+    table = (
+        base
+        if top_k == 1
+        else base.take(pa.array(np.repeat(np.arange(base.num_rows), top_k)))
+    )
+    if task_type == TaskType.MULTICLASS_CLASSIFICATION:
+        predicted = np.tile(np.arange(top_k) == 0, base.num_rows)
+        table = table.append_column('PREDICTED', pa.array(predicted))
+    elif task_type == TaskType.MULTILABEL_CLASSIFICATION:
+        pred = prediction['pred']
+        if prob.shape != pred.shape:
+            raise ValueError(
+                f'prob and pred must have the same shape. Got {prob.shape} '
+                f'and {pred.shape}.'
+            )
+        predicted = torch.gather(pred.to(bool), 1, indices)
+        table = table.append_column(
+            'PREDICTED', pa.array(predicted.detach().cpu().numpy().reshape(-1))
+        )
+    table = table.append_column(
+        'CLASS', classes.take(pa.array(indices.detach().cpu().numpy().reshape(-1)))
+    )
+    return table.append_column(
+        'SCORE', pa.array(scores.detach().cpu().numpy().reshape(-1), from_pandas=True)
+    )
 
 
 def _build_mapper_bank_from_encoders(
@@ -424,14 +446,25 @@ def _set_global_index(frame: pd.DataFrame, entity_start: int,
         frame.index = frame.index + entity_start
 
 
-def _pkey_frame(pkey: Any, fkey_names: list[str]) -> pd.DataFrame:
-    pkey_arr = pkey if isinstance(pkey, np.ndarray) else np.asarray(pkey)
-    pkey_arr = (pkey_arr.reshape(1, -1)
-                if pkey_arr.ndim == 1 else pkey_arr.transpose())
-    return pd.DataFrame({
-        fkey_name: pkey_arr[i]
-        for i, fkey_name in enumerate(fkey_names)
-    })
+def _pkey_frame(
+    pkey: pa.Array | pa.ChunkedArray,
+    fkey_names: list[str],
+) -> pd.DataFrame:
+    """Build a formatting frame directly from an Arrow key column.
+
+    Args:
+        pkey: Primary keys in output row order.
+        fkey_names: Single output column name for these keys.
+
+    Returns:
+        Frame retaining the Arrow key type and exact nullable values.
+
+    Raises:
+        ValueError: If more or fewer than one key column is supplied.
+    """
+    if len(fkey_names) != 1:
+        raise ValueError("An Arrow key array requires one key column")
+    return pa.table({fkey_names[0]: pkey}).to_pandas(types_mapper=pd.ArrowDtype)
 
 
 def _binary_distribution_from_stats(
@@ -486,7 +519,7 @@ def _binary_distribution_from_stage_label_index(
     )
 
 
-def _has_train_table_weight_column(tm: "DiskgraphTaskManifest") -> bool:
+def _has_train_table_weight_column(tm: DiskgraphTaskManifest) -> bool:
     weight_column = (tm.train_table_columns or {}).get('weight_column')
     return bool(weight_column)
 
@@ -519,7 +552,7 @@ def _uses_rhs_lookup(module_kwargs: Any) -> bool:
 
 
 def _rhs_primary_key_index_map(
-    primary_keys: np.ndarray,
+    primary_keys: pa.Array | pa.ChunkedArray,
     node_ids: np.ndarray,
     expected_count: int,
 ) -> pd.DataFrame:
@@ -569,53 +602,50 @@ def _rhs_primary_key_catalog(
     rhs_node_type: str,
     expected_count: int,
     batch_size: int = 50_000,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Materialize one ordered catalog through bounded PK-only rowpack reads."""
-    primary_keys: np.ndarray | None = None
+) -> tuple[np.ndarray, pa.ChunkedArray]:
+    """Collect canonical keys as Arrow chunks through bounded PK-only reads."""
+    chunks: list[pa.Array] = []
     node_ids = np.empty(expected_count, dtype=np.int64)
     offset = 0
-    for raw_node_ids, raw_batch in iter_primary_key_batches(
-            index_path, rhs_node_type, stop=expected_count,
-            batch_size=batch_size):
+    for raw_node_ids, batch in iter_primary_key_batches(
+        index_path, rhs_node_type, stop=expected_count, batch_size=batch_size
+    ):
         batch_node_ids = np.asarray(raw_node_ids)
-        batch = np.asarray(raw_batch)
-        if batch.ndim != 1:
+        if batch.null_count:
+            raise RuntimeError('[TT-NG LP] RHS primary-key catalog contains nulls')
+        if not (
+            pa.types.is_integer(batch.type)
+            or pa.types.is_string(batch.type)
+            or pa.types.is_large_string(batch.type)
+            or pa.types.is_binary(batch.type)
+            or pa.types.is_large_binary(batch.type)
+            or pa.types.is_decimal(batch.type)
+        ):
             raise RuntimeError(
-                '[TT-NG LP] RHS primary-key reader returned a non-vector batch')
-        if batch.dtype.kind not in {'i', 'u', 'O', 'S', 'U'}:
-            raise RuntimeError('[TT-NG LP] unsupported RHS primary-key dtype: '
-                               f'{batch.dtype}')
-        if batch.dtype.kind == 'O':
-            inferred = pd.api.types.infer_dtype(batch, skipna=True)
-            if inferred not in {
-                    'integer', 'string', 'bytes', 'decimal', 'empty'
-            }:
-                raise RuntimeError(
-                    '[TT-NG LP] unsupported RHS primary-key object dtype: '
-                    f'{inferred}')
-        if bool(pd.isna(batch).any()):
-            raise RuntimeError(
-                '[TT-NG LP] RHS primary-key catalog contains nulls')
+                f'[TT-NG LP] unsupported RHS primary-key dtype: {batch.type}'
+            )
         if batch_node_ids.ndim != 1 or len(batch_node_ids) != len(batch):
             raise RuntimeError(
-                '[TT-NG LP] RHS primary-key reader returned misaligned IDs')
+                '[TT-NG LP] RHS primary-key reader returned misaligned IDs'
+            )
         if offset + len(batch) > expected_count:
             raise RuntimeError(
                 '[TT-NG LP] RHS primary-key reader returned more canonical '
-                f'rows than the DiskGraph node count ({expected_count})')
-        if primary_keys is None:
-            primary_keys = np.empty(expected_count, dtype=batch.dtype)
-        elif batch.dtype != primary_keys.dtype:
+                f'rows than the DiskGraph node count ({expected_count})'
+            )
+        if chunks and batch.type != chunks[0].type:
             raise RuntimeError(
                 '[TT-NG LP] RHS primary-key reader changed dtype between '
-                f'batches: {primary_keys.dtype} then {batch.dtype}')
-        node_ids[offset:offset + len(batch)] = batch_node_ids
-        primary_keys[offset:offset + len(batch)] = batch
+                f'batches: {chunks[0].type} then {batch.type}'
+            )
+        node_ids[offset : offset + len(batch)] = batch_node_ids
+        chunks.append(batch)
         offset += len(batch)
 
-    if primary_keys is None:
-        primary_keys = np.empty(0, dtype=np.int64)
-    return node_ids[:offset], primary_keys[:offset]
+    primary_keys = pa.chunked_array(
+        chunks, type=chunks[0].type if chunks else pa.int64()
+    )
+    return node_ids[:offset], primary_keys
 
 
 def _build_runtime_feature_store(
@@ -850,7 +880,7 @@ class DiskgraphNestedTrainer(Trainer):
         self,
         *,
         task_manifest: DiskgraphTaskManifest | None = None,
-    ) -> "DiskgraphNestedTrainer":
+    ) -> DiskgraphNestedTrainer:
         """Build the datamodule over the bundle, then the PL trainer + model.
 
         Idempotent: AutoTrainer appends a callback onto ``pl_trainer.callbacks``
@@ -1163,8 +1193,9 @@ class DiskgraphNestedTrainer(Trainer):
         (``_build_eval_frames`` builds the per-row frames from
         ``pl_model.outputs`` in chunks).
         """
-        from kumo_core.train.output import EvalOutput
         from kumoapi.train import TrainingStage
+
+        from kumo_core.train.output import EvalOutput
         assert stage in {
             TrainingStage.VAL, TrainingStage.TEST
         }, (f'[TT-NG] _eval received unexpected stage={stage!r}')
@@ -1372,13 +1403,16 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
-    ) -> Any:
+    ) -> PredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
         Serves the model over the ``predict`` stage via the wheel iterator and
-        writes to ``output_dir``. Mirrors the node-pred branch of
-        ``Trainer.predict_v2`` but sources metadata from the bundle / ``self.task``
-        and keys output on ``pkey`` (no ``arange``).
+        writes to ``output_dir``. Metadata comes from the task-dataset bundle;
+        prediction rows use the primary keys attached to each sampled batch.
+
+        Returns:
+            The final batch as Arrow prediction and optional embedding tables.
+            Complete streams are saved to output_dir.
         """
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
@@ -1389,25 +1423,20 @@ class DiskgraphNestedTrainer(Trainer):
         import math
 
         import torch
+        from pytorch_lightning.callbacks import BasePredictionWriter
+
         from kumo_core.callbacks import PredictionProgressLogger
         from kumo_core.prediction_counts import (
             count_predictions,
             count_recommendations,
             count_top_scores,
         )
-        from kumo_core.train.formatting import (
-            _get_col_names,
-            format_embeddings,
-            format_prediction,
-        )
+        from kumo_core.train.formatting import _get_col_names
+
         # yapf: enable
         from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
-        from kumo_core.train.output import (
-            PredOutput,
-            StreamingPredOutputWriter,
-        )
+        from kumo_core.train.output import StreamingPredOutputWriter
         from kumo_core.train.trainer import temporary_callbacks
-        from pytorch_lightning.callbacks import BasePredictionWriter
 
         DiskgraphNestedTrainer.set_runtime_worker_shard(
             self,
@@ -1453,132 +1482,237 @@ class DiskgraphNestedTrainer(Trainer):
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
-        def _build_output(prediction: dict[str, Any]) -> PredOutput:
-            # predict_step emits decoded ``pred`` + ``prob`` just like the
-            # legacy predict_v2 path.
-            pkey = prediction.get('pkey')
+        class_tasks = {
+            TaskType.MULTICLASS_CLASSIFICATION,
+            TaskType.MULTILABEL_CLASSIFICATION,
+            TaskType.MULTILABEL_RANKING,
+        }
+        classes = None
+        if emit_predictions and self.task.task_type in class_tasks:
+            mapping = self.target_encoder.tensor_mapper.mapping
+            values = mapping.to_numpy()
+            missing = np.asarray(mapping.isna())
+            if mapping.dtype == object:
+                classes = pa.array(
+                    (
+                        None if is_null else str(value)
+                        for value, is_null in zip(values, missing)
+                    ),
+                    type=pa.string(),
+                )
+            else:
+                classes = pa.array(values, mask=missing)
+        binary_classes = None
+        if emit_predictions and self.task.task_type == TaskType.BINARY_CLASSIFICATION:
+            binary_classes = pa.array(
+                self.target_encoder.tensor_mapper.mapping, from_pandas=True
+            )
+        job_timestamp = None
+        if job_start_time is not None:
+            job_time = (
+                datetime.fromisoformat(job_start_time)
+                if isinstance(job_start_time, str)
+                else job_start_time
+            )
+            job_offset = (
+                job_time.utcoffset()
+                if getattr(job_time, 'tzinfo', None) is not None
+                else None
+            )
+            job_type = pa.timestamp('ns', tz='UTC' if job_offset is not None else None)
+            job_array = (
+                pa.array([job_start_time]).cast(job_type)
+                if isinstance(job_start_time, str)
+                else pa.array([job_start_time], type=job_type)
+            )
+            # Arrow 16 cannot resolve fixed-offset zones in local_timestamp.
+            job_array = job_array.cast(pa.timestamp('ns'))
+            if job_offset is not None:
+                job_array = pc.add_checked(
+                    job_array, pa.scalar(job_offset, type=pa.duration('ns'))
+                )
+            job_timestamp = job_array[0]
+
+        def _build_output(
+            prediction: dict[str, Any],
+        ) -> PredOutput:
+            pkey: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
             time = prediction.get('time')
             if pkey is None:
                 raise RuntimeError('[TT-NG] predict output missing pkey')
-
             fkey_names = list(task.train_table.foreign_key_columns)
-            base_df = _pkey_frame(pkey, fkey_names)
-
+            if len(fkey_names) != 1:
+                raise ValueError('An Arrow key array requires one key column')
+            base = pa.table({fkey_names[0]: pkey})
             seed_node_type = self.datamodule._seed_node_type
-            time_col = (pred_time_col_name
-                        or self.datamodule.time_col_dict.get(seed_node_type)
-                        or 'TIMESTAMP')
+            time_col = (
+                pred_time_col_name
+                or self.datamodule.time_col_dict.get(seed_node_type)
+                or 'TIMESTAMP'
+            )
             if time is not None and not ignore_time_col:
-                # ``time`` is adapter-normalized canonical ns; read it directly
-                # (see ``_seed_time_to_datetime64_ns``).
-                base_df[time_col] = _seed_time_to_datetime64_ns(time)
-            if job_start_time is not None:
-                base_df['JOB_TIMESTAMP'] = pd.Timestamp(
-                    job_start_time).tz_localize(None)
+                base = base.append_column(
+                    time_col, pa.array(_seed_time_to_datetime64_ns(time))
+                )
+            if job_timestamp is not None:
+                base = base.append_column(
+                    'JOB_TIMESTAMP', pa.repeat(job_timestamp, len(pkey))
+                )
 
-            main_df = base_df.copy()
-            if self.task.task_type == TaskType.FORECASTING:
-                if ('ANCHOR_TIMESTAMP' in embedding_extra_fields
-                        and time_col in main_df):
-                    main_df['ANCHOR_TIMESTAMP'] = main_df[time_col]
-                main_df = main_df.drop(columns=[time_col], errors='ignore')
-            if not emit_predictions:
-                df = pd.DataFrame()
-            else:
+            forecast = self.task.task_type == TaskType.FORECASTING
+            embedding_base = base
+            if forecast and time_col in embedding_base.column_names:
+                if 'ANCHOR_TIMESTAMP' in embedding_extra_fields:
+                    embedding_base = embedding_base.append_column(
+                        'ANCHOR_TIMESTAMP', embedding_base.column(time_col)
+                    )
+                embedding_base = embedding_base.drop([time_col])
+
+            table = pa.table({})
+            horizon = None
+            if emit_predictions:
                 pred = prediction.get('pred')
                 prob = prediction.get('prob')
                 if pred is None:
                     raise RuntimeError('[TT-NG] predict output missing pred')
-                df = base_df
-
-            if (emit_predictions and self.task.task_type
-                    == TaskType.MULTICLASS_CLASSIFICATION):
-                if top_k is None:
-                    raise RuntimeError(
-                        '[TT-NG] multiclass prediction requires top_k')
-                df = create_multiclass_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    top_k=top_k,
-                )
-            elif (emit_predictions and self.task.task_type
-                  == TaskType.MULTILABEL_CLASSIFICATION):
-                df = create_multilabel_classification_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    pred=pred,
-                    target=None,
-                    top_k=top_k or self.target_encoder.num_categories,
-                )
-            elif (emit_predictions
-                  and self.task.task_type == TaskType.MULTILABEL_RANKING):
-                df = create_multilabel_ranking_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=prob,
-                    target=None,
-                    top_k=top_k or self.target_encoder.num_categories,
-                )
-            elif emit_predictions:
-                quantiles = quantile_names = None
-                if isinstance(self.pl_model.loss, DistributionLoss):
-                    pred = self.pl_model.loss.to_prediction(pred)
-                    quantiles = prob
-                    quantile_names = [
-                        str(n)
-                        for n in self.pl_model.loss.distribution.quantiles
-                    ]
-                elif isinstance(self.pl_model.loss, MultiQuantileLoss):
-                    quantiles = prob
-                    quantile_names = [
-                        str(n) for n in self.pl_model.loss.quantiles
-                    ]
-
-                out_timestamps = None
-                if self.task.task_type == TaskType.FORECASTING:
-                    out_timestamps = _forecasting_out_timestamps(
-                        self.pl_model, time)
-
-                df = format_prediction(
-                    df=df,
-                    target_col_name='TARGET',
-                    target_encoder=self.target_encoder,
-                    task_type=self.task.task_type,
-                    pred=pred,
-                    prob=prob,
-                    quantiles=quantiles,
-                    quantile_names=quantile_names,
-                    top_k=top_k,
-                    time_col_name=time_col,
-                    out_timestamps=out_timestamps,
-                    array_targets=allow_array_targets(),
-                )
-                if (not binary_labels and self.task.task_type
-                        == TaskType.BINARY_CLASSIFICATION):
-                    df['TARGET_PRED'] = pd.Series(pd.NA, index=df.index,
-                                                  dtype='boolean')
+                if self.task.task_type in class_tasks:
+                    if (
+                        self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION
+                        and top_k is None
+                    ):
+                        raise RuntimeError(
+                            '[TT-NG] multiclass prediction requires top_k'
+                        )
+                    assert classes is not None
+                    table = _classification_prediction_table(
+                        base,
+                        prediction,
+                        classes,
+                        self.task.task_type,
+                        top_k if top_k is not None else len(classes),
+                    )
+                else:
+                    quantiles = quantile_names = None
+                    if isinstance(self.pl_model.loss, DistributionLoss):
+                        pred = self.pl_model.loss.to_prediction(pred)
+                        quantiles = prob
+                        quantile_names = [
+                            str(n) for n in self.pl_model.loss.distribution.quantiles
+                        ]
+                    elif isinstance(self.pl_model.loss, MultiQuantileLoss):
+                        quantiles = prob
+                        quantile_names = [str(n) for n in self.pl_model.loss.quantiles]
+                    decoded = (
+                        pred
+                        if pred.dtype == torch.bool
+                        else self.target_encoder.decode_tensor(pred)
+                    )
+                    values = decoded.detach().cpu().numpy().reshape(-1)
+                    table = base
+                    if forecast:
+                        if time_col == 'ANCHOR_TIMESTAMP':
+                            raise ValueError(
+                                'Forecast time column ANCHOR_TIMESTAMP conflicts '
+                                'with anchor metadata. Rename the time column '
+                                'before forecasting.'
+                            )
+                        steps = decoded.shape[1] if decoded.ndim > 1 else 1
+                        if prediction_counts is not None:
+                            horizon = np.tile(np.arange(steps), len(pkey))
+                        if steps != 1:
+                            indices: np.ndarray = np.repeat(np.arange(len(pkey)), steps)
+                            table = base.take(pa.array(indices))
+                    if (
+                        not binary_labels
+                        and self.task.task_type == TaskType.BINARY_CLASSIFICATION
+                    ):
+                        target_values = pa.nulls(len(values), type=pa.bool_())
+                    elif (
+                        self.task.task_type == TaskType.BINARY_CLASSIFICATION
+                        and pred.dtype != torch.bool
+                    ):
+                        assert binary_classes is not None
+                        target_values = binary_classes.take(
+                            pa.array(values, mask=values < 0)
+                        )
+                    else:
+                        target_values = pa.array(values, from_pandas=True)
+                    table = table.append_column('TARGET_PRED', target_values)
+                    if quantiles is not None and quantile_names is not None:
+                        decoded_quantiles = (
+                            self.target_encoder.decode_tensor(quantiles)
+                            .sort(dim=-1)
+                            .values
+                        )
+                        for index, name in enumerate(quantile_names):
+                            values = decoded_quantiles[:, :, index]
+                            values = values.detach().cpu().numpy().reshape(-1)
+                            if forecast and steps > 1:
+                                values = values.astype(np.float64, copy=False)
+                            table = table.append_column(
+                                'q_' + name, pa.array(values, from_pandas=True)
+                            )
+                    if forecast:
+                        table = table.append_column(
+                            'ANCHOR_TIMESTAMP', table.column(time_col)
+                        )
+                        timestamps = _seed_time_to_datetime64_ns(
+                            _forecasting_out_timestamps(self.pl_model, time)
+                        )
+                        table = table.set_column(
+                            table.schema.get_field_index(time_col),
+                            time_col,
+                            pa.array(timestamps),
+                        )
+                    elif self.task.task_type == TaskType.BINARY_CLASSIFICATION:
+                        assert prob is not None
+                        probabilities = prob.detach().cpu().numpy()
+                        for index, name in enumerate(('False_PROB', 'True_PROB')):
+                            table = table.append_column(
+                                name,
+                                pa.array(probabilities[:, index], from_pandas=True),
+                            )
 
             embedding = None
-            if return_embeddings:
-                embedding_arr = prediction.get('embedding')
-                if embedding_arr is None:
+            if emit_embeddings:
+                matrix = prediction.get('embedding')
+                if matrix is None:
                     raise RuntimeError(
-                        '[TT-NG] predict output missing requested embeddings')
-                if isinstance(embedding_arr, torch.Tensor):
-                    embedding_arr = embedding_arr.detach().cpu().numpy()
-                embedding = format_embeddings(embedding_arr, main_df)
-            return PredOutput(df, embedding)
+                        '[TT-NG] predict output missing requested embeddings'
+                    )
+                if isinstance(matrix, torch.Tensor):
+                    matrix = matrix.detach().cpu().numpy()
+                matrix = np.asarray(matrix)
+                offsets = pa.array(
+                    np.arange(matrix.shape[0] + 1, dtype=np.int32) * matrix.shape[1]
+                )
+                embedding = embedding_base.append_column(
+                    'EMBEDDING',
+                    pa.ListArray.from_arrays(
+                        offsets, pa.array(matrix.reshape(-1), from_pandas=True)
+                    ),
+                )
+            if prediction_counts is not None and emit_predictions:
+                _count(prediction_counts, prediction, table, horizon)
+            return PredOutput(table, embedding)
 
         numerical = self.task.task_type.has_numerical_target
-        count_columns = ([] if prediction_counts is None or numerical else
-                         _get_col_names(
-                             self.target_encoder.tensor_mapper.mapping,
-                             self.task.task_type, is_wide_format=True))
+        count_columns = (
+            []
+            if prediction_counts is None or numerical
+            else _get_col_names(
+                self.target_encoder.tensor_mapper.mapping,
+                self.task.task_type,
+                is_wide_format=True,
+            )
+        )
 
-        def _count(counts: Counts, prediction: dict[str, Any],
-                   df: pd.DataFrame) -> None:
+        def _count(
+            counts: Counts,
+            prediction: dict[str, Any],
+            table: pa.Table,
+            horizon: np.ndarray | None,
+        ) -> None:
             if self.task.task_type == TaskType.MULTILABEL_RANKING:
                 prob = prediction['prob']
                 k = min(top_k or prob.shape[1], prob.shape[1])
@@ -1586,15 +1720,22 @@ class DiskgraphNestedTrainer(Trainer):
                 count_recommendations(counts, top.indices, prob.shape[1])
                 count_top_scores(counts, top.values[:, 0].cpu().numpy())
                 return
-            forecast = self.task.task_type == TaskType.FORECASTING
+            target_pred = None
+            if numerical:
+                target_pred = (
+                    table.column('TARGET_PRED')
+                    .to_numpy()
+                    .astype(np.float64, copy=False)
+                )
             count_predictions(
-                counts, self.task.task_type,
-                prob=prediction.get('prob'), pred=prediction.get('pred'),
-                target_pred=(df['TARGET_PRED'].to_numpy(
-                    dtype=np.float64, na_value=np.nan) if numerical else None),
+                counts,
+                self.task.task_type,
+                prob=prediction.get('prob'),
+                pred=prediction.get('pred'),
+                target_pred=target_pred,
                 columns=count_columns,
-                horizon=(df.groupby(level=0, sort=False).cumcount().to_numpy()
-                         if forecast else None))
+                horizon=horizon,
+            )
 
         datamodule = self.datamodule
 
@@ -1646,8 +1787,6 @@ class DiskgraphNestedTrainer(Trainer):
                     self.partition_idx = partition_idx
                     self.saved_output_count += 1
                 out = _build_output(prediction)
-                if prediction_counts is not None and emit_predictions:
-                    _count(prediction_counts, prediction, out.df)
                 assert self.stream is not None
                 self.stream.write(out)
                 self.last_output = out
@@ -1763,7 +1902,7 @@ class DiskgraphNestedTrainer(Trainer):
         | None = None,
         task_manifest: DiskgraphTaskManifest | None = None,
         prediction_counts: Counts | None = None,
-    ) -> Any:
+    ) -> PredOutput:
         """TT-NG batch prediction for link prediction (all 4 model families).
 
         Ranks RHS candidates per anchor (``predict_step`` -> ``pkey`` / ``target``
@@ -1772,23 +1911,27 @@ class DiskgraphNestedTrainer(Trainer):
         legacy LP table (LHS fkey / ``CLASS`` / ``SCORE``, one row per anchor,k)
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
-        RHS catalog for two-tower/shallow-RHS).
+        RHS catalog for two-tower/shallow-RHS). Both entity tables export
+        embedding IDs in their original Arrow type when both sides match,
+        or as strings when the types differ. Prediction keys retain their types.
+
+        Returns:
+            The final prediction batch and its optional LHS embeddings as Arrow.
+            Complete prediction and embedding streams are saved to output_dir.
         """
         import math
 
         import numpy as np
         import torch
+        from pytorch_lightning.callbacks import BasePredictionWriter
+
         from kumo_core.callbacks import PredictionProgressLogger
         from kumo_core.prediction_counts import (
             count_recommendations,
             count_top_scores,
         )
-        from kumo_core.train.output import (
-            PredOutput,
-            StreamingPredOutputWriter,
-        )
+        from kumo_core.train.output import StreamingPredOutputWriter
         from kumo_core.train.trainer import temporary_callbacks
-        from pytorch_lightning.callbacks import BasePredictionWriter
 
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
@@ -1837,7 +1980,7 @@ class DiskgraphNestedTrainer(Trainer):
             return x.cpu().numpy() if isinstance(x, torch.Tensor) \
                 else np.asarray(x)
 
-        def _rhs_pkeys() -> tuple[np.ndarray, np.ndarray]:
+        def _rhs_pkeys() -> tuple[np.ndarray, pa.Array | pa.ChunkedArray]:
             # Canonical RHS node-id -> raw PK, materialized once per process.
             rhs_name = self.datamodule.task_manifest.target_node_type
             catalog = getattr(self, '_rhs_primary_key_catalog', None)
@@ -1875,18 +2018,7 @@ class DiskgraphNestedTrainer(Trainer):
             # current raw-key map so the module's post-load hook can reorder
             # old learned rows and mean-initialize genuinely new entities.
             self.pl_model.set_rhs_index_map(rhs_index_map)
-        # Infer once without retaining another copy of the full RHS catalog.
-        rhs_pk_mixed = (emit_predictions and rhs_pk_arr.dtype.kind == 'O'
-                        and pd.api.types.infer_dtype(
-                            rhs_pk_arr, skipna=True).startswith('mixed'))
-        if not emit_predictions:
-            rhs_pk_type = pa.null()
-        elif rhs_pk_mixed:
-            rhs_pk_type = pa.string()
-        elif rhs_pk_arr.dtype.kind == 'O':
-            rhs_pk_type = pa.infer_type(rhs_pk_arr, from_pandas=True)
-        else:
-            rhs_pk_type = pa.from_numpy_dtype(rhs_pk_arr.dtype)
+        rhs_pk_type = rhs_pk_arr.type
         class_metadata = None
         if pa.types.is_integer(rhs_pk_type):
             class_dtype = (pd.UInt64Dtype()
@@ -1895,7 +2027,6 @@ class DiskgraphNestedTrainer(Trainer):
             class_metadata = pa.Table.from_pandas(
                 pd.DataFrame({'CLASS': pd.Series(dtype=class_dtype)}),
                 preserve_index=False).schema.metadata
-        embedding_ids_as_string = rhs_pk_arr.dtype.kind in {'O', 'S', 'U'}
         fkey_columns = list(task.train_table.foreign_key_columns)
         lhs_fkey_name = fkey_columns[0] if fkey_columns else 'ENTITY'
         seed_node_type = self.datamodule._seed_node_type
@@ -1905,14 +2036,12 @@ class DiskgraphNestedTrainer(Trainer):
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
-        def _build_chunk_output(prediction: dict[str, Any]) -> ArrowPredOutput:
+        def _build_chunk_output(prediction: dict[str, Any]) -> PredOutput:
             lhs_table, rhs_table = self.pl_model.entity_table_names
             return _build_ttng_lp_chunk_output(
                 prediction,
                 rhs_node_ids=catalog_node_ids,
                 rhs_pk_arr=rhs_pk_arr,
-                rhs_pk_type=rhs_pk_type,
-                rhs_pk_mixed=rhs_pk_mixed,
                 lhs_fkey_name=lhs_fkey_name,
                 time_col=time_col,
                 ignore_time_col=ignore_time_col,
@@ -1922,7 +2051,6 @@ class DiskgraphNestedTrainer(Trainer):
                 lhs_table=lhs_table,
                 rhs_table=rhs_table,
                 embedding_extra_fields=embedding_extra_fields,
-                embedding_ids_as_string=embedding_ids_as_string,
                 class_metadata=class_metadata,
             )
 
@@ -1940,6 +2068,7 @@ class DiskgraphNestedTrainer(Trainer):
             output_partition_id: int,
             rhs_emb: torch.Tensor,
             rhs_node_ids: np.ndarray,
+            embedding_id_type: pa.DataType,
         ) -> Iterator[pa.Table]:
             rhs_count = rhs_emb.shape[0]
             if rhs_node_ids.shape != (rhs_count, ):
@@ -1968,11 +2097,12 @@ class DiskgraphNestedTrainer(Trainer):
                 if not bool(valid.all()):
                     raise RuntimeError(
                         '[TT-NG LP] filtered RHS node IDs are not canonical')
-                raw_pkeys = rhs_pk_arr[positions]
                 count = frame_end - frame_start
-                arrays: list[pa.Array] = [
-                    (_arrow_string_array(raw_pkeys)
-                     if embedding_ids_as_string else pa.array(raw_pkeys)),
+                rhs_keys = rhs_pk_arr.take(pa.array(positions))
+                if rhs_keys.type != embedding_id_type:
+                    rhs_keys = rhs_keys.cast(embedding_id_type)
+                arrays: list[pa.Array | pa.ChunkedArray] = [
+                    rhs_keys,
                     pa.array(np.full(count, rhs_table)),
                 ]
                 names = ['ID', 'TYPE']
@@ -2000,7 +2130,7 @@ class DiskgraphNestedTrainer(Trainer):
                 self.flush_every_batches = flush_every_batches
                 self.batch_count = 0
                 self.saved_output_count = 0
-                self.last_output: PredOutput | ArrowPredOutput | None = None
+                self.last_output: PredOutput | None = None
                 self.rhs_emb: torch.Tensor | None = None
                 self.rhs_node_ids: np.ndarray | None = None
                 self.stream: StreamingPredOutputWriter | None = None
@@ -2022,8 +2152,13 @@ class DiskgraphNestedTrainer(Trainer):
                 if emit_embeddings and self.rhs_emb is not None:
                     assert self.rhs_node_ids is not None
                     part_id = self.partition_ids[self.partition_idx]
+                    assert self.last_output is not None
+                    assert self.last_output.embedding is not None
+                    embedding_id_type = (
+                        self.last_output.embedding.schema.field('ID').type)
                     for table in _rhs_embedding_tables(part_id, self.rhs_emb,
-                                                       self.rhs_node_ids):
+                                                       self.rhs_node_ids,
+                                                       embedding_id_type):
                         self.stream.write_embedding(table)
                 self.stream.close()
                 if artifact_stats_collector is not None:
@@ -2139,8 +2274,6 @@ class DiskgraphNestedTrainer(Trainer):
         logger.info('[TT-NG LP] saved batch prediction output to %s',
                     output_dir)
         assert writer.last_output is not None
-        if isinstance(writer.last_output, ArrowPredOutput):
-            return writer.last_output.to_pandas()
         return writer.last_output
 
     def _validate_mask(self, stage: Any) -> bool:
@@ -2328,7 +2461,7 @@ class DiskgraphNestedTrainer(Trainer):
         diskgraph_task_dataset_bundle_dir: str,
         encoders: Any = None,
         **kwargs: Any,
-    ) -> "DiskgraphNestedTrainer":
+    ) -> DiskgraphNestedTrainer:
         """Load a trainer from a saved AutoML version directory.
 
         Load the saved configuration through ``Trainer``, then rebind the

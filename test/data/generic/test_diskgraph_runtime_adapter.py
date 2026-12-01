@@ -1569,11 +1569,11 @@ def test_attach_pkeys_backfills_empty_unreached_blocks_with_empty_pkey(
     _attach_pkeys_and_times(hetero, raw_feature_tables, pk_col_dict, {})
 
     # Reached table gets real pkeys from the record batch.
-    assert list(hetero["trans"].pkey) == ["a", "b"]
+    assert hetero["trans"].pkey.to_pylist() == ["a", "b"]
     # Unreached (empty) table gets an EMPTY pkey array, not fabricated ids.
     assert "pkey" in hetero["loan"]
     assert len(hetero["loan"].pkey) == 0
-    assert hetero["loan"].pkey.dtype == object
+    assert pa.types.is_null(hetero["loan"].pkey.type)
     # A table with no pkey column in ``pk_col_dict`` is left alone.
     assert "pkey" not in hetero["train_table"]
 
@@ -1849,7 +1849,7 @@ def test_projection_including_time_and_pkey_preserves_them() -> None:
             dtype=torch.long,
         ),
     )
-    assert block.pkey.tolist() == [9001, 9002, 9003, 9004]
+    assert block.pkey.to_pylist() == [9001, 9002, 9003, 9004]
 
 
 def test_every_non_empty_namespace_keeps_time_after_projection() -> None:
@@ -1910,7 +1910,7 @@ def test_projected_batch_equals_select_all(attach_pkeys: bool) -> None:
 
         assert hasattr(lhs, "pkey") == hasattr(rhs, "pkey"), namespace
         if hasattr(lhs, "pkey"):
-            assert lhs.pkey.tolist() == rhs.pkey.tolist(), namespace
+            assert lhs.pkey.equals(rhs.pkey), namespace
 
         assert ("n_id" in lhs) == ("n_id" in rhs), namespace
         if "n_id" in lhs:
