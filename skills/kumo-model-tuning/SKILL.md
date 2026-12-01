@@ -24,5 +24,6 @@ and curves. Compare validation evidence under the same protocol; hold test resul
 evaluation. Explain hypotheses and tradeoffs without promising improvement. This skill does
 not supply custom executable metrics, autonomous target selection or deployment.
 
-The Model Plan Guide link and when it may be fetched are at the end of
-[plan configuration](references/plans.md).
+Link the Model Plan Guide when the user asks where model plans are documented (end of
+[plan configuration](references/plans.md)). When it may be fetched is set in
+[`kumoai-reference/SKILL.md`](../kumoai-reference/SKILL.md) (*User documentation*).

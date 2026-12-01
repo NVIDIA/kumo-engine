@@ -37,12 +37,15 @@ shipped package are the only source.
 (<https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview>) and, for model
 plans, the Model Plan Guide
 (<https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>) are the
-documentation to give users; link them when the user asks for documentation. You may fetch
-these two pages, and nothing else under docs.nvidia.com or any other Kumo documentation, to answer
-a user's conceptual question (what a field does, how settings trade off). Never fetch them or use
-their content while generating code, building or editing a plan, or choosing SDK names,
-signatures or values. When you answer from the guide, say so; where it disagrees with these files
-or the shipped package, say that too and follow the package.
+documentation to give users; link them when the user asks for documentation. Answer a user's
+conceptual question (what a field does, how settings trade off) from these files first. Fetching
+is the fallback, not the first step: only when these files do not answer it may you fetch one of
+these two pages, and nothing else under docs.nvidia.com or any other Kumo documentation. Never
+fetch them while generating code, building or editing a plan, or choosing SDK names, signatures
+or values. After a fetch, take every field name and value you later use from these files or the
+shipped package and name that file as the source, not the guide. When you answer from the guide,
+say so; where it disagrees with these files or the shipped package, say that too and follow the
+package.
 
 Every claim that is grounded carries:
 
