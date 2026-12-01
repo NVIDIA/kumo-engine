@@ -102,6 +102,7 @@ from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
 
 if TYPE_CHECKING:
+    from kumo.engine.cluster import ComputeCluster
     from kumo.engine.trainer.output_config import SnapshotOutputConfig
 
 logger = logging.getLogger(__name__)
@@ -634,7 +635,9 @@ class GraphSnapshot:
             OSError: If export fails.
         """
         if self._artifact is not None:
-            return self.materialize_local().export(output_config)
+            from kumo.engine.config import get_compute_cluster
+
+            return get_compute_cluster()._export(self, output_config)
         from kumo.engine._snapshot_io import export
 
         return export(self, output_config.connector, output_config.path)
@@ -972,17 +975,47 @@ class Graph:
         and a window shorter than one tick is a configuration error. Each
         clock is cached as a separate snapshot.
 
+        A configured ComputeCluster performs this work on remote workers and
+        returns a GraphSnapshot after all selected replicas are ready.
+
         Args:
             mlops: also export the snapshot under this `kumo.MLOps` root.
             record_sources: if False, record sources without locations or
                 SQL text.
             callbacks: called with each progress `Event`.
         """
+        from kumo.engine.config import _get_compute_cluster
+
+        cluster = _get_compute_cluster()
+        if cluster is not None:
+            return self._snapshot_on_cluster(
+                cluster, (timestamp_precision, record_sources), mlops, callbacks)
+        return self._snapshot_local(timestamp_precision, record_sources,
+                                    mlops, callbacks)
+
+    def _snapshot_on_cluster(
+        self, cluster: 'ComputeCluster',
+        options: tuple[TimestampPrecision, bool],
+        mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+    ) -> GraphSnapshot:
+        from kumo.engine._mlops import resolve
+
+        settings = resolve(mlops)
+        if settings is not None:
+            cluster.require_matching_store(settings.root)
+        if callbacks:
+            raise ValueError("Remote snapshot callbacks are not supported")
+        timestamp_precision, record_sources = options
+        return cluster.snapshot(self, timestamp_precision=timestamp_precision,
+                                record_sources=record_sources)
+
+    def _snapshot_local(
+        self, timestamp_precision: TimestampPrecision, record_sources: bool,
+        mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+    ) -> GraphSnapshot:
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)
-
-
 
     def _snapshot_in_root(
             self, timestamp_precision: TimestampPrecision, record_sources: bool,

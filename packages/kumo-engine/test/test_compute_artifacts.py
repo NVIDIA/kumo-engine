@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pyarrow as pa
 import pytest
+from kumo_core.distributed import ComputeWorker
 from pyarrow import parquet
 
 import kumo.engine as kumo
@@ -54,6 +55,19 @@ def _worker(root: Path, monkeypatch: pytest.MonkeyPatch) -> _ArtifactWorker:
     return _ArtifactWorker(str(root))
 
 
+def test_mlops_and_cluster_share_one_storage_object(tmp_path: Path) -> None:
+    """Existing MLOps normalization also supplies cluster storage unchanged."""
+    store = kumo.ArtifactStore(str(tmp_path))
+    settings = kumo.MLOps(store)
+    cluster = kumo.ComputeCluster(
+        kumo.ComputeClusterConfig(), artifact_root=settings.root
+    )
+
+    assert settings.root is store and cluster.store is store
+    assert store.uri("snapshots") == f"{tmp_path}/snapshots"
+    assert not cluster.workers
+
+
 def test_source_versions_are_stable_only_within_their_evidence() -> None:
     """Known versions reuse builds; unknown versions invalidate each new staging."""
     from kumo_core.sources.identity import SourceVersion
@@ -68,6 +82,13 @@ def test_source_versions_are_stable_only_within_their_evidence() -> None:
     assert unknown.data_version("seconds") != _SnapshotSources(
         {"users": "v1"}, {}, {}
     ).data_version("seconds")
+
+
+def test_cluster_lifecycle_is_not_a_context_manager(tmp_path: Path) -> None:
+    """Singleton configuration owns cluster lifecycle explicitly."""
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path))
+    assert not hasattr(cluster, "__enter__")
+    assert not hasattr(cluster, "__exit__")
 
 
 def test_source_privacy_is_preserved_across_publication_reuse(
@@ -311,6 +332,58 @@ def test_reference_roundtrip_and_independent_physical_caches(
     assert restarted._tables[_artifact_key(table)].id == table.id
 
 
+def test_partial_replication_retains_durable_publication_and_can_retry(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A receiver failure does not invalidate committed rows or healthy copies."""
+    ray = pytest.importorskip("ray")
+    from ray.exceptions import RayError
+
+    store = kumo.ArtifactStore(str(tmp_path / "shared"))
+    producer = _worker(tmp_path / "producer", monkeypatch)
+    snapshot = producer.snapshot(store, artifact_graph, ("seconds", True))
+    table = producer.generate_training_table(
+        store, snapshot, "PREDICT users.target FOR EACH users.id", None
+    )
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), store)
+    actors = [Mock(), Mock()]
+    cluster._runtime._workers = [
+        ComputeWorker(str(index), str(tmp_path), 1, actor)
+        for index, actor in enumerate(actors)
+    ]
+    cluster._runtime._active = True
+    table_handle = kumo.TrainingTable._from_artifact(table, store)
+    healthy = kumo.ArtifactReplica("0", table_handle)
+    get = Mock(
+        side_effect=[
+            healthy,
+            RayError("unavailable"),
+            healthy,
+            kumo.ArtifactReplica("1", table),
+        ]
+    )
+    monkeypatch.setattr(ray, "get", get)
+
+    with pytest.raises(kumo.ArtifactReplicationError) as failed:
+        cluster.replicate(table_handle)
+
+    assert failed.value.artifact == table_handle
+    assert failed.value.failed_nodes == ("1",)
+    assert (
+        find_reference(
+            store,
+            "training_table",
+            table.id,
+            TrainingTableArtifact,
+        )
+        == table
+    )
+    assert len(cluster.replicate(table_handle)) == 2
+    assert cluster._runtime._active
+
+
 def test_corrupt_rows_are_rejected_before_native_normalization(
     tmp_path: Path,
     artifact_graph: kumo.Graph,
@@ -366,6 +439,126 @@ def test_request_error_does_not_invalidate_worker(
         store, snapshot, "PREDICT users.target FOR EACH users.id", None
     )
     assert worker.ensure(store, artifact).artifact == artifact
+
+
+def test_real_ray_artifact_replication(
+    tmp_path: Path,
+    artifact_graph: kumo.Graph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Separate processes produce once, replicate, and recover without driver paths."""
+    import tempfile
+    from unittest.mock import patch
+
+    from kumo_core.io.artifact import ArtifactFile
+
+    class _WarmOnlyWorker(_ArtifactWorker):
+        def __init__(self, root: str) -> None:
+            super().__init__(root)
+            self._warm_completions = 0
+
+        def complete(
+            self, publication: str, files: tuple[ArtifactFile, ...], completion: object
+        ) -> kumo.ArtifactReplica:
+            """Reject a second bulk download when installing prefetched files."""
+            with (
+                patch(
+                    "kumo.engine._snapshot_io._download",
+                    side_effect=AssertionError("Snapshot was downloaded twice"),
+                ),
+                patch(
+                    "kumo.engine._artifact_io.download_file",
+                    side_effect=AssertionError("Training rows were downloaded twice"),
+                ),
+            ):
+                result = super().complete(publication, files, completion)
+            self._warm_completions += 1
+            return result
+
+        def warm_completions(self) -> int:
+            """Return the number of successful warm-cache installations."""
+            return self._warm_completions
+
+    ray = pytest.importorskip("ray")
+    if ray.is_initialized():
+        pytest.skip("This test owns its Ray runtime")
+    monkeypatch.setenv("RAY_USAGE_STATS_ENABLED", "0")
+    ray.init(
+        address="local",
+        num_cpus=2,
+        include_dashboard=False,
+        object_store_memory=80 << 20,
+        _node_ip_address="127.0.0.1",
+        _temp_dir=tempfile.mkdtemp(prefix="kumo-artifacts-"),
+    )
+    cluster = kumo.ComputeCluster(kumo.ComputeClusterConfig(), str(tmp_path / "shared"))
+    actor_type = ray.remote(num_cpus=1)(_WarmOnlyWorker)
+    actors = [
+        actor_type.remote(str(tmp_path / f"worker-{index}")) for index in range(2)
+    ]
+    cluster._runtime._workers = [
+        ComputeWorker(str(index), str(tmp_path), 1, actor)
+        for index, actor in enumerate(actors)
+    ]
+    cluster._runtime._active = True
+    monkeypatch.setattr("kumo.engine.config._cluster", cluster)
+    try:
+        snapshot = artifact_graph.snapshot()
+        query = kumo.PredictiveQuery(
+            artifact_graph, "PREDICT users.target FOR EACH users.id"
+        )
+        table = query.generate_training_table(snapshot)
+        assert type(snapshot) is kumo.GraphSnapshot
+        assert type(table) is kumo.TrainingTable
+        assert snapshot.graph_config == artifact_graph._graph_config
+        assert snapshot.manifest is not None
+        assert table.manifest is not None and table.tt_id
+        assert table.generation_plan is not None and table.required_stages
+        assert query.suggest_model_plan(snapshot) is not None
+        snapshot_query = kumo.PredictiveQuery._from_snapshot(snapshot, query.query)
+        assert snapshot_query.suggest_model_plan(snapshot) is not None
+        with pytest.raises(RuntimeError, match="materialize_local"):
+            _ = snapshot.index_path
+        with pytest.raises(RuntimeError, match="materialize_local"):
+            _ = table.staging_dir
+        output = kumo.FileConnector(root_dir=str(tmp_path / "exports"))
+        snapshot_location = snapshot.export(kumo.SnapshotOutputConfig(output, "graph"))
+        table_location = table.export(kumo.TrainingTableOutputConfig(output, "rows"))
+        assert snapshot_location and table_location
+        assert list((tmp_path / "exports" / "rows").glob("*.parquet"))
+        assert ray.get(actors[1].warm_completions.remote()) == 2
+        assert len(cluster.replicate(table)) == 2
+        assert (
+            cluster.generate_training_table(
+                snapshot, "PREDICT users.target FOR EACH users.id"
+            )
+            == table
+        )
+        cluster.close()
+        assert ray.is_initialized()
+        replacement = actor_type.remote(str(tmp_path / "worker-1"))
+        cluster._runtime._workers = [
+            ComputeWorker("replacement", str(tmp_path), 1, replacement)
+        ]
+        cluster._runtime._active = True
+        assert cluster.replicate(table)[0].artifact == table
+        cluster.close()
+        monkeypatch.setattr("kumo.engine.config._cluster", None)
+        with scoped_scratch_dir(tmp_path / "driver"):
+            local_snapshot = snapshot.materialize_local()
+            local_table = table.materialize_local()
+        assert type(local_snapshot) is kumo.GraphSnapshot
+        assert type(local_table) is kumo.TrainingTable
+        assert local_snapshot.id == snapshot.id
+        assert local_table.id == table.id
+        assert local_table.manifest == table.manifest
+        assert local_snapshot.index_path.is_relative_to(tmp_path / "driver")
+        assert local_table.staging_dir.is_relative_to(tmp_path / "driver")
+        assert local_snapshot.index_path.is_dir()
+        assert local_table.train_table_path.is_dir()
+    finally:
+        cluster.close()
+        ray.shutdown()
 
 
 def test_artifact_worker_composes_receiver(
@@ -432,7 +625,10 @@ def test_matching_mlops_does_not_duplicate_cluster_publication(
     assert len(list((tmp_path / "shared/snapshots").rglob("kumo_snapshot.json"))) == 1
     assert len(list((tmp_path / "shared/training_tables").rglob("_SUCCESS"))) == 1
 
-@pytest.mark.parametrize("root", [(object(), "path"), ("connector", "path"), (object(), 1), (object(),)])
+
+@pytest.mark.parametrize(
+    "root", [(object(), "path"), ("connector", "path"), (object(), 1), (object(),)]
+)
 def test_storage_rejects_invalid_root_pairs(root: object) -> None:
     """MLOps and the store reject malformed connector/path pairs consistently."""
     from typing import cast
@@ -442,6 +638,7 @@ def test_storage_rejects_invalid_root_pairs(root: object) -> None:
     for factory in (kumo.ArtifactStore, kumo.MLOps):
         with pytest.raises((TypeError, ValueError), match="artifact_root"):
             factory(cast(ArtifactRootLike, root))
+
 
 def test_worker_binds_rows_only_mlops_publication_without_regeneration(
     tmp_path: Path, artifact_graph: kumo.Graph, monkeypatch: pytest.MonkeyPatch
@@ -470,6 +667,7 @@ def test_worker_binds_rows_only_mlops_publication_without_regeneration(
     bound = producer.generate_training_table(store, snapshot, query_text, None)
     assert bound.id == table.id and bound.snapshot == snapshot
     assert len(list((tmp_path / "shared/training_tables").rglob("_SUCCESS"))) == 1
+
 
 def test_worker_does_not_reuse_a_replaced_physical_build_at_the_same_path(
     tmp_path: Path, artifact_graph: kumo.Graph, monkeypatch: pytest.MonkeyPatch

@@ -288,7 +288,16 @@ class PredictiveQuery:
         """
         self._require_matching_snapshot(snapshot)
         if snapshot._artifact is not None:
-            snapshot = snapshot.materialize_local()
+            from kumo.engine._mlops import resolve
+            from kumo.engine.config import _get_compute_cluster
+
+            cluster = _get_compute_cluster()
+            if cluster is None:
+                raise RuntimeError("Configure a ComputeCluster to use remote snapshots")
+            settings = resolve(mlops)
+            if settings is not None:
+                cluster.require_matching_store(settings.root)
+            return cluster.generate_training_table(snapshot, self.query, plan)
         options = self._generation_options(plan)
 
         started = start()

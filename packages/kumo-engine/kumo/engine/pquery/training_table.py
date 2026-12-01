@@ -212,7 +212,9 @@ class TrainingTable:
             OSError: If export fails.
         """
         if self._artifact is not None:
-            return self.materialize_local().export(output_config)
+            from kumo.engine.config import get_compute_cluster
+
+            return get_compute_cluster()._export(self, output_config)
         import tempfile
 
         from kumo_core.training.export import (

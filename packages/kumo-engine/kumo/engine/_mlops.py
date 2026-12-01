@@ -163,6 +163,11 @@ def mlops(settings: MLOps) -> Iterator[MLOps]:
     r"""Turns MLOps on, as ``settings`` says, for the calls in the block."""
     if not isinstance(settings, MLOps):
         raise TypeError('kumo.mlops() takes a kumo.MLOps')
+    from kumo.engine.config import _get_compute_cluster
+
+    cluster = _get_compute_cluster()
+    if cluster is not None:
+        cluster.require_matching_store(settings.root)
     token = _CURRENT.set(settings)
     try:
         yield settings
