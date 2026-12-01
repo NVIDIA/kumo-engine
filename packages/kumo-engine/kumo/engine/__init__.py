@@ -1,40 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-r"""Local, in-process relational deep learning with Kumo.
+r"""Relational deep learning with local execution and optional remote artifact workers.
 
-No `Backend` protocol, no `set_backend`, no remote/hosted mode, no
-hosted project.
-There is nothing to call analogous to the cloud SDK's
-`kumoai_studio.init(url=..., api_key=...)`: connectors and tables are constructed
-and threaded through directly (`Table`, `Graph`, `Connector` subclasses), and
-`Graph`/`Trainer` objects carry their own scratch-directory identity, so no
-process-wide setup call is *required* before use. `configure(...)` is the one
-*optional* one -- see `kumo.engine.config` -- for pointing the shared scratch-
-directory root (DiskGraph ingest, GNN training) at, e.g., a local NVMe SSD
-mount.
+Connectors, tables, graphs, and trainers are constructed directly. No hosted
+backend is required. ``kumo.settings.configure`` selects scratch placement and
+an optional process-wide ComputeCluster for graph/table artifact preparation.
 """
 
 import sys
-
-from kumo.engine.storage import ArtifactStore
-
-from kumo_core.embedding_models import (
-    EmbeddingModelStore,
-    GloVeVectors,
-    TokenEmbeddingModel,
-)
-from kumo_core.prediction_explanation_result import (
-    PredictionExplanationCoverage,
-    PredictionExplanationOptions,
-)
-from kumo_core.utils.nofile import ensure_nofile
-from kumoapi.encoder import TextEmbedding
-from kumoapi.graph import Edge
-from kumoapi.jobs import WriteMode
-from kumoapi.model_plan import TrainingTableGenerationPlan
-from kumoapi.plugin import ModelRegistryLocation
-from kumoapi.table import Column
 
 from kumo.engine import _quiet  # noqa: F401
 from kumo.engine._manifest import (
@@ -46,7 +20,13 @@ from kumo.engine._manifest import (
 from kumo.engine._mlops import MLOps, mlops
 from kumo.engine._monitoring import DriftReport, EvaluationResult
 from kumo.engine._version import __version__
-from kumo.engine.config import configure
+from kumo.engine.cluster import (
+    ArtifactReplica,
+    ArtifactReplicationError,
+    ComputeCluster,
+    ComputeClusterConfig,
+)
+from kumo.engine.config import configure, get_compute_cluster, init
 from kumo.engine.connector import (
     ADLSConnector,
     ADLSIdentity,
@@ -77,6 +57,7 @@ from kumo.engine.explain.results import (
 )
 from kumo.engine.graph import Graph, GraphSnapshot
 from kumo.engine.pquery import PredictionTable, PredictiveQuery, TrainingTable
+from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
 from kumo.engine.trainer import (
     ModelOutputConfig,
@@ -88,9 +69,31 @@ from kumo.engine.trainer import (
     TrainingResult,
     TrainingTableOutputConfig,
 )
+from kumo_core.embedding_models import (
+    EmbeddingModelStore,
+    GloVeVectors,
+    TokenEmbeddingModel,
+)
+from kumo_core.prediction_explanation_result import (
+    PredictionExplanationCoverage,
+    PredictionExplanationOptions,
+)
+from kumo_core.utils.nofile import ensure_nofile
+from kumoapi.encoder import TextEmbedding
+from kumoapi.graph import Edge
+from kumoapi.jobs import WriteMode
+from kumoapi.model_plan import TrainingTableGenerationPlan
+from kumoapi.plugin import ModelRegistryLocation
+from kumoapi.table import Column
 
 __all__ = [
+    "get_compute_cluster",
+    "init",
     "ArtifactStore",
+    "ArtifactReplica",
+    "ArtifactReplicationError",
+    "ComputeCluster",
+    "ComputeClusterConfig",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",

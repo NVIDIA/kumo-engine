@@ -16,6 +16,11 @@ from typing import Any
 from uuid import uuid4
 
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.distributed import (
+    ComputeClusterConfig,
+    ComputeWorker,
+    WorkerPool,
+)
 from kumo_core.distributed.replication import ArtifactReceiver, Replicator
 from kumo_core.io.artifact import ArtifactFile
 from kumo_core.sources.transfer import discard_destination
@@ -34,7 +39,7 @@ from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo.engine.graph import Graph, GraphSnapshot, _lock, _snapshot_id
 from kumo.engine.pquery import PredictiveQuery, TrainingTable
-from kumo.engine.storage import ArtifactStore
+from kumo.engine.storage import ArtifactRootLike, ArtifactStore
 from kumo.engine.trainer.output_config import (
     SnapshotOutputConfig,
     TrainingTableOutputConfig,
@@ -382,3 +387,198 @@ class _ArtifactWorker:
             ):
                 return self._tables[_artifact_key(artifact)].export(output)
             raise TypeError("Export destination does not match the artifact type")
+
+
+class ComputeCluster:
+    """Artifact worker pool owned by process-wide settings.
+
+    Args:
+        config: Node placement and local cache configuration.
+        artifact_root: URI/path, (connector, path) pair, or existing ArtifactStore,
+            using the same inputs as MLOps. Tracking and optional MLOps store
+            policies do not control replication.
+    """
+
+    def __init__(
+        self,
+        config: ComputeClusterConfig,
+        artifact_root: ArtifactRootLike | ArtifactStore,
+    ) -> None:
+        self.store = (
+            artifact_root
+            if isinstance(artifact_root, ArtifactStore)
+            else ArtifactStore(artifact_root)
+        )
+        self._runtime = WorkerPool(config, worker_type=_ArtifactWorker)
+
+    @property
+    def workers(self) -> tuple[ComputeWorker, ...]:
+        """Return immutable placement records for selected workers."""
+        return self._runtime.workers
+
+    def start(self) -> None:
+        """Start workers on selected remote nodes.
+
+        Raises:
+            RuntimeError: If Ray is uninitialized or eligible nodes are unavailable.
+            Exception: Propagates actor startup failures after releasing owned actors.
+        """
+        self._runtime.start()
+
+    def close(self) -> None:
+        """Release owned actors, retaining durable artifacts, local caches, and Ray."""
+        self._runtime.close()
+
+    def require_matching_store(self, store: ArtifactStore) -> None:
+        """Reject a second artifact location for remote operations.
+
+        Args:
+            store: Store from active MLOps settings or an existing artifact handle.
+        Raises:
+            ValueError: If the supplied store and cluster use different configured roots.
+        """
+        if not self.store.same_location(store):
+            raise ValueError(
+                "Artifact root conflicts with the configured ComputeCluster; "
+                "use the same artifact_root for MLOps, handles, and the cluster"
+            )
+
+    def _check_storage(self) -> None:
+        from kumo.engine._mlops import resolve
+
+        active = resolve()
+        if active is not None:
+            self.require_matching_store(active.root)
+
+    def snapshot(
+        self,
+        graph: Graph,
+        *,
+        timestamp_precision: TimestampPrecision = "seconds",
+        record_sources: bool = True,
+    ) -> GraphSnapshot:
+        """Build or reuse a graph remotely and commit it to shared storage.
+
+        Args:
+            graph: Connector-backed graph readable by the selected producer.
+            timestamp_precision: Native index timestamp resolution.
+            record_sources: Include source locations and SQL in provenance.
+        Returns:
+            GraphSnapshot handle after selected workers have verified local copies.
+        Raises:
+            RuntimeError: If the cluster is inactive.
+            Exception: Propagates worker errors without invalidating the cluster.
+        """
+        import ray
+
+        self._runtime.require_active()
+        self._check_storage()
+        artifact = ray.get(
+            self.workers[0].actor.snapshot.remote(
+                self.store,
+                graph,
+                (timestamp_precision, record_sources),
+                peers=self._runtime.actors[1:],
+            )
+        )
+        snapshot = GraphSnapshot._from_artifact(artifact, self.store)
+        self.replicate(snapshot)
+        return snapshot
+
+    def generate_training_table(
+        self,
+        snapshot: GraphSnapshot,
+        query: str,
+        plan: TrainingTableGenerationPlan | None = None,
+    ) -> TrainingTable:
+        """Generate portable rows remotely, reusing committed publications.
+
+        Args:
+            snapshot: Exact graph build used for query execution.
+            query: Predictive query to materialize.
+            plan: Optional generation settings.
+        Returns:
+            TrainingTable handle after selected workers are ready.
+        Raises:
+            RuntimeError: If the cluster is inactive.
+            Exception: Propagates worker errors without invalidating other artifacts.
+        """
+        import ray
+
+        self._runtime.require_active()
+        self._check_storage()
+        artifact = ray.get(
+            self.workers[0].actor.generate_training_table.remote(
+                self.store,
+                self._reference(snapshot),
+                query,
+                plan,
+                peers=self._runtime.actors[1:],
+            )
+        )
+        table = TrainingTable._from_artifact(artifact, self.store)
+        self.replicate(table)
+        return table
+
+    def replicate(
+        self, artifact: GraphSnapshot | TrainingTable
+    ) -> tuple[ArtifactReplica, ...]:
+        """Resolve an artifact and its dependencies on all selected workers.
+
+        Repeating this operation reuses ready copies. A failed worker does not
+        roll back durable publication or invalidate successful worker copies.
+
+        Args:
+            artifact: Committed graph or training-table publication.
+        Returns:
+            Ready replica acknowledgements in worker order.
+        Raises:
+            RuntimeError: If the cluster is inactive.
+            ArtifactReplicationError: If any worker cannot resolve the artifact;
+                its artifact attribute retains the publication for retry.
+        """
+        import ray
+        from ray.exceptions import RayError
+
+        self._runtime.require_active()
+        self._check_storage()
+        reference = self._reference(artifact)
+        pending = [
+            (worker, worker.actor.ensure.remote(self.store, reference))
+            for worker in self.workers
+        ]
+        ready, failed = [], []
+        first_error: RayError | None = None
+        for worker, result in pending:
+            try:
+                receipt = ray.get(result)
+                ready.append(ArtifactReplica(receipt.node_id, artifact))
+            except RayError as error:
+                failed.append(worker.node_id)
+                if first_error is None:
+                    first_error = error
+        if failed:
+            raise ArtifactReplicationError(artifact, tuple(failed)) from first_error
+        return tuple(ready)
+
+    def _reference(self, artifact: GraphSnapshot | TrainingTable) -> Artifact:
+        if artifact._artifact is None or artifact._artifact_store is None:
+            raise ValueError(
+                "This operation requires an artifact prepared by a ComputeCluster"
+            )
+        self.require_matching_store(artifact._artifact_store)
+        return artifact._artifact
+
+    def _export(
+        self,
+        artifact: GraphSnapshot | TrainingTable,
+        output: SnapshotOutputConfig | TrainingTableOutputConfig,
+    ) -> str:
+        import ray
+
+        self._runtime.require_active()
+        self._check_storage()
+        reference = self._reference(artifact)
+        return ray.get(
+            self.workers[0].actor.export.remote(self.store, reference, output)
+        )

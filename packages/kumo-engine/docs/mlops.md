@@ -2,6 +2,9 @@
 
 Turn MLOps on with one `kumo.MLOps` and the normal `kumo.engine` calls store their snapshots, training tables, models and prediction runs under an artifact root, record fits and prediction runs in your experiment tracker, and register models in its registry.
 
+An existing `kumo.ArtifactStore` can also be passed as `artifact_root`. It shares
+connector-backed storage with [ComputeCluster artifact distribution](compute-cluster.md).
+
 Install the engine wheel by path, `pip install "<wheel dir>/<kumo_engine wheel>[mlflow]"` (add `s3`, `gcs`, `databricks`, `sagemaker` or `snowflake` as needed; Snowflake needs only `[snowflake]`): PyPI's `kumo-engine` 1.0.0 predates this API (see [Install](#install)). GPU, CUDA and Databricks Runtime notes are under [Install](#install).
 
 ## Quickstart
@@ -105,6 +108,14 @@ To serve only a better model, move its alias yourself: [Promote a model](#promot
 | `result.registered_model.version` | the registered version | the registry |
 | `result.tracking` | the tracker's run of the fit: `platform`, `experiment`, `run_id`, `run_name`, `url` | the tracker's UI |
 | `run.tracking` | the tracker's run of the prediction, with the same fields | the tracker's UI |
+
+MLOps and ComputeCluster share their snapshot and training-table publishers.
+Snapshots retain the existing native export generations. Training-table rows,
+provenance, and `_SUCCESS` remain directly in `training_tables/<id>/`; that path
+can still be read as an ordinary Parquet folder. Repeated publication reuses a
+complete export according to the existing snapshot and table identities.
+`store={"training_table"}` stores only rows; loading them still requires an
+explicit snapshot.
 
 Find runs with the platform's UI, or by tag: `kumo.kind` (`fit`, `trial`, `prediction`), `kumo.bundle_id`, `kumo.prediction_id`. [What you'll see in MLflow and Snowsight](#what-youll-see-in-mlflow-and-snowsight) lists each run's names, metrics, tables and tags.
 
@@ -547,6 +558,7 @@ A text column `infer_metadata()` reads as categorical (short values from a small
 
 ### Moving snapshots between machines
 
+- **MLOps storage:** MLOps and ComputeCluster use `ArtifactStore.publish_snapshot()` at the existing `<root>/snapshots/<graph id>/<data version>/` path, using the native exporter's generation and commit marker. No extra build directory or alias file is added. Older native exports remain loadable.
 - **Layout:** `export` writes `<path>/<graph id>/<data version>/`, holding `kumo_snapshot.json` and one directory per export generation (`index/` and `_provenance.json`).
 - **Transfer:** parallel, with a CRC32 per range. Each export commits by writing `kumo_snapshot.json` last, so the previous export stays loadable and concurrent exports never mix: the last commit wins. Superseded generations are removed best-effort. A load completes or leaves nothing, and follows a newer export that commits meanwhile.
 - **Reuse:** a load reuses the local copy only if it holds the export's bytes and passes DiskGraph's integrity check; an export skips the upload when the destination holds a complete export with the same bytes.

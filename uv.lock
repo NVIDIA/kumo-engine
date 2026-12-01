@@ -3603,6 +3603,9 @@ plots = [
 pytorch = [
     { name = "kumo-pytorch" },
 ]
+ray = [
+    { name = "kumo-core", extra = ["ray"] },
+]
 s3 = [
     { name = "kumo-s3" },
 ]
@@ -3646,6 +3649,7 @@ requires-dist = [
     { name = "kumo-api", editable = "packages/kumo-api" },
     { name = "kumo-bigquery", marker = "extra == 'bigquery'", editable = "packages/kumo-bigquery" },
     { name = "kumo-core", editable = "packages/kumo-core" },
+    { name = "kumo-core", extras = ["ray"], marker = "extra == 'ray'", editable = "packages/kumo-core" },
     { name = "kumo-databricks", marker = "extra == 'databricks'", editable = "packages/kumo-databricks" },
     { name = "kumo-engine", extras = ["mlflow", "s3"], marker = "extra == 'sagemaker'" },
     { name = "kumo-gcs", marker = "extra == 'gcs'", editable = "packages/kumo-gcs" },
@@ -3667,7 +3671,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.9,<2.13" },
     { name = "typing-extensions", specifier = ">=4.5.0" },
 ]
-provides-extras = ["plots", "cpu", "test", "snowflake", "databricks", "bigquery", "s3", "text", "adls", "gcs", "mlflow", "sagemaker", "pytorch"]
+provides-extras = ["ray", "plots", "cpu", "test", "snowflake", "databricks", "bigquery", "s3", "text", "adls", "gcs", "mlflow", "sagemaker", "pytorch"]
 
 [[package]]
 name = "kumo-gcs"

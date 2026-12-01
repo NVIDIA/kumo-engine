@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import kumo.engine as kumo
 import pytest
 from kumo.engine._artifacts import SnapshotArtifact, TrainingTableArtifact
+from kumo_core.distributed import ComputeWorker
 from kumo_core.io.artifact import ArtifactFile
 from kumo_core.io.json import from_json_dict, to_json_dict
 from kumo_core.model_plan import TrainingTableGenerationPlan
@@ -95,6 +96,18 @@ def test_remote_table_paths_require_materialization(
     assert not store.method_calls
 
 
+def test_materialization_uses_the_original_store_after_cluster_closes(
+    remote_handles: RemoteHandles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Durable handles can be restored without an active cluster."""
+    snapshot, table, store = remote_handles
+    monkeypatch.setattr("kumo.engine.config._cluster", None)
+
+    assert snapshot.materialize_local() is store.restore_snapshot.return_value
+    assert table.materialize_local() is store.restore_training_table.return_value
+    store.restore_snapshot.assert_called_once_with(snapshot._artifact)
+    store.restore_training_table.assert_called_once_with(table._artifact)
 
 
 def test_local_constructors_replacement_and_json_remain_usable(tmp_path: Path) -> None:
@@ -130,6 +143,21 @@ def test_local_constructors_replacement_and_json_remain_usable(tmp_path: Path) -
     )
 
 
+def test_remote_export_dispatches_without_materializing_on_driver(
+    remote_handles: RemoteHandles,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing export methods use the active cluster rather than driver storage."""
+    snapshot, table, store = remote_handles
+    cluster = Mock(spec=kumo.ComputeCluster)
+    monkeypatch.setattr("kumo.engine.config._cluster", cluster)
+    output = Mock()
+
+    assert snapshot.export(output) is cluster._export.return_value
+    cluster._export.assert_called_with(snapshot, output)
+    assert table.export(output) is cluster._export.return_value
+    cluster._export.assert_called_with(table, output)
+    assert not store.method_calls
 
 
 def test_public_namespace_does_not_expose_transport_records() -> None:
@@ -138,6 +166,36 @@ def test_public_namespace_does_not_expose_transport_records() -> None:
     assert not hasattr(kumo, "TrainingTableArtifact")
 
 
+@pytest.mark.parametrize("operation", ["replicate", "generate", "export"])
+def test_remote_operations_reject_a_different_cluster_root(
+    remote_handles: RemoteHandles,
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    """Reconfiguration cannot redirect an existing handle to unrelated storage."""
+    pytest.importorskip("ray")
+    snapshot, _, _ = remote_handles
+    assert snapshot._artifact is not None
+    original = kumo.GraphSnapshot._from_artifact(
+        snapshot._artifact,
+        kumo.ArtifactStore(str(tmp_path / "original")),
+    )
+    cluster = kumo.ComputeCluster(
+        kumo.ComputeClusterConfig(),
+        str(tmp_path / "different"),
+    )
+    cluster._runtime._active = True
+    actor = Mock()
+    cluster._runtime._workers = [ComputeWorker("node", str(tmp_path), 1, actor)]
+
+    with pytest.raises(ValueError, match="conflicts"):
+        if operation == "replicate":
+            cluster.replicate(original)
+        elif operation == "generate":
+            cluster.generate_training_table(original, "query")
+        else:
+            cluster._export(original, Mock())
+    assert not actor.method_calls
 
 
 def test_incomplete_local_handles_are_rejected(tmp_path: Path) -> None:

@@ -5,12 +5,19 @@
 
 import math
 import os
+import sys
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Optional, Union
 
 _DEFAULT_SCRATCH_DIR = Path.home() / ".cache" / "kumo-engine"
-_configured: Optional[Path] = None
+_configured: Path | None = None
+
+
+class _Unchanged(Enum):
+    """Distinguish omitted compute settings from an explicit return to local mode."""
+
+    CLUSTER = "unchanged"
 
 
 @dataclass(frozen=True)
@@ -63,19 +70,84 @@ class ComputeClusterConfig:
             raise ValueError("worker_root must be an absolute worker-local directory")
 
 
-def configure(*, scratch_dir: Optional[Union[str, "os.PathLike[str]"]] = None) -> None:
-    """Sets process-wide settings; call it once, early. `None` leaves a setting unchanged."""
+def configure(
+    *,
+    scratch_dir: str | os.PathLike[str] | None = None,
+    cluster_config: ComputeClusterConfig | None | _Unchanged = _Unchanged.CLUSTER,
+    artifact_root: str | tuple[object, str] | None = None,
+) -> None:
+    """Set scratch placement and optionally replace the process-wide worker pool.
+
+    Scratch-only calls do not import Engine or Ray. Cluster setup lazily loads
+    the Engine runtime; initialize Ray first. Replacement releases old workers
+    and invalidates their handles, preserving cached files and Ray. An explicit
+    scratch override remains applied if worker startup fails.
+
+    Args:
+        scratch_dir: Local working directory; None keeps the current setting.
+        cluster_config: Worker placement. Omit to preserve the pool; None closes it
+            and selects local execution.
+        artifact_root: Shared storage as a URI/path or (connector, path) pair,
+            using the same inputs as MLOps. Required when selecting a cluster.
+
+    Returns:
+        None.
+
+    Raises:
+        ValueError: If scratch is remote or cluster/storage settings conflict.
+        TypeError: If compute settings have unsupported types.
+        ImportError: If cluster setup is requested without Engine installed.
+        RuntimeError: If Ray is uninitialized or worker placement fails.
+        PermissionError: If shared storage is not writable.
+    """
     global _configured
-    if scratch_dir is None:
+    path = _configured
+    if scratch_dir is not None:
+        text = os.fspath(scratch_dir)
+        if text.startswith("@") or "://" in text:
+            raise ValueError(
+                f"scratch_dir must be a local filesystem path, not {text!r} -- "
+                "DiskGraph ingest and training read and write it directly."
+            )
+        path = Path(text).expanduser()
+    if cluster_config is _Unchanged.CLUSTER:
+        if artifact_root is not None:
+            raise ValueError("artifact_root requires cluster_config")
+    else:
+        if cluster_config is not None and not isinstance(
+            cluster_config, ComputeClusterConfig
+        ):
+            raise TypeError("cluster_config must be a ComputeClusterConfig or None")
+        if cluster_config is not None and artifact_root is None:
+            raise ValueError("ComputeCluster requires artifact_root")
+        if cluster_config is None and artifact_root is not None:
+            raise ValueError("artifact_root requires cluster_config")
+        if artifact_root is not None and not (
+            isinstance(artifact_root, str)
+            or (
+                isinstance(artifact_root, tuple)
+                and len(artifact_root) == 2
+                and isinstance(artifact_root[1], str)
+            )
+        ):
+            raise TypeError(
+                "artifact_root must be a URI/path or (connector, path) pair"
+            )
+
+    _configured = path
+    if cluster_config is _Unchanged.CLUSTER:
         return
-    text = os.fspath(scratch_dir)
-    if text.startswith("@") or "://" in text:
-        raise ValueError(
-            f"scratch_dir must be a local filesystem path, not {text!r} -- "
-            "DiskGraph ingest and training read and write it directly.")
-    _configured = Path(text).expanduser()
+    if cluster_config is None and "kumo.engine.config" not in sys.modules:
+        return
+    from kumo.engine.config import _configure_cluster
+
+    _configure_cluster(cluster_config, artifact_root)
 
 
 def scratch_dir() -> Path:
-    """The local directory DiskGraph ingest, training and prediction work in."""
+    """Return the local directory used for ingest, training, and prediction.
+
+    Returns:
+        The configured scratch path, or the default cache directory.
+    """
     return _configured or _DEFAULT_SCRATCH_DIR

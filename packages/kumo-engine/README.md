@@ -144,6 +144,8 @@ For run tracking, model versioning, and drift monitoring with MLflow, Databricks
 
 ## Documentation
 
+- [ComputeCluster artifact distribution](docs/compute-cluster.md): prepare and share graph snapshots and training tables on remote Ray workers.
+
 - [Kumo Engine documentation](https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview): prerequisites, setup guides, and end-to-end workflows.
 - [User Code Guide](https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/set-up-a-graph/tables): connect data, define tables and graphs, train, and predict.
 - [Predictive Query Examples](https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/workflows-and-solutions/predictive-query-examples): common prediction tasks written as predictive queries.
