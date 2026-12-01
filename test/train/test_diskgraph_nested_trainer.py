@@ -1022,10 +1022,10 @@ def test_load_rebinds_class_and_sets_bundle_dir(
     dir. This is the mechanism that makes ``trainer.init()`` resolve
     to the TT-NG override on a freshly loaded best trainer."""
     from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
+    from kumo_core.train.trainer import Trainer
 
     # Stand-in for the legacy load result. Plain Trainer instance
     # without going through the heavy constructor.
-    from kumo_core.train.trainer import Trainer
     fake_base = Trainer.__new__(Trainer)
 
     captured: dict[str, Any] = {}
