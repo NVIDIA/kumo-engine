@@ -117,3 +117,45 @@ What the numbers say:
 ## Package suite
 
 After the stage-2 changes, on devapp_dk: `python -m pytest tests -q` -> 2967 passed, 3 skipped; `python -m pytest proto/test_gate.py -q` (the 34 one-box stage-1 cases, every channel) -> 34 passed.
+
+# Stage 3: GPU ranks, device staging, size M
+
+Rank host: one g5.12xlarge (4 x A10G 24 GB, 48 vCPU, Deep Learning Base OSS Nvidia Driver AMI, Ubuntu 22.04, driver 595), torch 2.12.0+cu130, `torchrun --nproc-per-node=4`, NCCL. Feeders: i4i.4xlarge (16 vCPU, instance-store NVMe), Ubuntu 22.04, the stage-2 environment bundle. All in one AZ (us-west-2c; g5.12xlarge had no capacity in any AZ for ~4 min first). Store: S3. Every instance was terminated after its run; nothing was left running.
+
+**Size M** is the package generator's `hm(scale="m")` (already defined there, not in bench.py): 50,000 customers, 5,000 articles, 1,246,040 transactions, 700,000 anchors; index 61 MB. Size S for comparison: 2,000 customers, 50,870 transactions, 44,000 anchors, so M is 25x S in customers and 16x in anchors.
+
+`python proto/stage3.py --root <M root> --size m --cluster <cluster>.json --runs <run> --batches 300 [--local]`. Each rank: `DeviceStaging` (pinned memory, copy on a side CUDA stream, depth 2) to GPU `LOCAL_RANK`, then two passes of 300 batches: **load** (staged batches, nothing else) and **train** (forward, backward, Adam step of the package's H&M GNN `PurchaseGNN` or PRAGMA-style `MaskedValueModel`, DDP). Batches/s is steady state summed over 4 ranks; GPU utilization is the mean of `nvidia-smi` samples every 100 ms per rank during the pass; staging wait is the step's wait for the next staged batch; feeder cores, host busy % and peak RSS are from the feeders' `usage` action at the start and end of the pass (feeder process plus producers). Local = `Runtime.local()` at the same W on the same host. Sequence: batch_size 256, max_tokens 2048, chunks of 8; GNN: batch_size 256.
+
+## Correctness gate subset on the GPU host
+
+`python proto/stage2.py gate --root <xs root> --cluster ec2.json --name EC2-GPU --world 4 --feeders 2 --producers 2`: ranks on the g5.12xlarge, 2 EC2 i4i.4xlarge feeders x 2 producers, TCP, W = 4, two shuffled epochs and a mid-epoch resume, compared byte for byte with `Runtime.local()` before device staging.
+
+| Workload | Batches compared | Result | Wall (incl. feeder boot) |
+|---|---|---|---|
+| GNN (fixed size) | 84 | identical | 104 s |
+| sequence (max_tokens 2048, scheme A) | 60 | identical | 99 s |
+
+The one-box gate on devapp_dk after the stage-3 changes: `pytest proto/test_gate.py` 34 passed; package suite 2967 passed, 3 skipped.
+
+## Throughput: T3, T5, T8 at size M
+
+| Run | Setup | Local load / train b/s | Remote load / train b/s | Ready | GPU util (train) local / remote | Staging wait ms (train) local / remote | Decode ms/batch | Feeder cores (train), host busy | Feeder peak RSS | $/h |
+|---|---|---|---|---|---|---|---|---|---|---|
+| T3 | GNN, 1 x 16 colocated subprocess, shm, W = 4 | 420 / 214 | 227 / 158 | 27 s | 15% / 38% | 0.06 / 1.4 | 79 | 7.5 of 48 vCPU (25% host incl. ranks) | 14.4 GB | 5.67 |
+| T5 | GNN, Ray, 2 x 8 on i4i, Flight, W = 4 | 420 / 214 (T3's) | 283 / 164 | 29 s (warm nodes) | 15% / 38% | 0.06 / 1.6 | 60 | 3.2 per feeder (20%) | 5.3 GB per feeder | 8.61 |
+| T8 | sequence, EC2, 2 x 16 on i4i, TCP, W = 4 | 72 / 60 | 328 / 213 | 124 s (cold boot) | 34% / 48% | 43 / 25 | 25 | 10.1 per feeder (63%; 84% in load) | 11.8 GB per feeder | 8.42 |
+| T6, T7 | k8s | not run (FINDINGS F45) | | | | | | | | |
+
+$/h is on-demand us-west-2: g5.12xlarge $5.67, i4i.4xlarge $1.37, Ray head m6i.xlarge $0.19. Per 1M training batches: T3 local $7.4, T3 remote $10.0, T5 $14.6, T8 local $26.3, T8 remote $11.0. Rank-side peak RSS 2.1-2.2 GB per rank in every run.
+
+What the numbers say:
+- **Sequence (token-capped) gains on the GPU host as on CPU:** local DDP under scheme A trains at 60 b/s and is data-bound (the step waits 43 ms per batch); two remote i4i feeders give 3.6x (213 b/s) and 4.6x staged (328), at 1.5x the hourly cost, so 2.4x cheaper per batch. The step still waits 25 ms per batch, so more feeders would still help.
+- **GNN (fixed size) loses with remote feeders on one GPU host:** local native loading already outruns the training step (staging wait 0.06 ms); remote feeders cut the training rate 23-26% because each rank decodes 8-16 streams under the GIL (F39). Staged load rate: local 420, Ray 283, colocated 227.
+- **GPU utilization stays at 15-48%** for both models whatever the loading; the small models are launch-bound, so utilization does not show whether the data path keeps up (F41).
+- **Feeder cost follows the workload:** sequence producers keep 16-vCPU feeders 63-84% busy; GNN producers use 3-6 cores per feeder. Memory is ~0.7-0.9 GB per producer (F46).
+- **Cold start:** EC2 at M took 124 s to ready (boot, 2.6 GB environment, index fetch); Ray on warm nodes 29 s; the colocated subprocess feeder 27 s (16 producers starting on the rank host).
+
+## Infrastructure and credentials
+
+- Rank 0 ran under a dedicated instance profile (`arch04-proto-launcher`: EC2 run/terminate/tag on `purpose=arch04-proto` resources, `Describe*`, `iam:PassRole` on the feeder and its own role, S3 on the bucket, SSM); feeders and Ray workers under `arch04-proto-node` (S3 on the bucket, SSM). No user credentials or SSH keys were copied to any host; access was over SSM. `ray up` ran from the GPU host with a throwaway key pair, head m6i.xlarge plus two i4i.4xlarge workers advertising `feeder_host: 1`; the GPU host joined with 0 CPUs (proto/ray-cluster.yaml documents both).
+- The sequence model's calendar constant was CPU-only (`e2e/flows/hm_pragma.py`); fixed to follow the batch's device.

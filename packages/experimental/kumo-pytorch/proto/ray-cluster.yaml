@@ -8,7 +8,7 @@
 #
 # Stage 2 (T4, T5 on CPU): WORKER_TYPE c6i.8xlarge, FEEDER_RESOURCES {}.
 # Stage 3 (T5 on GPU): WORKER_TYPE i4i.4xlarge, FEEDER_RESOURCES {"feeder_host": 1} and the
-# launcher's `resources: {"feeder_host": 1}`, so feeders spread one per node (F28). The head
+# launcher's `custom_resources: {"feeder_host": 1}`, so feeders spread one per node (F28). The head
 # has no CPUs and the GPU node none for Ray, so feeder actors land only on feeder nodes. The
 # GPU node runs the ranks (torchrun) outside Ray; rank 0 is the Ray driver. `gpu` is the
 # node type for it; stage 3 joined the rank host with `ray start --address` instead (the
