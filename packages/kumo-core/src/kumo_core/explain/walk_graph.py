@@ -517,7 +517,8 @@ class WalkComputation:
             self._check_layer(t, layer, capture)
             self.relations[t] = [RelationOp(
                 relation=r.relation, direction=r.direction, operator=r.operator,
-                edge_index=r.edge_index.clone(), n_src=r.n_src, n_dst=r.n_dst,
+                edge_index=r.edge_index.to(device='cpu', copy=True),
+                n_src=r.n_src, n_dst=r.n_dst,
                 weight=_f64(r.weight), bias=None if r.bias is None else _f64(r.bias))
                 for r in sorted(layer.relations, key=lambda r: r.relation)]
             self.roots[t] = {table: RootOp(
