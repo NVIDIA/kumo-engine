@@ -61,7 +61,8 @@ class FeederActor:
 
 
 class RayLauncher:
-    """``launch`` returns once the actors are created; Ray places them by ``num_cpus``."""
+    """``launch`` returns once the actors are created; Ray places them by ``num_cpus`` and
+    ``custom_resources`` (e.g. one ``{"feeder_host": 1}`` per feeder node, to spread them)."""
 
     start_timeout = 300.0
 
@@ -70,12 +71,12 @@ class RayLauncher:
         address: str = "auto",
         namespace: str = "kumo-feeders",
         data_root: str = "/tmp/kumo-feeder",
-        resources: Mapping[str, float] | None = None,
+        custom_resources: Mapping[str, float] | None = None,
     ) -> None:
         self.address = address
         self.namespace = namespace
         self.data_root = data_root
-        self.resources = dict(resources or {})
+        self.custom_resources = dict(custom_resources or {})
         self._runs: dict[str, ray.ObjectRef] = {}
 
     def _connect(self) -> None:
@@ -93,7 +94,7 @@ class RayLauncher:
                 namespace=self.namespace,
                 lifetime="detached",
                 num_cpus=spec.resources.cpus,
-                resources=self.resources or None,
+                resources=self.custom_resources or None,
             ).remote(spec.command, dict(spec.env), f"{self.data_root}/{name}")
             self._runs[name] = actor.run.remote()
             handles.append(LaunchHandle(name, spec.labels))

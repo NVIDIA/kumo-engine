@@ -4,7 +4,7 @@
 
 """The feeder service: control and task faces over Flight, and P producer processes.
 
-Control: ``hello``, ``renew_lease``, ``publish``, ``fetch``, ``shutdown``. Task:
+Control: ``hello``, ``renew_lease``, ``publish``, ``fetch``, ``usage``, ``shutdown``. Task:
 ``open_plan`` and ``materialize`` (the owner, called by rank 0), ``open_task`` (every
 feeder: forwarded to its producers through the pure open path), ``count``, ``close_*``.
 The data face is the producers' channels. Every task call carries the runtime's session.
@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pyarrow as pa
 import pyarrow.flight as flight
 
@@ -56,6 +57,52 @@ def index_key(path: str) -> str:
 class _Session:
     plans: dict[str, tuple[Plan, EngineSpec]] = field(default_factory=dict)
     tasks: dict[str, Task] = field(default_factory=dict)
+
+
+class _Usage:
+    """CPU seconds and resident memory of this feeder and its producers; the peak is sampled."""
+
+    def __init__(self, interval: float = 0.5) -> None:
+        self._process = psutil.Process()
+        self._interval = interval
+        self._peak_rss = 0
+        self._lock = threading.Lock()
+        threading.Thread(target=self._watch, name="usage", daemon=True).start()
+
+    def _tree(self) -> tuple[float, int]:
+        cpu, rss = 0.0, 0
+        for process in [self._process, *self._process.children(recursive=True)]:
+            try:
+                times = process.cpu_times()
+                cpu += times.user + times.system
+                rss += process.memory_info().rss
+            except psutil.Error:
+                continue
+        return cpu, rss
+
+    def _watch(self) -> None:
+        while True:
+            _, rss = self._tree()
+            with self._lock:
+                self._peak_rss = max(self._peak_rss, rss)
+            time.sleep(self._interval)
+
+    def sample(self) -> dict[str, float | int]:
+        cpu, rss = self._tree()
+        host = psutil.cpu_times()
+        with self._lock:
+            self._peak_rss = max(self._peak_rss, rss)
+            peak = self._peak_rss
+        return {
+            "time": time.time(),
+            "cpu_seconds": cpu,
+            "rss_bytes": rss,
+            "peak_rss_bytes": peak,
+            "host_cpus": psutil.cpu_count() or 0,
+            "host_busy_seconds": host.user + host.system + host.nice + getattr(host, "irq", 0.0)
+            + getattr(host, "softirq", 0.0),
+            "host_memory_bytes": psutil.virtual_memory().total,
+        }
 
 
 @dataclass(frozen=True)
@@ -95,6 +142,7 @@ class FeederService(flight.FlightServerBase):
         self._clients: list[ControlClient] = []
         self._lease_ttl = lease_ttl
         self._renewed = time.monotonic()
+        self._usage = _Usage()
         self._actions: dict[str, Callable[[Mapping[str, Any]], object]] = {
             "hello": self._hello,
             "health": self._health,
@@ -109,6 +157,7 @@ class FeederService(flight.FlightServerBase):
             "close_task": self._close_task,
             "close_session": self._close_session,
             "producer_stats": self._producer_stats,
+            "usage": lambda body: self._usage.sample(),
             "shutdown": self._shutdown,
         }
 

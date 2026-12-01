@@ -1,13 +1,20 @@
-# Ray's own cluster launcher on EC2 for stage 2 (T4, T5): `ray up`, then `ray down`.
+# Ray's own cluster launcher on EC2: `ray up`, then `ray down`.
 # Account-specific values are placeholders; fill them with envsubst:
 #   envsubst "$(env | sed -n "s/^\([A-Z_]*\)=.*/\${\1}/p" | grep -v RAY_HEAD_IP)" < proto/ray-cluster.yaml > /tmp/ray.yaml
 #   ray up -y /tmp/ray.yaml
 # ($RAY_HEAD_IP is Ray's own, filled in on each worker.)
 # BOOTSTRAP is a local script that puts the kumo-pytorch environment on a node
-# (the same one the EC2 launcher's user data runs). The head has no CPUs, so feeder
-# actors land on the two workers.
+# (the same one the EC2 launcher's user data runs).
+#
+# Stage 2 (T4, T5 on CPU): WORKER_TYPE c6i.8xlarge, FEEDER_RESOURCES {}.
+# Stage 3 (T5 on GPU): WORKER_TYPE i4i.4xlarge, FEEDER_RESOURCES {"feeder_host": 1} and the
+# launcher's `resources: {"feeder_host": 1}`, so feeders spread one per node (F28). The head
+# has no CPUs and the GPU node none for Ray, so feeder actors land only on feeder nodes. The
+# GPU node runs the ranks (torchrun) outside Ray; rank 0 is the Ray driver. `gpu` is the
+# node type for it; stage 3 joined the rank host with `ray start --address` instead (the
+# head's profile needs ec2:RunInstances and iam:PassRole on the node profile, F36).
 cluster_name: arch04-proto
-max_workers: 2
+max_workers: 3
 upscaling_speed: 1.0
 idle_timeout_minutes: 30
 
@@ -31,18 +38,31 @@ available_node_types:
       KeyName: ${KEY_NAME}
       SubnetIds: [${SUBNET_ID}]
       SecurityGroupIds: [${SECURITY_GROUP_ID}]
-      IamInstanceProfile: {Name: ${INSTANCE_PROFILE}}
+      IamInstanceProfile: {Name: ${HEAD_PROFILE}}
       BlockDeviceMappings:
         - {DeviceName: /dev/sda1, Ebs: {VolumeSize: 60, VolumeType: gp3}}
       TagSpecifications:
         - {ResourceType: instance, Tags: [{Key: purpose, Value: arch04-proto}]}
+        - {ResourceType: volume, Tags: [{Key: purpose, Value: arch04-proto}]}
   feeder:
     min_workers: 2
     max_workers: 2
-    resources: {}
+    resources: ${FEEDER_RESOURCES}
     node_config:
       <<: *node
       InstanceType: ${WORKER_TYPE}
+      IamInstanceProfile: {Name: ${INSTANCE_PROFILE}}
+  gpu:
+    min_workers: 0
+    max_workers: 1
+    resources: {"CPU": 0}
+    node_config:
+      <<: *node
+      InstanceType: g5.12xlarge
+      ImageId: ${GPU_IMAGE_ID}
+      IamInstanceProfile: {Name: ${INSTANCE_PROFILE}}
+      BlockDeviceMappings:
+        - {DeviceName: /dev/sda1, Ebs: {VolumeSize: 200, VolumeType: gp3}}
 
 head_node_type: head
 

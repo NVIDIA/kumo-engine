@@ -259,6 +259,19 @@ class Runtime:
         self.start()
         return HostedSource(self, engine, dataset, contract, inference)
 
+    def feeder_usage(self) -> list[dict[str, Any]]:
+        """Per feeder: CPU seconds and resident memory (now and peak) of the feeder and its
+        producers, and its host's busy CPU seconds, each at the time of the call."""
+        _, topology, _ = self._require_running()
+
+        def usage(feeder: object) -> dict[str, Any]:
+            assert isinstance(feeder, FeederRef)
+            sample = self._control(feeder).call("usage")
+            assert isinstance(sample, Mapping)
+            return {"feeder": feeder.id, "host": feeder.host, **sample}
+
+        return each(list(topology.feeders), usage)
+
     # -- internals used by hosted sources and tasks ------------------------------------
     def _require_running(self) -> tuple[Rendezvous, Topology, Cluster]:
         if self._state != "running":

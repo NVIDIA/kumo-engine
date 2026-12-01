@@ -24,9 +24,11 @@ from kumo.pytorch.runtime.cluster import (
     Resources,
 )
 from kumo.pytorch.runtime.runtime import Runtime, current_runtime, set_runtime
+from kumo.pytorch.runtime.staging import DeviceStaging
 
 __all__ = [
     "Cluster",
+    "DeviceStaging",
     "FaultPolicy",
     "FeederLabels",
     "FeederSpec",

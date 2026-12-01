@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,10 @@ def config(feeders: int, producers: int, channel: str | None) -> dict[str, Any]:
     }
 
 
-def measure(root: Path, contract: str, world: int, runtime: dict[str, Any], batches: int) -> dict[str, Any]:
+def measure(
+    root: Path, contract: str, world: int, runtime: dict[str, Any], batches: int,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     out = Path(tempfile.mkdtemp(prefix="bench-"))
     env = {
         **os.environ,
@@ -50,6 +54,7 @@ def measure(root: Path, contract: str, world: int, runtime: dict[str, Any], batc
         "KUMO_BENCH_PASS": json.dumps(PASSES[contract]),
         "PYTHONPATH": str(PACKAGE),
         "OMP_NUM_THREADS": "1",
+        **(extra_env or {}),
     }
     if world == 1:
         command = [sys.executable, str(SCRIPT)]
@@ -71,6 +76,7 @@ def measure(root: Path, contract: str, world: int, runtime: dict[str, Any], batc
         "bytes_per_batch": sum(r["bytes_per_batch"] for r in ranks) / world,
         "decode_ms_per_batch": sum(r["decode_ms_per_batch"] for r in ranks) / world,
         "batches": sum(r["batches"] for r in ranks),
+        "records": ranks,
     }
 
 

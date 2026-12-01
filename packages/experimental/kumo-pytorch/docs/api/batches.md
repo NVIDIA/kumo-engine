@@ -594,6 +594,14 @@ Batch.to(device: device | str, *, non_blocking: bool = False) -> Batch
 
 Move every nested tensor to `device`; masks, offsets and Arrow values are kept.
 
+#### `Batch.pin_memory`
+
+```python
+Batch.pin_memory() -> Batch
+```
+
+Every nested CPU tensor copied to page-locked memory, for non-blocking GPU copies.
+
 #### `Batch.batch_size`
 
 *property*

@@ -246,7 +246,7 @@ class PragmaEncoder(nn.Module):
         parts = batch.inputs["history_calendar"]
         rows = (events["owner"], events["history_position"])
         calendar = torch.stack([parts[part]["values"][rows].float() for part in CALENDAR], -1)
-        calendar = calendar / torch.tensor([7.0, 24.0])
+        calendar = calendar / torch.tensor([7.0, 24.0], device=calendar.device)
         event_vectors = encoded[:, 0] + self.calendar(calendar)
 
         slots = event_vectors[sequence["event_indices"].clamp(min=0)]
