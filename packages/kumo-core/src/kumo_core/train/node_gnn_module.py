@@ -6,6 +6,8 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow.compute as pc
 import torch
 from kumoapi.model_plan import WeightMode
 from kumoapi.train import TrainingStage
@@ -14,7 +16,6 @@ from torch_frame import TensorFrame
 from torch_geometric.data import HeteroData
 from torch_geometric.typing import EdgeType, NodeType
 
-from kumo_core.diskgraph.arrow_prediction import seed_keys
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.modeling.gnn.transformer import GraphTransformer
 from kumo_core.train.base_module import (
@@ -247,7 +248,8 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
     ) -> TrainModuleOutput:
         out = self.common_step(batch)
         batch_size = batch[self.entity_table_name].batch_size
-        pkey = seed_keys(batch[self.entity_table_name].pkey, batch_size)
+        pkey = pc.take(batch[self.entity_table_name].pkey,
+                       np.arange(batch_size, dtype=np.int64))
         time = batch[self.train_table_name].get('time')
         assert self.target_encoder is not None
         y = self.target_encoder.encode_tensor(batch[self.train_table_name].y)
@@ -294,7 +296,8 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         else:
             out = self.common_step(batch)
         batch_size = batch[self.entity_table_name].batch_size
-        pkey = seed_keys(batch[self.entity_table_name].pkey, batch_size)
+        pkey = pc.take(batch[self.entity_table_name].pkey,
+                       np.arange(batch_size, dtype=np.int64))
         time = batch[self.train_table_name].get('time')
 
         result = dict(pkey=pkey, time=time, logits=out)

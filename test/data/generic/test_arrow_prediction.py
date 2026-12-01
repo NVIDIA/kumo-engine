@@ -2,13 +2,12 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify Arrow binary output values, schema, and seed-buffer ownership."""
+"""Verify Arrow binary prediction values, schema, and validation."""
 
-import numpy as np
 import pyarrow as pa
 import pytest
 import torch
-from kumo_core.diskgraph.arrow_prediction import binary_prediction_table, seed_keys
+from kumo_core.diskgraph.arrow_prediction import binary_prediction_table
 
 
 @pytest.mark.parametrize(
@@ -71,54 +70,6 @@ def test_binary_arrow_invalid_dtypes() -> None:
         binary_prediction_table(
             pa.table({"ENTITY": [1]}), torch.tensor([1]), torch.zeros(1, 2)
         )
-
-
-@pytest.mark.parametrize(
-    "values", [pa.array(range(10)), pa.array([f"key-{i}" for i in range(10)])]
-)
-def test_seed_keys_compact_parent_buffers(values: pa.Array) -> None:
-    """Prevent a small output slice from retaining all sampled-node keys."""
-    selected = seed_keys(values, 2)
-
-    assert selected.to_pylist() == values.slice(0, 2).to_pylist()
-    assert selected.type == values.type
-    assert selected.get_total_buffer_size() < values.get_total_buffer_size()
-    assert seed_keys(values, 0).get_total_buffer_size() < values.get_total_buffer_size()
-
-
-def test_seed_keys_keep_compact_buffers() -> None:
-    """Avoid copying Arrow buffers when all selected keys are already compact."""
-    values = pa.array(["a", "b"])
-
-    selected = seed_keys(values, 2)
-
-    assert selected.buffers()[-1].address == values.buffers()[-1].address
-
-
-def test_seed_keys_validate_count() -> None:
-    """Reject inconsistent seed counts before writing misaligned identifiers."""
-    with pytest.raises(ValueError, match="Seed key count"):
-        seed_keys(pa.array([1]), 2)
-
-
-def test_seed_keys_numpy_compatibility() -> None:
-    """Preserve the legacy NumPy slice without allocating replacement storage."""
-    values = np.arange(4)
-
-    selected = seed_keys(values, 2)
-
-    np.testing.assert_array_equal(selected, [0, 1])
-    assert np.shares_memory(values, selected)
-
-
-def test_seed_keys_chunked_array() -> None:
-    """Preserve chunked string keys and their order when selecting seeds."""
-    values = pa.chunked_array([["a", None], ["c", "d"]])
-
-    selected = seed_keys(values, 3)
-
-    assert selected.to_pylist() == ["a", None, "c"]
-    assert selected.type == values.type
 
 
 def test_suppress_binary_labels() -> None:

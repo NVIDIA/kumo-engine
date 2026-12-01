@@ -7,35 +7,6 @@
 import pyarrow as pa
 import torch
 
-from kumo_core.diskgraph.arrow_keys import KeyArray
-
-
-def seed_keys(values: KeyArray, count: int) -> KeyArray:
-    """Select seed keys without retaining an oversized sampled-node buffer.
-
-    Args:
-        values: All sampled-node keys, in seed-first order.
-        count: Number of seed keys required by output.
-
-    Returns:
-        Seed keys; Arrow slices with oversized backing buffers are compacted.
-        Legacy NumPy keys retain their existing slicing behavior.
-
-    Raises:
-        ValueError: If count is negative or exceeds the available keys.
-    """
-    if not 0 <= count <= len(values):
-        raise ValueError("Seed key count must be within the sampled-node key count")
-    selected = values[:count]
-    if isinstance(selected, (pa.Array, pa.ChunkedArray)) and (
-        selected.get_total_buffer_size() > max(1, selected.nbytes * 2)
-    ):
-        chunks = (
-            selected.chunks if isinstance(selected, pa.ChunkedArray) else [selected]
-        )
-        return pa.concat_arrays(chunks) if chunks else pa.array([], type=selected.type)
-    return selected
-
 
 def binary_prediction_table(
     base: pa.Table,
