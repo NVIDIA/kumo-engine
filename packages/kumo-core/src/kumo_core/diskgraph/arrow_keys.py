@@ -2,18 +2,14 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Keep primary keys in Arrow until a consumer requires Python scalars."""
+"""Concatenate Arrow primary keys without copying their value buffers."""
 
 from collections.abc import Sequence
 from typing import TypeAlias
 
-import numpy as np
-import numpy.typing as npt
-import pandas as pd
 import pyarrow as pa
 
 ArrowKeys: TypeAlias = pa.Array | pa.ChunkedArray
-KeyArray: TypeAlias = ArrowKeys | npt.NDArray[np.generic]
 
 
 def concatenate_keys(values: Sequence[ArrowKeys]) -> pa.ChunkedArray:
@@ -41,22 +37,3 @@ def concatenate_keys(values: Sequence[ArrowKeys]) -> pa.ChunkedArray:
         for chunk in (value.chunks if isinstance(value, pa.ChunkedArray) else [value])
     ]
     return pa.chunked_array(chunks, type=data_type)
-
-
-def keys_to_numpy(values: KeyArray) -> npt.NDArray[np.generic]:
-    """Convert keys at a legacy NumPy boundary without losing nullable integers.
-
-    Args:
-        values: Arrow keys or an existing NumPy key array.
-
-    Returns:
-        Legacy object keys preserving large integers, strings and nulls;
-        existing NumPy arrays are returned unchanged.
-    """
-    if isinstance(values, (pa.Array, pa.ChunkedArray)):
-        return (
-            pa.table({"pkey": values})
-            .to_pandas(types_mapper=pd.ArrowDtype)["pkey"]
-            .to_numpy(dtype=object, na_value=None)
-        )
-    return values

@@ -1997,7 +1997,7 @@ def _bc_outputs(n: int = 3, *, with_time: bool = True) -> dict[str, Any]:
     dict a BC eval pass produces."""
     import torch
 
-    pkey = np.array([f"cust_{i}" for i in range(n)], dtype=object)
+    pkey = pa.array([f"cust_{i}" for i in range(n)])
     pred = torch.tensor([i % 2 == 0 for i in range(n)], dtype=torch.bool)
     # prob shape is pred.shape + (2,) for BC (see format_prediction
     # sanity checks): [P(False), P(True)] per row.
@@ -2068,7 +2068,7 @@ def test_eval_df_uses_adapter_normalized_seed_time() -> None:
 
     outputs = _bc_outputs(n=2, with_time=False)
     outputs["time"] = seed_time
-    outputs["pkey"] = np.array(["cust_0", "cust_1"], dtype=object)
+    outputs["pkey"] = pa.array(["cust_0", "cust_1"])
     outputs["pred"] = torch.tensor([True, False], dtype=torch.bool)
     outputs["prob"] = torch.tensor([[0.2, 0.8], [0.7, 0.3]])
     outputs["target"] = torch.tensor([[1], [0]], dtype=torch.long)
@@ -2090,7 +2090,7 @@ def test_build_eval_df_regression_formats_predictions() -> None:
         target_encoder=_reg_target_encoder(),
     )
     outputs = {
-        "pkey": np.array(["cust_0", "cust_1"], dtype=object),
+        "pkey": pa.array(["cust_0", "cust_1"]),
         "time": torch.tensor([1_592_956_800, 1_593_043_200]),
         "target": torch.tensor([[1.0], [2.0]]),
         "pred": torch.tensor([[1.5], [2.5]]),
@@ -2122,7 +2122,7 @@ def test_build_eval_df_forecasting_passes_future_timestamps() -> None:
     )
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         # adapter-normalized canonical ns (2020-06-24 / 2020-06-25)
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
@@ -2195,7 +2195,7 @@ def test_build_eval_df_multilabel_numeric_classes_skips_target_decode() -> None:
     )
     stub.num_targets = 2
     outputs = {
-        "pkey": np.array(["cust_0", "cust_1"], dtype=object),
+        "pkey": pa.array(["cust_0", "cust_1"]),
         "time": torch.tensor([1_592_956_800, 1_593_043_200]),
         "target": torch.tensor([[1, 0], [0, 1]], dtype=torch.long),
         "pred": torch.tensor([[1, 0], [1, 1]], dtype=torch.long),
@@ -2221,7 +2221,7 @@ def test_build_eval_df_multilabel_ranking_matches_legacy_long_format() -> None:
     stub.num_targets = 3
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
                      dtype=torch.long),
@@ -2262,7 +2262,7 @@ def test_build_eval_df_multilabel_ranking_numeric_classes_skips_target_decode(
     stub.num_targets = 2
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
                      dtype=torch.long),
@@ -2404,7 +2404,7 @@ def test_predict_non_lp_embeddings_only_omits_predictions(tmp_path,
 
     prediction = {
         'pkey':
-        np.array(['cust_0', 'cust_1'], dtype=object),
+        pa.array(['cust_0', 'cust_1']),
         'time':
         torch.tensor(
             [1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
@@ -2485,7 +2485,7 @@ def test_predict_non_lp_embeddings_only_chunks_without_prediction_artifact(
     import torch
 
     outputs = [{
-        'pkey': np.array([f'cust_{i}'], dtype=object),
+        'pkey': pa.array([f'cust_{i}']),
         'time': torch.tensor([1_592_956_800_000_000_000 + i]),
         'embedding': torch.tensor([[float(i), 0.0]]),
     } for i in range(3)]
@@ -2589,7 +2589,7 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
         callbacks=[],
         predict=lambda **_:
         [{
-            'pkey': np.array(['cust_0', 'cust_1'], dtype=object),
+            'pkey': pa.array(['cust_0', 'cust_1']),
             'time': times,
             'pred': values,
             'prob': None,
@@ -2780,17 +2780,18 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
 
 
 @pytest.mark.parametrize("keys", [
-    ["cust_0", "cust_1", "cust_2"],
+    pa.array(["cust_0", "cust_1", "cust_2"]),
+    pa.chunked_array([["cust_0", None], ["cust_2"]]),
     pa.array(["cust_0", None, "cust_2"]),
     pa.array([7, None, 2**63 + 11], type=pa.uint64()),
 ])
 @pytest.mark.parametrize("binary_labels", [True, False])
 @pytest.mark.parametrize("collect_counts", [True, False])
 def test_predict_streams_multiple_batches_into_single_partition(
-    tmp_path: Path, keys: list[str] | pa.Array,
+    tmp_path: Path, keys: pa.Array | pa.ChunkedArray,
     binary_labels: bool, collect_counts: bool,
 ) -> None:
-    """Preserve streamed keys, labels and counts for legacy and Arrow batches."""
+    """Preserve streamed Arrow keys, labels and counts across prediction batches."""
     class _PLModel:
         eval_top_k = None
         loss = object()
@@ -2806,9 +2807,7 @@ def test_predict_streams_multiple_batches_into_single_partition(
                 if callback.__class__.__name__ == '_ChunkedPredictionWriter')
             for batch_idx in range(3):
                 prediction = _bc_outputs(n=1)
-                prediction['pkey'] = (keys.slice(batch_idx, 1)
-                                      if isinstance(keys, pa.Array) else
-                                      np.asarray([keys[batch_idx]]))
+                prediction['pkey'] = keys.slice(batch_idx, 1)
                 pred = prediction.pop('pred')
                 prob = prediction.pop('prob')
                 prediction['logits'] = np.asarray([0.0])
@@ -2860,15 +2859,12 @@ def test_predict_streams_multiple_batches_into_single_partition(
     )
 
     output = pq.read_table(tmp_path / 'out' / 'predictions.parquet')
-    expected = keys.to_pylist() if isinstance(keys, pa.Array) else keys
+    expected = keys.to_pylist()
     assert output.column('CUSTOMER_ID').to_pylist() == expected
     assert result is trainer.writer.last_output
-    if isinstance(keys, pa.Array):
-        assert isinstance(result, dg_nested_mod.ArrowPredOutput)
-        assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
-        assert result.table.schema.field('CUSTOMER_ID').type == keys.type
-    else:
-        assert result.df['CUSTOMER_ID'].iloc[0] == expected[-1]
+    assert isinstance(result, dg_nested_mod.ArrowPredOutput)
+    assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
+    assert result.table.schema.field('CUSTOMER_ID').type == keys.type
     assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
     if counts is not None:
         assert counts.arrays['predicted_positive'] == 3
@@ -2893,7 +2889,7 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
         def predict(self, **_: Any) -> list[dict[str, Any]]:
             return [{
                 "pkey":
-                np.array(["cust_0", "cust_1"], dtype=object),
+                pa.array(["cust_0", "cust_1"]),
                 "time":
                 torch.tensor([
                     1_592_956_800_000_000_000,
@@ -3060,7 +3056,7 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),  # 2 LHS anchors
+        "pkey": pa.array([10, 11]),  # 2 LHS anchors
         "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3132,7 +3128,7 @@ def test_predict_lp_embeddings_only_never_enters_mips(tmp_path, top_k,
     import torch
 
     step_outputs = [{
-        'pkey': np.array(['user_a'], dtype=object),
+        'pkey': pa.array(['user_a']),
         'time': torch.tensor([1_700_000_000_000_000_000]),
         'lhs_embedding': torch.tensor([[1.0, 2.0]]),
     }]
@@ -3183,7 +3179,7 @@ def test_predict_lp_embeddings_only_uses_exact_temporal_rhs_catalog(
     import torch
 
     step_outputs = [{
-        'pkey': np.array(['user_a'], dtype=object),
+        'pkey': pa.array(['user_a']),
         'time': torch.tensor([1_700_000_000_000_000_000]),
         'lhs_embedding': torch.tensor([[1.0, 2.0]]),
     }]
@@ -3237,7 +3233,7 @@ def test_predict_lp_prediction_outputs_preserve_top_k_behavior(
 
     step_outputs = [{
         'pkey':
-        torch.tensor([10]),
+        pa.array([10]),
         'target':
         torch.arange(expected_top_k).reshape(1, -1),
         'score':
@@ -3320,7 +3316,7 @@ def test_predict_lp_no_embeddings_when_not_requested(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3348,7 +3344,7 @@ def test_predict_lp_queues_raw_rhs_catalog_for_checkpoint_reorder(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10]),
+        "pkey": pa.array([10]),
         "target": torch.tensor([[0, 2]]),
         "score": torch.tensor([[0.9, 0.7]]),
         "time": torch.tensor([1700000000]),
@@ -3378,7 +3374,7 @@ def test_predict_lp_exception_aborts_already_closed_partial_output(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3409,7 +3405,7 @@ def test_predict_lp_cleanup_failure_aborts_closed_output(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3446,7 +3442,7 @@ def test_predict_lp_cleanup_base_exception_preserves_prediction_error(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3485,7 +3481,7 @@ def test_predict_lp_writes_requested_partition_id(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3515,7 +3511,7 @@ def test_predict_lp_slices_rhs_embeddings_for_single_assigned_output_partition(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0], [1]]),
         "score": torch.tensor([[0.9], [0.8]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3573,19 +3569,19 @@ def test_predict_lp_writes_assigned_output_partitions(tmp_path) -> None:
 
     step_outputs = [
         {
-            "pkey": torch.tensor([10]),
+            "pkey": pa.array([10]),
             "target": torch.tensor([[0]]),
             "score": torch.tensor([[0.9]]),
             "time": torch.tensor([1700000000]),
         },
         {
-            "pkey": torch.tensor([11]),
+            "pkey": pa.array([11]),
             "target": torch.tensor([[1]]),
             "score": torch.tensor([[0.8]]),
             "time": torch.tensor([1700000001]),
         },
         {
-            "pkey": torch.tensor([12]),
+            "pkey": pa.array([12]),
             "target": torch.tensor([[2]]),
             "score": torch.tensor([[0.7]]),
             "time": torch.tensor([1700000002]),
@@ -3623,17 +3619,17 @@ def test_predict_lp_chunks_lhs_and_rhs_embeddings_by_output_partition(
 
     step_outputs = [
         {
-            "pkey": torch.tensor([10]),
+            "pkey": pa.array([10]),
             "time": torch.tensor([1700000000]),
             "lhs_embedding": torch.tensor([[10.0, 0.0]]),
         },
         {
-            "pkey": torch.tensor([11]),
+            "pkey": pa.array([11]),
             "time": torch.tensor([1700000001]),
             "lhs_embedding": torch.tensor([[11.0, 0.0]]),
         },
         {
-            "pkey": torch.tensor([12]),
+            "pkey": pa.array([12]),
             "time": torch.tensor([1700000002]),
             "lhs_embedding": torch.tensor([[12.0, 0.0]]),
         },
@@ -3695,7 +3691,7 @@ def test_predict_lp_rejects_embeddings_when_family_has_no_embedding_hook(
             return None  # ID-GNN / hybrid: no embedding hook
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3845,8 +3841,9 @@ def test_predict_bc_timestamp_is_ns_not_overflowed(tmp_path) -> None:
         task=task,
     )
 
-    assert out.df["created_at"].iloc[0] == pd.Timestamp("2014-07-23 00:00:00")
-    assert out.df["created_at"].iloc[1] == pd.Timestamp("2014-07-24 00:00:00")
+    assert out.table.column("created_at").to_pylist() == [
+        pd.Timestamp("2014-07-23 00:00:00"), pd.Timestamp("2014-07-24 00:00:00")
+    ]
 
 
 def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
@@ -3856,7 +3853,7 @@ def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
 
     step_outputs = [{
         "pkey":
-        torch.tensor([10, 11]),
+        pa.array([10, 11]),
         "target":
         torch.tensor([[0, 1], [2, 0]]),
         "score":
@@ -4012,7 +4009,7 @@ def _mc_target_encoder(classes: list[Any]) -> Any:
 
 def _chunked_eval_case(task: str, n: int = 7) -> tuple[Any, dict[str, Any]]:
     g = torch.Generator().manual_seed(0)
-    pkey = np.array([f'cust_{i}' for i in range(n)], dtype=object)
+    pkey = pa.array([f'cust_{i}' for i in range(n)])
     time = torch.arange(n) * 86_400_000_000_000 + 1_592_956_800_000_000_000
     if task == 'binary':
         return _EvalDFStub(), _bc_outputs(n)

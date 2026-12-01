@@ -2,15 +2,11 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Check Arrow key operations and packed IPC without object-array conversion."""
+"""Check exact primary keys and buffer sharing across Arrow batches."""
 
-import numpy as np
 import pyarrow as pa
 import pytest
-from kumo_core.diskgraph.arrow_keys import (
-    concatenate_keys,
-    keys_to_numpy,
-)
+from kumo_core.diskgraph.arrow_keys import concatenate_keys
 
 
 @pytest.mark.parametrize(
@@ -49,27 +45,6 @@ def test_no_key_batches() -> None:
     """Reject missing evaluation batches with an explicit error."""
     with pytest.raises(ValueError, match="At least one"):
         concatenate_keys([])
-
-
-@pytest.mark.parametrize(
-    "values",
-    [
-        pa.array([2**63 + 11, None, 7], type=pa.uint64()),
-        pa.array([2**53 + 3, None, -8], type=pa.int64()),
-        pa.chunked_array([["a"], [None, "c"]]),
-    ],
-)
-def test_legacy_numpy_conversion(values: pa.Array | pa.ChunkedArray) -> None:
-    """Keep nullable keys exact at a legacy consumer boundary."""
-    result = keys_to_numpy(values)
-    assert result.dtype == object
-    assert result.tolist() == values.to_pylist()
-
-
-def test_numpy_conversion_keeps_existing_array() -> None:
-    """Avoid copying keys already represented as NumPy arrays."""
-    values = np.array(["a", None], dtype=object)
-    assert keys_to_numpy(values) is values
 
 
 def test_concatenate_empty_placeholder() -> None:

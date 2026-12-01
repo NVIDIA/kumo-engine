@@ -235,13 +235,22 @@ def auto_setup_kumo_backend() -> bool:
     ],
 )
 @pytest.mark.parametrize("neighbors", [1, 2])
-def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
-    """Keep nullable link anchors exact when repeating recommendation rows."""
+@pytest.mark.parametrize("emit_embeddings", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_link_prediction_arrow_keys(
+    keys: pa.Array,
+    neighbors: int,
+    emit_embeddings: bool,
+    chunked: bool,
+) -> None:
+    """Keep nullable link anchors exact in recommendation and embedding rows."""
+    values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
     result = nested._build_ttng_lp_chunk_output(
         {
-            "pkey": keys,
+            "pkey": values,
             "target": torch.zeros(2, neighbors, dtype=torch.long),
             "score": torch.full((2, neighbors), 0.9),
+            "lhs_embedding": torch.ones(2, 3),
         },
         rhs_node_ids=np.array([0]),
         rhs_pk_arr=np.array(["right-a"]),
@@ -251,7 +260,7 @@ def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
         ignore_time_col=True,
         job_start_time=None,
         emit_predictions=True,
-        emit_embeddings=False,
+        emit_embeddings=emit_embeddings,
         lhs_table="left",
         rhs_table="right",
         embedding_extra_fields=set(),
@@ -259,6 +268,12 @@ def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
     )
     expected = keys.take(np.repeat(np.arange(2), neighbors))
     assert result.table.column("ENTITY").combine_chunks().equals(expected)
+    if emit_embeddings:
+        assert result.embedding is not None
+        assert result.embedding.column("ID").combine_chunks().equals(keys)
+        assert result.embedding.column("EMBEDDING").to_pylist() == [[1.0] * 3] * 2
+    else:
+        assert result.embedding is None
 
 
 @pytest.mark.parametrize("keys", KEYS)

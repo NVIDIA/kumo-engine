@@ -23,7 +23,6 @@ import pyarrow as pa
 import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
-from kumo_core.diskgraph.arrow_keys import keys_to_numpy
 from kumo_core.diskgraph.arrow_prediction import binary_prediction_table
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
@@ -174,22 +173,14 @@ def _build_ttng_lp_chunk_output(
     def _np(value: Any) -> Any:
         if value is None:
             return None
-        if isinstance(value, (pa.Array, pa.ChunkedArray)):
-            return keys_to_numpy(value)
         return value.detach().cpu().numpy() if isinstance(value, torch.Tensor) \
             else np.asarray(value)
 
-    lhs_keys = prediction.get('pkey')
+    lhs_keys: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
     time = _np(prediction.get('time'))
     if lhs_keys is None:
         raise RuntimeError('[TT-NG LP] predict outputs missing pkey')
-    arrow_keys = isinstance(lhs_keys, (pa.Array, pa.ChunkedArray))
-    lhs_pkey = _np(lhs_keys) if emit_embeddings or not arrow_keys else None
-    if arrow_keys:
-        n_rows = len(lhs_keys)
-    else:
-        assert lhs_pkey is not None
-        n_rows = lhs_pkey.shape[0]
+    n_rows = len(lhs_keys)
 
     if emit_predictions:
         target = _np(prediction.get('target'))
@@ -225,11 +216,8 @@ def _build_ttng_lp_chunk_output(
                 ]
             class_values = pa.array(values, type=rhs_pk_type, mask=missing,
                                     from_pandas=True)
-        if arrow_keys:
-            repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
-                np.repeat(np.arange(n_rows, dtype=np.int64), k)))
-        else:
-            repeated_keys = pa.array(np.repeat(lhs_pkey, k))
+        repeated_keys = (lhs_keys if k == 1 else lhs_keys.take(
+            np.repeat(np.arange(n_rows, dtype=np.int64), k)))
         arrays: list[pa.Array | pa.ChunkedArray] = [repeated_keys, class_values]
         names = [lhs_fkey_name, 'CLASS']
         if score is not None:
@@ -255,27 +243,26 @@ def _build_ttng_lp_chunk_output(
 
     embedding: pa.Table | None = None
     if emit_embeddings:
-        assert lhs_pkey is not None
         lhs_emb = prediction.get('lhs_embedding')
         if lhs_emb is None:
             raise RuntimeError(
                 '[TT-NG LP] predict output missing requested LHS embeddings')
         matrix = torch.as_tensor(lhs_emb).detach().cpu().numpy()
-        if matrix.shape[0] != lhs_pkey.shape[0]:
+        if matrix.shape[0] != n_rows:
             raise RuntimeError(
                 f'[TT-NG LP] LHS embedding rows ({matrix.shape[0]}) '
-                f'do not match anchors ({lhs_pkey.shape[0]})')
+                f'do not match anchors ({n_rows})')
         string_ids = (embedding_ids_as_string
-                      or lhs_pkey.dtype.kind in {'O', 'S', 'U'})
-        embedding_arrays: list[pa.Array] = [
-            (_arrow_string_array(lhs_pkey)
-             if string_ids else pa.array(lhs_pkey)),
-            pa.array(np.full(lhs_pkey.shape[0], lhs_table)),
+                      or pa.types.is_string(lhs_keys.type)
+                      or pa.types.is_large_string(lhs_keys.type))
+        embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
+            lhs_keys.cast(pa.string()) if string_ids else lhs_keys,
+            pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
         if lhs_table == rhs_table:
             embedding_arrays.append(
-                pa.array(np.full(lhs_pkey.shape[0], lhs_fkey_name)))
+                pa.array(np.full(n_rows, lhs_fkey_name)))
             embedding_names.append('NAME')
         flat_embedding = pa.array(matrix.reshape(-1))
         offsets = pa.array(
@@ -438,19 +425,25 @@ def _set_global_index(frame: pd.DataFrame, entity_start: int,
         frame.index = frame.index + entity_start
 
 
-def _pkey_frame(pkey: Any, fkey_names: list[str]) -> pd.DataFrame:
-    if isinstance(pkey, (pa.Array, pa.ChunkedArray)):
-        if len(fkey_names) != 1:
-            raise ValueError("An Arrow key array requires one key column")
-        return pa.table({fkey_names[0]: pkey}).to_pandas(
-            types_mapper=pd.ArrowDtype)
-    pkey_arr = pkey if isinstance(pkey, np.ndarray) else np.asarray(pkey)
-    pkey_arr = (pkey_arr.reshape(1, -1)
-                if pkey_arr.ndim == 1 else pkey_arr.transpose())
-    return pd.DataFrame({
-        fkey_name: pkey_arr[i]
-        for i, fkey_name in enumerate(fkey_names)
-    })
+def _pkey_frame(
+    pkey: pa.Array | pa.ChunkedArray,
+    fkey_names: list[str],
+) -> pd.DataFrame:
+    """Build a formatting frame directly from an Arrow key column.
+
+    Args:
+        pkey: Primary keys in output row order.
+        fkey_names: Single output column name for these keys.
+
+    Returns:
+        Frame retaining the Arrow key type and exact nullable values.
+
+    Raises:
+        ValueError: If more or fewer than one key column is supplied.
+    """
+    if len(fkey_names) != 1:
+        raise ValueError("An Arrow key array requires one key column")
+    return pa.table({fkey_names[0]: pkey}).to_pandas(types_mapper=pd.ArrowDtype)
 
 
 def _binary_distribution_from_stats(
@@ -1481,14 +1474,13 @@ class DiskgraphNestedTrainer(Trainer):
         ) -> PredOutput | ArrowPredOutput:
             # predict_step emits decoded ``pred`` + ``prob`` just like the
             # legacy predict_v2 path.
-            pkey = prediction.get('pkey')
+            pkey: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
             time = prediction.get('time')
             if pkey is None:
                 raise RuntimeError('[TT-NG] predict output missing pkey')
 
             fkey_names = list(task.train_table.foreign_key_columns)
-            if (isinstance(pkey, (pa.Array, pa.ChunkedArray))
-                    and self.task.task_type == TaskType.BINARY_CLASSIFICATION
+            if (self.task.task_type == TaskType.BINARY_CLASSIFICATION
                     and emit_predictions and not return_embeddings):
                 if top_k is not None:
                     raise ValueError("Binary prediction does not support top_k")
@@ -1892,8 +1884,6 @@ class DiskgraphNestedTrainer(Trainer):
         def _np(x: Any) -> Any:
             if x is None:
                 return None
-            if isinstance(x, (pa.Array, pa.ChunkedArray)):
-                return keys_to_numpy(x)
             return x.cpu().numpy() if isinstance(x, torch.Tensor) \
                 else np.asarray(x)
 
