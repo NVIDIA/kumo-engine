@@ -417,8 +417,10 @@ class NativeAnchors:
         from kumo.pytorch.data.model import ModelSourceBatch
 
         pa = self._pa
-        key = stage if isinstance(stage, str) else next(
-            k for k in runtime.raw_features if k.endswith("/" + stage["name"])
+        key = (
+            stage
+            if isinstance(stage, str)
+            else next(k for k in runtime.raw_features if k.endswith("/" + stage["name"]))
         )
         data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
