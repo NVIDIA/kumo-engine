@@ -36,15 +36,21 @@ def process_group() -> tuple[int, int, Any]:
 
 
 class Rendezvous:
-    def __init__(self, timeout: float = 1800.0) -> None:
+    """``follower``: a rank attached to a leader outside its process group (a notebook
+    kernel); it never leads, and shares nothing through the group's store."""
+
+    def __init__(self, timeout: float = 1800.0, *, follower: bool = False) -> None:
         self.rank, self.world, self._store = process_group()
+        self._follower = follower
+        if follower:
+            self._store = None
         self.namespace = f"kumo/runtime/{next(_RUNTIMES)}"
         self._timeout = timeout
         self._calls: dict[str, itertools.count] = {}
 
     @property
     def leader(self) -> bool:
-        return self.rank == 0
+        return self.rank == 0 and not self._follower
 
     @property
     def shared(self) -> bool:

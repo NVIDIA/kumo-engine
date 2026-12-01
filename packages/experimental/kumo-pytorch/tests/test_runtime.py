@@ -20,7 +20,16 @@ from pathlib import Path
 import pytest
 
 import kumo.settings
-from kumo.pytorch.runtime import Cluster, FaultPolicy, Runtime, current_runtime, set_runtime
+import torch
+
+from kumo.pytorch.runtime import (
+    Cluster,
+    FaultPolicy,
+    Runtime,
+    current_runtime,
+    set_runtime,
+    spawn_ranks,
+)
 from kumo.pytorch.runtime.store import FileArtifactStore
 
 pytest.importorskip("diskgraph")
@@ -40,7 +49,8 @@ from kumo.pytorch.api import (  # noqa: E402
     prepare,
 )
 from proto.gate import assert_identical  # noqa: E402
-from proto.workload import PASSES, Workload, build  # noqa: E402
+from proto.notebooks.lifecycle import DumpConfig, dump_batches, local_batches  # noqa: E402
+from proto.workload import PASSES, Workload, build, token_capped_contract  # noqa: E402
 
 PACKAGE = Path(__file__).resolve().parents[1]
 
@@ -334,6 +344,30 @@ def test_replicas_fetch_the_index_through_the_store(workload: Workload, tmp_path
     committed = [path.parent.name for path in (tmp_path / "store").glob("*/MANIFEST.json")]
     assert any(key.startswith("index-") for key in committed)
     assert list((workload.scratch / "replicas").glob("index-*/.kumo-manifest.json"))
+
+
+def test_spawned_ranks_adopt_the_leaders_task(workload: Workload, tmp_path: Path) -> None:
+    """A notebook kernel leads: its ranks attach, adopt its task and see local's batches."""
+    check = DumpConfig(task="sequence", out=str(tmp_path), batches=2)
+    with prepare(token_capped_contract(), None, workload.engine()) as plan:
+        task = plan.materialize(workload.anchors(), fit_split="train")
+        expected = [local_batches(task, check, rank, 2) for rank in range(2)]
+    runtime = Runtime(cluster=Cluster.subprocess(1), producers_per_feeder=2, channels=["tcp"])
+    with runtime:
+        with prepare(token_capped_contract(), None, workload.engine()) as plan:
+            task = plan.materialize(workload.anchors(), fit_split="train")
+            for _ in range(2):  # a second cell reuses the same feeders, plan and task
+                spawn_ranks(
+                    dump_batches, check, world_size=2, tasks={"sequence": task}, backend="gloo"
+                )
+                for rank in range(2):
+                    saved = torch.load(tmp_path / f"rank{rank}.pt", weights_only=False)
+                    assert saved["fingerprints"] == dict(task.fingerprints)
+                    assert_identical(saved["batches"], expected[rank])
+            health = runtime.feeder_health()
+            assert health[0]["open_tasks"] == 1 and health[0]["calls"]["materialize"] == 1
+        with pytest.raises(RuntimeError, match="only the leader"):
+            Runtime.attach(runtime.handle()).handle()
 
 
 def test_fault_policy_parses_lease_grace() -> None:

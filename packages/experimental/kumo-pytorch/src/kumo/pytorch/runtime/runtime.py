@@ -75,7 +75,7 @@ from kumo.pytorch.task import Task
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["Runtime", "current_runtime", "set_runtime"]
+__all__ = ["Runtime", "RuntimeHandle", "TaskHandle", "current_runtime", "set_runtime"]
 
 #: Channel preference when the runtime names none: same-host first, then the network.
 DEFAULT_CHANNELS = ("shm", "flight", "grpc", "tcp")
@@ -259,6 +259,71 @@ class Runtime:
         self.start()
         return HostedSource(self, engine, dataset, contract, inference)
 
+    # -- ranks outside the leader's process (a notebook kernel's spawned ranks) --------
+    def handle(self) -> RuntimeHandle:
+        """What a rank process needs to attach to this running runtime; picklable."""
+        if self.is_local:
+            raise ValueError("Runtime.local() has no feeders to attach to")
+        rendezvous, topology, _ = self._require_running()
+        if not rendezvous.leader:
+            raise RuntimeError("only the leader's runtime hands out a handle")
+        return RuntimeHandle(topology, self.prefetch, self.producers_per_feeder, self.channels)
+
+    @staticmethod
+    def attach(handle: RuntimeHandle) -> Runtime:
+        """A rank's runtime on the leader's feeders: running, never launches or releases.
+
+        Shutting it down closes this process's connections only; the leader frees tasks
+        and feeders.
+        """
+        runtime = Runtime(
+            cluster=Cluster.attached(handle.topology),
+            prefetch=handle.prefetch,
+            producers_per_feeder=handle.producers_per_feeder,
+            channels=handle.channels,
+        )
+        with runtime._lock:
+            runtime._rendezvous = Rendezvous(follower=True)
+            runtime._topology = handle.topology
+            runtime._active = runtime.cluster
+            runtime._state = "running"
+            runtime._finalizer = weakref.finalize(
+                runtime,
+                _release,
+                _Running(
+                    runtime._rendezvous, handle.topology, runtime._active, runtime._connections
+                ),
+            )
+        return runtime
+
+    def share(self, task: Task) -> TaskHandle:
+        """A materialized task, for ranks attached with `attach`; picklable."""
+        hosted = task._hosted
+        if not isinstance(hosted, _HostedTask) or hosted._runtime is not self:
+            raise ValueError("share takes a task materialized under this runtime")
+        return TaskHandle(task.contract, hosted._handoff)
+
+    def adopt(self, handle: TaskHandle) -> Task:
+        """The leader's task in this rank: the same fitted state, batches from the feeders."""
+        self._require_running()
+        hosted = _HostedTask(self, handle.handoff)
+        task = _rebuild_task(handle.contract, handle.handoff, hosted)
+        if dict(task.fingerprints) != dict(handle.handoff.fingerprints):
+            raise RuntimeError("the shared task does not match the one rebuilt here")
+        return task
+
+    def feeder_health(self) -> list[dict[str, Any]]:
+        """Per feeder: live producers, sessions, open plans and tasks, index fetches."""
+        _, topology, _ = self._require_running()
+
+        def health(feeder: object) -> dict[str, Any]:
+            assert isinstance(feeder, FeederRef)
+            sample = self._control(feeder).call("health")
+            assert isinstance(sample, Mapping)
+            return {"feeder": feeder.id, "host": feeder.host, "pid": feeder.pid, **sample}
+
+        return each(list(topology.feeders), health)
+
     def feeder_usage(self) -> list[dict[str, Any]]:
         """Per feeder: CPU seconds and resident memory (now and peak) of the feeder and its
         producers, and its host's busy CPU seconds, each at the time of the call."""
@@ -303,6 +368,24 @@ class Runtime:
                 f"no channel reaches feeder {feeder.id}: it serves {sorted(served)}, "
                 f"the runtime prefers {list(self.channels or DEFAULT_CHANNELS)}"
             )
+
+
+@dataclass(frozen=True)
+class RuntimeHandle:
+    """A running runtime's topology and delivery settings, for `Runtime.attach`."""
+
+    topology: Topology
+    prefetch: int
+    producers_per_feeder: int
+    channels: tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class TaskHandle:
+    """A materialized hosted task, for `Runtime.adopt` in another process."""
+
+    contract: DataLoaderSpec
+    handoff: _Handoff
 
 
 @dataclass

@@ -143,6 +143,8 @@ class FeederService(flight.FlightServerBase):
         self._lease_ttl = lease_ttl
         self._renewed = time.monotonic()
         self._usage = _Usage()
+        self._calls: dict[str, int] = {}
+        self._call_seconds: dict[str, float] = {}
         self._actions: dict[str, Callable[[Mapping[str, Any]], object]] = {
             "hello": self._hello,
             "health": self._health,
@@ -241,7 +243,13 @@ class FeederService(flight.FlightServerBase):
         try:
             body = wire.loads(action.body.to_pybytes())
             assert isinstance(body, Mapping)
+            started = time.monotonic()
             reply = wire.Reply("ok", self._actions[action.type](body))
+            with self._lock:
+                self._calls[action.type] = self._calls.get(action.type, 0) + 1
+                self._call_seconds[action.type] = (
+                    self._call_seconds.get(action.type, 0.0) + time.monotonic() - started
+                )
         except BaseException as error:
             reply = wire.error_reply(error)
         yield flight.Result(pa.py_buffer(wire.dumps(reply)))
@@ -256,7 +264,17 @@ class FeederService(flight.FlightServerBase):
 
     def _health(self, body: Mapping[str, Any]) -> dict[str, Any]:
         alive = [process.poll() is None for process in self._processes]
-        return {"producers_alive": sum(alive), "sessions": len(self._sessions)}
+        with self._lock:
+            sessions = list(self._sessions.values())
+            calls, seconds = dict(self._calls), dict(self._call_seconds)
+        return {
+            "producers_alive": sum(alive),
+            "sessions": len(sessions),
+            "open_plans": sum(len(session.plans) for session in sessions),
+            "open_tasks": sum(len(session.tasks) for session in sessions),
+            "calls": calls,
+            "call_seconds": seconds,
+        }
 
     def _renew_lease(self, body: Mapping[str, Any]) -> None:
         self._renewed = time.monotonic()

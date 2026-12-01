@@ -23,7 +23,14 @@ from kumo.pytorch.runtime.cluster import (
     Launcher,
     Resources,
 )
-from kumo.pytorch.runtime.runtime import Runtime, current_runtime, set_runtime
+from kumo.pytorch.runtime.ranks import RankContext, spawn_ranks
+from kumo.pytorch.runtime.runtime import (
+    Runtime,
+    RuntimeHandle,
+    TaskHandle,
+    current_runtime,
+    set_runtime,
+)
 from kumo.pytorch.runtime.staging import DeviceStaging
 
 __all__ = [
@@ -36,7 +43,11 @@ __all__ = [
     "LaunchHandle",
     "Launcher",
     "Resources",
+    "RankContext",
     "Runtime",
+    "RuntimeHandle",
+    "TaskHandle",
     "current_runtime",
     "set_runtime",
+    "spawn_ranks",
 ]

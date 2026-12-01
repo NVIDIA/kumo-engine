@@ -159,3 +159,68 @@ What the numbers say:
 
 - Rank 0 ran under a dedicated instance profile (`arch04-proto-launcher`: EC2 run/terminate/tag on `purpose=arch04-proto` resources, `Describe*`, `iam:PassRole` on the feeder and its own role, S3 on the bucket, SSM); feeders and Ray workers under `arch04-proto-node` (S3 on the bucket, SSM). No user credentials or SSH keys were copied to any host; access was over SSM. `ray up` ran from the GPU host with a throwaway key pair, head m6i.xlarge plus two i4i.4xlarge workers advertising `feeder_host: 1`; the GPU host joined with 0 CPUs (proto/ray-cluster.yaml documents both).
 - The sequence model's calendar constant was CPU-only (`e2e/flows/hm_pragma.py`); fixed to follow the batch's device.
+
+# Stage 4: notebook sessions (NB-a, NB-b)
+
+One notebook, proto/notebooks/pragma_lifecycle.ipynb, run headless with papermill; only the parameters differ. Executed copies: [NB-a](notebooks/pragma_lifecycle.ipynb), [NB-b](notebooks/pragma_lifecycle_nb_b.ipynb).
+
+    papermill pragma_lifecycle.ipynb out.ipynb -p CLUSTER '{"kind": "subprocess"}' -p FEEDERS 1 -p PRODUCERS 16 -p CHANNEL shm -p PRETRAIN_STEPS 800 -p FINETUNE_STEPS 400 -p VAL_STEPS 150
+    papermill pragma_lifecycle.ipynb out.ipynb -p CLUSTER ec2.json -p FEEDERS 2 -p PRODUCERS 16 -p CHANNEL tcp ...
+
+The kernel starts the runtime once, then prepares and materializes every plan on the owner feeder. Each training cell spawns 4 rank processes (`spawn_ranks`, one per GPU, NCCL, DDP); they attach to the kernel's feeders and adopt its task, and stage batches on their GPU (`DeviceStaging`). The cells:
+
+1. start the runtime;
+2. the PRAGMA-style contract: H&M size M, token-capped batches (up to 256 customers, `max_tokens=2048` history tokens, scheme A, chunks of 8), targets masked values (price, channel), next article (a causal branch over the last 48 articles) and a customer segment (contrastive);
+3. the byte-identical check (below);
+4. pretraining: masked value + next token + 0.1 x contrastive, the package's objectives (global means under DDP), 800 steps per rank;
+5. fine-tuning on a new plan over the same index: the pretrained bound contract with "buys next week" as the label; encoder frozen, LoRA rank 8 and a two-class head; 400 steps per rank, then val AUROC over 150 batches per rank; the same with a randomly initialized encoder as the no-pretraining baseline;
+6. batch inference over all 200,000 test anchors in inference mode, one Parquet per rank;
+7. shutdown.
+
+Hosts: rank host **g4dn.12xlarge** (4 x T4 16 GB, 48 vCPU, $3.91/h; g5.12xlarge had no capacity, FINDINGS F55), Deep Learning Base OSS Nvidia Driver AMI (Ubuntu 22.04), torch 2.12.0+cu130. NB-b feeders: 2 x i4i.4xlarge ($1.37/h each), Ubuntu 22.04, the stage-2 environment, index from the S3 store. One AZ (us-west-2c).
+
+## Per cell
+
+Batches/s is steady state summed over 4 ranks; rank wait is the step's wait for the next staged batch (F41), averaged over ranks; GPU utilization is `nvidia-smi` every 100 ms per GPU during the pass; rank startup is kernel spawn to tasks adopted in the slowest rank, included in the cell's wall time.
+
+| Cell | NB-a wall | NB-a b/s | NB-a wait ms | NB-a GPU % | NB-b wall | NB-b b/s | NB-b wait ms | NB-b GPU % | Feeders |
+|---|---|---|---|---|---|---|---|---|---|
+| start runtime | 3.5 s | | | | 111.7 s (EC2 boot) | | | | launched (once) |
+| prepare + materialize pretraining plan | 48.9 s | | | | 53.7 s | | | | reused |
+| byte-identical check (3 batches x 4 ranks) | 63.7 s | | | | 65.3 s | | | | reused |
+| pretrain, 800 steps/rank | 41.7 s | 125.4 | 0.07 | 52.2 | 41.3 s | 129.5 | 0.37 | 53.5 | reused |
+| prepare + materialize fine-tune plan | 23.1 s | | | | 30.9 s | | | | reused |
+| fine-tune (pretrained), 400 steps/rank | 34.8 s | 174.1 | 12.82 | 45.8 | 34.3 s | 186.0 | 13.98 | 48.5 | reused |
+| fine-tune (no pretraining), 400 steps/rank | 26.7 s | 185.7 | 0.33 | 49.1 | 27.4 s | 176.8 | 0.85 | 48.0 | reused |
+| inference, 1,035 batches/rank | 50.9 s | 393.4 | 3.51 | 17.1 | 56.3 s | 471.4 | 3.14 | 20.3 | reused |
+| shutdown | 0.1 s | | | | 0.5 s; instances gone from `find` 2.7 s later | | | | released |
+
+Rank startup was 13.7-13.8 s in every training cell of both runs (F48). The first pass over the fine-tune task waited 12.8-14.0 ms per batch with a 5.7-6.1 s first batch; the second pass over the same task 0.3-0.9 ms and 0.7-0.9 s (F52).
+
+**Feeders reused:** the feeder table after every cell shows the same feeder pids and session from start to shutdown in both runs; `open_plan` was called once per plan (2), `materialize` once per task (3: pretraining, fine-tuning, inference), nothing was launched after the first cell. In NB-b the index was published by the owner and fetched by the replica once per plan (F51).
+
+## Byte-identical check
+
+The spawned ranks saved their first 3 batches of epoch 0 as delivered (before device staging); the kernel built the same rank's batches under a nested `Runtime.local()` from a local plan over the same index and compared them with `proto.gate.assert_identical` (every tensor's dtype, shape and bytes, every metadata field, key order) plus task fingerprints: **12 batches over 4 ranks identical** in NB-a and in NB-b. Beyond that, NB-a and NB-b produced identical loss curves and metrics to 4 decimals (F53).
+
+## Losses and metrics
+
+| | NB-a | NB-b |
+|---|---|---|
+| pretraining, first to last 25-step window: masked value / next article / contrastive | 12.557 -> 0.795 / 25.406 -> 8.094 / 4.700 -> 3.304 | identical |
+| fine-tune loss, pretrained / baseline | 0.392 -> 0.289 / 0.347 -> 0.288 | identical |
+| val AUROC, pretrained / no pretraining | 0.8354 / 0.8359 | identical |
+| test AUROC (200,000 anchors, generator's labels) | 0.8348 | identical |
+
+Pretraining losses fall in every objective. Pretraining did not help the downstream task at this budget (800 pretraining steps, 400 fine-tuning steps, a 64-wide encoder): the frozen random encoder with LoRA and a head matches it, so the label is learnable from shallow features; the lifecycle, not the model, is the point here.
+
+## What the numbers say
+
+- **F4 is resolved by building it:** the kernel leads and ranks follow with a handle; one feeder set, one index and the kernel's plans serve every cell (F47).
+- **Both runs are GPU-bound on T4:** rank wait under 0.4 ms per batch while training, so colocated and remote feeders train at the same rate; NB-b adds 112 s of cold start and $2.74/h (F56). On this host the notebook's own costs dominate: rank spawn 14 s per cell (F48), plan materialize 23-54 s, first-pass warm-up (F52).
+- **Cost:** GPU host up 32 min for setup and four runs (a first NB-a/NB-b pair, superseded by a rerun with the final code), ~$2.10; two feeders for ~8 min per NB-b run.
+
+## Infrastructure and credentials
+
+- The GPU host ran under `arch04-proto-nb-launcher` (EC2 run/terminate/tag on `purpose=arch04-proto`, `Describe*`, `iam:PassRole` on the feeder role, S3 on the bucket's `nb/` prefix and read on `bundle/`, SSM); feeders under `arch04-proto-nb-node` (S3 as above, SSM). Feeders fetched the environment with their instance profile (awscli in the bootstrap), not presigned URLs (F42). Access was SSM only; no user credentials or keys were copied to a host. All instances, both roles and profiles, and the `nb/` prefix were deleted afterwards.
+- After the stage-4 changes, on devapp_dk: `python -m pytest tests -q` -> 2968 passed, 3 skipped (adds `test_spawned_ranks_adopt_the_leaders_task`); `python -m pytest proto/test_gate.py -q` -> 34 passed.
