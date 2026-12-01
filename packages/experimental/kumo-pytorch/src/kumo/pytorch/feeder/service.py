@@ -4,7 +4,7 @@
 
 """The feeder service: control and task faces over Flight, and P producer processes.
 
-Control: ``hello``, ``renew_lease``, ``publish``, ``fetch``, ``shutdown``. Task:
+Control: ``hello``, ``renew_lease``, ``reset``, ``publish``, ``fetch``, ``shutdown``. Task:
 ``open_plan`` and ``materialize`` (the owner, called by rank 0), ``open_task`` (every
 feeder: forwarded to its producers through the pure open path), ``count``, ``close_*``.
 The data face is the producers' channels. Every task call carries the runtime's session.
@@ -52,6 +52,13 @@ def index_key(path: str) -> str:
     return f"index-{path.rstrip('/').rsplit('/', 1)[-1]}"
 
 
+def _fence(client: ControlClient, generation: int) -> None:
+    try:
+        client.call_within(2.0, "fence", generation=generation)
+    except Exception:
+        pass  # a dead producer: health reports it, the leader decides
+
+
 @dataclass
 class _Session:
     plans: dict[str, tuple[Plan, EngineSpec]] = field(default_factory=dict)
@@ -95,10 +102,12 @@ class FeederService(flight.FlightServerBase):
         self._clients: list[ControlClient] = []
         self._lease_ttl = lease_ttl
         self._renewed = time.monotonic()
+        self._generation = 0
         self._actions: dict[str, Callable[[Mapping[str, Any]], object]] = {
             "hello": self._hello,
             "health": self._health,
             "renew_lease": self._renew_lease,
+            "reset": self._reset,
             "open_plan": self._open_plan,
             "materialize": self._materialize,
             "open_task": self._open_task,
@@ -157,6 +166,7 @@ class FeederService(flight.FlightServerBase):
         """
         ready = {
             **self._labels,
+            "generation": self._generation,
             "control": f"grpc+tcp://{self._advertise}:{self.port}",
             "host": here(),
             "pid": os.getpid(),
@@ -209,8 +219,27 @@ class FeederService(flight.FlightServerBase):
         alive = [process.poll() is None for process in self._processes]
         return {"producers_alive": sum(alive), "sessions": len(self._sessions)}
 
-    def _renew_lease(self, body: Mapping[str, Any]) -> None:
+    def _renew_lease(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Renew at the leader's roster generation; a lease from an older generation is refused.
+
+        A newer generation goes to the producers first, so a rank holding it is served.
+        """
+        generation = int(body.get("generation", 0))
+        alive = sum(process.poll() is None for process in self._processes)
+        if generation < self._generation:
+            return {"accepted": False, "generation": self._generation, "producers_alive": alive}
+        if generation > self._generation:
+            each(self._clients, lambda client: _fence(client, generation))  # type: ignore[arg-type]
+            self._generation = generation
         self._renewed = time.monotonic()
+        return {"accepted": True, "generation": generation, "producers_alive": alive}
+
+    def _reset(self, body: Mapping[str, Any]) -> None:
+        """Drop every session: a re-adopting leader's predecessor never closed its own."""
+        with self._lock:
+            sessions = list(self._sessions)
+        for session in sessions:
+            self._close_session({"session": session})
 
     def _store_for(self, body: Mapping[str, Any]) -> ArtifactStore:
         uri = body.get("store") or self._store_uri

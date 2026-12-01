@@ -25,7 +25,7 @@ import threading
 import uuid
 import warnings
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -41,22 +41,25 @@ from kumo.pytorch.data.model import ModelSourceBatch
 from kumo.pytorch.dataset import Dataset, Parquet, TableSource, _local_parquet_files
 from kumo.pytorch.dealing import DealIterator, DealState
 from kumo.pytorch.engine import Engine
-from kumo.pytorch.runtime import wire
-from kumo.pytorch.runtime.channels import Connection, get_channel, here
+from kumo.pytorch.runtime import faults, wire
+from kumo.pytorch.runtime.channels import Connection, Pipe, get_channel, here
 from kumo.pytorch.runtime.cluster import (
     Artifact,
     ArtifactSet,
     Cluster,
+    FaultPolicy,
     FeederRef,
-    ReplicaManifest,
     Resources,
     Topology,
+    parse_duration,
 )
 from kumo.pytorch.runtime.control import each
 from kumo.pytorch.runtime.delivery import (
     DealtPass,
     DeliveryStats,
     Stream,
+    StreamStalled,
+    _Counts,
     parse_bytes,
     striped_pass,
 )
@@ -112,8 +115,11 @@ class Runtime:
         self._rendezvous: Rendezvous | None = None
         self._topology: Topology | None = None
         self._active: Cluster | None = None
-        self._connections: dict[tuple[str, int], tuple[str, Connection]] = {}
+        self._connections: dict[str, tuple[str, Connection]] = {}
         self._opened: set[tuple[str, int, str]] = set()
+        self._rejoins: dict[str, Callable[[FeederRef], None]] = {}
+        self._excluded: set[tuple[int, int, int]] = set()  # (slot, incarnation, producer)
+        self._retried: set[tuple[int, int, int]] = set()
         self._finalizer: weakref.finalize | None = None
         self.stats = DeliveryStats()
 
@@ -132,6 +138,8 @@ class Runtime:
             return Runtime.local()
         if isinstance(cluster.get("resources"), Mapping):
             cluster["resources"] = Resources(**cluster["resources"])
+        if isinstance(cluster.get("policy"), Mapping):
+            cluster["policy"] = FaultPolicy(**cluster["policy"])
         factories = {
             "subprocess": Cluster.subprocess,
             "endpoints": Cluster.endpoints,
@@ -188,10 +196,16 @@ class Runtime:
             key = f"{rendezvous.namespace}/topology"
             if rendezvous.leader:
                 try:
-                    topology = self.cluster.start(self.producers_per_feeder)
+                    topology = self.cluster.start(
+                        self.producers_per_feeder,
+                        on_change=lambda changed: rendezvous.set_latest("roster", changed),
+                        rejoin=self._rejoin,
+                        reports=rendezvous.reports,
+                    )
                 except BaseException as error:
                     rendezvous.fail(key, error)
                     raise
+                rendezvous.set_latest("roster", topology)
                 rendezvous.publish(key, topology)
                 active = self.cluster
             else:
@@ -272,13 +286,30 @@ class Runtime:
         control.session = topology.session
         return control
 
+    def _latest_topology(self) -> Topology:
+        """The newest roster generation this rank has seen (rank 0: its own)."""
+        rendezvous, topology, active = self._require_running()
+        latest = active.topology if rendezvous.leader else rendezvous.latest("roster")
+        if isinstance(latest, Topology) and latest.generation >= topology.generation:
+            self._topology = latest
+        return self._topology  # type: ignore[return-value]
+
+    def _rejoin(self, feeder: FeederRef) -> None:
+        """Rank 0: bring a replacement feeder to every open plan and task before it serves."""
+        for step in list(self._rejoins.values()):
+            step(feeder)
+
+    def _report(self, slot: int, incarnation: int, kind: str) -> None:
+        rendezvous, _, _ = self._require_running()
+        rendezvous.report(slot, incarnation, kind)
+
     def _connection(self, feeder: FeederRef, producer: int) -> tuple[str, Connection]:
-        """Per (rank, feeder): the first preferred channel the feeder serves and can reach."""
-        key = (feeder.id, producer)
+        """Per (rank, producer): the first preferred channel the producer serves and can reach."""
+        served = feeder.producers[producer].endpoints
+        key = repr(sorted(served.items()))
         with self._lock:
             if key in self._connections:
                 return self._connections[key]
-            served = feeder.producers[producer].endpoints
             for name in self.channels or DEFAULT_CHANNELS:
                 if name not in served:
                     continue
@@ -315,7 +346,7 @@ def _release(running: _Running) -> None:
         return
     if not rendezvous.wait_arrivals("closed", rendezvous.world - 1):
         logger.warning("not every rank shut down its runtime; releasing the feeders anyway")
-    for _, control in active.iter_feeders(topology):
+    for _, control in active.iter_feeders(active.topology or topology):
         try:
             control.session = topology.session
             control.call("close_session")
@@ -394,24 +425,41 @@ class HostedSource:
         self._dataset = dataset
         self._plan_id: str | None = None
         self._index: str | None = None
-        self._replicas: ReplicaManifest | None = None
+        self._artifact: Artifact | None = None
+        self._locations: dict[str, dict[str, str]] = {}  # feeder id -> owner path -> its copy
         self._tasks: list[_HostedTask] = []
+        self._name = f"plan/{uuid.uuid4().hex}"
+        self._opening: dict[str, Any] = {
+            "contract": contract,
+            "engine": self._engine,
+            "dataset": ship_dataset(dataset),
+            "inference": inference,
+        }
         rendezvous, topology, active = runtime._require_running()
         if rendezvous.leader:
             owner = topology.owner()
-            opened = runtime._control(owner).call(
-                "open_plan",
-                contract=contract,
-                engine=self._engine,
-                dataset=ship_dataset(dataset),
-                inference=inference,
-            )
+            opened = runtime._control(owner).call("open_plan", **self._opening)
             assert isinstance(opened, Mapping)
             self._plan_id, self._index = str(opened["plan"]), str(opened["index"])
-            index = Artifact(str(opened["key"]), self._index)
-            self._replicas = active.replicate(
-                ArtifactSet((index,)), owner, topology.replicas_of(owner)
+            self._artifact = Artifact(str(opened["key"]), self._index)
+            replicas = active.replicate(
+                ArtifactSet((self._artifact,)), owner, topology.replicas_of(owner)
             )
+            self._locations = {fid: dict(paths) for fid, paths in replicas.locations.items()}
+            runtime._rejoins[self._name] = self._rejoin
+
+    def _rejoin(self, feeder: FeederRef) -> None:
+        """A replacement feeder gets the index (the owner slot also reopens the plan)."""
+        runtime = self._runtime
+        _, topology, active = runtime._require_running()
+        assert self._artifact is not None and self._index is not None
+        if feeder.slot == 0:
+            opened = runtime._control(feeder).call("open_plan", **self._opening)
+            assert isinstance(opened, Mapping)
+            self._plan_id = str(opened["plan"])
+            self._locations[feeder.id] = {self._index: str(opened["index"])}
+        else:
+            self._locations[feeder.id] = dict(active.fetch_to(feeder, (self._artifact,)))
 
     # A SampleSource whose reads are refused: no data on the driver.
     def build(self, spec: SampleSpec, requests: Sequence[SampleRequest]) -> list[BuiltSample]:
@@ -488,8 +536,7 @@ class HostedSource:
         recipe: TaskRecipe = info.recipe  # type: ignore[attr-defined]
         replicas = topology.replicas_of(owner)
         locations: dict[str, dict[str, str]] = {
-            feeder.id: dict(self._replicas.locations.get(feeder.id, {})) if self._replicas else {}
-            for feeder in topology.feeders
+            feeder.id: dict(self._locations.get(feeder.id, {})) for feeder in topology.feeders
         }
         if owner.id in staged:
             owner_path = staged[owner.id].source.path  # type: ignore[union-attr]
@@ -517,12 +564,29 @@ class HostedSource:
                     f"feeder {feeder.id} opened a task that differs from the owner's: "
                     f"{dict(found)} vs {expected}"
                 )
+
+        def rejoin(feeder: FeederRef) -> None:
+            moved = dict(self._locations.get(feeder.id, {}))
+            restaged = _stage_anchors(runtime, dataclasses.replace(topology, feeders=(feeder,)), anchors)
+            if feeder.id in restaged and owner.id in staged:
+                moved[staged[owner.id].source.path] = restaged[feeder.id].source.path  # type: ignore[union-attr]
+            found = open_on_with(feeder, recipe.relocated(moved))
+            if dict(found) != expected:
+                raise RuntimeError(f"replacement {feeder.id} opened a different task: {dict(found)}")
+
+        def open_on_with(feeder: FeederRef, relocated: TaskRecipe) -> Mapping[str, str]:
+            opened = runtime._control(feeder).call("open_task", key=key, recipe=relocated)
+            assert isinstance(opened, Mapping)
+            return opened
+
+        runtime._rejoins[f"task/{key}"] = rejoin
         return _Handoff(key, recipe, recipes, expected, tuple(info.splits))  # type: ignore[attr-defined]
 
     def close(self) -> None:
         for task in self._tasks:
             task.close()
         self._tasks.clear()
+        self._runtime._rejoins.pop(self._name, None)
 
 
 class _HostedAnchors:
@@ -552,34 +616,124 @@ class _HostedAnchors:
 
 
 class _HostedTask:
-    """A hosted `Task`'s backend: routes K producer streams and merges them in order."""
+    """A hosted `Task`'s backend: routes K producer streams and merges them in order.
+
+    Logical stream k goes to slot k mod N, producer k // N, as the newest roster this
+    rank has seen fills that slot. When a stream fails the rank retries the same
+    producer once (a dropped connection), then routes stream k to another producer on
+    its own, excludes the failed one and reports it to the leader. No other rank is
+    involved: batches are pure, so the new producer sends the same bytes.
+    """
 
     def __init__(self, runtime: Runtime, handoff: _Handoff) -> None:
         self._runtime = runtime
         self._handoff = handoff
         self._closed = False
         _, topology, _ = runtime._require_running()
-        self._topology = topology
-        self.producers = sum(len(feeder.producers) for feeder in topology.feeders)
+        self._session = topology.session
+        self._per_feeder = runtime.producers_per_feeder
+        self.producers = topology.replicas * self._per_feeder
+        assert runtime.cluster is not None
+        hedge = runtime.cluster.policy.hedge_after
+        self._stall_after = parse_duration(hedge) if hedge else None
 
-    def _route(self, producer: int) -> tuple[FeederRef, int]:
-        """Producer k runs on feeder k mod N, as that feeder's producer k // N."""
-        feeders = self._topology.feeders
-        return feeders[producer % len(feeders)], producer // len(feeders)
+    def _candidates(self, k: int, slots: int) -> list[tuple[int, int]]:
+        """Its own producer first, then the same producer index on other feeders, then the rest."""
+        home, local = k % slots, k // slots
+        order = [(home, local)]
+        for step in range(1, slots):
+            order += [((home + step) % slots, (local + j) % self._per_feeder) for j in range(self._per_feeder)]
+        order += [(home, (local + j) % self._per_feeder) for j in range(1, self._per_feeder)]
+        return order
 
-    def _open(self, producer: int, request: Mapping[str, Any]) -> Any:
-        feeder, local = self._route(producer)
+    def _connect(
+        self,
+        feeder: FeederRef,
+        local: int,
+        request: Mapping[str, Any],
+        make: Callable[[Pipe, int], Stream],
+        rank: int,
+        generation: int,
+    ) -> Stream:
+        if faults.flag(f"cut.rank{rank}.slot{feeder.slot}"):
+            raise ConnectionRefusedError(f"drill: rank {rank} cut from slot {feeder.slot}")
         runtime = self._runtime
         name, connection = runtime._connection(feeder, local)
-        full_key = f"{self._topology.session}/{self._handoff.key}"
-        opened = (feeder.id, local, full_key)
-        if name == "inprocess" and opened not in runtime._opened:
-            connection.open_task(full_key, self._handoff.recipes[feeder.id])
-            runtime._opened.add(opened)
-        return connection.open({**request, "task": full_key})
+        full_key = f"{self._session}/{self._handoff.key}"
+        opened = (feeder.control, local, full_key)
+        if name == "inprocess":
+            generation = 0  # producers hosted in this rank hold no lease to fence
+            if opened not in runtime._opened:
+                connection.open_task(full_key, self._handoff.recipes[feeder.id])
+                runtime._opened.add(opened)
+        pipe = connection.open({**request, "task": full_key, "generation": generation})
+        stream = make(pipe, feeder.slot)
+        stream.target = (feeder.slot, feeder.incarnation, local)
+        faults.record("stream opened", rank=rank, target=stream.target, generation=generation)
+        return stream
+
+    def _exclude(self, target: tuple[int, int, int], error: BaseException, rank: int) -> None:
+        """Stop using a producer; a stalled one takes its whole feeder with it (it is paused)."""
+        slot, incarnation, local = target
+        runtime = self._runtime
+        stalled = isinstance(error, StreamStalled)
+        locals_ = range(self._per_feeder) if stalled else (local,)
+        with runtime._lock:
+            fresh = not any((slot, incarnation, p) in runtime._excluded for p in range(self._per_feeder))
+            runtime._excluded.update((slot, incarnation, p) for p in locals_)
+        faults.record("excluded", rank=rank, target=target, stalled=stalled, error=repr(error))
+        if fresh:
+            runtime._report(slot, incarnation, "slow" if stalled else "unreachable")
+
+    def _open_stream(
+        self,
+        k: int,
+        rank: int,
+        request: Mapping[str, Any],
+        make: Callable[[Pipe, int], Stream],
+        failure: tuple[Stream, BaseException] | None,
+    ) -> Stream:
+        runtime = self._runtime
+        topology = runtime._latest_topology()
+        error: BaseException | None = None
+        if failure is not None:
+            failed, error = failure
+            target = failed.target
+            assert isinstance(target, tuple)
+            faults.record("stream failed", rank=rank, stream=k, target=target, error=repr(error))
+            retry = isinstance(error, ConnectionError) and not isinstance(error, wire.FencedError)
+            feeder = topology.slot(target[0])
+            if retry and target not in runtime._retried and feeder is not None and feeder.incarnation == target[1]:
+                runtime._retried.add(target)
+                try:
+                    stream = self._connect(feeder, target[2], request, make, rank, topology.generation)
+                    faults.record("reconnected", rank=rank, stream=k, target=target)
+                    return stream
+                except Exception as again:
+                    error = again
+            self._exclude(target, error, rank)
+        if topology.failed:
+            raise RuntimeError(f"the leader failed the job: {topology.failed}")
+        for slot, local in self._candidates(k, topology.replicas):
+            feeder = topology.slot(slot)
+            if feeder is None or local >= len(feeder.producers):
+                continue
+            target = (slot, feeder.incarnation, local)
+            if target in runtime._excluded:
+                continue
+            try:
+                stream = self._connect(feeder, local, request, make, rank, topology.generation)
+            except Exception as failed_open:
+                error = failed_open
+                self._exclude(target, failed_open, rank)
+                continue
+            if failure is not None:
+                faults.record("rerouted", rank=rank, stream=k, to=target, generation=topology.generation)
+            return stream
+        raise RuntimeError(f"rank {rank} can reach no feeder for stream {k}") from error
 
     def count(self, selection: SplitSelection) -> int:
-        owner = self._topology.owner()
+        owner = self._runtime._latest_topology().owner()
         value = self._runtime._control(owner).call(
             "count", key=self._handoff.key, split=selection
         )
@@ -589,24 +743,26 @@ class _HostedTask:
     def host_batches(self, arguments: Mapping[str, object], start: int) -> Iterator[Batch]:
         rank = int(arguments["rank"])  # type: ignore[arg-type]
         count = self.producers
-        streams = []
-        for offset in range(count):
-            producer = (rank + offset) % count
-            pipe = self._open(
-                producer,
-                {
-                    "mode": "stripes",
-                    "arguments": dict(arguments),
-                    "first": start + offset,
-                    "step": count,
-                    "start": start,
-                },
+        runtime = self._runtime
+
+        def make(pipe: Pipe, slot: int) -> Stream:
+            return Stream(
+                pipe, budget=runtime.prefetch, streams=count, stats=runtime.stats,
+                stall_after=self._stall_after, rank=rank, slot=slot,
             )
-            streams.append(
-                Stream(pipe, budget=self._runtime.prefetch, streams=count, stats=self._runtime.stats)
-            )
-        self._runtime.stats.streams += count
-        return striped_pass(streams)
+
+        def open_stream(k: int, taken: int, failure: tuple[Stream, BaseException] | None) -> Stream:
+            request = {
+                "mode": "stripes",
+                "arguments": dict(arguments),
+                "first": start + k + taken * count,
+                "step": count,
+                "start": start,
+            }
+            return self._open_stream((rank + k) % count, rank, request, make, failure)
+
+        runtime.stats.streams += count
+        return striped_pass(open_stream, count)
 
     def host_deal(
         self, arguments: Mapping[str, object], *, chunk_anchors: int, start: DealState | None
@@ -614,35 +770,36 @@ class _HostedTask:
         total = self.count(split_selection(arguments["split"]))  # type: ignore[arg-type]
         chunks = -(-total // chunk_anchors)
         count = self.producers
+        rank = int(arguments["rank"])  # type: ignore[arg-type]
+        runtime = self._runtime
 
-        def open_stream(producer: int, counts: Any, first_chunk: int) -> Stream:
-            pipe = self._open(
-                producer,
-                {
-                    "mode": "deal",
-                    "arguments": dict(arguments),
-                    "rank": arguments["rank"],
-                    "world_size": arguments["world_size"],
-                    "producers": count,
-                    "producer": producer,
-                    "chunk_anchors": chunk_anchors,
-                    "first_chunk": first_chunk,
-                },
-            )
-            return Stream(
-                pipe,
-                budget=self._runtime.prefetch,
-                streams=count,
-                counts=counts,
-                stats=self._runtime.stats,
-            )
+        def open_stream(
+            producer: int, counts: _Counts, first_chunk: int, failure: tuple[Stream, BaseException] | None
+        ) -> Stream:
+            def make(pipe: Pipe, slot: int) -> Stream:
+                return Stream(
+                    pipe, budget=runtime.prefetch, streams=count, counts=counts, stats=runtime.stats,
+                    stall_after=self._stall_after, rank=rank, slot=slot,
+                )
 
-        self._runtime.stats.streams += count
+            request = {
+                "mode": "deal",
+                "arguments": dict(arguments),
+                "rank": rank,
+                "world_size": arguments["world_size"],
+                "producers": count,
+                "producer": producer,
+                "chunk_anchors": chunk_anchors,
+                "first_chunk": first_chunk,
+            }
+            return self._open_stream(producer, rank, request, make, failure)
+
+        runtime.stats.streams += count
         return DealtPass(
             open_stream,
             chunks=chunks,
             producers=count,
-            rank=int(arguments["rank"]),  # type: ignore[arg-type]
+            rank=rank,
             world_size=int(arguments["world_size"]),  # type: ignore[arg-type]
             start=start,
         )
@@ -652,17 +809,20 @@ class _HostedTask:
         if self._closed or not self._runtime.running:
             return
         self._closed = True
-        rendezvous, topology, _ = self._runtime._require_running()
+        rendezvous, _, _ = self._runtime._require_running()
         name = f"task/{self._handoff.key}/closed"
         rendezvous.arrive(name)
         if not rendezvous.leader:
             return
         runtime, key = self._runtime, self._handoff.key
+        runtime._rejoins.pop(f"task/{key}", None)
 
         def close_when_all_closed() -> None:
             if not rendezvous.wait_arrivals(name, rendezvous.world, timeout=3600):
                 return  # left for close_session at shutdown
-            for feeder in topology.feeders:
+            if not runtime.running:
+                return
+            for feeder in runtime._latest_topology().feeders:
                 try:
                     runtime._control(feeder).call("close_task", key=key)
                 except Exception:

@@ -36,6 +36,10 @@ LATEST = "__latest_anchor__"
 READY = "KUMO_READY"
 
 
+class FencedError(ConnectionError):
+    """A stream refused because its feeder's lease is older than the rank's roster."""
+
+
 @dataclass(frozen=True)
 class Reply:
     """One control-action answer: a value, or the remote exception and traceback."""

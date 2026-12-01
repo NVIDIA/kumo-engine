@@ -16,20 +16,24 @@ Two pass shapes:
 - **dealt** (length-capped, scheme A): producer k builds chunks ``c = k mod K`` once for
   every rank, reports each chunk's batch count as soon as it is built, and streams a
   rank its share of a chunk when the rank asks with the chunk's global offset.
+
+A stream that fails (an error, EOF before its end marker, or no message for
+``stall_after`` seconds) is reopened through the pass's ``open_stream`` callback, which
+picks the same producer or another one; the pass re-asks exactly what that stream still
+owed, from the rank's position. Batches are pure, so any producer sends the same bytes.
 """
 
 from __future__ import annotations
 
-import itertools
 import queue
 import threading
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from kumo.pytorch.contract.batch import Batch
-from kumo.pytorch.dealing import DealIterator, DealState, deal
-from kumo.pytorch.runtime import wire
+from kumo.pytorch.dealing import DealIterator, DealState
+from kumo.pytorch.runtime import faults, wire
 from kumo.pytorch.runtime.channels import Message, Pipe, PipeStats
 
 _UNITS = {"": 1, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "K": 10**3, "M": 10**6, "G": 10**9}
@@ -37,6 +41,16 @@ _UNITS = {"": 1, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "K": 10**3,
 #: Credits per stream before the first batch's size is known.
 INITIAL_CREDITS = 2
 MAX_CREDITS = 64
+#: Reopened streams one pass may use before it gives up and raises.
+REROUTES = 16
+
+
+class StreamStalled(TimeoutError):
+    """A stream sent nothing for ``stall_after`` seconds while the rank waited on it."""
+
+
+class StreamClosed(ConnectionError):
+    """A stream ended without its end marker (F24): a failed stream, not a short pass."""
 
 
 def parse_bytes(value: str | int) -> int:
@@ -70,8 +84,15 @@ class Stream:
         streams: int,
         counts: _Counts | None = None,
         stats: DeliveryStats,
+        stall_after: float | None = None,
+        rank: int | None = None,
+        slot: int | None = None,
     ) -> None:
         self._pipe = pipe
+        self._stall_after = stall_after or None
+        self.rank = rank
+        self.slot = slot
+        self.target: object = None  # what the runtime opened it on; read back on failure
         self._inbox: queue.Queue[Message | BaseException | None] = queue.Queue()
         self._budget = budget
         self._streams = streams
@@ -116,11 +137,28 @@ class Stream:
             pass  # the producer finished its stream; failures surface on take()
 
     def send(self, kind: int, header: Mapping[str, Any]) -> None:
-        self._pipe.send(kind, header)
+        try:
+            self._pipe.send(kind, header)
+        except Exception:
+            pass  # a broken stream: take() surfaces it
+
+    def _drill(self) -> None:
+        if self.rank is None:
+            return
+        if faults.claim(f"drop-stream.rank{self.rank}"):
+            faults.record("drill: stream dropped", rank=self.rank, slot=self.slot, target=self.target)
+            self._pipe.close()
+        if self.slot is not None and faults.flag(f"cut.rank{self.rank}.slot{self.slot}"):
+            self._pipe.close()
+            raise ConnectionResetError(f"drill: rank {self.rank} cut from slot {self.slot}")
 
     def take(self) -> Message | None:
         """The next message; a batch taken returns its credit to the producer."""
-        item = self._inbox.get()
+        self._drill()
+        try:
+            item = self._inbox.get(timeout=self._stall_after)
+        except queue.Empty:
+            raise StreamStalled(f"no message for {self._stall_after:.1f}s") from None
         if isinstance(item, BaseException):
             raise item
         if item is not None and item.kind == wire.BATCH:
@@ -173,24 +211,71 @@ class _Counts:
             return self._counts.get(chunk)
 
 
-def striped_pass(
-    streams: Sequence[Stream],
-) -> Iterator[Batch]:
+#: open_stream(k, taken, failure): stream k of a striped pass, resuming after ``taken`` of
+#: its batches; ``failure`` is the stream that failed and why, or None for the first open.
+OpenStriped = Callable[[int, int, "tuple[Stream, BaseException] | None"], Stream]
+#: open_stream(k, counts, first_chunk, failure): stream k of a dealt pass.
+OpenDealt = Callable[[int, "_Counts", int, "tuple[Stream, BaseException] | None"], Stream]
+
+
+class StripedPass(Iterator[Batch]):
     """Fixed-size batches: stream k carries batches ``start + k + nK``, merged round robin."""
-    try:
-        for stream in itertools.cycle(streams):
-            message = stream.take()
-            if message is None:
-                raise RuntimeError("a producer stream closed before its end marker")
+
+    def __init__(self, open_stream: OpenStriped, producers: int) -> None:
+        self._open = open_stream
+        self._taken = [0] * producers
+        self._streams = [open_stream(k, 0, None) for k in range(producers)]
+        self._next = 0
+        self._reroutes = 0
+        self._done = False
+
+    def __iter__(self) -> StripedPass:
+        return self
+
+    def __next__(self) -> Batch:
+        if self._done:
+            raise StopIteration
+        k = self._next
+        while True:
+            stream = self._streams[k]
+            try:
+                message = stream.take()
+                if message is None:
+                    raise StreamClosed("a producer stream closed before its end marker")
+            except Exception as error:
+                self._reopen(k, stream, error)
+                continue
             if message.kind == wire.DONE:
-                return
+                self.close()
+                raise StopIteration
             if message.kind != wire.BATCH:
+                self.close()
                 raise RuntimeError(f"unexpected stream message {message.kind}")
             assert message.batch is not None
-            yield message.batch
-    finally:
-        for stream in streams:
+            self._taken[k] += 1
+            self._next = (k + 1) % len(self._streams)
+            return message.batch
+
+    def _reopen(self, k: int, stream: Stream, error: BaseException) -> None:
+        self._reroutes += 1
+        stream.close()
+        if self._reroutes > REROUTES:
+            self.close()
+            raise error
+        try:
+            self._streams[k] = self._open(k, self._taken[k], (stream, error))
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._done = True
+        for stream in self._streams:
             stream.close()
+
+
+def striped_pass(open_stream: OpenStriped, producers: int) -> StripedPass:
+    return StripedPass(open_stream, producers)
 
 
 class DealtPass(DealIterator):
@@ -198,7 +283,7 @@ class DealtPass(DealIterator):
 
     def __init__(
         self,
-        open_stream: Any,
+        open_stream: OpenDealt,
         *,
         chunks: int,
         producers: int,
@@ -209,11 +294,13 @@ class DealtPass(DealIterator):
         start = start or DealState()
         self._counts = _Counts()
         self._producers = producers
+        self._open = open_stream
         self._streams: list[Stream] = [
-            open_stream(k, self._counts, start.chunk) for k in range(producers)
+            open_stream(k, self._counts, start.chunk, None) for k in range(producers)
         ]
         self._wanted: dict[int, int] = {}
         self._lookahead = producers
+        self._reroutes = 0
         super().__init__(
             chunks,
             rank=rank,
@@ -244,14 +331,34 @@ class DealtPass(DealIterator):
             offset += count
             self._want(later, offset, 0)
 
+    def _reopen(self, k: int, error: BaseException, chunk: int, skip: int) -> None:
+        """Reopen stream k from ``chunk`` and re-ask every chunk it still owes this rank."""
+        self._reroutes += 1
+        failed = self._streams[k]
+        failed.close()
+        if self._reroutes > REROUTES:
+            raise error
+        stream = self._open(k, self._counts, chunk, (failed, error))
+        self._streams[k] = stream
+        for owed in sorted(c for c in self._wanted if c >= chunk and c % self._producers == k):
+            stream.send(
+                wire.WANT,
+                {"chunk": owed, "offset": self._wanted[owed], "skip": skip if owed == chunk else 0},
+            )
+
     def _share(self, chunk: int, offset: int, skip: int) -> Generator[Batch, None, int]:
         self._want(chunk, offset, skip)
         self._ask_ahead(chunk, offset)
-        stream = self._streams[chunk % self._producers]
+        k = chunk % self._producers
+        taken = 0
         while True:
-            message = stream.take()
-            if message is None:
-                raise RuntimeError(f"the stream for chunk {chunk} closed early")
+            try:
+                message = self._streams[k].take()
+                if message is None:
+                    raise StreamClosed(f"the stream for chunk {chunk} closed before its end marker")
+            except Exception as error:
+                self._reopen(k, error, chunk, skip + taken)
+                continue
             if message.header.get("chunk") != chunk:
                 raise RuntimeError(f"expected chunk {chunk}, got {dict(message.header)}")
             if message.kind == wire.END:
@@ -260,18 +367,24 @@ class DealtPass(DealIterator):
                 self._ask_ahead(chunk, offset)
                 return count
             assert message.batch is not None
+            taken += 1
             yield message.batch
 
     def _padding(self) -> Batch:
-        stream = self._streams[0]
-        stream.send(wire.WANT, {"chunk": -1, "offset": 0, "skip": 0})
-        message = stream.take()
-        if message is None or message.kind != wire.BATCH or message.batch is None:
-            raise RuntimeError("no padding batch")
-        end = stream.take()
-        if end is None or end.kind != wire.END:
-            raise RuntimeError("the padding batch had no end marker")
-        return message.batch
+        while True:
+            stream = self._streams[0]
+            stream.send(wire.WANT, {"chunk": -1, "offset": 0, "skip": 0})
+            try:
+                message = stream.take()
+                if message is None or message.kind != wire.BATCH or message.batch is None:
+                    raise StreamClosed("no padding batch")
+                end = stream.take()
+                if end is None or end.kind != wire.END:
+                    raise StreamClosed("the padding batch had no end marker")
+            except Exception as error:
+                self._reopen(0, error, self._chunks, 0)
+                continue
+            return message.batch
 
     def close(self) -> None:
         super().close()

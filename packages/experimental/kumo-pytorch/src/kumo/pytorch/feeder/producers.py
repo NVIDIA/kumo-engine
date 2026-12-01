@@ -55,6 +55,7 @@ class ProducerHost:
         self._cache_chunks = cache_chunks
         self._task_locks: dict[str, threading.Lock] = {}
         self.built = 0
+        self.generation = 0
 
     def task_lock(self, key: str) -> threading.Lock:
         """Builds of one task run one at a time: a DiskGraph source keeps per-call state."""
@@ -222,6 +223,12 @@ class _Credits:
 def serve_stream(host: ProducerHost, request: Mapping[str, Any], pipe: Pipe) -> None:
     """One (rank, producer) stream: its batches against credits, until done or closed."""
 
+    if int(request.get("generation", 0)) > host.generation:
+        pipe.send(wire.ERROR, {"reply": wire.error_reply(wire.FencedError(
+            f"fenced: this feeder's lease is at roster generation {host.generation}, "
+            f"the request carries {request['generation']}"
+        ))})
+        return
     credits = _Credits()
     wants: list[Mapping[str, Any] | None] = []
     wanted = threading.Condition()
@@ -394,6 +401,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                     value = host.task(body["key"]).count(body["split"])
                 elif action.type == "stats":
                     value = {"built": host.built, "pid": os.getpid()}
+                elif action.type == "fence":
+                    host.generation = max(host.generation, int(body["generation"]))
+                    value = host.generation
                 elif action.type == "ping":
                     value = os.getpid()
                 else:
