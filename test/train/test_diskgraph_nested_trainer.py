@@ -4212,17 +4212,27 @@ def test_chunked_eval_output_matches_whole_frame(tmp_path, monkeypatch, task):
         _normalize_mixed_type_class_column(frame).to_parquet(buffer, **kwargs)
         return pd.read_parquet(buffer)
 
-    pd.testing.assert_frame_equal(out.df, whole, check_exact=True)
     pd.testing.assert_frame_equal(
-        EvalOutput.load(str(tmp_path / 'test_output.pt')).df,
-        round_trip(whole), check_exact=True)
+        out.df.to_pandas(), _normalize_mixed_type_class_column(whole), check_exact=True
+    )
+    pd.testing.assert_frame_equal(
+        EvalOutput.load(str(tmp_path / 'test_output.pt')).df.to_pandas(),
+        round_trip(whole),
+        check_exact=True,
+    )
     pd.testing.assert_frame_equal(
         pd.read_parquet(tmp_path / 'test_df.parquet'),
-        round_trip(whole, index=True), check_exact=True)
+        round_trip(whole, index=True),
+        check_exact=True,
+    )
     np.random.seed(0)
     sample = out.frames.sample(5)
     np.random.seed(0)
-    pd.testing.assert_frame_equal(sample, whole.sample(5), check_exact=True)
+    pd.testing.assert_frame_equal(
+        sample.to_pandas(),
+        _normalize_mixed_type_class_column(whole).sample(5),
+        check_exact=True,
+    )
 
 
 def _build_frames_peak(n: int) -> int:

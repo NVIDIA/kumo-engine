@@ -61,7 +61,6 @@ from kumo_core.explain.subgraph_collector import FORMAT, SubgraphCollector
 from kumo_core.features.stores.feature import FeatureStore
 from kumo_core.instrumentation import set_metrics_job_name, timing, trace
 from kumo_core.io import filesystem as fsutil
-from kumo_core.io.csv import save_csv
 from kumo_core.io.filesystem import fsspec_mangle
 from kumo_core.io.json import json_safe_float, load_json, save_json
 from kumo_core.job_config import (
@@ -78,7 +77,6 @@ from kumo_core.prediction_explanation_result import PredictionExplanationOptions
 from kumo_core.public_error import PublicTrainingError
 from kumo_core.resolved_task import ResolvedNumericalTask
 from kumo_core.train.checkpoint import KumoCheckpointIO
-from kumo_core.train.formatting import format_embeddings, format_prediction
 from kumo_core.train.hybrid_link_gnn_module import HybridLinkGNNLightningModule
 from kumo_core.train.hyperedge_gnn_module import HyperedgeGNNLightningModule
 from kumo_core.train.id_link_gnn_module import IDLinkGNNLightningModule
@@ -88,7 +86,6 @@ from kumo_core.train.loss import (
     MultiQuantileLoss,
     loss_resolver,
 )
-from kumo_core.train.mapping import NODE_INDEX_COLUMN
 from kumo_core.train.node_gnn_module import NodeGNNLightningModule
 from kumo_core.train.output import EvalFrames, EvalOutput
 from kumo_core.training.config import (
@@ -102,7 +99,6 @@ from kumo_core.training.config import (
     TrainerConfig,
 )
 from kumo_core.training.explain_selection import select_prediction_inputs
-from kumo_core.training.options import allow_array_targets
 from kumo_core.training.runtime import (
     DiskgraphTrainingRuntime,
     TrainingArtifactRuntime,
@@ -1620,231 +1616,55 @@ class Trainer(PortableConfigMixin):
         binary_classification_threshold: float | None = None,
         target_edges: Sequence[float] = (),
     ) -> EvalOutput | None:
-        assert stage in {TrainingStage.VAL, TrainingStage.TEST}
+        """Evaluate a split in a concrete trainer implementation.
 
-        if self._prediction_mode:
-            raise RuntimeError(f"Calling `{stage.value}()` after `predict()` "
-                               f"is not allowed")
+        Args:
+            stage: Validation or test split to evaluate.
+            return_embeddings: Whether to include entity embeddings.
+            binary_classification_threshold: Threshold for test score counts.
+            target_edges: Regression or forecasting histogram bin edges.
 
-        with timing("trainer.eval.validate_mask", stage=stage.value):
-            if not self._validate_mask(stage):
-                return None
+        Raises:
+            NotImplementedError: The base trainer has no evaluation runtime.
+        """
+        raise NotImplementedError('Evaluation requires a concrete trainer')
 
-        if return_embeddings and self.task.task_type.is_link_pred:
-            return_embeddings = False
-            logger.warning("Embedding extraction is not supported "
-                           "for link prediction")
-
-        if return_embeddings:
-            # In case there was there is an OOM, this entire method will be
-            # restarted. Therefore, we need to reset the embedding hook before
-            # registering a new one.
-            if self.pl_model.has_embedding_hook():
-                self.pl_model.reset_embedding_hook()
-            self.pl_model.register_embedding_hook(stage)
-
-        # TODO(akihironitta): Don't create prediction output on validation set
-        # for all tasks. Tracked in #16766.
-        eval_top_k: int | None = None
-        if ((self.task.task_type.is_ranking and stage == TrainingStage.TEST)
-                or self.task.task_type == TaskType.MULTILABEL_RANKING):
-            if '@' in self.tune_metric:
-                eval_top_k = int(self.tune_metric.split('@')[1])
-                eval_top_k = min(eval_top_k, _MAX_EVAL_TOP_K)
-            else:
-                eval_top_k = _DEFAULT_EVAL_TOP_K
-        elif self.task.task_type in {
-                TaskType.MULTICLASS_CLASSIFICATION,
-                TaskType.MULTILABEL_CLASSIFICATION,
-        }:
-            eval_top_k = min(self.num_targets, _MAX_EVAL_TOP_K)
-        self.pl_model.eval_top_k = eval_top_k
-
-        from kumo_core.diskgraph.lightning_data import (
-            suppress_lightning_leafspec_warning,
-        )
-        with timing("trainer.eval.lightning_eval", stage=stage.value), \
-                suppress_lightning_leafspec_warning():
-            if stage == TrainingStage.VAL:
-                metrics = self.pl_trainer.validate(
-                    model=self.pl_model,
-                    datamodule=self.datamodule,
-                    ckpt_path=fsspec_mangle(self.best_ckpt),
-                )[0]
-            else:
-                metrics = self.pl_trainer.test(
-                    model=self.pl_model,
-                    datamodule=self.datamodule,
-                    ckpt_path=fsspec_mangle(self.best_ckpt),
-                )[0]
-
-        if eval_top_k is not None:  # Reset.
-            self.pl_model.eval_top_k = None
-
-        outputs, self.pl_model.outputs = self.pl_model.outputs, None
-
-        with timing("trainer.eval.save_metrics", stage=stage.value):
-            path = osp.join(self.log_dir, f'{stage.value}_result.csv')
-            save_csv(metrics, path, overwrite=True)
-
-        # Format output #######################################################
-
-        with timing("trainer.eval.format_outputs", stage=stage.value):
-            fkey_names = self.feature_store.train_fkey_names
-            time_col = self.feature_store.get_time_col_name(
-                self.feature_store.train_table_name)
-
-        # TODO Revisit formatting logic to avoid wide to long conversion for
-        # *all* task types.
-        df: pd.DataFrame | None = None
-        if not self.task.task_type.is_link_pred:
-            pkey = outputs['pkey']
-            pkey = pkey.reshape(1, -1) if pkey.ndim == 1 else pkey.transpose()
-            df = pd.DataFrame({
-                fkey_name: pkey[i]
-                for i, fkey_name in enumerate(fkey_names)
-            })
-
-            if outputs.get('time') is not None:
-                assert time_col is not None
-                df[time_col] = outputs['time'].numpy().astype('datetime64[ns]')
-
-            meta_df = df.copy(deep=False)
-
-            target = self.target_encoder.decode(outputs['target'])
-            df[self.encoders.target.col_name] = target
-
-            # TODO Support top-k for other task types:
-            if self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION:
-                assert eval_top_k is not None
-                df = create_multiclass_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=outputs['prob'],
-                    top_k=eval_top_k,
-                )
-            elif self.task.task_type == TaskType.MULTILABEL_RANKING:
-                assert eval_top_k is not None
-                df = create_multilabel_ranking_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=outputs['prob'],
-                    target=outputs.get('target'),
-                    top_k=eval_top_k,
-                )
-            elif self.task.task_type == TaskType.MULTILABEL_CLASSIFICATION:
-                # TODO(akihironitta): Don't create unnecessary target column
-                df.drop(columns=[self.encoders.target.col_name], inplace=True)
-
-                assert eval_top_k is not None
-                df = create_multilabel_classification_prediction_output(
-                    df=df,
-                    target_encoder=self.target_encoder,
-                    prob=outputs['prob'],
-                    pred=outputs['pred'],
-                    target=outputs.get('target'),
-                    top_k=eval_top_k,
-                )
-            else:
-                pred = outputs['pred']
-                quantiles = quantile_names = None
-                if isinstance(self.pl_model.loss, DistributionLoss):
-                    assert self.task.task_type in {
-                        TaskType.REGRESSION,
-                        TaskType.FORECASTING,
-                    }
-                    pred = self.pl_model.loss.to_prediction(pred)
-                    quantiles = outputs.get('prob')
-                    quantile_names = self.pl_model.loss.distribution.quantiles
-                    quantile_names = [str(n) for n in quantile_names]
-                elif isinstance(self.pl_model.loss, MultiQuantileLoss):
-                    assert self.task.task_type in {
-                        TaskType.REGRESSION,
-                        TaskType.FORECASTING,
-                    }
-                    quantiles = outputs.get('prob')
-                    quantile_names = [
-                        str(n) for n in self.pl_model.loss.quantiles
-                    ]
-
-                out_timestamps = None
-                if self.task.task_type == TaskType.FORECASTING:
-                    out_timestamps = self.pl_model.get_future_unix(
-                        outputs['time']).flatten()
-
-                df = format_prediction(
-                    df=df,
-                    target_col_name=self.encoders.target.col_name,
-                    target_encoder=self.target_encoder,
-                    task_type=self.task.task_type,
-                    pred=pred,
-                    prob=outputs.get('prob'),
-                    quantiles=quantiles,
-                    quantile_names=quantile_names,
-                    top_k=eval_top_k,
-                    time_col_name=time_col,
-                    out_timestamps=out_timestamps,
-                    array_targets=allow_array_targets(),
-                )
-
-        elif self.task.task_type.is_link_pred and stage == TrainingStage.TEST:
-            rhs_name = self.feature_store.entity_table_names[-1]
-            with self.feature_store.safe_batch_mode(batch_size=50_000):
-                rhs_index = self.feature_store[rhs_name, 'pkey', :]
-            rhs_index_map = pd.DataFrame(index=rhs_index)
-            rhs_index_map[NODE_INDEX_COLUMN] = range(len(rhs_index_map))
-
-            try:
-                df = create_lp_prediction_output(
-                    outs=outputs,
-                    lhs_fkey_name=fkey_names[0],
-                    rhs_index_map=rhs_index_map,
-                    time=outputs.get('time'),
-                    time_col=time_col,
-                )
-            except Exception as e:
-                logger.warn(
-                    f"create_lp_prediction_output failure with exception {e}")
-                df = pd.DataFrame()
-
-        embedding: pd.DataFrame | None = None
-        if return_embeddings:
-            embeddings = self.pl_model.get_embeddings()
-            assert len(embeddings) == 1
-            embedding = list(embeddings.values())[0].numpy()
-            embedding = format_embeddings(embedding, meta_df)
-
-        counts = None
-        if stage == TrainingStage.TEST and df is not None:
-            counts = self._test_counts(outputs, EvalFrames.of(df),
-                                       binary_classification_threshold,
-                                       target_edges)
-        return EvalOutput(metrics, df, embedding, counts)
-
-    def _test_counts(self, outputs: dict[str, Any], frames: EvalFrames,
-                     threshold: float | None,
-                     edges: Sequence[float]) -> Any:
+    def _test_counts(
+        self,
+        outputs: dict[str, Any],
+        frames: EvalFrames,
+        threshold: float | None,
+        edges: Sequence[float],
+    ) -> Any:
         from kumo_core.evaluation_counts import evaluation_counts
 
         task_type = self.task.task_type
         if task_type == TaskType.MULTILABEL_RANKING:
             return self._top_score_counts(outputs['prob'])
         if task_type not in (TaskType.REGRESSION, TaskType.FORECASTING):
-            return evaluation_counts(task_type, prob=outputs.get('prob'),
-                                     pred=outputs.get('pred'),
-                                     target=outputs['target'],
-                                     threshold=threshold)
+            return evaluation_counts(
+                task_type,
+                prob=outputs.get('prob'),
+                pred=outputs.get('pred'),
+                target=outputs['target'],
+                threshold=threshold,
+            )
         if len(edges) < 2:
-            logger.warning('No holdout counts: the split statistics give no '
-                           'target bins.')
+            logger.warning(
+                'No holdout counts: the split statistics give no target bins.'
+            )
             return None
         column = self.encoders.target.col_name
-        horizon = (frames.num_rows // len(outputs['target'])
-                   if task_type == TaskType.FORECASTING else None)
-        pred = frames.column(f'{column}_PRED')[f'{column}_PRED'].to_numpy()
-        target = frames.column(column)[column].to_numpy()
-        return evaluation_counts(task_type, pred=pred, target=target,
-                                 target_edges=edges, horizon=horizon)
+        horizon = (
+            frames.num_rows // len(outputs['target'])
+            if task_type == TaskType.FORECASTING
+            else None
+        )
+        pred = frames.column(f'{column}_PRED').to_numpy()
+        target = frames.column(column).to_numpy()
+        return evaluation_counts(
+            task_type, pred=pred, target=target, target_edges=edges, horizon=horizon
+        )
 
     def _top_score_counts(self, prob: Any) -> Any:
         prob = np.asarray(prob)

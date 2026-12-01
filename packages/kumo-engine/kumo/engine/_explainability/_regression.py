@@ -11,7 +11,7 @@ from typing import Any, Optional, cast
 
 import numpy as np
 import pandas as pd
-
+import pyarrow as pa
 from kumo.engine._explainability import _format as fmt
 from kumo.engine._explainability._run import (
     REGRESSION,
@@ -106,15 +106,20 @@ def _heatmap(run: Run, width: Optional[float]) -> Optional[dict[str, Any]]:
             return None
         frame = run.holdout[['TARGET', 'TARGET_PRED']].copy()
         frame = cast(
-            pd.DataFrame, frame[np.isfinite(frame['TARGET'])
-                                & np.isfinite(frame['TARGET_PRED'])])
+            pd.DataFrame,
+            frame[np.isfinite(frame['TARGET']) & np.isfinite(frame['TARGET_PRED'])],
+        )
         if frame.empty:
             return None
         sample = frame.sample(min(len(frame), 10_000), random_state=0)
         heatmap = EvalOutput._generate_prediction_heatmap(
-            sample, 'TARGET', 'TARGET_PRED', width, '')
-        coverage = (f'Based on {len(sample):,} of '
-                    f'{len(frame):,} retained holdout rows.')
+            pa.Table.from_pandas(sample, preserve_index=False),
+            'TARGET',
+            'TARGET_PRED',
+            width,
+            '',
+        )
+        coverage = f'Based on {len(sample):,} of {len(frame):,} retained holdout rows.'
     # Size the aligned axes before allocating, including constant-axis cases.
     start = min(heatmap.label_bin_start, heatmap.prediction_bin_start)
     x_span = heatmap.label_bin_end - start

@@ -10,7 +10,6 @@ from os import path as osp
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import pandas as pd
 from kumo_core.evaluation.suite import MetricStore
 from kumo_core.job_config import JobConfig, TrainStatus
 from kumo_core.model_plan import ModelPlan
@@ -422,14 +421,12 @@ def _get_confusion(
 ) -> Optional[BinaryConfusionMatrix]:
     if task_type != TaskType.BINARY_CLASSIFICATION:
         return None
-    if eval_out.df is None:
+    frames = eval_out.frames
+    if frames is None:
         return None
 
-    df: pd.DataFrame = eval_out.df
-    target = df[target_col_name]
-    assert isinstance(target, pd.Series)
-    prob = df['True_PROB']
-    assert isinstance(prob, pd.Series)
+    target = frames.column(target_col_name).to_numpy()
+    prob = frames.column('True_PROB').to_numpy()
     thresholds = np.linspace(0, 1, 101).tolist()
     return get_confusion_matrix(target, prob, thresholds)
 

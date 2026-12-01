@@ -17,17 +17,18 @@ from typing import Any, Final, Protocol, Self, cast
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from kumoapi.train import TrainingStage
+from numpy.typing import NDArray
 
-import kumo_core.io.filesystem as filesystem
+from kumo_core.io import filesystem
 from kumo_core.train.artifact_stats import FrameWriterStats
 from kumo_core.train.io import (
     StreamingFrameWriter,
     makedirs,
     read_binary,
     write_binary,
-    write_frame,
 )
 from kumo_core.train.stats import (
     TargetHistogram,
@@ -150,52 +151,51 @@ class TargetPredictionHeatMap:
                 f')')
 
 
+def _as_arrow(frame: pa.Table | pd.DataFrame) -> pa.Table:
+    """Convert legacy formatter output once, preserving its row index."""
+    if isinstance(frame, pa.Table):
+        return frame
+    return pa.Table.from_pandas(
+        _normalize_mixed_type_class_column(frame), preserve_index=True
+    )
+
+
 @dataclass(frozen=True)
 class _Chunk:
-    source: pd.DataFrame | str
+    source: pa.Table | str
     num_rows: int
     schema: pa.Schema
-    class_dtype: str | None
     range_index: bool
 
     @classmethod
-    def of(cls, frame: pd.DataFrame, source: pd.DataFrame | str) -> Self:
-        class_dtype = None
-        if 'CLASS' in frame and frame['CLASS'].dtype == object:
-            class_dtype = pd.api.types.infer_dtype(frame['CLASS'], skipna=True)
-        return cls(
-            source=source,
-            num_rows=len(frame),
-            schema=pa.Schema.from_pandas(
-                _normalize_mixed_type_class_column(frame), preserve_index=True),
-            class_dtype=class_dtype,
-            range_index=isinstance(frame.index, pd.RangeIndex),
-        )
+    def of(
+        cls, table: pa.Table, source: pa.Table | str, range_index: bool = False
+    ) -> Self:
+        return cls(source, table.num_rows, table.schema, range_index)
 
-    def load(self) -> pd.DataFrame:
+    def load(self, columns: list[str] | None = None) -> pa.Table:
         if isinstance(self.source, str):
-            return pd.read_pickle(self.source)
-        return self.source
+            with pa.memory_map(self.source, 'r') as source:
+                table = pa.ipc.open_file(source).read_all()
+        else:
+            table = self.source
+        return table if columns is None else table.select(columns)
 
 
 def _has_mixed_class(chunks: list[_Chunk]) -> bool:
-    dtypes = {c.class_dtype for c in chunks} - {None, 'empty'}
-    if len(dtypes) > 1 or any(d.startswith('mixed') for d in dtypes):
-        return True
-    return 'string' in dtypes and any(
-        c.class_dtype is None and 'CLASS' in c.schema.names for c in chunks)
-
-
-def _class_to_str(frame: pd.DataFrame) -> pd.DataFrame:
-    frame = frame.copy(deep=False)
-    frame['CLASS'] = frame['CLASS'].map(lambda value: None
-                                        if pd.isna(value) else str(value))
-    return frame
+    types = {
+        chunk.schema.field('CLASS').type
+        for chunk in chunks
+        if 'CLASS' in chunk.schema.names
+    }
+    types.discard(pa.null())
+    return len(types) > 1 and any(
+        pa.types.is_string(dtype) or pa.types.is_large_string(dtype) for dtype in types
+    )
 
 
 def _with_string_class(schema: pa.Schema) -> pa.Schema:
-    return schema.set(schema.get_field_index('CLASS'),
-                      pa.field('CLASS', pa.string()))
+    return schema.set(schema.get_field_index('CLASS'), pa.field('CLASS', pa.string()))
 
 
 def _write_row_groups(
@@ -207,79 +207,165 @@ def _write_row_groups(
     table = pa.concat_tables(tables)
     full = len(table) - len(table) % _ROW_GROUP_ROWS
     if full:
-        writer.write_table(table.slice(0, full),
-                           row_group_size=_ROW_GROUP_ROWS)
+        writer.write_table(table.slice(0, full), row_group_size=_ROW_GROUP_ROWS)
     return [table.slice(full)]
 
 
 class EvalFrames:
-    r"""Formatted evaluation rows kept as an ordered list of chunks. Chunks
-    appended by the trainer are spooled to local disk, so that writers stream
-    them instead of holding the whole frame in memory."""
+    """Arrow evaluation tables, optionally spooled to memory-mapped IPC files.
+
+    Args:
+        spool: Write appended tables to disk to bound evaluation memory.
+    """
+
     def __init__(self, spool: bool = True) -> None:
-        self._dir = (tempfile.TemporaryDirectory(prefix='kumo-eval-frames-')
-                     if spool else None)
+        self._dir = (
+            tempfile.TemporaryDirectory(prefix='kumo-eval-frames-') if spool else None
+        )
         self._chunks: list[_Chunk] = []
 
     @classmethod
-    def of(cls, frame: pd.DataFrame) -> Self:
+    def of(cls, frame: pa.Table | pd.DataFrame) -> Self:
+        """Wrap rows without spooling, converting legacy pandas input once.
+
+        Args:
+            frame: Arrow table or output from a legacy pandas formatter.
+
+        Returns:
+            An in-memory Arrow chunk store containing the supplied rows.
+        """
         frames = cls(spool=False)
         frames.append(frame)
         return frames
 
     @property
     def num_rows(self) -> int:
+        """Return the total number of evaluation rows."""
         return sum(chunk.num_rows for chunk in self._chunks)
 
-    def append(self, frame: pd.DataFrame) -> None:
-        source: pd.DataFrame | str = frame
+    def append(self, frame: pa.Table | pd.DataFrame) -> None:
+        """Append rows, preserving order and any legacy pandas index.
+
+        Args:
+            frame: Arrow table or output from a legacy pandas formatter.
+
+        Returns:
+            None. Rows are retained as Arrow buffers or an IPC spool file.
+        """
+        range_index = isinstance(frame, pd.DataFrame) and isinstance(
+            frame.index, pd.RangeIndex
+        )
+        table = _as_arrow(frame)
+        source: pa.Table | str = table
         if self._dir is not None:
-            source = osp.join(self._dir.name, f'{len(self._chunks):06d}.pkl')
-            frame.to_pickle(source)
-        self._chunks.append(_Chunk.of(frame, source))
+            source = osp.join(self._dir.name, f'{len(self._chunks):06d}.arrow')
+            with (
+                pa.OSFile(source, 'wb') as sink,
+                pa.ipc.new_file(sink, table.schema) as writer,
+            ):
+                writer.write_table(table)
+        self._chunks.append(_Chunk.of(table, source, range_index))
 
-    def __iter__(self) -> Iterator[pd.DataFrame]:
+    def __iter__(self) -> Iterator[pa.Table]:
+        """Yield Arrow chunks, retaining the spool for the iterator lifetime."""
+        schema = self._schema(self._chunks)
         for chunk in self._chunks:
-            yield chunk.load()
+            yield chunk.load().cast(schema)
 
-    def to_frame(self) -> pd.DataFrame:
-        frames = list(self)
-        return frames[0] if len(frames) == 1 else pd.concat(frames)
+    @staticmethod
+    def _schema(chunks: list[_Chunk]) -> pa.Schema:
+        schemas = [chunk.schema for chunk in chunks]
+        if _has_mixed_class(chunks):
+            schemas = [_with_string_class(schema) for schema in schemas]
+        return (
+            pa.unify_schemas(schemas, promote_options='permissive')
+            if schemas
+            else pa.schema([])
+        )
 
-    def column(self, name: str) -> pd.DataFrame:
-        return pd.concat([frame[[name]] for frame in self])
+    def to_table(self) -> pa.Table:
+        """Join chunks without converting rows to Python or pandas objects."""
+        return pa.concat_tables(list(self)) if self._chunks else pa.table({})
 
-    def sample(self, size: int) -> pd.DataFrame:
-        r"""Same rows as :meth:`pandas.DataFrame.sample` on the whole frame."""
+    def column(self, name: str) -> pa.ChunkedArray:
+        """Read one column without materializing other columns.
+
+        Args:
+            name: Column to read from each stored chunk.
+
+        Returns:
+            An Arrow column with consistent types across chunks.
+
+        Raises:
+            KeyError: If the column is absent.
+        """
+        dtype = self._schema(self._chunks).field(name).type
+        return pa.chunked_array(
+            [
+                array
+                for chunk in self._chunks
+                for array in chunk.load([name])[name].cast(dtype).chunks
+            ],
+            type=dtype,
+        )
+
+    def sample(self, size: int) -> pa.Table:
+        """Sample rows without replacement in NumPy random choice order.
+
+        Args:
+            size: Number of rows, between zero and ``num_rows``.
+
+        Returns:
+            An Arrow table containing the sampled rows and original index.
+
+        Raises:
+            ValueError: If size is negative or exceeds the row count.
+        """
+        schema = self._schema(self._chunks)
         if size == 0:
-            return self._chunks[0].load().iloc[:0]
+            return pa.Table.from_batches([], schema=schema)
         locs = np.random.choice(self.num_rows, size=size, replace=False)
         order = np.argsort(locs, kind='stable')
         sorted_locs = locs[order]
         parts, start = [], 0
         for chunk in self._chunks:
-            lo, hi = np.searchsorted(sorted_locs,
-                                     [start, start + chunk.num_rows])
+            lo = int(np.searchsorted(sorted_locs, start))
+            hi = int(np.searchsorted(sorted_locs, start + chunk.num_rows))
             if hi > lo:
-                parts.append(chunk.load().take(sorted_locs[lo:hi] - start))
+                parts.append(chunk.load().take(sorted_locs[lo:hi] - start).cast(schema))
             start += chunk.num_rows
-        taken = parts[0] if len(parts) == 1 else pd.concat(parts)
-        return taken.take(np.argsort(order))
+        return pa.concat_tables(parts).take(np.argsort(order))
 
     def head_chunks(self, max_bytes: int) -> list[_Chunk]:
-        r"""The leading chunks whose rows fit in ``max_bytes`` of memory; the
-        chunk crossing the cap keeps its share of rows."""
+        """Return leading rows fitting the Arrow byte cap, including the index.
+
+        Args:
+            max_bytes: Nonnegative byte budget for retained Arrow data.
+
+        Returns:
+            Chunks with the largest final prefix fitting the remaining budget.
+
+        Raises:
+            ValueError: If the byte budget is negative.
+        """
+        if max_bytes < 0:
+            raise ValueError('Evaluation byte budget must be nonnegative')
         chunks, used = [], 0
         for chunk in self._chunks:
-            frame = chunk.load()
-            size = int(frame.memory_usage(deep=True, index=False).sum())
-            if used + size > max_bytes:
-                rows = int(len(frame) * (max_bytes - used) / size)
-                head = frame.head(rows)
-                chunks.append(_Chunk.of(head, head))
+            table = chunk.load()
+            if used + table.nbytes > max_bytes:
+                low, high = 0, table.num_rows
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if table.slice(0, middle).nbytes <= max_bytes - used:
+                        low = middle
+                    else:
+                        high = middle - 1
+                head = table.slice(0, low)
+                chunks.append(_Chunk.of(head, head, chunk.range_index))
                 break
             chunks.append(chunk)
-            used += size
+            used += table.nbytes
         return chunks
 
     def write_parquet(
@@ -289,38 +375,55 @@ class EvalFrames:
         index: bool | None,
         chunks: list[_Chunk] | None = None,
     ) -> int:
-        r"""Writes the chunks as one Parquet file whose frame equals
-        ``to_frame().to_parquet(sink, index=index)``. Returns the row count."""
+        """Stream Arrow chunks to Parquet and return the written row count.
+
+        Args:
+            sink: File path or writable binary stream.
+            index: Keep legacy pandas index columns if True; infer if None.
+            chunks: Optional leading subset of stored chunks.
+
+        Returns:
+            Number of rows written, including zero for schema-only output.
+        """
         chunks = self._chunks if chunks is None else chunks
-        if (index is None and len(chunks) > 1
-                and all(chunk.range_index for chunk in chunks)):
-            index = False
-        mixed_class = _has_mixed_class(chunks)
-        schemas = [chunk.schema for chunk in chunks]
-        if mixed_class:
-            schemas = [_with_string_class(schema) for schema in schemas]
-        schema = pa.unify_schemas(schemas, promote_options='permissive')
-        writer: pq.ParquetWriter | None = None
+        schema = self._schema(chunks)
+        drop_index = index is False or (
+            index is None and all(chunk.range_index for chunk in chunks)
+        )
+        index_columns: list[str] = []
+        if drop_index and schema.pandas_metadata is not None:
+            index_columns = [
+                column
+                for column in schema.pandas_metadata['index_columns']
+                if isinstance(column, str)
+            ]
+        output_schema = schema
+        if index_columns:
+            metadata = dict(schema.metadata or {})
+            pandas_metadata = schema.pandas_metadata
+            pandas_metadata['index_columns'] = []
+            pandas_metadata['columns'] = [
+                column
+                for column in pandas_metadata['columns']
+                if column['field_name'] not in index_columns
+            ]
+            metadata[b'pandas'] = json.dumps(pandas_metadata).encode()
+            output_schema = pa.schema(
+                [field for field in schema if field.name not in index_columns],
+                metadata=metadata,
+            )
         pending: list[pa.Table] = []
-        try:
+        with pq.ParquetWriter(sink, output_schema) as writer:
             for chunk in chunks:
-                frame = chunk.load()
-                if mixed_class:
-                    frame = _class_to_str(frame)
-                table = pa.Table.from_pandas(frame, preserve_index=index)
-                if writer is None:
-                    schema = pa.schema(
-                        [schema.field(name) for name in table.schema.names],
-                        metadata=table.schema.metadata,
+                table = chunk.load().cast(schema)
+                if index_columns:
+                    table = table.drop(index_columns).replace_schema_metadata(
+                        output_schema.metadata
                     )
-                    writer = pq.ParquetWriter(sink, schema)
-                pending.append(table.cast(schema))
+                pending.append(table)
                 pending = _write_row_groups(writer, pending)
-            if writer is not None and len(rest := pa.concat_tables(pending)):
+            if pending and len(rest := pa.concat_tables(pending)):
                 writer.write_table(rest)
-        finally:
-            if writer is not None:
-                writer.close()
         return sum(chunk.num_rows for chunk in chunks)
 
 
@@ -330,41 +433,39 @@ class EvalOutput:
 
     Args:
         metrics: Dictionary mapping metric name to metric value.
-        df: Prediction output dataframe, containing target column, time column
+        df: Arrow prediction table (or legacy pandas input), with target and time
             (if exists), prediction outputs, and prediction probabilities. See
             formatting.py/format_prediction for more details.
-        embedding: Embedding dataframe containing embedding meta-information
+        embedding: Arrow embedding table (or legacy pandas input) with metadata
             and embedding outputs. See formatting.py/format_embeddings for
             more details.
         counts: Exact counts of the test scores, the holdout baseline.
-        frames: The prediction output as spooled chunks, in place of ``df``.
+        frames: Arrow prediction chunks, optionally spooled, in place of ``df``.
     """
+
     def __init__(
         self,
         metrics: dict[str, float],
-        df: pd.DataFrame | None = None,
-        embedding: pd.DataFrame | None = None,
+        df: pa.Table | pd.DataFrame | None = None,
+        embedding: pa.Table | pd.DataFrame | None = None,
         counts: Any = None,
         *,
         frames: EvalFrames | None = None,
     ) -> None:
         self.metrics = metrics
-        self.embedding = embedding
+        self.embedding = None if embedding is None else _as_arrow(embedding)
         self.counts = counts
-        self._frames = frames
-        self._df = df
+        self._frames = EvalFrames.of(df) if df is not None else frames
 
     @property
     def frames(self) -> EvalFrames | None:
-        if self._df is not None:
-            return EvalFrames.of(self._df)
+        """Return Arrow chunks without materializing the full evaluation."""
         return self._frames
 
     @property
-    def df(self) -> pd.DataFrame | None:
-        if self._df is None and self._frames is not None:
-            self._df = self._frames.to_frame()
-        return self._df
+    def df(self) -> pa.Table | None:
+        """Return all prediction rows as an immutable Arrow table."""
+        return None if self._frames is None else self._frames.to_table()
 
     def save_all(
         self,
@@ -428,8 +529,7 @@ class EvalOutput:
             if self.embedding is not None:
                 with archive.open(_EVAL_OUTPUT_EMBEDDING_FILE, 'w',
                                   force_zip64=True) as entry:
-                    _normalize_mixed_type_class_column(
-                        self.embedding).to_parquet(entry)
+                    pq.write_table(self.embedding, entry)
 
     def save_df(
         self,
@@ -463,20 +563,20 @@ class EvalOutput:
     @staticmethod
     def _generate_prediction_histogram_and_stats(
         label_distribution: TargetHistogramAndStats,
-        prediction_df: pd.DataFrame,
-        prediction_col: str,
+        prediction_df: pa.ChunkedArray,
     ) -> TargetHistogramAndStatsPair:
         label_histogram = label_distribution.histogram
-        prediction_min_value = cast(float, prediction_df[prediction_col].min())
-        prediction_max_value = cast(float, prediction_df[prediction_col].max())
+        prediction_min_value = cast(float, pc.min(prediction_df).as_py())
+        prediction_max_value = cast(float, pc.max(prediction_df).as_py())
 
         bin_width = label_histogram.bin_width
         if bin_width is None or bin_width <= 0:
             # Issue handled silenlty.
             raise ValueError(
-                f"label value histogram `bin_width` should always be a "
-                f"positive number for label vs prediction histogram to "
-                f"work. However the value of `bin_width` is {bin_width}.")
+                f'label value histogram `bin_width` should always be a '
+                f'positive number for label vs prediction histogram to '
+                f'work. However the value of `bin_width` is {bin_width}.'
+            )
 
         # Make sure prediction score histogram bins and label histogram
         # bins are aligned by setting the bin width of the prediction
@@ -489,31 +589,45 @@ class EvalOutput:
         # values.
         min_value = label_histogram.bins[0]
         if min_value >= prediction_min_value:
-            prediction_min_value_adjust = min_value - math.ceil(
-                (min_value - prediction_min_value) / bin_width) * bin_width
+            prediction_min_value_adjust = (
+                min_value
+                - math.ceil((min_value - prediction_min_value) / bin_width) * bin_width
+            )
         else:
-            prediction_min_value_adjust = min_value + math.floor(
-                (prediction_min_value - min_value) / bin_width) * bin_width
+            prediction_min_value_adjust = (
+                min_value
+                + math.floor((prediction_min_value - min_value) / bin_width) * bin_width
+            )
 
         max_value = label_histogram.bins[-1]
         if max_value >= prediction_max_value:
-            prediction_max_value_adjust = max_value - math.floor(
-                (max_value - prediction_max_value) / bin_width) * bin_width
+            prediction_max_value_adjust = (
+                max_value
+                - math.floor((max_value - prediction_max_value) / bin_width) * bin_width
+            )
         else:
-            prediction_max_value_adjust = max_value + math.ceil(
-                (prediction_max_value - max_value) / bin_width) * bin_width
+            prediction_max_value_adjust = (
+                max_value
+                + math.ceil((prediction_max_value - max_value) / bin_width) * bin_width
+            )
 
         # Inlined from former ``PandasDataProcessingBackend.histogram``:
         # builds ``np.arange``-spaced bins, runs ``np.histogram`` over the
         # selected column, and rounds bin edges to ``HISTOGRAM_BIN_PRECISION``
         # to avoid float drift across many steps (matching the optimized
         # ``StatsManager.combine_numerical_distribution`` path).
-        _hist_max = max(prediction_max_value_adjust,
-                        prediction_min_value_adjust + bin_width)
-        _hist_bins = np.arange(prediction_min_value_adjust,
-                               _hist_max + bin_width, bin_width)
-        _hist_counts, _hist_bin_edges = np.histogram(
-            prediction_df[[prediction_col]], bins=_hist_bins)
+        _hist_max = max(
+            prediction_max_value_adjust, prediction_min_value_adjust + bin_width
+        )
+        _hist_bins = np.arange(
+            prediction_min_value_adjust, _hist_max + bin_width, bin_width
+        )
+        _hist_counts: NDArray[np.int64] = np.zeros(len(_hist_bins) - 1, dtype=np.int64)
+        for chunk in prediction_df.chunks:
+            _hist_counts += np.histogram(
+                chunk.to_numpy(zero_copy_only=False), bins=_hist_bins
+            )[0]
+        _hist_bin_edges = _hist_bins
         prediction_bins = [
             round(float(b), _HISTOGRAM_BIN_PRECISION) for b in _hist_bin_edges
         ]
@@ -527,45 +641,51 @@ class EvalOutput:
 
         # Adjust bins in `label_histogram` and `prediction_histogram` to
         # exactly match
-        histogram_bin_start = min(label_histogram.bins[0],
-                                  prediction_histogram.bins[0])
-        histogram_bin_end = max(label_histogram.bins[-1],
-                                prediction_histogram.bins[-1])
+        histogram_bin_start = min(label_histogram.bins[0], prediction_histogram.bins[0])
+        histogram_bin_end = max(label_histogram.bins[-1], prediction_histogram.bins[-1])
 
         # Adjust `label_histogram`
         label_histogram_left_padding = [
-            histogram_bin_start + bin_width * x for x in range(
-                round((label_histogram.bins[0] - histogram_bin_start) /
-                      bin_width))
+            histogram_bin_start + bin_width * x
+            for x in range(
+                round((label_histogram.bins[0] - histogram_bin_start) / bin_width)
+            )
         ]
         label_histogram_right_padding = [
-            label_histogram.bins[-1] + bin_width * (x + 1) for x in range(
-                round((histogram_bin_end - label_histogram.bins[-1]) /
-                      bin_width))
+            label_histogram.bins[-1] + bin_width * (x + 1)
+            for x in range(
+                round((histogram_bin_end - label_histogram.bins[-1]) / bin_width)
+            )
         ]
-        label_histogram.bins = (label_histogram_left_padding +
-                                label_histogram.bins +
-                                label_histogram_right_padding)
-        label_histogram.counts = ([0] * len(label_histogram_left_padding) +
-                                  label_histogram.counts +
-                                  [0] * len(label_histogram_right_padding))
+        label_histogram.bins = (
+            label_histogram_left_padding
+            + label_histogram.bins
+            + label_histogram_right_padding
+        )
+        label_histogram.counts = (
+            [0] * len(label_histogram_left_padding)
+            + label_histogram.counts
+            + [0] * len(label_histogram_right_padding)
+        )
         label_histogram.num_bins = len(label_histogram.counts)
 
         # Adjust `prediction_histogram`
-        prediction_histogram.counts = [0] * round(
-            (prediction_histogram.bins[0] - histogram_bin_start) /
-            bin_width) + prediction_histogram.counts + [0] * round(
-                (histogram_bin_end - prediction_histogram.bins[-1]) / bin_width)
+        prediction_histogram.counts = (
+            [0]
+            * round((prediction_histogram.bins[0] - histogram_bin_start) / bin_width)
+            + prediction_histogram.counts
+            + [0]
+            * round((histogram_bin_end - prediction_histogram.bins[-1]) / bin_width)
+        )
         prediction_histogram.num_bins = len(prediction_histogram.counts)
         prediction_histogram.bins = label_histogram.bins
 
-        prediction_mean_value = prediction_df[prediction_col].mean()
+        prediction_mean_value = pc.mean(prediction_df).as_py()
         (
             prediction_percentile_25,
             prediction_median_value,
             prediction_percentile_75,
-        ) = prediction_df[prediction_col].quantile([0.25, 0.5,
-                                                    0.75]).values.tolist()
+        ) = pc.quantile(prediction_df, q=[0.25, 0.5, 0.75]).to_pylist()
 
         prediction_distribution = TargetHistogramAndStats(
             target_mean=_json_safe_float(prediction_mean_value),
@@ -592,7 +712,11 @@ class EvalOutput:
         # Support label vs prediction histogram for regression and
         # forecasting tasks. Forecasting produces numerical predictions
         #  similar to regression.
-        if task.task_type not in {TaskType.REGRESSION, TaskType.FORECASTING}:
+        frames = self.frames
+        if frames is None or task.task_type not in {
+            TaskType.REGRESSION,
+            TaskType.FORECASTING,
+        }:
             return
         try:
             split_table_stats = task.get_train_table_stats(after_split=True)
@@ -607,8 +731,7 @@ class EvalOutput:
             histogram_and_stats_pair = (
                 self._generate_prediction_histogram_and_stats(
                     label_distribution,
-                    prediction_df=self.frames.column('TARGET_PRED'),
-                    prediction_col='TARGET_PRED',
+                    prediction_df=frames.column('TARGET_PRED'),
                 ))
             path = self.get_prediction_histogram_path(root_dir, stage)
             _save_json(histogram_and_stats_pair, path)
@@ -618,46 +741,54 @@ class EvalOutput:
 
     @staticmethod
     def _generate_prediction_heatmap(
-        df: pd.DataFrame,
+        df: pa.Table,
         target_col: str,
         prediction_col: str,
         cell_width: float,
         path: str,
     ) -> TargetPredictionHeatMap:
         # Calculate the boundary of the canvas used for heatmap plotting
-        target_min_value = cast(float, df[target_col].min())
-        target_max_value = cast(float, df[target_col].max())
-        target_min_value_adjust = math.floor(
-            target_min_value / cell_width) * cell_width
+        target_min_value = cast(float, pc.min(df[target_col]).as_py())
+        target_max_value = cast(float, pc.max(df[target_col]).as_py())
+        target_min_value_adjust = math.floor(target_min_value / cell_width) * cell_width
         target_max_value_adjust = max(
             target_min_value_adjust + cell_width,
-            math.ceil(target_max_value / cell_width) * cell_width)
+            math.ceil(target_max_value / cell_width) * cell_width,
+        )
         if target_max_value_adjust == target_max_value:
             target_max_value_adjust += cell_width
 
-        prediction_min_value = cast(float, df[prediction_col].min())
-        prediction_max_value = cast(float, df[prediction_col].max())
-        prediction_min_value_adjust = math.floor(
-            prediction_min_value / cell_width) * cell_width
+        prediction_min_value = cast(float, pc.min(df[prediction_col]).as_py())
+        prediction_max_value = cast(float, pc.max(df[prediction_col]).as_py())
+        prediction_min_value_adjust = (
+            math.floor(prediction_min_value / cell_width) * cell_width
+        )
         prediction_max_value_adjust = max(
             prediction_min_value_adjust + cell_width,
-            math.ceil(prediction_max_value / cell_width) * cell_width)
+            math.ceil(prediction_max_value / cell_width) * cell_width,
+        )
         if prediction_max_value_adjust == prediction_max_value:
             prediction_max_value_adjust += cell_width
 
         # Generate the mapping of non empty cells and counts. Note that we
         # use the bottom left corner of a cell in the heatmap to represent
         # a cell
-        df[target_col] = (df[target_col] / cell_width).apply(
-            math.floor) * cell_width
-        df[prediction_col] = (df[prediction_col] / cell_width).apply(
-            math.floor) * cell_width
-        target_prediction_col = f'{target_col}_{prediction_col}'
-        df[target_prediction_col] = tuple(
-            zip(df[target_col], df[prediction_col]))
-        bin_counts = dict(df[target_prediction_col].value_counts())
-        cells = list(bin_counts.keys())
-        counts = list(bin_counts.values())
+        binned = pa.table(
+            {
+                name: pc.multiply(pc.floor(pc.divide(df[name], cell_width)), cell_width)
+                for name in (target_col, prediction_col)
+            }
+        )
+        grouped = binned.group_by(
+            [target_col, prediction_col], use_threads=False
+        ).aggregate([([], 'count_all')])
+        grouped = grouped.take(
+            pc.sort_indices(grouped, sort_keys=[('count_all', 'descending')])
+        )
+        cells = list(
+            zip(grouped[target_col].to_pylist(), grouped[prediction_col].to_pylist())
+        )
+        counts = grouped['count_all'].to_pylist()
 
         heatmap = TargetPredictionHeatMap(
             cell_width=cell_width,
@@ -679,14 +810,19 @@ class EvalOutput:
     ) -> None:
         # Support label vs prediction histogram for regression and forecasting tasks
         # Forecasting produces numerical predictions similar to regression
-        if task.task_type not in {TaskType.REGRESSION, TaskType.FORECASTING}:
+        frames = self.frames
+        if frames is None or task.task_type not in {
+            TaskType.REGRESSION,
+            TaskType.FORECASTING,
+        }:
             return
         try:
             split_table_stats = task.get_train_table_stats(after_split=True)
             if split_table_stats is None:
                 logger.debug(
-                    f"Expect to have train table stats for {stage.value} set "
-                    f"for label and prediction histogram generation.")
+                    f'Expect to have train table stats for {stage.value} set '
+                    f'for label and prediction histogram generation.'
+                )
                 return
 
             stage_table_stats = split_table_stats.get_stage_table_stats(stage)
@@ -697,15 +833,15 @@ class EvalOutput:
             cell_width = label_histogram.bin_width
             if cell_width <= 0:
                 logger.error(
-                    f"Label value histogram `bin_width` should always be a "
-                    f"positive number for label vs prediction heatmap to "
-                    f"work. However the value of `bin_width` is {cell_width}. "
-                    f"This could be caused by target values having a very "
-                    f"small range. For extremely small range, it is expected "
-                    f"for regression heatmap to be unavailable.")
+                    f'Label value histogram `bin_width` should always be a '
+                    f'positive number for label vs prediction heatmap to '
+                    f'work. However the value of `bin_width` is {cell_width}. '
+                    f'This could be caused by target values having a very '
+                    f'small range. For extremely small range, it is expected '
+                    f'for regression heatmap to be unavailable.'
+                )
                 return
 
-            frames = self.frames
             sampled_df = frames.sample(min(frames.num_rows, _MAX_NUM_SAMPLES))
             heatmap_dir = self.get_heatmap_dir_path(root_dir, stage)
             makedirs(heatmap_dir, exist_ok=True)
@@ -713,8 +849,9 @@ class EvalOutput:
 
             # Log the sampled data used for generating the heatmap of
             # label vs predictions
-            write_frame(sampled_df, sampled_df_path)
-            if sampled_df.empty:
+            with filesystem.open_file(sampled_df_path, 'wb') as handle:
+                pq.write_table(sampled_df, handle)
+            if sampled_df.num_rows == 0:
                 return
 
             heatmap = self._generate_prediction_heatmap(
@@ -760,10 +897,10 @@ class EvalOutput:
         archive: zipfile.ZipFile,
         name: str,
         present: bool,
-    ) -> pd.DataFrame | None:
+    ) -> pa.Table | None:
         if not present:
             return None
-        return pd.read_parquet(io.BytesIO(archive.read(name)))
+        return pq.read_table(pa.BufferReader(archive.read(name)))
 
     @staticmethod
     def get_df_path(root_dir: str, stage: TrainingStage) -> str:

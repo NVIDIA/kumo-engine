@@ -14,6 +14,7 @@ from io_utils import kumo_dataclass
 @kumo_dataclass
 class BinaryConfusionMatrix:
     """Confusion matrix at various `thresholds."""
+
     true_positives: List[int]
     false_positives: List[int]
     true_negatives: List[int]
@@ -22,8 +23,10 @@ class BinaryConfusionMatrix:
 
 
 def get_confusion_matrix(
-        y_true: pd.Series, y_prob: pd.Series,
-        thresholds: List[int] = None) -> BinaryConfusionMatrix:
+    y_true: pd.Series | np.ndarray,
+    y_prob: pd.Series | np.ndarray,
+    thresholds: list[float] | None = None,
+) -> BinaryConfusionMatrix:
     r"""Get confusion matrix across various `thresholds` for a binary
     classification task.
 
@@ -35,18 +38,20 @@ def get_confusion_matrix(
     """
     if thresholds is None:
         thresholds = [0.5]
-    thresholds = np.array(thresholds)
+    threshold_values = np.array(thresholds)
 
     confusions = []
     y_true = np.where(y_true, 1, 0)
-    for threshold in thresholds:
+    for threshold in threshold_values:
         y_pred = np.where(y_prob > threshold, 1, 0)
         confusion = confusion_matrix(y_true, y_pred, labels=[0, 1])
         confusions.append(confusion)
 
     confusions = np.stack(confusions)
-    return BinaryConfusionMatrix(true_positives=confusions[:, 1, 1].tolist(),
-                                 false_positives=confusions[:, 0, 1].tolist(),
-                                 true_negatives=confusions[:, 0, 0].tolist(),
-                                 false_negatives=confusions[:, 1, 0].tolist(),
-                                 thresholds=thresholds.tolist())
+    return BinaryConfusionMatrix(
+        true_positives=confusions[:, 1, 1].tolist(),
+        false_positives=confusions[:, 0, 1].tolist(),
+        true_negatives=confusions[:, 0, 0].tolist(),
+        false_negatives=confusions[:, 1, 0].tolist(),
+        thresholds=threshold_values.tolist(),
+    )
