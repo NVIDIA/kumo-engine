@@ -150,7 +150,11 @@ def test_disabled_graph_requires_disabled_retention(tmp_path, retention,
 
 def test_sampling_plan_preserves_weighted_relation(tmp_path):
     from diskgraph.sampling_plan import (
-        ExponentialDecay, FanoutSpec, LayerSpec, SamplingPlan, WeightedSampling,
+        ExponentialDecay,
+        FanoutSpec,
+        LayerSpec,
+        SamplingPlan,
+        WeightedSampling,
     )
 
     fanout = FanoutSpec(4, WeightedSampling(ExponentialDecay(0.25),

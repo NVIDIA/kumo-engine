@@ -239,8 +239,8 @@ def test_binary_walks_without_gradient_support(binary, tmp_path):
 
 
 def test_degree_t_replay(scratch, tmp_path):
-    model = _regression(scratch, 'degree-t', kumo.BiasOptions(gnn=False,
-                                                             head=False))
+    bias = kumo.BiasOptions(gnn=False, head=False)
+    model = _regression(scratch, 'degree-t', bias)
     method = WalkAttributionConfig(method='hetero_gnn_gi_degree_t_v1')
     ordinary = model.predict(batch_size=1)
     explained = model.predict(batch_size=1, relevant_walks=EvidenceConfig(
@@ -267,6 +267,7 @@ def test_evidence_and_visualization_share_result(regression, tmp_path,
     limits = kumo.PredictionExplanationOptions(cohort_rows=1, sample_rows=1)
     result = regression.predict(batch_size=1, relevant_walks=EvidenceConfig(),
                                 explanations=limits)
+
     def unexpected_predict(*args, **kwargs):
         pytest.fail('Displaying evidence invoked prediction')
 
