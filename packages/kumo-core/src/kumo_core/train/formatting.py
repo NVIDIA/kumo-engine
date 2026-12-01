@@ -6,11 +6,15 @@ from typing import Any, Literal, Protocol, Sequence
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import torch
+from torch import Tensor
+
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
 from kumo_core.encoders.target.multicategorical import (
-    MultiCategoricalTargetEncoder, )
+    MultiCategoricalTargetEncoder,
+)
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.encoders.tensor_mapper import (
     CategoricalTensorMapper,
@@ -18,7 +22,103 @@ from kumo_core.encoders.tensor_mapper import (
 )
 from kumo_core.train.mapping import from_index_to_raw
 from kumo_core.types import TaskType
-from torch import Tensor
+
+
+def _arrow_target_classes(target_encoder: TargetEncoder) -> pa.Array:
+    """Build an Arrow vocabulary, normalizing mixed class labels to strings."""
+    mapper = target_encoder.tensor_mapper
+    assert isinstance(mapper, (CategoricalTensorMapper, MultiCategoricalTensorMapper))
+    mapping = mapper.mapping
+    values = mapping.to_numpy()
+    missing = np.asarray(mapping.isna())
+    if mapping.dtype == object and pd.api.types.infer_dtype(
+        values, skipna=True
+    ).startswith('mixed'):
+        values = values.astype(str)
+    return pa.array(values, mask=missing, from_pandas=True)
+
+
+def _decode_arrow_target(
+    target_encoder: TargetEncoder,
+    tensor: Tensor,
+    classes: pa.Array | None = None,
+) -> pa.Array:
+    """Decode scalar or horizon targets without constructing pandas objects."""
+    decoded = target_encoder.decode_tensor(tensor)
+    assert isinstance(decoded, Tensor)
+    values = decoded.detach().cpu().numpy().reshape(-1)
+    if isinstance(target_encoder, NumericalTargetEncoder):
+        return pa.array(values, from_pandas=True)
+    classes = classes if classes is not None else _arrow_target_classes(target_encoder)
+    if len(classes) == 0:
+        return pa.nulls(len(values), type=classes.type)
+    return classes.take(pa.array(values, mask=values < 0))
+
+
+def _classification_prediction_table(
+    base: pa.Table,
+    prediction: dict[str, Any],
+    classes: pa.Array,
+    task_type: TaskType,
+    top_k: int,
+) -> pa.Table:
+    """Build scored class rows without materializing data frames.
+
+    Args:
+        base: Entity keys and metadata, one row per entity.
+        prediction: Probabilities, predicted indicators and optional eval labels.
+        classes: Output labels indexed by the model's class indices.
+        task_type: Multiclass, multilabel classification, or multilabel ranking.
+        top_k: Maximum number of classes to emit per entity.
+
+    Returns:
+        Entity-major rows in descending score order within each entity.
+
+    Raises:
+        ValueError: If top_k is not positive or indicator shapes disagree.
+    """
+    prob = prediction['prob']
+    top_k = min(top_k, prob.shape[1])
+    if top_k <= 0:
+        raise ValueError(f"'top_k' must be greater than 0. Got top_k={top_k}.")
+    scores, indices = prob.topk(top_k, dim=1)
+    table = (
+        base
+        if top_k == 1
+        else base.take(pa.array(np.repeat(np.arange(base.num_rows), top_k)))
+    )
+    if task_type == TaskType.MULTICLASS_CLASSIFICATION:
+        predicted = np.tile(np.arange(top_k) == 0, base.num_rows)
+        table = table.append_column('PREDICTED', pa.array(predicted))
+    elif task_type == TaskType.MULTILABEL_CLASSIFICATION:
+        pred = prediction['pred']
+        if prob.shape != pred.shape:
+            raise ValueError(
+                f'prob and pred must have the same shape. Got {prob.shape} '
+                f'and {pred.shape}.'
+            )
+        predicted = torch.gather(pred.to(bool), 1, indices)
+        table = table.append_column(
+            'PREDICTED', pa.array(predicted.detach().cpu().numpy().reshape(-1))
+        )
+    label = prediction.get('label')
+    labels = None
+    if label is not None and task_type.is_multilabel:
+        labels = pa.array(
+            torch.gather(label.to(bool), 1, indices).detach().cpu().numpy().reshape(-1)
+        )
+        if task_type == TaskType.MULTILABEL_CLASSIFICATION:
+            table = table.append_column('LABEL', labels)
+    table = table.append_column(
+        'CLASS', classes.take(pa.array(indices.detach().cpu().numpy().reshape(-1)))
+    )
+    table = table.append_column(
+        'SCORE', pa.array(scores.detach().cpu().numpy().reshape(-1), from_pandas=True)
+    )
+
+    if labels is not None and task_type == TaskType.MULTILABEL_RANKING:
+        table = table.append_column('LABEL', labels)
+    return table
 
 
 class NamedColumn(Protocol):
@@ -30,11 +130,13 @@ class LinkPredictionTable(Protocol):
     time_col: NamedColumn
 
 
-_ANCHOR_TIME_COL = "ANCHOR_TIMESTAMP"
-_CLASS_TASKS = frozenset({
-    TaskType.MULTICLASS_CLASSIFICATION,
-    TaskType.MULTILABEL_CLASSIFICATION,
-})
+_ANCHOR_TIME_COL = 'ANCHOR_TIMESTAMP'
+_CLASS_TASKS = frozenset(
+    {
+        TaskType.MULTICLASS_CLASSIFICATION,
+        TaskType.MULTILABEL_CLASSIFICATION,
+    }
+)
 _LONG_FORMAT_TASKS = _CLASS_TASKS | {
     TaskType.MULTILABEL_RANKING,
     TaskType.TEMPORAL_LINK_PREDICTION,

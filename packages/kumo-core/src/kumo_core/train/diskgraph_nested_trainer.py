@@ -44,17 +44,19 @@ from kumo_core.resolved_task import ResolvedNumericalTask
 from kumo_core.score_counts import Counts
 from kumo_core.task_dataset import DiskgraphTaskManifest
 from kumo_core.train.artifact_stats import PredictionArtifactStatsCollector
+from kumo_core.train.formatting import (
+    _arrow_target_classes,
+    _classification_prediction_table,
+    _decode_arrow_target,
+)
 from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
     TTNG_RHS_PRIMARY_KEY_INDEX_NAME,
 )
-from kumo_core.train.output import EvalFrames, PredOutput, _as_arrow
+from kumo_core.train.output import EvalFrames, PredOutput
 from kumo_core.train.trainer import (
     _MAX_EVAL_TOP_K,
     Trainer,
-    create_multiclass_prediction_output,
-    create_multilabel_classification_prediction_output,
-    create_multilabel_ranking_prediction_output,
     generate_majority_sampling_weight,
     load_encoders,
 )
@@ -65,7 +67,6 @@ from kumo_core.training.config import (
     WeightMode,
     _normalize_edge_type_key,
 )
-from kumo_core.training.options import allow_array_targets
 from kumo_core.training.runtime import (
     DiskgraphTrainingRuntime,
     LocalDiskgraphTrainingRuntime,
@@ -246,59 +247,6 @@ def _build_ttng_lp_chunk_output(
     return PredOutput(table, embedding)
 
 
-def _classification_prediction_table(
-    base: pa.Table,
-    prediction: dict[str, Any],
-    classes: pa.Array,
-    task_type: TaskType,
-    top_k: int,
-) -> pa.Table:
-    """Build scored class rows without materializing data frames.
-
-    Args:
-        base: Entity keys and metadata, one row per entity.
-        prediction: Model probabilities and predicted class indicators.
-        classes: Output labels indexed by the model's class indices.
-        task_type: Multiclass, multilabel classification, or multilabel ranking.
-        top_k: Maximum number of classes to emit per entity.
-
-    Returns:
-        Entity-major rows in descending score order within each entity.
-
-    Raises:
-        ValueError: If top_k is not positive or indicator shapes disagree.
-    """
-    prob = prediction['prob']
-    top_k = min(top_k, prob.shape[1])
-    if top_k <= 0:
-        raise ValueError(f"'top_k' must be greater than 0. Got top_k={top_k}.")
-    scores, indices = prob.topk(top_k, dim=1)
-    table = (
-        base
-        if top_k == 1
-        else base.take(pa.array(np.repeat(np.arange(base.num_rows), top_k)))
-    )
-    if task_type == TaskType.MULTICLASS_CLASSIFICATION:
-        predicted = np.tile(np.arange(top_k) == 0, base.num_rows)
-        table = table.append_column('PREDICTED', pa.array(predicted))
-    elif task_type == TaskType.MULTILABEL_CLASSIFICATION:
-        pred = prediction['pred']
-        if prob.shape != pred.shape:
-            raise ValueError(
-                f'prob and pred must have the same shape. Got {prob.shape} '
-                f'and {pred.shape}.'
-            )
-        predicted = torch.gather(pred.to(bool), 1, indices)
-        table = table.append_column(
-            'PREDICTED', pa.array(predicted.detach().cpu().numpy().reshape(-1))
-        )
-    table = table.append_column(
-        'CLASS', classes.take(pa.array(indices.detach().cpu().numpy().reshape(-1)))
-    )
-    return table.append_column(
-        'SCORE', pa.array(scores.detach().cpu().numpy().reshape(-1), from_pandas=True)
-    )
-
 
 def _build_mapper_bank_from_encoders(
     encoders: Any,
@@ -436,35 +384,6 @@ def _slice_rows(value: Any, start: int, stop: int) -> Any:
     if value is None:
         return None
     return value[start:stop]
-
-
-def _set_global_index(frame: pd.DataFrame, entity_start: int,
-                      row_start: int) -> None:
-    if isinstance(frame.index, pd.RangeIndex):
-        frame.index = pd.RangeIndex(row_start, row_start + len(frame))
-    else:
-        frame.index = frame.index + entity_start
-
-
-def _pkey_frame(
-    pkey: pa.Array | pa.ChunkedArray,
-    fkey_names: list[str],
-) -> pd.DataFrame:
-    """Build a formatting frame directly from an Arrow key column.
-
-    Args:
-        pkey: Primary keys in output row order.
-        fkey_names: Single output column name for these keys.
-
-    Returns:
-        Frame retaining the Arrow key type and exact nullable values.
-
-    Raises:
-        ValueError: If more or fewer than one key column is supplied.
-    """
-    if len(fkey_names) != 1:
-        raise ValueError("An Arrow key array requires one key column")
-    return pa.table({fkey_names[0]: pkey}).to_pandas(types_mapper=pd.ArrowDtype)
 
 
 def _binary_distribution_from_stats(
@@ -1272,107 +1191,139 @@ class DiskgraphNestedTrainer(Trainer):
             return None
         frames = EvalFrames()
         num_rows = len(outputs['pkey'])
-        written = 0
+        classes = (
+            None
+            if self.task.task_type.has_numerical_target
+            else _arrow_target_classes(self.target_encoder)
+        )
         for start in range(0, max(num_rows, 1), _EVAL_CHUNK_ROWS):
             chunk = _slice_rows(outputs, start, start + _EVAL_CHUNK_ROWS)
-            frame = self._build_eval_df(chunk)
-            _set_global_index(frame, start, written)
-            frames.append(_as_arrow(frame))
-            written += len(frame)
+            table = self._build_eval_df(chunk, classes=classes)
+            assert table is not None
+            frames.append(table)
         return frames
 
-    def _build_eval_df(self, outputs: Any) -> pd.DataFrame | None:
-        from kumo_core.train.formatting import format_prediction
+    def _build_eval_df(
+        self,
+        outputs: dict[str, Any],
+        *,
+        classes: pa.Array | None = None,
+    ) -> pa.Table | None:
+        """Build holdout rows directly from Arrow keys and model tensors.
+
+        Args:
+            outputs: Concatenated keys, seed times, targets and model outputs.
+            classes: Optional vocabulary shared across evaluation chunks.
+
+        Returns:
+            An Arrow table of decoded evaluation rows, or None for link tasks.
+
+        Raises:
+            ValueError: If forecast timestamps are absent or conflict with
+                the anchor timestamp column.
+        """
         from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
 
-        # Link prediction has no scalar target encoder (encoders.target is None;
-        # target_col=None by design), so there is no per-row scalar prediction
-        # frame to build here — the LP eval metrics (recall@K / map@K) are
-        # produced by the progress logger during validate and already written to
-        # `{stage}_result.csv` by the caller. Return None (the eval-DF path is
-        # only ported for node-pred). Same #29405 root cause as trainer.py's
-        # `target_encoder` null-guard; this is the second unguarded site.
         if self.encoders.target is None or self.encoders.target.encoder is None:
             return None
 
-        # Output column names come from train_table_columns, not index_metadata
-        # (whose entity-table source names may lack a time col).
-        ttc = self.datamodule.task_manifest.train_table_columns
-        fkey_name = ttc['seed_id_column']
-        time_col = ttc.get('time_column')
-        target_col_name = self.encoders.target.col_name
-
-        df = _pkey_frame(outputs['pkey'], [fkey_name])
-
+        columns = self.datamodule.task_manifest.train_table_columns
+        time_col = columns.get('time_column')
+        target_col = self.encoders.target.col_name
+        task_type = self.task.task_type
+        table = pa.table({columns['seed_id_column']: outputs['pkey']})
         if outputs.get('time') is not None and time_col is not None:
-            # ``outputs['time']`` is adapter-normalized canonical ns; read it
-            # directly (see ``_seed_time_to_datetime64_ns``).
-            df[time_col] = _seed_time_to_datetime64_ns(outputs['time'])
-
-        if self.task.task_type == TaskType.MULTILABEL_CLASSIFICATION:
-            return create_multilabel_classification_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outputs['prob'],
-                pred=outputs['pred'],
-                target=outputs.get('target'),
-                top_k=self._eval_top_k_from_outputs(),
+            table = table.append_column(
+                time_col, pa.array(_seed_time_to_datetime64_ns(outputs['time']))
             )
 
-        if self.task.task_type == TaskType.MULTILABEL_RANKING:
-            if outputs.get('target') is not None:
-                # The ranking formatter drops this column and uses the encoded
-                # target tensor to produce LABEL. Avoid decoding numeric
-                # multicategorical labels through a string separator.
-                df[target_col_name] = None
-            return create_multilabel_ranking_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outputs['prob'],
-                target=outputs.get('target'),
-                top_k=self._eval_top_k_from_outputs(),
+        if not task_type.has_numerical_target:
+            classes = (
+                classes
+                if classes is not None
+                else (_arrow_target_classes(self.target_encoder))
             )
-
-        target = self.target_encoder.decode(outputs['target'])
-        df[target_col_name] = target
-        if self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION:
-            return create_multiclass_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outputs['prob'],
-                top_k=self._eval_top_k_from_outputs(),
+        if task_type in {
+            TaskType.MULTICLASS_CLASSIFICATION,
+            TaskType.MULTILABEL_CLASSIFICATION,
+            TaskType.MULTILABEL_RANKING,
+        }:
+            assert classes is not None
+            if task_type == TaskType.MULTICLASS_CLASSIFICATION:
+                table = table.append_column(
+                    target_col,
+                    _decode_arrow_target(
+                        self.target_encoder, outputs['target'], classes
+                    ),
+                )
+            return _classification_prediction_table(
+                table,
+                dict(outputs, label=outputs.get('target')),
+                classes,
+                task_type,
+                self._eval_top_k_from_outputs(),
             )
 
         pred = outputs['pred']
         quantiles = quantile_names = None
-        if isinstance(self.pl_model.loss, DistributionLoss):
-            pred = self.pl_model.loss.to_prediction(pred)
+        loss = self.pl_model.loss
+        if isinstance(loss, DistributionLoss):
+            pred = loss.to_prediction(pred)
             quantiles = outputs.get('prob')
-            quantile_names = [
-                str(n) for n in self.pl_model.loss.distribution.quantiles
-            ]
-        elif isinstance(self.pl_model.loss, MultiQuantileLoss):
+            quantile_names = [str(value) for value in loss.distribution.quantiles]
+        elif isinstance(loss, MultiQuantileLoss):
             quantiles = outputs.get('prob')
-            quantile_names = [str(n) for n in self.pl_model.loss.quantiles]
+            quantile_names = [str(value) for value in loss.quantiles]
 
-        out_timestamps = None
-        if self.task.task_type == TaskType.FORECASTING:
-            out_timestamps = _forecasting_out_timestamps(
-                self.pl_model, outputs['time'])
+        forecast = task_type == TaskType.FORECASTING
+        steps = 1
+        if forecast:
+            if time_col is None or time_col not in table.column_names:
+                raise ValueError('Forecast evaluation requires seed timestamps')
+            if time_col == 'ANCHOR_TIMESTAMP':
+                raise ValueError(
+                    'Forecast time column ANCHOR_TIMESTAMP conflicts with '
+                    'anchor metadata. Rename the time column before forecasting.'
+                )
+            steps = pred.shape[1] if pred.ndim > 1 else 1
+            if steps > 1:
+                table = table.take(np.repeat(np.arange(table.num_rows), steps))
 
-        return format_prediction(
-            df=df,
-            target_col_name=target_col_name,
-            target_encoder=self.target_encoder,
-            task_type=self.task.task_type,
-            pred=pred,
-            prob=outputs.get('prob'),
-            quantiles=quantiles,
-            quantile_names=quantile_names,
-            time_col_name=time_col,
-            out_timestamps=out_timestamps,
-            array_targets=allow_array_targets(),
+        table = table.append_column(
+            target_col,
+            _decode_arrow_target(self.target_encoder, outputs['target'], classes),
         )
+        predicted = (
+            pa.array(pred.detach().cpu().numpy().reshape(-1))
+            if pred.dtype == torch.bool
+            else _decode_arrow_target(self.target_encoder, pred, classes)
+        )
+        table = table.append_column(f'{target_col}_PRED', predicted)
+        if quantiles is not None and quantile_names is not None:
+            decoded = self.target_encoder.decode_tensor(quantiles).sort(dim=-1).values
+            for index, name in enumerate(quantile_names):
+                values = decoded[:, :, index].detach().cpu().numpy().reshape(-1)
+                if forecast and steps > 1:
+                    values = values.astype(np.float64, copy=False)
+                table = table.append_column(
+                    f'q_{name}', pa.array(values, from_pandas=True)
+                )
+        if forecast:
+            assert time_col is not None
+            table = table.append_column('ANCHOR_TIMESTAMP', table[time_col])
+            timestamps = _seed_time_to_datetime64_ns(
+                _forecasting_out_timestamps(self.pl_model, outputs['time'])
+            )
+            table = table.set_column(
+                table.schema.get_field_index(time_col), time_col, pa.array(timestamps)
+            )
+        elif task_type == TaskType.BINARY_CLASSIFICATION:
+            probabilities = outputs['prob'].detach().cpu().numpy()
+            for index, name in enumerate(('False_PROB', 'True_PROB')):
+                table = table.append_column(
+                    name, pa.array(probabilities[:, index], from_pandas=True)
+                )
+        return table
 
     def _eval_top_k_from_outputs(self) -> int:
         top_k = min(self.num_targets, _MAX_EVAL_TOP_K)
@@ -1398,8 +1349,7 @@ class DiskgraphNestedTrainer(Trainer):
         runtime_num_workers: int = 1,
         runtime_worker_id: int = 0,
         top_k: int | None = None,
-        artifact_stats_collector: PredictionArtifactStatsCollector
-        | None = None,
+        artifact_stats_collector: PredictionArtifactStatsCollector | None = None,
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,

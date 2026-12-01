@@ -1927,7 +1927,7 @@ def test_build_ttng_sampling_plan_parity_with_sampler(
 
 
 # ---------------------------------------------------------------------------
-# _build_eval_df — TT-NG holdout DataFrame builder.
+# _build_eval_df — TT-NG holdout Arrow table builder.
 #
 # Output column names come from the bundle metadata's
 # train_table_columns. Driven against a stub so we don't stand up the
@@ -2037,7 +2037,7 @@ def test_build_eval_df_bc_schema_matches_legacy() -> None:
     stub = _EvalDFStub()
     df = DiskgraphNestedTrainer._build_eval_df(stub, _bc_outputs(n=4))
 
-    assert df is not None
+    assert isinstance(df, pa.Table)
     assert len(df) == 4
     # fkey + time + target (from train_table_columns), plus the
     # format_prediction-appended prediction + probability columns.
@@ -2045,13 +2045,14 @@ def test_build_eval_df_bc_schema_matches_legacy() -> None:
             "ENTITY", "TIMESTAMP", "TARGET", "TARGET_PRED", "False_PROB",
             "True_PROB"
     ]:
-        assert col in df.columns, f"missing column {col!r}: {list(df.columns)}"
+        assert col in df.column_names, f"missing column {col!r}: {list(df.column_names)}"
     # Confusion-matrix consumer reads df['TARGET'] + df['True_PROB'].
-    assert df["True_PROB"].between(0.0, 1.0).all()
-    assert list(df["ENTITY"]) == ["cust_0", "cust_1", "cust_2", "cust_3"]
+    assert ((df["True_PROB"].to_numpy() >= 0.0)
+            & (df["True_PROB"].to_numpy() <= 1.0)).all()
+    assert df["ENTITY"].to_pylist() == ["cust_0", "cust_1", "cust_2", "cust_3"]
     # Seed timestamps are unix seconds -> must land in 2020, not 1970
     # (regression for the ns/seconds unit bug found in the e2e run).
-    assert df["TIMESTAMP"].iloc[0] == pd.Timestamp("2020-06-24 00:00:00")
+    assert df["TIMESTAMP"][0].as_py() == pd.Timestamp("2020-06-24 00:00:00")
 
 
 def test_eval_df_uses_adapter_normalized_seed_time() -> None:
@@ -2089,8 +2090,8 @@ def test_eval_df_uses_adapter_normalized_seed_time() -> None:
 
     df = DiskgraphNestedTrainer._build_eval_df(_EvalDFStub(), outputs)
 
-    assert df is not None
-    assert list(df["TIMESTAMP"]) == [
+    assert isinstance(df, pa.Table)
+    assert df["TIMESTAMP"].to_pylist() == [
         pd.Timestamp("2020-06-24"),
         pd.Timestamp("2020-06-25"),
     ]
@@ -2113,9 +2114,9 @@ def test_build_eval_df_regression_formats_predictions() -> None:
 
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
-    assert list(df["TARGET"]) == [1.0, 2.0]
-    assert list(df["TARGET_PRED"]) == [1.5, 2.5]
+    assert isinstance(df, pa.Table)
+    assert df["TARGET"].to_pylist() == [1.0, 2.0]
+    assert df["TARGET_PRED"].to_pylist() == [1.5, 2.5]
 
 
 def test_build_eval_df_forecasting_passes_future_timestamps() -> None:
@@ -2151,16 +2152,16 @@ def test_build_eval_df_forecasting_passes_future_timestamps() -> None:
 
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
-    assert list(df["ENTITY"]) == ["cust_0", "cust_0", "cust_1", "cust_1"]
-    assert list(df["TARGET_PRED"]) == [1.5, 2.5, 3.5, 4.5]
-    assert list(df["TIMESTAMP"]) == [
+    assert isinstance(df, pa.Table)
+    assert df["ENTITY"].to_pylist() == ["cust_0", "cust_0", "cust_1", "cust_1"]
+    assert df["TARGET_PRED"].to_pylist() == [1.5, 2.5, 3.5, 4.5]
+    assert df["TIMESTAMP"].to_pylist() == [
         pd.Timestamp("2020-06-25"),
         pd.Timestamp("2020-06-26"),
         pd.Timestamp("2020-06-26"),
         pd.Timestamp("2020-06-27"),
     ]
-    assert list(df["ANCHOR_TIMESTAMP"]) == [
+    assert df["ANCHOR_TIMESTAMP"].to_pylist() == [
         pd.Timestamp("2020-06-24"),
         pd.Timestamp("2020-06-24"),
         pd.Timestamp("2020-06-25"),
@@ -2218,11 +2219,11 @@ def test_build_eval_df_multilabel_numeric_classes_skips_target_decode() -> None:
 
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
-    assert "TARGET" not in df.columns
-    assert list(df["ENTITY"]) == ["cust_0", "cust_0", "cust_1", "cust_1"]
-    assert list(df["CLASS"]) == [2, 1, 1, 2]
-    assert list(df["LABEL"]) == [True, False, True, False]
+    assert isinstance(df, pa.Table)
+    assert "TARGET" not in df.column_names
+    assert df["ENTITY"].to_pylist() == ["cust_0", "cust_0", "cust_1", "cust_1"]
+    assert df["CLASS"].to_pylist() == [2, 1, 1, 2]
+    assert df["LABEL"].to_pylist() == [True, False, True, False]
 
 
 def test_build_eval_df_multilabel_ranking_matches_legacy_long_format() -> None:
@@ -2249,14 +2250,14 @@ def test_build_eval_df_multilabel_ranking_matches_legacy_long_format() -> None:
 
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
+    assert isinstance(df, pa.Table)
     assert list(
-        df.columns) == ["ENTITY", "TIMESTAMP", "CLASS", "SCORE", "LABEL"]
-    assert list(df["ENTITY"]) == [
+        df.column_names) == ["ENTITY", "TIMESTAMP", "CLASS", "SCORE", "LABEL"]
+    assert df["ENTITY"].to_pylist() == [
         "cust_0", "cust_0", "cust_0", "cust_1", "cust_1", "cust_1"
     ]
-    assert list(df["CLASS"]) == ["A", "B", "C", "B", "C", "A"]
-    assert list(df["LABEL"]) == [True, True, False, True, False, False]
+    assert df["CLASS"].to_pylist() == ["A", "B", "C", "B", "C", "A"]
+    assert df["LABEL"].to_pylist() == [True, True, False, True, False, False]
 
 
 def test_build_eval_df_multilabel_ranking_numeric_classes_skips_target_decode(
@@ -2290,10 +2291,10 @@ def test_build_eval_df_multilabel_ranking_numeric_classes_skips_target_decode(
 
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
-    assert "TARGET" not in df.columns
-    assert list(df["CLASS"]) == [2, 1, 2, 1]
-    assert list(df["LABEL"]) == [True, False, False, True]
+    assert isinstance(df, pa.Table)
+    assert "TARGET" not in df.column_names
+    assert df["CLASS"].to_pylist() == [2, 1, 2, 1]
+    assert df["LABEL"].to_pylist() == [True, False, False, True]
 
 
 def test_build_eval_df_no_time_column_in_schema() -> None:
@@ -2304,10 +2305,10 @@ def test_build_eval_df_no_time_column_in_schema() -> None:
     df = DiskgraphNestedTrainer._build_eval_df(stub,
                                                _bc_outputs(with_time=False))
 
-    assert df is not None
-    assert "TIMESTAMP" not in df.columns
+    assert isinstance(df, pa.Table)
+    assert "TIMESTAMP" not in df.column_names
     for col in ["ENTITY", "TARGET", "TARGET_PRED", "True_PROB"]:
-        assert col in df.columns
+        assert col in df.column_names
 
 
 def test_build_eval_df_time_present_but_schema_has_no_time_col() -> None:
@@ -2319,10 +2320,10 @@ def test_build_eval_df_time_present_but_schema_has_no_time_col() -> None:
     df = DiskgraphNestedTrainer._build_eval_df(stub,
                                                _bc_outputs(with_time=True))
 
-    assert df is not None
-    assert "TIMESTAMP" not in df.columns
+    assert isinstance(df, pa.Table)
+    assert "TIMESTAMP" not in df.column_names
     for col in ["ENTITY", "TARGET", "TARGET_PRED", "True_PROB"]:
-        assert col in df.columns
+        assert col in df.column_names
 
 
 def test_predict_honors_output_options_and_progress(tmp_path) -> None:
@@ -3928,9 +3929,9 @@ def test_build_eval_df_timestamp_is_ns_not_overflowed() -> None:
         [_NS_2014_07_23, _NS_2014_07_23 + 86_400_000_000_000], dtype=torch.long)
     df = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
 
-    assert df is not None
-    assert df["TIMESTAMP"].iloc[0] == pd.Timestamp("2014-07-23 00:00:00")
-    assert df["TIMESTAMP"].iloc[1] == pd.Timestamp("2014-07-24 00:00:00")
+    assert isinstance(df, pa.Table)
+    assert df["TIMESTAMP"][0].as_py() == pd.Timestamp("2014-07-23 00:00:00")
+    assert df["TIMESTAMP"][1].as_py() == pd.Timestamp("2014-07-24 00:00:00")
 
 
 def test_predict_bc_timestamp_is_ns_not_overflowed(tmp_path) -> None:
@@ -4187,52 +4188,38 @@ def _chunked_eval_case(task: str, n: int = 7) -> tuple[Any, dict[str, Any]]:
                       target=torch.randint(2, (n, 3), generator=g))
 
 
-@pytest.mark.parametrize('task', [
-    'binary', 'multiclass', 'mixed_class', 'multilabel_classification',
-    'multilabel_ranking', 'regression', 'forecasting'
-])
+@pytest.mark.parametrize(
+    'task',
+    [
+        'binary',
+        'multiclass',
+        'mixed_class',
+        'multilabel_classification',
+        'multilabel_ranking',
+        'regression',
+        'forecasting',
+    ],
+)
 def test_chunked_eval_output_matches_whole_frame(tmp_path, monkeypatch, task):
-    from io import BytesIO
-
-    from kumo_core.train.output import (
-        EvalOutput,
-        _normalize_mixed_type_class_column,
-    )
+    from kumo_core.train.output import EvalOutput
 
     stub, outputs = _chunked_eval_case(task)
     whole = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
+    assert isinstance(whole, pa.Table)
     monkeypatch.setattr(dg_nested_mod, '_EVAL_CHUNK_ROWS', 2)
-    out = EvalOutput({}, frames=DiskgraphNestedTrainer._build_eval_frames(
-        stub, outputs))
+    out = EvalOutput(
+        {}, frames=DiskgraphNestedTrainer._build_eval_frames(stub, outputs)
+    )
     out.save(str(tmp_path), TrainingStage.TEST)
     out.save_df(str(tmp_path), TrainingStage.TEST)
 
-    def round_trip(frame: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
-        buffer = BytesIO()
-        _normalize_mixed_type_class_column(frame).to_parquet(buffer, **kwargs)
-        return pd.read_parquet(buffer)
-
-    pd.testing.assert_frame_equal(
-        out.df.to_pandas(), _normalize_mixed_type_class_column(whole), check_exact=True
-    )
-    pd.testing.assert_frame_equal(
-        EvalOutput.load(str(tmp_path / 'test_output.pt')).df.to_pandas(),
-        round_trip(whole),
-        check_exact=True,
-    )
-    pd.testing.assert_frame_equal(
-        pd.read_parquet(tmp_path / 'test_df.parquet'),
-        round_trip(whole, index=True),
-        check_exact=True,
-    )
+    assert out.df.equals(whole)
+    assert EvalOutput.load(str(tmp_path / 'test_output.pt')).df.equals(whole)
+    assert pq.read_table(tmp_path / 'test_df.parquet').equals(whole)
     np.random.seed(0)
     sample = out.frames.sample(5)
     np.random.seed(0)
-    pd.testing.assert_frame_equal(
-        sample.to_pandas(),
-        _normalize_mixed_type_class_column(whole).sample(5),
-        check_exact=True,
-    )
+    assert sample.equals(whole.take(np.random.choice(len(whole), 5, replace=False)))
 
 
 def _build_frames_peak(n: int) -> int:
@@ -4250,3 +4237,67 @@ def test_build_eval_frames_memory_does_not_grow_with_rows(monkeypatch):
     monkeypatch.setattr(dg_nested_mod, '_EVAL_CHUNK_ROWS', 1_000)
 
     assert _build_frames_peak(40_000) < 1.5 * _build_frames_peak(4_000)
+
+
+@pytest.mark.parametrize('forecast', [False, True])
+@pytest.mark.parametrize('distribution', [False, True])
+def test_build_eval_arrow_quantiles_without_pandas_decode(
+    monkeypatch: pytest.MonkeyPatch,
+    forecast: bool,
+    distribution: bool,
+) -> None:
+    """Numerical holdouts decode horizons and quantiles directly into Arrow."""
+    from kumo_core.encoders.target.numerical import NumericalTargetEncoder
+    from kumo_core.evaluation.distribution import NormalDistribution
+    from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
+
+    task_type = TaskType.FORECASTING if forecast else TaskType.REGRESSION
+    encoder = NumericalTargetEncoder(offset=10.0, scale=2.0)
+    stub = _EvalDFStub(task_type=task_type, target_encoder=encoder)
+    if distribution:
+        loss = DistributionLoss(task_type, NormalDistribution(quantiles=[0.1, 0.9]))
+    else:
+        loss = MultiQuantileLoss(task_type)
+        loss.quantiles = [0.1, 0.9]
+    steps = 2 if forecast else 1
+    seed_time = torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000])
+    values = torch.arange(2 * steps, dtype=torch.float32).reshape(2, steps)
+    stub.pl_model = SimpleNamespace(
+        loss=loss,
+        get_future_unix=lambda time: (
+            time[:, None] + torch.arange(1, steps + 1) * 86_400_000_000_000
+        ),
+    )
+    outputs = {
+        'pkey': pa.array([2**63 + 1, None], type=pa.uint64()),
+        'time': seed_time,
+        'target': values,
+        'pred': {'loc': values + 0.5} if distribution else values + 0.5,
+        'prob': torch.stack([values + 1.0, values - 1.0], dim=-1),
+    }
+
+    def reject_pandas_decode(tensor: torch.Tensor) -> None:
+        raise AssertionError('Evaluation must not decode through pandas')
+
+    monkeypatch.setattr(encoder, 'decode', reject_pandas_decode)
+    monkeypatch.setattr(encoder.tensor_mapper, 'backward', reject_pandas_decode)
+    table = DiskgraphNestedTrainer._build_eval_df(stub, outputs)
+
+    assert isinstance(table, pa.Table)
+    assert table.schema.pandas_metadata is None
+    assert table['ENTITY'].to_pylist() == [2**63 + 1] * steps + [None] * steps
+    np.testing.assert_allclose(
+        table['TARGET'].to_numpy(), values.numpy().ravel() * 2 + 10
+    )
+    np.testing.assert_allclose(
+        table['TARGET_PRED'].to_numpy(), (values.numpy().ravel() + 0.5) * 2 + 10
+    )
+    np.testing.assert_allclose(
+        table['q_0.1'].to_numpy(), (values.numpy().ravel() - 1) * 2 + 10
+    )
+    np.testing.assert_allclose(
+        table['q_0.9'].to_numpy(), (values.numpy().ravel() + 1) * 2 + 10
+    )
+    if forecast:
+        assert table['ANCHOR_TIMESTAMP'].type == pa.timestamp('ns')
+        assert table['TIMESTAMP'].type == pa.timestamp('ns')
