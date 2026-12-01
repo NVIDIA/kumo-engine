@@ -107,10 +107,6 @@ def _forecasting_out_timestamps(pl_model: Any, time: Any) -> Any:
     return pl_model.get_future_unix(time).flatten()
 
 
-def _arrow_timestamp_us(values: Any) -> pa.Array:
-    return pa.array(values).cast(pa.timestamp('us'), safe=False)
-
-
 def _build_ttng_lp_chunk_output(
     prediction: dict[str, Any],
     *,
@@ -202,7 +198,11 @@ def _build_ttng_lp_chunk_output(
         if job_start_time is not None:
             job_time = pd.Timestamp(job_start_time).tz_localize(
                 None).to_datetime64()
-            arrays.append(_arrow_timestamp_us(np.full(flat.shape[0], job_time)))
+            arrays.append(
+                pa.array(np.full(flat.shape[0], job_time)).cast(
+                    pa.timestamp('us'), safe=False
+                )
+            )
             names.append('JOB_TIMESTAMP')
         table = pa.Table.from_arrays(arrays, names=names,
                                      metadata=class_metadata)
