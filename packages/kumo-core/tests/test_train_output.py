@@ -813,25 +813,6 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
     pd.testing.assert_frame_equal(output.table.to_pandas(), expected)
 
 
-def test_arrow_string_conversion_preserves_null_and_mixed_semantics():
-    from kumo_core.train import diskgraph_nested_trainer as trainer_module
-
-    strings = np.array(["alpha", None, pd.NA, "omega"], dtype=object)
-    assert trainer_module._arrow_string_array(strings).to_pylist() == [
-        "alpha", None, None, "omega"
-    ]
-
-    integers = np.array([1, None, 3], dtype=object)
-    assert trainer_module._arrow_string_array(integers).to_pylist() == [
-        "1", None, "3"
-    ]
-
-    mixed = np.array([1, "two", None, np.nan, b"three"], dtype=object)
-    assert trainer_module._arrow_string_array(mixed).to_pylist() == [
-        "1", "two", None, None, "b'three'"
-    ]
-
-
 def test_ttng_lp_nullable_integer_class_matches_declared_schema(tmp_path):
     from kumo_core.train import diskgraph_nested_trainer as trainer_module
 

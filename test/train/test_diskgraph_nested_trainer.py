@@ -2957,7 +2957,7 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
             "embeddings.parquet").exists() is return_embeddings
 
 
-def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any]) -> Any:
+def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any] | np.ndarray) -> Any:
     """Build a stub trainer for ``_predict_lp`` with a fake RHS dataloader."""
     rhs_name = "items"
 
@@ -3065,18 +3065,28 @@ class _LPCallbackTrainer:
         return None
 
 
-def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
+@pytest.mark.parametrize('rhs_pkeys', [
+    np.array(['item_a', 'item_b', 'item_c']),
+    np.array(['item_a', 'item_b', 'item_c'], dtype=object),
+    np.array([2**63 + 1, 2**63 + 2, 2**63 + 3], dtype=np.uint64),
+    np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=object),
+])
+def test_predict_lp_emits_embeddings_when_requested(
+    tmp_path: Path, rhs_pkeys: np.ndarray,
+) -> None:
+    """Preserve typed RHS keys through prediction and embedding serialization."""
     import torch
 
+    lhs_key_type = pa.uint64() if rhs_pkeys.dtype.kind == 'u' else pa.int64()
     step_outputs = [{
-        "pkey": pa.array([10, 11]),  # 2 LHS anchors
+        "pkey": pa.array([10, 11], type=lhs_key_type),  # 2 LHS anchors
         "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
         "lhs_embedding": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
     }]
     model = _TwoTowerStubModel(step_outputs)
-    stub = _lp_stub(model, rhs_pkeys=["item_a", "item_b", "item_c"])
+    stub = _lp_stub(model, rhs_pkeys=rhs_pkeys)
     stub.pl_trainer.predict = lambda **_: step_outputs
     shutdown_events = []
 
@@ -3109,7 +3119,7 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
     assert (tmp_path / "out" / "predictions.parquet").exists()
     assert isinstance(out, dg_nested_mod.PredOutput)
     assert out.table.column("CLASS").to_pylist() == [
-        "item_a", "item_b", "item_c", "item_a"
+        *rhs_pkeys, rhs_pkeys[0]
     ]
     # Embeddings written and returned as Arrow:
     assert model._got is False
@@ -3126,7 +3136,7 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
     # contains all LHS anchors followed by the partition's RHS catalog.
     embedding_df = pd.read_parquet(tmp_path / "out" / "embeddings.parquet")
     assert list(embedding_df["ID"].astype(str)) == [
-        "10", "11", "item_a", "item_b", "item_c"
+        "10", "11", *map(str, rhs_pkeys)
     ]
     assert list(
         embedding_df["TYPE"]) == ["users", "users", "items", "items", "items"]
