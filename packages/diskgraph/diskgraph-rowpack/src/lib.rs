@@ -7544,7 +7544,7 @@ fn append_float_array<T: arrow_array::ArrowPrimitiveType, const N: usize>(
     builder.append_value_n(T::Native::default(), bytes.len() / N);
     for (value, encoded) in builder.values_slice_mut()[start..]
         .iter_mut()
-        .zip(bytes.chunks_exact(N))
+        .zip(bytes.chunks(N))
     {
         *value = decode(encoded.try_into().unwrap());
     }
