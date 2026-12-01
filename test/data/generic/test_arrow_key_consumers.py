@@ -121,54 +121,136 @@ def test_explainer_output_aggregation() -> None:
     assert outputs["pkey"].combine_chunks().equals(keys)
 
 
-def test_collector_arrow_key_selection() -> None:
-    """Exercise collector key attachment, neighbor selection, and seed slicing."""
+@pytest.mark.parametrize("keys", KEYS)
+def test_collector_arrow_key_selection(keys: pa.Array) -> None:
+    """Keep sampled tables in Arrow until the selected formatter runs."""
     graph = geometric.HeteroData()
-    for name, keys in (
-        ("entity", ["seed-a", "seed-b"]),
-        ("neighbor", ["neighbor-a", "neighbor-b"]),
-    ):
-        graph[name].pkey = pa.array(keys)
-        graph[name].n_id = torch.arange(2)
+    for name, values in (("entity", keys), ("neighbor", keys)):
+        graph[name].pkey = values
+        graph[name].n_id = torch.arange(3)
         graph[name].tf = SimpleNamespace()
-    graph["entity"].input_id = torch.arange(2)
+    graph["entity"].input_id = torch.arange(3)
     graph["entity"].batch_size = 1
     graph["entity", "neighbor_id", "neighbor"].edge_index = torch.tensor(
-        [[0, 1], [1, 0]]
+        [[0, 1], [2, 0]]
     )
     feature_store = MagicMock()
     feature_store.table_names = ["entity", "neighbor"]
-    feature_store.get_pkey_name.side_effect = ["entity_id", "neighbor_pk"]
+    names = {"entity": "entity_id", "neighbor": "neighbor_pk"}
+    feature_store.get_pkey_name.side_effect = names.get
     feature_store.get_time_col_name.return_value = None
     graph_store = MagicMock()
-    graph_store.get_foreign_keys.side_effect = [[("neighbor_id", "neighbor")], []]
-    datamodule = SimpleNamespace(data=(feature_store, graph_store))
-    feature_frame = pa.table({"unused": [0, 0]}).to_pandas()
+    graph_store.get_foreign_keys.side_effect = lambda name: (
+        [("neighbor_id", "neighbor")] if name == "entity" else []
+    )
+    formatter = MagicMock()
+    instance = SimpleNamespace(
+        formats=["csv"],
+        task_type=collector.TaskType.BINARY_CLASSIFICATION,
+        format_csv=formatter,
+    )
 
     with (
-        patch.object(collector, "_tf_to_df", return_value=feature_frame),
         patch.object(
-            collector, "keys_to_list", side_effect=StopIteration("seed selection")
-        ) as seed_selection,
-        patch.object(collector.pd, "concat", wraps=collector.pd.concat) as frames,
-        pytest.raises(StopIteration, match="seed selection"),
+            collector, "_tf_to_table", return_value=pa.table({"x": [0, 1, 2]})
+        ),
+        patch.object(
+            collector.pd, "DataFrame", side_effect=AssertionError("eager frame")
+        ),
+        patch.object(
+            collector, "keys_to_numpy", side_effect=AssertionError("eager keys")
+        ),
     ):
         collector.SubgraphCollector._collect_batch(
-            SimpleNamespace(),
+            instance,
             graph,
             SimpleNamespace(),
-            datamodule,
+            SimpleNamespace(data=(feature_store, graph_store)),
             {"logits": torch.zeros(1)},
-            "predict",
+            collector.TrainingStage.PRED,
             0,
         )
 
-    assert seed_selection.call_args.args[0].to_pylist() == ["seed-a"]
-    entity_frame = pa.Table.from_pandas(frames.call_args_list[0].args[0][0])
-    assert entity_frame.column("neighbor_id").to_pylist() == [
-        "neighbor-b",
-        "neighbor-a",
-    ]
+    tables = formatter.call_args.args[2]
+    assert formatter.call_args.args[1] == keys.slice(0, 1).to_pylist()
+    assert isinstance(tables["entity"], pa.Table)
+    column = tables["entity"].column("entity_id")
+    assert column.combine_chunks().equals(keys)
+    assert column.chunk(0).buffers()[-1].address == keys.buffers()[-1].address
+    assert "neighbor_id" not in tables["entity"].column_names
+    frame = collector._format_collected_table(
+        tables["entity"], "entity", graph, feature_store, graph_store
+    )
+    assert frame.columns.tolist() == ["entity_id", "neighbor_id", "x"]
+    assert frame["entity_id"].tolist() == keys.to_pylist()
+    assert frame["neighbor_id"].tolist() == [keys[2].as_py(), keys[0].as_py(), -1]
+
+
+@pytest.mark.parametrize("output_format", ["output", "rfm"])
+def test_collector_skips_unused_sampled_tables(output_format: str) -> None:
+    """Avoid decoding sampled features for formats that do not consume them."""
+    graph = geometric.HeteroData()
+    graph["entity"].pkey = pa.array([7])
+    graph["entity"].input_id = torch.arange(1)
+    graph["entity"].batch_size = 1
+    formatter = MagicMock()
+    instance = SimpleNamespace(
+        formats=[output_format],
+        task_type=collector.TaskType.BINARY_CLASSIFICATION,
+        format_output=formatter,
+        format_rfm=formatter,
+    )
+    with patch.object(
+        collector, "_tf_to_table", side_effect=AssertionError("unused features")
+    ):
+        collector.SubgraphCollector._collect_batch(
+            instance,
+            graph,
+            SimpleNamespace(),
+            SimpleNamespace(data=(MagicMock(), MagicMock())),
+            {"logits": torch.zeros(1)},
+            collector.TrainingStage.PRED,
+            0,
+        )
+    formatter.assert_called_once()
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_format_rhs_tables(keys: pa.Array) -> None:
+    """Preserve exact nullable RHS keys and repeated prediction order."""
+    indices = pa.table({"node_id": [4, 9, 15], "pkey": keys})
+    predictions = pa.table({"value": [20, 10, 20], "id": keys.take([2, 0, 2])})
+
+    lookup, features = collector._format_rhs_tables(indices, predictions, "id")
+
+    assert lookup.index.tolist() == [4, 9, 15]
+    assert lookup["id"].tolist() == keys.to_pylist()
+    assert features["id"].tolist() == keys.take([2, 0, 2]).to_pylist()
+    assert features["value"].tolist() == [20, 10, 20]
+    assert collector._format_rhs_tables(None, None, None) == (None, None)
+    with pytest.raises(ValueError, match="primary-key name"):
+        collector._format_rhs_tables(indices, predictions, None)
+
+
+def test_decode_features_to_arrow() -> None:
+    """Decode feature tensors and retain unsupported columns without a frame."""
+    mapper = MagicMock()
+    mapper.backward.return_value = pa.array([1.5, None, 3.0]).to_pandas()
+    store = MagicMock()
+    store.get_tensor_mapper.return_value = mapper
+    features = torch.arange(3).reshape(-1, 1)
+    tensor_frame = SimpleNamespace(
+        feat_dict={"numerical": features},
+        col_names_dict={"numerical": ["value"]},
+        _unsupported_feat_dict={"raw": pa.array(["a", None, "b"])},
+    )
+
+    table = collector._tf_to_table(tensor_frame, "entity", store)
+
+    assert isinstance(table, pa.Table)
+    assert table.column("value").to_pylist() == [1.5, None, 3.0]
+    assert table.column("raw").to_pylist() == ["a", None, "b"]
+    store.get_tensor_mapper.assert_called_once_with("entity", "value")
 
 
 @pytest.fixture
@@ -210,3 +292,185 @@ def test_link_prediction_arrow_keys(keys: pa.Array, neighbors: int) -> None:
     )
     expected = keys.take(np.repeat(np.arange(2), neighbors))
     assert result.table.column("ENTITY").combine_chunks().equals(expected)
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_collector_arrow_rhs_lookup(keys: pa.Array) -> None:
+    """Collect repeated RHS predictions without materializing formatting frames."""
+    graph = geometric.HeteroData()
+    graph["left"].pkey = pa.array(["seed-a", "seed-b"])
+    graph["left"].batch_size = 2
+    graph["left"].input_id = torch.arange(2)
+    feature_store = MagicMock()
+    feature_store.get_pkey_name.return_value = "rhs_id"
+    feature_store.__getitem__.side_effect = lambda request: (
+        keys if request[1] == "pkey" else SimpleNamespace()
+    )
+    formatter = MagicMock()
+    instance = SimpleNamespace(
+        formats=["output"],
+        task_type=collector.TaskType.STATIC_LINK_PREDICTION,
+        format_output=formatter,
+    )
+    module = SimpleNamespace(entity_table_names=("left", "right"))
+    target = torch.tensor([[9, 4], [9, 15]])
+    with (
+        patch.object(
+            collector, "_tf_to_table", return_value=pa.table({"value": [10, 20, 30]})
+        ),
+        patch.object(
+            collector.pd, "DataFrame", side_effect=AssertionError("eager frame")
+        ),
+    ):
+        collector.SubgraphCollector._collect_batch(
+            instance,
+            graph,
+            module,
+            SimpleNamespace(data=(feature_store, MagicMock())),
+            {"target": target},
+            collector.TrainingStage.PRED,
+            0,
+        )
+
+    index_table, _, predictions = formatter.call_args.args[5:8]
+    assert index_table.column("node_id").to_pylist() == [4, 9, 15]
+    assert index_table.column("pkey").combine_chunks().equals(keys)
+    assert (
+        predictions.column("rhs_id").to_pylist() == keys.take([1, 0, 1, 2]).to_pylist()
+    )
+    assert predictions.column("rhs_id").type == keys.type
+    assert predictions.column("value").to_pylist() == [20, 10, 20, 30]
+
+
+def test_format_collected_table_foreign_key_overwrites() -> None:
+    """Preserve missing, null, reverse-edge, and repeated assignment semantics."""
+    graph = geometric.HeteroData()
+    graph["entity"].n_id = torch.arange(4)
+    graph["neighbor"].pkey = pa.array(["a", None, "c"])
+    graph["entity", "neighbor_id", "neighbor"].edge_index = torch.tensor(
+        [[0, 0, 1], [0, 2, 1]]
+    )
+    graph["neighbor", "rev_neighbor_id", "entity"].edge_index = torch.tensor([[0], [0]])
+    table = pa.table({"id": [10, 11, 12, 13], "value": [1, 2, 3, 4]})
+    store = MagicMock()
+    store.get_pkey_name.return_value = "id"
+    schema = MagicMock()
+    schema.get_foreign_keys.return_value = [("neighbor_id", "neighbor")]
+
+    frame = collector._format_collected_table(table, "entity", graph, store, schema)
+
+    assert frame["neighbor_id"].tolist() == ["a", None, -1, -1]
+    assert frame["id"].tolist() == [10, 11, 12, 13]
+
+
+def test_collector_empty_tables_and_timestamps() -> None:
+    """Collect typed empty tables and canonical nanosecond times in Arrow."""
+    graph = geometric.HeteroData()
+    graph["entity"].pkey = pa.array([7])
+    graph["entity"].n_id = torch.arange(1)
+    graph["entity"].batch_size = 1
+    graph["entity"].input_id = torch.arange(1)
+    graph["entity"].time = torch.tensor([1_700_000_000_000_000_000])
+    graph["empty"].pkey = pa.array([], type=pa.string())
+    graph["empty"].n_id = torch.empty(0, dtype=torch.long)
+    for name in ("entity", "empty"):
+        graph[name].tf = SimpleNamespace(
+            feat_dict={}, col_names_dict={}, _unsupported_feat_dict={}
+        )
+    store = MagicMock()
+    store.table_names = ["entity", "empty"]
+    store.get_pkey_name.return_value = "id"
+    store.get_time_col_name.return_value = "time"
+    formatter = MagicMock()
+    instance = SimpleNamespace(
+        formats=["csv"],
+        task_type=collector.TaskType.BINARY_CLASSIFICATION,
+        format_csv=formatter,
+    )
+
+    collector.SubgraphCollector._collect_batch(
+        instance,
+        graph,
+        SimpleNamespace(),
+        SimpleNamespace(data=(store, MagicMock())),
+        {"logits": torch.zeros(1)},
+        collector.TrainingStage.PRED,
+        0,
+    )
+
+    tables = formatter.call_args.args[2]
+    assert tables["empty"].num_rows == 0
+    assert tables["empty"].schema.field("id").type == pa.string()
+    assert tables["empty"].schema.field("time").type == pa.timestamp("ns")
+    assert tables["entity"].column("time").cast(pa.int64()).to_pylist() == [
+        1_700_000_000_000_000_000
+    ]
+
+
+def test_csv_formatter_preserves_seed_order_and_large_keys() -> None:
+    """Format Arrow rows into per-seed CSV frames without rounding keys."""
+    graph = geometric.HeteroData()
+    graph["entity"].n_id = torch.arange(3)
+    graph["entity"].batch = torch.tensor([1, 0, 1])
+    keys = pa.array([2**63 + 11, None, 2**63 + 12], type=pa.uint64())
+    table = pa.table({"id": keys, "value": [1.0, 2.0, 3.0]})
+    store = MagicMock()
+    store.get_pkey_name.return_value = "id"
+    schema = MagicMock()
+    schema.get_foreign_keys.return_value = []
+
+    with (
+        patch.object(collector.fsutil, "makedirs"),
+        patch.object(collector.shutil, "make_archive"),
+        patch.object(collector.pd.DataFrame, "to_csv", autospec=True) as write_csv,
+    ):
+        collector.SubgraphCollector.format_csv(
+            SimpleNamespace(root_dir="/unused", _idx=0),
+            graph,
+            ["seed-a", "seed-b"],
+            {"entity": table},
+            {"entity": {"value": torch.tensor([0.1, 0.2, 0.3])}},
+            collector.TrainingStage.PRED,
+            store,
+            schema,
+        )
+
+    first, second = [call.args[0] for call in write_csv.call_args_list]
+    assert first["id"].tolist() == [None]
+    assert second["id"].tolist() == [2**63 + 11, 2**63 + 12]
+    assert second["value"].tolist() == [1.0, 3.0]
+    assert second["value_KUMO_SCORE"].tolist() == pytest.approx([0.1, 0.3])
+
+
+@pytest.mark.parametrize("keys", KEYS)
+def test_link_output_formatter_accepts_arrow_tables(keys: pa.Array) -> None:
+    """Format nullable RHS IDs and features only at JSON serialization time."""
+    indices = pa.table({"node_id": [4, 9, 15], "pkey": keys})
+    predictions = pa.table({"value": [20.0, 10.0], "rhs_id": keys.take([1, 0])})
+    store = MagicMock()
+    store.get_pkey_name.return_value = "rhs_id"
+    store.get_tensor_mapper.return_value.stype = collector.Stype.numerical
+
+    with (
+        patch.object(collector.fsutil, "makedirs"),
+        patch.object(collector, "save_json") as save,
+    ):
+        collector.SubgraphCollector.format_output(
+            SimpleNamespace(
+                root_dir="/unused",
+                _idx=0,
+                task_type=collector.TaskType.STATIC_LINK_PREDICTION,
+            ),
+            SimpleNamespace(rhs_name="right"),
+            ["seed"],
+            {},
+            collector.TrainingStage.PRED,
+            store,
+            indices,
+            torch.tensor([[9, 4]]),
+            predictions,
+        )
+
+    output = save.call_args.args[0]
+    assert [node.id for node in output.prediction] == keys.take([1, 0]).to_pylist()
+    assert [node.cols[0].value for node in output.prediction] == [20.0, 10.0]

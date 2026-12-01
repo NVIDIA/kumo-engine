@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from kumoapi.explain import (
     AggregatedNodes,
@@ -172,7 +174,7 @@ class SubgraphCollector(Explainer):
         stage: TrainingStage,
         batch_idx: int,
     ) -> None:
-        df_dict: dict[str, pd.DataFrame] = {}
+        table_dict: dict[str, pa.Table] = {}
         grad_dict: dict[str, dict[str, Tensor]] = {}
         feature_store: FeatureStore = datamodule.data[0]
         graph_schema: DiskgraphSchema = datamodule.data[1]
@@ -186,62 +188,25 @@ class SubgraphCollector(Explainer):
         if hasattr(module, 'calibrator') and module.calibrator.is_fitted:
             step_output['logits'] = module.calibrator(step_output['logits'])
 
-        for table_name in feature_store.table_names:
-            df = pd.DataFrame()
-
-            if pkey_name := feature_store.get_pkey_name(table_name):
-                df[pkey_name] = keys_to_numpy(batch[table_name].pkey)
-
-            fkeys = graph_schema.get_foreign_keys(table_name)
-            for fkey_name, dst_table_name in fkeys:
-                df[fkey_name] = torch.full(  # Fill with dummy values.
-                    (batch[table_name].num_nodes, ),
-                    fill_value=-1,
-                    dtype=torch.long,
-                ).numpy()
-
-                # Currently, it is a bit tricky to recover foreign key data.
-                # For this, we iterate over each `edge_index` representation
-                # that either links from or to this foreign key and collect
-                # their source or destination node indices:
-                # NOTE Not all foreign key data may be filled by this.
-                for edge_type, edge_index in batch.edge_index_dict.items():
-                    src, rel, dst = edge_type
-
-                    if src == table_name and rel.endswith(fkey_name):
-                        index = edge_index[0]
-                        local_dst_node_id = edge_index[1]
-                    elif dst == table_name and rel.endswith(fkey_name):
-                        index = edge_index[1]
-                        local_dst_node_id = edge_index[0]
+        if any(value in {'csv', 'nested_json', 'historical_items'}
+               for value in self.formats):
+            for table_name in feature_store.table_names:
+                tf: TensorFrame = batch[table_name].tf
+                features = _tf_to_table(tf, table_name, feature_store)
+                columns = {}
+                if pkey_name := feature_store.get_pkey_name(table_name):
+                    columns[pkey_name] = pa.array(batch[table_name].pkey)
+                columns.update(zip(features.column_names, features.columns))
+                time_col_name = feature_store.get_time_col_name(table_name)
+                if time_col_name is not None and time_col_name not in columns:
+                    if 'time' in batch[table_name] or batch[table_name].num_nodes:
+                        time = batch[table_name].time
                     else:
-                        continue
-
-                    dst_pkey = batch[dst_table_name].get('pkey')
-                    if dst_pkey is not None:
-                        _set_column_values(
-                            df, fkey_name, index.cpu().numpy(),
-                            take_keys(dst_pkey, local_dst_node_id.cpu().numpy()))
-
-            tf: TensorFrame = batch[table_name].tf
-            feat_df = _tf_to_df(tf, table_name, feature_store)
-            df = pd.concat([df, feat_df], axis=1)
-            unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
-            for col_name, data in unsupported_feat_dict.items():
-                df[col_name] = data
-
-            time_col_name = feature_store.get_time_col_name(table_name)
-            if time_col_name is not None and time_col_name not in df:
-                # The sampler only attaches `time` to node types it reached;
-                # an unreached type is an empty block without it:
-                if 'time' in batch[table_name] or len(df) > 0:
-                    time = batch[table_name].time
-                else:
-                    time = torch.empty(0, dtype=torch.long)
-                ser = to_datetime(time.cpu().numpy())
-                df[time_col_name] = ser
-
-            df_dict[table_name] = df
+                        time = torch.empty(0, dtype=torch.long)
+                    columns[time_col_name] = pa.array(
+                        time.cpu().numpy().view('datetime64[ns]'),
+                        from_pandas=True)
+                table_dict[table_name] = pa.table(columns)
 
         # Collect seed entity IDs:
         seed_table = batch.input_type
@@ -251,8 +216,8 @@ class SubgraphCollector(Explainer):
 
         # pred is the RHS target prediction
         pred: Tensor | None = None
-        rhs_index_map: pd.DataFrame | None = None
-        pred_df: pd.DataFrame | None = None
+        rhs_index_map: pa.Table | None = None
+        pred_table: pa.Table | None = None
         # Whether need to fetch RHS pkeys for some formats in link prediction
         need_fetch = any(value in ['output', 'nested_json']
                          for value in self.formats)
@@ -274,40 +239,41 @@ class SubgraphCollector(Explainer):
             with feature_store.safe_batch_mode(batch_size=50_000):
                 rhs_arr = feature_store[rhs_name, 'pkey', rhs_idx]
 
-            # Use n_id as the index for the index mapping
-            rhs_index_map = pd.DataFrame(
-                {feature_store.get_pkey_name(rhs_name): rhs_arr},
-                index=rhs_idx.numpy())
+            rhs_index_map = pa.table({
+                'node_id': rhs_idx.numpy(),
+                'pkey': pa.array(rhs_arr),
+            })
 
-            # Retrieve raw prediction RHS features ############################
             tf = feature_store[rhs_name, 'tf', pred_idx]
-            pred_df = _tf_to_df(tf, rhs_name, feature_store)
-            unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
-            for col_name, data in unsupported_feat_dict.items():
-                pred_df[col_name] = data
-            if len(pred_df.columns) > 0:
-                pred_df = pred_df.iloc[pred_inverse.numpy()].reset_index(
-                    drop=True)
+            features = _tf_to_table(tf, rhs_name, feature_store)
+            columns = {
+                name: column.take(pred_inverse.numpy())
+                for name, column in zip(features.column_names, features.columns)
+            }
             pkey_name = feature_store.get_pkey_name(rhs_name)
-            pred_df[pkey_name] = rhs_index_map.loc[pred.view(
-                -1).numpy()][pkey_name].tolist()
+            columns[pkey_name] = rhs_index_map.column('pkey').take(
+                pc.index_in(pa.array(pred.view(-1).numpy()),
+                            value_set=rhs_index_map.column('node_id')))
+            pred_table = pa.table(columns)
 
         for value in self.formats:
             if value == 'csv':
                 self.format_csv(  #
-                    batch, seed_entities, df_dict, grad_dict, stage)
+                    batch, seed_entities, table_dict, grad_dict, stage,
+                    feature_store, graph_schema)
             elif value == 'nested_json':
                 self.format_subgraph_json(  #
-                    batch, seed_entities, df_dict, grad_dict, stage,
+                    batch, seed_entities, table_dict, grad_dict, stage,
                     feature_store, graph_schema, module, rhs_index_map, pred,
-                    pred_df)
+                    pred_table)
             elif value == 'output':
                 self.format_output(  #
                     module, seed_entities, step_output, stage, feature_store,
-                    rhs_index_map, pred, pred_df, y_idx, y_batch)
+                    rhs_index_map, pred, pred_table, y_idx, y_batch)
             elif value == 'historical_items':
                 self.format_historical_items(  #
-                    batch, seed_entities, df_dict, stage, feature_store)
+                    batch, seed_entities, table_dict, stage, feature_store,
+                    graph_schema)
             elif value == 'rfm':
                 self.format_rfm(  #
                     seed_table, feature_store, batch, seed_entities, stage,
@@ -338,15 +304,18 @@ class SubgraphCollector(Explainer):
         self,
         batch: HeteroData,
         seed_entities: list[Any],
-        df_dict: dict[str, pd.DataFrame],
+        table_dict: dict[str, pa.Table],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
+        feature_store: FeatureStore,
+        graph_schema: DiskgraphSchema,
     ) -> None:
 
         sorted_df_dict: dict[str, pd.DataFrame] = {}
         offset_dict: dict[str, Tensor] = {}
-        for table_name, df in df_dict.items():
-            df = df.copy(deep=False)
+        for table_name, table in table_dict.items():
+            df = _format_collected_table(
+                table, table_name, batch, feature_store, graph_schema)
             # Append column scores to data frame:
             for col_name, grad in grad_dict.get(table_name, {}).items():
                 df[f'{col_name}_KUMO_SCORE'] = grad.cpu().numpy()
@@ -374,16 +343,25 @@ class SubgraphCollector(Explainer):
         self,
         batch: HeteroData,
         seed_entities: list[Any],
-        df_dict: dict[str, pd.DataFrame],
+        table_dict: dict[str, pa.Table],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
         feature_store: FeatureStore,
         graph_schema: DiskgraphSchema,
         module: torch.nn.Module,
-        rhs_index_map: pd.DataFrame | None = None,
+        rhs_index_map: pa.Table | None = None,
         pred: Tensor | None = None,
-        pred_df: pd.DataFrame | None = None,
+        pred_table: pa.Table | None = None,
     ) -> None:
+        df_dict = {
+            name: _format_collected_table(
+                table, name, batch, feature_store, graph_schema)
+            for name, table in table_dict.items()
+        }
+        rhs_index_frame, pred_df = _format_rhs_tables(
+            rhs_index_map, pred_table,
+            feature_store.get_pkey_name(module.entity_table_names[1])
+            if self.task_type.is_link_pred else None)
         seed_table = batch.input_type
         assert isinstance(seed_table, str)
 
@@ -634,7 +612,7 @@ class SubgraphCollector(Explainer):
         # Handle RHS nodes for link prediction tasks ##########################
         rhs_name: str | None = None
         rhs_pkey_name: str | None = None
-        if rhs_index_map is not None:
+        if rhs_index_frame is not None:
             assert isinstance(module.entity_table_names, tuple | list)
             assert isinstance(module.entity_table_names[1], str)
             rhs_name = module.entity_table_names[1]
@@ -785,14 +763,14 @@ class SubgraphCollector(Explainer):
 
             if self.task_type.is_link_pred:
                 assert pred is not None
-                assert rhs_name is not None and rhs_index_map is not None
+                assert rhs_name is not None and rhs_index_frame is not None
                 # Sampled items can be hidden by the per-relation fact limit.
                 # Every recommendation needs a concrete node in the export.
                 visible_nodes = (subgraph_store.nodes[node_id] for node_id in
                                  subgraph_store.get_table_node_ids(rhs_name))
                 visible_keys = {node.pkey for node in visible_nodes
                                 if isinstance(node, SubgraphNode)}
-                predicted_keys = rhs_index_map.loc[pred[seed_id].tolist(),
+                predicted_keys = rhs_index_frame.loc[pred[seed_id].tolist(),
                                                    rhs_pkey_name]
                 for key in predicted_keys:
                     pkey = to_python_scalar(key)
@@ -902,9 +880,9 @@ class SubgraphCollector(Explainer):
         step_output: dict[str, Tensor],
         stage: TrainingStage,
         feature_store: FeatureStore,
-        rhs_index_map: pd.DataFrame | None = None,
+        rhs_index_map: pa.Table | None = None,
         pred: Tensor | None = None,
-        pred_df: pd.DataFrame | None = None,
+        pred_table: pa.Table | None = None,
         y_idx: Tensor | None = None,
         y_batch: Tensor | None = None,
     ) -> None:
@@ -933,23 +911,23 @@ class SubgraphCollector(Explainer):
                     v: row[i]
                     for i, v in enumerate(mapping)
                 } for row in pred.tolist()]
-                targets = None
+                target_values = None
                 if target is not None:
-                    targets = [{
+                    target_values = [{
                         v: row[i]
                         for i, v in enumerate(mapping)
                     } for row in target.tolist()]
 
             else:
                 preds = pred.view(-1).tolist()
-                targets = None if target is None else target.view(-1).tolist()
+                target_values = None if target is None else target.view(-1).tolist()
 
             assert pred is not None
             for i in range(len(seed_entities)):
                 output = EntityOutput(
                     task_type=self.task_type,
                     prediction=preds[i],
-                    target=targets[i] if targets is not None else None,
+                    target=target_values[i] if target_values is not None else None,
                 )
                 save_json(
                     output,
@@ -962,18 +940,17 @@ class SubgraphCollector(Explainer):
         # Retrieve raw ground-truth RHS features ##############################
         rhs_table_name = module.rhs_name
         pkey_name = feature_store.get_pkey_name(rhs_table_name)
+        rhs_index_frame, pred_df = _format_rhs_tables(
+            rhs_index_map, pred_table, pkey_name)
         y_df: pd.DataFrame | None = None
         y_offsets: list[int] | None = None
         if stage != TrainingStage.PRED:
             assert y_idx is not None
             assert y_batch is not None
-            assert rhs_index_map is not None
+            assert rhs_index_frame is not None
             tf = feature_store[rhs_table_name, 'tf', y_idx]
-            y_df = _tf_to_df(tf, rhs_table_name, feature_store)
-            unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
-            for col_name, data in unsupported_feat_dict.items():
-                y_df[col_name] = data
-            y_df[pkey_name] = rhs_index_map.loc[
+            y_df = _tf_to_table(tf, rhs_table_name, feature_store).to_pandas()
+            y_df[pkey_name] = rhs_index_frame.loc[
                 y_idx.numpy()][pkey_name].tolist()
 
             y_count = scatter(
@@ -1062,9 +1039,10 @@ class SubgraphCollector(Explainer):
         self,
         batch: HeteroData,
         seed_entities: list[Any],
-        df_dict: dict[str, pd.DataFrame],
+        table_dict: dict[str, pa.Table],
         stage: TrainingStage,
         feature_store: FeatureStore,
+        graph_schema: DiskgraphSchema,
     ) -> None:
         # TODO: Remove Task dependency from this method.
         assert self.target_to_entity_paths is not None
@@ -1072,7 +1050,9 @@ class SubgraphCollector(Explainer):
                                              batch)
         rhs_table_name = _strip_edge_type(self.target_to_entity_paths[1][0])[2]
 
-        df = df_dict[rhs_table_name]
+        df = _format_collected_table(
+            table_dict[rhs_table_name], rhs_table_name, batch,
+            feature_store, graph_schema)
         path = osp.join(self.root_dir, stage.value, 'historical_items')
         pkey_name = feature_store.get_pkey_name(rhs_table_name)
 
@@ -1121,6 +1101,83 @@ def requires_grad(step_output: dict[str, Tensor]) -> bool:
     return False
 
 
+def _format_collected_table(
+    table: pa.Table,
+    table_name: str,
+    batch: HeteroData,
+    feature_store: FeatureStore,
+    graph_schema: DiskgraphSchema,
+) -> pd.DataFrame:
+    """Materialize collected columns and reconstruct foreign keys for formatting.
+
+    Args:
+        table: Arrow keys and decoded feature columns for one sampled table.
+        table_name: Name of the sampled table.
+        batch: Sampled graph containing edges and destination primary keys.
+        feature_store: Provider of the table's primary-key name.
+        graph_schema: Provider of foreign-key relationships.
+
+    Returns:
+        A formatting frame preserving exact keys, column order, and unresolved
+        foreign-key placeholders. Later edges overwrite earlier assignments.
+    """
+    frame = pd.DataFrame()
+    pkey_name = feature_store.get_pkey_name(table_name)
+    if pkey_name:
+        frame[pkey_name] = keys_to_numpy(table.column(pkey_name))
+        table = table.drop([pkey_name])
+    for fkey_name, dst_table_name in graph_schema.get_foreign_keys(table_name):
+        frame[fkey_name] = np.full(batch[table_name].num_nodes, -1, dtype=np.int64)
+        for edge_type, edge_index in batch.edge_index_dict.items():
+            src, rel, dst = edge_type
+            if src == table_name and rel.endswith(fkey_name):
+                index, local_dst_node_id = edge_index
+            elif dst == table_name and rel.endswith(fkey_name):
+                local_dst_node_id, index = edge_index
+            else:
+                continue
+            dst_pkey = batch[dst_table_name].get("pkey")
+            if dst_pkey is not None:
+                _set_column_values(
+                    frame,
+                    fkey_name,
+                    index.cpu().numpy(),
+                    take_keys(dst_pkey, local_dst_node_id.cpu().numpy()),
+                )
+    return pd.concat([frame, table.to_pandas()], axis=1)
+
+
+def _format_rhs_tables(
+    index_table: pa.Table | None,
+    prediction_table: pa.Table | None,
+    pkey_name: str | None,
+) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+    """Convert link-prediction lookup and feature tables at a format boundary.
+
+    Args:
+        index_table: RHS primary keys indexed by canonical node IDs.
+        prediction_table: Decoded RHS features in prediction order.
+        pkey_name: Name of the RHS primary-key column.
+
+    Returns:
+        Lookup and prediction frames, or two None values for node prediction.
+
+    Raises:
+        ValueError: If link-prediction tables lack a primary-key name or features.
+    """
+    if index_table is None:
+        return None, None
+    if pkey_name is None or prediction_table is None:
+        raise ValueError("RHS formatting requires a primary-key name and features")
+    index_frame = pd.DataFrame(
+        {pkey_name: keys_to_numpy(index_table.column("pkey"))},
+        index=index_table.column("node_id").to_numpy(),
+    )
+    prediction_frame = prediction_table.drop([pkey_name]).to_pandas()
+    prediction_frame[pkey_name] = keys_to_numpy(prediction_table.column(pkey_name))
+    return index_frame, prediction_frame
+
+
 def _set_column_values(
     df: pd.DataFrame,
     column: str,
@@ -1133,29 +1190,47 @@ def _set_column_values(
     Numeric placeholder columns are widened before assigning object keys.
     """
     values = keys_to_numpy(values)
-    if (getattr(values, 'dtype', None) == np.dtype(object)
-            and df[column].dtype != np.dtype(object)):
+    if getattr(values, "dtype", None) == np.dtype(object) and df[
+        column
+    ].dtype != np.dtype(object):
         df[column] = df[column].astype(object)
     df.loc[rows, column] = values
 
 
-def _tf_to_df(
+def _tf_to_table(
     tf: TensorFrame,
     table_name: str,
     feature_store: FeatureStore,
-) -> pd.DataFrame:
+) -> pa.Table:
+    """Decode feature columns into Arrow, retaining existing mapper semantics.
+
+    Args:
+        tf: Sampled features, including unsupported raw feature columns.
+        table_name: Table whose feature mappers decode the tensors.
+        feature_store: Provider of the table's feature mappers.
+
+    Returns:
+        Decoded feature columns as an Arrow table, without an intermediate frame.
+    """
     data = {}
     for stype, feats in tf.feat_dict.items():
         for i, col_name in enumerate(tf.col_names_dict[stype]):
             if Stype(stype) == Stype.sequence:
                 ser = pd.Series(feats[:, i].values.tolist(), dtype=object)
-                ser = ser.map(lambda x: '[' + ', '.join(
-                    [f'{v:.2g}' for v in x[:SEQUENCE_MAX_LENGTH]]) + ', ...]')
+                ser = ser.map(
+                    lambda x: (
+                        "["
+                        + ", ".join([f"{v:.2g}" for v in x[:SEQUENCE_MAX_LENGTH]])
+                        + ", ...]"
+                    )
+                )
             else:
                 mapper = feature_store.get_tensor_mapper(table_name, col_name)
                 ser = mapper.backward(feats[:, i])
-            data[col_name] = ser
-    return pd.DataFrame(data)
+            data[col_name] = pa.array(ser, from_pandas=True)
+    for col_name, values in getattr(tf, "_unsupported_feat_dict", {}).items():
+        data[col_name] = pa.array(values, from_pandas=True)
+    return pa.table(data)
 
 
 def get_default_rfm(
