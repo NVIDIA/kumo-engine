@@ -496,7 +496,6 @@ class Trainer(PortableConfigMixin):
         metrics_client_job_name: str | None = None,
         raise_fake_trial_error_msg: str | None = None,
         trial: TrialStatus | None = None,
-        overwrite_train_table_edge: bool | None = True,
         majority_sampling_ratio: float | None = None,
         weight_mode: WeightMode | None = None,
         random_state_seed: int | None = None,
@@ -665,7 +664,6 @@ class Trainer(PortableConfigMixin):
         self.distance_measure = distance_measure
         self._raise_fake_trial_error_msg = raise_fake_trial_error_msg
         self.trial = trial
-        self.overwrite_train_table_edge = overwrite_train_table_edge
         self.enable_compile = enable_compile
         self.weight_mode = weight_mode
         self.random_state_seed = random_state_seed
