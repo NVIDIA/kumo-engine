@@ -31,6 +31,7 @@ are sub-skills and references it loads:
 | `kumo-model-persistence/` | Saving and reloading trained models |
 | `kumo-custom-populations/` | Custom entity populations |
 | `kumo-model-tuning/` | Model tuning |
+| `kumo-recommender-questions/` | Business questions about a trained recommender, answered with checks and verdict rules |
 
 ## Packaging
 
@@ -134,9 +135,9 @@ once an hour. It accepts only content that NVSkills CI has evaluated and signed.
 only on PRs that change a root-level `skills/` directory. So the catalog reads a built copy in
 `skills/` at the repository root, not `agent-skills/skills/`.
 
-The catalog does not allow a skill inside another skill. The package nests seven skills inside the
-router (`kumoai-reference/` and the six `kumo-*/` capability skills), so the published copy lays
-all eight out side by side: `skills/kumo-data-science/`, `skills/kumoai-reference/`,
+The catalog does not allow a skill inside another skill. The package nests eight skills inside the
+router (`kumoai-reference/` and the seven `kumo-*/` capability skills), so the published copy lays
+all nine out side by side: `skills/kumo-data-science/`, `skills/kumoai-reference/`,
 `skills/kumo-model-tuning/` and so on, each its own catalog skill. Their links to one another
 (`../kumo-model-persistence/SKILL.md`) resolve the same way in both layouts. A backticked path that
 starts with a skill's name (`kumoai-reference/references/outputs.md`) names that skill's directory,

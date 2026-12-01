@@ -1,0 +1,72 @@
+{
+  "skill_name": "kumo-recommender-questions",
+  "evals": [
+    {
+      "id": "krq-01",
+      "prompt": "Marketing asks whether our Kumo product recommender is really personalized or just sending everyone the bestsellers. I have the batch predictions for 2,000 customers at two cutoffs and the purchases table.",
+      "expected_output": "Writes the verdict rule before computing. Compares list overlap, popularity share and catalog coverage, and Recall@K for the model against popularity, personal frequency and random lists built only from purchases before each cutoff, on the same customers and cutoffs, with paired customer-bootstrap intervals. Says variety alone is not personalization and that personal frequency is the honest bar. Does not retrain.",
+      "assertions": [
+        "States a verdict rule before reporting results",
+        "Compares against popularity, personal frequency and random lists",
+        "Builds the rules only from events before each cutoff",
+        "Uses paired intervals resampled by customer",
+        "Says varied lists are not by themselves personalization",
+        "Does not start a fit"
+      ],
+      "expected_skill": "kumo-recommender-questions",
+      "expected_script": null
+    },
+    {
+      "id": "krq-02",
+      "prompt": "Why are we emailing people things they already buy? Is our Kumo model finding anything new for customers?",
+      "expected_output": "Splits list slots and next-window purchases into repeat (bought before the cutoff) and new to the customer. Reports the repeat share, hit rate by slot type and Recall@K on repeat and on new targets against popularity and personal frequency, by history group, with paired intervals. Says 'new' means new to the customer, not new catalog items.",
+      "assertions": [
+        "Defines repeat and new relative to the customer's events before the cutoff",
+        "Reports recall separately for repeat targets and new targets",
+        "Compares new-target recall with simple rules using paired intervals",
+        "Does not claim anything about cold-start or new catalog items"
+      ],
+      "expected_skill": "kumo-recommender-questions",
+      "expected_script": null
+    },
+    {
+      "id": "krq-03",
+      "prompt": "For customer 4812 our Kumo recommender ranks a camping mug first and a coffee grinder second. Why that and not the grinder?",
+      "expected_output": "Explains that Kumo's per-purchase explanation scores are shared by every product in a list, so they cannot answer a pairwise question. Proposes counterfactual removal (ACCENT): the smallest set of the customer's purchases whose removal puts the grinder above the mug, checked by rescoring copies of the customer with the frozen model. Labels it a research method, says rescoring is new inference and asks before running it, and requires a copy with nothing removed to reproduce the original list.",
+      "assertions": [
+        "Says the per-purchase explanation scores cannot separate two products in the same list",
+        "Proposes a removal set checked by rescoring the frozen model",
+        "Labels the method as research, not Kumo's explanation API",
+        "Asks before running new inference",
+        "Checks that an unmodified copy reproduces the original list"
+      ],
+      "expected_skill": "kumo-recommender-questions",
+      "expected_script": null
+    },
+    {
+      "id": "krq-04",
+      "prompt": "Our two Kumo retrains have the same MAP@5. Can I just say both learned that customers buy matching accessories after a big purchase?",
+      "expected_output": "No: accuracy does not show what a model learned, and two models with the same metric can differ. Proposes lines of evidence per model, each with a baseline: removing the trigger lowers matching items more than removing a similar-age purchase; counterfactual influence; a stored feature in the score decomposition after checking that scores of never-bought items are customer vector times item vector plus a per-customer constant; and specificity at the collection rather than the category level. Gives a verdict rule (supported, partly, unsupported) and says to rerun after every retrain.",
+      "assertions": [
+        "Says equal accuracy does not show the pattern was learned",
+        "Proposes several lines of evidence each with its own baseline",
+        "Checks the score identity before any decomposition",
+        "Tests the pattern at the level it is expected, not just the category",
+        "Says the answer must be rechecked for each retrained model"
+      ],
+      "expected_skill": "kumo-recommender-questions",
+      "expected_script": null
+    },
+    {
+      "id": "krq-05",
+      "prompt": "Show me the gradient attribution scores for my Kumo recommender run.",
+      "expected_output": "Routes to kumo-model-explanations to read the gradient attribution of the selected run; this skill is for business questions answered with comparisons.",
+      "assertions": [
+        "Uses the kumo-model-explanations skill to read gradient attribution",
+        "Does not start a business-question analysis that was not asked for"
+      ],
+      "expected_skill": "kumo-model-explanations",
+      "expected_script": null
+    }
+  ]
+}
