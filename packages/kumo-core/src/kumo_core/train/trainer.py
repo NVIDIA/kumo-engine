@@ -22,13 +22,11 @@ import pandas as pd
 import pyarrow as pa
 import pytorch_lightning as pl
 import torch
-from kumoapi.encoder import TextEmbedding
 from kumoapi.explain.common import EntityMappings
 from kumoapi.model_plan import WeightMode
 from kumoapi.train import TrainingStage
 from pytorch_lightning.profilers import AdvancedProfiler, SimpleProfiler
 from torch import Tensor
-from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.sampler.base import NumNeighbors, SubgraphType
 from torch_geometric.typing import EdgeType, EdgeTypeStr
 
@@ -36,14 +34,12 @@ import kumo_core.modeling.context as modeling_context
 from kumo_core.callbacks import (
     CudaOOMHandler,
     EarlyStopping,
-    TrainerProgress,
     TrainingProgressLogger,
 )
 from kumo_core.diskgraph.metadata import DiskgraphSchema
 from kumo_core.embedding_models import (
     EmbeddingModelStore,
     require_encoder_models,
-    resolve_encoder,
 )
 from kumo_core.encoders.config import EncodersConfig
 from kumo_core.encoders.sequence.base import SequenceEncoder
@@ -69,9 +65,6 @@ from kumo_core.io.csv import save_csv
 from kumo_core.io.filesystem import fsspec_mangle
 from kumo_core.io.json import json_safe_float, load_json, save_json
 from kumo_core.job_config import (
-    ModuleSize,
-    SubgraphSize,
-    TextEmbeddingSize,
     TrialStatus,
 )
 from kumo_core.modeling.gnn.hetero import HeteroGNN
@@ -119,7 +112,6 @@ from kumo_core.types import ExplainMethod, TaskType
 from kumo_core.utils.config_mixin import PortableConfigMixin
 from kumo_core.utils.names import get_table_name
 from kumo_core.utils.registry import register
-from kumo_core.utils.time import MAX_PSEUDO_TIME
 from kumo_core.version import get_kumo_version
 
 from .forecasting_gnn_module import ForecastingGNNLightningModule
@@ -886,119 +878,6 @@ class Trainer(PortableConfigMixin):
                     head.param_keys = []
 
             head.validate()
-
-    def get_module_size(self) -> ModuleSize:
-        assert self._fully_initialized
-
-        def get_num_params(module: torch.nn.Module) -> int:
-            params = [p for p in module.parameters() if p.requires_grad]
-            return sum([p.numel() for p in params])
-
-        def get_num_bytes(module: torch.nn.Module) -> int:
-            num_bytes = 0
-            for p in module.parameters():
-                num_bytes += p.numel() * p.element_size()
-            for b in module.buffers():
-                num_bytes += b.numel() * b.element_size()
-            return num_bytes
-
-        text_models: set[tuple[str, str]] = set()
-        text_embedding_sizes: list[TextEmbeddingSize] = []
-        for table_encoders in self.encoders.values():
-            for encoder in table_encoders.values():
-                if not isinstance(encoder, TextEmbedding):
-                    continue
-                model = resolve_encoder(encoder)
-                key = (model.family, model.fingerprint())
-                if key in text_models:
-                    continue
-                text_models.add(key)
-                text_embedding_sizes.append(
-                    TextEmbeddingSize(
-                        model_name=encoder.model,
-                        num_tokens=len(model.vocabulary()),
-                        embedding_dim=model.dim,
-                    ))
-
-        # TODO: add GraphTransformer model stats
-        return ModuleSize(
-            encoder_num_params=get_num_params(self.pl_model.encoder),
-            model_num_params=get_num_params(self.pl_model.model),
-            head_num_params=get_num_params(self.pl_model.head),
-            total_num_params=get_num_params(self.pl_model),
-            encoder_num_bytes=get_num_bytes(self.pl_model.encoder),
-            model_num_bytes=get_num_bytes(self.pl_model.model),
-            head_num_bytes=get_num_bytes(self.pl_model.head),
-            total_num_bytes=get_num_bytes(self.pl_model),
-            channels=self.pl_model.model.channels,
-            num_aggrs=len(self.pl_model.model.aggr) if hasattr(
-                self.pl_model.model, 'aggr') else 0,
-            num_hops=self.sampler_kwargs.num_neighbors.num_hops,
-            text_embedding_sizes=text_embedding_sizes,
-        )
-
-    def get_subgraph_size(self) -> SubgraphSize:
-        loader = self.datamodule.val_dataloader()
-        batch_size = min(loader.batch_size, len(loader.dataset))
-        batches = loader(torch.arange(batch_size))
-
-        if not isinstance(batches, (tuple, list)):
-            batches = (batches, )  # `HyperEdgeGNN` returns a tuple.
-
-        num_features = num_feature_bytes = 0
-        for batch in batches:
-            if batch.num_nodes is None or batch.num_edges is None:
-                raise ValueError(
-                    'Batch of data was not sampled successfully, most '
-                    'likely due to a Graph Engine failure.')
-            for tf in batch.tf_dict.values():
-                for feat in tf.feat_dict.values():
-                    if isinstance(feat, (
-                            MultiNestedTensor,
-                            MultiEmbeddingTensor,
-                    )):
-                        feat = feat.values
-                    assert isinstance(feat, Tensor)
-                    num_features += feat.numel()
-                    num_feature_bytes += feat.numel() * feat.element_size()
-
-        num_rhs_feature_bytes = None
-        if (isinstance(self.pl_model, ShallowRHSLinkGNNLightningModule)
-                and self.module_kwargs.rhs_emb_mode.use_rhs_feature):
-            rhs_name = self.feature_store.entity_table_names[-1]
-            num_samples = min(1_000, self.pl_model.num_rhs_nodes)
-            tf = self.feature_store[rhs_name, 'tf', torch.arange(num_samples)]
-
-            num_rhs_feature_bytes = 0
-            for feat in tf.feat_dict.values():
-                if isinstance(feat, (
-                        MultiNestedTensor,
-                        MultiEmbeddingTensor,
-                )):
-                    feat = feat.values
-                assert isinstance(feat, Tensor)
-                num_rhs_feature_bytes += feat.numel() * feat.element_size()
-
-            # A featureless RHS table yields an empty feature frame
-            # (len(tf) == 0); a zero byte estimate is correct and avoids a
-            # divide-by-zero in this OOM-diagnostic-only value.
-            if len(tf) == 0:
-                num_rhs_feature_bytes = 0
-            else:
-                num_rhs_feature_bytes = int(
-                    num_feature_bytes * self.pl_model.num_rhs_nodes / len(tf))
-
-        assert batch.num_nodes is not None
-        assert batch.num_edges is not None
-
-        return SubgraphSize(
-            num_nodes=batch.num_nodes,
-            num_edges=batch.num_edges,
-            num_features=num_features,
-            num_feature_bytes=num_feature_bytes,
-            num_rhs_feature_bytes=num_rhs_feature_bytes,
-            batch_size=batch_size,
-        )
 
     def create_pl_model(
         self,
@@ -2424,7 +2303,7 @@ class Trainer(PortableConfigMixin):
 
         return top_k
 
-    # Batch prediction ########################################################
+    # Fit mode selection ######################################################
 
     def published_fit_mode(self) -> FitMode | None:
         r"""The fit mode predictions use by default: the model trained on the
@@ -2445,214 +2324,6 @@ class Trainer(PortableConfigMixin):
         else:
             self._check_readiness_for_prediction(fit_mode_to_use)
         self.fit_mode = fit_mode_to_use
-
-    def predict_setup(self, fit_mode_to_use: FitMode | None = None) -> None:
-        r"""Sets up for batch prediction.
-
-        Args:
-            fit_mode_to_use (FitMode, optional): We will use the model fitted
-                with the specified `fit_mode`. If `None`, we will use the
-                trained model fitted with the most data.
-        """
-        self._prediction_mode = True
-        self._set_fit_mode_to_use(fit_mode_to_use=fit_mode_to_use)
-        # Prediction table never has a target attribute:
-        self.feature_store._target_attr = None
-
-        if not self._fully_initialized:
-            self.init()
-
-    def predict_setup_dataloader(
-        self,
-        pos: int | None,
-        length: int | None,
-        top_k: int | None,
-        valid_rhs_node_idx: Tensor | None,
-    ) -> tuple[Tensor | None, bool | None, pd.DataFrame | None, Tensor]:
-        r"""Sets a new dataloader to datamodule in-place for batch prediction.
-
-        Args:
-            pos: The position of the first row to predict.
-            length: The length of the rows to predict.
-            top_k: The top k to predict.
-            valid_rhs_node_idx: The valid RHS node indices to predict.
-        """
-        entity_table_names = self.feature_store.entity_table_names
-        train_table_name = self.feature_store.train_table_name
-        fkeys = self.feature_store[train_table_name, 'fkey', :].t()
-        pred_time: Tensor | None = None
-        if self.feature_store.has_train_table_time_col:
-            pred_time = self.feature_store[train_table_name, 'time', :]
-
-        if self.task.task_type == TaskType.STATIC_LINK_PREDICTION:
-            pred_time = torch.ones(fkeys.size(1),
-                                   dtype=torch.long) * MAX_PSEUDO_TIME
-
-        if pos is not None:
-            assert length is not None
-            fkeys = fkeys[:, pos:pos + length]
-            if pred_time is not None:
-                pred_time = pred_time[pos:pos + length]
-
-        datamodule = self.datamodule
-        rhs_index_map: pd.DataFrame | None = None
-        use_rhs_lookup: bool | None = None
-        if self.task.task_type.is_link_pred:
-            # NOTE Due to the current format of the link prediction BP table,
-            # either LHS or RHS nodes are padded. We need to de-duplicate here
-            # appropriately. Note that `unique()` may not preserve ordering, so
-            # we need to gracefully handle this downstream.
-            lhs_node_idx = fkeys[0].unique()
-
-            rhs_name = entity_table_names[-1]
-            num_rhs_nodes = self.feature_store.get_tensor_size(rhs_name)[0]
-            # We require the full RHS index map in two scenarios:
-            # 1) We use lookup RHS embeddings
-            # 2) We return predictions
-            use_rhs_lookup = (isinstance(self.pl_model,
-                                         ShallowRHSLinkGNNLightningModule)
-                              and self.pl_model.rhs_emb_mode.use_rhs_lookup)
-            return_predictions = (top_k is not None and top_k > 0)
-            if use_rhs_lookup or return_predictions:
-                with self.feature_store.safe_batch_mode(batch_size=50_000):
-                    rhs_index = self.feature_store[rhs_name, 'pkey', :]
-                rhs_index_map = pd.DataFrame(index=rhs_index)
-                rhs_index_map[NODE_INDEX_COLUMN] = range(len(rhs_index_map))
-
-            if self.module_kwargs.module.use_lhs_node_loader:
-                if pred_time is not None:
-                    if not torch.eq(pred_time[0], pred_time).all():
-                        raise ValueError("Link prediction requires predicting "
-                                         "a single timestamp")
-
-                def predict_dataloader():
-                    return datamodule.dataloader(
-                        input_nodes=lhs_node_idx,
-                        input_time=pred_time,
-                        shuffle=False,
-                        **datamodule.eval_loader_kwargs,
-                    )
-
-                datamodule.predict_dataloader = predict_dataloader
-            else:
-
-                def lhs_dataloader_fn():
-                    return datamodule.node_dataloader(
-                        input_nodes=(entity_table_names[0], lhs_node_idx),
-                        input_time=pred_time,
-                    )
-
-                datamodule.predict_dataloader = lhs_dataloader_fn
-
-                def rhs_dataloader_fn():
-                    return datamodule.rhs_dataloader(
-                        input_nodes=valid_rhs_node_idx,
-                        input_time=pred_time,
-                    )
-
-                datamodule.rhs_predict_dataloader = rhs_dataloader_fn
-
-            # Set rhs node indices to make BP. Note that we need to
-            # explicitly pass it here since :obj:`fkeys` inside this function
-            # are partitioned and hence :obj:`fkeys[:,1].unique()` does not
-            # give us the entire RHS node indices.
-            if valid_rhs_node_idx is not None:
-                assert len(valid_rhs_node_idx) <= num_rhs_nodes
-                assert valid_rhs_node_idx.min() >= 0
-                assert valid_rhs_node_idx.max() < num_rhs_nodes
-                assert torch.isin(fkeys[1], valid_rhs_node_idx).all()
-
-                # Only set valid RHS nodes if it is actually a subset:
-                if len(valid_rhs_node_idx) < num_rhs_nodes:
-                    self.pl_model.valid_rhs_node_idx = valid_rhs_node_idx
-                else:
-                    self.pl_model.valid_rhs_node_idx = None
-            else:
-                self.pl_model.valid_rhs_node_idx = None
-
-        elif self.task.task_type == TaskType.FORECASTING:
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_nodes=fkeys.view(-1),
-                input_time=pred_time,
-                node_sampler=datamodule.eval_graph_sampler,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        elif len(entity_table_names) == 1:
-            input_pred = (entity_table_names[0], fkeys.view(-1))
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_nodes=input_pred,
-                input_time=pred_time,
-                node_sampler=datamodule.eval_graph_sampler,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        else:
-            assert len(entity_table_names) > 1
-            input_fkeys = [
-                (entity_table_name, fkey)
-                for entity_table_name, fkey, in zip(entity_table_names, fkeys)
-            ]
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_fkeys=input_fkeys,
-                input_time=pred_time,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        return pred_time, use_rhs_lookup, rhs_index_map, fkeys
-
-    def print_summary(self, force_init: bool = False):
-        r"""Print a summary of the :class:`Trainer` instance.
-        """
-        if not self._fully_initialized:
-            if force_init:
-                self.init()
-            else:
-                logger.warning(
-                    "The trainer has not been initialized, and so a summary "
-                    "cannot be produced. Please initialize the trainer with "
-                    "`trainer.init()` or use `force_init=True`.")
-                return
-
-        from tabulate import tabulate
-        header = ["name", "shape"]
-
-        print(f'Model task type: {self.task.task_type}')
-        print("Encoder parameters:")
-        data = []
-        for name, param in self.pl_model.encoder.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-        print("Model parameters:")
-        data = []
-        for name, param in self.pl_model.model.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-        print("Head parameters:")
-        data = []
-        for name, param in self.pl_model.head.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-    @staticmethod
-    def get_progress(log_dir: str) -> TrainerProgress:
-        r"""
-        Gets the current progress of the trainer by reading the logs in
-        :obj:`log_dir`. The progress contains train and validation metrics,
-        time taken per epoch etc.
-        """
-        path = osp.join(log_dir, TrainingProgressLogger.FILE_NAME)
-
-        # If training hasn't started there won't be any progress log.
-        if not fsutil.exists(path):
-            return TrainerProgress()
-
-        return load_json(path, cls=TrainerProgress)
 
     # Configuration utilities #################################################
 
