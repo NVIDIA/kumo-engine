@@ -32,6 +32,30 @@ GRADIENTS_REQUIRE_MSE_REGRESSION = (
     'Numerical gradients require scalar MSE regression')
 
 
+def _fanout_record(spec):
+    """JSON representation of one DiskGraph relation or default fanout."""
+    from diskgraph.sampling_plan import (
+        ExponentialDecay, LinearDecay, WeightedSampling,
+    )
+
+    if spec is None:
+        return None
+    mode = spec.mode
+    if isinstance(mode, WeightedSampling):
+        weighting = mode.weighting
+        if isinstance(weighting, ExponentialDecay):
+            value = {'exponential_decay': {'lambda': weighting.rate}}
+        elif isinstance(weighting, LinearDecay):
+            value = {'linear_decay': {'half_life_seconds':
+                                      weighting.half_life_seconds}}
+        else:
+            value = {'custom_expression': {'id': weighting.id}}
+        key = 'temporal_weighted' if mode.temporal else 'weighted'
+        mode = {key: {'weighting': value}}
+    return {'fanout': spec.fanout, 'mode': mode,
+            'absent_key_policy': spec.absent_key_policy}
+
+
 @dataclass(frozen=True)
 class OriginalCapture:
     """Evidence requested from the original scoring forward pass.
@@ -267,9 +291,17 @@ class LocalSensitivity:
         }
 
     def _sampling_plan(self):
-        # Sampling plans may be dataclasses/pydantic objects in native runtimes.
+        from diskgraph.sampling_plan import SamplingPlan
+
         plan = self.provenance['sampling_plan']
-        if hasattr(plan, 'model_dump'):
+        if isinstance(plan, SamplingPlan):
+            self.provenance['sampling_plan'] = {'layers': [
+                {'fanouts': {name: _fanout_record(spec)
+                             for name, spec in layer.fanouts.items()},
+                 'default_fanout': _fanout_record(layer.default_fanout)}
+                for layer in plan.layers
+            ]}
+        elif hasattr(plan, 'model_dump'):
             self.provenance['sampling_plan'] = plan.model_dump(mode='json')
         elif hasattr(plan, '__dataclass_fields__'):
             from dataclasses import asdict

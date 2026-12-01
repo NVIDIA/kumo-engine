@@ -272,6 +272,8 @@ def test_evidence_and_visualization_share_result(regression, tmp_path,
 
     monkeypatch.setattr(kumo.Trainer, 'predict', unexpected_predict)
     bundle = result.evidence.export(tmp_path / 'evidence')
+    layers = bundle.manifest['native_provenance']['sampling_plan']['layers']
+    assert layers[0]['default_fanout']['fanout'] == 8
     rows = list(bundle.iter_numerical_evidence())
     assert len({row['prediction_id'] for row in rows}) == 2
     for row in rows:

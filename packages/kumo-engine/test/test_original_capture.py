@@ -146,3 +146,24 @@ def test_disabled_graph_requires_disabled_retention(tmp_path, retention,
     with pytest.raises(EvidenceValidationError, match=error):
         source.export(tmp_path / 'evidence')
     assert not (tmp_path / 'evidence').exists()
+
+
+def test_sampling_plan_preserves_weighted_relation(tmp_path):
+    from diskgraph.sampling_plan import (
+        ExponentialDecay, FanoutSpec, LayerSpec, SamplingPlan, WeightedSampling,
+    )
+
+    fanout = FanoutSpec(4, WeightedSampling(ExponentialDecay(0.25),
+                                            temporal=True), 'reject_plan')
+    plan = SamplingPlan([LayerSpec(fanouts={'buys': fanout})])
+    capture = LocalSensitivity(str(tmp_path), {'run_id': 'test'})
+    capture.explain_start(_regression_module(),
+                          SimpleNamespace(sampling_plan=plan), None)
+    record = json.loads((tmp_path / 'manifest.json').read_text())
+    layer, = record['sampling_plan']['layers']
+    assert layer['default_fanout'] is None
+    assert layer['fanouts']['buys'] == {
+        'fanout': 4, 'absent_key_policy': 'reject_plan',
+        'mode': {'temporal_weighted': {
+            'weighting': {'exponential_decay': {'lambda': 0.25}}}},
+    }
