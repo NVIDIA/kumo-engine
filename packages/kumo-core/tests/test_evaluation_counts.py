@@ -384,19 +384,19 @@ def test_numerical_holdout_counts_are_skipped_without_target_bins():
 def test_numerical_holdout_counts_read_chunked_frames(task_type):
     from types import SimpleNamespace
 
-    import pandas as pd
+    import pyarrow as pa
     from kumo_core.train.output import EvalFrames
     from kumo_core.train.trainer import Trainer
 
     rng = np.random.default_rng(0)
-    frame = pd.DataFrame({'y': rng.normal(size=1_200),
-                          'y_PRED': rng.normal(size=1_200)})
+    frame = pa.table({'y': rng.normal(size=1_200), 'y_PRED': rng.normal(size=1_200)})
     chunked = EvalFrames()
     for start in range(0, len(frame), 500):
-        chunked.append(frame.iloc[start:start + 500])
+        chunked.append(frame.slice(start, 500))
     trainer = SimpleNamespace(
         task=SimpleNamespace(task_type=task_type),
-        encoders=SimpleNamespace(target=SimpleNamespace(col_name='y')))
+        encoders=SimpleNamespace(target=SimpleNamespace(col_name='y')),
+    )
     outputs = {'target': np.zeros(300)}
     edges = (-1.0, 0.0, 1.0)
 

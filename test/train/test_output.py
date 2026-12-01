@@ -43,21 +43,21 @@ def test_save_eval_output(tmp_path: pathlib.Path):
     assert original.metrics == loaded.metrics
     assert isinstance(loaded.df, pa.Table)
     assert loaded.df['CLASS'].to_pylist() == ['1', 'two']
-    assert original.df.select(loaded.df.column_names).equals(loaded.df)
+    assert original.df.equals(loaded.df)
     assert original.embedding.equals(loaded.embedding)
 
 
 def _spooled(frame: pd.DataFrame, chunk_rows: int) -> EvalFrames:
     frames = EvalFrames()
     for start in range(0, len(frame), chunk_rows):
-        frames.append(frame.iloc[start : start + chunk_rows])
+        frames.append(output._as_arrow(frame.iloc[start : start + chunk_rows]))
     return frames
 
 
 def test_numeric_and_string_class_chunks_save_as_strings(tmp_path: pathlib.Path):
     frame = pd.DataFrame({'CLASS': [1, 2, 'three', 'four']})
     frames = _spooled(frame.iloc[:2].astype({'CLASS': int}), 2)
-    frames.append(frame.iloc[2:])
+    frames.append(output._as_arrow(frame.iloc[2:]))
     EvalOutput({}, frames=frames).save_df(str(tmp_path), TrainingStage.TEST)
 
     saved = pd.read_parquet(tmp_path / 'test_df.parquet')
@@ -115,7 +115,7 @@ def _save_peak(tmp_path: pathlib.Path, num_chunks: int) -> int:
     )
     frames = EvalFrames()
     for _ in range(num_chunks):
-        frames.append(chunk)
+        frames.append(output._as_arrow(chunk))
     default_pool = pa.default_memory_pool()
     pool = pa.proxy_memory_pool(default_pool)
     pa.set_memory_pool(pool)
@@ -212,7 +212,7 @@ def test_empty_frames_sample_and_heatmap_keep_schema(tmp_path: pathlib.Path):
             'TARGET_PRED': pd.Series([], dtype=float),
         }
     )
-    assert EvalFrames.of(frame).sample(0).schema == (
+    assert EvalFrames.of(output._as_arrow(frame)).sample(0).schema == (
         pa.Table.from_pandas(frame, preserve_index=True).schema
     )
 

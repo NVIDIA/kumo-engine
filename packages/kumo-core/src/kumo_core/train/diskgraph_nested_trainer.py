@@ -48,7 +48,7 @@ from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
     TTNG_RHS_PRIMARY_KEY_INDEX_NAME,
 )
-from kumo_core.train.output import EvalFrames, PredOutput
+from kumo_core.train.output import EvalFrames, PredOutput, _as_arrow
 from kumo_core.train.trainer import (
     _MAX_EVAL_TOP_K,
     Trainer,
@@ -1277,7 +1277,7 @@ class DiskgraphNestedTrainer(Trainer):
             chunk = _slice_rows(outputs, start, start + _EVAL_CHUNK_ROWS)
             frame = self._build_eval_df(chunk)
             _set_global_index(frame, start, written)
-            frames.append(frame)
+            frames.append(_as_arrow(frame))
             written += len(frame)
         return frames
 

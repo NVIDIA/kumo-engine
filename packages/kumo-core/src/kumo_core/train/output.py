@@ -165,13 +165,10 @@ class _Chunk:
     source: pa.Table | str
     num_rows: int
     schema: pa.Schema
-    range_index: bool
 
     @classmethod
-    def of(
-        cls, table: pa.Table, source: pa.Table | str, range_index: bool = False
-    ) -> Self:
-        return cls(source, table.num_rows, table.schema, range_index)
+    def of(cls, table: pa.Table, source: pa.Table | str) -> Self:
+        return cls(source, table.num_rows, table.schema)
 
     def load(self, columns: list[str] | None = None) -> pa.Table:
         if isinstance(self.source, str):
@@ -225,11 +222,11 @@ class EvalFrames:
         self._chunks: list[_Chunk] = []
 
     @classmethod
-    def of(cls, frame: pa.Table | pd.DataFrame) -> Self:
-        """Wrap rows without spooling, converting legacy pandas input once.
+    def of(cls, frame: pa.Table) -> Self:
+        """Wrap an Arrow table without spooling.
 
         Args:
-            frame: Arrow table or output from a legacy pandas formatter.
+            frame: Arrow table containing the rows to store.
 
         Returns:
             An in-memory Arrow chunk store containing the supplied rows.
@@ -243,19 +240,15 @@ class EvalFrames:
         """Return the total number of evaluation rows."""
         return sum(chunk.num_rows for chunk in self._chunks)
 
-    def append(self, frame: pa.Table | pd.DataFrame) -> None:
-        """Append rows, preserving order and any legacy pandas index.
+    def append(self, table: pa.Table) -> None:
+        """Append an Arrow table, preserving row order and schema metadata.
 
         Args:
-            frame: Arrow table or output from a legacy pandas formatter.
+            table: Arrow table containing the rows to store.
 
         Returns:
             None. Rows are retained as Arrow buffers or an IPC spool file.
         """
-        range_index = isinstance(frame, pd.DataFrame) and isinstance(
-            frame.index, pd.RangeIndex
-        )
-        table = _as_arrow(frame)
         source: pa.Table | str = table
         if self._dir is not None:
             source = osp.join(self._dir.name, f'{len(self._chunks):06d}.arrow')
@@ -264,7 +257,7 @@ class EvalFrames:
                 pa.ipc.new_file(sink, table.schema) as writer,
             ):
                 writer.write_table(table)
-        self._chunks.append(_Chunk.of(table, source, range_index))
+        self._chunks.append(_Chunk.of(table, source))
 
     def __iter__(self) -> Iterator[pa.Table]:
         """Yield Arrow chunks, retaining the spool for the iterator lifetime."""
@@ -362,7 +355,7 @@ class EvalFrames:
                     else:
                         high = middle - 1
                 head = table.slice(0, low)
-                chunks.append(_Chunk.of(head, head, chunk.range_index))
+                chunks.append(_Chunk.of(head, head))
                 break
             chunks.append(chunk)
             used += table.nbytes
@@ -379,7 +372,7 @@ class EvalFrames:
 
         Args:
             sink: File path or writable binary stream.
-            index: Keep legacy pandas index columns if True; infer if None.
+            index: Drop pandas index columns if False; otherwise preserve them.
             chunks: Optional leading subset of stored chunks.
 
         Returns:
@@ -387,11 +380,8 @@ class EvalFrames:
         """
         chunks = self._chunks if chunks is None else chunks
         schema = self._schema(chunks)
-        drop_index = index is False or (
-            index is None and all(chunk.range_index for chunk in chunks)
-        )
         index_columns: list[str] = []
-        if drop_index and schema.pandas_metadata is not None:
+        if index is False and schema.pandas_metadata is not None:
             index_columns = [
                 column
                 for column in schema.pandas_metadata['index_columns']
@@ -455,7 +445,7 @@ class EvalOutput:
         self.metrics = metrics
         self.embedding = None if embedding is None else _as_arrow(embedding)
         self.counts = counts
-        self._frames = EvalFrames.of(df) if df is not None else frames
+        self._frames = EvalFrames.of(_as_arrow(df)) if df is not None else frames
 
     @property
     def frames(self) -> EvalFrames | None:
