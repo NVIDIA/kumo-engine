@@ -4,4 +4,4 @@
 
 """Package metadata kept separate from imports with heavyweight dependencies."""
 
-__version__ = "1.2.0rc0"
+__version__ = "1.2.0"
