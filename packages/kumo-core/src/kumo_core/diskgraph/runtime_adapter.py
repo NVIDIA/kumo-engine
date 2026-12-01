@@ -19,6 +19,7 @@ from typing import Any, TypeAlias, TypedDict, cast
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import torch
 from diskgraph.runtime_batch import (
     RuntimeBatch,
@@ -1008,35 +1009,47 @@ def _shape_multilabel_target(
     sep = None
     if target_encoder is not None:
         sep = getattr(target_encoder.tensor_mapper, "sep", None)
-    values = _array_to_multilabel_lists(target, sep=sep or "|")
-    if target_encoder is None:
-        mapped = [[int(v) for v in row] for row in values]
+    if isinstance(target, pa.ChunkedArray):
+        target = target.combine_chunks()
+    if pa.types.is_string(target.type) or pa.types.is_large_string(target.type):
+        target = pc.split_pattern(target, pattern=sep or "|")
+        flat = pc.list_flatten(target)
+        keep = pc.and_(pc.is_valid(flat), pc.not_equal(flat, ""))
+    elif (
+        pa.types.is_list(target.type)
+        or pa.types.is_large_list(target.type)
+        or pa.types.is_fixed_size_list(target.type)
+    ):
+        flat = pc.list_flatten(target)
+        keep = pc.is_valid(flat)
     else:
-        mapping = cast(
-            MultiCategoricalTensorMapper, target_encoder.tensor_mapper
-        ).mapping
-        mapped = []
-        for row in values:
-            labels, indices = _target_label_indices(list(row), mapping)
-            if (indices < 0).any():
-                unknown = [
-                    labels[i] for i, idx in enumerate(indices) if idx < 0
-                ]
-                raise ValueError(
-                    "TT-NG multilabel target contains labels not present in "
-                    f"target encoder mapping: {unknown[:5]}")
-            mapped.append([int(i) for i in indices])
+        flat = target
+        keep = pc.is_valid(flat)
 
-    flat: list[int] = []
-    offsets = [0]
-    for row in mapped:
-        flat.extend(row)
-        offsets.append(len(flat))
+    if flat is target:
+        lengths = np.ones(len(target), dtype=np.int64)
+    else:
+        lengths = pc.fill_null(pc.list_value_length(target), 0).to_numpy()
+    offsets = np.empty(len(target) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+    valid_prefix = np.empty(len(flat) + 1, dtype=np.int64)
+    valid_prefix[0] = 0
+    np.cumsum(
+        pc.fill_null(keep, False).to_numpy(zero_copy_only=False), out=valid_prefix[1:]
+    )
+    offsets = valid_prefix[offsets]
+    flat = pc.filter(flat, keep)
+
+    if target_encoder is None:
+        indices = _values_to_tensor(flat.cast(pa.int64(), safe=False), dtype=torch.long)
+    else:
+        indices = _categorical_indices(flat, target_encoder, offsets=offsets)
     return MultiNestedTensor(
-        num_rows=len(mapped),
+        num_rows=len(target),
         num_cols=1,
-        values=torch.tensor(flat, dtype=torch.long),
-        offset=torch.tensor(offsets, dtype=torch.long),
+        values=indices,
+        offset=torch.from_numpy(offsets),
     )
 
 
@@ -1058,73 +1071,85 @@ def _coerce_numeric_label(value: Any) -> Any:
 
 
 def _target_label_indices(
-    values: list[Any],
+    values: np.ndarray,
     mapping: pd.Index,
-) -> tuple[list[Any], np.ndarray]:
-    candidates = [values]
-    string_values = [str(v) for v in values]
-    if string_values != values:
-        candidates.append(string_values)
-    numeric_values = [_coerce_numeric_label(v) for v in values]
-    if numeric_values != values:
-        candidates.append(numeric_values)
-
+    offsets: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     indices = mapping.get_indexer(values)
-    for candidate in candidates:
+    if (indices >= 0).all():
+        return values, indices
+    unresolved_rows = (
+        np.diff(np.r_[0, np.cumsum(indices < 0)][offsets]) > 0
+        if offsets is not None
+        else None
+    )
+    for coerce in (str, _coerce_numeric_label):
+        candidate = (
+            values.astype(str)
+            if coerce is str
+            else np.fromiter(map(coerce, values), dtype=object, count=len(values))
+        )
         candidate_indices = mapping.get_indexer(candidate)
-        if (candidate_indices >= 0).all():
-            return candidate, candidate_indices
+        if offsets is None:
+            if (candidate_indices >= 0).all():
+                return candidate, candidate_indices
+            continue
+        invalid_prefix = np.empty(len(values) + 1, dtype=np.int64)
+        invalid_prefix[0] = 0
+        np.cumsum(candidate_indices < 0, out=invalid_prefix[1:])
+        # Apply coercion only when every label in an unresolved row matches.
+        valid_rows = (np.diff(invalid_prefix[offsets]) == 0) & unresolved_rows
+        unresolved_rows &= ~valid_rows
+        use_candidate = np.repeat(valid_rows, np.diff(offsets))
+        indices[use_candidate] = candidate_indices[use_candidate]
+        if (indices >= 0).all():
+            return values, indices
     return values, indices
 
 
 def _categorical_indices(
     target: pa.Array | pa.ChunkedArray,
     target_encoder: TargetEncoder,
+    *,
+    offsets: np.ndarray | None = None,
 ) -> torch.Tensor:
-    values = _arrow_array_to_pylist(target)
+    values = target.to_numpy(zero_copy_only=False)
 
-    mapping = cast(CategoricalTensorMapper, target_encoder.tensor_mapper).mapping
-    values, indices = _target_label_indices(values, mapping)
+    mapping = cast(
+        CategoricalTensorMapper | MultiCategoricalTensorMapper,
+        target_encoder.tensor_mapper,
+    ).mapping
+    values, indices = _target_label_indices(values, mapping, offsets)
     if (indices < 0).any():
         unknown = [values[i] for i, idx in enumerate(indices) if idx < 0]
+        kind = "categorical" if offsets is None else "multilabel"
         raise ValueError(
-            "TT-NG categorical target contains labels not present in target "
-            f"encoder mapping: {unknown[:5]}")
-    return torch.tensor(indices, dtype=torch.long)
-
-
-def _array_to_multilabel_lists(
-    values: pa.Array | pa.ChunkedArray, *, sep: str
-) -> list[list[Any]]:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    py_values = values.to_pylist()
-
-    out: list[list[Any]] = []
-    for value in py_values:
-        if value is None:
-            out.append([])
-        elif isinstance(value, str):
-            out.append([v for v in value.split(sep) if v != ""])
-        elif isinstance(value, (list, tuple, np.ndarray)):
-            out.append([v for v in list(value) if v is not None])
-        else:
-            out.append([value])
-    return out
+            f"TT-NG {kind} target contains labels not present in target "
+            f"encoder mapping: {unknown[:5]}"
+        )
+    return torch.from_numpy(indices).long()
 
 
 def _arrow_array_to_tensor(values: ArrowArray) -> torch.Tensor:
     if isinstance(values, pa.ChunkedArray):
         values = values.combine_chunks()
-    if isinstance(values, pa.Array) and pa.types.is_list(values.type):
-        return torch.tensor(values.to_pylist(), dtype=torch.float32)
+    if isinstance(values, pa.Array) and (
+        pa.types.is_list(values.type)
+        or pa.types.is_large_list(values.type)
+        or pa.types.is_fixed_size_list(values.type)
+    ):
+        if len(values) == 0:
+            return torch.empty(0, dtype=torch.float32)
+        if values.null_count:
+            raise ValueError("Dense targets must contain non-null lists")
+        lengths = pc.list_value_length(values).to_numpy(zero_copy_only=False)
+        width = int(lengths[0])
+        if not np.all(lengths == width):
+            raise ValueError("Dense targets must contain non-null, equal-length lists")
+        return _values_to_tensor(pc.list_flatten(values), dtype=torch.float32).reshape(
+            len(values), width
+        )
     return _values_to_tensor(values, dtype=torch.float32)
-
-
-def _arrow_array_to_pylist(values: pa.Array | pa.ChunkedArray) -> list[Any]:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    return values.to_pylist()
 
 
 def _all_present(values: ArrowArray) -> bool:
