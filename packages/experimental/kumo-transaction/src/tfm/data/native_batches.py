@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Continuous native iteration with one owned CPU lookahead batch.
+"""Continuous native iteration with bounded CPU lookahead.
 
 The adapter consumes delivered tensors, not source-event IDs. The task remains
 owned by its caller: close batches before closing the task or its index.
@@ -30,9 +30,10 @@ class NativeBatches[BatchT: TrainableBatch]:
     """One native iterator per stage and epoch; native seed/epoch owns anchor ordering.
 
     ``adapter`` must return owned, validated CPU tensors. At most one adapted
-    batch is prefetched in addition to the batch held by the consumer. Closing
-    waits for the producer and closes its iterator before the caller may close
-    the task. Concurrent consumers of one source are rejected.
+    batch is prefetched in addition to the batch held by the consumer.
+    Grouped, direct hybrid delivery may also read one raw batch ahead while
+    adapting. Closing waits for the producer and closes its iterator before
+    the caller may close the task. Concurrent consumers are rejected.
 
     Example::
 
@@ -115,11 +116,17 @@ class NativeBatches[BatchT: TrainableBatch]:
     def _iterate(self, epoch: int) -> Generator[BatchT, None, None]:
         source: Iterator[Any] | None = None
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-batch")
-        pending: Future[BatchT | None] | None = None
+        reader = worker
+        if self.direct_adapter and self.retrieval_group_size > 1:
+            from tfm.data.native_tensors import NativeTensorAdapter
 
-        @torch.inference_mode(False)
-        @torch.no_grad()
-        def fetch() -> BatchT | None:
+            if type(self.adapter) is NativeTensorAdapter and self.adapter.mode == "hybrid":
+                reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-read")
+
+        pending: Future[BatchT | None] | None = None
+        read_pending: Future[Any] | None = None
+
+        def read() -> Any:
             nonlocal source
             if source is None:
 
@@ -156,7 +163,23 @@ class NativeBatches[BatchT: TrainableBatch]:
                                 close()
 
                 source = stages()
-            value = next(source, None)
+            return next(source, None)
+
+        @torch.inference_mode(False)
+        @torch.no_grad()
+        def read_ahead() -> Any:
+            return read()
+
+        @torch.inference_mode(False)
+        @torch.no_grad()
+        def fetch() -> BatchT | None:
+            nonlocal read_pending
+            if read_pending is None:
+                value = read()
+            else:
+                value = read_pending.result()
+                if value is not None:
+                    read_pending = reader.submit(read_ahead)
             return None if value is None else self.adapter(value)
 
         def close_source() -> None:
@@ -166,6 +189,8 @@ class NativeBatches[BatchT: TrainableBatch]:
 
         emitted = False
         try:
+            if reader is not worker:
+                read_pending = reader.submit(read_ahead)
             pending = worker.submit(fetch)
             while (batch := pending.result()) is not None:
                 emitted = True
@@ -177,10 +202,14 @@ class NativeBatches[BatchT: TrainableBatch]:
             if pending is not None:
                 pending.cancel()
             try:
+                if reader is not worker:
+                    worker.shutdown(wait=True, cancel_futures=True)
+                    if read_pending is not None:
+                        read_pending.cancel()
                 # Serialize closure after any in-flight read on the producer.
-                worker.submit(close_source).result()
+                reader.submit(close_source).result()
             finally:
-                worker.shutdown(wait=True, cancel_futures=True)
+                reader.shutdown(wait=True, cancel_futures=True)
                 self._active = None
 
     def close(self) -> None:
