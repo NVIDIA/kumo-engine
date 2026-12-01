@@ -26,8 +26,13 @@ class ControlClient:
         self._client = flight.FlightClient(url)
 
     def call(self, action: str, **body: object) -> object:
+        return self.call_within(None, action, **body)
+
+    def call_within(self, timeout: float | None, action: str, **body: object) -> object:
+        """``call``, failing with a timeout error after ``timeout`` seconds (a paused feeder)."""
+        options = flight.FlightCallOptions(timeout=timeout) if timeout else None
         results = self._client.do_action(
-            flight.Action(action, wire.dumps({"session": self.session, **body}))
+            flight.Action(action, wire.dumps({"session": self.session, **body})), options=options
         )
         reply = wire.loads(next(iter(results)).body.to_pybytes())
         assert isinstance(reply, wire.Reply)

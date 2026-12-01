@@ -60,6 +60,8 @@ class ArtifactStore(Protocol):
 
     def put_text(self, path: str, text: str) -> None: ...
 
+    def create_text(self, path: str, text: str) -> bool: ...
+
     def get_text(self, path: str) -> str | None: ...
 
 
@@ -108,6 +110,20 @@ class FileArtifactStore:
         temporary = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.tmp")
         temporary.write_text(text)
         os.replace(temporary, target)
+
+    def create_text(self, path: str, text: str) -> bool:
+        """Create ``path`` only if it does not exist (a hard link is atomic); False if it did."""
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.tmp")
+        temporary.write_text(text)
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            return False
+        finally:
+            temporary.unlink(missing_ok=True)
+        return True
 
     def get_text(self, path: str) -> str | None:
         target = self.root / path

@@ -40,6 +40,7 @@ def run(
     runtime: Mapping[str, Any] = LOCAL,
     env: Mapping[str, str] | None = None,
     timeout: float = 1800,
+    script: Path = SCRIPT,
 ) -> list[dict[str, Any]]:
     """Run the gate script once (``torchrun`` for W > 1); return every rank's record."""
     environment = {
@@ -53,13 +54,13 @@ def run(
         **(env or {}),
     }
     if world_size == 1:
-        command = [sys.executable, str(SCRIPT)]
+        command = [sys.executable, str(script)]
     else:
         command = [
             sys.executable, "-m", "torch.distributed.run",
             f"--nproc-per-node={world_size}",
             f"--master-port={_free_port()}",
-            str(SCRIPT),
+            str(script),
         ]
     done = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
     if done.returncode != 0:

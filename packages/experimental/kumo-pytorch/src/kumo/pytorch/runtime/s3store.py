@@ -51,6 +51,18 @@ class S3ArtifactStore:
     def put_text(self, path: str, text: str) -> None:
         self._s3.put_object(Bucket=self.bucket, Key=self._key(path), Body=text.encode())
 
+    def create_text(self, path: str, text: str) -> bool:
+        """Create ``path`` only if it does not exist; False when another writer got there first."""
+        try:
+            self._s3.put_object(
+                Bucket=self.bucket, Key=self._key(path), Body=text.encode(), IfNoneMatch="*"
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] in ("PreconditionFailed", "ConditionalRequestConflict"):
+                return False
+            raise
+        return True
+
     def get_text(self, path: str) -> str | None:
         try:
             reply = self._s3.get_object(Bucket=self.bucket, Key=self._key(path))
