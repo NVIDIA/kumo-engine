@@ -54,6 +54,7 @@ from .types.enums import PredictionArtifactType, TaskType
 
 if TYPE_CHECKING:
     from .embedding_models import EmbeddingModelStore
+    from .explain.local_sensitivity import OriginalCapture
 
 logger = logging.getLogger(__name__)
 
@@ -552,12 +553,24 @@ class _PredictionWorkerConfig(NamedTuple):
     ignore_time_col: bool = False
     accelerator: str = 'auto'
     count_edges: Optional[Dict[str, Tuple[float, ...]]] = None
-    local_sensitivity_dir: str | None = None
+    original_capture: OriginalCapture | None = None
     batch_size: int | None = None
-    numerical_sensitivity: bool = True
-    walk_attribution: dict | None = None
-    local_sensitivity_on_unsupported: str = "raise"
     matmul_precision: str | None = None
+
+
+def _original_capture_support(task: Any, trainer: Any) -> tuple[bool, bool]:
+    """Whether the scorer supports gradients, and graph and walk evidence.
+
+    Gradients differentiate a decoded scalar, so they require MSE regression.
+    Binary walks explain the BCE class logit.
+    """
+    task_type = task.task_type.value
+    if task_type == 'regression':
+        supported = trainer.loss in (None, 'mse', 'mse_loss')
+        return supported, supported
+    if task_type == 'binary_classification':
+        return False, trainer.loss in (None, 'binary_cross_entropy_loss')
+    return False, False
 
 
 def _score_prediction_shard(
@@ -604,14 +617,39 @@ def _score_prediction_shard(
         str(generation),
         tuple(sorted(config.artifacts, key=lambda kind: kind.value)))
     local_options = {}
-    if config.local_sensitivity_dir is not None:
+    capture = config.original_capture
+    if capture is not None:
+        gradients, evidence = _original_capture_support(task, trainer)
+        if not evidence:
+            if capture.on_unsupported != 'record':
+                raise ValueError(
+                    'Original scoring evidence requires scalar MSE regression '
+                    'or BCE binary classification')
+            root = Path(capture.root)
+            root.mkdir(parents=True, exist_ok=False)
+            (root / 'manifest.json').write_text(json.dumps({
+                'schema_version': 1, 'origin': 'original_forward',
+                'complete': False, 'generation_closed': True, 'rows': 0,
+                'status': 'unsupported',
+                'reason': 'requires_mse_regression_or_bce_binary_classification',
+                'status_counts': {
+                    'unsupported': manifest.stage_counts.get('predict', 0)},
+            }))
+            (root / 'index.jsonl').write_text('')
+            capture = None
+        elif not gradients and capture.on_unsupported != 'record':
+            from kumo_core.explain.local_sensitivity import (
+                GRADIENTS_REQUIRE_MSE_REGRESSION,
+            )
+            raise ValueError(GRADIENTS_REQUIRE_MSE_REGRESSION)
+    if capture is not None:
         from kumo_core.explain.local_sensitivity import bundle_fingerprints
         from kumo_core.train.diskgraph_nested_trainer import _edge_types_from_index_metadata
         local_options['local_sensitivity'] = {
-            'root': config.local_sensitivity_dir,
-            'numerical_sensitivity': config.numerical_sensitivity,
-            'walk_attribution': config.walk_attribution,
-            'walk_on_unsupported': config.local_sensitivity_on_unsupported,
+            'root': capture.root,
+            'scoring_graph': capture.scoring_graph,
+            'walk_attribution': capture.walk_attribution,
+            'on_unsupported': capture.on_unsupported,
             'provenance': {
                 'run_id': config.run_id,
                 'graph_snapshot_id': config.graph_snapshot_id,
@@ -631,28 +669,6 @@ def _score_prediction_shard(
                 **bundle_fingerprints(config.model_dir),
             },
         }
-    def evidence_supported():
-        if task.task_type.value == 'regression':
-            return trainer.loss in (None, 'mse', 'mse_loss')
-        # Binary evidence explains the BCE class logit; numerical
-        # sensitivity stays regression-only.
-        return (task.task_type.value == 'binary_classification'
-                and trainer.loss in (None, 'binary_cross_entropy_loss')
-                and not config.numerical_sensitivity)
-
-    if config.local_sensitivity_dir is not None and not evidence_supported():
-        if config.local_sensitivity_on_unsupported != 'record':
-            raise ValueError('local_sensitivity requires scalar MSE regression')
-        root = Path(config.local_sensitivity_dir)
-        root.mkdir(parents=True, exist_ok=False)
-        (root / 'manifest.json').write_text(json.dumps({
-            'schema_version': 1, 'origin': 'original_forward',
-            'complete': False, 'generation_closed': True, 'rows': 0,
-            'status': 'unsupported', 'reason': 'requires_scalar_mse_regression',
-            'status_counts': {'unsupported': manifest.stage_counts.get('predict', 0)},
-        }))
-        (root / 'index.jsonl').write_text('')
-        local_options = {}
     trainer.predict(
         output_dir=str(generation),
         artifact_stats_collector=collector,
@@ -711,11 +727,8 @@ def score_prediction(
     encoders: Any = None,
     accelerator: str = 'auto',
     count_edges: Mapping[str, Tuple[float, ...]] | None = None,
-    local_sensitivity_dir: str | None = None,
+    original_capture: OriginalCapture | None = None,
     batch_size: int | None = None,
-    numerical_sensitivity: bool = True,
-    walk_attribution: dict | None = None,
-    local_sensitivity_on_unsupported: str = "raise",
     matmul_precision: str | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
@@ -726,7 +739,8 @@ def score_prediction(
     in-process scorer reuses them. With ``count_edges``, scores are counted
     into ``COUNTS_FILE``. ``matmul_precision`` is the float32 matmul precision
     of every scorer's Lightning trainer; ``None`` keeps the default
-    ``'medium'``.
+    ``'medium'``. ``original_capture`` records evidence from this scoring
+    pass; it requires CPU, one scorer, one seed per batch and predictions.
     """
     from .prediction_options import validate_prediction_workers
     from .train.trainer import validate_matmul_precision
@@ -734,13 +748,13 @@ def score_prediction(
     validate_matmul_precision(matmul_precision)
     if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
         raise ValueError('batch_size must be a positive integer')
-    if local_sensitivity_dir is not None and batch_size not in (None, 1):
-        raise ValueError('local_sensitivity requires one seed per batch')
-    if local_sensitivity_dir is not None and (
+    if original_capture is not None and batch_size not in (None, 1):
+        raise ValueError('Original scoring evidence requires one seed per batch')
+    if original_capture is not None and (
             num_workers != 1 or accelerator != 'cpu'
             or PredictionArtifactType.PREDICTIONS not in artifacts):
-        raise ValueError('local_sensitivity requires CPU, one scorer, and '
-                         'prediction output')
+        raise ValueError('Original scoring evidence requires CPU, one scorer, '
+                         'and prediction output')
     from .task_dataset import DiskgraphTaskManifest
 
     prediction_dir = Path(output_dir) if output_dir is not None else (
@@ -805,11 +819,8 @@ def score_prediction(
         embedding_models=embedding_models,
         accelerator=accelerator,
         count_edges=None if count_edges is None else dict(count_edges),
-        local_sensitivity_dir=local_sensitivity_dir,
+        original_capture=original_capture,
         batch_size=batch_size,
-        numerical_sensitivity=numerical_sensitivity,
-        walk_attribution=walk_attribution,
-        local_sensitivity_on_unsupported=local_sensitivity_on_unsupported,
         matmul_precision=matmul_precision,
     )
     if worker_count == 1:

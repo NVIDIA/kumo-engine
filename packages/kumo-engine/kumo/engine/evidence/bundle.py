@@ -19,7 +19,10 @@ import tempfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterator, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Iterator, Literal, Mapping
+
+if TYPE_CHECKING:
+    from kumo_core.explain.walk_attribution import WalkAttributionConfig
 
 SCHEMA_VERSION = 1
 _ID = re.compile(r'[a-f0-9]{64}\Z')
@@ -33,16 +36,27 @@ class EvidenceValidationError(ValueError):
     """Retained evidence is malformed, incomplete, or inconsistent."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class EvidenceConfig:
+    """Relevant-walk evidence for ``Trainer.predict(relevant_walks=...)``.
+
+    Supplying a config captures signed and absolute numerical gradients from
+    the original scoring pass and runs the existing prediction explanations
+    once after scoring. ``scoring_graph`` retains each sampled scoring graph;
+    ``walk_attribution`` attributes relevant walks on it and requires it.
+    ``on_unsupported='record'`` records evidence the model or runtime does not
+    support instead of raising before scoring.
+    """
+
     scoring_graph: bool = True
-    numerical_sensitivity: Literal[
-        'signed_and_absolute'] | None = 'signed_and_absolute'
-    replay: bool = False
-    walk_attribution: Any = None
+    walk_attribution: WalkAttributionConfig | None = None
     on_unsupported: Literal['raise', 'record'] = 'raise'
 
     def __post_init__(self):
+        if type(self.scoring_graph) is not bool:
+            raise TypeError('scoring_graph must be a boolean')
+        if self.on_unsupported not in ('raise', 'record'):
+            raise ValueError("on_unsupported must be 'raise' or 'record'")
         if self.walk_attribution is not None:
             from kumo_core.explain.walk_attribution import (
                 WalkAttributionConfig,
@@ -53,14 +67,6 @@ class EvidenceConfig:
             if not self.scoring_graph:
                 raise ValueError(
                     'Walk attribution requires retained scoring graphs')
-        if type(self.scoring_graph) is not bool or type(
-                self.replay) is not bool:
-            raise TypeError('Evidence flags must be boolean')
-        if self.numerical_sensitivity not in (None, 'signed_and_absolute'):
-            raise ValueError(
-                'Unsupported numerical sensitivity coordinate/method')
-        if self.on_unsupported not in ('raise', 'record'):
-            raise ValueError('on_unsupported must be raise or record')
 
 
 def _json(value: Any) -> bytes:
@@ -532,10 +538,20 @@ class PredictionEvidenceBundle:
                             raise EvidenceValidationError(
                                 'Evidence task row differs from emitted prediction'
                             )
-                        if (manifest['evidence_complete'] and detail.get(
-                                'graph_status', 'available'
-                                if detail.get('sample_sha256') else 'unknown')
-                                != 'available'):
+                        graph_status = detail.get(
+                            'graph_status', 'available'
+                            if detail.get('sample_sha256') else 'unknown')
+                        # A capture that did not retain graphs records each
+                        # row's graph as disabled; that is not missing evidence.
+                        retention_off = (manifest['native_provenance'].get(
+                            'scoring_graph') is False
+                                         and graph_status == 'disabled')
+                        if retention_off and detail.get('sample_sha256'):
+                            raise EvidenceValidationError(
+                                'Disabled scoring graph has a fingerprint')
+                        if (manifest['evidence_complete']
+                                and graph_status != 'available'
+                                and not retention_off):
                             raise EvidenceValidationError(
                                 'Complete evidence has unavailable graph')
                         if (manifest['evidence_complete'] and detail.get(

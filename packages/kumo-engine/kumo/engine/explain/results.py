@@ -38,6 +38,7 @@ from kumo.engine.explain.errors import (
 from kumo.engine.explain.types import (
     ArtifactAvailability,
     CohortKey,
+    OriginalCaptureState,
     SampleReference,
     UnavailableReason,
 )
@@ -214,18 +215,20 @@ class TrainingExplanations(_CohortExplanations):
 
 @dataclass(frozen=True)
 class PredictionExplanations(_CohortExplanations):
-    """Lazy cohorts and sampled graphs from one retained prediction run.
+    """Lazy explanations from one retained prediction run.
 
-    These diagnostics describe a bounded sample of the current prediction
-    inputs, without observed targets. Keep the run separately from exported
-    predictions and published model bundles.
+    Replay diagnostics (cohorts and sampled graphs) describe a bounded sample
+    of the current prediction inputs, without observed targets. Original-pass
+    evidence (``local_*`` and ``scoring_sample``) comes from the scoring
+    forward pass itself. Keep the run separately from exported predictions and
+    published model bundles.
     """
 
     run_root: str | None
     _reason: UnavailableReason = 'unknown'
     _result: 'PredictionExplanationResult | None' = None
     _run_id: str | None = None
-    _local_requested: bool = False
+    _original_capture: OriginalCaptureState | None = None
 
     @classmethod
     def load(cls, run_root: str | Path) -> Self:
@@ -242,19 +245,22 @@ class PredictionExplanations(_CohortExplanations):
                 f'Invalid retained prediction explanations at {root}: '
                 f'{error}') from error
         if record.state == 'running':
-            return cls(root, 'failed', record.result, record.run_id)
+            return cls(root, 'failed', record.result, record.run_id,
+                       record.original_capture)
         return cls.from_run(root, enabled=record.enabled, result=record.result,
-                            run_id=record.run_id)
+                            run_id=record.run_id,
+                            original_capture=record.original_capture)
 
     @classmethod
     def from_run(cls, run_root: str | Path, *, enabled: bool = False,
                  result: 'PredictionExplanationResult | None' = None,
                  run_id: str | None = None,
-                 local_requested: bool = False) -> Self:
+                 original_capture: OriginalCaptureState | None = None,
+                 ) -> Self:
         """Attach generation status without reading any artifact bodies."""
         reason: UnavailableReason = 'unknown' if enabled else 'disabled'
         return cls(artifact_root(run_root), reason, result, run_id,
-                   local_requested)
+                   original_capture)
 
     @classmethod
     def unavailable(cls) -> Self:
@@ -279,12 +285,21 @@ class PredictionExplanations(_CohortExplanations):
 
     @property
     def local_availability(self) -> ArtifactAvailability:
-        """Local gradients are independent of optional cohort/sample replay."""
+        """Original-pass evidence, independently of cohort/sample replay.
+
+        Its manifest records completeness and any unsupported evidence. When
+        it is absent, ``reason`` is ``disabled`` (not requested),
+        ``unsupported`` (skipped before scoring), ``failed`` (requested but
+        not written), or ``unknown`` for runs that did not record a request.
+        """
         path = self._path('local/manifest.json')
         present = path is not None and filesystem.exists(path)
+        reasons: dict[OriginalCaptureState | None, UnavailableReason] = {
+            'disabled': 'disabled', 'unsupported': 'unsupported',
+            'requested': 'failed', None: 'unknown'}
         return ArtifactAvailability(
-            present, path, None if present else
-            'failed' if self._local_requested else self._reason, None)
+            present, path, None if present else reasons[self._original_capture],
+            None)
 
     def local_sensitivity_manifest(self) -> dict:
         """Return checkpoint, snapshot, sampler and transformation provenance."""

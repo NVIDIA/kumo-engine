@@ -8,7 +8,10 @@ import torch
 from kumo_core.explain.local_sensitivity import LocalSensitivity
 from torch_geometric.data import HeteroData
 
-from kumo.engine.evidence.bundle import EvidenceValidationError, _validate_graph
+from kumo.engine.evidence.bundle import (
+    EvidenceValidationError,
+    _validate_graph,
+)
 
 
 @pytest.mark.parametrize('ids', [[], [5, 9, 5]])
@@ -84,7 +87,7 @@ def test_unkeyed_numerical_support_policy(tmp_path, policy):
         target_encoder=NumericalTargetEncoder(0, 1))
     dm = SimpleNamespace(source_identity_kinds={'events': 'snapshot_row'})
     capture = LocalSensitivity(str(tmp_path), {'run_id': 'test'},
-                               walk_on_unsupported=policy)
+                               on_unsupported=policy)
     if policy == 'raise':
         with pytest.raises(ValueError, match='source primary key.*events'):
             capture.explain_start(module, dm, None)

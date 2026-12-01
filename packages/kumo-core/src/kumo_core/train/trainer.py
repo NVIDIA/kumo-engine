@@ -2322,6 +2322,7 @@ class Trainer(PortableConfigMixin):
         prediction_nodes, prediction_ids = self._explain_runtime.get_prediction_inputs(
             self.datamodule, selection_limit)
         from kumo_core.diskgraph.lightning_data import (
+            suppress_checkpoint_callback_state_warnings,
             suppress_explain_workers_warning,
             suppress_iterable_len_warning,
             suppress_lightning_leafspec_warning,
@@ -2333,6 +2334,7 @@ class Trainer(PortableConfigMixin):
             with (suppress_iterable_len_warning(),
                   suppress_explain_workers_warning(),
                   suppress_lightning_leafspec_warning(),
+                  suppress_checkpoint_callback_state_warnings(),
                   self._explain_runtime.prediction_rows(
                       self.datamodule, prediction_ids[:cohort_rows])):
                 self.pl_trainer.predict(
@@ -2365,6 +2367,7 @@ class Trainer(PortableConfigMixin):
             return
         self.pl_model.disable_eval_metrics = True
         from kumo_core.diskgraph.lightning_data import (
+            suppress_checkpoint_callback_state_warnings,
             suppress_explain_workers_warning,
             suppress_iterable_len_warning,
             suppress_lightning_leafspec_warning,
@@ -2372,7 +2375,11 @@ class Trainer(PortableConfigMixin):
         with (suppress_iterable_len_warning(), suppress_explain_workers_warning(),
               suppress_lightning_leafspec_warning()):
             if stage == TrainingStage.PRED:
-                with self._explain_runtime.prediction_rows(self.datamodule, seed_nodes):
+                # As in scoring, a published bundle restores no training
+                # callback state.
+                with (suppress_checkpoint_callback_state_warnings(),
+                      self._explain_runtime.prediction_rows(self.datamodule,
+                                                            seed_nodes)):
                     self.pl_trainer.predict(
                         model=self.pl_model, datamodule=self.datamodule,
                         ckpt_path=fsspec_mangle(self.best_ckpt))

@@ -114,6 +114,7 @@ from kumo.engine._tracking import (
 )
 from kumo.engine.connector.base import Connector
 from kumo.engine.connector.source_table import SourceTable
+from kumo.engine.evidence import EvidenceConfig
 from kumo.engine.explain._artifacts import explanation_trial
 from kumo.engine.explain.results import (
     PredictionExplanations,
@@ -1146,6 +1147,138 @@ class UnsupportedAcceleratorError(ValueError):
     """This host cannot run the requested accelerator."""
 
 
+@dataclass(frozen=True)
+class _CaptureRequest:
+    """Outputs requested from the original scoring pass, besides gradients."""
+
+    scoring_graph: bool
+    walk_attribution: Optional[Dict[str, Any]]
+    on_unsupported: Literal['raise', 'record']
+    relevant_walks: bool
+
+
+@dataclass(frozen=True)
+class _ExplanationRequest:
+    """The explanation inputs of one prediction, normalized once.
+
+    ``replay`` goes to the post-scoring explanations and ``capture`` to the
+    original scoring pass. A capture skipped under ``on_unsupported='record'``
+    leaves ``capture_state='unsupported'`` and its ``unavailable_reason``.
+    """
+
+    replay: Union[bool, PredictionExplanationOptions] = False
+    capture: Optional[_CaptureRequest] = None
+    capture_state: Literal['disabled', 'requested', 'unsupported'] = 'disabled'
+    unavailable_reason: Optional[str] = None
+
+    def without_capture(self, reason: str,
+                        message: str) -> '_ExplanationRequest':
+        """Record an unsupported capture, or raise under the raise policy."""
+        assert self.capture is not None
+        if self.capture.on_unsupported != 'record':
+            raise ValueError(message)
+        return replace(self, capture=None, capture_state='unsupported',
+                       unavailable_reason=reason)
+
+
+def _explanation_request(
+    explanations: Any,
+    relevant_walks: Any,
+    local_sensitivity: Any,
+    *,
+    batch_size: Optional[int],
+    num_workers: int,
+    accelerator: str,
+) -> _ExplanationRequest:
+    """Validate the public inputs and derive replay and original capture.
+
+    Gradients are requested by ``local_sensitivity`` or by any config. A config
+    also enables replay, with default row limits unless ``explanations`` sets
+    them. Runtime support is checked here, before any prediction work.
+    """
+    if not isinstance(explanations, (bool, PredictionExplanationOptions)):
+        raise ValueError('explanations must be a boolean or '
+                         'PredictionExplanationOptions')
+    if relevant_walks is not None and not isinstance(relevant_walks,
+                                                     EvidenceConfig):
+        raise TypeError('relevant_walks must be EvidenceConfig or None')
+    if type(local_sensitivity) is not bool:
+        raise ValueError('local_sensitivity must be a boolean')
+    if batch_size is not None and (type(batch_size) is not int
+                                   or batch_size < 1):
+        raise ValueError('batch_size must be a positive integer')
+    replay = explanations or relevant_walks is not None
+    if relevant_walks is not None:
+        walks = relevant_walks.walk_attribution
+        capture = _CaptureRequest(
+            relevant_walks.scoring_graph,
+            None if walks is None else walks.to_dict(),
+            relevant_walks.on_unsupported, relevant_walks=True)
+        batch_supported = batch_size == 1
+        runtime = 'CPU, one scorer and an explicit batch_size=1'
+    elif local_sensitivity:
+        capture = _CaptureRequest(False, None, 'raise', relevant_walks=False)
+        batch_supported = batch_size in (None, 1)
+        runtime = 'CPU, one scorer and one seed per batch'
+    else:
+        return _ExplanationRequest(replay)
+    request = _ExplanationRequest(replay, capture, 'requested')
+    if not batch_supported or num_workers != 1 or accelerator != 'cpu':
+        return request.without_capture(
+            'unsupported_runtime',
+            f"Original scoring evidence requires {runtime}; this call uses "
+            f"accelerator={accelerator!r}, num_workers={num_workers} and "
+            f"batch_size={batch_size}.")
+    return request
+
+
+def _qualify_capture_task(request: _ExplanationRequest,
+                          task_type: Any) -> _ExplanationRequest:
+    """Apply the capture's unsupported-evidence policy to the task type."""
+    from kumo_core.explain.local_sensitivity import (
+        GRADIENTS_REQUIRE_MSE_REGRESSION,
+    )
+    from kumo_core.types import TaskType
+
+    capture = request.capture
+    if capture is None:
+        return request
+    if task_type not in (TaskType.REGRESSION, TaskType.BINARY_CLASSIFICATION):
+        return request.without_capture(
+            'unsupported_task', 'Original scoring evidence requires scalar '
+            f'regression or binary classification, not {task_type.value}.')
+    if (task_type is TaskType.BINARY_CLASSIFICATION
+            and capture.on_unsupported != 'record'):
+        hint = (" For binary walk evidence, pass EvidenceConfig("
+                "on_unsupported='record') to record gradients as "
+                "unsupported." if capture.relevant_walks else '')
+        raise ValueError(f'{GRADIENTS_REQUIRE_MSE_REGRESSION}.{hint}')
+    return request
+
+
+def _evidence_provenance(query: str, snapshot_id: str, model_dir: str,
+                         batch_size: Optional[int],
+                         task_type: Any) -> Dict[str, Any]:
+    """Identify the scoring computation that original evidence describes."""
+    from kumo_core.types import TaskType
+
+    scoring = {
+        'query': query,
+        'runtime': json.loads((Path(model_dir) / 'config.json').read_text()),
+        'batch_size': batch_size,
+        'coordinate': ('encoded_positive_class_probability'
+                       if task_type is TaskType.BINARY_CLASSIFICATION else
+                       'decoded_model_output'),
+    }
+    return {
+        'query': query,
+        'snapshot_id': snapshot_id,
+        'scoring_sha256': hashlib.sha256(
+            json.dumps(scoring, sort_keys=True,
+                       default=str).encode()).hexdigest(),
+    }
+
+
 class Trainer:
     r"""Trains and runs a GNN model in-process.
 
@@ -1761,9 +1894,9 @@ class Trainer:
         prediction_table: Optional[PredictionTable] = None,
         mlops: Optional[Any] = None,
         explanations: bool | PredictionExplanationOptions = False,
+        relevant_walks: Optional[EvidenceConfig] = None,
         local_sensitivity: bool = False,
         batch_size: Optional[int] = None,
-        evidence: Optional[Any] = None,
     ) -> PredictionResult:
         r"""Score a snapshot and return durable file-backed results.
 
@@ -1814,46 +1947,25 @@ class Trainer:
         Pass ``PredictionExplanationOptions(cohort_rows=..., sample_rows=...)``
         to set independent row limits. Omitted limits retain the defaults.
 
-        ``local_sensitivity=True`` records numerical gradients of the decoded
-        prediction with respect to transformed numerical encoder inputs from
-        the original scoring forward pass. This independent opt-in requires
-        scalar MSE regression, CPU, and one scorer, and scores one seed per
-        batch. Outputs stream to ``result.explanations`` without a replay.
+        ``relevant_walks=EvidenceConfig(...)`` also captures evidence from the
+        original scoring pass: signed and absolute numerical gradients, each
+        sampled scoring graph unless ``scoring_graph=False``, and relevant
+        walks when ``walk_attribution`` is set. It enables the explanations
+        above, with default row limits unless ``explanations`` sets them; they
+        still run once. Capture requires ``accelerator='cpu'``, one scorer and
+        an explicit ``batch_size=1``. Gradients require scalar MSE regression;
+        walks also support BCE binary classification. Unsupported evidence
+        raises before scoring unless the config sets
+        ``on_unsupported='record'``. Export the evidence with
+        ``result.evidence.export(path)``.
+
+        ``local_sensitivity=True`` alone captures only the numerical gradients,
+        without a graph, walks or replay. It requires CPU, one scorer and one
+        seed per batch. ``batch_size`` sets the scoring batch size of this
+        call.
 
         With MLOps on, the run is stored under ``predictions/<id>/``.
         """
-        if not isinstance(explanations, (bool, PredictionExplanationOptions)):
-            raise ValueError('explanations must be a boolean or '
-                             'PredictionExplanationOptions')
-        if batch_size is not None and (type(batch_size) is not int
-                                       or batch_size < 1):
-            raise ValueError('batch_size must be a positive integer')
-        evidence_reason = None
-        if evidence is not None:
-            from kumo.engine.evidence import EvidenceConfig
-            if not isinstance(evidence, EvidenceConfig):
-                raise TypeError('evidence must be EvidenceConfig')
-            if explanations or local_sensitivity:
-                raise ValueError(
-                    'Pass evidence or legacy explanation flags, not both')
-            explanations = evidence.replay
-            local_sensitivity = evidence.scoring_graph or evidence.numerical_sensitivity is not None
-            if local_sensitivity and (num_workers != 1 or self._accelerator
-                                      != 'cpu' or batch_size != 1):
-                if evidence.on_unsupported == 'raise':
-                    raise ValueError(
-                        'Original evidence requires CPU, one scorer and explicit batch_size=1'
-                    )
-                evidence_reason = 'unsupported_runtime'
-                local_sensitivity = False
-        if not isinstance(local_sensitivity, bool):
-            raise ValueError('local_sensitivity must be a boolean')
-        if local_sensitivity and batch_size not in (None, 1):
-            raise ValueError('local_sensitivity requires batch_size=1')
-        if local_sensitivity and (num_workers != 1
-                                  or self._accelerator != 'cpu'):
-            raise ValueError('local_sensitivity requires CPU and one scorer')
-
         from kumo_core.prediction_options import (
             validate_num_classes_to_return,
             validate_prediction_workers,
@@ -1864,6 +1976,10 @@ class Trainer:
         settings = resolve(mlops)
         validate_prediction_workers(num_workers)
         validate_num_classes_to_return(num_classes_to_return)
+        request = _explanation_request(
+            explanations, relevant_walks, local_sensitivity,
+            batch_size=batch_size, num_workers=num_workers,
+            accelerator=self._accelerator)
         if source is not None and not isinstance(source, GraphSnapshot):
             if prediction_table is not None:
                 raise TypeError('predict() got two prediction tables')
@@ -1893,9 +2009,7 @@ class Trainer:
                 num_classes_to_return=num_classes_to_return,
                 num_workers=num_workers, binary_classification_threshold=(
                     binary_classification_threshold), settings=settings,
-                explanations=explanations, local_sensitivity=local_sensitivity,
-                batch_size=batch_size, evidence=evidence,
-                evidence_reason=evidence_reason)
+                request=request, batch_size=batch_size)
 
     def _prediction_table(self, snapshot: GraphSnapshot,
                           entities: Optional[SourceTable],
@@ -1935,12 +2049,10 @@ class Trainer:
         binary_classification_threshold: Optional[float] = None,
         settings: Optional[Any] = None,
         extra_fields: Sequence[str] = (),
-        explanations: bool | PredictionExplanationOptions = False,
-        local_sensitivity: bool = False,
+        request: Optional[_ExplanationRequest] = None,
         batch_size: Optional[int] = None,
-        evidence: Optional[Any] = None,
-        evidence_reason: Optional[str] = None,
     ) -> PredictionResult:
+        from kumo_core.explain.local_sensitivity import OriginalCapture
         from kumo_core.pquery import normalize_graph, parse_and_validate_query
         from kumo_core.prediction import score_prediction
         from kumo_core.prediction_options import (
@@ -1953,7 +2065,8 @@ class Trainer:
         from kumo.engine.trainer._provenance import count_edges
 
         training_result = self._fitted('predict')
-        enabled = bool(explanations)
+        request = request if request is not None else _ExplanationRequest()
+        enabled = bool(request.replay)
         defaults = training_result.scoring_defaults
         arguments = binary_classification_threshold, num_classes_to_return
         if binary_classification_threshold is None:
@@ -1967,22 +2080,7 @@ class Trainer:
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
                          task_type, binary_classification_threshold))
-        # Binary evidence explains the class logit; numerical sensitivity
-        # differentiates a decoded scalar and stays regression-only
-        # (contract section 7),
-        # as does the legacy `local_sensitivity=True` flag.
-        binary_evidence = (task_type is TaskType.BINARY_CLASSIFICATION
-                           and evidence is not None
-                           and evidence.numerical_sensitivity is None)
-        if (local_sensitivity and task_type is not TaskType.REGRESSION
-                and not binary_evidence):
-            if evidence is not None and evidence.on_unsupported == 'record':
-                evidence_reason = 'unsupported_task'
-                local_sensitivity = False
-            else:
-                raise ValueError(
-                    'Original evidence requires scalar MSE regression, or '
-                    'binary classification without numerical sensitivity')
+        request = _qualify_capture_task(request, task_type)
         artifacts = _requested_artifacts(output_config)
         artifact_type = (PredictionArtifactType.PREDICTIONS
                          if PredictionArtifactType.PREDICTIONS in artifacts else
@@ -2060,44 +2158,23 @@ class Trainer:
                 'matmul_precision': self._matmul_precision
             } if self._matmul_precision is not None else {}),
             **({
-                'local_sensitivity_dir':
-                str(run_dir / 'xai' / 'local'),
-                'numerical_sensitivity':
-                evidence is None or evidence.numerical_sensitivity is not None,
-                'walk_attribution':
-                (None if evidence is None or evidence.walk_attribution is None
-                 else evidence.walk_attribution.to_dict()),
-                'local_sensitivity_on_unsupported':
-                evidence.on_unsupported if evidence is not None else 'raise'
-            } if local_sensitivity else {}),
+                'original_capture':
+                OriginalCapture(
+                    root=str(run_dir / 'xai' / 'local'),
+                    scoring_graph=request.capture.scoring_graph,
+                    walk_attribution=request.capture.walk_attribution,
+                    on_unsupported=request.capture.on_unsupported)
+            } if request.capture is not None else {}),
         )
 
         result = PredictionResult(
             selection, artifact_type,
             explanations=PredictionExplanations.from_run(
-                run_dir, local_requested=local_sensitivity),
-            _evidence_reason=evidence_reason, _evidence_provenance={
-                'query':
-                prediction_table.query,
-                'snapshot_id':
-                snapshot.id,
-                'scoring_sha256':
-                hashlib.sha256(
-                    json.dumps(
-                        {
-                            'query':
-                            prediction_table.query,
-                            'runtime':
-                            json.loads(
-                                (Path(model_dir) / 'config.json').read_text()),
-                            'batch_size':
-                            batch_size,
-                            'coordinate':
-                            ('encoded_positive_class_probability'
-                             if task_type is TaskType.BINARY_CLASSIFICATION
-                             else 'decoded_model_output'),
-                        }, sort_keys=True, default=str).encode()).hexdigest(),
-            } if evidence is not None else {})
+                run_dir, original_capture=request.capture_state),
+            _evidence_reason=request.unavailable_reason,
+            _evidence_provenance=(_evidence_provenance(
+                prediction_table.query, snapshot.id, model_dir, batch_size,
+                task_type) if request.capture_state != 'disabled' else {}))
         manifest = _run_manifest.start(
             result=result, trainer=self, snapshot=snapshot,
             prediction_table=prediction_table, task_type=task_type,
@@ -2128,15 +2205,16 @@ class Trainer:
             explanation_result = explain_run(
                 run_root=str(run_dir), run_id=run_id, task_type=task_type,
                 materialized=materialized, model_dir=model_dir,
-                explanations=explanations, top_k=num_classes_to_return,
+                explanations=request.replay, top_k=num_classes_to_return,
                 binary_threshold=threshold, task_options=task_options,
                 embedding_models=self._embedding_models, encoders=encoders,
-                accelerator=self._accelerator)
+                accelerator=self._accelerator,
+                original_capture=request.capture_state,
+                matmul_precision=self._matmul_precision)
         finally:
             del encoders
             _collect_garbage('predict')
-        return replace(result, explanations=replace(
-            explanation_result, _local_requested=local_sensitivity))
+        return replace(result, explanations=explanation_result)
 
     def _trained_encoders(self, training_result: TrainingResult) -> Any:
         from kumo_core.encoders.config import EncodersConfig

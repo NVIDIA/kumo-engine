@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Streaming numerical sensitivity from the original scoring forward pass.
+"""Streaming evidence from the original scoring forward pass.
 
-The coordinate is the imputed, scaled, optionally logged and clamped value
+Every capture attempts signed and absolute numerical gradients. Their
+coordinate is the imputed, scaled, optionally logged and clamped value
 entering the learnable numerical encoder. It is deliberately not a derivative
 with respect to raw quantities, a causal effect, or a contribution allocation.
+A capture can also retain each sampled scoring graph and attribute relevant
+walks on it.
 """
 
 import hashlib
@@ -13,8 +16,9 @@ import json
 import logging
 import math
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -22,6 +26,37 @@ from kumo_core.encoders.fused.numerical import FusedNumericalEncoder
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.train.loss import MSELoss
 from kumoapi.task import TaskType
+
+#: Reason recorded for every row when the scorer cannot provide gradients.
+GRADIENTS_REQUIRE_MSE_REGRESSION = (
+    'Numerical gradients require scalar MSE regression')
+
+
+@dataclass(frozen=True)
+class OriginalCapture:
+    """Evidence requested from the original scoring forward pass.
+
+    Numerical gradients are always attempted. ``scoring_graph`` retains each
+    sampled scoring graph under ``root``; ``walk_attribution`` holds a
+    ``WalkAttributionConfig.to_dict()`` and attributes walks on that graph.
+    With ``on_unsupported='record'``, gradients or walks the scorer does not
+    support are recorded as unsupported instead of failing the prediction.
+    """
+
+    root: str
+    scoring_graph: bool = True
+    walk_attribution: dict | None = None
+    on_unsupported: Literal['raise', 'record'] = 'raise'
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.root, str) or not self.root:
+            raise ValueError('Original capture requires a root directory')
+        if type(self.scoring_graph) is not bool:
+            raise TypeError('scoring_graph must be a boolean')
+        if self.on_unsupported not in ('raise', 'record'):
+            raise ValueError("on_unsupported must be 'raise' or 'record'")
+        if self.walk_attribution is not None and not self.scoring_graph:
+            raise ValueError('Walk attribution requires retained scoring graphs')
 
 
 def _plain(value: Any) -> Any:
@@ -85,24 +120,31 @@ class RetainedIdentityError(ValueError):
 
 
 class LocalSensitivity:
-    """One seed, one model forward, one autograd call, incremental artifacts."""
+    """One seed, one model forward, one autograd call, incremental artifacts.
+
+    ``on_unsupported`` applies to gradients and walks independently: ``raise``
+    fails before any row is scored, ``record`` keeps scoring and records the
+    unsupported evidence. ``scoring_graph=False`` writes no graph files.
+    """
 
     requires_grad = True
     streaming = True
 
     def __init__(self, root: str, provenance: dict[str, Any],
-                 numerical_sensitivity: bool = True,
                  walk_attribution: dict | None = None,
-                 walk_on_unsupported: str = "raise"):
-        self.walk_on_unsupported = walk_on_unsupported
+                 on_unsupported: str = 'raise',
+                 scoring_graph: bool = True):
+        # Validates the combination before any artifact is written.
+        OriginalCapture(root, scoring_graph, walk_attribution, on_unsupported)
+        self.on_unsupported = on_unsupported
+        self.scoring_graph = scoring_graph
         self.walk_config = walk_attribution
         self.walk_capture = None
         self.walk_status_counts = {}
         self.walk_failure = None
         self.walk_failure_unsupported = False
         self.numerical_unsupported_reason: str | None = None
-        self.numerical_sensitivity = numerical_sensitivity
-        self.requires_grad = numerical_sensitivity
+        self.requires_grad = True
         self.attempted_rows = 0
         self.graph_failures = 0
         self.temporal_status_counts: dict[str, int] = {}
@@ -121,10 +163,9 @@ class LocalSensitivity:
         from kumo_core.explain.walk_graph import capture_numerics
         self.binary = module.task_type == TaskType.BINARY_CLASSIFICATION
         if self.binary:
-            if self.numerical_sensitivity:
-                # It differentiates a decoded scalar (contract section 7).
-                raise ValueError('Numerical sensitivity requires scalar MSE '
-                                 'regression; binary evidence requires it off')
+            # Gradients differentiate a decoded scalar; binary walks explain
+            # the class logit, so only walks and graphs remain supported.
+            self._gradients_unsupported(GRADIENTS_REQUIRE_MSE_REGRESSION)
         elif (module.task_type != TaskType.REGRESSION
                 or not isinstance(module.loss, MSELoss) or
                 not isinstance(module.target_encoder, NumericalTargetEncoder)):
@@ -148,7 +189,7 @@ class LocalSensitivity:
                     module, WalkAttributionConfig(
                         output_index=0 if self.config is None else self.config.output_index))
             except UnsupportedWalkAttribution as error:
-                if self.walk_on_unsupported == 'raise':
+                if self.on_unsupported == 'raise':
                     raise
                 self.record_failure = str(error)
         if self.config is not None and not self.legacy:
@@ -159,10 +200,10 @@ class LocalSensitivity:
                 # Qualification raises before any hook is registered.
                 method_module(self.config.method).qualify(module, self.config)
             except UnsupportedWalkAttribution as error:
-                if self.walk_on_unsupported == 'raise':
+                if self.on_unsupported == 'raise':
                     raise
                 self.walk_selection_failure = str(error)
-        if self.walk_config is not None and self.legacy and self.walk_on_unsupported == 'raise':
+        if self.walk_config is not None and self.legacy and self.on_unsupported == 'raise':
             with WalkCapture(module, self.config):
                 pass
         if self.binary:
@@ -171,7 +212,7 @@ class LocalSensitivity:
             self._regression_provenance(module, datamodule)
         kinds = getattr(datamodule, 'source_identity_kinds', {})
         self.provenance['source_identity_kinds'] = kinds
-        if self.numerical_sensitivity:
+        if self.numerical_unsupported_reason is None:
             unkeyed = sorted(
                 table for table, kind in kinds.items()
                 if kind == 'snapshot_row' and table != module.train_table_name
@@ -179,13 +220,9 @@ class LocalSensitivity:
                 and any(isinstance(enc, FusedNumericalEncoder)
                         for enc in module.encoder.enc_dict[table].modules()))
             if unkeyed:
-                self.numerical_unsupported_reason = (
+                self._gradients_unsupported(
                     'Numerical sensitivity requires a source primary key for '
-                    f"numerical inputs on: {', '.join(unkeyed)}. "
-                    'Set numerical_sensitivity=None for walk-only evidence.')
-                if self.walk_on_unsupported == 'raise':
-                    raise ValueError(self.numerical_unsupported_reason)
-                self.requires_grad = False
+                    f"numerical inputs on: {', '.join(unkeyed)}")
         # Precision of the original forward, applied again by offline replay.
         self.provenance['numerics'] = capture_numerics()
         try:
@@ -196,13 +233,24 @@ class LocalSensitivity:
                 owner.write(str(self.provenance['run_id']))
             self.owns_sink = True
             (self.root / 'rows').mkdir(exist_ok=True)
-            (self.root / 'samples').mkdir(exist_ok=True)
+            if self.scoring_graph:
+                (self.root / 'samples').mkdir(exist_ok=True)
             self._write_manifest(complete=False)
             (self.root / 'index.jsonl').write_text('')
         except OSError:
             self.failure = 'local_artifact_write_failed'
             logger.warning(
                 'Local sensitivity sink unavailable; predictions continue')
+
+    def _gradients_unsupported(self, reason: str) -> None:
+        """Raise before scoring, or record gradients as unsupported."""
+        if self.on_unsupported == 'raise':
+            raise ValueError(
+                f"{reason}. With a relevant-walks config, on_unsupported="
+                "'record' records gradients as unsupported and keeps graph "
+                'and walk evidence.')
+        self.numerical_unsupported_reason = reason
+        self.requires_grad = False
 
     def _temporal_boundary(self):
         return {
@@ -298,10 +346,11 @@ class LocalSensitivity:
         temporary.write_text(
             _encoded({
                 **self.provenance,
-                'numerical_sensitivity_requested': self.numerical_sensitivity,
-                'numerical_sensitivity': (self.numerical_sensitivity and
-                                          self.numerical_unsupported_reason is None),
+                # Every capture requests gradients; older bundles may not.
+                'numerical_sensitivity_requested': True,
+                'numerical_sensitivity': self.numerical_unsupported_reason is None,
                 'numerical_sensitivity_unsupported_reason': self.numerical_unsupported_reason,
+                'scoring_graph': self.scoring_graph,
                 'complete': complete,
                 'rows': self.rows,
                 'failure': self.failure,
@@ -687,23 +736,30 @@ class LocalSensitivity:
                                 output_block(self.record_selection, module, logits[0]))
         sample = None
         try:
+            # The temporal check reads the sampled graph even when it is not
+            # retained; only retention writes it to the sample directory.
             sample = self._sample(batch, module)
-            sample_sha256 = _digest(sample)
-            (self.root / 'samples' / f'{prediction_id}.json').write_text(
-                _encoded(sample))
-            record['sample_sha256'] = sample_sha256
-            record['graph_status'] = 'available'
             record['temporal_validation'] = self._temporal_validation(
                 sample, identity)
+            if self.scoring_graph:
+                sample_sha256 = _digest(sample)
+                (self.root / 'samples' / f'{prediction_id}.json').write_text(
+                    _encoded(sample))
+                record['sample_sha256'] = sample_sha256
+                record['graph_status'] = 'available'
         except Exception as error:
             if isinstance(error, RetainedIdentityError):
                 record['identity_error'] = str(error)
-            self.graph_failures += 1
-            record['graph_reason'] = 'original_graph_capture_failed'
+            if self.scoring_graph:
+                self.graph_failures += 1
+                record['graph_reason'] = 'original_graph_capture_failed'
             record['temporal_validation'] = {
                 'status': 'unavailable',
                 'reason': 'original_graph_capture_failed'
             }
+        if not self.scoring_graph:
+            record['graph_status'] = 'disabled'
+            record['graph_reason'] = 'scoring_graph_disabled'
         if self.walk_config is not None and not self.legacy:
             record['walk_attribution'] = self._v2_row(module, logits, record,
                                                       sample, prediction_id)
@@ -731,10 +787,8 @@ class LocalSensitivity:
         try:
             if self.numerical_unsupported_reason:
                 cells, status, reason = [], 'unsupported', self.numerical_unsupported_reason
-            elif self.numerical_sensitivity:
-                cells, status, reason = self._cells(module, batch, step_output)
             else:
-                cells, status, reason = [], 'disabled', 'numerical_sensitivity_disabled'
+                cells, status, reason = self._cells(module, batch, step_output)
             record.update(
                 cells=cells, status=status, reason=reason,
                 expected_cells=len(cells),
@@ -780,7 +834,7 @@ class LocalSensitivity:
             self.generation_closed = True
             incomplete = sum(
                 count for state, count in self.status_counts.items()
-                if state not in {'available', 'zero_signal', 'disabled'})
+                if state not in {'available', 'zero_signal'})
             self._write_manifest(complete=(
                 self.failure is None and not incomplete
                 and not any(count for state, count in self.walk_status_counts.items() if state != "available")
