@@ -2384,10 +2384,10 @@ def test_predict_honors_output_options_and_progress(tmp_path) -> None:
     assert (tmp_path / "out" / "predictions.parquet" /
             "part-00002-00000.parquet").exists()
     assert not hasattr(stub.pl_model, '_kumo_return_predict_embeddings')
-    assert "ANCHOR_TIMESTAMP" not in out.df.columns
-    assert "JOB_TIMESTAMP" in out.df.columns
-    assert "EMBEDDING" in out.embedding.columns
-    assert list(out.embedding["CUSTOMER_ID"]) == ["cust_0", "cust_1"]
+    assert "ANCHOR_TIMESTAMP" not in out.table.column_names
+    assert "JOB_TIMESTAMP" in out.table.column_names
+    assert "EMBEDDING" in out.embedding.column_names
+    assert out.embedding.column("CUSTOMER_ID").to_pylist() == ["cust_0", "cust_1"]
 
 
 @pytest.mark.parametrize(
@@ -2458,10 +2458,10 @@ def test_predict_non_lp_embeddings_only_omits_predictions(tmp_path,
     )
 
     assert init_calls == [True]
-    assert out.df.empty
-    assert list(out.embedding['CUSTOMER_ID']) == ['cust_0', 'cust_1']
+    assert out.table.num_rows == 0
+    assert out.embedding.column('CUSTOMER_ID').to_pylist() == ['cust_0', 'cust_1']
     np.testing.assert_array_equal(
-        np.stack(out.embedding['EMBEDDING']),
+        np.stack(out.embedding.column('EMBEDDING').to_pylist()),
         np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
     )
     assert not (tmp_path / 'out' / 'predictions.parquet').exists()
@@ -2572,6 +2572,7 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
         tmp_path, extra_fields) -> None:
     import torch
     from kumo_core.prediction_options import resolve_prediction_time_options
+    from kumo_core.score_counts import Counts
 
     day_ns = 86_400 * 1_000_000_000
     times = torch.tensor(
@@ -2616,12 +2617,14 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
 
     time_options = resolve_prediction_time_options(
         TaskType.FORECASTING, {'PREDICTIONS': extra_fields})
-    DiskgraphNestedTrainer.predict(
+    counts = Counts({'target': (0.0, 1.5, 2.5, 3.5, 5.0)})
+    result = DiskgraphNestedTrainer.predict(
         stub,  # type: ignore[arg-type]
         output_dir=str(output_dir),
         task=SimpleNamespace(train_table=SimpleNamespace(
             foreign_key_columns=('CUSTOMER_ID', ))),
         return_embeddings=True,
+        prediction_counts=counts,
         job_start_time=pd.Timestamp('2026-06-04T12:00:00'),
         ignore_time_col=time_options.ignore_time_col,
         pred_time_col_name=time_options.pred_time_col_name,
@@ -2664,6 +2667,11 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
     if 'JOB_TIMESTAMP' in extra_fields:
         assert predictions['JOB_TIMESTAMP'].nunique() == 1
         assert embeddings['JOB_TIMESTAMP'].nunique() == 1
+
+    assert isinstance(result, dg_nested_mod.PredOutput)
+    assert result.table.column('TARGET_PRED').to_pylist() == [1.0, 2.0, 3.0, 4.0]
+    assert counts.arrays['TARGET_PRED_h1'].tolist() == [0, 1, 0, 1, 0, 0]
+    assert counts.arrays['TARGET_PRED_h2'].tolist() == [0, 0, 1, 0, 1, 0]
 
 
 def test_predict_chunks_predictions_and_embeddings_without_returning_predictions(
@@ -2769,8 +2777,8 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
             "part-00003-00000.parquet").exists()
     assert not hasattr(stub.pl_trainer.chunk_writer, "saved_outputs")
     assert stub.pl_trainer.chunk_writer.saved_output_count == 2
-    assert len(out.df) == 1
-    assert "EMBEDDING" in out.embedding.columns
+    assert out.table.num_rows == 1
+    assert "EMBEDDING" in out.embedding.column_names
     assert shutdown_events == [
         ('defer-enter', 'predict'),
         ('shutdown', 'predict', True),
@@ -2862,7 +2870,7 @@ def test_predict_streams_multiple_batches_into_single_partition(
     expected = keys.to_pylist()
     assert output.column('CUSTOMER_ID').to_pylist() == expected
     assert result is trainer.writer.last_output
-    assert isinstance(result, dg_nested_mod.ArrowPredOutput)
+    assert isinstance(result, dg_nested_mod.PredOutput)
     assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
     assert result.table.schema.field('CUSTOMER_ID').type == keys.type
     assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
@@ -2933,11 +2941,10 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
     )
 
     assert list(
-        out.df.columns) == ["CUSTOMER_ID", "created_at", "CLASS", "SCORE"]
-    assert list(
-        out.df["CUSTOMER_ID"]) == ["cust_0", "cust_0", "cust_1", "cust_1"]
-    assert list(out.df["CLASS"]) == ["A", "B", "B", "C"]
-    assert list(out.df["SCORE"]) == pytest.approx([0.8, 0.7, 0.9, 0.3])
+        out.table.column_names) == ["CUSTOMER_ID", "created_at", "CLASS", "SCORE"]
+    assert out.table.column("CUSTOMER_ID").to_pylist() == ["cust_0", "cust_0", "cust_1", "cust_1"]
+    assert out.table.column("CLASS").to_pylist() == ["A", "B", "B", "C"]
+    assert out.table.column("SCORE").to_pylist() == pytest.approx([0.8, 0.7, 0.9, 0.3])
     assert (tmp_path / "out" / "predictions.parquet" /
             "part-00000-00000.parquet").exists()
     assert (tmp_path / "out" /
@@ -3094,7 +3101,7 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
 
     # Predictions still written:
     assert (tmp_path / "out" / "predictions.parquet").exists()
-    assert isinstance(out, dg_nested_mod.ArrowPredOutput)
+    assert isinstance(out, dg_nested_mod.PredOutput)
     assert out.table.column("CLASS").to_pylist() == [
         "item_a", "item_b", "item_c", "item_a"
     ]
@@ -3873,7 +3880,7 @@ def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
         task=task,
     )
 
-    assert isinstance(out, dg_nested_mod.ArrowPredOutput)
+    assert isinstance(out, dg_nested_mod.PredOutput)
     assert out.table.column("created_at").to_pylist() == [
         pd.Timestamp("2014-07-23 00:00:00")
     ] * 4

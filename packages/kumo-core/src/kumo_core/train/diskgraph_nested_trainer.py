@@ -47,7 +47,7 @@ from kumo_core.train.mapping import (
     NODE_INDEX_COLUMN,
     TTNG_RHS_PRIMARY_KEY_INDEX_NAME,
 )
-from kumo_core.train.output import ArrowPredOutput, EvalFrames, PredOutput
+from kumo_core.train.output import EvalFrames, PredOutput
 from kumo_core.train.trainer import (
     _MAX_EVAL_TOP_K,
     Trainer,
@@ -166,7 +166,7 @@ def _build_ttng_lp_chunk_output(
     embedding_ids_as_string: bool,
     class_metadata: dict[bytes, bytes] | None = None,
     rhs_pk_mixed: bool = False,
-) -> ArrowPredOutput:
+) -> PredOutput:
     """Build TT-NG LP output directly as Arrow without pandas frames."""
     import torch
 
@@ -276,7 +276,7 @@ def _build_ttng_lp_chunk_output(
             embedding_names.append('ANCHOR_TIMESTAMP')
         embedding = pa.Table.from_arrays(embedding_arrays,
                                          names=embedding_names)
-    return ArrowPredOutput(table, embedding)
+    return PredOutput(table, embedding)
 
 
 def _build_mapper_bank_from_encoders(
@@ -1385,7 +1385,7 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
-    ) -> PredOutput | ArrowPredOutput:
+    ) -> PredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
         Serves the model over the ``predict`` stage via the wheel iterator and
@@ -1394,8 +1394,8 @@ class DiskgraphNestedTrainer(Trainer):
         and keys output on ``pkey`` (no ``arange``).
 
         Returns:
-            The final batch in its native output representation. Arrow output
-            remains Arrow; legacy formatters return a pandas-backed PredOutput.
+            The final batch as Arrow prediction and optional embedding tables.
+            Complete streams are saved to output_dir.
         """
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
@@ -1471,7 +1471,7 @@ class DiskgraphNestedTrainer(Trainer):
 
         def _build_output(
             prediction: dict[str, Any],
-        ) -> PredOutput | ArrowPredOutput:
+        ) -> PredOutput:
             # predict_step emits decoded ``pred`` + ``prob`` just like the
             # legacy predict_v2 path.
             pkey: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
@@ -1503,7 +1503,9 @@ class DiskgraphNestedTrainer(Trainer):
                 prob = prediction.get('prob')
                 if pred is None or prob is None:
                     raise RuntimeError('[TT-NG] binary output missing pred/prob')
-                return ArrowPredOutput(binary_prediction_table(
+                if prediction_counts is not None:
+                    _count(prediction_counts, prediction, None)
+                return PredOutput(binary_prediction_table(
                     base, pred, prob, binary_labels=binary_labels))
             base_df = _pkey_frame(pkey, fkey_names)
 
@@ -1612,7 +1614,9 @@ class DiskgraphNestedTrainer(Trainer):
                 if isinstance(embedding_arr, torch.Tensor):
                     embedding_arr = embedding_arr.detach().cpu().numpy()
                 embedding = format_embeddings(embedding_arr, main_df)
-            return PredOutput(df, embedding)
+            if prediction_counts is not None and emit_predictions:
+                _count(prediction_counts, prediction, df)
+            return PredOutput.from_pandas(df, embedding)
 
         numerical = self.task.task_type.has_numerical_target
         count_columns = ([] if prediction_counts is None or numerical else
@@ -1652,7 +1656,7 @@ class DiskgraphNestedTrainer(Trainer):
                 self.flush_every_batches = flush_every_batches
                 self.batch_count = 0
                 self.saved_output_count = 0
-                self.last_output: PredOutput | ArrowPredOutput | None = None
+                self.last_output: PredOutput | None = None
                 self.stream: StreamingPredOutputWriter | None = None
                 self.partition_idx: int | None = None
                 self.pending_prediction: dict[str, Any] | None = None
@@ -1692,10 +1696,6 @@ class DiskgraphNestedTrainer(Trainer):
                     self.partition_idx = partition_idx
                     self.saved_output_count += 1
                 out = _build_output(prediction)
-                if prediction_counts is not None and emit_predictions:
-                    _count(
-                        prediction_counts, prediction,
-                        out.df if isinstance(out, PredOutput) else None)
                 assert self.stream is not None
                 self.stream.write(out)
                 self.last_output = out
@@ -1811,7 +1811,7 @@ class DiskgraphNestedTrainer(Trainer):
         | None = None,
         task_manifest: DiskgraphTaskManifest | None = None,
         prediction_counts: Counts | None = None,
-    ) -> ArrowPredOutput:
+    ) -> PredOutput:
         """TT-NG batch prediction for link prediction (all 4 model families).
 
         Ranks RHS candidates per anchor (``predict_step`` -> ``pkey`` / ``target``
@@ -1955,7 +1955,7 @@ class DiskgraphNestedTrainer(Trainer):
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
-        def _build_chunk_output(prediction: dict[str, Any]) -> ArrowPredOutput:
+        def _build_chunk_output(prediction: dict[str, Any]) -> PredOutput:
             lhs_table, rhs_table = self.pl_model.entity_table_names
             return _build_ttng_lp_chunk_output(
                 prediction,
@@ -2050,7 +2050,7 @@ class DiskgraphNestedTrainer(Trainer):
                 self.flush_every_batches = flush_every_batches
                 self.batch_count = 0
                 self.saved_output_count = 0
-                self.last_output: ArrowPredOutput | None = None
+                self.last_output: PredOutput | None = None
                 self.rhs_emb: torch.Tensor | None = None
                 self.rhs_node_ids: np.ndarray | None = None
                 self.stream: StreamingPredOutputWriter | None = None

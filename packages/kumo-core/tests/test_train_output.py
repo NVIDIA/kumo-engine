@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -21,7 +22,6 @@ from kumo_core.train.artifact_stats import (
 )
 from kumo_core.train.io import StreamingFrameWriter
 from kumo_core.train.output import (
-    ArrowPredOutput,
     PredOutput,
     StreamingPredOutputWriter,
 )
@@ -35,7 +35,7 @@ def test_streaming_prediction_uses_interoperable_timestamp_precision(tmp_path):
     })
 
     with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(PredOutput(frame, None))
+        writer.write(PredOutput.from_pandas(frame, None))
 
     paths = [path for path in tmp_path.rglob("*.parquet") if path.is_file()]
     assert len(paths) == 1
@@ -63,7 +63,7 @@ def test_arrow_prediction_matches_pandas_schema_and_values(tmp_path):
     })
     table = pa.Table.from_pandas(expected, preserve_index=False)
     with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(ArrowPredOutput(table))
+        writer.write(PredOutput(table))
 
     actual = _read_parts(tmp_path).to_pandas()
     expected["TIMESTAMP"] = expected["TIMESTAMP"].astype("datetime64[us]")
@@ -76,7 +76,7 @@ def test_embeddings_only_writer_creates_no_prediction_artifact(tmp_path):
     with StreamingPredOutputWriter(str(tmp_path), 0,
                                    write_predictions=False) as writer:
         writer.write(
-            ArrowPredOutput(
+            PredOutput(
                 pa.table({}),
                 pa.table({
                     "ID": ["user_a"],
@@ -94,7 +94,7 @@ def test_embeddings_only_writer_rejects_prediction_rows(tmp_path):
     with StreamingPredOutputWriter(str(tmp_path), 0,
                                    write_predictions=False) as writer:
         with pytest.raises(ValueError, match="were not requested"):
-            writer.write(ArrowPredOutput(pa.table({"CLASS": ["item_a"]})))
+            writer.write(PredOutput(pa.table({"CLASS": ["item_a"]})))
 
     assert not (tmp_path / "predictions.parquet").exists()
 
@@ -701,7 +701,7 @@ def test_abort_removes_parts_even_after_writer_was_closed(tmp_path):
         max_buffer_size=8,
     )
     writer.write(
-        ArrowPredOutput(pa.table({"value": np.array([1], dtype=np.int64)})))
+        PredOutput(pa.table({"value": np.array([1], dtype=np.int64)})))
     writer.close()
     assert list(tmp_path.rglob("part-00003-*.parquet"))
 
@@ -719,7 +719,7 @@ def test_embedding_close_failure_aborts_prediction_partition(
         max_buffer_size=8,
     )
     writer.write(
-        ArrowPredOutput(
+        PredOutput(
             pa.table({"value": np.array([1], dtype=np.int64)}),
             pa.table({
                 "ID": ["a"],
@@ -770,7 +770,7 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
         output = trainer_module._build_ttng_lp_chunk_output(
             {
                 "pkey":
-                np.array(["lhs-a", "lhs-b"], dtype=object),
+                pa.array(["lhs-a", "lhs-b"]),
                 "target":
                 np.array([[1, 0], [2, -1 if invalid_id is None else invalid_id]
                           ], dtype=np.int64),
@@ -798,7 +798,7 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
     if invalid_id is not None:
         return
 
-    assert isinstance(output, ArrowPredOutput)
+    assert isinstance(output, PredOutput)
     assert output.table.column_names == [
         "USER_ID", "CLASS", "SCORE", "EVENT_TIME"
     ]
@@ -832,12 +832,12 @@ def test_arrow_string_conversion_preserves_null_and_mixed_semantics():
     ]
 
 
-def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
+def test_ttng_lp_nullable_integer_class_matches_declared_schema(tmp_path):
     from kumo_core.train import diskgraph_nested_trainer as trainer_module
 
     arrow_output = trainer_module._build_ttng_lp_chunk_output(
         {
-            "pkey": np.array(["lhs-a", "lhs-b", "lhs-c"], dtype=object),
+            "pkey": pa.array(["lhs-a", "lhs-b", "lhs-c"]),
             "target": np.array([[0], [1], [2]], dtype=np.int64),
             "score": np.array([[0.9], [0.8], [0.7]], dtype=np.float32),
         },
@@ -855,10 +855,10 @@ def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
         embedding_extra_fields=set(),
         embedding_ids_as_string=False,
     )
-    legacy_output = PredOutput(
+    legacy_output = PredOutput.from_pandas(
         pd.DataFrame({
             "USER_ID": ["lhs-a", "lhs-b", "lhs-c"],
-            "CLASS": pd.Series([10, None, 30], dtype=object),
+            "CLASS": pd.Series([10, None, 30], dtype=pd.Int64Dtype()),
             "SCORE": np.array([0.9, 0.8, 0.7], dtype=np.float32),
         }))
 
@@ -872,7 +872,7 @@ def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
     arrow = _read_parts(arrow_dir / "predictions.parquet")
     assert arrow.schema.field("CLASS").type == pa.int64()
     assert arrow.schema.equals(legacy.schema, check_metadata=False)
-    pd.testing.assert_frame_equal(arrow.to_pandas(), legacy.to_pandas())
+    assert arrow.equals(legacy, check_metadata=False)
 
 
 def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
@@ -880,7 +880,7 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
 
     prediction = {
         "pkey":
-        np.array(["lhs-a", "lhs-b"], dtype=object),
+        pa.array(["lhs-a", "lhs-b"]),
         "target":
         np.array([[0], [1]], dtype=np.int64),
         "score":
@@ -950,7 +950,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     job_start = pd.Timestamp("2026-08-14T12:34:56Z")
     arrow_output = trainer_module._build_ttng_lp_chunk_output(
         {
-            "pkey": np.array(["lhs-a", "lhs-b"], dtype=object),
+            "pkey": pa.array(["lhs-a", "lhs-b"]),
             "target": np.array(targets, dtype=np.int64),
             "score": np.array([[0., 0.8], [0.7, 0.]], dtype=np.float32),
             "time": time_values,
@@ -977,7 +977,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     target_tensor = torch.tensor(targets)
     legacy_frame = create_lp_prediction_output(
         outs={
-            "pkey": np.array(["lhs-a", "lhs-b"]),
+            "pkey": pa.array(["lhs-a", "lhs-b"]),
             "target": target_tensor,
             "score": torch.tensor([[0., 0.8], [0.7, 0.]]),
         },
@@ -993,7 +993,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     assert arrow_output.table.column("SCORE").to_pylist()[0] == 0.
     legacy_frame["EVENT_TIME"] = np.repeat(time_values.astype("datetime64[ns]"),
                                            2)
-    legacy_output = PredOutput(
+    legacy_output = PredOutput.from_pandas(
         legacy_frame,
         pd.DataFrame({
             "ID": ["lhs-a", "lhs-b"],
@@ -1019,7 +1019,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
             following = legacy_frame.copy()
             following["CLASS"] = pd.array([rhs_keys[0]] * 4,
                                           dtype=legacy_frame.CLASS.dtype)
-            writer.write(PredOutput(following))
+            writer.write(PredOutput.from_pandas(following))
     with StreamingPredOutputWriter(
             str(arrow_dir),
             0,
@@ -1029,7 +1029,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
         writer.write(arrow_output)
         if all(i < 0 for row in targets for i in row):
             writer.write(
-                ArrowPredOutput(
+                PredOutput(
                     arrow_output.table.set_column(
                         1, "CLASS",
                         pa.array(np.repeat(np.asarray(rhs_keys)[:1], 4)))))
@@ -1050,3 +1050,145 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
                 ]
                 if class_dtype is not None:
                     assert classes.dtype == class_dtype
+
+
+def test_pred_output_save_preserves_arrow_keys_and_embedding_tables(
+    tmp_path: Path,
+) -> None:
+    """Save typed nullable tables in bounded parts without a pandas round trip."""
+    ids = pa.array(
+        [None if row % 11 == 0 else 2**63 + row for row in range(64)],
+        type=pa.uint64(),
+    )
+    times = pa.array(np.arange(64, dtype=np.int64) * 1000, type=pa.timestamp("ns"))
+    predictions = pa.table({"ID": ids, "TIMESTAMP": times})
+    embeddings = pa.table({"ID": ids, "EMBEDDING": [[1.0, None]] * 64})
+    output = PredOutput(predictions, embeddings, max_size_per_file=128)
+
+    output.save(str(tmp_path), partition_id=7)
+
+    prediction_parts = sorted((tmp_path / "predictions.parquet").glob("*.parquet"))
+    embedding_parts = sorted((tmp_path / "embeddings.parquet").glob("*.parquet"))
+    for paths in (prediction_parts, embedding_parts):
+        assert len(paths) > 1
+        assert all(path.name.startswith("part-00007-") for path in paths)
+        assert all(pq.read_table(path).nbytes <= 128 for path in paths)
+    loaded = pq.read_table(prediction_parts)
+    expected = predictions.set_column(1, "TIMESTAMP", times.cast(pa.timestamp("us")))
+    assert loaded.equals(expected)
+    assert pq.read_table(embedding_parts).equals(embeddings)
+    assert output.table is predictions
+    assert output.embedding is embeddings
+
+
+def test_pred_output_from_pandas_normalizes_objects_without_mutating_frames() -> None:
+    """Convert formatting frames once, preserving nulls and excluding indexes."""
+    frame = pd.DataFrame({"CLASS": [1, "two", None]}, index=["a", "b", "c"])
+    embedding = pd.DataFrame({"ID": [1, "two", None], "EMBEDDING": [[1.0]] * 3})
+
+    output = PredOutput.from_pandas(frame, embedding, max_size_per_file=128)
+
+    assert isinstance(output.table, pa.Table)
+    assert isinstance(output.embedding, pa.Table)
+    assert output.table.column_names == ["CLASS"]
+    assert output.table.column("CLASS").to_pylist() == ["1", "two", None]
+    assert output.embedding.column("ID").to_pylist() == ["1", "two", None]
+    assert frame["CLASS"].tolist() == [1, "two", None]
+    assert embedding["ID"].tolist() == [1, "two", None]
+    assert output.max_size_per_file == 128
+
+
+def test_pred_output_from_pandas_stabilizes_object_classes_across_batches(
+    tmp_path: Path,
+) -> None:
+    """Normalize numeric object classes before later batches introduce strings."""
+    numeric = pd.DataFrame({"CLASS": pd.Series([1, None], dtype=object)})
+    strings = pd.DataFrame({"CLASS": ["other"]})
+
+    with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
+        writer.write(PredOutput.from_pandas(numeric))
+        writer.write(PredOutput.from_pandas(strings))
+
+    assert _read_parts(tmp_path).column("CLASS").to_pylist() == ["1", None, "other"]
+
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_pred_output_save_rejects_nonpositive_size(tmp_path: Path, size: int) -> None:
+    """Reject invalid serialization limits before producing Parquet parts."""
+    output = PredOutput(pa.table({"ID": [1]}), max_size_per_file=size)
+
+    with pytest.raises(ValueError, match="positive"):
+        output.save(str(tmp_path))
+
+    assert not any(path.is_file() for path in tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("return_embeddings", [False, True])
+def test_trainer_predict_v2_returns_arrow_output_once(
+    tmp_path: Path,
+    return_embeddings: bool,
+) -> None:
+    """Convert completed trainer frames once and save the resulting Arrow output."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    import torch
+    from kumo_core.encoders.target.numerical import NumericalTargetEncoder
+    from kumo_core.train.trainer import Trainer
+    from kumo_core.types import TaskType
+
+    model = SimpleNamespace(
+        loss=object(),
+        has_embedding_hook=MagicMock(return_value=False),
+        register_embedding_hook=MagicMock(),
+        get_embeddings=MagicMock(return_value={"entity": torch.ones(2, 3)}),
+    )
+    trainer = SimpleNamespace(
+        _preprocess_top_k=MagicMock(return_value=None),
+        feature_store=SimpleNamespace(
+            train_table_name="events",
+            get_time_col_name=MagicMock(return_value=None),
+            train_fkey_names=["ID"],
+            entity_table_names=["entity"],
+        ),
+        datamodule=object(),
+        predict_setup_dataloader=MagicMock(return_value=(None, False, None, None)),
+        task=SimpleNamespace(task_type=TaskType.REGRESSION),
+        pl_model=model,
+        pl_trainer=SimpleNamespace(
+            callbacks=[],
+            predict=MagicMock(
+                return_value=[
+                    {
+                        "pkey": np.array(["first", "second"]),
+                        "pred": torch.tensor([[1.0], [2.0]]),
+                        "prob": None,
+                    }
+                ]
+            ),
+            predict_loop=SimpleNamespace(setup_data=MagicMock()),
+        ),
+        _prediction_model_weight_loaded=True,
+        target_encoder=NumericalTargetEncoder(offset=0.0, scale=1.0),
+        log_dir=str(tmp_path),
+    )
+
+    with (
+        patch.object(
+            PredOutput, "from_pandas", wraps=PredOutput.from_pandas
+        ) as convert,
+        patch.object(PredOutput, "save", autospec=True) as save,
+    ):
+        output = Trainer.predict_v2(trainer, return_embeddings=return_embeddings)
+
+    assert isinstance(output, PredOutput)
+    assert isinstance(output.table, pa.Table)
+    assert output.table.column("ID").to_pylist() == ["first", "second"]
+    assert output.table.column("TARGET_PRED").to_pylist() == [1.0, 2.0]
+    if return_embeddings:
+        assert isinstance(output.embedding, pa.Table)
+        assert output.embedding.column("EMBEDDING").to_pylist() == [[1.0] * 3] * 2
+    else:
+        assert output.embedding is None
+    convert.assert_called_once()
+    save.assert_called_once_with(output, folder=str(tmp_path))

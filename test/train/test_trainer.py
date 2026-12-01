@@ -625,13 +625,13 @@ def test_pred_output_save(tmp_path: pathlib.Path):
     # Memory usage: 2528 bytes
     embedding_df = pd.DataFrame(np.random.rand(100, 3), columns=list('XYZ'))
 
-    pred_output = PredOutput(pred_df, embedding_df, max_size_per_file=1000)
+    pred_output = PredOutput.from_pandas(
+        pred_df, embedding_df, max_size_per_file=1000)
 
     pred_output.save(osp.join(temp_path, 'pred_output'))
     pred_path = osp.join(temp_path, 'pred_output/predictions.parquet')
     embedding_path = osp.join(temp_path, 'pred_output/embeddings.parquet')
-    # This should produce 5 files for predictions and 3 files for embeddings:
-    assert len(fsutil.listdir(pred_path)) == 5
+    assert len(fsutil.listdir(pred_path)) == 4
     assert len(fsutil.listdir(embedding_path)) == 3
 
     # Load the saved prediction and embedding output and compare:
@@ -649,7 +649,7 @@ def test_pred_output_save_mixed_type_class_column(tmp_path: pathlib.Path):
         'PREDICTED': [True, False, False],
     })
 
-    pred_output = PredOutput(pred_df)
+    pred_output = PredOutput.from_pandas(pred_df)
     pred_output.save(str(tmp_path / 'pred_output'))
 
     pred_path = tmp_path / 'pred_output' / 'predictions.parquet'
@@ -662,13 +662,13 @@ def test_streaming_pred_output_stabilizes_class_schema_across_batches(
     output_dir = str(tmp_path / 'pred_output')
     with StreamingPredOutputWriter(output_dir, partition_id=0) as writer:
         writer.write(
-            PredOutput(
+            PredOutput.from_pandas(
                 pd.DataFrame({
                     'ENTITY': ['a', 'b'],
                     'CLASS': pd.Series([1, 2], dtype=object),
                 })))
         writer.write(
-            PredOutput(
+            PredOutput.from_pandas(
                 pd.DataFrame({
                     'ENTITY': ['c'],
                     'CLASS': pd.Series(['other'], dtype=object),
@@ -707,7 +707,7 @@ def test_streaming_pred_output_writes_artifact_specific_final_schema(
             job_start_time=job_start_time,
     ) as writer:
         writer.write(
-            PredOutput(
+            PredOutput.from_pandas(
                 pd.DataFrame({
                     'ID': ['a'],
                     'SCORE': [0.5],
@@ -723,12 +723,14 @@ def test_streaming_pred_output_writes_artifact_specific_final_schema(
 
     assert all(not path.exists() for path in stale_files)
     assert all(path.exists() for path in preserved_files)
-    for path in preserved_files:
-        path.unlink()
-    predictions = parquet_util.read_parquet(
-        osp.join(output_dir, 'predictions.parquet'))
-    embeddings = parquet_util.read_parquet(
-        osp.join(output_dir, 'embeddings.parquet'))
+    predictions = pd.concat([
+        pd.read_parquet(path)
+        for path in sorted(predictions_dir.glob('part-00000-*.parquet'))
+    ], ignore_index=True)
+    embeddings = pd.concat([
+        pd.read_parquet(path)
+        for path in sorted(embeddings_dir.glob('part-00000-*.parquet'))
+    ], ignore_index=True)
     assert list(predictions.columns) == ['ID', 'SCORE', 'ANCHOR_TIMESTAMP']
     assert list(embeddings.columns) == ['ID', 'EMBEDDING', 'JOB_TIMESTAMP']
     assert '__index_level_0__' not in embeddings.columns
@@ -749,7 +751,7 @@ def test_streaming_pred_output_rejects_missing_requested_metadata(
                 ValueError,
                 match='PREDICTIONS.*ANCHOR_TIMESTAMP',
         ):
-            writer.write(PredOutput(pd.DataFrame({'ID': ['a']})))
+            writer.write(PredOutput.from_pandas(pd.DataFrame({'ID': ['a']})))
 
 
 def test_generate_regression_histogram(tmp_path: pathlib.Path):

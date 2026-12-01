@@ -12,13 +12,12 @@ import os.path as osp
 import re
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from functools import wraps
-from typing import IO, Any, Literal, Optional, Sequence
+from typing import IO, Any, Literal
 
-import kumo_core.modeling.context as modeling_context
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -34,6 +33,7 @@ from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.sampler.base import NumNeighbors, SubgraphType
 from torch_geometric.typing import EdgeType, EdgeTypeStr
 
+import kumo_core.modeling.context as modeling_context
 from kumo_core.callbacks import (
     CudaOOMHandler,
     EarlyStopping,
@@ -2816,7 +2816,7 @@ class Trainer(PortableConfigMixin):
                     start_time = pd.Timestamp(job_start_time).tz_localize(None)
                     predictions_df['JOB_TIMESTAMP'] = start_time
 
-            return PredOutput(predictions_df, embeddings_df)
+            return PredOutput.from_pandas(predictions_df, embeddings_df)
 
         # Convert/decode predictions into a `pandas.DataFrame`:
 
@@ -2899,13 +2899,13 @@ class Trainer(PortableConfigMixin):
                 array_targets=allow_array_targets(),
             )
 
-        pred_output = PredOutput(df)
+        embedding = None
         if return_embeddings:
             embeddings = self.pl_model.get_embeddings()
             assert len(embeddings) == 1
             embedding = list(embeddings.values())[0].numpy()
             embedding = format_embeddings(embedding, main_df)
-            pred_output = PredOutput(df, embedding)
+        pred_output = PredOutput.from_pandas(df, embedding)
 
         logger.info(f'Save batch prediction scores to {self.log_dir}.')
         pred_output.save(folder=self.log_dir)
@@ -3018,7 +3018,7 @@ class Trainer(PortableConfigMixin):
     def compare_config(
         self,
         other: 'Trainer',
-        file: Optional[IO] = None,
+        file: IO | None = None,
     ) -> None:
         file = file if file is not None else sys.stdout
         print('Trainer configuration: ', file=file)
