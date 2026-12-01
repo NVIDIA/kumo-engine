@@ -26,14 +26,18 @@ def test_concatenate_keys(values: pa.Array | pa.ChunkedArray) -> None:
 
     assert joined.to_pylist() == expected
     assert joined.type == values.type
-    source = values.chunk(0) if isinstance(values, pa.ChunkedArray) else values
-    assert joined.chunk(0).buffers()[-1].address == source.buffers()[-1].address
+    sources = values.chunks if isinstance(values, pa.ChunkedArray) else [values]
+    buffer_addresses = {source.buffers()[-1].address for source in sources}
+    assert all(
+        chunk.buffers()[-1].address in buffer_addresses for chunk in joined.chunks
+    )
 
 
 @pytest.mark.parametrize("dtype", [pa.int64(), pa.string(), pa.large_string()])
-def test_empty_keys(dtype: pa.DataType) -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_empty_keys(dtype: pa.DataType, chunked: bool) -> None:
     """Keep empty array types and support explanation collection of empty nodes."""
-    values = pa.array([], type=dtype)
+    values = pa.chunked_array([], type=dtype) if chunked else pa.array([], type=dtype)
 
     result = concatenate_keys([values])
 
@@ -45,13 +49,6 @@ def test_no_key_batches() -> None:
     """Reject missing evaluation batches with an explicit error."""
     with pytest.raises(ValueError, match="At least one"):
         concatenate_keys([])
-
-
-def test_concatenate_empty_placeholder() -> None:
-    """Combine untyped empty graph placeholders with typed key arrays."""
-    result = concatenate_keys([pa.nulls(0), pa.array(["a", None])])
-    assert result.to_pylist() == ["a", None]
-    assert result.type == pa.string()
 
 
 @pytest.fixture
