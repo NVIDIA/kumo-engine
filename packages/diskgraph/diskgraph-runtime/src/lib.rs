@@ -5,14 +5,23 @@
 //! Python-independent index ownership and worker-sharded batch iteration.
 
 use diskgraph_core::sampling::{NegativeSamplingSpec, SamplingFlags, SamplingPlan};
-use diskgraph_engine::{engine::DiskGraphEngine, output::RuntimeBatch};
+use diskgraph_engine::{engine::DiskGraphEngine, output::SamplingBatch};
 use diskgraph_index::graph::TableReader;
 use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Arc};
 
+mod batch;
+pub use batch::{RuntimeBatch, RuntimeHistory};
+
 mod errors;
 pub use errors::{Result, RuntimeError};
+
+/// Native traversal plans and feature projections keyed by neighborhood name.
+pub type NeighborhoodPlans = std::collections::BTreeMap<
+    String,
+    (SamplingPlan, std::collections::HashMap<String, Vec<String>>),
+>;
 
 /// Task-owned, sparse-on-disk length metadata. Zero denotes an uncomputed row;
 /// history count is stored plus one, so an empty computed history is distinct.
@@ -1184,6 +1193,7 @@ pub struct RuntimeBatchIterator {
     stage_table_catalog_key: String,
     stage_table: Arc<TableReader>,
     plan: SamplingPlan,
+    history: Option<RuntimeHistory>,
     neighborhoods: Vec<(
         String,
         SamplingPlan,
@@ -1256,17 +1266,66 @@ pub struct RuntimeIndex {
     namespace: String,
 }
 impl RuntimeIndex {
-    /// Open the graph and training-table extension; propagate typed index errors.
+    /// Open the graph and a seed extension by index-local reference.
+    /// The shared reader rejects the parent itself and aliases of it. Inside
+    /// the parent, extensions must be train_tables/<id> or pred_tables/<id>;
+    /// External paths are reserved for managed internal callers.
     pub fn new(
         parent_root: String,
         tt_id: String,
         rnd_seed: Option<u64>,
         num_threads: Option<usize>,
     ) -> Result<Self> {
+        if std::path::Path::new(&tt_id).is_absolute() {
+            return Err(RuntimeError::config(
+                "absolute extension paths require the managed internal API",
+            ));
+        }
+        Self::new_impl(parent_root, tt_id, rnd_seed, num_threads)
+    }
+
+    #[doc(hidden)]
+    pub fn _new_with_extension_path(
+        parent_root: String,
+        extension_path: String,
+        rnd_seed: Option<u64>,
+        num_threads: Option<usize>,
+    ) -> Result<Self> {
+        if !std::path::Path::new(&extension_path).is_absolute() {
+            return Err(RuntimeError::config("extension path must be absolute"));
+        }
+        Self::new_impl(parent_root, extension_path, rnd_seed, num_threads)
+    }
+
+    fn new_impl(
+        parent_root: String,
+        tt_id: String,
+        rnd_seed: Option<u64>,
+        num_threads: Option<usize>,
+    ) -> Result<Self> {
         let parent_path = std::path::Path::new(&parent_root);
-        let reader = diskgraph_index::graph::GraphIndexReader::open_with_tt(parent_path, &tt_id)
-            .map_err(|e| RuntimeError::system(e.to_string()))?;
-        let namespace = tt_id.rsplit('/').next().unwrap_or(&tt_id).to_string();
+        let extension = std::path::Path::new(&tt_id);
+        let namespace = extension
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| RuntimeError::config("invalid extension path"))?
+            .to_string();
+        let reader = if extension.is_absolute() {
+            diskgraph_index::graph::GraphIndexReader::_open_with_extension_subdir(
+                parent_path,
+                &tt_id,
+                &namespace,
+            )
+        } else {
+            diskgraph_index::graph::GraphIndexReader::open_with_tt(parent_path, &tt_id)
+        }
+        .map_err(|e| {
+            if e.is::<diskgraph_index::graph::InvalidExtensionPath>() {
+                RuntimeError::config(e.to_string())
+            } else {
+                RuntimeError::system(e.to_string())
+            }
+        })?;
         let reader = Arc::new(reader);
         let engine = Arc::new(
             DiskGraphEngine::from_reader(reader.clone(), rnd_seed, num_threads)
@@ -1295,7 +1354,7 @@ impl RuntimeIndex {
     pub fn iter(
         &self,
         stage_table: String,
-        sampling_plan_json: String,
+        sampling_plan: SamplingPlan,
         num_workers: u64,
         worker_id: u64,
         shuffle: bool,
@@ -1325,7 +1384,7 @@ impl RuntimeIndex {
         // will actually consume`. Resolved ONCE in `build()` into a
         // `ResolvedProjection` shared by every batch this iterator yields.
         //
-        // A plain parameter rather than a key inside `sampling_plan_json`:
+        // A separate parameter rather than a field of `SamplingPlan`:
         // `SamplingPlan` describes the TRAVERSAL, is embedded in
         // `BatchSamplingRequest`, is deep-cloned per batch and is bincode-
         // serialized -- none of which should be true of a caller-intent hint
@@ -1355,7 +1414,7 @@ impl RuntimeIndex {
             Arc::clone(&self.engine),
             self.namespace.clone(),
             stage_table,
-            sampling_plan_json,
+            sampling_plan,
             num_workers,
             worker_id,
             shuffle,
@@ -1393,7 +1452,7 @@ impl RuntimeBatchIterator {
         engine: Arc<DiskGraphEngine>,
         namespace: String,
         stage_table: String,
-        sampling_plan_json: String,
+        sampling_plan: SamplingPlan,
         num_workers: u64,
         worker_id: u64,
         shuffle: bool,
@@ -1538,8 +1597,6 @@ impl RuntimeBatchIterator {
             weighted_seed_sampling_json,
             bucket_extension_root,
         })?;
-        let sampling_plan: SamplingPlan = serde_json::from_str(&sampling_plan_json)
-            .map_err(|e| RuntimeError::config(format!("Invalid plan JSON: {e}")))?;
         let pseudo_time = PseudoTimeSeed::for_stage(
             reader.as_ref(),
             &stage_table,
@@ -1598,6 +1655,7 @@ impl RuntimeBatchIterator {
             stage_table: Arc::clone(&stage_table_arc),
             feature_projection,
             plan: sampling_plan,
+            history: None,
             neighborhoods: Vec::new(),
             flags: SamplingFlags {
                 replace,
@@ -1675,7 +1733,7 @@ impl RuntimeBatchIterator {
         let specs: std::collections::BTreeMap<String, serde_json::Value> =
             serde_json::from_str(specs)
                 .map_err(|e| RuntimeError::config(format!("invalid neighborhoods: {e}")))?;
-        self.neighborhoods = specs
+        let specs = specs
             .into_iter()
             .map(|(name, value)| {
                 let plan = serde_json::from_value(value["plan"].clone()).map_err(|e| {
@@ -1683,17 +1741,59 @@ impl RuntimeBatchIterator {
                 })?;
                 let projections = serde_json::from_value(value["projections"].clone())
                     .map_err(|e| RuntimeError::config(format!("invalid projection {name}: {e}")))?;
-                Ok((
-                    name,
-                    plan,
-                    Arc::new(self.engine.resolve_projection(&projections)),
-                ))
+                Ok((name, (plan, projections)))
             })
             .collect::<Result<_>>()?;
+        self.with_neighborhood_plans(specs);
         Ok(())
     }
 
-    pub fn add_neighborhoods(&self, batch: &mut RuntimeBatch) -> Result<()> {
+    /// Resolve owned native plans once, sharing this iterator's selected rows.
+    pub fn with_neighborhood_plans(&mut self, specs: NeighborhoodPlans) {
+        self.neighborhoods = specs
+            .into_iter()
+            .map(|(name, (plan, projections))| {
+                (name, plan, Arc::new(self.engine.resolve_projection(&projections)))
+            })
+            .collect();
+    }
+
+    /// Prepare optional history once; every yielded batch includes its results.
+    ///
+    /// `context` shares the query reader and engine; `root_type` identifies the
+    /// batch seed entity. `plan` and `merges` contain temporal-query JSON.
+    ///
+    /// # Errors
+    /// Returns a configuration error for invalid plans or event merges.
+    pub fn with_history(
+        &mut self,
+        context: (
+            Arc<diskgraph_index::graph::GraphIndexReader>,
+            Arc<DiskGraphEngine>,
+        ),
+        root_type: &str,
+        plan: &str,
+        merges: &str,
+    ) -> Result<()> {
+        self.history = Some(RuntimeHistory::prepare(context, root_type, plan, merges)?);
+        Ok(())
+    }
+
+    /// Return the attached history context for projected length queries.
+    pub fn history(&self) -> Option<&RuntimeHistory> {
+        self.history.as_ref()
+    }
+
+    fn complete_batch(&self, sampled: SamplingBatch) -> Result<RuntimeBatch> {
+        let mut batch = RuntimeBatch::from(sampled);
+        self.add_neighborhoods(&mut batch)?;
+        if let Some(history) = &self.history {
+            history.execute(&mut batch)?;
+        }
+        Ok(batch)
+    }
+
+    fn add_neighborhoods(&self, batch: &mut RuntimeBatch) -> Result<()> {
         if self.neighborhoods.is_empty() {
             return Ok(());
         }
@@ -1707,16 +1807,16 @@ impl RuntimeBatchIterator {
                 .sample_runtime_neighborhood(
                     &self.stage_table_catalog_key,
                     root,
-                    &batch.task,
+                    &batch.sampling.task,
                     name,
                     plan,
                     &self.flags,
                     Arc::clone(projection),
                 )
                 .map_err(RuntimeError::from)?;
-            batch.graphs.extend(result.graphs);
+            batch.sampling.graphs.extend(result.graphs);
             for (table, values) in result.raw_features {
-                batch.raw_features.insert(format!("{name}/{table}"), values);
+                batch.sampling.raw_features.insert(format!("{name}/{table}"), values);
             }
         }
         Ok(())
@@ -1725,6 +1825,10 @@ impl RuntimeBatchIterator {
     /// Sample a planner-selected native anchor batch with this iterator's contract.
     /// Selection stays native; callers do not rebuild per-row requests.
     pub fn sample_stage_ids(&self, ids: &[u64]) -> Result<RuntimeBatch> {
+        self.complete_batch(self.sample_stage_output(ids)?)
+    }
+
+    fn sample_stage_output(&self, ids: &[u64]) -> Result<SamplingBatch> {
         self.engine.sample_runtime_batch(
             self.reader.as_ref(), &self.stage_table_catalog_key, ids,
             diskgraph_core::dataset::DatasetId::nil(), &self.plan, &self.flags,
@@ -1743,6 +1847,10 @@ impl RuntimeBatchIterator {
     /// Sample an explicit immutable batch without advancing the seed cursor.
     /// Invalid or empty requests fail before sampling begins.
     pub fn sample_request(&self, node_ids: &[u64]) -> Result<RuntimeBatch> {
+        self.complete_batch(self.sample_request_output(node_ids)?)
+    }
+
+    fn sample_request_output(&self, node_ids: &[u64]) -> Result<SamplingBatch> {
         if node_ids.is_empty() || node_ids.len() > self.seeds.batch_size {
             return Err(RuntimeError::config(
                 "request seed count must be in [1, batch_size]",
@@ -1800,7 +1908,15 @@ impl RuntimeBatchIterator {
             return Ok(runtime_batch);
         }
 
-        self.sample_stage_ids(node_ids)
+        self.sample_stage_output(node_ids)
+    }
+
+    /// Yield an unenriched sampling pool for native length planning.
+    /// History and additional neighborhoods are deferred until final delivery.
+    pub fn next_sampling_batch(&mut self) -> Result<Option<SamplingBatch>> {
+        self.next_seed_ids()?
+            .map(|ids| self.sample_request_output(&ids))
+            .transpose()
     }
 
     /// Yield one complete batch using the same stateless operation as remote callers.

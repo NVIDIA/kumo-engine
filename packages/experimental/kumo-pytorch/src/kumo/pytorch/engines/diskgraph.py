@@ -16,11 +16,20 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 import torch
+from diskgraph import RuntimeHistory, SamplingPlan
+from kumo._managed_paths import _ManagedIndexPaths
 
+from kumo.pytorch._storage import (
+    ColumnCache,
+    TaskDirectory,
+    managed_paths,
+    managed_root,
+    verify_managed_roots,
+)
 from kumo.pytorch.anchors import AnchorTable
 from kumo.pytorch.column_stats import (
     ColumnStats,
@@ -31,7 +40,7 @@ from kumo.pytorch.column_stats import (
     read_column_stats,
     token_lengths_file,
 )
-from kumo.pytorch.contract.batch import EntitySource, EventSource, Input
+from kumo.pytorch.contract.batch import EntitySource, EventSource, Fields, Input, Tokens
 from kumo.pytorch.contract.dtypes import (
     DType,
     _arrow_scalar_value,
@@ -52,6 +61,7 @@ from kumo.pytorch.contract.sample import (
     Field,
     GroupBy,
     MapValues,
+    NeighborhoodSpec,
     Rows,
     RowTarget,
     SampleRequest,
@@ -79,6 +89,7 @@ from kumo.pytorch.encoding import TEXT_SPECIAL_TOKENS, TEXT_UNKNOWN
 from kumo.pytorch.engine import AnchorTask, GraphRoot, SampleSource, register_engine
 from kumo.pytorch.engines.parquet_anchors import ParquetAnchors, check_parquet_anchors
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED, Unsupported
+from kumo.pytorch.index_binding import IndexBinding, open_index
 from kumo.pytorch.materialization import _DiskGraphIndex, ensure_diskgraph_index
 from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue
 
@@ -88,6 +99,42 @@ __all__ = ["DiskGraphEngine"]
 def _refusal(code: str, path: str, message: str) -> ValidationIssue:
     entry = DISKGRAPH_UNSUPPORTED[code]
     return ValidationIssue(path, message, entry.next_step, code)
+
+
+def _token_budget_aliases(contract: DataLoaderSpec) -> list[ValidationIssue]:
+    policy = contract.batch.batching
+    if policy.max_tokens is None and not policy.bucket_by_length:
+        return []
+    spec = contract.batch.inputs.get(policy.length_input)
+    if (
+        spec is None
+        or not isinstance(spec.source, EventSource)
+        or spec.source.collection != "history"
+        or not isinstance(spec.representation, Fields)
+        or not isinstance(spec.representation.row, Tokens)
+    ):
+        return []
+    issues = []
+    for name in spec.source.events:
+        event = contract.sample.events.get(name)
+        if event is None:
+            continue  # General contract validation reports unknown components.
+        seen = {}
+        for use in spec.representation.fields:
+            field = use.field.removeprefix(f"events/{name}/")
+            value = event.fields.get(field)
+            if isinstance(value, Field) and not value.path:
+                first = seen.setdefault(value.column, field)
+                if first != field:
+                    issues.append(
+                        _refusal(
+                            "DG-TOKEN-LENGTH-ALIAS",
+                            f"batch.inputs.{policy.length_input}",
+                            f"Event {name!r} fields {first!r} and {field!r} alias column "
+                            f"{value.column!r}, which token length planning counts only once",
+                        )
+                    )
+    return issues
 
 
 def _sample_refusals(spec: SampleSpec, path: str = "sample") -> list[ValidationIssue]:
@@ -186,10 +233,11 @@ class DiskGraphEngine:
     the full index in RAM.
 
     The base index is built from local Parquet files and is independent of
-    anchors, fitted encoders and output layout, so several contracts can reuse
-    it. Its manifest binds the schema, physical file metadata (not a content
-    snapshot) and resolved types; every file's declared columns and physical
-    types are checked before ingestion. Native ingestion rules apply: rows with
+    anchors, fitted encoders and output layout. Several contracts can reuse it
+    through the same engine instance or a snapshot binding. Its manifest binds
+    the schema, physical file metadata (not a content snapshot) and resolved
+    types; every file's declared columns and physical types are checked before
+    ingestion. Native ingestion rules apply: rows with
     NULL clocks and other rejected rows are dropped and counted.
 
     Supported: direct entity fields, historical event fields, typed scalar
@@ -199,7 +247,20 @@ class DiskGraphEngine:
     `DiskGraphEngine.unsupported`; each entry is refused with its code and a next
     step, before any data is read.
 
-    :param index: directory of the base index.
+    Configure storage once with ``kumo.settings.configure(scratch_dir=...)``.
+    Each engine keeps the root configured at its construction. Kumo allocates
+    build IDs and paths internally. Reuse this engine with its dataset, or
+    consume a completed snapshot with ``from_snapshot(snapshot)``.
+    Fresh dataset engines ingest independently, even for identical data. Base
+    indexes and derived caches persist after task cleanup; no automatic garbage
+    collection removes unused builds.
+
+    Kumo populates ``index`` with the resolved ``Path`` of the base; for a fresh
+    dataset engine, that directory may not exist until ``prepare()`` builds it.
+    ``index_build_id`` is the physical build identity as a ``str``, allocated
+    internally for a dataset engine or read from its snapshot. These attributes
+    describe the engine's storage; they are not constructor selectors.
+
     :param num_threads: native sampling threads.
     :param random_seed: native uniform-neighbor sampling seed; defaults to zero.
         ``None`` uses fresh randomness. A fixed seed repeats selections for the
@@ -207,9 +268,6 @@ class DiskGraphEngine:
         seed used by ``Task.batches`` for anchor shuffling. Rebuilding an index
         can change selections because native sampling uses physical node IDs.
     :param num_shards: index shards.
-    :param ingest: ``"if_missing"`` builds the index when absent; ``"never"``
-        requires an existing one. A mismatching manifest is an error, never
-        permission to reuse.
     :param encoder_cutoffs: ``encoder_cutoff`` values whose column statistics an ingest computes.
     """
 
@@ -220,18 +278,35 @@ class DiskGraphEngine:
     def __init__(
         self,
         *,
-        index: str | Path,
         num_threads: int | None = None,
         random_seed: int | None = 0,
         num_shards: int = 1,
-        ingest: Literal["if_missing", "never"] = "if_missing",
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
     ):
-        if ingest not in {"if_missing", "never"}:
-            raise ValueError("ingest must be 'if_missing' or 'never'")
+        self._initialize(
+            managed_paths(),
+            num_threads=num_threads,
+            random_seed=random_seed,
+            num_shards=num_shards,
+            encoder_cutoffs=encoder_cutoffs,
+        )
+
+    def _initialize(
+        self,
+        paths: _ManagedIndexPaths,
+        *,
+        num_threads: int | None = None,
+        random_seed: int | None = 0,
+        num_shards: int = 1,
+        encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        binding: IndexBinding | None = None,
+    ) -> None:
         if isinstance(encoder_cutoffs, str):
             raise TypeError("encoder_cutoffs is a list of cutoffs; wrap a single one in a list")
-        self.index = Path(index)
+        self._paths = paths
+        self.index = paths.index_dir if binding is None else Path(binding.artifact.path)
+        self.index_build_id = paths.index_build_id
+        self._binding = binding
         self.num_threads = num_threads
         if random_seed is not None and (
             type(random_seed) is not int or not 0 <= random_seed < 2**64
@@ -239,14 +314,71 @@ class DiskGraphEngine:
             raise ValueError("random_seed must be None or an unsigned 64-bit integer")
         self.random_seed = random_seed
         self.num_shards = num_shards
-        self.ingest = ingest
         self.encoder_cutoffs = tuple(
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
 
+    @classmethod
+    def from_snapshot(
+        cls, snapshot: Any, *, num_threads: int | None = None, random_seed: int | None = 0
+    ) -> DiskGraphEngine:
+        """Attach to an existing same-root Kumo snapshot by physical build identity.
+
+        The original base stays in place. Tasks and caches use sibling managed paths
+        under kumo.settings.scratch_dir(); no public work/output directories are needed.
+        Cross-root imports and snapshots without a build ID are refused.
+        ``random_seed`` controls native uniform-neighbor sampling, as on the
+        dataset constructor: zero by default, or ``None`` for fresh randomness.
+        """
+        base = Path(snapshot.index_path).resolve()
+        root = managed_root()
+        if not base.is_relative_to(root):
+            raise ValueError(
+                "snapshot must belong to the configured Kumo root; cross-root import is unsupported"
+            )
+        binding = open_index(base, snapshot_id=snapshot.id)
+        result = cls.__new__(cls)
+        result._initialize(
+            managed_paths(binding.identity, root=root),
+            num_threads=num_threads,
+            random_seed=random_seed,
+            binding=binding,
+        )
+        verify_managed_roots(result._paths, base)
+        return result
+
+    @property
+    def schema(self) -> DataSchema:
+        """Resolved stored schema for a from_snapshot engine."""
+        if self._binding is None:
+            raise AttributeError("schema is available on from_snapshot engines")
+        return self._binding.schema
+
+    def _resolve_index_schema(self, schema: DataSchema) -> DataSchema:
+        if self._binding is None:
+            raise ValueError("dataset is required unless the engine binds an existing index")
+        return self._binding.resolve(schema)[0]
+
+    def _check_binding(self, dataset: Dataset | None, schema: DataSchema):
+        if self._binding is not None and dataset is not None:
+            return (
+                ValidationIssue(
+                    "dataset",
+                    "an existing-index engine does not accept Dataset",
+                    "omit dataset; the index supplies the table binding",
+                ),
+            )
+        if dataset is None:
+            try:
+                self._resolve_index_schema(schema)
+            except ValueError as error:
+                return (ValidationIssue("schema", str(error)),)
+        return ()
+
     def check_contract(self, contract: DataLoaderSpec) -> tuple[ValidationIssue, ...]:
         """Refuse the entries of `unsupported` the contract uses, before any data is read."""
         issues = _sample_refusals(contract.sample)
+        issues.extend(_token_budget_aliases(contract))
         tables = {table.name: table for table in contract.schema.tables}
         relations = {relation.name: relation for relation in contract.schema.relations}
         for index, relation in enumerate(contract.schema.relations):
@@ -389,11 +521,27 @@ class DiskGraphEngine:
 
     def open(
         self,
-        dataset: Dataset,
+        dataset: Dataset | None,
         schema: DataSchema,
         *,
         column_stats: Sequence[StatRequest] = (),
     ) -> SampleSource:
+        verify_managed_roots(self._paths, self.index)
+        if self._binding is not None:
+            if dataset is not None:
+                raise ValueError("an existing-index engine does not accept Dataset")
+            self._binding.validate_files()
+            schema, artifact = self._binding.resolve(schema)
+            return DiskGraphSource(
+                artifact,
+                schema,
+                num_threads=self.num_threads,
+                paths=self._paths,
+                identity=self._binding.identity,
+                random_seed=self.random_seed,
+            )
+        if dataset is None:
+            raise ValueError("dataset is required for source ingestion")
         ingests = bool(column_stats and self.encoder_cutoffs) and not self.index.exists()
         artifact = ensure_diskgraph_index(
             schema,
@@ -401,13 +549,15 @@ class DiskGraphEngine:
             self.index,
             num_shards=self.num_shards,
             num_threads=self.num_threads,
-            if_missing=self.ingest == "if_missing",
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
+            index_build_id=self.index_build_id,
         )
         return DiskGraphSource(
             artifact,
             schema,
             num_threads=self.num_threads,
+            paths=self._paths,
+            identity=self.index_build_id,
             random_seed=self.random_seed,
         )
 
@@ -426,6 +576,8 @@ class DiskGraphSource:
         schema: DataSchema,
         *,
         num_threads: int | None,
+        paths: _ManagedIndexPaths,
+        identity: str | None = None,
         random_seed: int | None = 0,
     ) -> None:
         try:
@@ -442,6 +594,10 @@ class DiskGraphSource:
 
         self.schema = schema
         self._index_path = artifact.path
+        self.artifact_identity = identity
+        self._paths = paths
+        self._column_cache = ColumnCache(artifact.path, paths.cache_dir)
+        self._cache_root = self._column_cache.root
         metadata = json.loads(Path(artifact.path, "index_metadata.json").read_text())
         self._clock = metadata.get("timestamp_unit", "seconds")
         self._num_threads = num_threads
@@ -464,6 +620,10 @@ class DiskGraphSource:
         self._last_temporal_profile: Mapping[str, Any] | None = None
         self._last_length_profile: Mapping[str, Any] | None = None
         self._last_graph_profile: Mapping[str, Any] | None = None
+
+    def new_task_directory(self, task_id: str | None = None):
+        verify_managed_roots(self._paths, self._index_path)
+        return TaskDirectory(self._paths, task_id)
 
     @property
     def _sampler(self):
@@ -650,7 +810,12 @@ class DiskGraphSource:
 
     def materialize_scalar_batches(self, sample, anchors, batch_size):
         """Scan native TT batches and evaluate scalar arrays without SampleRequests."""
-        from kumo.pytorch.engines.parquet_anchors import _files, _physical
+        from kumo.pytorch.engines.parquet_anchors import (
+            _anchor_key_array,
+            _entity_ids,
+            _files,
+            _physical,
+        )
 
         physical = _physical(anchors)
         compiled = _TemporalPlanCompiler(self).compile(sample)
@@ -658,20 +823,17 @@ class DiskGraphSource:
             sample.entity.table, json.dumps(self._aggregate_plan(sample, compiled.plan))
         )
         entity = self._tables[sample.entity.table]
+        key_dtype = entity.columns[entity.primary_key]
         for path in _files(anchors.source.path):
             for batch in self._diskgraph.read_custom_tt_parquet_batches(
                 path, columns=sorted(set(physical.values())), batch_size=batch_size
             ):
                 started = time.perf_counter_ns()
                 columns = {name: batch.column(column) for name, column in physical.items()}
-                key_dtype = entity.columns[entity.primary_key]
-                keys = self._pa.array(
-                    [
-                        key_dtype.normalize(v, path="anchors.entity_id")
-                        for v in columns[anchors.entity_id].to_pylist()
-                    ],
-                    type=key_dtype.to_arrow(),
+                columns[anchors.entity_id] = _entity_ids(
+                    columns[anchors.entity_id], key_dtype, path
                 )
+                keys = _anchor_key_array(columns[anchors.entity_id], key_dtype)
                 roots = self._sampler.lookup_node_ids(sample.entity.table, keys)
                 if any(root is None for root in roots):
                     raise ValueError("anchor table contains an unknown graph entity")
@@ -1126,7 +1288,14 @@ class DiskGraphSource:
             if cutoff is None
             else self._diskgraph.convert_ticks(cutoff, "nanoseconds", self._clock, rounding="floor")
         )
-        return read_column_stats(self._index_path, requests, ticks, self._clock, self._num_threads)
+        return read_column_stats(
+            self._index_path,
+            requests,
+            ticks,
+            self._clock,
+            self._num_threads,
+            cache_root=self._cache_root,
+        )
 
     def column_text(self, encoder: TableColumnEncoder, cutoff: int | None) -> tuple[str, str]:
         ticks = (
@@ -1135,7 +1304,7 @@ class DiskGraphSource:
             else self._diskgraph.convert_ticks(cutoff, "nanoseconds", self._clock, rounding="floor")
         )
         name = encoder.tokenizer_file(ticks, self._clock)
-        path = Path(self._index_path, "col_stats", name)
+        path = self._column_cache.resolve(name)
         if path.is_file():
             try:
                 document = json.loads(path.read_text())
@@ -1184,17 +1353,19 @@ class DiskGraphSource:
             else self._diskgraph.convert_ticks(cutoff, "nanoseconds", self._clock, rounding="floor")
         )
         name = token_lengths_file(table, columns, required, ticks, self._clock)
-        path = Path(self._index_path, "col_stats", name)
+        path = self._column_cache.resolve(name)
         if not path.is_file():
             path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
             self._diskgraph.token_lengths(
                 self._index_path,
                 table,
                 list(columns),
-                str(path),
+                str(temporary),
                 required=list(required),
                 num_threads=self._num_threads,
             )
+            temporary.replace(path)
         return name
 
     def fit_graph_fields(
@@ -1269,17 +1440,17 @@ class DiskGraphSource:
 
     def sample_graph_batch(self, sample, spec, state, runtime):
         """Consume already sampled topology/features without rebuilding requests."""
-        if spec.source in runtime["graphs"]:
-            graph = runtime["graphs"][spec.source]
-            selected = {
-                **runtime,
-                "graphs": {"main": graph},
-                "raw_features": {
-                    table: runtime["raw_features"][f"{spec.source}/{table}"]
-                    for table in graph["node_ids"]
-                    if f"{spec.source}/{table}" in runtime["raw_features"]
+        if spec.source in runtime.graphs:
+            graph = runtime.graphs[spec.source]
+            selected = dataclass_replace(
+                runtime,
+                graphs={"main": graph},
+                raw_features={
+                    table: runtime.raw_features[f"{spec.source}/{table}"]
+                    for table in graph.node_ids
+                    if f"{spec.source}/{table}" in runtime.raw_features
                 },
-            }
+            )
         else:
             selected = runtime
         if spec.topology == "sampled":
@@ -1341,7 +1512,7 @@ class DiskGraphSource:
         from kumo.pytorch.contract.batch import ColumnarEdges, ColumnarGraph, ColumnarNodes
 
         pa = self._pa
-        graph = runtime["graphs"]["main"]
+        graph = runtime.graphs["main"]
         neighborhood = sample.neighborhoods[spec.source]
         _, physical_relations = self._sampling_plan(neighborhood)
         relations = {
@@ -1353,8 +1524,8 @@ class DiskGraphSource:
             tables.update((relation.left_table, relation.right_table))
         nodes = {}
         for table in sorted(tables):
-            ids = graph["node_ids"].get(table, pa.array([], type=pa.uint64()))
-            owners = graph["batch_dict"].get(table, pa.array([], type=pa.uint64()))
+            ids = graph.node_ids.get(table, pa.array([], type=pa.uint64()))
+            owners = graph.batch_dict.get(table, pa.array([], type=pa.uint64()))
             fields = spec.node_fields.get(table)
             names = () if fields is None else tuple(use.field for use in fields.fields)
             definition = self._tables[table]
@@ -1363,13 +1534,13 @@ class DiskGraphSource:
                     (*(() if definition.primary_key is None else (definition.primary_key,)), *names)
                 )
             )
-            raw = runtime["raw_features"].get(table)
+            raw = runtime.raw_features.get(table)
             if len(owners) != len(ids):
                 raise RuntimeError(f"native columnar node/owner alignment mismatch: {table}")
             if len(ids) and requested:
                 if raw is None:
                     raise RuntimeError(f"missing native columnar features for {table!r}")
-                data = pa.Table.from_batches(raw["record_batches"])
+                data = pa.Table.from_batches(raw.record_batches)
                 if len(data) != len(ids) or len(owners) != len(ids):
                     raise RuntimeError(f"native columnar node/feature alignment mismatch: {table}")
                 columns = {
@@ -1391,21 +1562,19 @@ class DiskGraphSource:
                 raise ValueError("sampled graph topology preserves edge occurrences")
 
             counts = {
-                entry["edge_type"]["rel"]: tuple(entry["counts"].to_pylist())
-                for entry in graph["num_sampled_edges_dict"]
-                if entry["edge_type"]["rel"] in physical_relations
+                entry.edge_type.rel: tuple(entry.counts.to_pylist())
+                for entry in graph.num_sampled_edges_dict
+                if entry.edge_type.rel in physical_relations
             }
             edge_types = {
-                entry["edge_type"]["rel"]: entry["edge_type"]
-                for entry in (*graph["edge_index_dict"], *graph["num_sampled_edges_dict"])
-                if entry["edge_type"]["rel"] in physical_relations
+                entry.edge_type.rel: entry.edge_type
+                for entry in (*graph.edge_index_dict, *graph.num_sampled_edges_dict)
+                if entry.edge_type.rel in physical_relations
             }
             buffers = {
-                entry["edge_type"]["rel"]: pa.table(
-                    {"source": entry["src"], "destination": entry["dst"]}
-                )
-                for entry in graph["edge_index_dict"]
-                if entry["edge_type"]["rel"] in physical_relations
+                entry.edge_type.rel: pa.table({"source": entry.src, "destination": entry.dst})
+                for entry in graph.edge_index_dict
+                if entry.edge_type.rel in physical_relations
             }
             edges = {}
             for physical, kind in edge_types.items():
@@ -1419,8 +1588,8 @@ class DiskGraphSource:
                         }
                     )
                 edges[physical] = ColumnarEdges(
-                    kind["src"],
-                    kind["dst"],
+                    kind.src,
+                    kind.dst,
                     index,
                     logical,
                     "forward"
@@ -1432,20 +1601,20 @@ class DiskGraphSource:
                 nodes,
                 edges,
                 {
-                    table: tuple(graph["num_sampled_nodes_dict"][table].to_pylist())
-                    if table in graph["num_sampled_nodes_dict"]
+                    table: tuple(graph.num_sampled_nodes_dict[table].to_pylist())
+                    if table in graph.num_sampled_nodes_dict
                     else (0,)
                     for table in nodes
                 },
                 counts,
             )
         parts = defaultdict(list)
-        for edge in graph["edge_index_dict"]:
-            physical = edge["edge_type"]["rel"]
+        for edge in graph.edge_index_dict:
+            physical = edge.edge_type.rel
             if physical not in physical_relations:
                 continue
             name = physical_relations[physical]
-            left, right = edge["src"], edge["dst"]
+            left, right = edge.src, edge.dst
             if physical != self._relation_mapping[name]["forward"]:
                 left, right = right, left
             parts[name].append(pa.record_batch([left, right], names=["source", "destination"]))
@@ -1479,7 +1648,7 @@ class DiskGraphSource:
         """Adapt iterator buffers; history work has finished before Python resumes."""
         if self._sampler is None:
             raise RuntimeError("DiskGraph source is closed")
-        roots = runtime["task"]["seed_node_ids"].to_pylist()
+        roots = runtime.task.seed_node_ids.to_pylist()
         direct = self._direct_entity_arrays(spec, roots)
         if compiled is None:
             return dataclass_replace(
@@ -1490,7 +1659,7 @@ class DiskGraphSource:
             (),
             anchors.evaluation_times,
             compiled,
-            runtime["history"],
+            runtime.history,
             direct,
             anchor_values=anchors,
         )
@@ -1498,21 +1667,21 @@ class DiskGraphSource:
 
     def _runtime_graph_events(self, sample, source, runtime):
         neighborhood = sample.neighborhoods[source]
-        graph = runtime["graphs"].get(source, runtime["graphs"]["main"])
+        graph = runtime.graphs.get(source, runtime.graphs["main"])
         events = []
-        for table, ids in graph["node_ids"].items():
+        for table, ids in graph.node_ids.items():
             if table in self._node_types:
                 events.append(
                     {
                         "type": "node",
                         "type_id": self._node_types.index(table),
                         "batch": self._pa.record_batch(
-                            [graph["batch_dict"][table], ids], names=["id_a", "id_b"]
+                            [graph.batch_dict[table], ids], names=["id_a", "id_b"]
                         ),
                     }
                 )
-        for edge in graph["edge_index_dict"]:
-            relation = edge["edge_type"]["rel"]
+        for edge in graph.edge_index_dict:
+            relation = edge.edge_type.rel
             events.append(
                 {
                     "type": "edge",
@@ -1521,9 +1690,7 @@ class DiskGraphSource:
                         for i, value in enumerate(self._relations_by_id)
                         if value["name"] == relation
                     ),
-                    "batch": self._pa.record_batch(
-                        [edge["src"], edge["dst"]], names=["id_a", "id_b"]
-                    ),
+                    "batch": self._pa.record_batch([edge.src, edge.dst], names=["id_a", "id_b"]),
                 }
             )
         _, physical_relations = self._sampling_plan(neighborhood)
@@ -1541,8 +1708,8 @@ class DiskGraphSource:
         runtime = getattr(self, "_runtime_batch", None)
         if (
             runtime is not None
-            and (source in runtime["graphs"] or runtime["_anchor_neighborhood"] == source)
-            and runtime["_anchor_roots"]
+            and (source in runtime.graphs or runtime.metadata["_anchor_neighborhood"] == source)
+            and runtime.metadata["_anchor_roots"]
             == tuple((root.sample_id, root.entity_id, root.cutoff) for root in roots)
         ):
             return self._runtime_graph_events(sample, source, runtime)
@@ -1552,7 +1719,7 @@ class DiskGraphSource:
         events = list(
             self._sampler.sample(
                 {sample.entity.table: root_ids},
-                json.dumps(plan),
+                plan,
                 fused=False,
                 seed_timestamps={sample.entity.table: [root.cutoff for root in roots]},
                 swap_edge_direction=False,
@@ -1613,7 +1780,7 @@ class DiskGraphSource:
         requests: Sequence[SampleRequest | GraphRoot],
     ) -> list[int]:
         runtime = getattr(self, "_runtime_batch", None)
-        if runtime is not None and runtime["_anchor_roots"] == tuple(
+        if runtime is not None and runtime.metadata["_anchor_roots"] == tuple(
             (
                 request.sample_id,
                 request.entity_id,
@@ -1623,7 +1790,7 @@ class DiskGraphSource:
             )
             for request in requests
         ):
-            return runtime["task"]["seed_node_ids"].to_pylist()
+            return runtime.task.seed_node_ids.to_pylist()
         definition = next(item for item in self.schema.tables if item.name == table)
         dtype = definition.columns[definition.primary_key]
         root_ids = self._sampler.lookup_node_ids(
@@ -1777,22 +1944,28 @@ class DiskGraphSource:
         requests: Sequence[SampleRequest],
         cutoffs: Sequence[int],
         compiled: _CompiledTemporalPlan,
-        result: Mapping[str, Any],
+        result: RuntimeHistory | Mapping[str, Any],
         direct_values: Mapping[str, Any],
         *,
         anchor_values: ModelSourceBatch | None = None,
     ) -> ModelSourceBatch:
-        sequences = {item["name"]: item for item in result["sequences"]}
-        aggregates = {item["name"]: item["values"] for item in result["aggregates"]}
+        if isinstance(result, RuntimeHistory):
+            sequences = {
+                item.name: (item.batch, item.offsets, item.timestamps) for item in result.sequences
+            }
+            aggregates = {item.name: item.values for item in result.aggregates}
+        else:
+            sequences = {
+                item["name"]: (item["batch"], item["offsets"], item["timestamps"])
+                for item in result["sequences"]
+            }
+            aggregates = {item["name"]: item["values"] for item in result["aggregates"]}
         events: dict[str, ModelSequence] = {}
         ordered_events: dict[tuple[str, str], ModelSequence] = {}
         row_targets: dict[str, ModelRowTarget] = {}
 
         for native_name, output in compiled.sequences.items():
-            sequence = sequences[native_name]
-            batch = sequence["batch"]
-            offsets = sequence["offsets"]
-            timestamps = sequence["timestamps"]
+            batch, offsets, timestamps = sequences[native_name]
             table = destination_table(self.schema, spec.entity.table, output.spec.rows.path)
             fields = {}
             for name in _value_evaluation_order(output.spec.fields):
@@ -1886,9 +2059,9 @@ class DiskGraphSource:
                 type=self._pa.int64(),
             )
             event_cutoffs = self._pc.take(self._pa.array(cutoffs), owners)
-            elapsed = self._pc.subtract(event_cutoffs, timestamps)
+            elapsed = self._pc.subtract_checked(event_cutoffs, timestamps)
             return self._pc.divide(
-                self._pc.cast(elapsed, self._pa.float64()),
+                arrow_float64(elapsed),
                 self._pa.scalar(
                     field.seconds_per_unit * 1000000000 / self._tick_nanos, type=self._pa.float64()
                 ),
@@ -2125,13 +2298,17 @@ class DiskGraphSource:
             raise RuntimeError(f"DiskGraph result has no projected column {name!r}")
         return columns[name]
 
-    def _sampling_plan(self, neighborhood: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    def _sampling_plan(
+        self,
+        neighborhood: NeighborhoodSpec,
+    ) -> tuple[SamplingPlan, dict[str, str]]:
         layers = []
         physical_relations = {}
         for layer in neighborhood.layers:
             fanouts = {}
             for traversal in layer.samples:
-                if traversal.strategy is None:
+                strategy = traversal.strategy
+                if strategy is None:
                     raise ValueError("resolve GraphSample.strategy before compiling the plan")
                 relation = self._relations[traversal.relation]
                 target_table = (
@@ -2161,13 +2338,13 @@ class DiskGraphSource:
                         f"{traversal.relation!r} resolve to the same physical relation {physical!r}"
                     )
                 physical_relations[physical] = traversal.relation
-                fanouts[physical] = {
-                    "fanout": traversal.fanout,
-                    "mode": "temporal_most_recent" if traversal.strategy == "recent" else "uniform",
-                    "absent_key_policy": "reject_plan",
-                }
-            layers.append({"fanouts": fanouts, "default_fanout": None})
-        return {"layers": layers}, physical_relations
+                fanouts[physical] = self._diskgraph.FanoutSpec(
+                    traversal.fanout,
+                    "temporal_most_recent" if strategy == "recent" else "uniform",
+                    "reject_plan",
+                )
+            layers.append(self._diskgraph.LayerSpec(fanouts=fanouts))
+        return self._diskgraph.SamplingPlan(layers), physical_relations
 
     def _graph_output(
         self,
@@ -2324,10 +2501,10 @@ class DiskGraphSource:
         names: Sequence[str],
     ) -> dict[str, Any]:
         runtime = getattr(self, "_runtime_batch", None)
-        if runtime is not None and table in runtime["raw_features"]:
-            ids = runtime["graphs"]["main"]["node_ids"].get(table)
+        if runtime is not None and table in runtime.raw_features:
+            ids = runtime.graphs["main"].node_ids.get(table)
             if ids is not None and np.array_equal(ids.to_numpy(), np.asarray(node_ids)):
-                data = self._pa.Table.from_batches(runtime["raw_features"][table]["record_batches"])
+                data = self._pa.Table.from_batches(runtime.raw_features[table].record_batches)
                 if all(name in data.column_names for name in names):
                     return {
                         name: self._decode_decimal_array(table, name, data[name].combine_chunks())

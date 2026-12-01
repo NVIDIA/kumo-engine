@@ -4,13 +4,14 @@
 
 """Task-owned seeds served by the same native iterator as Engine GNN tasks.
 
-Only anchor rows are ingested. Task extensions live under the base index;
-cleanup removes task data, never base graph files.
+Only anchor rows are ingested. Managed task extensions live under the Kumo
+root; cleanup removes task data, never base graph files.
 Python keeps bindings and stage counts, not a second full anchor column store.
 """
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import json
 import tempfile
@@ -21,10 +22,20 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
+from diskgraph import RuntimeLengthCache, SamplingPlan
+
+from kumo.pytorch._storage import verify_task_manifest
 from kumo.pytorch.anchors import ALL_ANCHORS, AllAnchors, AnchorTable
 from kumo.pytorch.contract.dtypes import _arrow_scalar_value, _arrow_values
 from kumo.pytorch.contract.sample import SampleRequest, TargetValue, sample_value_types
-from kumo.pytorch.engines.parquet_anchors import _files, _physical, check_parquet_anchors
+from kumo.pytorch.engines.parquet_anchors import (
+    _anchor_key_array,
+    _entity_id_type,
+    _entity_ids,
+    _files,
+    _physical,
+    check_parquet_anchors,
+)
 from kumo.pytorch.materialization import _diskgraph_dtype
 
 
@@ -74,18 +85,16 @@ class NativeAnchors:
         self._source, self._sample, self._table = source, sample, table
         self._feature_types = sample_value_types(source.schema, sample)
         self._pa, self._pc = pa, pc
-        parent = Path(source._index_path)
-        (parent / "tasks").mkdir(exist_ok=True)
-        (parent / "train_tables").mkdir(exist_ok=True)
-        self._temporary = directory or tempfile.TemporaryDirectory(
-            prefix="task-", dir=parent / "tasks"
+        self._temporary = directory or source.new_task_directory()
+        # Native ingest clears its output directory before reading inputs.
+        # Keep scratch beside that output, within the same task build root.
+        self._scratch = tempfile.TemporaryDirectory(
+            prefix=f"scratch-{self._temporary.task_id}-",
+            dir=Path(self._temporary.name).parent,
         )
-        self._extension = tempfile.TemporaryDirectory(
-            prefix=Path(self._temporary.name).name + "-", dir=parent / "train_tables"
-        )
-        self.path = Path(self._temporary.name)
+        self.path = Path(self._scratch.name)
         self._closed = False
-        self._length_caches = {}
+        self._length_caches: dict[tuple[str, str], RuntimeLengthCache] = {}
         self._last_length_planning_stats = (0, 0)
         try:
             self._materialize(pq)
@@ -99,7 +108,13 @@ class NativeAnchors:
         physical = _physical(table)
         files = _files(table.source.path)
         schema = pq.read_schema(files[0])
+        projected = sorted(set(physical.values()))
+        snapshot = hashlib.sha256(pa.schema([schema.field(name) for name in projected]).serialize())
         self._types = {name: schema.field(column).type for name, column in physical.items()}
+        entity = self._source._tables[self._sample.entity.table]
+        key = entity.columns[entity.primary_key]
+        # Roles sharing the entity id column (metadata, sample ID) see the converted ids too.
+        self._types[table.entity_id] = _entity_id_type(self._types[table.entity_id], key)
         self._aliases = {name: f"anchor_col_{i}" for i, name in enumerate(table.columns)}
         # RowPack has no struct/map/list scalar. Carry those metadata values in
         # standard one-row Arrow IPC, not a second Python-owned table or pickle.
@@ -114,22 +129,19 @@ class NativeAnchors:
         writers = {}
         position = 0
         view = Path(self._source._index_path)
-        extension = Path(self._extension.name)
+        extension = Path(self._temporary.name)
         try:
             for file in files:
-                for batch in pq.ParquetFile(file).iter_batches(
-                    columns=sorted(set(physical.values())), batch_size=32768
-                ):
+                for batch in pq.ParquetFile(file).iter_batches(columns=projected, batch_size=32768):
+                    # A record-batch message alone omits dictionary values.
+                    sink = pa.BufferOutputStream()
+                    with pa.ipc.new_stream(sink, batch.schema.remove_metadata()) as writer:
+                        writer.write_batch(batch)
+                    snapshot.update(sink.getvalue())
                     columns = {name: batch.column(column) for name, column in physical.items()}
-                    entity = self._source._tables[self._sample.entity.table]
-                    dtype = entity.columns[entity.primary_key]
-                    entities = pa.array(
-                        [
-                            dtype.normalize(value, path="anchors.entity_id")
-                            for value in columns[table.entity_id].to_pylist()
-                        ],
-                        type=dtype.to_arrow(),
-                    )
+                    # Files may differ in physical type, so each batch is read on its own.
+                    columns[table.entity_id] = _entity_ids(columns[table.entity_id], key, file)
+                    entities = _anchor_key_array(columns[table.entity_id], key)
                     dense = self._source._sampler.lookup_node_ids(
                         self._sample.entity.table, entities
                     )
@@ -193,20 +205,26 @@ class NativeAnchors:
                                 str(stage["path"])
                             )
                         stage = by_split[split_name]
-                        selected = data.filter(
+                        mask = (
                             pc.is_null(split) if split_name is None else pc.equal(split, split_name)
                         )
+                        selected = data.filter(mask)
                         writers[split_name].write_batch(selected.to_batches()[0])
                         stage["count"] += len(selected)
+                        if table.as_of_time is not None:
+                            # One scalar per Parquet batch, so `latest_time` never reads anchors.
+                            stage.setdefault("latest", []).append(pc.max(times.filter(mask)))
                     position += batch.num_rows
         finally:
             for writer in writers.values():
                 writer.close()
+        self.snapshot_digest = snapshot.hexdigest()
+        stage_manifest: dict[str, dict[str, object]] = {}
         manifest = {
             "kind": "diskgraph_task_dataset",
             "graph": {"index_path": str(view)},
             "task": {"is_temporal": table.as_of_time is not None},
-            "stages": {},
+            "stages": stage_manifest,
         }
         if self._stages:
             specs = []
@@ -227,7 +245,7 @@ class NativeAnchors:
                         },
                     }
                 )
-                manifest["stages"][stage["name"]] = {
+                stage_manifest[stage["name"]] = {
                     "table_name": stage["name"],
                     "index_path": str(extension),
                     "row_count": stage["count"],
@@ -239,6 +257,9 @@ class NativeAnchors:
                 else {
                     key: threads for key in ("context_threads", "encode_threads", "index_threads")
                 }
+            )
+            verify_task_manifest(
+                manifest, paths=self._source._paths, index=view, task_id=self._temporary.task_id
             )
             self._source._diskgraph.ingest(
                 json.dumps(
@@ -254,6 +275,9 @@ class NativeAnchors:
                 col_stats=False,
                 **options,
             )
+        verify_task_manifest(
+            manifest, paths=self._source._paths, index=view, task_id=self._temporary.task_id
+        )
         self._manifest = manifest
         path = self.path / "runtime.json"
         path.write_text(json.dumps(manifest))
@@ -289,6 +313,21 @@ class NativeAnchors:
     def count(self, selection: Any = ALL_ANCHORS) -> int:
         return sum(stage["count"] for stage in self._selection(selection))
 
+    def latest_time(self, selection: Any = ALL_ANCHORS) -> Any:
+        """The latest ``as_of_time`` of the selected anchors, as `fetch` returns it."""
+        stages = self._selection(selection)
+        if not stages:
+            raise ValueError("no anchors selected")
+        if self._table.as_of_time is None:
+            return 0
+        pa, dtype = self._pa, self._types[self._table.as_of_time]
+        # Files may use equivalent timezone aliases. Normalize to the decoding
+        # dtype before combining their maxima, just as `_requests` does.
+        maxima = pa.array(
+            [value.cast(dtype) for stage in stages for value in stage["latest"]], type=dtype
+        )
+        return _arrow_scalar_value(self._pc.max(maxima))
+
     def _iter(
         self,
         stage: Any,
@@ -300,30 +339,32 @@ class NativeAnchors:
         shuffle=False,
         rank=0,
         world_size=1,
-        plan=None,
+        plan: SamplingPlan | None = None,
         projections=None,
         history=None,
         neighborhoods=None,
         length_planning=None,
     ):
         iterator, _ = self._runtime.iter(
-            stage["name"],
-            plan or {"layers": []},
-            world_size,
-            rank,
-            shuffle,
-            epoch,
-            batch_size,
-            rnd_seed=seed,
-            entity_node_type=self._sample.entity.table,
-            fused=False,
-            swap_edge_direction=False,
-            selected_stage_node_ids=ids,
-            projections=projections,
-            disable_pseudo_time=True,
+            self._source._diskgraph.SamplingOptions(
+                stage=stage["name"],
+                sampling_plan=SamplingPlan() if plan is None else plan,
+                num_workers=world_size,
+                worker_id=rank,
+                shuffle=shuffle,
+                epoch=epoch,
+                batch_size=batch_size,
+                rnd_seed=seed,
+                entity_node_type=self._sample.entity.table,
+                fused=False,
+                swap_edge_direction=False,
+                selected_stage_node_ids=ids,
+                projections=projections,
+                disable_pseudo_time=True,
+            )
         )
         if neighborhoods:
-            iterator.with_neighborhoods(json.dumps(neighborhoods))
+            iterator.with_neighborhoods(neighborhoods)
         if history is not None:
             plan_json, merges_json = history
             iterator.with_history(
@@ -347,8 +388,6 @@ class NativeAnchors:
             }
             key = (stage["name"], json.dumps(costs, sort_keys=True))
             if key not in self._length_caches:
-                import hashlib
-
                 filename = hashlib.sha256(key[1].encode()).hexdigest()[:24]
                 fields = (
                     1
@@ -371,8 +410,8 @@ class NativeAnchors:
         from kumo.pytorch.data.model import ModelSourceBatch
 
         pa = self._pa
-        key = next(k for k in runtime["raw_features"] if k.endswith("/" + stage["name"]))
-        data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+        key = next(k for k in runtime.raw_features if k.endswith("/" + stage["name"]))
+        data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
         for name, alias in self._aliases.items():
             values = data[alias]
@@ -409,7 +448,7 @@ class NativeAnchors:
             if table.sample_id
             else tuple(data["anchor_position"].to_pylist()),
             entity_ids=tuple(columns[table.entity_id].to_pylist()),
-            evaluation_times=tuple(runtime["task"]["seed_timestamps"].to_pylist())
+            evaluation_times=tuple(runtime.task.seed_timestamps.to_pylist())
             if table.as_of_time
             else (0,) * n,
             entity_type=self._sample.entity.entity_type,
@@ -472,7 +511,9 @@ class NativeAnchors:
                 raise ValueError(
                     "event token costs do not match the designated input's fitted recipe"
                 )
-            fixed, values = read_token_lengths(self._source._index_path, entry)
+            fixed, values = read_token_lengths(
+                self._source._index_path, entry, cache_root=self._source._cache_root
+            )
             if values is not None:
                 self._token_maps.append(values)
             self._event_costs[table] = dict(
@@ -499,6 +540,7 @@ class NativeAnchors:
             EventSource,
             Flatten,
             Nested,
+            NextTokenTarget,
             Packed,
             Tokens,
         )
@@ -649,7 +691,7 @@ class NativeAnchors:
                     if (
                         not composite
                         and isinstance(value, Constant)
-                        and value.value is not None
+                        and (value.value is not None or row.missing == "emit")
                         and isinstance(binding.encoder.config, Text)
                     ):
                         # One frozen constant cost at iterator attachment, not encoding
@@ -728,6 +770,22 @@ class NativeAnchors:
             )
         row = spec.representation.row
         flatten = spec.representation.history
+        flatten_lengths = None
+        if isinstance(flatten, Flatten):
+            flatten_lengths = dict(
+                maximum=flatten.max_tokens,
+                keep_last=flatten.keep == "last",
+                event_boundary=flatten.prefer_event_boundary,
+                separator=flatten.separator is not None,
+                between=flatten.separator_placement == "between",
+                before=flatten.before is not None,
+                after=flatten.after is not None,
+            )
+            if any(
+                isinstance(target, NextTokenTarget) and target.input == policy.length_input
+                for target in assembler._emitted.targets.values()
+            ):
+                flatten_lengths["next_token"] = True
         contract = json.dumps(
             dict(
                 query=json.dumps(query),
@@ -736,17 +794,7 @@ class NativeAnchors:
                 fixed=fixed,
                 history_only=isinstance(row, (Columns, Composite)),
                 row_maximum=row.max_tokens if isinstance(row, Tokens) else None,
-                flatten=dict(
-                    maximum=flatten.max_tokens,
-                    keep_last=flatten.keep == "last",
-                    event_boundary=flatten.prefer_event_boundary,
-                    separator=flatten.separator is not None,
-                    between=flatten.separator_placement == "between",
-                    before=flatten.before is not None,
-                    after=flatten.after is not None,
-                )
-                if isinstance(flatten, Flatten)
-                else None,
+                flatten=flatten_lengths,
                 max_samples=maximum,
                 max_tokens=policy.max_tokens,
                 packed=isinstance(spec.layout, Packed)
@@ -865,7 +913,7 @@ class NativeAnchors:
                 stage, **options, shuffle=shuffle, rank=rank, world_size=world_size
             )
             for runtime in iterator:
-                ids = runtime["task"]["tt_stage_node_ids"]
+                ids = runtime.task.tt_stage_node_ids
                 n = len(ids)
                 if first is None:
                     first = ids[0].as_py()
@@ -900,7 +948,7 @@ class NativeAnchors:
             if sample.entity.available_from is not None:
                 source._validate_root_ids_availability(
                     sample,
-                    runtime["task"]["seed_node_ids"].to_pylist(),
+                    runtime.task.seed_node_ids.to_pylist(),
                     anchors.evaluation_times,
                 )
             if padded:
@@ -930,7 +978,7 @@ class NativeAnchors:
                 values = replace(
                     values,
                     merged_events={
-                        key: runtime["history_merges"][str(i)] for i, key in enumerate(merge_keys)
+                        key: runtime.history_merges[str(i)] for i, key in enumerate(merge_keys)
                     },
                 )
                 batch = _surface_padding(
@@ -948,8 +996,8 @@ class NativeAnchors:
 
     def _requests(self, stage: Any, runtime: Any) -> list[SampleRequest]:
         pa = self._pa
-        key = next(name for name in runtime["raw_features"] if name.endswith("/" + stage["name"]))
-        data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+        key = next(name for name in runtime.raw_features if name.endswith("/" + stage["name"]))
+        data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
         for name, alias in self._aliases.items():
             values = data[alias]
@@ -996,21 +1044,17 @@ class NativeAnchors:
                 rank=(rank - offset) % world_size,
                 world_size=world_size,
             ):
-                yield from (
-                    offset + value for value in batch["task"]["tt_stage_node_ids"].to_pylist()
-                )
+                yield from (offset + value for value in batch.task.tt_stage_node_ids.to_pylist())
             offset += stage["count"]
 
     def _stage_rows(self, stage: Any, offset: int):
         for runtime in self._iter(stage, projections={name: [] for name in self._source._tables}):
-            key = next(
-                name for name in runtime["raw_features"] if name.endswith("/" + stage["name"])
-            )
-            data = self._pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+            key = next(name for name in runtime.raw_features if name.endswith("/" + stage["name"]))
+            data = self._pa.Table.from_batches(runtime.raw_features[key].record_batches)
             rows = self._requests(stage, runtime)
             yield from zip(
                 data["anchor_position"].to_pylist(),
-                (offset + i for i in runtime["task"]["tt_stage_node_ids"].to_pylist()),
+                (offset + i for i in runtime.task.tt_stage_node_ids.to_pylist()),
                 rows,
                 strict=True,
             )
@@ -1067,12 +1111,12 @@ class NativeAnchors:
             self._runtime = None
             self._history_engine = None
             del sampler
-            self._extension.cleanup()
             self._length_caches.clear()
             getattr(self, "_token_length_arrays", {}).clear()
             self._token_maps = []
             self._event_costs = {}
             self._temporary.cleanup()
+            self._scratch.cleanup()
 
     def validate_columnar(self, assembler, selection):
         """Refuse unsupported contracts before constructing a native iterator."""
@@ -1182,7 +1226,7 @@ class NativeAnchors:
         }
         name = next(iter(neighborhoods)) if fixed and len(neighborhoods) == 1 else None
         plan = None
-        projections = {table: [] for table in source._tables}
+        projections: dict[str, list[str]] = {table: [] for table in source._tables}
         if name is not None:
             plan, _ = source._sampling_plan(self._sample.neighborhoods[name])
             for prepared in assembler._prepared_inputs.values():
@@ -1269,7 +1313,7 @@ class NativeAnchors:
                             )
                             first_owned = (
                                 candidate,
-                                runtime["task"]["tt_stage_node_ids"][0].as_py(),
+                                runtime.task.tt_stage_node_ids[0].as_py(),
                             )
                             break
                     else:
@@ -1339,11 +1383,11 @@ class NativeAnchors:
             if requests and first is None:
                 first = requests[0]
             if runtime is not None:
-                runtime["_anchor_roots"] = tuple(
+                runtime.metadata["_anchor_roots"] = tuple(
                     (request.sample_id, request.entity_id, source._cutoff(request.as_of_time))
                     for request in requests
                 )
-                runtime["_anchor_neighborhood"] = name
+                runtime.metadata["_anchor_neighborhood"] = name
             if not pending and len(requests) == size:
                 yield from assemble(requests, runtime, False)
             else:

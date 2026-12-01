@@ -19,22 +19,27 @@ import threading
 import time
 import warnings
 import weakref
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from multiprocessing import queues as mp_queues
 from multiprocessing.reduction import ForkingPickler
-from typing import TYPE_CHECKING, Any, Iterator, Mapping
+from typing import TYPE_CHECKING, Any
 
 import pytorch_lightning as pl
+from diskgraph.runtime_batch import RuntimeBatch
+from diskgraph.sampling_options import SamplingOptions, WeightedSeedSampling
+from diskgraph.sampling_plan import SamplingPlan
+from torch._utils import ExceptionWrapper
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+
 from kumo_core.diskgraph.runtime_adapter import (
     MapperBank,
     engine_int64_to_ns,
     runtime_batch_to_hetero,
 )
 from kumo_core.task_dataset import DiskgraphTaskManifest
-from torch._utils import ExceptionWrapper
-from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 if TYPE_CHECKING:
     import torch
@@ -1323,7 +1328,7 @@ class DiskgraphTaskBatchIterable(IterableDataset):
         *,
         manifest_path: str,
         stage: str | tuple[str, ...],
-        sampling_plan: Any,
+        sampling_plan: SamplingPlan,
         batch_size: int,
         shuffle: bool,
         drop_last: bool,
@@ -1546,7 +1551,7 @@ class DiskgraphTaskBatchIterable(IterableDataset):
         state.pop('_runtime_index_handle', None)
         return state
 
-    def __iter__(self) -> Iterator[Mapping[str, Any]]:
+    def __iter__(self) -> Iterator[RuntimeBatch]:
         worker = get_worker_info()
         local_num_workers = worker.num_workers if worker is not None else 1
         local_worker_id = worker.id if worker is not None else 0
@@ -1571,18 +1576,27 @@ class DiskgraphTaskBatchIterable(IterableDataset):
         ):
             stage_options = self.stage_runtime_options.get(stage, {})
             options = {**iter_options, **stage_options}
+            weights = options.get("weighted_seed_sampling")
+            if weights is not None:
+                options["weighted_seed_sampling"] = WeightedSeedSampling(**weights)
             iterator, num_samples = index.iter(
-                stage=stage,
-                sampling_plan=self.sampling_plan,
-                projections=({} if options.get("fused") is True else self.projections),
-                num_workers=(stage_num_workers or num_workers),
-                worker_id=(worker_id if stage_worker_id is None else stage_worker_id),
-                shuffle=self.shuffle,
-                epoch=base_epoch + epoch_offset,
-                batch_size=self.batch_size,
-                drop_last=self.drop_last,
-                group_by_timestamp=self.group_by_timestamp,
-                **options,
+                SamplingOptions(
+                    stage=stage,
+                    sampling_plan=self.sampling_plan,
+                    projections=(
+                        {} if options.get("fused") is True else self.projections
+                    ),
+                    num_workers=(stage_num_workers or num_workers),
+                    worker_id=(
+                        worker_id if stage_worker_id is None else stage_worker_id
+                    ),
+                    shuffle=self.shuffle,
+                    epoch=base_epoch + epoch_offset,
+                    batch_size=self.batch_size,
+                    drop_last=self.drop_last,
+                    group_by_timestamp=self.group_by_timestamp,
+                    **options,
+                )
             )
             return iterator, int(num_samples)
 
@@ -1594,7 +1608,7 @@ class DiskgraphTaskBatchIterable(IterableDataset):
                 ))
 
             schedule = _interleave_stage_batches(local_targets)
-            iterators: dict[str, Iterator[Mapping[str, Any]]] = {}
+            iterators: dict[str, Iterator[RuntimeBatch]] = {}
             replays = {stage: 0 for stage in self.stages}
             yielded = {stage: 0 for stage in self.stages}
             for stage in schedule:
@@ -1812,7 +1826,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         manifest: DiskgraphTaskManifest | str,
         mapper_bank: MapperBank,
         *,
-        sampling_plan: Any,
+        sampling_plan: SamplingPlan,
         train_batch_size: int,
         eval_batch_size: int,
         shuffle_train: bool = True,
@@ -2104,13 +2118,13 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
 
     def _capture_explain_selection_batch(
         self,
-        batch: Mapping[str, Any],
+        batch: RuntimeBatch,
     ) -> None:
         if self._explain_capture_stage is None:
             return
-        task = batch.get("task") or {}
-        seed_node_ids = task.get("seed_node_ids")
-        stage_node_ids = task.get("tt_stage_node_ids")
+        task = batch.task
+        seed_node_ids = task.seed_node_ids
+        stage_node_ids = task.tt_stage_node_ids
         if seed_node_ids is None or stage_node_ids is None:
             raise RuntimeError(
                 "TT-NG explain selection capture requires task.seed_node_ids "
@@ -2188,6 +2202,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         """RHS node IDs passing the target filter's candidate-table
         conditions; ``None`` admits all."""
         import torch
+
         from kumo_core.diskgraph.stores import rhs_catalog
         from kumo_core.errors import TrainingValidationError
         row_filter = self.task_manifest.predict_candidate_filter
@@ -2204,8 +2219,10 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return torch.from_numpy(node_ids)
 
     def require_single_predict_anchor(self) -> None:
-        from kumo_core.training.validation import require_single_anchor
         from kumoapi.train import TrainingStage
+
+        from kumo_core.training.validation import require_single_anchor
+
         anchors = self._stage_time_dict.get(TrainingStage.PRED)
         if anchors is not None:
             require_single_anchor(*anchors)
@@ -2309,8 +2326,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         self._assert_rhs_loader_ordering(loader)
         return loader
 
-    def _rhs_to_hetero(self, batch: Mapping[str, Any],
-                       target_node_type: str) -> Any:
+    def _rhs_to_hetero(self, batch: RuntimeBatch, target_node_type: str) -> Any:
         """Collate a NodeRange RHS batch, stamping ``seed_time`` onto the TARGET
         block. The shared adapter mirrors ``seed_time`` only onto the LHS seed
         type, but ``init_mips_structure`` reads it off ``batch[rhs_name]`` (the
@@ -2320,7 +2336,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         import torch
 
         hetero = self._to_hetero(batch)
-        seed_ts = (batch.get("task") or {}).get("seed_timestamps")
+        seed_ts = batch.task.seed_timestamps
         if seed_ts is not None and target_node_type in hetero.node_types:
             block = hetero[target_node_type]
             if "seed_time" not in block:
@@ -2691,7 +2707,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             return None
         return max_steps
 
-    def _to_hetero_train(self, batch: Mapping[str, Any]) -> Any:
+    def _to_hetero_train(self, batch: RuntimeBatch) -> Any:
         r"""Collate for the TRAIN loader, which does not need ``.pkey``.
 
         Building it is not free: the primary key arrives as an Arrow column
@@ -2706,8 +2722,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         """
         return self._to_hetero(batch, attach_pkeys=False)
 
-    def _to_hetero(self, batch: Mapping[str, Any], *,
-                   attach_pkeys: bool = True) -> Any:
+    def _to_hetero(self, batch: RuntimeBatch, *, attach_pkeys: bool = True) -> Any:
         self._capture_explain_selection_batch(batch)
         hetero, _, _ = runtime_batch_to_hetero(
             batch,
@@ -2963,6 +2978,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         ``RHSTime.get_valid_nodes`` (all-ns RHS validity)."""
         import pandas as pd
         import torch
+
         from kumo_core.diskgraph.stores import read_node_column
 
         ser = pd.to_datetime(
@@ -3063,7 +3079,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         iterable = DiskgraphTaskBatchIterable(
             manifest_path=self.task_manifest.runtime_manifest_path,
             stage='predict',
-            sampling_plan={'layers': []},
+            sampling_plan=SamplingPlan(),
             projections={name: [] for name in names},
             batch_size=batch_size,
             shuffle=False,
@@ -3083,9 +3099,9 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         nodes: list[torch.Tensor] = []
         rows: list[torch.Tensor] = []
         for batch in iterable:
-            task = batch.get('task') or {}
-            entity_ids = task.get('seed_node_ids')
-            stage_ids = task.get('tt_stage_node_ids')
+            task = batch.task
+            entity_ids = task.seed_node_ids
+            stage_ids = task.tt_stage_node_ids
             if entity_ids is None or stage_ids is None:
                 raise RuntimeError('Prediction selection requires entity and '
                                    'task-row IDs')

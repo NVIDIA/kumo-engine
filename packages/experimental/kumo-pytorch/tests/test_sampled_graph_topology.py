@@ -117,9 +117,7 @@ def sampled_plan(tmp_path):
         tables={name: api.Parquet(str(paths[name])) for name in ("people", "events")}
     )
     anchors = api.AnchorTable(api.Parquet(str(paths["anchors"])), "entity", "cutoff", split="split")
-    with api.prepare(
-        contract, dataset, api.DiskGraphEngine(index=tmp_path / "index", num_threads=2)
-    ) as plan:
+    with api.prepare(contract, dataset, api.DiskGraphEngine(num_threads=2)) as plan:
         yield plan, anchors
 
 
@@ -182,7 +180,7 @@ def test_sampled_buffers_match_native_without_reconstruction(
         assert len(actual) == len(native) == 4 // batch_size
         for result, raw in zip(actual, native, strict=True):
             graph = result.inputs["graph"]
-            original = raw["graphs"]["main"]
+            original = raw.graphs["main"]
             edges = graph.edges if output_format == "columnar" else graph["edges"]
             counts = (
                 graph.num_sampled_edges
@@ -195,34 +193,34 @@ def test_sampled_buffers_match_native_without_reconstruction(
                 else graph["num_sampled_nodes"]
             )
             count_values = tuple if output_format == "columnar" else list
-            for table, values in original["num_sampled_nodes_dict"].items():
+            for table, values in original.num_sampled_nodes_dict.items():
                 if table in {"people", "events"}:
                     assert type(nodes[table]) is count_values
                     assert nodes[table] == count_values(values.to_pylist())
             physical = plan._source._sampling_plan(plan.contract.sample.neighborhoods["g"])[1]
             assert dict(counts) == {
-                kind["rel"]: count_values(entry["counts"].to_pylist())
-                for entry in original["num_sampled_edges_dict"]
-                if (kind := entry["edge_type"])["rel"] in physical
+                kind.rel: count_values(entry.counts.to_pylist())
+                for entry in original.num_sampled_edges_dict
+                if (kind := entry.edge_type).rel in physical
             }
             assert all(type(values) is count_values for values in counts.values())
             selected = {
-                entry["edge_type"]["rel"]: entry
-                for entry in original["edge_index_dict"]
-                if entry["edge_type"]["rel"] in physical
+                entry.edge_type.rel: entry
+                for entry in original.edge_index_dict
+                if entry.edge_type.rel in physical
             }
             kinds = {
-                entry["edge_type"]["rel"]: entry["edge_type"]
-                for entry in (*original["edge_index_dict"], *original["num_sampled_edges_dict"])
-                if entry["edge_type"]["rel"] in physical
+                entry.edge_type.rel: entry.edge_type
+                for entry in (*original.edge_index_dict, *original.num_sampled_edges_dict)
+                if entry.edge_type.rel in physical
             }
             assert edges.keys() == kinds.keys()
             for key, kind in kinds.items():
                 assert isinstance(key, str)
                 edge = edges[key]
                 entry = selected.get(key)
-                left = [] if entry is None else entry["src"].to_pylist()
-                right = [] if entry is None else entry["dst"].to_pylist()
+                left = [] if entry is None else entry.src.to_pylist()
+                right = [] if entry is None else entry.dst.to_pylist()
                 if output_format == "columnar":
                     assert edge.index["source"].to_pylist() == left
                     assert edge.index["destination"].to_pylist() == right
@@ -231,9 +229,9 @@ def test_sampled_buffers_match_native_without_reconstruction(
                     assert edge["index"].tolist() == [left, right]
                     metadata = edge
                 assert (metadata["source_type"], key, metadata["destination_type"]) == (
-                    kind["src"],
+                    kind.src,
                     key,
-                    kind["dst"],
+                    kind.dst,
                 )
                 logical = physical[key]
                 assert metadata["relation"] == logical
@@ -244,12 +242,8 @@ def test_sampled_buffers_match_native_without_reconstruction(
                 )
                 assert sum(counts[key]) == len(left)
             # Both directions survive as separate native relation keys.
-            assert any(
-                kind["src"] == "people" and kind["dst"] == "events" for kind in kinds.values()
-            )
-            assert any(
-                kind["src"] == "events" and kind["dst"] == "people" for kind in kinds.values()
-            )
+            assert any(kind.src == "people" and kind.dst == "events" for kind in kinds.values())
+            assert any(kind.src == "events" and kind.dst == "people" for kind in kinds.values())
             if output_format != "columnar":
                 assert graph["nodes"]["people"]["batch"].dtype == torch.long
 
@@ -259,7 +253,7 @@ def test_sampled_rejects_requests_and_deduplication(sampled_plan):
     with plan.materialize(anchors, fit_split="train") as task:
         requests = task._anchors.fetch(api.ALL_ANCHORS, [0, 1])
         with pytest.raises(ValueError, match="native AnchorTable"):
-            list(task.batches(requests, output_format="model"))
+            list(task.request_batches(requests, output_format="model"))
         with pytest.raises(ValueError, match="preserves edge occurrences"):
             list(task.batches(output_format="columnar", deduplicate_edges=True))
 
@@ -496,14 +490,16 @@ def test_sampled_enforces_entity_availability(
     anchors = api.AnchorTable(api.Parquet(str(path)), "entity", "cutoff")
     with api.prepare(contract, plan.dataset, plan.engine) as bound:
         with bound.materialize(anchors) as task:
-            arguments = {}
             if requests:
-                arguments["requests"] = task._anchors.fetch(api.ALL_ANCHORS, [0])
+                explicit = task._anchors.fetch(api.ALL_ANCHORS, [0])
+                batches = task.request_batches(explicit, output_format=output_format)
+            else:
+                batches = task.batches(output_format=output_format)
             if cutoff <= 0:
                 with pytest.raises(ValueError, match="did not exist"):
-                    next(task.batches(output_format=output_format, **arguments))
+                    next(batches)
             else:
-                assert next(task.batches(output_format=output_format, **arguments)).inputs["graph"]
+                assert next(batches).inputs["graph"]
 
 
 def _refit_anchors(tmp_path, counts):
@@ -746,7 +742,7 @@ def test_sampled_hops_preserve_discovery_in_a_cycle(tmp_path):
     with api.prepare(
         contract,
         api.Dataset({"people": api.Parquet(str(path))}),
-        api.DiskGraphEngine(index=tmp_path / "index", num_threads=2),
+        api.DiskGraphEngine(num_threads=2),
     ) as plan:
         with plan.materialize(
             api.AnchorTable(api.Parquet(str(anchor_path)), "entity", "cutoff")
@@ -802,7 +798,7 @@ def test_native_graph_inspectable_keeps_raw_string_inputs_and_targets(
     with api.prepare(
         contract,
         original.dataset,
-        api.DiskGraphEngine(index=tmp_path / f"raw-{topology}", num_threads=1),
+        api.DiskGraphEngine(num_threads=1),
     ) as plan:
         with plan.materialize(anchors, fit_split="train") as task:
             batches = list(task.batches(split="train", output_format="inspectable"))
@@ -857,25 +853,23 @@ def test_sampled_count_only_edge_type_has_empty_buffer(sampled_plan, monkeypatch
         removed = []
 
         def count_only(sample, spec, runtime, **kwargs):
-            graph = dict(runtime["graphs"]["main"])
+            graph = replace(runtime.graphs["main"])
             _, selected = source._sampling_plan(sample.neighborhoods[spec.source])
             entry = next(
-                item
-                for item in graph["num_sampled_edges_dict"]
-                if item["edge_type"]["rel"] in selected
+                item for item in graph.num_sampled_edges_dict if item.edge_type.rel in selected
             )
-            physical = entry["edge_type"]["rel"]
+            physical = entry.edge_type.rel
             removed.append(physical)
-            graph["num_sampled_edges_dict"] = [
-                {**item, "counts": pa.array([0] * len(item["counts"]), type=item["counts"].type)}
-                if item["edge_type"]["rel"] == physical
+            graph.num_sampled_edges_dict = [
+                replace(item, counts=pa.array([0] * len(item.counts), type=item.counts.type))
+                if item.edge_type.rel == physical
                 else item
-                for item in graph["num_sampled_edges_dict"]
+                for item in graph.num_sampled_edges_dict
             ]
-            graph["edge_index_dict"] = [
-                item for item in graph["edge_index_dict"] if item["edge_type"]["rel"] != physical
+            graph.edge_index_dict = [
+                item for item in graph.edge_index_dict if item.edge_type.rel != physical
             ]
-            return original(sample, spec, {**runtime, "graphs": {"main": graph}}, **kwargs)
+            return original(sample, spec, replace(runtime, graphs={"main": graph}), **kwargs)
 
         monkeypatch.setattr(source, "columnar_graph_batch", count_only)
         graph = next(task.batches(output_format="columnar")).inputs["graph"]

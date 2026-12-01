@@ -39,7 +39,8 @@ def scratch(tmp_path_factory):
         kumo.configure(scratch_dir=previous)
 
 
-def _reloaded(root, name, entities, events, query, numerical, loss, epochs):
+def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
+              bias_options=None):
     """Fit one walk-compatible CPU model, then reload it from a copied bundle."""
     data = root / name
     data.mkdir()
@@ -78,8 +79,8 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs):
     plan.model_architecture.aggregation = [['sum']]
     table = kumo.PredictiveQuery(
         graph=graph, query=query).generate_training_table(snapshot)
-    fitted = kumo.Trainer(plan, accelerator='cpu').fit(table,
-                                                       snapshot=snapshot)
+    trainer = kumo.Trainer(plan, accelerator='cpu', bias_options=bias_options)
+    fitted = trainer.fit(table, snapshot=snapshot)
     saved = root / f'{name}-model'
     shutil.copytree(fitted.bundle_dir, saved)
     trainer = kumo.Trainer.load(saved, accelerator='cpu')
@@ -91,8 +92,7 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs):
     return SimpleNamespace(trainer=trainer, predict=predict)
 
 
-@pytest.fixture(scope='module')
-def regression(scratch):
+def _regression(scratch, name, bias_options=None):
     """The two-row regression fixture of the original native gate."""
     rng = np.random.default_rng(72)
     values = rng.uniform(1, 20, 64)
@@ -101,9 +101,15 @@ def regression(scratch):
     events = pd.DataFrame({'id': np.arange(256),
                            'entity_id': np.tile(np.arange(64), 4),
                            'units': rng.uniform(1, 20, 256)})
-    return _reloaded(scratch, 'regression', entities, events,
+    return _reloaded(scratch, name, entities, events,
                      'PREDICT entities.target FOR EACH entities.id',
-                     ('quantity', 'target'), 'mse', epochs=1)
+                     ('quantity', 'target'), 'mse', epochs=1,
+                     bias_options=bias_options)
+
+
+@pytest.fixture(scope='module')
+def regression(scratch):
+    return _regression(scratch, 'regression')
 
 
 @pytest.fixture(scope='module')
@@ -230,3 +236,51 @@ def test_binary_walks_without_gradient_support(binary, tmp_path):
     offline = bundle.attribute_walks(model=binary.trainer, config=WALKS,
                                      output=tmp_path / 'offline')
     assert [row['status'] for row in offline.iter_rows()] == ['available'] * 2
+
+
+def test_degree_t_replay(scratch, tmp_path):
+    model = _regression(scratch, 'degree-t', kumo.BiasOptions(gnn=False,
+                                                             head=False))
+    method = WalkAttributionConfig(method='hetero_gnn_gi_degree_t_v1')
+    ordinary = model.predict(batch_size=1)
+    explained = model.predict(batch_size=1, relevant_walks=EvidenceConfig(
+        walk_attribution=method))
+    pd.testing.assert_frame_equal(ordinary.frame,
+                                  explained.frame[ordinary.frame.columns],
+                                  check_exact=False, rtol=1e-6, atol=1e-6)
+    bundle = explained.evidence.export(tmp_path / 'evidence')
+    live = {row['prediction_id']: row['walk_attribution']
+            for row in bundle.iter_numerical_evidence()}
+    replay = bundle.attribute_walks(model=model.trainer, config=method,
+                                    output=tmp_path / 'offline')
+    offline = {row['prediction_id']: row for row in replay.iter_rows()}
+    assert len(live) == 2
+    assert offline.keys() == live.keys()
+    for key, row in live.items():
+        assert row['status'] in ('available', 'zero_signal')
+        assert offline[key]['status'] == row['status']
+        assert offline[key]['walks'] == row['walks']
+
+
+def test_evidence_and_visualization_share_result(regression, tmp_path,
+                                                 monkeypatch):
+    limits = kumo.PredictionExplanationOptions(cohort_rows=1, sample_rows=1)
+    result = regression.predict(batch_size=1, relevant_walks=EvidenceConfig(),
+                                explanations=limits)
+    def unexpected_predict(*args, **kwargs):
+        pytest.fail('Displaying evidence invoked prediction')
+
+    monkeypatch.setattr(kumo.Trainer, 'predict', unexpected_predict)
+    bundle = result.evidence.export(tmp_path / 'evidence')
+    rows = list(bundle.iter_numerical_evidence())
+    assert len({row['prediction_id'] for row in rows}) == 2
+    for row in rows:
+        graph = bundle.scoring_graph(row['prediction_id'])
+        assert graph['origin'] == 'original_forward'
+    assert result.explanations.coverage.cohort_rows_processed == 1
+    assert result.explanations.coverage.sampled_graphs == 1
+    view = result.visualize().data
+    assert view['kind'] == 'prediction'
+    assert dict(view['header']['identity'])['Batch'] == result.selection.job_id
+    assert any(len(card.get('samples', [])) == 1
+               for card in view['tabs'][0]['cards'])

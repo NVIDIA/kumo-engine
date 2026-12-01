@@ -2,6 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import TYPE_CHECKING
+
 from ._c import (
     __version__,
     BUILD_COMMIT,
@@ -12,6 +14,7 @@ from ._c import (
     convert_kumo_config,
     convert_ticks,
     ingest,
+    new_index_build_id,
     ExportConfig,
     FkeyConfig,
     TimeUnit,
@@ -65,9 +68,45 @@ from ._c import (
     CUSTOM_TT_CONTRACT,
 )
 from ._exceptions import DiskgraphTaskError
+from .sampling_plan import (
+    CustomExpression,
+    ExponentialDecay,
+    FanoutSpec,
+    LayerSpec,
+    LinearDecay,
+    SamplingPlan,
+    WeightedSampling,
+)
 
-# Lazy imports for modules that have external dependencies (kumoapi)
+if TYPE_CHECKING:
+    from .runtime_batch import (
+        RuntimeBatch,
+        RuntimeEdge,
+        RuntimeEdgeCounts,
+        RuntimeEdgeType,
+        RuntimeFeatureBlock,
+        RuntimeGraph,
+        RuntimeHistory,
+        RuntimeHistoryAggregate,
+        RuntimeHistorySequence,
+        RuntimeHistoryStats,
+        RuntimeHistoryTimings,
+        RuntimeTask,
+    )
+
+from .sampling_options import InheritEngineSeed, SamplingOptions, WeightedSeedSampling
+
+
+# Keep optional runtime dependencies out of installation bootstrap imports.
 def __getattr__(name):
+    if name in {
+        "RuntimeBatch", "RuntimeTask", "RuntimeGraph", "RuntimeEdge",
+        "RuntimeEdgeType", "RuntimeEdgeCounts", "RuntimeFeatureBlock",
+        "RuntimeHistory", "RuntimeHistoryAggregate", "RuntimeHistorySequence",
+        "RuntimeHistoryStats", "RuntimeHistoryTimings",
+    }:
+        from . import runtime_batch
+        return getattr(runtime_batch, name)
     if name == "DiskGraphPlanCompiler":
         from .compiler import DiskGraphPlanCompiler
         return DiskGraphPlanCompiler
@@ -130,6 +169,18 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "RuntimeBatch",
+    "RuntimeHistory",
+    "RuntimeHistoryAggregate",
+    "RuntimeHistorySequence",
+    "RuntimeHistoryStats",
+    "RuntimeHistoryTimings",
+    "RuntimeTask",
+    "RuntimeGraph",
+    "RuntimeEdge",
+    "RuntimeEdgeType",
+    "RuntimeEdgeCounts",
+    "RuntimeFeatureBlock",
     "StringLookup",
     "pack_token_stream",
     "merge_event_streams",
@@ -203,6 +254,16 @@ __all__ = [
     "TASK_DATASET_IMPLEMENTATION_KIND",
     "RuntimeIndex",
     "SeedScheduleConfig",
+    "SamplingOptions",
+    "WeightedSeedSampling",
+    "InheritEngineSeed",
+    "SamplingPlan",
+    "LayerSpec",
+    "FanoutSpec",
+    "WeightedSampling",
+    "ExponentialDecay",
+    "LinearDecay",
+    "CustomExpression",
     "task_stage_size",
     "DiskgraphTaskError",
     "DiskgraphCorruptionError",

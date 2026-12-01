@@ -8,6 +8,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from diskgraph.sampling_options import SamplingOptions
+from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan
 from kumoapi.graph import Edge
 from kumoapi.table import Column
 from kumoapi.typing import Dtype, Stype
@@ -18,14 +20,12 @@ from kumo.engine.table import TableDefinition
 
 QUERY = ('PREDICT LIST_DISTINCT(orders.item_id) RANK TOP 10 '
          'FOR EACH users.id')
-LAYER = {
-    'fanouts': {},
-    'default_fanout': {
-        'fanout': 1000,
-        'mode': 'uniform',
-        'absent_key_policy': 'uniform_fallback',
-    },
-}
+LAYER = LayerSpec(
+    fanouts={},
+    default_fanout=FanoutSpec(
+        fanout=1000, mode="uniform", absent_key_policy="uniform_fallback"
+    ),
+)
 
 
 def _snapshot(tmp_path, num_users=60, num_items=40, per_user=8):
@@ -102,7 +102,7 @@ def datamodule(request, tmp_path):
     return DiskgraphLightningDataModule(
         task.manifest_path,
         {},
-        sampling_plan={'layers': [LAYER, LAYER]},
+        sampling_plan=SamplingPlan([LAYER, LAYER]),
         train_batch_size=16,
         eval_batch_size=16,
         task_type='static_link_prediction',
@@ -118,9 +118,9 @@ def _batches(loader):
 
 
 def _ids(batch, node_type):
-    graph = batch['graphs']['main']
-    ids = graph['node_ids'].get(node_type)
-    seeds = graph['batch_dict'].get(node_type)
+    graph = batch.graphs["main"]
+    ids = graph.node_ids.get(node_type)
+    seeds = graph.batch_dict.get(node_type)
     if ids is None:
         return [], []
     return np.asarray(ids).tolist(), np.asarray(seeds).tolist()
@@ -130,11 +130,12 @@ def _labels(batches):
     """``(user, item)`` node-id links scored by these batches."""
     links = set()
     for batch in batches:
-        task = batch['task']
-        users = np.repeat(np.asarray(task['seed_node_ids']),
-                          np.asarray(task['lp_pos_counts']))
-        items = np.asarray(task['lp_pos_rhs_global'])
-        keep = ~np.asarray(task['lp_pos_mask'])
+        task = batch.task
+        users = np.repeat(
+            np.asarray(task.seed_node_ids), np.asarray(task.lp_pos_counts)
+        )
+        items = np.asarray(task.lp_pos_rhs_global)
+        keep = ~np.asarray(task.lp_pos_mask)
         links |= set(zip(users[keep].tolist(), items[keep].tolist()))
     return links
 
@@ -143,7 +144,7 @@ def _user_side(batches):
     """``(seed user, item)`` pairs each user seed reaches in its subgraph."""
     reached = set()
     for batch in batches:
-        users = np.asarray(batch['task']['seed_node_ids']).tolist()
+        users = np.asarray(batch.task.seed_node_ids).tolist()
         for item, seed in zip(*_ids(batch, 'items')):
             if seed < len(users):
                 reached.add((users[seed], item))
@@ -154,7 +155,7 @@ def _item_side(batches):
     """``(user, seed item)`` pairs each item seed reaches in its subgraph."""
     reached = set()
     for batch in batches:
-        items = np.asarray(batch['task']['seed_node_ids']).tolist()
+        items = np.asarray(batch.task.seed_node_ids).tolist()
         for user, seed in zip(*_ids(batch, 'users')):
             reached.add((user, items[seed]))
     return reached
@@ -207,16 +208,18 @@ def test_native_iterator_infers_cutoff_without_loader_options(datamodule):
 
     def sample(stage, **options):
         iterator, _ = index.iter(
-            stage=stage,
-            sampling_plan={'layers': [LAYER, LAYER]},
-            num_workers=1,
-            worker_id=0,
-            shuffle=False,
-            epoch=0,
-            batch_size=16,
-            entity_node_type='users',
-            target_node_type='items',
-            **options,
+            SamplingOptions(
+                stage=stage,
+                sampling_plan=SamplingPlan([LAYER, LAYER]),
+                num_workers=1,
+                worker_id=0,
+                shuffle=False,
+                epoch=0,
+                batch_size=16,
+                entity_node_type="users",
+                target_node_type="items",
+                **options,
+            )
         )
         return list(iterator)
 
