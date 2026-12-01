@@ -67,13 +67,15 @@ from typing import (
     Optional,
     Sequence,
 )
+from uuid import uuid4
 
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.pquery import NativeGraph, normalize_graph
-from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
+from pydantic import ConfigDict
 
+from kumo.engine._artifacts import SnapshotArtifact
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -90,13 +92,13 @@ from kumo.engine._provenance import source_table
 from kumo.engine._scratch import (
     fingerprint,
     get_scratch_dir,
-    new_run_id,
     scoped_scratch_dir,
     snapshot_scratch_dir,
 )
 from kumo.engine._storage import network_storage
 from kumo.engine._visualization import SVG
 from kumo.engine.connector.base import Connector
+from kumo.engine.storage import ArtifactStore
 from kumo.engine.table import Table
 
 if TYPE_CHECKING:
@@ -284,6 +286,45 @@ def report_other_graph(message: str, before: Optional[Mapping[str, Any]],
                   stacklevel=stacklevel + 1)
 
 
+@dataclass(frozen=True)
+class _SnapshotSources:
+    versions: dict[str, str]
+    paths: dict[str, str]
+    tables: dict[str, SourceTableEntry]
+
+    @cached_property
+    def _identity_parts(self) -> tuple[bytes, ...]:
+        from kumo_core.sources.identity import version_kind
+
+        parts: tuple[bytes, ...] = (json.dumps(self.versions, sort_keys=True).encode(),)
+        unknown = sorted(
+            name
+            for name, version in self.versions.items()
+            if version_kind(version) == "unknown"
+        )
+        if unknown:
+            logger.info(
+                "Graph.snapshot: building a new index; data versions "
+                "of kind unknown: %s",
+                ", ".join(unknown),
+            )
+            parts += (uuid4().bytes,)
+        return parts
+
+    def data_version(self, timestamp_precision: TimestampPrecision) -> str:
+        """Return the source-version fingerprint for the selected index clock.
+
+        Args:
+            timestamp_precision: Timestamp resolution encoded in this index.
+        Returns:
+            Fingerprint stable for these staged sources, including unknown versions.
+        """
+        parts = self._identity_parts
+        if timestamp_precision != "seconds":
+            parts += (timestamp_precision.encode(),)
+        return fingerprint(*parts)
+
+
 class _SnapshotEvents(EventEmitter):
 
     def __init__(self, callbacks: Sequence[Callable[[Event], None]]):
@@ -425,7 +466,8 @@ def _source_change(table: Table, recorded: Optional[SourceTableEntry],
     now = _current_source(table, record_sources)
     before = None if recorded is None else recorded.version
     current = None if now is None else now.version
-    known = (None not in (recorded, now, before, current)
+    known = (recorded is not None and now is not None
+             and before is not None and current is not None
              and {recorded.version_kind, now.version_kind} <= _COMPARABLE
              and _place(recorded) == _place(now))
     status = ('unknown' if not known else
@@ -437,12 +479,14 @@ def _place(entry: SourceTableEntry) -> tuple:
     return entry.connector, entry.location, entry.location_fingerprint
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class GraphSnapshot:
-    r"""The materialized artifact produced by `Graph.snapshot()`: an on-disk
-    `kumo-core` index plus column stats, analogous to `IngestResult` in the
-    cloud pipeline. Immutable -- re-running `snapshot()` produces a new
-    `GraphSnapshot`, never mutates this one.
+    r"""An immutable graph snapshot prepared locally or on a ComputeCluster.
+
+    Identity, graph metadata, and provenance are available in either mode.
+    Remote handles require `materialize_local()` before accessing `index_path`.
+    `export()` uses the existing local exporter on the worker for remote handles.
+    Re-running `snapshot()` produces a new handle without mutating this one.
 
     Deliberately does not hold a back-reference to the `Graph` it came from
     (that would make this class and `Graph` mutually referential); a caller
@@ -467,11 +511,102 @@ class GraphSnapshot:
             with; `None` when unknown (built elsewhere or loaded).
     """
 
+    __pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)
+
     id: str
-    index_path: Path
+    _index_path: Path | None
     graph_config: Dict[str, Any]
     record_sources: bool | None = field(default=None, compare=False)
     _version: str | None = field(default=None, compare=False, repr=False)
+
+    _artifact: SnapshotArtifact | None = field(default=None, repr=False)
+    _artifact_store: ArtifactStore | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    def __init__(
+        self,
+        id: str,
+        index_path: Path | None = None,
+        graph_config: dict[str, Any] | None = None,
+        record_sources: bool | None = None,
+        _version: str | None = None,
+        *,
+        _index_path: Path | None = None,
+        _artifact: SnapshotArtifact | None = None,
+        _artifact_store: ArtifactStore | None = None,
+    ) -> None:
+        """Create a local snapshot or an internal remote handle.
+
+        Args:
+            id: Logical snapshot identity.
+            index_path: Local native index, when materialized here.
+            graph_config: Portable graph schema.
+            record_sources: Source-recording policy.
+            _version: Full data version.
+            _index_path: Stored local path used by dataclass replacement.
+            _artifact: Internal durable publication metadata.
+            _artifact_store: Shared storage for the publication.
+        Raises:
+            ValueError: If graph metadata or an artifact location is absent.
+        """
+        if graph_config is None or (
+            index_path is None
+            and _index_path is None
+            and (_artifact is None or _artifact_store is None)
+        ):
+            raise ValueError(
+                "A snapshot requires graph metadata and a local or shared location"
+            )
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "_index_path", index_path or _index_path)
+        object.__setattr__(self, "graph_config", graph_config)
+        object.__setattr__(self, "record_sources", record_sources)
+        object.__setattr__(self, "_version", _version)
+        object.__setattr__(self, "_artifact", _artifact)
+        object.__setattr__(self, "_artifact_store", _artifact_store)
+
+    @classmethod
+    def _from_artifact(
+        cls, artifact: SnapshotArtifact, store: ArtifactStore
+    ) -> "GraphSnapshot":
+        return cls(
+            artifact.id,
+            graph_config=artifact.graph_config,
+            record_sources=(
+                None if artifact.manifest is None else artifact.manifest.record_sources
+            ),
+            _version=artifact.data_version,
+            _artifact=artifact,
+            _artifact_store=store,
+        )
+
+    @property
+    def index_path(self) -> Path:
+        """Return the caller-local index path.
+
+        Raises:
+            RuntimeError: If this snapshot needs explicit local materialization.
+        """
+        if self._index_path is None:
+            raise RuntimeError(
+                "This snapshot is remote; call snapshot.materialize_local() "
+                "to obtain caller-local paths"
+            )
+        return self._index_path
+
+    def materialize_local(self) -> "GraphSnapshot":
+        """Return a snapshot in the caller's configured scratch directory.
+
+        Returns:
+            This object when already local, otherwise a verified local snapshot.
+        Raises:
+            OSError: If shared storage cannot be read.
+            ValueError: If publication integrity validation fails.
+        """
+        if self._artifact is None or self._artifact_store is None:
+            return self
+        return self._artifact_store.restore_snapshot(self._artifact)
 
     @property
     def _graph_key(self) -> str:
@@ -486,7 +621,20 @@ class GraphSnapshot:
         return normalize_graph(self.graph_config)
 
     def export(self, output_config: 'SnapshotOutputConfig') -> str:
-        r"""Export the snapshot via ``output_config``; returns its location."""
+        """Export the snapshot locally or through its configured ComputeCluster.
+
+        Args:
+            output_config: Connector destination, accessible from the worker for
+                remote snapshots.
+        Returns:
+            Exported connector location.
+        Raises:
+            RuntimeError: If a remote handle has no active cluster.
+            ValueError: If the active cluster uses another artifact root.
+            OSError: If export fails.
+        """
+        if self._artifact is not None:
+            return self.materialize_local().export(output_config)
         from kumo.engine._snapshot_io import export
 
         return export(self, output_config.connector, output_config.path)
@@ -568,6 +716,8 @@ class GraphSnapshot:
     @property
     def manifest(self) -> SnapshotManifest | None:
         """The stored snapshot manifest, if any."""
+        if self._artifact is not None:
+            return self._artifact.manifest
         return read_manifest(Path(self.index_path) / PROVENANCE_FILE,
                              SnapshotManifest)
 
@@ -832,6 +982,8 @@ class Graph:
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)
 
+
+
     def _snapshot_in_root(
             self, timestamp_precision: TimestampPrecision, record_sources: bool,
             mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]]
@@ -882,12 +1034,78 @@ class Graph:
                 raise_on_error(settings, error, 'Graph.snapshot')
         return snapshot
 
+    def _stage_snapshot_sources(
+        self, persist_dir: Path, record_sources: bool,
+        events: Optional['_SnapshotEvents'] = None,
+    ) -> '_SnapshotSources':
+        from kumo_core.sources.layout import staging_dir
+        from kumoapi.source_table import CustomSQLSourceTable
+
+        from kumo.engine.connector.source_table import checked_sql
+
+        table_data_versions: Dict[str, str] = {}
+        source_paths: Dict[str, str] = {}
+        source_tables: Dict[str, SourceTableEntry] = {}
+        for alias, table in self._named_tables.items():
+            assert table.definition is not None  # portable_graph_config
+            # already required this.
+            connector = table.connector
+            source_backend = connector.source_backend
+            dest_dir = staging_dir(persist_dir, alias)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+
+            name, sql = table.table_name, None
+            source = table.definition.source_table
+            if isinstance(source, CustomSQLSourceTable):
+                checked = checked_sql(connector, source.sql)
+                name, sql = checked.table, checked.sql
+            prepared = source_backend.prepare_ingest(
+                connector,
+                name,
+                str(dest_dir),
+                dtypes={
+                    col.name: col.dtype
+                    for col in table.definition.cols
+                },
+                sql=sql,
+            )
+            if prepared.credentials is not None:
+                raise NotImplementedError(
+                    "TODO(local-sdk): scoped per-table ingest credentials "
+                    "(PrepareIngestResult.credentials) aren't wired through "
+                    "to kumo-core's ingest yet -- matches the current "
+                    "limitation in kumoai/backend/local/graph.py's "
+                    "_stage_sources, which raises the same way.")
+            table_data_versions[alias] = prepared.version
+            if events is not None:
+                events.emit('table_staged', params={'table': alias})
+            source_tables[alias] = source_table(
+                connector, name, sql, prepared.version,
+                record_sources=record_sources)
+
+            paths = prepared.source.get('paths') or []
+            if paths:
+                parents = {str(Path(path).parent) for path in paths}
+                if len(parents) != 1:
+                    raise NotImplementedError(
+                        "TODO(local-sdk): a table staged across multiple "
+                        "directories isn't handled here (mirrors "
+                        "kumoai/backend/local/graph.py's create_snapshot, "
+                        "which also refuses this case).")
+                source_paths[alias] = parents.pop()
+            else:
+                source_paths[alias] = str(
+                    prepared.source.get('path') or dest_dir)
+
+        return _SnapshotSources(table_data_versions, source_paths, source_tables)
+
     def _snapshot_no_lock(
             self, graph_key: str, persist_dir: Path,
             timestamp_precision: TimestampPrecision = 'seconds',
             record_sources: bool = True,
             events: Optional['_SnapshotEvents'] = None,
-            *, timed: bool = False) -> GraphSnapshot:
+            *, timed: bool = False,
+            prepared: Optional['_SnapshotSources'] = None) -> GraphSnapshot:
         r"""`snapshot()`'s body, run under its `FileLock`. Not meant to be
         called on its own -- `persist_dir`, unlike everything else here,
         isn't a pure function of `self` alone (it's `snapshot()`'s lock key,
@@ -904,86 +1122,20 @@ class Graph:
             DiskgraphSnapshotHandle,
         )
         from kumo_core.diskgraph.stores import diskgraph_index_size_bytes
-        from kumo_core.sources.layout import staging_dir
         from kumo_core.sources.transfer import discard_destination
-        from kumoapi.source_table import CustomSQLSourceTable
-
-        from kumo.engine.connector.source_table import checked_sql
 
         graph_config = self._graph_config
         store = _store()
 
-        table_data_versions: Dict[str, str] = {}
-        source_paths: Dict[str, str] = {}
-        source_tables: Dict[str, SourceTableEntry] = {}
-
         started = start() if timed else None
         try:
-            for alias, table in self._named_tables.items():
-                assert table.definition is not None  # portable_graph_config
-                # already required this.
-                connector = table.connector
-                source_backend = connector.source_backend
-                dest_dir = staging_dir(persist_dir, alias)
-                dest_dir.mkdir(parents=True, exist_ok=True)
+            sources = prepared or self._stage_snapshot_sources(
+                persist_dir, record_sources, events)
+            table_data_versions = sources.versions
+            source_paths = sources.paths
+            source_tables = sources.tables
 
-                name, sql = table.table_name, None
-                source = table.definition.source_table
-                if isinstance(source, CustomSQLSourceTable):
-                    checked = checked_sql(connector, source.sql)
-                    name, sql = checked.table, checked.sql
-                prepared = source_backend.prepare_ingest(
-                    connector,
-                    name,
-                    str(dest_dir),
-                    dtypes={
-                        col.name: col.dtype
-                        for col in table.definition.cols
-                    },
-                    sql=sql,
-                )
-                if prepared.credentials is not None:
-                    raise NotImplementedError(
-                        "TODO(local-sdk): scoped per-table ingest credentials "
-                        "(PrepareIngestResult.credentials) aren't wired through "
-                        "to kumo-core's ingest yet -- matches the current "
-                        "limitation in kumoai/backend/local/graph.py's "
-                        "_stage_sources, which raises the same way.")
-                table_data_versions[alias] = prepared.version
-                if events is not None:
-                    events.emit('table_staged', params={'table': alias})
-                source_tables[alias] = source_table(
-                    connector, name, sql, prepared.version,
-                    record_sources=record_sources)
-
-                paths = prepared.source.get('paths') or []
-                if paths:
-                    parents = {str(Path(path).parent) for path in paths}
-                    if len(parents) != 1:
-                        raise NotImplementedError(
-                            "TODO(local-sdk): a table staged across multiple "
-                            "directories isn't handled here (mirrors "
-                            "kumoai/backend/local/graph.py's create_snapshot, "
-                            "which also refuses this case).")
-                    source_paths[alias] = parents.pop()
-                else:
-                    source_paths[alias] = str(
-                        prepared.source.get('path') or dest_dir)
-
-            version_parts = [
-                json.dumps(table_data_versions, sort_keys=True).encode()
-            ]
-            if timestamp_precision != 'seconds':
-                version_parts.append(timestamp_precision.encode())
-            unknown = sorted(alias
-                             for alias, version in table_data_versions.items()
-                             if version_kind(version) == 'unknown')
-            if unknown:
-                logger.info(
-                    'Graph.snapshot: building a new index; data versions of '
-                    'kind unknown: %s', ', '.join(unknown))
-                version_parts.append(new_run_id().encode())
-            data_version = fingerprint(*version_parts)
+            data_version = sources.data_version(timestamp_precision)
             handle = DiskgraphSnapshotHandle(graph_key=graph_key,
                                              graph_data_version=data_version)
             existing = _loaded(store, handle)

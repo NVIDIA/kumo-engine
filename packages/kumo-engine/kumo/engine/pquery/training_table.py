@@ -6,14 +6,14 @@ import hashlib
 import json
 import os
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from contextvars import copy_context
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.io.artifact import ArtifactFile
@@ -22,8 +22,10 @@ from kumo_core.training.table import TrainTableRequest
 from kumoapi.model_plan import \
     TrainingTableGenerationPlan as PublicGenerationPlan
 from kumoapi.train import TrainingTableSpec
+from pydantic import ConfigDict
 
 from kumo.engine import _provenance as provenance
+from kumo.engine._artifacts import TrainingTableArtifact
 from kumo.engine._manifest import (
     SourceTableEntry,
     TrainingTableManifest,
@@ -37,6 +39,7 @@ from kumo.engine._manifest import (
 from kumo.engine._prep_cost import Start, build_cost, directory_bytes, start
 from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
+from kumo.engine.storage import ArtifactStore
 
 if TYPE_CHECKING:
     from kumo.engine.pquery.predictive_query import PredictiveQuery
@@ -45,44 +48,171 @@ if TYPE_CHECKING:
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class TrainingTable:
     r"""An immutable training table materialized from a predictive query.
 
-    `Trainer.fit` consumes the generated paths, `required_stages`, and
+    Remote handles expose metadata immediately; `materialize_local()` restores
+    caller-local files. `export()` runs on a worker for a remote handle.
+
+    `Trainer.fit` consumes the locally materialized paths, `required_stages`, and
     `generation_plan` without regenerating the table. It independently builds
     task metadata from the graph snapshot selected for that fit. This keeps
     the physical rows, anchors, splits, and effective forecast settings owned
     by the generated table rather than by a graph-bound training plan.
     """
 
+    __pydantic_config__ = ConfigDict(arbitrary_types_allowed=True)
+
     query: str
-    train_table_path: Path
-    manifest_path: Path
-    staging_dir: Path
+    _paths: tuple[Path, Path, Path] | None
     #: Split artifacts that must exist in the generated staging directory.
     required_stages: tuple[str, ...]
     #: Effective generation settings carried forward into ``Trainer.fit``.
     generation_plan: TrainingTableGenerationPlan
     id: Optional[str] = field(default=None, compare=False)
 
+    _artifact: TrainingTableArtifact | None = field(default=None, repr=False)
+    _artifact_store: ArtifactStore | None = field(
+        default=None, compare=False, repr=False
+    )
+
+    def __init__(
+        self,
+        query: str,
+        train_table_path: Path | None = None,
+        manifest_path: Path | None = None,
+        staging_dir: Path | None = None,
+        required_stages: tuple[str, ...] = (),
+        generation_plan: TrainingTableGenerationPlan | None = None,
+        id: str | None = None,
+        *,
+        _paths: tuple[Path, Path, Path] | None = None,
+        _artifact: TrainingTableArtifact | None = None,
+        _artifact_store: ArtifactStore | None = None,
+    ) -> None:
+        """Create local training rows or an internal remote handle.
+
+        Args:
+            query: Predictive query that produced the rows.
+            train_table_path: Local normalized row dataset.
+            manifest_path: Local native table manifest.
+            staging_dir: Local training artifacts directory.
+            required_stages: Required split artifacts.
+            generation_plan: Effective generation settings.
+            id: Logical table identity.
+            _paths: Stored paths used by dataclass replacement.
+            _artifact: Internal durable publication metadata.
+            _artifact_store: Shared storage for the publication.
+        Raises:
+            ValueError: If generation settings or an artifact location is absent.
+        """
+        if _paths is not None:
+            train_table_path = train_table_path or _paths[0]
+            manifest_path = manifest_path or _paths[1]
+            staging_dir = staging_dir or _paths[2]
+        paths = (train_table_path, manifest_path, staging_dir)
+        if any(path is not None for path in paths):
+            if train_table_path is None or manifest_path is None or staging_dir is None:
+                raise ValueError("Provide all three local training-table paths")
+            _paths = (train_table_path, manifest_path, staging_dir)
+        if generation_plan is None or (
+            _paths is None and (_artifact is None or _artifact_store is None)
+        ):
+            raise ValueError(
+                "A training table requires settings and a local or shared location"
+            )
+        object.__setattr__(self, "query", query)
+        object.__setattr__(self, "_paths", _paths)
+        object.__setattr__(self, "required_stages", required_stages)
+        object.__setattr__(self, "generation_plan", generation_plan)
+        object.__setattr__(self, "id", id)
+        object.__setattr__(self, "_artifact", _artifact)
+        object.__setattr__(self, "_artifact_store", _artifact_store)
+
+    @classmethod
+    def _from_artifact(
+        cls, artifact: TrainingTableArtifact, store: ArtifactStore
+    ) -> "TrainingTable":
+        return cls(
+            artifact.query,
+            required_stages=artifact.required_stages,
+            generation_plan=artifact.generation_plan,
+            id=artifact.id,
+            _artifact=artifact,
+            _artifact_store=store,
+        )
+
+    def _local_paths(self) -> tuple[Path, Path, Path]:
+        if self._paths is None:
+            raise RuntimeError(
+                "This training table is remote; call table.materialize_local() "
+                "to obtain caller-local paths"
+            )
+        return self._paths
+
+    @property
+    def train_table_path(self) -> Path:
+        """Local normalized rows; raises RuntimeError until materialized here."""
+        return self._local_paths()[0]
+
+    @property
+    def manifest_path(self) -> Path:
+        """Local native manifest; raises RuntimeError until materialized here."""
+        return self._local_paths()[1]
+
+    @property
+    def staging_dir(self) -> Path:
+        """Local artifact directory; raises RuntimeError until materialized here."""
+        return self._local_paths()[2]
+
+    def materialize_local(self) -> "TrainingTable":
+        """Return rows and their graph in the caller's configured scratch directory.
+
+        Returns:
+            This object when already local, otherwise a verified local table.
+        Raises:
+            OSError: If shared storage cannot be read.
+            ValueError: If row checksums or graph integrity validation fails.
+        """
+        if self._artifact is None or self._artifact_store is None:
+            return self
+        return self._artifact_store.restore_training_table(self._artifact)
+
     @property
     def tt_id(self) -> str:
         """The DiskGraph id of this table."""
         from kumo_core.training.export import read_spec
 
+        if self._artifact is not None:
+            return self._artifact.tt_id
         return read_spec(str(self.staging_dir))['tt_id']
 
     @property
     def manifest(self) -> Optional[TrainingTableManifest]:
         """The recorded manifest, if any."""
+        if self._artifact is not None:
+            return self._artifact.manifest
         return read_manifest(self.staging_dir / PROVENANCE_FILE,
                              TrainingTableManifest)
 
     def export(self, output_config: "TrainingTableOutputConfig") -> str:
         r"""Write the staged rows with a ``SPLIT`` column (``0`` train, ``1``
         validation, ``2`` test) for :meth:`from_source_table`. Returns the
-        destination."""
+        destination. Remote handles execute on the configured cluster.
+
+        Args:
+            output_config: Connector destination, accessible from the worker for
+                remote tables.
+        Returns:
+            Exported connector location.
+        Raises:
+            RuntimeError: If a remote handle has no active cluster.
+            ValueError: If the active cluster uses another artifact root.
+            OSError: If export fails.
+        """
+        if self._artifact is not None:
+            return self.materialize_local().export(output_config)
         import tempfile
 
         from kumo_core.training.export import (
@@ -134,7 +264,7 @@ class TrainingTable:
 
     @classmethod
     def load_from_connector(cls, connector: Any, *, path: str,
-                            pquery: "PredictiveQuery",  # noqa: F821
+                            pquery: "PredictiveQuery",
                             snapshot: GraphSnapshot) -> "TrainingTable":
         r"""Load a table written by :meth:`export` against ``snapshot``.
 
@@ -220,7 +350,7 @@ class TrainingTable:
         source_table: SourceTable,
         spec: TrainingTableSpec,
         *,
-        pq: "PredictiveQuery",  # noqa: F821
+        pq: "PredictiveQuery",
         snapshot: GraphSnapshot,
         plan: Optional[PublicGenerationPlan] = None,
         mlops: Optional[Any] = None,
