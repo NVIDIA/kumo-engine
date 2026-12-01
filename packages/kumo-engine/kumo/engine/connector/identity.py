@@ -15,9 +15,9 @@ builds e.g. `SnowflakeIdentity(account=..., username=..., password=...)` and
 passes it straight to `SnowflakeConnector(identity=...)`. Construction
 registers the identity into `kumo_core`'s store under a random slug and the
 object exposes that slug (`Named.slug`), so from `kumo_core`'s point of view
-it's still going through `PrincipalStore` -- credentials still live only in
-that process-local store, never copied elsewhere -- but the caller never
-sees the "register, then reference by name" two-step.
+it's still going through `PrincipalStore`. Worker processes restore the same
+registration when a connector is serialized for remote execution, while the
+caller never sees the "register, then reference by name" two-step.
 
 The slug is a random per-registration key, not derived from `config`/
 `credentials` in any way: a slug computed from credential content, even
@@ -40,6 +40,7 @@ uses, including their validation (`validate_identity_credentials_match`,
 per-field normalization).
 """
 
+import threading
 import uuid
 from typing import Optional
 
@@ -65,6 +66,7 @@ from kumoapi.data_source import (
     S3AmbientAuthentication,
     S3AssumeRoleAuthentication,
     S3ConnectionConfig,
+    S3IdentityAuthentication,
     S3IdentityConfig,
     SnowflakeAuthenticationKind,
     SnowflakeIdentityConfig,
@@ -72,6 +74,9 @@ from kumoapi.data_source import (
     SnowflakePasswordCredentials,
     validate_identity_credentials_match,
 )
+from pydantic import SecretStr
+
+_RESTORE_LOCK = threading.Lock()
 
 
 class Identity:
@@ -117,6 +122,28 @@ class Identity:
                 credentials=self._credentials,
             ))
 
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore identity registration when a connector enters another process.
+
+        Args:
+            state: Serialized identity attributes, including provider configuration.
+        Raises:
+            ValueError: If the receiving process already uses this slug differently.
+        """
+        self.__dict__.update(state)
+        with _RESTORE_LOCK:
+            try:
+                existing = store.get(self._slug)
+            except KeyError:
+                store.create(CreateIdentityArgs(
+                    display_name=self._slug, slug=self._slug,
+                    config=self._config, credentials=self._credentials))
+                return
+            if (existing.config != self._config
+                    or existing.credentials != self._credentials):
+                raise ValueError(
+                    'Serialized identity conflicts with a registered identity')
+
     @property
     def slug(self) -> str:
         r"""Satisfies `kumo_core.sources.principals.Named`, so this object is
@@ -154,12 +181,14 @@ class SnowflakeIdentity(Identity):
         credentials: Optional[IdentityCredentials]
         if password is not None:
             authentication = SnowflakeAuthenticationKind.PASSWORD
-            credentials = SnowflakePasswordCredentials(password=password)
+            credentials = SnowflakePasswordCredentials(password=SecretStr(password))
         elif private_key is not None:
             authentication = SnowflakeAuthenticationKind.KEY_PAIR
             credentials = SnowflakeKeyPairCredentials(
-                private_key=private_key,
-                private_key_passphrase=private_key_passphrase,
+                private_key=SecretStr(private_key),
+                private_key_passphrase=(
+                    SecretStr(private_key_passphrase)
+                    if private_key_passphrase is not None else None),
             )
         else:
             authentication = SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE
@@ -194,6 +223,7 @@ class S3Identity(Identity):
         connection: Optional[S3ConnectionConfig] = None,
     ) -> None:
         credentials: Optional[IdentityCredentials]
+        authentication: S3IdentityAuthentication
         if access_key_id is not None or secret_access_key is not None:
             if access_key_id is None or secret_access_key is None:
                 raise ValueError(
@@ -201,9 +231,10 @@ class S3Identity(Identity):
                     "together.")
             authentication = S3AccessKeyAuthentication()
             credentials = S3AccessKeyCredentials(
-                access_key_id=access_key_id,
-                secret_access_key=secret_access_key,
-                session_token=session_token,
+                access_key_id=SecretStr(access_key_id),
+                secret_access_key=SecretStr(secret_access_key),
+                session_token=(SecretStr(session_token)
+                               if session_token is not None else None),
             )
         elif role_arn is not None:
             authentication = S3AssumeRoleAuthentication(
@@ -311,8 +342,9 @@ class DatabricksIdentity(Identity):
         credentials: Optional[IdentityCredentials]
         if host is not None:
             authentication = DatabricksAuthenticationKind.OAUTH
+            assert client_secret is not None
             credentials = DatabricksOAuthCredentials(
-                client_secret=client_secret)
+                client_secret=SecretStr(client_secret))
         else:
             authentication = DatabricksAuthenticationKind.AMBIENT
             credentials = None
