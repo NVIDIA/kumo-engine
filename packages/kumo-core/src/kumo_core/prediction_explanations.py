@@ -125,6 +125,7 @@ def explain_prediction(
     encoders: EncodersConfig | None = None,
     accelerator: str = 'auto',
     options: PredictionExplanationOptions | None = None,
+    matmul_precision: str | None = None,
 ) -> PredictionExplanationResult:
     """Generate cohorts and sampled graphs with bounded prediction replay.
 
@@ -133,6 +134,7 @@ def explain_prediction(
     exactly the prediction task bundle and published checkpoint used to score.
     Writes no prediction outputs. Cohort and graph row budgets are independent.
     ``model_dir`` must be a per-run copy, because collector staging uses it.
+    ``matmul_precision`` is the float32 matmul precision used for scoring.
     Return independent producer outcomes, retaining successful artifacts.
     """
     manifest = DiskgraphTaskManifest.load(materialized.manifest_path)
@@ -162,6 +164,7 @@ def explain_prediction(
             explain_runtime=LocalExplainRuntime(),
             embedding_models=embedding_models,
             accelerator=accelerator,
+            matmul_precision=matmul_precision,
         )
         methods: list[ExplainMethod] = []
         if support.cohorts:

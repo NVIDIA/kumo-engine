@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lazy access to retained training and prediction explanation artifacts."""
 
+import json
 import posixpath
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,7 @@ from kumo.engine.explain.errors import (
 from kumo.engine.explain.types import (
     ArtifactAvailability,
     CohortKey,
+    OriginalCaptureState,
     SampleReference,
     UnavailableReason,
 )
@@ -216,17 +219,20 @@ class TrainingExplanations(_CohortExplanations):
 
 @dataclass(frozen=True)
 class PredictionExplanations(_CohortExplanations):
-    """Lazy cohorts and sampled graphs from one retained prediction run.
+    """Lazy explanations from one retained prediction run.
 
-    These diagnostics describe a bounded sample of the current prediction
-    inputs, without observed targets. Keep the run separately from exported
-    predictions and published model bundles.
+    Replay diagnostics (cohorts and sampled graphs) describe a bounded sample
+    of the current prediction inputs, without observed targets. Original-pass
+    evidence (``local_*`` and ``scoring_sample``) comes from the scoring
+    forward pass itself. Keep the run separately from exported predictions and
+    published model bundles.
     """
 
     run_root: str | None
     _reason: UnavailableReason = 'unknown'
     _result: 'PredictionExplanationResult | None' = None
     _run_id: str | None = None
+    _original_capture: OriginalCaptureState | None = None
 
     def visualize(self) -> 'PredictionExplainabilityView':
         """Display this batch's saved explanations in the notebook widget."""
@@ -251,17 +257,22 @@ class PredictionExplanations(_CohortExplanations):
                 f'Invalid retained prediction explanations at {root}: '
                 f'{error}') from error
         if record.state == 'running':
-            return cls(root, 'failed', record.result, record.run_id)
+            return cls(root, 'failed', record.result, record.run_id,
+                       record.original_capture)
         return cls.from_run(root, enabled=record.enabled, result=record.result,
-                            run_id=record.run_id)
+                            run_id=record.run_id,
+                            original_capture=record.original_capture)
 
     @classmethod
     def from_run(cls, run_root: str | Path, *, enabled: bool = False,
                  result: 'PredictionExplanationResult | None' = None,
-                 run_id: str | None = None) -> Self:
+                 run_id: str | None = None,
+                 original_capture: OriginalCaptureState | None = None,
+                 ) -> Self:
         """Attach generation status without reading any artifact bodies."""
         reason: UnavailableReason = 'unknown' if enabled else 'disabled'
-        return cls(artifact_root(run_root), reason, result, run_id)
+        return cls(artifact_root(run_root), reason, result, run_id,
+                   original_capture)
 
     @classmethod
     def unavailable(cls) -> Self:
@@ -271,6 +282,65 @@ class PredictionExplanations(_CohortExplanations):
     def _path(self, relative: str) -> str | None:
         return (None if self.run_root is None else
                 posixpath.join(self.run_root, 'xai', relative))
+
+    def _local_json(self, relative: str) -> dict:
+        path = self._path(f'local/{relative}')
+        if path is None or not filesystem.exists(path):
+            raise ExplanationUnavailableError(
+                f'Local prediction sensitivity artifact unavailable: {relative}'
+            )
+        with filesystem.open_file(path, 'rt') as stream:
+            value = json.load(stream)
+        if not isinstance(value, dict):
+            raise ValueError('Invalid local sensitivity artifact')
+        return value
+
+    @property
+    def local_availability(self) -> ArtifactAvailability:
+        """Original-pass evidence, independently of cohort/sample replay.
+
+        Its manifest records completeness and any unsupported evidence. When
+        it is absent, ``reason`` is ``disabled`` (not requested),
+        ``unsupported`` (skipped before scoring), ``failed`` (requested but
+        not written), or ``unknown`` for runs that did not record a request.
+        """
+        path = self._path('local/manifest.json')
+        present = path is not None and filesystem.exists(path)
+        reasons: dict[OriginalCaptureState | None, UnavailableReason] = {
+            'disabled': 'disabled', 'unsupported': 'unsupported',
+            'requested': 'failed', None: 'unknown'}
+        return ArtifactAvailability(
+            present, path, None if present else reasons[self._original_capture],
+            None)
+
+    def local_sensitivity_manifest(self) -> dict:
+        """Return checkpoint, snapshot, sampler and transformation provenance."""
+        return self._local_json('manifest.json')
+
+    def local_sensitivities(self) -> tuple[dict, ...]:
+        """List compact per-prediction identities/statuses without loading cells."""
+        path = self._path('local/index.jsonl')
+        if path is None or not filesystem.exists(path):
+            raise ExplanationUnavailableError(
+                'Local sensitivity is unavailable')
+        with filesystem.open_file(path, 'rt') as stream:
+            return tuple(json.loads(line) for line in stream if line.strip())
+
+    def local_sensitivity(self, prediction_id: str) -> dict:
+        """Load transformed numerical coordinates and absolute local gradients."""
+        if not isinstance(prediction_id, str) or not re.fullmatch(
+                '[0-9a-f]{64}', prediction_id):
+            raise ValueError(
+                'prediction_id must be a SHA256 hexadecimal string')
+        return self._local_json(f'rows/{prediction_id}.json')
+
+    def scoring_sample(self, prediction_id: str) -> dict:
+        """Load the original-forward graph, distinct from replay samples()."""
+        if not isinstance(prediction_id, str) or not re.fullmatch(
+                '[0-9a-f]{64}', prediction_id):
+            raise ValueError(
+                'prediction_id must be a SHA256 hexadecimal string')
+        return self._local_json(f'samples/{prediction_id}.json')
 
     @property
     def run_id(self) -> str | None:

@@ -132,7 +132,8 @@ if explanations.availability["gradient"].available:
     print(explanations.gradient_scores().to_pandas())
 ```
 
-See the [training and batch prediction explanations guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/explainability.md) for plots, column cohorts, sampled graphs, and opt-in prediction explanations.
+Retain training and prediction explanation runs separately from their model bundles and prediction exports.
+See the [training and batch prediction explanations guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/explainability.md) for plots, column cohorts, sampled graphs, opt-in prediction explanations, and relevant walks.
 
 ### Train Your Own PyTorch Model (Experimental)
 

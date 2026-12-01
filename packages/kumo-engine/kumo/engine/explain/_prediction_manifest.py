@@ -10,6 +10,8 @@ from kumo_core.io import filesystem
 from kumo_core.prediction_explanation_result import PredictionExplanationResult
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from kumo.engine.explain.types import OriginalCaptureState
+
 MANIFEST_PATH = 'xai/manifest.json'
 
 
@@ -22,6 +24,8 @@ class PredictionExplanationManifest(BaseModel):
     enabled: bool
     state: Literal['running', 'complete']
     result: PredictionExplanationResult | None = None
+    # Absent from records written before original-pass capture existed.
+    original_capture: OriginalCaptureState | None = None
 
     @field_validator('schema_version', mode='before')
     @classmethod
