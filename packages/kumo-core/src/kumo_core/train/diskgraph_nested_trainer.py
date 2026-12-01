@@ -128,25 +128,6 @@ def _arrow_timestamp_us(values: Any) -> pa.Array:
     return pa.array(values).cast(pa.timestamp('us'), safe=False)
 
 
-def _arrow_string_array(values: Any) -> pa.Array:
-    """Build the explicitly string-typed embedding ID representation."""
-    array = np.asarray(values)
-    if array.dtype.kind != 'O':
-        return pa.array(array).cast(pa.string())
-
-    inferred_dtype = pd.api.types.infer_dtype(array, skipna=True)
-    if inferred_dtype.startswith('mixed'):
-        # Arrow cannot infer a common type for genuinely mixed objects.
-        return pa.array([
-            None if value is None or pd.isna(value) else str(value)
-            for value in array
-        ], type=pa.string())
-
-    # Homogeneous strings/nulls and other homogeneous scalar IDs stay inside
-    # Arrow. Casting also fixes all-null batches to a stable string schema.
-    return pa.array(array, from_pandas=True).cast(pa.string())
-
-
 def _build_ttng_lp_chunk_output(
     prediction: dict[str, Any],
     *,
@@ -1988,9 +1969,11 @@ class DiskgraphNestedTrainer(Trainer):
                         '[TT-NG LP] filtered RHS node IDs are not canonical')
                 raw_pkeys = rhs_pk_arr[positions]
                 count = frame_end - frame_start
+                rhs_keys = pa.array(raw_pkeys, from_pandas=True)
+                if embedding_ids_as_string:
+                    rhs_keys = rhs_keys.cast(pa.string())
                 arrays: list[pa.Array] = [
-                    (_arrow_string_array(raw_pkeys)
-                     if embedding_ids_as_string else pa.array(raw_pkeys)),
+                    rhs_keys,
                     pa.array(np.full(count, rhs_table)),
                 ]
                 names = ['ID', 'TYPE']
