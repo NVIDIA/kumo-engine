@@ -277,19 +277,16 @@ def _layout_view(value, start, stop, *, width=None):
 
 def _sequence_view(value, start, stop, row_bounds):
     """Restore one logical sequence batch, including event-local provenance."""
-    row_start = int(row_bounds[start])
     if callable(getattr(value, "slice_samples", None)):
         return value.slice_samples(start, stop)
+    row_start = int(row_bounds[start])
     if "sequence" in value:
         sequence = value["sequence"]
+        event_start, event_stop = row_start, int(row_bounds[stop])
         if "offsets" in sequence:
-            event_start, event_stop = map(int, sequence["offsets"][[start, stop]])
             selected_sequence = _layout_view(sequence, start, stop)
         else:
-            counts = sequence["valid"].sum(1)
-            event_start = int(counts[:start].sum())
-            event_stop = event_start + int(counts[start:stop].sum())
-            width = int(counts[start:stop].max()) if stop > start else 0
+            width = int(np.diff(row_bounds[start : stop + 1]).max(initial=0))
             selected_sequence = _layout_view(sequence, start, stop, width=width)
         fields = {
             key: item
@@ -332,7 +329,7 @@ def _sequence_view(value, start, stop, row_bounds):
     return result
 
 
-def _columns_view(value, start, stop):
+def _columns_view(value, start, stop, row_bounds):
     if "valid" not in value:
         return {name: _layout_view(column, start, stop) for name, column in value.items()}
     if "offsets" in value:
@@ -342,7 +339,7 @@ def _columns_view(value, start, stop):
         width = None
     else:
         lo, hi = start, stop
-        width = int(value["valid"][start:stop].sum(1).max()) if stop > start else 0
+        width = int(np.diff(row_bounds[start : stop + 1]).max(initial=0))
         result = {"valid": value["valid"][start:stop, :width]}
     for name, column in value.items():
         if (
@@ -361,7 +358,7 @@ def _columns_view(value, start, stop):
     return result
 
 
-def batch_views(batch, sizes, row_boundaries, spec):
+def batch_views(batch, sizes, row_boundaries, spec, *, prepare_group=None):
     """Restore logical batches after grouped retrieval without copying payloads.
 
     Graph values are supplied separately by the native iterator; they must never
@@ -371,16 +368,19 @@ def batch_views(batch, sizes, row_boundaries, spec):
 
     if sum(sizes) != batch.batch_size or any(size <= 0 for size in sizes):
         raise ValueError("logical batch sizes do not match grouped anchors")
+    grouped_inputs = batch.inputs
+    if callable(prepare_group) and (prepared := prepare_group(batch, sizes)) is not NotImplemented:
+        grouped_inputs = prepared
     start = 0
     for size in sizes:
         stop = start + size
         inputs = {}
-        for name, value in batch.inputs.items():
+        for name, value in grouped_inputs.items():
             if isinstance(spec.inputs[name].representation, Graph):
                 continue
             bounds = row_boundaries[name]
             inputs[name] = (
-                _columns_view(value, start, stop)
+                _columns_view(value, start, stop, bounds)
                 if isinstance(spec.inputs[name].representation.row, Columns)
                 else _sequence_view(value, start, stop, bounds)
             )

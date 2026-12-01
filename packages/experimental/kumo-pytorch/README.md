@@ -293,3 +293,9 @@ Return `NotImplemented` to retain the default output. Adapter-owned sequence
 outputs used with grouping implement `slice_samples(start, stop)` to restore
 logical minibatches. Consume those outputs with their companion model adapter.
 Inputs producing masking/next-token targets retain the ordinary shared assembly.
+
+A compatible adapter may also implement `prepare_group(batch, sizes)`. It
+receives the assembled group and the original minibatch sizes in order. Return
+`NotImplemented` for the ordinary path or return the input mapping consumed by
+the companion adapter, with `slice_samples(start, stop)` on custom sequence
+values. Preserve minibatch-local shapes and any inputs referenced by targets.
