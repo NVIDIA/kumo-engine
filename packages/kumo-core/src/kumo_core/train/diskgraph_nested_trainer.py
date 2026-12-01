@@ -238,7 +238,7 @@ def _build_ttng_lp_chunk_output(
                       or pa.types.is_string(lhs_keys.type)
                       or pa.types.is_large_string(lhs_keys.type))
         embedding_arrays: list[pa.Array | pa.ChunkedArray] = [
-            lhs_keys.cast(pa.string()) if string_ids else lhs_keys,
+            lhs_keys.cast(pa.string() if string_ids else pa.int64(), safe=True),
             pa.array(np.full(n_rows, lhs_table)),
         ]
         embedding_names = ['ID', 'TYPE']
@@ -1920,11 +1920,15 @@ class DiskgraphNestedTrainer(Trainer):
         legacy LP table (LHS fkey / ``CLASS`` / ``SCORE``, one row per anchor,k)
         when predictions are requested. With ``return_embeddings`` also emits
         the ``create_lp_embedding_output`` table (LHS per anchor + the filtered
-        RHS catalog for two-tower/shallow-RHS).
+        RHS catalog for two-tower/shallow-RHS). Numeric embedding IDs use
+        signed int64; string embedding IDs retain their existing representation.
 
         Returns:
             The final prediction batch and its optional LHS embeddings as Arrow.
             Complete prediction and embedding streams are saved to output_dir.
+
+        Raises:
+            pa.ArrowInvalid: If a numeric embedding ID is outside the int64 range.
         """
         import math
 
@@ -2121,8 +2125,10 @@ class DiskgraphNestedTrainer(Trainer):
                 raw_pkeys = rhs_pk_arr[positions]
                 count = frame_end - frame_start
                 rhs_keys = pa.array(raw_pkeys, from_pandas=True)
-                if embedding_ids_as_string:
-                    rhs_keys = rhs_keys.cast(pa.string())
+                rhs_keys = rhs_keys.cast(
+                    pa.string() if embedding_ids_as_string else pa.int64(),
+                    safe=True,
+                )
                 arrays: list[pa.Array] = [
                     rhs_keys,
                     pa.array(np.full(count, rhs_table)),

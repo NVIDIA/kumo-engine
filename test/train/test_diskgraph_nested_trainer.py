@@ -3065,26 +3065,37 @@ class _LPCallbackTrainer:
         return None
 
 
-@pytest.mark.parametrize('rhs_pkeys', [
-    np.array(['item_a', 'item_b', 'item_c']),
-    np.array(['item_a', 'item_b', 'item_c'], dtype=object),
-    np.array([2**63 + 1, 2**63 + 2, 2**63 + 3], dtype=np.uint64),
-    np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=object),
-])
+@pytest.mark.parametrize('lhs_key_type', [pa.int64(), pa.uint64()])
+@pytest.mark.parametrize(
+    'rhs_pkeys',
+    [
+        np.array(['item_a', 'item_b', 'item_c']),
+        np.array(['item_a', 'item_b', 'item_c'], dtype=object),
+        np.array([2**63 + 1, 2**63 + 2, 2**63 + 3], dtype=np.uint64),
+        np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=object),
+        np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=np.uint64),
+        np.array([-1, 0, 1], dtype=np.int32),
+        np.array([-(2**63), -1, 2**63 - 1], dtype=np.int64),
+    ],
+)
 def test_predict_lp_emits_embeddings_when_requested(
-    tmp_path: Path, rhs_pkeys: np.ndarray,
+    tmp_path: Path,
+    rhs_pkeys: np.ndarray,
+    lhs_key_type: pa.DataType,
 ) -> None:
-    """Preserve typed RHS keys through prediction and embedding serialization."""
+    """Use checked int64 embedding IDs while preserving prediction key types."""
     import torch
 
-    lhs_key_type = pa.uint64() if rhs_pkeys.dtype.kind == 'u' else pa.int64()
-    step_outputs = [{
-        "pkey": pa.array([10, 11], type=lhs_key_type),  # 2 LHS anchors
-        "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
-        "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
-        "time": torch.tensor([1700000000, 1700000001]),
-        "lhs_embedding": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
-    }]
+    lhs_values = [-10, -11] if pa.types.is_signed_integer(lhs_key_type) else [10, 11]
+    step_outputs = [
+        {
+            "pkey": pa.array(lhs_values, type=lhs_key_type),  # 2 LHS anchors
+            "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
+            "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
+            "time": torch.tensor([1700000000, 1700000001]),
+            "lhs_embedding": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+        }
+    ]
     model = _TwoTowerStubModel(step_outputs)
     stub = _lp_stub(model, rhs_pkeys=rhs_pkeys)
     stub.pl_trainer.predict = lambda **_: step_outputs
@@ -3099,28 +3110,40 @@ def test_predict_lp_emits_embeddings_when_requested(
             shutdown_events.append(('defer-exit', phase))
 
     def shutdown_workers(phase):
-        output_exists = (tmp_path / 'out' / 'predictions.parquet' /
-                         'part-00000-00000.parquet').exists()
+        output_exists = (
+            tmp_path / 'out' / 'predictions.parquet' / 'part-00000-00000.parquet'
+        ).exists()
         shutdown_events.append(('shutdown', phase, output_exists))
 
     stub.datamodule.defer_dataloader_worker_shutdown = defer_shutdown
     stub.datamodule.shutdown_dataloader_workers = shutdown_workers
-    task = SimpleNamespace(train_table=SimpleNamespace(
-        foreign_key_columns=("USER_ID", "ITEM_ID")))
-
-    out = DiskgraphNestedTrainer._predict_lp(
-        stub,  # type: ignore[arg-type]
-        output_dir=str(tmp_path / "out"),
-        task=task,
-        return_embeddings=True,
+    task = SimpleNamespace(
+        train_table=SimpleNamespace(foreign_key_columns=("USER_ID", "ITEM_ID"))
     )
+
+    out_of_range = rhs_pkeys.dtype.kind == 'u' and bool(
+        (rhs_pkeys > np.iinfo(np.int64).max).any()
+    )
+    context = (
+        pytest.raises(pa.ArrowInvalid, match='not in range')
+        if out_of_range
+        else nullcontext()
+    )
+    with context:
+        out = DiskgraphNestedTrainer._predict_lp(
+            stub,  # type: ignore[arg-type]
+            output_dir=str(tmp_path / "out"),
+            task=task,
+            return_embeddings=True,
+        )
+    if out_of_range:
+        assert not any(path.is_file() for path in (tmp_path / 'out').rglob('*.parquet'))
+        return
 
     # Predictions still written:
     assert (tmp_path / "out" / "predictions.parquet").exists()
     assert isinstance(out, dg_nested_mod.PredOutput)
-    assert out.table.column("CLASS").to_pylist() == [
-        *rhs_pkeys, rhs_pkeys[0]
-    ]
+    assert out.table.column("CLASS").to_pylist() == [*rhs_pkeys, rhs_pkeys[0]]
     # Embeddings written and returned as Arrow:
     assert model._got is False
     assert out.embedding is not None
@@ -3134,12 +3157,18 @@ def test_predict_lp_emits_embeddings_when_requested(
     assert "EMBEDDING" in out.embedding.column_names
     # The returned value is the final bounded model batch; the persisted stream
     # contains all LHS anchors followed by the partition's RHS catalog.
-    embedding_df = pd.read_parquet(tmp_path / "out" / "embeddings.parquet")
+    embedding_table = pq.read_table(tmp_path / "out" / "embeddings.parquet")
+    expected_id_type = (
+        pa.string() if rhs_pkeys.dtype.kind in {'O', 'S', 'U'} else pa.int64()
+    )
+    assert embedding_table.schema.field('ID').type == expected_id_type
+    assert out.embedding.schema.field('ID').type == expected_id_type
+    embedding_df = embedding_table.to_pandas()
     assert list(embedding_df["ID"].astype(str)) == [
-        "10", "11", *map(str, rhs_pkeys)
+        *map(str, lhs_values),
+        *map(str, rhs_pkeys),
     ]
-    assert list(
-        embedding_df["TYPE"]) == ["users", "users", "items", "items", "items"]
+    assert list(embedding_df["TYPE"]) == ["users", "users", "items", "items", "items"]
     assert len(out.embedding.column("EMBEDDING")[0].as_py()) == 2
 
 
@@ -3275,14 +3304,23 @@ def test_predict_lp_prediction_outputs_preserve_top_k_behavior(
     task = SimpleNamespace(train_table=SimpleNamespace(
         foreign_key_columns=('USER_ID', 'ITEM_ID')))
 
-    DiskgraphNestedTrainer._predict_lp(
-        stub,  # type: ignore[arg-type]
-        output_dir=str(tmp_path / 'out'),
-        task=task,
-        return_embeddings=return_embeddings,
-        return_predictions=True,
-        top_k=top_k,
-    )
+    out_of_range = (return_embeddings and isinstance(rhs_keys[0], int)
+                    and rhs_keys[0] > np.iinfo(np.int64).max)
+    context = (pytest.raises(pa.ArrowInvalid, match='not in range')
+               if out_of_range else nullcontext())
+    with context:
+        DiskgraphNestedTrainer._predict_lp(
+            stub,  # type: ignore[arg-type]
+            output_dir=str(tmp_path / 'out'),
+            task=task,
+            return_embeddings=return_embeddings,
+            return_predictions=True,
+            top_k=top_k,
+        )
+    if out_of_range:
+        assert not any(path.is_file()
+                       for path in (tmp_path / 'out').rglob('*.parquet'))
+        return
 
     assert model.pred_top_k == expected_top_k
     assert (tmp_path / 'out' / 'predictions.parquet' /
