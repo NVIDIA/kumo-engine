@@ -2230,6 +2230,9 @@ class PreparedBatchPlan:
         columnar=False,
         deduplicate_edges=False,
         encoding_model=None,
+        row_boundaries=None,
+        skip_graphs=False,
+        model_adapter=None,
     ) -> Batch:
         # Native buffers and the requested encoding surface are independent:
         # inspectable output still permits Raw values without tensor encodings.
@@ -2243,12 +2246,16 @@ class PreparedBatchPlan:
         for name, prepared in self._prepared_inputs.items():
             if isinstance(prepared.spec.source, OccurrencesOf):
                 rows[name] = _occurrence_rows(name, self._input_state, rows, values)
+        if row_boundaries is not None:
+            row_boundaries.update({name: rows_.boundaries for name, rows_ in rows.items()})
         entity_ids = (
             values.entity_ids if model else tuple(_history(value).entity_id for value in values)
         )
         result, targets = {}, {}
         for name, prepared in self._prepared_inputs.items():
             if isinstance(prepared.spec.representation, Graph):
+                if skip_graphs:
+                    continue
                 graph = SimpleNamespace(
                     source=prepared.spec.source.name,
                     node_fields=prepared.spec.representation.node_fields,
@@ -2289,6 +2296,25 @@ class PreparedBatchPlan:
                 result[name] = self._source.sample_graph(
                     self.sample, graph, prepared.state, roots, seed, epoch
                 )
+            elif (
+                model_adapter is not None
+                and not isinstance(prepared.spec.representation.row, Columns)
+                and not any(
+                    getattr(target, "input", None) == name for target in self.spec.targets.values()
+                )
+                and (
+                    adapted := model_adapter.encode_input(
+                        name,
+                        prepared.spec,
+                        lambda: _token_rows(
+                            name, prepared, rows[name], self._input_state, model=encoding_model
+                        ),
+                        rows[name].boundaries,
+                    )
+                )
+                is not NotImplemented
+            ):
+                result[name] = adapted
             elif isinstance(prepared.spec.representation.row, Columns):
                 result[name] = _column_output(
                     prepared, rows[name], model=encoding_model, state=self._input_state

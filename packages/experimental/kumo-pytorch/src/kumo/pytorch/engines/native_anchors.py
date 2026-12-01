@@ -22,7 +22,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
-from diskgraph import SamplingPlan
+from diskgraph import RuntimeLengthCache, SamplingPlan
 
 from kumo.pytorch._storage import verify_task_manifest
 from kumo.pytorch.anchors import ALL_ANCHORS, AllAnchors, AnchorTable
@@ -94,7 +94,7 @@ class NativeAnchors:
         )
         self.path = Path(self._scratch.name)
         self._closed = False
-        self._length_caches = {}
+        self._length_caches: dict[tuple[str, str], RuntimeLengthCache] = {}
         self._last_length_planning_stats = (0, 0)
         try:
             self._materialize(pq)
@@ -219,11 +219,12 @@ class NativeAnchors:
             for writer in writers.values():
                 writer.close()
         self.snapshot_digest = snapshot.hexdigest()
+        stage_manifest: dict[str, dict[str, object]] = {}
         manifest = {
             "kind": "diskgraph_task_dataset",
             "graph": {"index_path": str(view)},
             "task": {"is_temporal": table.as_of_time is not None},
-            "stages": {},
+            "stages": stage_manifest,
         }
         if self._stages:
             specs = []
@@ -244,7 +245,7 @@ class NativeAnchors:
                         },
                     }
                 )
-                manifest["stages"][stage["name"]] = {
+                stage_manifest[stage["name"]] = {
                     "table_name": stage["name"],
                     "index_path": str(extension),
                     "row_count": stage["count"],
@@ -409,8 +410,8 @@ class NativeAnchors:
         from kumo.pytorch.data.model import ModelSourceBatch
 
         pa = self._pa
-        key = next(k for k in runtime["raw_features"] if k.endswith("/" + stage["name"]))
-        data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+        key = next(k for k in runtime.raw_features if k.endswith("/" + stage["name"]))
+        data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
         for name, alias in self._aliases.items():
             values = data[alias]
@@ -447,7 +448,7 @@ class NativeAnchors:
             if table.sample_id
             else tuple(data["anchor_position"].to_pylist()),
             entity_ids=tuple(columns[table.entity_id].to_pylist()),
-            evaluation_times=tuple(runtime["task"]["seed_timestamps"].to_pylist())
+            evaluation_times=tuple(runtime.task.seed_timestamps.to_pylist())
             if table.as_of_time
             else (0,) * n,
             entity_type=self._sample.entity.entity_type,
@@ -827,6 +828,8 @@ class NativeAnchors:
         output_format,
         deduplicate_edges=False,
         padding_anchor=None,
+        retrieval_group_size=1,
+        model_adapter=None,
     ):
         """One native iterator call per batch; no request objects or re-batching."""
         from dataclasses import replace
@@ -912,7 +915,7 @@ class NativeAnchors:
                 stage, **options, shuffle=shuffle, rank=rank, world_size=world_size
             )
             for runtime in iterator:
-                ids = runtime["task"]["tt_stage_node_ids"]
+                ids = runtime.task.tt_stage_node_ids
                 n = len(ids)
                 if first is None:
                     first = ids[0].as_py()
@@ -940,6 +943,65 @@ class NativeAnchors:
                     padding_stage,
                 )
 
+        group_size = retrieval_group_size
+        # Rank padding retains its existing ordinary iterator. Grouping changes
+        # execution only; it must not redefine equal-step or inspection policy.
+        if group_size > 1 and world_size == 1 and output_format == "model" and history:
+            from types import SimpleNamespace
+
+            from kumo.pytorch.contract.batch import Graph
+            from kumo.pytorch.output import batch_views
+
+            iterator = self._iter(
+                stage, **options, shuffle=shuffle, rank=rank, world_size=world_size
+            )
+            minimum = size if drop_last and length_planning is None else 0
+            while (group := iterator.next_history_group(group_size, minimum)) is not None:
+                runtime, sizes, graph_batches = group
+                anchors = self._batch_values(stage, runtime)
+                if sample.entity.available_from is not None:
+                    source._validate_root_ids_availability(
+                        sample, runtime.task.seed_node_ids.to_pylist(), anchors.evaluation_times
+                    )
+                with runtime_features(source, runtime):
+                    values = source.build_model_batch(sample, runtime, anchors, compiled)
+                    values = replace(
+                        values,
+                        merged_events={
+                            key: runtime.history_merges[str(i)] for i, key in enumerate(merge_keys)
+                        },
+                    )
+                    row_bounds = {}
+                    wide = assembler._collate(
+                        values,
+                        epoch=epoch,
+                        seed=seed,
+                        model=True,
+                        row_boundaries=row_bounds,
+                        skip_graphs=True,
+                        model_adapter=model_adapter,
+                    )
+                for index, batch in enumerate(batch_views(wide, sizes, row_bounds, assembler.spec)):
+                    if length_planning is None and batch.batch_size < size and drop_last:
+                        continue
+                    if graph_batches:
+                        inputs = dict(batch.inputs)
+                        for name, prepared in assembler._prepared_inputs.items():
+                            if isinstance(prepared.spec.representation, Graph):
+                                graph = SimpleNamespace(
+                                    source=prepared.spec.source.name,
+                                    node_fields=prepared.spec.representation.node_fields,
+                                    topology=prepared.spec.representation.topology,
+                                )
+                                inputs[name] = source.sample_graph_batch(
+                                    sample, graph, prepared.state, graph_batches[index]
+                                )
+                        batch = replace(batch, inputs=inputs)
+                    yield _surface_padding(batch)
+            if length_planning is not None:
+                self._last_length_planning_stats = iterator.length_planning_stats()
+            return
+
         for runtime, padded, runtime_stage in runtime_batches():
             anchors = self._batch_values(runtime_stage, runtime)
             if length_planning is None and anchors.batch_size < size and drop_last:
@@ -947,7 +1009,7 @@ class NativeAnchors:
             if sample.entity.available_from is not None:
                 source._validate_root_ids_availability(
                     sample,
-                    runtime["task"]["seed_node_ids"].to_pylist(),
+                    runtime.task.seed_node_ids.to_pylist(),
                     anchors.evaluation_times,
                 )
             if padded:
@@ -977,7 +1039,7 @@ class NativeAnchors:
                 values = replace(
                     values,
                     merged_events={
-                        key: runtime["history_merges"][str(i)] for i, key in enumerate(merge_keys)
+                        key: runtime.history_merges[str(i)] for i, key in enumerate(merge_keys)
                     },
                 )
                 batch = _surface_padding(
@@ -989,14 +1051,15 @@ class NativeAnchors:
                         seed=seed,
                         model=True,
                         encoding_model=output_format == "model",
+                        model_adapter=model_adapter,
                     )
                 )
             yield batch
 
     def _requests(self, stage: Any, runtime: Any) -> list[SampleRequest]:
         pa = self._pa
-        key = next(name for name in runtime["raw_features"] if name.endswith("/" + stage["name"]))
-        data = pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+        key = next(name for name in runtime.raw_features if name.endswith("/" + stage["name"]))
+        data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
         for name, alias in self._aliases.items():
             values = data[alias]
@@ -1043,21 +1106,17 @@ class NativeAnchors:
                 rank=(rank - offset) % world_size,
                 world_size=world_size,
             ):
-                yield from (
-                    offset + value for value in batch["task"]["tt_stage_node_ids"].to_pylist()
-                )
+                yield from (offset + value for value in batch.task.tt_stage_node_ids.to_pylist())
             offset += stage["count"]
 
     def _stage_rows(self, stage: Any, offset: int):
         for runtime in self._iter(stage, projections={name: [] for name in self._source._tables}):
-            key = next(
-                name for name in runtime["raw_features"] if name.endswith("/" + stage["name"])
-            )
-            data = self._pa.Table.from_batches(runtime["raw_features"][key]["record_batches"])
+            key = next(name for name in runtime.raw_features if name.endswith("/" + stage["name"]))
+            data = self._pa.Table.from_batches(runtime.raw_features[key].record_batches)
             rows = self._requests(stage, runtime)
             yield from zip(
                 data["anchor_position"].to_pylist(),
-                (offset + i for i in runtime["task"]["tt_stage_node_ids"].to_pylist()),
+                (offset + i for i in runtime.task.tt_stage_node_ids.to_pylist()),
                 rows,
                 strict=True,
             )
@@ -1183,6 +1242,8 @@ class NativeAnchors:
         drop_last: bool | None,
         output_format: str,
         deduplicate_edges: bool = False,
+        retrieval_group_size: int = 1,
+        model_adapter=None,
     ):
         """Read native anchor batches and retain the existing fitted assembler.
 
@@ -1229,7 +1290,7 @@ class NativeAnchors:
         }
         name = next(iter(neighborhoods)) if fixed and len(neighborhoods) == 1 else None
         plan = None
-        projections = {table: [] for table in source._tables}
+        projections: dict[str, list[str]] = {table: [] for table in source._tables}
         if name is not None:
             plan, _ = source._sampling_plan(self._sample.neighborhoods[name])
             for prepared in assembler._prepared_inputs.values():
@@ -1316,7 +1377,7 @@ class NativeAnchors:
                             )
                             first_owned = (
                                 candidate,
-                                runtime["task"]["tt_stage_node_ids"][0].as_py(),
+                                runtime.task.tt_stage_node_ids[0].as_py(),
                             )
                             break
                     else:
@@ -1344,6 +1405,8 @@ class NativeAnchors:
                     output_format=output_format,
                     deduplicate_edges=deduplicate_edges,
                     padding_anchor=padding_anchor,
+                    retrieval_group_size=retrieval_group_size,
+                    model_adapter=model_adapter,
                 )
             return
 
@@ -1386,11 +1449,11 @@ class NativeAnchors:
             if requests and first is None:
                 first = requests[0]
             if runtime is not None:
-                runtime["_anchor_roots"] = tuple(
+                runtime.metadata["_anchor_roots"] = tuple(
                     (request.sample_id, request.entity_id, source._cutoff(request.as_of_time))
                     for request in requests
                 )
-                runtime["_anchor_neighborhood"] = name
+                runtime.metadata["_anchor_neighborhood"] = name
             if not pending and len(requests) == size:
                 yield from assemble(requests, runtime, False)
             else:

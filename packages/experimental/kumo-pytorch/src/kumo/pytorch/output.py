@@ -229,3 +229,195 @@ def flatten_rows(
         occurrences=take(rows.occurrences, -1),
         source_indices=None if rows.source_indices is None else take(rows.source_indices, -1),
     )
+
+
+def _layout_view(value, start, stop, *, width=None):
+    """Slice contiguous rows; only small ragged-boundary metadata is rebuilt."""
+    if not isinstance(value, dict):
+        if isinstance(value, torch.Tensor):
+            if value.ndim == 0:
+                return value
+            selected = value[start:stop]
+            return selected[:, :width] if width is not None and value.ndim > 1 else selected
+        if isinstance(value, tuple):
+            return value[start:stop]
+        return value
+    # Each offsets array delimits the next storage axis. Attention metadata is
+    # derived again from the sliced offsets, never copied from the wider group.
+    boundary = next(
+        (key for key in ("offsets", "occurrence_offsets", "piece_offsets") if key in value), None
+    )
+    if boundary is not None:
+        bounds = value[boundary]
+        begin, end = int(bounds[start]), int(bounds[stop])
+        payload = {
+            key: item
+            for key, item in value.items()
+            if key != boundary and not key.endswith("cu_seqlens") and not key.endswith("max_seqlen")
+        }
+        if boundary == "piece_offsets":
+            # Text validity belongs to source rows, while IDs/field provenance
+            # belong to pieces. Their sizes can coincide: never infer the axis.
+            result = {
+                key: _layout_view(item, start, stop)
+                if key == "valid"
+                else _layout_view(item, begin, end)
+                for key, item in payload.items()
+            }
+        else:
+            result = _layout_view(payload, begin, end)
+        result[boundary] = bounds[start : stop + 1] - begin
+        return result
+    return {
+        key: _layout_view(item, start, stop, width=width)
+        for key, item in value.items()
+        if not key.endswith("cu_seqlens") and not key.endswith("max_seqlen")
+    }
+
+
+def _sequence_view(value, start, stop, row_bounds):
+    """Restore one logical sequence batch, including event-local provenance."""
+    row_start = int(row_bounds[start])
+    if callable(getattr(value, "slice_samples", None)):
+        return value.slice_samples(start, stop)
+    if "sequence" in value:
+        sequence = value["sequence"]
+        if "offsets" in sequence:
+            event_start, event_stop = map(int, sequence["offsets"][[start, stop]])
+            selected_sequence = _layout_view(sequence, start, stop)
+        else:
+            counts = sequence["valid"].sum(1)
+            event_start = int(counts[:start].sum())
+            event_stop = event_start + int(counts[start:stop].sum())
+            width = int(counts[start:stop].max()) if stop > start else 0
+            selected_sequence = _layout_view(sequence, start, stop, width=width)
+        fields = {
+            key: item
+            for key, item in value.items()
+            if key not in {"sequence", "owner", "history_position"}
+        }
+        if "field_offsets" in fields:
+            fields["offsets"] = fields.pop("field_offsets")
+            result = _layout_view(fields, event_start, event_stop)
+            result["field_offsets"] = result.pop("offsets")
+        else:
+            width = (
+                int(fields["valid"][event_start:event_stop].sum(1).max())
+                if event_stop > event_start
+                else 0
+            )
+            result = _layout_view(fields, event_start, event_stop, width=width)
+        if "owner" in value:
+            result["owner"] = value["owner"][event_start:event_stop] - start
+        if "history_position" in value:
+            result["history_position"] = value["history_position"][event_start:event_stop]
+        indices = selected_sequence["event_indices"]
+        selected_sequence["event_indices"] = torch.where(
+            selected_sequence["valid"], indices - event_start, indices
+        )
+        result["sequence"] = selected_sequence
+    else:
+        valid = value.get("valid")
+        width = (
+            int(valid[start:stop].sum(1).max())
+            if (isinstance(valid, torch.Tensor) and valid.ndim == 2 and stop > start)
+            else None
+        )
+        result = _layout_view(value, start, stop, width=width)
+    if "source_event_indices" in result:
+        indices = result["source_event_indices"]
+        result["source_event_indices"] = torch.where(
+            result["valid"] & (indices >= 0), indices - row_start, indices
+        )
+    return result
+
+
+def _columns_view(value, start, stop):
+    if "valid" not in value:
+        return {name: _layout_view(column, start, stop) for name, column in value.items()}
+    if "offsets" in value:
+        bounds = value["offsets"]
+        lo, hi = int(bounds[start]), int(bounds[stop])
+        result = {"offsets": bounds[start : stop + 1] - lo, "valid": value["valid"][lo:hi]}
+        width = None
+    else:
+        lo, hi = start, stop
+        width = int(value["valid"][start:stop].sum(1).max()) if stop > start else 0
+        result = {"valid": value["valid"][start:stop, :width]}
+    for name, column in value.items():
+        if (
+            name in {"valid", "offsets"}
+            or name.endswith("cu_seqlens")
+            or name.endswith("max_seqlen")
+        ):
+            continue
+        # Expanding columns carry their own parallel sample boundaries even
+        # when the scalar columns use an ordinary padded/packed event axis.
+        result[name] = (
+            _layout_view(column, start, stop)
+            if "offsets" in column
+            else _layout_view(column, lo, hi, width=width)
+        )
+    return result
+
+
+def batch_views(batch, sizes, row_boundaries, spec):
+    """Restore logical batches after grouped retrieval without copying payloads.
+
+    Graph values are supplied separately by the native iterator; they must never
+    be sliced as if graph-local node/edge IDs were a sample axis.
+    """
+    from kumo.pytorch.contract.batch import Batch, Columns, Flatten, Graph, NextTokenTarget
+
+    if sum(sizes) != batch.batch_size or any(size <= 0 for size in sizes):
+        raise ValueError("logical batch sizes do not match grouped anchors")
+    start = 0
+    for size in sizes:
+        stop = start + size
+        inputs = {}
+        for name, value in batch.inputs.items():
+            if isinstance(spec.inputs[name].representation, Graph):
+                continue
+            bounds = row_boundaries[name]
+            inputs[name] = (
+                _columns_view(value, start, stop)
+                if isinstance(spec.inputs[name].representation.row, Columns)
+                else _sequence_view(value, start, stop, bounds)
+            )
+        targets = {}
+        for name, value in batch.targets.items():
+            target = spec.targets[name]
+            input_name = getattr(target, "input", None)
+            if input_name is not None and input_name in row_boundaries and isinstance(value, dict):
+                bounds = row_boundaries[input_name]
+                if isinstance(spec.inputs[input_name].representation.history, Flatten):
+                    lo, hi = start, stop
+                else:
+                    lo, hi = int(bounds[start]), int(bounds[stop])
+                valid = inputs[input_name].get("valid")
+                width = (
+                    int(valid.shape[1])
+                    if isinstance(valid, torch.Tensor) and valid.ndim == 2
+                    else None
+                )
+                if isinstance(target, NextTokenTarget) and "offsets" not in value:
+                    width = int(value["valid"][start:stop].sum(1).max())
+                targets[name] = _layout_view(value, lo, hi, width=width)
+            else:
+                targets[name] = _layout_view(value, start, stop)
+        metadata = {
+            key: _layout_view(value, start, stop)
+            if key
+            in {
+                "sample_ids",
+                "entity_ids",
+                "as_of_time",
+                "splits",
+                "request_metadata",
+                "is_padding",
+            }
+            else value
+            for key, value in batch.metadata.items()
+        }
+        yield Batch(kernel_metadata(inputs), kernel_metadata(targets), metadata)
+        start = stop
