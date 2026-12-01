@@ -1527,19 +1527,28 @@ class DiskgraphNestedTrainer(Trainer):
             )
         job_timestamp = None
         if job_start_time is not None:
-            job_timezone = (
-                datetime.fromisoformat(job_start_time).tzinfo
+            job_time = (
+                datetime.fromisoformat(job_start_time)
                 if isinstance(job_start_time, str)
-                else getattr(job_start_time, 'tzinfo', None)
+                else job_start_time
             )
-            job_type = pa.timestamp('ns', tz=job_timezone)
+            job_offset = (
+                job_time.utcoffset()
+                if getattr(job_time, 'tzinfo', None) is not None
+                else None
+            )
+            job_type = pa.timestamp('ns', tz='UTC' if job_offset is not None else None)
             job_array = (
                 pa.array([job_start_time]).cast(job_type)
                 if isinstance(job_start_time, str)
                 else pa.array([job_start_time], type=job_type)
             )
-            if job_type.tz is not None:
-                job_array = pc.local_timestamp(job_array)
+            # Arrow 16 cannot resolve fixed-offset zones in local_timestamp.
+            job_array = job_array.cast(pa.timestamp('ns'))
+            if job_offset is not None:
+                job_array = pc.add_checked(
+                    job_array, pa.scalar(job_offset, type=pa.duration('ns'))
+                )
             job_timestamp = job_array[0]
 
         def _build_output(
