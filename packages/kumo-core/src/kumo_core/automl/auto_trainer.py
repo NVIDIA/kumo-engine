@@ -1313,7 +1313,6 @@ class AutoTrainer:
         instrumentation: TrainingInstrumentation,
         task: ResolvedNumericalTask | None = None,
         random_state_seed: int | None = None,
-        overwrite_train_table_edge: bool | None = True,
     ) -> 'AutoTrainer':
         r"""Creates an :class:`AutoTrainer` instance from a job config.
 
@@ -1322,8 +1321,6 @@ class AutoTrainer:
             random_state_seed: Random seed for reproducible results.
             task: Fully resolved numerical task to train. If omitted, the
                 runtime resolves the task named by the job config.
-            overwrite_train_table_edge: Determines if train table edges should
-                be overwritten even if they exist.
         """
         # Construct the task and auto trainer config.
         if task is not None and task.name != job_config.task_name:
@@ -1347,7 +1344,6 @@ class AutoTrainer:
             runtime=runtime,
             instrumentation=instrumentation,
             random_state_seed=random_state_seed,
-            overwrite_train_table_edge=overwrite_train_table_edge,
             checkpoint_path=checkpoint_path,
             checkpoint_encoder_dir=checkpoint_encoder_dir,
             home_dir=job_config.home_dir,

@@ -111,6 +111,7 @@ def test_calendar_parts_without_utc_zoneinfo(tmp_path, parquet_anchors):
         ),
     )
     cutoff = 1709251200  # 2024-03-01 00:00 UTC
+    requests = tuple(api.SampleRequest(str(i), i, cutoff) for i in ids)
     if parquet_anchors:
         path = tmp_path / "anchors.parquet"
         pq.write_table(
@@ -124,11 +125,16 @@ def test_calendar_parts_without_utc_zoneinfo(tmp_path, parquet_anchors):
         )
         anchors = api.AnchorTable(api.Parquet(str(path)), "id", "at")
     else:
-        anchors = tuple(api.SampleRequest(str(i), i, cutoff) for i in ids)
+        anchors = requests
     dataset = api.Dataset({"users": api.Parquet(str(source))})
     engine = api.DiskGraphEngine(num_threads=1)
     with api.prepare(contract, dataset, engine) as plan, plan.materialize(anchors) as task:
-        values = next(task.batches(batch_size=len(ids), shuffle=False)).inputs["entity"]
+        batches = (
+            task.batches(batch_size=len(ids))
+            if parquet_anchors
+            else task.request_batches(requests, batch_size=len(ids))
+        )
+        values = next(batches).inputs["entity"]
     assert values["time"]["values"].equals(times)
     for part, wanted in expected.items():
         result = values[part]
@@ -279,6 +285,7 @@ def test_native_request_reconstruction_preserves_ns_without_pandas():
                     raise ModuleNotFoundError('pandas deliberately unavailable')
         sys.meta_path.insert(0, WithoutPandas())
         import pyarrow as pa
+        from diskgraph import RuntimeBatch, RuntimeFeatureBlock
         from kumo.pytorch import api
         from kumo.pytorch.engines.native_anchors import NativeAnchors
         anchors = NativeAnchors.__new__(NativeAnchors)
@@ -288,9 +295,12 @@ def test_native_request_reconstruction_preserves_ns_without_pandas():
         anchors._ipc = set()
         anchors._table = api.AnchorTable(api.Parquet('unused'), 'entity', 'at')
         batch = pa.record_batch({'entity': [1], 'at': [1], 'anchor_position': [0]})
-        requests = anchors._requests({'name': 'one', 'split': None}, {
-            'raw_features': {'anchors/one': {'record_batches': [batch]}}
+        runtime = RuntimeBatch(raw_features={
+            'anchors/one': RuntimeFeatureBlock(
+                key='anchors/one', num_rows=1, record_batches=[batch],
+            ),
         })
+        requests = anchors._requests({'name': 'one', 'split': None}, runtime)
         assert requests[0].as_of_time.value == 1
         assert 'pandas' not in sys.modules
     """)
@@ -916,7 +926,8 @@ def test_graph_timestamp_fields_keep_declared_units(tmp_path, unit, native_ancho
             }
         ),
     )
-    anchors = [api.SampleRequest("one", 1, 2)]
+    requests = [api.SampleRequest("one", 1, 2)]
+    anchors = requests
     if native_anchors:
         path = tmp_path / "anchors.parquet"
         pq.write_table(pa.table({"entity": [1], "at": [2]}), path)
@@ -941,7 +952,12 @@ def test_graph_timestamp_fields_keep_declared_units(tmp_path, unit, native_ancho
         engine,
     ) as plan:
         with plan.materialize(anchors) as task:
-            batch = next(iter(task.batches(batch_size=1, output_format="model", shuffle=False)))
+            batches = (
+                task.batches(batch_size=1, output_format="model")
+                if native_anchors
+                else task.request_batches(requests, batch_size=1, output_format="model")
+            )
+            batch = next(batches)
             nodes = batch.inputs["graph"]["nodes"]["events"]
             assert dict(
                 zip(
@@ -969,7 +985,12 @@ def test_graph_timestamp_fields_keep_declared_units(tmp_path, unit, native_ancho
     with api.prepare(contract=contract, engine=reopened) as plan:
         assert plan.contract.fingerprint == fingerprint
         with plan.materialize(anchors, fitted=fitted) as task:
-            batch = next(task.batches(batch_size=1, output_format="model", shuffle=False))
+            batches = (
+                task.batches(batch_size=1, output_format="model")
+                if native_anchors
+                else task.request_batches(requests, batch_size=1, output_format="model")
+            )
+            batch = next(batches)
             nodes = batch.inputs["graph"]["nodes"]["events"]
             assert dict(
                 zip(

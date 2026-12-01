@@ -14,7 +14,7 @@ import torch
 from kumo.pytorch import api
 from kumo.pytorch.engines.native_anchors import NativeAnchors
 
-pytest.importorskip("diskgraph", reason="requires the optional native DiskGraph engine")
+diskgraph = pytest.importorskip("diskgraph", reason="requires the optional native DiskGraph engine")
 
 
 @pytest.fixture
@@ -180,7 +180,9 @@ def test_gnn_handoff_reuses_sampling_and_projected_features(native_task, monkeyp
     plan, task, table = native_task
     source = task._assembler._source
     expected = list(
-        task.batches(task._anchors.fetch(frozenset({"train"}), range(4)), output_format="model")
+        task.request_batches(
+            task._anchors.fetch(frozenset({"train"}), range(4)), output_format="model"
+        )
     )
 
     def unexpected(*args, **kwargs):
@@ -261,7 +263,9 @@ def test_native_single_split_padding_keeps_columnar_batch_path(
     task = plan.materialize(replace(table, split=None), fitted=original.fitted_state)
     requests = task._anchors.fetch(api.ALL_ANCHORS, range(7))
     expected = [
-        list(task.batches(requests, rank=rank, world_size=world_size, output_format="model"))
+        list(
+            task.request_batches(requests, rank=rank, world_size=world_size, output_format="model")
+        )
         for rank in range(world_size)
     ]
 
@@ -466,13 +470,16 @@ Path(result).write_text(json.dumps([task._anchors._temporary.name, str(task._anc
 
 
 @pytest.mark.parametrize(
-    "column,value,match",
+    "column,value,match,error",
     [
-        ("entity", "missing", "unknown graph entity"),
-        ("cutoff", None, "cannot be NULL"),
+        ("entity", "missing", "unknown graph entity", ValueError),
+        ("entity", None, "null primary key", diskgraph.DiskgraphDataError),
+        ("cutoff", None, "cannot be NULL", ValueError),
     ],
 )
-def test_invalid_native_anchors_do_not_drop_rows(native_task, tmp_path, column, value, match):
+def test_invalid_native_anchors_do_not_drop_rows(
+    native_task, tmp_path, column, value, match, error
+):
     plan, task, table = native_task
     data = pq.read_table(table.source.path)
     altered = pa.array([value] + data[column].to_pylist()[1:], type=data[column].type)
@@ -480,7 +487,7 @@ def test_invalid_native_anchors_do_not_drop_rows(native_task, tmp_path, column, 
     invalid = tmp_path / "invalid.parquet"
     pq.write_table(data, invalid)
     before = set(tmp_path.glob(".anchors-*"))
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         plan.materialize(replace(table, source=api.Parquet(str(invalid))), fitted=task.fitted_state)
     assert set(tmp_path.glob(".anchors-*")) == before
 
@@ -523,7 +530,7 @@ def test_sequence_native_anchors_reuse_ids_and_existing_temporal_loader(
         with plan.materialize(table, fit_split="train") as task:
             assert isinstance(task._anchors, NativeAnchors)
             requests = task._anchors.fetch(frozenset({"train"}), range(4))
-            expected = list(task.batches(requests, output_format="model"))
+            expected = list(task.request_batches(requests, output_format="model"))
             source = task._assembler._source
             sampler = source._sampler
 
@@ -581,7 +588,9 @@ def test_native_sequence_iterator_retrieves_and_merges_without_python_requests(
         with plan.materialize(table, fit_split="train") as task:
             requests = task._anchors.fetch(frozenset({"train"}), range(4))
             expected = list(
-                task.batches(requests, rank=rank, world_size=world_size, output_format="model")
+                task.request_batches(
+                    requests, rank=rank, world_size=world_size, output_format="model"
+                )
             )
             source = task._assembler._source
 

@@ -52,6 +52,7 @@ fn users_pk_int64_table(parquet_path: &str) -> TableSpec {
     TableSpec {
         name: "users".to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "user_id".to_string(),
             source_dtype: None,
             ingested_dtype: IngestedType::Int64,
@@ -87,6 +88,7 @@ fn orders_table(parquet_path: &str) -> TableSpec {
         name: "orders".to_string(),
         columns: vec![
             ColumnSpec {
+                source_name: None,
                 name: "order_id".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::Int64,
@@ -99,6 +101,7 @@ fn orders_table(parquet_path: &str) -> TableSpec {
                 multicategorical_delimiter: None,
             },
             ColumnSpec {
+                source_name: None,
                 name: "user_id".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::Int64,
@@ -136,6 +139,7 @@ fn seed_table_spec(parquet_path: &str) -> TableSpec {
         name: "train_seeds".to_string(),
         columns: vec![
             ColumnSpec {
+                source_name: None,
                 name: "ENTITY1".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::Int64,
@@ -148,6 +152,7 @@ fn seed_table_spec(parquet_path: &str) -> TableSpec {
                 multicategorical_delimiter: None,
             },
             ColumnSpec {
+                source_name: None,
                 name: "TIMESTAMP".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::Timestamp,
@@ -160,6 +165,7 @@ fn seed_table_spec(parquet_path: &str) -> TableSpec {
                 multicategorical_delimiter: None,
             },
             ColumnSpec {
+                source_name: None,
                 name: "TARGET1".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::Float64,
@@ -174,6 +180,7 @@ fn seed_table_spec(parquet_path: &str) -> TableSpec {
             // Synthetic resolution column: filled at ingest by resolving
             // ENTITY1 → users (never written into the seed parquet).
             ColumnSpec {
+                source_name: None,
                 name: "entity_node_id".to_string(),
                 source_dtype: None,
                 ingested_dtype: IngestedType::UInt64,
@@ -431,6 +438,7 @@ fn ingest_tiny_parent_index_impl(
     let table = TableSpec {
         name: table_name.to_string(),
         columns: vec![ColumnSpec {
+            source_name: None,
             name: "user_id".to_string(),
             source_dtype: None,
             ingested_dtype: pk_dtype.clone(),
@@ -795,6 +803,7 @@ fn ingest_users_orders_parent_index(parent_root: &Path, n_users: i64) -> Result<
     let mut orders = orders_table(orders_pq.to_str().unwrap());
     // Add order_time as a column on the orders TableSpec.
     orders.columns.push(ColumnSpec {
+        source_name: None,
         name: "order_time".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Timestamp,
@@ -1207,11 +1216,11 @@ fn test_engine_from_reader_exposes_merged_catalog() {
 //   2. Walks seed.edges.bin for each batch row → task.seed_node_ids
 //      (the parent entity row ids, pre-resolved at Phase 1 ingest).
 //   3. Calls engine.sample() with the resolved parent ids as the seed,
-//      a RuntimeBatchOutput collator, and the seed-namespace's rel ids
+//      a SamplingBatchOutput collator, and the seed-namespace's rel ids
 //      registered as seed_src_rel_ids (belt-and-suspenders — they aren't
 //      reachable from this entry point, but the filter stays correct if
 //      the entry point is ever changed).
-//   4. Returns a RuntimeBatch matching PR 28765's runtime_batch_to_hetero
+//   4. Returns a SamplingBatch matching PR 28765's runtime_batch_to_hetero
 //      contract.
 // ---------------------------------------------------------------------------
 
@@ -1628,6 +1637,7 @@ fn test_sample_runtime_batch_seed_topology_excluded_features_preserved() {
     seed_table.columns.insert(
         seed_table.columns.len() - 1,
         ColumnSpec {
+            source_name: None,
             name: "FEAT1".to_string(),
             source_dtype: None,
             ingested_dtype: IngestedType::Float64,
@@ -1826,6 +1836,7 @@ fn test_sample_runtime_batch_excludes_all_sibling_stage_seed_namespaces() {
     // seed_columns() is ENTITY1/TIMESTAMP/TARGET1; add FEAT1 so it's ingested.
     let mut columns = seed_columns();
     columns.push(ColumnSpec {
+        source_name: None,
         name: "FEAT1".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Float64,
@@ -2158,7 +2169,7 @@ fn test_sample_runtime_batch_hop1_temporal_filter_no_leak() {
 fn run_sample_runtime_batch_with_flags(
     fused: bool,
     swap_edge_direction: bool,
-) -> diskgraph_engine::output::RuntimeBatch {
+) -> diskgraph_engine::output::SamplingBatch {
     use diskgraph_core::dataset::DatasetId;
     use diskgraph_core::sampling::{
         AbsentKeyPolicy, FanoutSpec, LayerSpec, SamplingFlags, SamplingMode, SamplingPlan,
@@ -2456,7 +2467,7 @@ fn test_sample_runtime_batch_swap_edge_direction_preserves_rel_name() {
 // threshold (env-var overridable). Below threshold → fused (cache locality);
 // above → non-fused (parallel map-reduce amortizes memory latency).
 //
-// Both modes still produce the same RuntimeBatch shape; this heuristic is
+// Both modes still produce the same SamplingBatch shape; this heuristic is
 // purely about which sampler dispatch path is more efficient for the
 // workload. Pinned by tests `test_sample_runtime_batch_{fused,non_fused}_path`.
 //
@@ -2639,6 +2650,7 @@ fn ingest_one_extension_with_weight(
     seed_table.columns.insert(
         seed_table.columns.len() - 1,
         ColumnSpec {
+            source_name: None,
             name: "WEIGHT".to_string(),
             source_dtype: None,
             ingested_dtype: IngestedType::Float64,
@@ -2841,6 +2853,7 @@ fn test_sample_runtime_batch_no_weight_column_keeps_weight_none() {
 fn pred_columns() -> Vec<ColumnSpec> {
     vec![
         ColumnSpec {
+            source_name: None,
             name: "ENTITY1".to_string(),
             source_dtype: None,
             ingested_dtype: IngestedType::Int64,
@@ -2853,6 +2866,7 @@ fn pred_columns() -> Vec<ColumnSpec> {
             multicategorical_delimiter: None,
         },
         ColumnSpec {
+            source_name: None,
             name: "TIMESTAMP".to_string(),
             source_dtype: None,
             ingested_dtype: IngestedType::Timestamp,
@@ -2873,6 +2887,7 @@ fn pred_columns() -> Vec<ColumnSpec> {
 fn seed_columns() -> Vec<ColumnSpec> {
     let mut cols = pred_columns();
     cols.push(ColumnSpec {
+        source_name: None,
         name: "TARGET1".to_string(),
         source_dtype: None,
         ingested_dtype: IngestedType::Float64,
@@ -3384,7 +3399,7 @@ fn run_projected_runtime_batch(
     tmp_root: &std::path::Path,
     fused: bool,
     feature_columns: std::collections::HashMap<String, Vec<String>>,
-) -> diskgraph_engine::output::RuntimeBatch {
+) -> diskgraph_engine::output::SamplingBatch {
     use diskgraph_core::dataset::DatasetId;
     use diskgraph_core::sampling::{
         AbsentKeyPolicy, FanoutSpec, LayerSpec, SamplingFlags, SamplingMode, SamplingPlan,
@@ -3444,7 +3459,7 @@ type Int64Columns = Vec<(String, Vec<Option<i64>>)>;
 
 /// `namespace -> (column name -> concatenated Int64 values)`, in emission order.
 fn int64_features_by_namespace(
-    batch: &diskgraph_engine::output::RuntimeBatch,
+    batch: &diskgraph_engine::output::SamplingBatch,
 ) -> std::collections::HashMap<String, Int64Columns> {
     let mut out = std::collections::HashMap::new();
     for (ns, bank) in &batch.raw_features {
