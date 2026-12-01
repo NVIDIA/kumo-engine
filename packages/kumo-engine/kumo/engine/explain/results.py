@@ -1,16 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Lazy access to explanation artifacts from one selected training trial."""
+"""Lazy access to retained training and prediction explanation artifacts."""
 
 import json
 import posixpath
 import re
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from kumo_core.io import filesystem
+from kumo_core.prediction_explanation_result import (
+    PredictionExplanationCoverage,
+)
 from kumoapi.explain.column_analysis import ColumnAnalysisOutput, ColumnCohorts
 from kumoapi.explain.gradient import GraphGradientScore
 from kumoapi.explain.subgraph import Subgraph
@@ -19,12 +23,14 @@ from typing_extensions import Self
 from kumo.engine.explain._artifacts import (
     artifact_root,
     list_samples,
+    mapped_sample_ids,
     read_cohorts,
     read_gradient,
     read_sample,
     resolve_run,
     sample_paths,
 )
+from kumo.engine.explain._prediction_manifest import read_record
 from kumo.engine.explain.errors import (
     ExplanationUnavailableError,
     InvalidRunError,
@@ -37,20 +43,30 @@ from kumo.engine.explain.types import (
 )
 
 if TYPE_CHECKING:
+    from kumo_core.prediction_explanation_result import (
+        PredictionExplanationResult,
+        ProducerOutcome,
+    )
     from matplotlib.axes import Axes
     from matplotlib.figure import Figure
 
 
-@dataclass(frozen=True)
-class _CohortArtifacts:
-    """One concrete view of cohort and sampled-graph producer paths."""
+class _CohortExplanations(ABC):
+    @abstractmethod
+    def _cohort_path(self) -> str:
+        """Resolve an eligible cohort producer's artifact."""
 
-    cohort_path: str
-    collector_root: str
+    @abstractmethod
+    def _collector_root(self) -> str:
+        """Resolve an eligible sampled-graph producer's directory."""
+
+    @abstractmethod
+    def _sample_ids(self) -> frozenset[str] | None:
+        """Restrict prediction graphs to saved selection mappings."""
 
     def column_analysis(self) -> ColumnAnalysisOutput:
         """Return validated cohort predictions, populations and targets."""
-        return read_cohorts(self.cohort_path)
+        return read_cohorts(self._cohort_path())
 
     def cohort_keys(self) -> tuple[CohortKey, ...]:
         return tuple((cohort.table_name, cohort.hop, cohort.col_name)
@@ -84,15 +100,20 @@ class _CohortArtifacts:
 
     def samples(self) -> tuple[SampleReference, ...]:
         """List collector IDs and optional metadata without loading graphs."""
-        return list_samples(self.collector_root)
+        root, ids = self._collector_root(), self._sample_ids()
+        return tuple(item for item in list_samples(root)
+                     if ids is None or item.artifact_id in ids)
 
     def sample(self, artifact_id: str) -> Subgraph:
-        """Load one graph by collector ID, independently of mapping metadata."""
-        return read_sample(self.collector_root, artifact_id)
+        """Load one eligible graph by its collector ID."""
+        root, ids = self._collector_root(), self._sample_ids()
+        if ids is not None and artifact_id not in ids:
+            raise ExplanationUnavailableError(
+                f'Sample {artifact_id!r} is not a completed artifact')
+        return read_sample(root, artifact_id)
 
-    def plot_cohort(
-        self, key: CohortKey, *, class_name: str | None = None
-    ) -> tuple['Figure', tuple['Axes', 'Axes']]:
+    def plot_cohort(self, key: CohortKey, *, class_name: str | None = None
+                    ) -> tuple['Figure', tuple['Axes', 'Axes']]:
         """Return prediction/target and population panels without displaying."""
         from kumo.engine.explain.plotting import plot_cohort
 
@@ -101,7 +122,7 @@ class _CohortArtifacts:
 
 
 @dataclass(frozen=True)
-class TrainingExplanations:
+class TrainingExplanations(_CohortExplanations):
     """Retained TEST-stage training diagnostics, without model computation.
 
     Scores preserve recorded values, including producer normalization and CSV
@@ -175,34 +196,14 @@ class TrainingExplanations:
         """Return table/column gradient scores in their shared typed schema."""
         return read_gradient(self._require('explain_test/scores.csv'))
 
-    def _cohort_artifacts(self) -> _CohortArtifacts:
-        return _CohortArtifacts(
-            self._require('column_analysis/test/column_analysis.json'),
-            self._require('subgraph_collector/test'))
+    def _cohort_path(self) -> str:
+        return self._require('column_analysis/test/column_analysis.json')
 
-    def column_analysis(self) -> ColumnAnalysisOutput:
-        """Return validated cohort predictions, populations and targets."""
-        return self._cohort_artifacts().column_analysis()
+    def _collector_root(self) -> str:
+        return self._require('subgraph_collector/test')
 
-    def cohort_keys(self) -> tuple[CohortKey, ...]:
-        return self._cohort_artifacts().cohort_keys()
-
-    def classes(self, key: CohortKey) -> tuple[str, ...]:
-        """List recorded class labels; binary/regression vectors return empty."""
-        return self._cohort_artifacts().classes(key)
-
-    def cohort(self, key: CohortKey, *,
-               class_name: str | None = None) -> ColumnCohorts:
-        """Select a cohort, explicitly choosing among recorded class labels."""
-        return self._cohort_artifacts().cohort(key, class_name=class_name)
-
-    def samples(self) -> tuple[SampleReference, ...]:
-        """List collector IDs and optional metadata without loading graphs."""
-        return self._cohort_artifacts().samples()
-
-    def sample(self, artifact_id: str) -> Subgraph:
-        """Load one graph by collector ID, independently of mapping metadata."""
-        return self._cohort_artifacts().sample(artifact_id)
+    def _sample_ids(self) -> frozenset[str] | None:
+        return None
 
     def plot_gradient(self, *, top_k: int = 20) -> tuple['Figure', 'Axes']:
         """Return a ranked gradient bar figure and axes without displaying it."""
@@ -210,15 +211,9 @@ class TrainingExplanations:
 
         return plot_gradient(self.gradient_scores(), top_k=top_k)
 
-    def plot_cohort(
-        self, key: CohortKey, *, class_name: str | None = None
-    ) -> tuple['Figure', tuple['Axes', 'Axes']]:
-        """Return prediction/target and population panels without displaying."""
-        return self._cohort_artifacts().plot_cohort(key, class_name=class_name)
-
 
 @dataclass(frozen=True)
-class PredictionExplanations:
+class PredictionExplanations(_CohortExplanations):
     """Lazy cohorts and sampled graphs from one retained prediction run.
 
     These diagnostics describe a bounded sample of the current prediction
@@ -228,43 +223,38 @@ class PredictionExplanations:
 
     run_root: str | None
     _reason: UnavailableReason = 'unknown'
-    _failure: str | None = None
-    _cohorts_supported: bool | None = None
-    _samples_supported: bool | None = None
+    _result: 'PredictionExplanationResult | None' = None
+    _run_id: str | None = None
     _local_requested: bool = False
 
     @classmethod
     def load(cls, run_root: str | Path) -> Self:
-        """Reopen a retained prediction run; absent artifact causes are unknown.
+        """Reopen a validated retained run with its recorded producer outcomes.
 
         Supply the engine run root, whose ``xai/`` directory holds outputs.
         Paths resolve beneath this root, including when a run has been copied.
         """
         root = artifact_root(run_root)
-        if not filesystem.exists(root):
-            raise InvalidRunError(f'Prediction run is not retained: {root}')
         try:
-            # fsspec lists a file as itself rather than raising NotADirectory.
-            if any(
-                    artifact_root(item) == root
-                    for item in filesystem.listdir(root)):
-                raise ValueError('run root is a file')
+            record = read_record(root)
         except (OSError, ValueError) as error:
             raise InvalidRunError(
-                f'Expected a prediction run directory: {root}') from error
-        return cls(root)
+                f'Invalid retained prediction explanations at {root}: '
+                f'{error}') from error
+        if record.state == 'running':
+            return cls(root, 'failed', record.result, record.run_id)
+        return cls.from_run(root, enabled=record.enabled, result=record.result,
+                            run_id=record.run_id)
 
     @classmethod
     def from_run(cls, run_root: str | Path, *, enabled: bool = False,
-                 failure: str | None = None,
-                 cohorts_supported: bool | None = None,
-                 samples_supported: bool | None = None,
+                 result: 'PredictionExplanationResult | None' = None,
+                 run_id: str | None = None,
                  local_requested: bool = False) -> Self:
         """Attach generation status without reading any artifact bodies."""
-        reason: UnavailableReason = ('disabled' if not enabled else
-                                     'failed' if failure else 'unknown')
-        return cls(artifact_root(run_root), reason, failure, cohorts_supported,
-                   samples_supported, local_requested)
+        reason: UnavailableReason = 'unknown' if enabled else 'disabled'
+        return cls(artifact_root(run_root), reason, result, run_id,
+                   local_requested)
 
     @classmethod
     def unavailable(cls) -> Self:
@@ -272,8 +262,8 @@ class PredictionExplanations:
         return cls(None)
 
     def _path(self, relative: str) -> str | None:
-        return (None if self.run_root is None else posixpath.join(
-            self.run_root, 'xai', relative))
+        return (None if self.run_root is None else
+                posixpath.join(self.run_root, 'xai', relative))
 
     def _local_json(self, relative: str) -> dict:
         path = self._path(f'local/{relative}')
@@ -326,61 +316,77 @@ class PredictionExplanations:
         return self._local_json(f'samples/{prediction_id}.json')
 
     @property
+    def run_id(self) -> str | None:
+        """The recorded prediction identity, independent of the retained path."""
+        return self._run_id
+
+    @property
+    def coverage(self) -> PredictionExplanationCoverage:
+        """Observed generation counts and the published checkpoint identity."""
+        return (self._result.coverage if self._result is not None else
+                PredictionExplanationCoverage())
+
+    def _producer(self, kind: Literal['cohorts', 'samples']
+                  ) -> 'ProducerOutcome | None':
+        if self._result is None:
+            return None
+        return self._result.cohorts if kind == 'cohorts' else self._result.samples
+
+    def _availability(self, kind: Literal['cohorts', 'samples']
+                      ) -> ArtifactAvailability:
+        relative = ('column_analysis/pred/column_analysis.json'
+                    if kind == 'cohorts' else
+                    'subgraph_collector/pred/subgraph_json')
+        path = self._path(relative)
+        outcome = self._producer(kind)
+        reason: UnavailableReason | None = self._reason
+        if outcome is not None and outcome.status != 'complete':
+            reason = ('unsupported' if outcome.status == 'unsupported'
+                      else 'failed')
+        error = outcome.error if outcome else None
+        if (outcome is None or outcome.status != 'complete'
+                or reason in {'disabled', 'failed'} or path is None):
+            return ArtifactAvailability(False, path, reason, error)
+        if kind == 'samples':
+            collector = self._path('subgraph_collector/pred')
+            ids = frozenset() if collector is None else mapped_sample_ids(collector)
+            present = any(filesystem.exists(posixpath.join(path, f'{id}.json'))
+                          for id in ids)
+        else:
+            present = filesystem.exists(path)
+        return ArtifactAvailability(present, path, None if present else reason,
+                                    error)
+
+    @property
     def availability(self) -> dict[str, ArtifactAvailability]:
-        """Inspect presence; support and failures do not hide partial outputs."""
-        states = {}
-        paths = (
-            ('cohorts', 'column_analysis/pred/column_analysis.json',
-             self._cohorts_supported),
-            ('samples', 'subgraph_collector/pred/subgraph_json',
-             self._samples_supported),
-        )
-        for kind, relative, supported in paths:
-            path = self._path(relative)
-            present = path is not None and (bool(sample_paths(
-                path)) if kind == 'samples' else filesystem.exists(path))
-            reason: UnavailableReason | None = (
-                None if present else
-                'unsupported' if supported is False else self._reason)
-            states[kind] = ArtifactAvailability(present, path, reason,
-                                                self._failure)
-        return states
+        """Only completed producers expose their present artifacts."""
+        return {'cohorts': self._availability('cohorts'),
+                'samples': self._availability('samples')}
 
-    def _cohort_artifacts(self) -> _CohortArtifacts:
-        cohort = self._path('column_analysis/pred/column_analysis.json')
-        collector = self._path('subgraph_collector/pred')
-        if cohort is None or collector is None:
+    def _require_producer(self, kind: Literal['cohorts', 'samples']) -> None:
+        outcome = self._producer(kind)
+        if (outcome is None or outcome.status != 'complete'
+                or self._reason in {'disabled', 'failed'}):
+            reason = (('unsupported' if outcome.status == 'unsupported' else
+                       'failed') if outcome is not None else self._reason)
+            error = outcome.error if outcome is not None else None
             raise ExplanationUnavailableError(
-                'Prediction explanations unavailable; retain and open '
-                'the prediction run separately.')
-        return _CohortArtifacts(cohort, collector)
+                f'Prediction {kind} unavailable ({reason})'
+                + (f': {error}' if error else ''))
 
-    def column_analysis(self) -> ColumnAnalysisOutput:
-        """Return validated cohort predictions, populations and targets."""
-        return self._cohort_artifacts().column_analysis()
+    def _cohort_path(self) -> str:
+        self._require_producer('cohorts')
+        path = self._path('column_analysis/pred/column_analysis.json')
+        if path is None:
+            raise ExplanationUnavailableError('Prediction run is unavailable')
+        return path
 
-    def cohort_keys(self) -> tuple[CohortKey, ...]:
-        return self._cohort_artifacts().cohort_keys()
+    def _collector_root(self) -> str:
+        self._require_producer('samples')
+        path = self._path('subgraph_collector/pred')
+        if path is None:
+            raise ExplanationUnavailableError('Prediction run is unavailable')
+        return path
 
-    def classes(self, key: CohortKey) -> tuple[str, ...]:
-        """List recorded class labels; binary/regression vectors return empty."""
-        return self._cohort_artifacts().classes(key)
-
-    def cohort(self, key: CohortKey, *,
-               class_name: str | None = None) -> ColumnCohorts:
-        """Select a cohort, explicitly choosing among recorded class labels."""
-        return self._cohort_artifacts().cohort(key, class_name=class_name)
-
-    def samples(self) -> tuple[SampleReference, ...]:
-        """List collector IDs and optional metadata without loading graphs."""
-        return self._cohort_artifacts().samples()
-
-    def sample(self, artifact_id: str) -> Subgraph:
-        """Load one graph by collector ID, independently of mapping metadata."""
-        return self._cohort_artifacts().sample(artifact_id)
-
-    def plot_cohort(
-        self, key: CohortKey, *, class_name: str | None = None
-    ) -> tuple['Figure', tuple['Axes', 'Axes']]:
-        """Return prediction and sampled population panels without displaying."""
-        return self._cohort_artifacts().plot_cohort(key, class_name=class_name)
+    def _sample_ids(self) -> frozenset[str]:
+        return mapped_sample_ids(self._collector_root())

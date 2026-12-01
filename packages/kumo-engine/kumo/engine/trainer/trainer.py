@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import time
@@ -48,6 +49,9 @@ from kumo_core.model_plan_conversion import public_model_plan_from_internal
 from kumo_core.pquery import (
     build_generated_training_task_dataset,
     resolve_query_forecast,
+)
+from kumo_core.prediction_explanation_result import (
+    PredictionExplanationOptions,
 )
 from kumo_core.resolved_task import check_prediction_plan
 from kumo_core.summaries import Note, Scalar, Summary
@@ -208,6 +212,21 @@ class TrainingResult:
     def id(self) -> Optional[str]:
         """The bundle id."""
         return self.bundle_id
+
+    @property
+    def metric_history(self) -> Optional[Dict[str, Any]]:
+        """Per-epoch metrics for every search trial, or ``None`` if absent.
+
+        Reads the training progress record kept in the bundle. It needs no
+        tracker and excludes refit epochs. A ``fit()`` result reads the file
+        from the trainer scratch directory, so export and reload the model to
+        keep the history after that directory is removed. Non-finite metric
+        values read as ``None``.
+        """
+        path = self.artifact_paths.get('metric_history')
+        return (None if path is None else json.loads(
+            Path(path).read_text(encoding='utf-8'),
+            parse_constant=lambda _: None))
 
     @property
     def manifest(self) -> Optional[ModelManifest]:
@@ -954,8 +973,9 @@ def _validate_model_plan(model_plan: CoreModelPlan,
 
 
 def _explain(best_trainer: Any, run_id: str) -> Optional[str]:
+    failure = None
     try:
-        best_trainer.explain(
+        producers = best_trainer.explain(
             explain_methods=[
                 ExplainMethod.COLUMN_ANALYSIS,
                 ExplainMethod.GRADIENT,
@@ -963,6 +983,8 @@ def _explain(best_trainer: Any, run_id: str) -> Optional[str]:
             ],
             stage='test',
         )
+        failure = next((producer.failure for producer in producers
+                        if producer.failure is not None), None)
         aggregate_subgraph_features(
             str(Path(best_trainer.subgraph_collector_dir()) / 'test'),
             TrainingStage.TEST)
@@ -971,8 +993,12 @@ def _explain(best_trainer: Any, run_id: str) -> Optional[str]:
             'Training succeeded, but post-training explanations '
             'failed for run %s. The trained model remains available.',
             run_id)
-        return f'{type(error).__name__}: {error}'
-    return None
+        return failure or f'{type(error).__name__}: {error}'
+    if failure:
+        logger.warning('Training succeeded, but post-training explanations '
+                       'failed for run %s: %s. The trained model remains '
+                       'available.', run_id, failure)
+    return failure
 
 
 def _stage_model_bundle(artifacts: Mapping[str, str], dest: Path) -> Path:
@@ -981,20 +1007,6 @@ def _stage_model_bundle(artifacts: Mapping[str, str], dest: Path) -> Path:
 
 
 _F = TypeVar('_F', bound=Callable[..., Any])
-
-
-def _prediction_task_type(training_query: Optional[str], query: str,
-                          graph_config: Any) -> Any:
-    from kumo_core.prediction_options import prediction_query_contract
-    from kumo_core.types import TaskType
-
-    contract = prediction_query_contract(query, graph_config)
-    if training_query is None or prediction_query_contract(
-            training_query, graph_config) != contract:
-        raise ValueError(
-            'Prediction query target/entity contract differs from the trained model'
-        )
-    return TaskType(contract[1])
 
 
 def _requested_artifacts(
@@ -1006,6 +1018,21 @@ def _requested_artifacts(
         PredictionArtifactType(name.upper())
         for name in destinations) or frozenset(
             {PredictionArtifactType.PREDICTIONS})
+
+
+def _reject_pairwise_candidates(artifacts: Mapping[str, str], query: Any,
+                                graph: Any, task_type: Any) -> None:
+    from kumo_core.io.json import load_json
+    from kumo_core.link_candidates import PAIRWISE_CANDIDATES, candidate_query
+    from kumo_core.pquery import to_api_graph
+    from kumo_core.training.config import LinkPredModuleType, TrainerConfig
+
+    if not task_type.is_link_pred or candidate_query(
+            query, to_api_graph(graph), task_type) is None:
+        return
+    config = load_json(artifacts['trainer_config'], TrainerConfig)
+    if config.module_kwargs.module is LinkPredModuleType.ID:
+        raise ValueError(PAIRWISE_CANDIDATES)
 
 
 def _offset_count(compiler_options: Mapping[str, Any],
@@ -1115,6 +1142,10 @@ def _check_matmul_precision(value: Any) -> None:
         validate_matmul_precision(value)
 
 
+class UnsupportedAcceleratorError(ValueError):
+    """This host cannot run the requested accelerator."""
+
+
 class Trainer:
     r"""Trains and runs a GNN model in-process.
 
@@ -1177,6 +1208,14 @@ class Trainer:
         if accelerator not in ('cpu', 'gpu', 'mps', 'auto'):
             raise ValueError(
                 "accelerator must be one of 'cpu', 'gpu', 'mps', or 'auto'")
+        # Lightning maps 'gpu' to MPS on a Mac, and MPS kernels abort the
+        # process before macOS 15.
+        release = platform.mac_ver()[0]
+        if accelerator in ('gpu', 'mps') and release and int(
+                release.split('.')[0]) < 15:
+            raise UnsupportedAcceleratorError(
+                f'accelerator={accelerator!r} needs macOS 15 or later, but '
+                f"this Mac runs macOS {release}. Use accelerator='cpu'.")
         _check_matmul_precision(matmul_precision)
         if bias_options is not None:
             from kumo_core.training.orchestration import BiasOptions
@@ -1721,7 +1760,7 @@ class Trainer:
         binary_classification_threshold: Optional[float] = None,
         prediction_table: Optional[PredictionTable] = None,
         mlops: Optional[Any] = None,
-        explanations: bool = False,
+        explanations: bool | PredictionExplanationOptions = False,
         local_sensitivity: bool = False,
         batch_size: Optional[int] = None,
         evidence: Optional[Any] = None,
@@ -1772,6 +1811,8 @@ class Trainer:
         The optional replay adds computation. Its failure leaves predictions
         available and is recorded on ``result.explanations``. Retain that
         object's ``run_root`` separately; exports do not include diagnostics.
+        Pass ``PredictionExplanationOptions(cohort_rows=..., sample_rows=...)``
+        to set independent row limits. Omitted limits retain the defaults.
 
         ``local_sensitivity=True`` records numerical gradients of the decoded
         prediction with respect to transformed numerical encoder inputs from
@@ -1781,6 +1822,9 @@ class Trainer:
 
         With MLOps on, the run is stored under ``predictions/<id>/``.
         """
+        if not isinstance(explanations, (bool, PredictionExplanationOptions)):
+            raise ValueError('explanations must be a boolean or '
+                             'PredictionExplanationOptions')
         if batch_size is not None and (type(batch_size) is not int
                                        or batch_size < 1):
             raise ValueError('batch_size must be a positive integer')
@@ -1809,8 +1853,6 @@ class Trainer:
         if local_sensitivity and (num_workers != 1
                                   or self._accelerator != 'cpu'):
             raise ValueError('local_sensitivity requires CPU and one scorer')
-        if not isinstance(explanations, bool):
-            raise ValueError('explanations must be a boolean')
 
         from kumo_core.prediction_options import (
             validate_num_classes_to_return,
@@ -1893,7 +1935,7 @@ class Trainer:
         binary_classification_threshold: Optional[float] = None,
         settings: Optional[Any] = None,
         extra_fields: Sequence[str] = (),
-        explanations: bool = False,
+        explanations: bool | PredictionExplanationOptions = False,
         local_sensitivity: bool = False,
         batch_size: Optional[int] = None,
         evidence: Optional[Any] = None,
@@ -1902,6 +1944,7 @@ class Trainer:
         from kumo_core.pquery import normalize_graph, parse_and_validate_query
         from kumo_core.prediction import score_prediction
         from kumo_core.prediction_options import (
+            prediction_task_type,
             resolve_classification_threshold,
             resolve_num_classes_to_return,
         )
@@ -1910,14 +1953,16 @@ class Trainer:
         from kumo.engine.trainer._provenance import count_edges
 
         training_result = self._fitted('predict')
+        enabled = bool(explanations)
         defaults = training_result.scoring_defaults
         arguments = binary_classification_threshold, num_classes_to_return
         if binary_classification_threshold is None:
             binary_classification_threshold = (
                 defaults.binary_classification_threshold)
         graph_config = snapshot.graph_config
-        task_type = _prediction_task_type(self._training_query,
-                                          prediction_table.query, graph_config)
+        task_type = TaskType(
+            prediction_task_type(self._training_query, prediction_table.query,
+                                 graph_config))
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
@@ -1944,6 +1989,8 @@ class Trainer:
                          PredictionArtifactType.EMBEDDINGS)
         native_graph = normalize_graph(graph_config)
         parsed = parse_and_validate_query(prediction_table.query, native_graph)
+        _reject_pairwise_candidates(training_result.artifact_paths,
+                                    parsed.query, native_graph, task_type)
         if num_classes_to_return is None and parsed.query.top_k is None:
             num_classes_to_return = defaults.num_classes_to_return
         requested_classes = num_classes_to_return
@@ -2025,38 +2072,10 @@ class Trainer:
             } if local_sensitivity else {}),
         )
 
-        explanation_result = PredictionExplanations.from_run(
-            run_dir, local_requested=local_sensitivity)
-        try:
-            if explanations:
-                from kumo_core.prediction_explanations import (
-                    explain_prediction,
-                )
-
-                support = explain_prediction(
-                    materialized=materialized, model_dir=model_dir,
-                    run_id=run_id, output_dir=str(run_dir / 'xai'),
-                    top_k=num_classes_to_return, binary_threshold=threshold,
-                    task_options=task_options,
-                    embedding_models=self._embedding_models, encoders=encoders,
-                    accelerator=self._accelerator)
-                explanation_result = PredictionExplanations.from_run(
-                    run_dir, enabled=True, cohorts_supported=support.cohorts,
-                    samples_supported=support.samples,
-                    local_requested=local_sensitivity)
-        except Exception as error:
-            logger.warning(
-                'Prediction succeeded, but explanations failed for run %s. '
-                'Prediction outputs remain available.', run_id)
-            explanation_result = PredictionExplanations.from_run(
-                run_dir, enabled=True,
-                failure=f'{type(error).__name__}: explanation generation failed',
-                local_requested=local_sensitivity)
-        finally:
-            del encoders
-            _collect_garbage('predict')
         result = PredictionResult(
-            selection, artifact_type, explanations=explanation_result,
+            selection, artifact_type,
+            explanations=PredictionExplanations.from_run(
+                run_dir, local_requested=local_sensitivity),
             _evidence_reason=evidence_reason, _evidence_provenance={
                 'query':
                 prediction_table.query,
@@ -2093,9 +2112,31 @@ class Trainer:
                 num_workers=num_workers,
                 matmul_precision=self._matmul_precision,
             ), started_at=started_at.isoformat(timespec='seconds'))
-        tracking = _run_manifest.finish(result, manifest, output_config,
-                                        settings, training_result, snapshot)
-        return replace(result, _tracking=tracking)
+        try:
+            tracking = _run_manifest.finish(result, manifest, output_config,
+                                            settings, training_result, snapshot)
+        except BaseException:
+            encoders = None
+            _collect_garbage('predict')
+            raise
+        result = replace(result, _tracking=tracking)
+        if enabled:
+            _collect_garbage('predict')
+        from kumo.engine.explain._prediction import explain_run
+
+        try:
+            explanation_result = explain_run(
+                run_root=str(run_dir), run_id=run_id, task_type=task_type,
+                materialized=materialized, model_dir=model_dir,
+                explanations=explanations, top_k=num_classes_to_return,
+                binary_threshold=threshold, task_options=task_options,
+                embedding_models=self._embedding_models, encoders=encoders,
+                accelerator=self._accelerator)
+        finally:
+            del encoders
+            _collect_garbage('predict')
+        return replace(result, explanations=replace(
+            explanation_result, _local_requested=local_sensitivity))
 
     def _trained_encoders(self, training_result: TrainingResult) -> Any:
         from kumo_core.encoders.config import EncodersConfig

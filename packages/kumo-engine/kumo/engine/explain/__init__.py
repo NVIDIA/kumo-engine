@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Access retained training explanations and their shared data contracts."""
+"""Configure prediction explanations and read retained explanation artifacts."""
+
+from kumo_core.prediction_explanation_result import (
+    PredictionExplanationCoverage,
+    PredictionExplanationOptions,
+)
 
 from kumo.engine.explain.errors import (
     ExplanationUnavailableError,
@@ -22,4 +27,6 @@ __all__ = [
     'SampleReference',
     'TrainingExplanations',
     'PredictionExplanations',
+    'PredictionExplanationOptions',
+    'PredictionExplanationCoverage',
 ]
