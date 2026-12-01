@@ -114,6 +114,13 @@ impl SortKeyDecoder {
         self.has_weight
     }
 
+    /// Whether descending stored keys guarantee nonincreasing decoded timestamps.
+    pub fn timestamps_follow_packed_order(&self, stored_bits: u8) -> bool {
+        !self.has_timestamp
+            || (self.ts_step >= 0
+                && u32::from(stored_bits) <= 64 - self.ts_extend_shift + u32::from(self.ts_shift))
+    }
+
     /// Decode the packed weight without rounding UInt32 values to Float32.
     #[inline]
     pub fn decode_weight(&self, raw: u64) -> Option<f64> {
@@ -560,7 +567,7 @@ mod tests {
     #[test]
     fn test_tight_packing() {
         // 8-bit TS + 8-bit Weight
-        let meta = EdgeSortKeyMetadata {
+        let mut meta = EdgeSortKeyMetadata {
             width_bits: 16,
             timestamp: Some(EdgeSortKeyTimestampMetadata {
                 table: "t".into(),
@@ -599,6 +606,12 @@ mod tests {
 
         assert_eq!(ts, Some(-5));
         assert_eq!(w, Some(255.0));
+
+        assert!(decoder.timestamps_follow_packed_order(16));
+        assert!(!decoder.timestamps_follow_packed_order(24));
+        assert!(decoder.decode(0x10101).0 < decoder.decode(0x0ff01).0);
+        meta.timestamp.as_mut().unwrap().encoding.step = -1;
+        assert!(!SortKeyDecoder::new(&meta).timestamps_follow_packed_order(16));
     }
 
     // --- SortKeyEncoder tests ---

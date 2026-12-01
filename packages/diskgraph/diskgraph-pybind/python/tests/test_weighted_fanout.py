@@ -68,8 +68,18 @@ def weighted_hub(tmp_path_factory):
     return path / "index", reverse, forward, one, nine, future
 
 
-def test_seeded_weighted_draws_at_two_cutoffs(weighted_hub):
+@pytest.mark.parametrize("snapshot", ["indexed", "missing-sidecar", "old-snapshot"])
+def test_seeded_weighted_draws_at_two_cutoffs(weighted_hub, tmp_path, snapshot):
     path, reverse, _, one, nine, future = weighted_hub
+    if snapshot != "indexed":
+        path = copytree(path, tmp_path / "index")
+        (sidecar,) = path.rglob("weighted.bin")
+        if snapshot == "old-snapshot":
+            # The old offsets format ends before the optional generation tag.
+            offsets = sidecar.with_name("offsets.bin")
+            raw = offsets.read_bytes()
+            offsets.write_bytes(raw[:raw.rindex(b"DGWGHT01")])
+        sidecar.unlink()
     early, late, pairs = Counter(), Counter(), Counter()
     # Each engine seed gives an independent, reproducible draw at the same root.
     for seed in range(512):
@@ -173,27 +183,6 @@ def test_first_visit_dense_and_full_fanouts(weighted_hub):
             [selected] = _sample(engine, [_fanout(rel, k)], cutoffs).get(rel, [[]])
             assert len(set(selected)) == len(selected) == min(k, len(positive))
             assert set(selected) <= positive
-
-
-@pytest.mark.parametrize("legacy_offsets", [False, True], ids=["missing-sidecar", "old-snapshot"])
-def test_snapshot_without_accelerator(weighted_hub, tmp_path, legacy_offsets):
-    path, rel, _, one, nine, _ = weighted_hub
-    legacy = copytree(path, tmp_path / "index")
-    (sidecar,) = legacy.rglob("weighted.bin")
-    if legacy_offsets:
-        # The pre-index offsets format ends before the optional generation tag.
-        offsets = sidecar.with_name("offsets.bin")
-        raw = offsets.read_bytes()
-        tag = raw.rindex(b"DGWGHT01")
-        offsets.write_bytes(raw[:tag])
-    sidecar.unlink()
-    draws = Counter()
-    for seed in range(256):
-        engine = dg.SamplerEngine(str(legacy), random_seed=seed, num_threads=1)
-        [[hit]] = _sample(engine, [_fanout(rel, 1)], [60])[rel]
-        draws[hit] += 1
-    assert set(draws) == {one, nine}
-    assert 0.8 < draws[nine] / 256 < 0.97
 
 
 def test_wide_weight_range_reaches_small_remaining_entries(tmp_path):

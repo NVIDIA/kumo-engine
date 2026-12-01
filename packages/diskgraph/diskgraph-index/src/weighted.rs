@@ -201,18 +201,20 @@ impl WeightedWriter {
             return Ok(());
         };
         let key = |e: &EdgeRec| e.dest_sort_key.unwrap_or(0);
-        let mut latest = i64::MIN;
-        let mut last = i64::MAX;
+        let ordered_clock =
+            decoder.timestamps_follow_packed_order(layout.dest_sort_key_bits.unwrap_or(64));
+        let timestamp = |raw| decoder.decode(raw).0.unwrap_or(i64::MIN);
+        let mut previous = edges.first().map(key).unwrap_or(0);
+        let latest = timestamp(previous);
         let mut unit = i32::MAX;
         for e in edges {
             let raw = key(e);
-            let ts = decoder.decode(raw).0.unwrap_or(i64::MIN);
-            // The cutoff search needs a monotone suffix.
-            if ts > last {
+            // Each input is sorted by descending packed key. Check custom clocks and
+            // boundaries between multiple inputs for the same relation.
+            if (!ordered_clock || raw > previous) && timestamp(raw) > timestamp(previous) {
                 return Ok(());
             }
-            latest = latest.max(ts);
-            last = ts;
+            previous = raw;
             unit = unit.min(weight_parts(decoder.decode_weight(raw).unwrap()).1);
         }
         // Never wait while retaining the shard's edge buffers. An undersized budget
