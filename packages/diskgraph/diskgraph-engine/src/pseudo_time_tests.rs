@@ -51,6 +51,7 @@ fn sample(times: &[u8], fanout: u32, seed: u64, mode: SamplingMode) -> Result<Ve
         &node,
         0,
         &segment,
+        None,
         &spec,
         &[],
         &mut Vec::new(),

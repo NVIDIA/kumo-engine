@@ -117,6 +117,19 @@ Steps:
      - If node data is enabled, reads a `u16` node data length and slices node data bytes after all relation segments.
      - Returns `RelationSegment` slices (data + layout) for zero-copy iteration.
 
+### Raw-weight index
+
+Ingest writes `weighted.bin` for relations with a configured weight and at least
+8,192 retained entries in a source row. Rows whose positive weights cannot share
+a lossless `u64` mass scale, or whose temporary table exceeds the available
+ingest memory budget, use packed-edge sampling. An all-zero row needs only a
+directory entry. Each indexed entry in a positive-mass row occupies
+28 bytes for 32-bit destination IDs or 36 bytes for 64-bit IDs. This includes a
+Walker alias record with its two destinations and one reversed Fenwick node.
+The shard adds 40 directory bytes per indexed row, a 56-byte file header, and a
+40-byte tag at the end of `offsets.bin`. Readers verify the matching tag and
+packed shard size before using the index. Older snapshots read their packed weights.
+
 ### Efficiency considerations
 - No binary search for offsets; chunk position is arithmetic.
 - Edge list access is zero-copy; consumer can decode in place using `RelationLayout` masks.

@@ -162,6 +162,8 @@ pub enum Weighting {
     LinearDecay { half_life_seconds: u64 },
     /// Placeholder for arbitrary caller-provided expression.
     CustomExpression { id: String },
+    /// Use the indexed edge weight directly.
+    Indexed,
 }
 
 #[cfg(test)]

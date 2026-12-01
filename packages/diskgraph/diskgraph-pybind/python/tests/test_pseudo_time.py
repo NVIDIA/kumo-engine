@@ -14,9 +14,13 @@ from diskgraph import (
 )
 from diskgraph._c import DiskgraphConfigError, DiskgraphDataError
 from diskgraph.sampling_options import SamplingOptions
-from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan
+from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan, WeightedSampling
 
 
+@pytest.mark.parametrize(
+    "parent_index", [None, {"table": "orders", "expr": "order_id + 1", "dtype": "float32"}],
+    ids=["uniform-fallback", "indexed-weight"], indirect=True,
+)
 def test_runtime_index_infers_and_overrides_generated_fact_cutoffs(tmp_path, parent_index):
     builder = DiskGraphTTBuilder()
     builder.link_prediction(include_frequency=False)
@@ -50,11 +54,15 @@ def test_runtime_index_infers_and_overrides_generated_fact_cutoffs(tmp_path, par
     fan = FanoutSpec(fanout=100, mode="uniform", absent_key_policy="uniform_fallback")
     sampling = SamplingPlan([LayerSpec(fanouts={}, default_fanout=fan)] * 4)
 
-    def sampled(stage, **options):
+    weighted = SamplingPlan([LayerSpec({
+        "orders_user_id_to_users_user_id_reverse": FanoutSpec(100, WeightedSampling(), "uniform_fallback")
+    })])
+
+    def sampled(stage, plan=sampling, channel="main", **options):
         batches, _ = index.iter(
             SamplingOptions(
                 stage=stage,
-                sampling_plan=sampling,
+                sampling_plan=plan if channel == "main" else SamplingPlan(),
                 num_workers=1,
                 worker_id=0,
                 shuffle=False,
@@ -64,12 +72,14 @@ def test_runtime_index_infers_and_overrides_generated_fact_cutoffs(tmp_path, par
                 **options,
             )
         )
+        if channel != "main":
+            batches.with_neighborhoods({channel: {"plan": plan, "projections": {}}})
         return {
             node
             for batch in batches
             for node in (
-                batch.graphs["main"].node_ids["orders"].to_pylist()
-                if "orders" in batch.graphs["main"].node_ids
+                batch.graphs[channel].node_ids["orders"].to_pylist()
+                if "orders" in batch.graphs[channel].node_ids
                 else []
             )
         }
@@ -79,6 +89,12 @@ def test_runtime_index_infers_and_overrides_generated_fact_cutoffs(tmp_path, par
         assert full
         assert sampled(stage) == {node for node in full if sidecar[node] <= cutoff}
         assert sampled(stage, pseudo_seed_time=3) == full
+    # Validation seeds reach held-out order rows in the unfiltered parent index.
+    full = sampled("val", plan=weighted, disable_pseudo_time=True)
+    visible = {node for node in full if sidecar[node] <= 1}
+    assert visible < full
+    for channel in ("main", "context"):
+        assert sampled("val", plan=weighted, channel=channel) == visible
     with pytest.raises(DiskgraphConfigError, match="cannot be combined"):
         sampled("train", pseudo_seed_time=1, disable_pseudo_time=True)
     for invalid in [-1, 4]:

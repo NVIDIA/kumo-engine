@@ -7,6 +7,7 @@ use crate::layout::{
 };
 use crate::streaming::EdgeShardInput;
 use crate::truncate::truncate_count_vector;
+use crate::weighted::{WeightedWriter, MIN_DEGREE};
 use anyhow::Result;
 use diskgraph_core::metadata::{EdgeRelationMetadata, NodeTypeMetadata};
 use lz4_flex::frame::FrameDecoder;
@@ -806,8 +807,16 @@ impl ShardBuilder {
 
         let mut offsets_writer =
             OffsetChunkWriter::try_new(&offsets_path, delta_bytes, node_data_len_bytes)?;
-        let mut edges_writer =
-            EdgeWriter::try_new(&edges_path, layouts.clone(), node_data_len_bytes)?;
+        let mut edges_writer = EdgeWriter::try_new(
+            &edges_path,
+            layouts.clone(),
+            node_data_len_bytes,
+            WeightedWriter::new(
+                &self.params.output_dir,
+                &self.params.relation_metas,
+                self.params.mem_budget.clone(),
+            )?,
+        )?;
         let mut node_buf: Vec<u8> = Vec::new();
 
         let mut nodes_seen = 0u64;
@@ -970,12 +979,16 @@ impl ShardBuilder {
                 return Err(IndexBuildError::DanglingEdges.into());
             }
 
-            offsets_writer.finish(nodes_seen, edges_writer.edge_count)?;
             let stats = NodeEdgeStats {
                 edge_count: edges_writer.edge_count,
                 byte_len: edges_writer.bytes_written,
             };
-            edges_writer.finish()?;
+            let weighted_tag = edges_writer.finish()?;
+            offsets_writer.finish(
+                nodes_seen,
+                stats.edge_count,
+                weighted_tag.as_ref().map(|tag| &tag[..]),
+            )?;
             let report = BuildReport {
                 node_edge_stats: stats,
                 build_stats: build_stats.clone(),
@@ -1179,8 +1192,16 @@ impl OffsetChunkWriter {
         Ok(())
     }
 
-    fn finish(mut self, node_count: u64, edge_count: u64) -> Result<u64> {
+    fn finish(
+        mut self,
+        node_count: u64,
+        edge_count: u64,
+        weighted_tag: Option<&[u8]>,
+    ) -> Result<u64> {
         self.flush_chunk()?;
+        if let Some(tag) = weighted_tag {
+            self.writer.write_all(tag)?;
+        }
         self.writer.flush()?;
         let mut header = OffsetFileHeader::new(node_count, self.total_offsets);
         header.delta_bytes = self.delta_bytes;
@@ -1195,6 +1216,7 @@ impl OffsetChunkWriter {
 }
 
 pub(crate) struct EdgeWriter {
+    weighted: WeightedWriter,
     writer: BufWriter<File>,
     bytes_written: u64,
     edge_count: u64,
@@ -1207,10 +1229,12 @@ impl EdgeWriter {
         path: &Path,
         layouts: Arc<Vec<RelationLayout>>,
         node_data_len_bytes: u8,
+        weighted: WeightedWriter,
     ) -> Result<Self> {
         // Larger buffer to reduce syscalls while writing large edge blobs.
         let writer = BufWriter::with_capacity(32 * 1024 * 1024, File::create(path)?);
         Ok(Self {
+            weighted,
             writer,
             bytes_written: 0,
             edge_count: 0,
@@ -1277,6 +1301,7 @@ impl EdgeWriter {
         }
         for (rel_idx, (layout, rel_edges)) in self.layouts.iter().zip(buckets.iter()).enumerate() {
             let target_len = counts[rel_idx];
+            let start = scratch.len();
             for edge in rel_edges.iter().take(target_len) {
                 if edge.dst > layout.dst_mask {
                     return Err(IndexBuildError::ValueOutOfRange("dst_id").into());
@@ -1302,6 +1327,14 @@ impl EdgeWriter {
                 let bytes_needed = layout.entry_bytes.min(16);
                 let bytes = acc.to_le_bytes();
                 scratch.extend_from_slice(&bytes[..bytes_needed]);
+            }
+            if target_len >= MIN_DEGREE {
+                self.weighted.append(
+                    layout,
+                    self.bytes_written + start as u64,
+                    &rel_edges[..target_len],
+                    &scratch[start..],
+                )?;
             }
         }
         if let Some(node_data) = node_data {
@@ -1358,17 +1391,17 @@ impl EdgeWriter {
         self.bytes_written
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(mut self) -> Result<Option<[u8; crate::weighted::TAG]>> {
         self.writer.flush()?;
-        Ok(())
+        self.weighted.finish(self.bytes_written)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EdgeRec {
     src: u64,
-    dst: u64,
-    dest_sort_key: Option<u64>,
+    pub(crate) dst: u64,
+    pub(crate) dest_sort_key: Option<u64>,
     relation_id: u16,
 }
 
@@ -1994,6 +2027,77 @@ impl MergedEdgeStream {
 #[cfg(test)]
 mod hot_node_tests {
     use super::*;
+
+    #[test]
+    fn weighted_rows_bind_to_the_packed_shard_and_preserve_exact_mass() {
+        use crate::weighted::{WeightedFile, WEIGHTED_FILENAME};
+        let dir = tempfile::tempdir().unwrap();
+        let relation: EdgeRelationMetadata = serde_json::from_value(serde_json::json!({
+            "name": "r", "src_type": "s", "dst_type": "d", "shards": [],
+            "dest_sort_key_bits": 32, "dest_sort_key": {"width_bits": 32,
+                "weight": {"table": "d", "expr": "w", "encoding": {"dtype": "u_int32"}}}
+        }))
+        .unwrap();
+        for dst_base in [0, 1u64 << 40] {
+            let edges = [3, 0, 1].map(|w| EdgeRec {
+                src: 0,
+                dst: dst_base + w,
+                dest_sort_key: Some(w),
+                relation_id: 0,
+            });
+            let wide_weights = [16_777_217, 16_777_218].map(|w| EdgeRec {
+                src: 0,
+                dst: dst_base + 4,
+                dest_sort_key: Some(w),
+                relation_id: 0,
+            });
+            // The caller already holds input buffers; an exhausted budget safely omits this row.
+            let mut limited = WeightedWriter::new(
+                dir.path(), std::slice::from_ref(&relation), Some(Arc::new(MemoryBudget::new(1))),
+            ).unwrap();
+            limited.append(&eight_byte_layout(), 2, &edges, b"row1").unwrap();
+            assert!(limited.finish(52).unwrap().is_none());
+            let mut writer =
+                WeightedWriter::new(dir.path(), std::slice::from_ref(&relation), None).unwrap();
+            writer.append(&eight_byte_layout(), 2, &edges, b"row1").unwrap();
+            writer.append(&eight_byte_layout(), 32, &wide_weights, b"row2").unwrap();
+            writer.append(&eight_byte_layout(), 50, &[edges[1]], b"row3").unwrap();
+            let tag = writer.finish(52).unwrap().unwrap();
+            assert!(WeightedFile::open(dir.path(), &tag, 51).is_err());
+            let mut stale = tag;
+            stale[10] ^= 1;
+            assert!(WeightedFile::open(dir.path(), &stale, 52).is_err());
+            let file = WeightedFile::open(dir.path(), &tag, 52).unwrap().unwrap();
+            assert!(file.row(2, 4).is_none());
+            let zero = file.row(50, 1).unwrap();
+            assert_eq!(zero.total(), 0);
+            assert!(zero.fenwick_bytes().is_empty());
+            let row = file.row(2, 3).unwrap();
+            let mut counts = [0; 3];
+            for slot in 0..3 {
+                for coin in 0..row.total() {
+                    let (edge, dst) = row.probe(slot, coin);
+                    assert_eq!(dst, edges[edge as usize].dst);
+                    counts[edge as usize] += 1;
+                }
+            }
+            assert_eq!(counts, [9, 0, 3]);
+            assert_eq!(
+                row.fenwick_bytes(),
+                [1u64, 1, 3].map(u64::to_le_bytes).concat()
+            );
+            assert_eq!(file.row(32, 2).unwrap().total(), 33_554_435);
+            drop(file);
+            // Rebuilding into the same directory with no indexed rows clears the old accelerator.
+            assert!(WeightedWriter::new(dir.path(), &[], None)
+                .unwrap()
+                .finish(52)
+                .unwrap()
+                .is_none());
+            assert!(!dir.path().join(WEIGHTED_FILENAME).exists());
+            assert!(WeightedFile::open(dir.path(), &tag, 52).unwrap().is_none());
+        }
+    }
 
     fn eight_byte_layout() -> RelationLayout {
         RelationLayout {

@@ -174,6 +174,8 @@ def test_native_plans_copy_inputs_and_expose_immutable_values() -> None:
         ExponentialDecay(0.125),
         LinearDecay(3600),
         CustomExpression("score"),
+        WeightedSampling(),
+        WeightedSampling(temporal=True),
         WeightedSampling(ExponentialDecay(0.125)),
         WeightedSampling(LinearDecay(3600), temporal=True),
         WeightedSampling(CustomExpression("score")),
@@ -396,6 +398,13 @@ def test_native_weighting_properties(weighting: Weighting, temporal: bool) -> No
 
     assert mode.weighting == weighting
     assert mode.temporal is temporal
+    assert FanoutSpec(3, mode, "reject_plan").mode == mode
+
+
+def test_indexed_weight_mode_uses_no_transform() -> None:
+    mode = WeightedSampling()
+    assert mode.weighting is None
+    assert not mode.temporal
     assert FanoutSpec(3, mode, "reject_plan").mode == mode
 
 

@@ -5,6 +5,7 @@
 use diskgraph_index::layout::RelationLayout;
 
 /// Optimized helper to unpack edges from a binary blob.
+#[derive(Clone)]
 pub struct EdgeUnpacker<'a> {
     ptr: *const u8,
     end: *const u8,
