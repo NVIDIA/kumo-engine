@@ -35,7 +35,6 @@ from torchmetrics import MetricCollection
 from torchmetrics.utilities.data import dim_zero_cat
 
 import kumo_core.modeling.context as modeling_context
-from kumo_core.diskgraph.arrow_keys import concatenate_keys
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.evaluation.suite import MetricStore
 from kumo_core.explain.base import Explainer
@@ -451,8 +450,12 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     self.outputs[key] = torch.cat(
                         [out[key] for out in step_outputs], dim=0)
                 elif isinstance(value, (pa.Array, pa.ChunkedArray)):
-                    self.outputs[key] = concatenate_keys(
-                        [out[key] for out in step_outputs])
+                    self.outputs[key] = pa.chunked_array(
+                        [chunk for out in step_outputs
+                         for chunk in (out[key].chunks if isinstance(
+                             out[key], pa.ChunkedArray) else [out[key]])],
+                        type=value.type,
+                    )
                 elif isinstance(value, np.ndarray):
                     self.outputs[key] = np.concatenate(
                         [out[key] for out in step_outputs], axis=0)
@@ -1139,8 +1142,12 @@ class BaseLightningModule(pl.LightningModule, ABC):
                         dim=0,
                     )
                 elif isinstance(value, (pa.Array, pa.ChunkedArray)):
-                    outputs[key] = concatenate_keys(
-                        [out[key] for out in step_outputs])
+                    outputs[key] = pa.chunked_array(
+                        [chunk for out in step_outputs
+                         for chunk in (out[key].chunks if isinstance(
+                             out[key], pa.ChunkedArray) else [out[key]])],
+                        type=value.type,
+                    )
                 elif isinstance(value, np.ndarray):
                     outputs[key] = np.concatenate(
                         [out[key] for out in step_outputs], axis=0)

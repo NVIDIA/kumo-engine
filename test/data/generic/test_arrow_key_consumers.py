@@ -65,19 +65,40 @@ def test_training_omits_primary_keys() -> None:
 
 
 @pytest.mark.parametrize("keys", KEYS)
-def test_evaluation_aggregation(keys: pa.Array) -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+def test_evaluation_aggregation(keys: pa.Array, chunked: bool) -> None:
     """Keep keys when evaluation combines outputs from multiple batches."""
     module = SimpleNamespace(compute_metrics=MagicMock(), outputs={})
+    values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
     outputs = [
-        {"pkey": keys.slice(0, 1), "logits": torch.zeros(1, 1)},
-        {"pkey": keys.slice(1), "logits": torch.ones(2, 1)},
+        {"pkey": values.slice(0, 1), "logits": torch.zeros(1, 1)},
+        {"pkey": values.slice(1), "logits": torch.ones(2, 1)},
     ]
 
     result = base.BaseLightningModule.evaluation_epoch_end(module, "val", outputs)
 
     assert isinstance(result["pkey"], pa.ChunkedArray)
     assert result["pkey"].combine_chunks().equals(keys)
+    assert all(
+        chunk.buffers()[-1].address == keys.buffers()[-1].address
+        for chunk in result["pkey"].chunks
+    )
     assert result["logits"].shape == (3, 1)
+
+
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.string(), pa.large_string()])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_evaluation_aggregation_empty_keys(dtype: pa.DataType, chunked: bool) -> None:
+    """Preserve key types for empty arrays and chunked arrays during evaluation."""
+    keys = pa.chunked_array([], type=dtype) if chunked else pa.array([], type=dtype)
+    module = SimpleNamespace(compute_metrics=MagicMock(), outputs={})
+
+    result = base.BaseLightningModule.evaluation_epoch_end(
+        module, "val", [{"pkey": keys}]
+    )
+
+    assert result["pkey"].type == dtype
+    assert len(result["pkey"]) == 0
 
 
 @pytest.mark.parametrize("keys", KEYS)
@@ -96,17 +117,19 @@ def test_output_formatter_rejects_multiple_names() -> None:
         nested._pkey_frame(pa.array([1]), ["first", "second"])
 
 
-def test_explainer_output_aggregation() -> None:
+@pytest.mark.parametrize("keys", KEYS)
+@pytest.mark.parametrize("chunked", [False, True])
+def test_explainer_output_aggregation(keys: pa.Array, chunked: bool) -> None:
     """Keep Arrow keys when prediction batches are combined for explainers."""
-    keys = pa.array(["first", None, "last"])
+    values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
     explainer = MagicMock()
     trainer = SimpleNamespace(
         datamodule=object(),
         predict_loop=SimpleNamespace(
             _predictions=[
                 [
-                    {"pkey": keys.slice(0, 1)},
-                    {"pkey": keys.slice(1)},
+                    {"pkey": values.slice(0, 1)},
+                    {"pkey": values.slice(1)},
                 ]
             ]
         ),
@@ -119,6 +142,10 @@ def test_explainer_output_aggregation() -> None:
 
     outputs = explainer.explain_end.call_args.kwargs["outputs"]
     assert outputs["pkey"].combine_chunks().equals(keys)
+    assert all(
+        chunk.buffers()[-1].address == keys.buffers()[-1].address
+        for chunk in outputs["pkey"].chunks
+    )
 
 
 @pytest.mark.parametrize("keys", KEYS)
