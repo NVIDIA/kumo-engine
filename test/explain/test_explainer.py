@@ -17,10 +17,8 @@ as ``test_gradient.py`` (bypassing runtime-specific initialization via
 fake ``LightningDataModule`` serving a
 couple of hand-built ``HeteroData`` batches, then runs a real (tiny)
 ``Trainer.fit()`` so ``Trainer.explain()``'s checkpoint load has
-something real to load. Prediction-stage explain is out of scope here:
-``Trainer.predict()`` needs a much larger ``FeatureStore`` surface for
-its own output-writing logic that has nothing to do with the explainer
-interface being tested.
+something real to load. This fixture exercises validation and test explainer
+hooks; prediction-stage explanation is out of scope.
 """
 
 import os.path as osp

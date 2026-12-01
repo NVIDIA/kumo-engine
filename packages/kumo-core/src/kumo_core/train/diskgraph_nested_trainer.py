@@ -1389,9 +1389,8 @@ class DiskgraphNestedTrainer(Trainer):
         """TT-NG batch prediction over the wheel-backed predict stage.
 
         Serves the model over the ``predict`` stage via the wheel iterator and
-        writes to ``output_dir``. Mirrors the node-pred branch of
-        ``Trainer.predict_v2`` but sources metadata from the bundle / ``self.task``
-        and keys output on ``pkey`` (no ``arange``).
+        writes to ``output_dir``. Metadata comes from the task-dataset bundle;
+        prediction rows use the primary keys attached to each sampled batch.
 
         Returns:
             The final batch as Arrow prediction and optional embedding tables.
@@ -1472,8 +1471,6 @@ class DiskgraphNestedTrainer(Trainer):
         def _build_output(
             prediction: dict[str, Any],
         ) -> PredOutput:
-            # predict_step emits decoded ``pred`` + ``prob`` just like the
-            # legacy predict_v2 path.
             pkey: pa.Array | pa.ChunkedArray | None = prediction.get('pkey')
             time = prediction.get('time')
             if pkey is None:
