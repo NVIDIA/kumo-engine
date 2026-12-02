@@ -16,7 +16,6 @@ from kumo_core.sources import layout
 from kumo_core.sources.object_store import ObjectStoreSourceReader
 from kumo_core.sources.object_store_backend import ObjectStoreSourceBackend
 from kumo_core.types.enums import ConnectorType
-from kumoapi.jobs import WriteMode
 from kumoapi.plugin import SourceConnector
 from kumoapi.source_table import FileType, LocalFileSourceTable
 from pyarrow.fs import LocalFileSystem
@@ -167,8 +166,13 @@ class _FileSinkBackend(ObjectStoreSinkBackend):
         return LocalFileSystem(), str(path) + ('/' if coordinate.endswith('/')
                                                else '')
 
-    def preflight_write_files(self, connector, table_name, write_mode=None):
-        _, destination = self._destination(connector, table_name)
+    def _storage_root(self, connector, path):
+        # A native path: posixpath can't parse a Windows one.
+        return Path(path).parent == Path(path)
+
+    def preflight_write_files(self, connector, table_name, write_mode=None,
+                              *, export_id=None):
+        filesystem, destination = self._destination(connector, table_name)
         path = Path(destination)
         kind = layout.file_type(destination.rstrip('/')) or layout.PARQUET
         target = None
@@ -185,9 +189,9 @@ class _FileSinkBackend(ObjectStoreSinkBackend):
         try:
             if target is None and path.is_file():
                 raise _not_a_directory(destination)
-            if (target is None and write_mode is not WriteMode.OVERWRITE
-                    and path.is_dir() and any(path.iterdir())):
-                raise self._conflict(destination)
+            if target is None:
+                self._check_directory(connector, table_name, filesystem,
+                                      destination, write_mode, export_id)
             for root in roots:
                 _probe_directory(root, destination)
             if target is not None and target.is_file():
@@ -252,7 +256,9 @@ class FileConnector(Connector):
     not portable across machines.
 
     Write artifacts to a separate root. Single-file outputs overwrite,
-    partitioned outputs need an empty directory, and append is unsupported.
+    partitioned outputs need a folder of their own, as
+    ``TrainingTableOutputConfig`` and ``PredictionOutputConfig`` describe,
+    and append is unsupported.
     Model publication copies a bundle to an empty destination and rejects
     symlinks and overlap.
     """

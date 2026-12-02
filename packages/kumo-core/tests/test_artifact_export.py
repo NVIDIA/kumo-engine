@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import hashlib
+import posixpath
 from pathlib import Path
 
 import numpy as np
@@ -294,3 +295,211 @@ def test_sidecars_are_best_effort_and_precede_success(tmp_path):
                                   'bad.json': b'{}'
                               })
     assert (target / '_SUCCESS').exists()
+
+
+class _Bucket:
+    """Object-store paths, ``bucket/key``, on a local directory."""
+    def __init__(self, root):
+        from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
+
+        root.mkdir(exist_ok=True)
+        self.files = SubTreeFileSystem(str(root), LocalFileSystem())
+
+    def holds_files(self, connector, path):
+        return path.startswith('@stage')
+
+    def filesystem(self, connector, path):
+        return self.files, path.rstrip('/')
+
+
+class _Gcs:
+    """A local store listed as GCS lists one without folder objects: a
+    folder shows only in a recursive listing, through the files below it."""
+    type_name = 'gcs'
+
+    def __init__(self, files):
+        self._files = files
+
+    def __getattr__(self, name):
+        return getattr(self._files, name)
+
+    def get_file_info(self, query):
+        from pyarrow.fs import FileSelector
+
+        infos = self._files.get_file_info(query)
+        if isinstance(query, FileSelector):
+            return [info for info in infos if info.is_file]
+        return infos
+
+    def open_output_stream(self, path, metadata=None):
+        self._files.create_dir(posixpath.dirname(path), recursive=True)
+        return self._files.open_output_stream(path)
+
+
+def _sink(kind, root):
+    from kumo_core.object_store_sink import (
+        FilesystemSink,
+        ObjectStoreSinkBackend,
+    )
+
+    store = _Bucket(root)
+    if kind == 'stage':
+        return FilesystemSink(store)
+    files = _Gcs(store.files) if kind == 'gcs' else store.files
+
+    class Sink(ObjectStoreSinkBackend):
+        scheme = provider = 'test'
+
+        def _destination(self, connector, coordinate):
+            return files, coordinate
+
+    return Sink()
+
+
+def _stored(tmp_path):
+    return sorted(path for path in (tmp_path / 'store').rglob('*')
+                  if path.is_file())
+
+
+def _exported(tmp_path, kind, name):
+    import pyarrow.parquet as pq
+
+    source = tmp_path / 'part-0.parquet'
+    pq.write_table(pa.table({'id': [1]}), source)
+    sink = _sink(kind, tmp_path / 'store')
+    sink.write_files(None, name, [str(source)], export_id='first')
+    return sink, [str(source)], sorted((tmp_path / 'store').rglob('*'))
+
+
+@pytest.mark.parametrize('broken', ['marker', 'listing'])
+def test_a_replace_it_cannot_plan_fails_before_anything_is_deleted(
+        tmp_path, monkeypatch, broken):
+    from kumo_core import object_store_sink
+    from kumoapi.jobs import WriteMode
+    from pyarrow.fs import FileInfo, FileType
+
+    sink, files, before = _exported(tmp_path, 'bucket', 'bucket/out/')
+    if broken == 'marker':
+
+        def denied(storage, path):
+            raise PermissionError(path)
+
+        monkeypatch.setattr(object_store_sink._ArrowExportFiles, 'read_text',
+                            denied)
+        error, match = PermissionError, None
+    else:
+        # S3 lists a key such as `out//x` as the folder itself.
+        entries = object_store_sink._entries
+        monkeypatch.setattr(
+            object_store_sink, '_entries', lambda filesystem, directory: [
+                *entries(filesystem, directory),
+                FileInfo(directory, FileType.Directory)
+            ])
+        error, match = OSError, 'not a path below it'
+    with pytest.raises(error, match=match):
+        sink.preflight_write_files(None, 'bucket/out/', WriteMode.OVERWRITE)
+    with pytest.raises(error, match=match):
+        sink.write_files(None, 'bucket/out/', files, export_id='second',
+                         replace=True)
+    assert sorted((tmp_path / 'store').rglob('*')) == before
+
+
+def test_gcs_folders_without_folder_objects_count(tmp_path):
+    """Admission and replacement see the same complete GCS listing."""
+    from kumo_core.artifact_export import ArtifactDestinationConflict
+    from kumoapi.jobs import WriteMode
+
+    sink, files, _ = _exported(tmp_path, 'gcs', 'bucket/out/')
+    bucket = tmp_path / 'store' / 'bucket'
+    for path in ('other/date=1/part.parquet', 'out/stale/part.parquet'):
+        (bucket / path).parent.mkdir(parents=True)
+        (bucket / path).write_bytes(b'x')
+    before = _stored(tmp_path)
+    for mode in (None, WriteMode.OVERWRITE):
+        with pytest.raises(ArtifactDestinationConflict, match="didn't write"):
+            sink.preflight_write_files(None, 'bucket/other/', mode)
+        with pytest.raises(ArtifactDestinationConflict, match="didn't write"):
+            sink.write_files(None, 'bucket/other/', files, export_id='second',
+                             replace=mode is WriteMode.OVERWRITE)
+    assert _stored(tmp_path) == before
+
+    sink.write_files(None, 'bucket/out/', files, export_id='second',
+                     replace=True)
+    assert not (bucket / 'out' / 'stale' / 'part.parquet').exists()
+    assert (bucket / 'out' / EXPORT_MARKER_NAME).read_text() == export_marker(
+        'second')
+
+
+def test_a_clear_deletes_each_listed_entry_and_the_marker_last():
+    from kumo_core.object_store_sink import _clear
+    from pyarrow.fs import FileInfo, FileType
+
+    class Listed:
+        type_name = 's3'
+
+        def __init__(self, *names):
+            self.deleted = []
+            self.entries = [
+                FileInfo(f'bucket/out/{name}'.rstrip('/'),
+                         FileType.Directory if name.endswith('/')
+                         else FileType.File) for name in names
+            ]
+
+        def get_file_info(self, selector):
+            return self.entries
+
+        def delete_file(self, path):
+            self.deleted.append(path)
+
+        def delete_dir(self, path):
+            self.deleted.append(f'{path}/')
+
+    # S3 lists `x` as an object and as a prefix; GCS lists folder objects
+    # and a nested marker recursively.
+    store = Listed(EXPORT_MARKER_NAME, 'x/', 'x', 'a/', 'a/b/',
+                   f'nested/{EXPORT_MARKER_NAME}', '_SUCCESS', 'part.parquet')
+    _clear(store, 'bucket/out')
+    assert store.deleted == [
+        'bucket/out/_SUCCESS', f'bucket/out/nested/{EXPORT_MARKER_NAME}',
+        'bucket/out/part.parquet', 'bucket/out/x', 'bucket/out/a/b/',
+        'bucket/out/a/', 'bucket/out/x/', f'bucket/out/{EXPORT_MARKER_NAME}'
+    ]
+
+
+@pytest.mark.parametrize('kind, root', [('bucket', 'bucket/'),
+                                        ('stage', '@stage/')])
+def test_a_storage_root_is_never_replaced(tmp_path, kind, root):
+    from kumo_core.artifact_export import ArtifactDestinationConflict
+    from kumoapi.jobs import WriteMode
+
+    sink, files, before = _exported(tmp_path, kind, root)
+    with pytest.raises(ArtifactDestinationConflict, match='storage root'):
+        sink.preflight_write_files(None, root, WriteMode.OVERWRITE)
+    with pytest.raises(ArtifactDestinationConflict, match='storage root'):
+        sink.write_files(None, root, files, export_id='second', replace=True)
+    assert sorted((tmp_path / 'store').rglob('*')) == before
+
+
+def test_a_failed_replace_stays_unpublished_and_can_be_retried(
+        tmp_path, monkeypatch):
+    from kumo_core import object_store_sink
+    from pyarrow.fs import FileInfo, FileType
+
+    sink, files, _ = _exported(tmp_path, 'bucket', 'bucket/out/')
+    out = tmp_path / 'store' / 'bucket' / 'out'
+    entries = object_store_sink._entries
+    # A shard whose delete fails partway through the clear.
+    monkeypatch.setattr(
+        object_store_sink, '_entries', lambda filesystem, directory: [
+            *entries(filesystem, directory),
+            FileInfo(f'{directory}/lost.parquet', FileType.File)
+        ])
+    with pytest.raises(OSError):
+        sink.write_files(None, 'bucket/out/', files, export_id='second',
+                         replace=True)
+    assert not (out / '_SUCCESS').exists()
+    assert (out / EXPORT_MARKER_NAME).exists()
+    monkeypatch.undo()
+    sink.write_files(None, 'bucket/out/', files, export_id='second',
+                     replace=True)
+    assert (out / '_SUCCESS').exists()

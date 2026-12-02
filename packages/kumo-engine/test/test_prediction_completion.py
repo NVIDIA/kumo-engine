@@ -303,6 +303,29 @@ def test_exact_paths_reject_destination_aliases_before_writes(
             })
 
 
+@pytest.mark.parametrize('predictions, embeddings, overlap', [
+    ('out/', 'out/embeddings/', True),
+    ('s3://bucket/root/out/', 'out/embeddings/', True),
+    ('out/', 'OUT/embeddings/', True),
+    ('out/', 'out2/', False),
+])
+def test_exact_paths_reject_nested_destinations(predictions, embeddings,
+                                                overlap):
+    from contextlib import nullcontext
+
+    from kumo.engine import PredictionOutputConfig, S3Connector
+
+    refusal = pytest.raises(
+        ValueError, match=f"predictions destination '{predictions}' and the "
+        f"embeddings destination '{embeddings}' overlap")
+    with refusal if overlap else nullcontext():
+        PredictionOutputConfig(
+            S3Connector(root_dir='s3://bucket/root'), output_paths={
+                'predictions': predictions,
+                'embeddings': embeddings
+            })
+
+
 def test_retained_outputs_retry_after_partial_embedding_export(
         prepared_prediction, tmp_path, monkeypatch):
     from kumo_core.object_store_sink import _ArrowExportFiles

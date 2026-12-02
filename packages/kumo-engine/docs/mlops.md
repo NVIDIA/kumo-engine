@@ -543,7 +543,7 @@ A text column `infer_metadata()` reads as categorical (short values from a small
 | `False_PROB`, `True_PROB` | binary classification | class probabilities; `True_PROB` is summarized |
 | `CLASS`, `SCORE` | multiclass, multilabel, ranking | one row per returned class; the top `SCORE` is summarized |
 
-`predict` checks each destination first: a directory holding another export raises `ArtifactDestinationConflict`. A table written without `APPEND` has no id columns: append to a new table, or drop it first. Object stores replace a directory by deleting, then writing, so a reader in between finds no `_SUCCESS`; `APPEND` to files is not supported.
+`predict` checks each file destination first: a directory holding another export raises `ArtifactDestinationConflict`; `write_mode=WriteMode.OVERWRITE` replaces an earlier Kumo export, but never a folder holding other files. A table written without `APPEND` has no id columns: append to a new table, or drop it first. Object stores replace a directory by deleting, then writing, so a reader in between finds no `_SUCCESS`; `APPEND` to files is not supported.
 
 ### Moving snapshots between machines
 

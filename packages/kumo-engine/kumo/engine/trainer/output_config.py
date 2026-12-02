@@ -4,6 +4,7 @@
 """Prediction, training table and model export destinations."""
 
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 
 from kumo_core.sources.object_store_sessions import ObjectStoreSessions
@@ -26,10 +27,13 @@ class PredictionOutputConfig:
 
     Args:
         path: A directory or file on a file destination, else a table.
-        output_paths: Exact predictions and embeddings destinations.
+        output_paths: Exact predictions and embeddings destinations, neither
+            inside the other.
         extra_fields: Only for ``Trainer.predict``.
         write_mode: ``APPEND`` adds ``PREDICTION_ID`` and ``BUNDLE_ID`` to a
-            table; ``OVERWRITE`` empties a file destination first.
+            table; ``OVERWRITE`` replaces a table, a file, or an earlier Kumo
+            export in a folder; a folder holding other files is refused, and
+            nothing is deleted.
     """
 
     connector: Connector
@@ -66,14 +70,16 @@ class PredictionOutputConfig:
                     'output_paths requires a file or object-store connector '
                     '(or a volume or stage path it holds)')
             sink = self.connector.sink_backend
+            targets = paths
             if isinstance(sink, ObjectStoreSessions):
                 # Reject aliases; retain caller paths.
-                resolve_prediction_output_paths({
+                targets = resolve_prediction_output_paths({
                     kind:
                     sink._resolved(cast(SourceConnector, self.connector),
                                    path)[1]
                     for kind, path in paths.items()
                 })
+            _reject_nesting(paths, targets)
             object.__setattr__(self, 'output_paths', paths)
         elif self.artifact_type is None or self.table_name is None:
             raise ValueError(
@@ -100,15 +106,18 @@ class PredictionOutputConfig:
     def _write(self, destination: str, files: List[str],
                export_id: Optional[str], ids: Tuple[Optional[str], ...],
                sidecars: Optional[Mapping[str, bytes]] = None) -> str:
-        from kumo_core.object_store_sink import holds_export
         from kumo_core.sources import layout
 
-        store = file_store(self.connector, destination)
-        if (self.write_mode is WriteMode.OVERWRITE and store is not None
-                and (destination.endswith('/') or len(files) > 1)
-                and not (export_id and holds_export(*store, export_id))):
-            store[0].delete_dir_contents(store[1], missing_dir_ok=True)
+        writer = self.writer()
         extra: Dict[str, Any] = {}
+        # A single file is overwritten in place, without a replace.
+        if (self.write_mode is WriteMode.OVERWRITE
+                and (destination.endswith('/') or len(files) > 1)
+                and is_file_destination(self.connector, destination)):
+            if getattr(writer, 'supports_replace', False):
+                extra['replace'] = True
+            else:
+                _require_unoccupied(self.connector, destination, export_id)
         if not is_file_destination(self.connector, destination):
             columns = {name: value for name, value in zip(
                 ('PREDICTION_ID', 'BUNDLE_ID'), ids) if value}
@@ -117,7 +126,7 @@ class PredictionOutputConfig:
         elif (sidecars is not None
               and layout.file_type(destination.rstrip('/')) != layout.CSV):
             extra['sidecars'] = sidecars
-        return self.writer().write_files(
+        return writer.write_files(
             self.connector, destination, files,
             self.write_mode or WriteMode.OVERWRITE, export_id=export_id,
             **extra)
@@ -128,16 +137,69 @@ class TrainingTableOutputConfig:
     """Export a training table to ``table_name`` via ``connector``.
 
     File and object-store destinations are directories.
+
+    Args:
+        table_name: A table, or on a file destination a folder the export
+            owns, which should hold only the export's files.
+        write_mode: ``OVERWRITE`` replaces a table, or an earlier Kumo export
+            in the folder; a folder holding other files is refused, and
+            nothing is deleted. By default a file destination must be empty
+            or hold this export.
+
+    The ``_KUMO_EXPORT`` marker makes a folder Kumo's, so replacing it also
+    deletes files added after the export. Replacement isn't atomic: a reader
+    in between finds no ``_SUCCESS``, a failure can leave a partial folder,
+    and two exports to one folder mustn't run at once.
     """
 
     connector: Connector
     table_name: str
-    write_mode: WriteMode = WriteMode.OVERWRITE
+    write_mode: Optional[WriteMode] = None
 
     def __post_init__(self) -> None:
-        if (not self.table_name.endswith('/')
-                and is_file_destination(self.connector, self.table_name)):
-            object.__setattr__(self, 'table_name', self.table_name + '/')
+        if is_file_destination(self.connector, self.table_name):
+            if not self.table_name.endswith('/'):
+                object.__setattr__(self, 'table_name', self.table_name + '/')
+        elif self.write_mode is None:
+            object.__setattr__(self, 'write_mode', WriteMode.OVERWRITE)
+
+
+def _require_unoccupied(connector: Connector, destination: str,
+                        export_id: Optional[str]) -> None:
+    """Refuse a directory that a sink without ``supports_replace`` would
+    have to replace: such a sink is never asked to delete."""
+    from kumo_core.artifact_export import ArtifactDestinationConflict, Occupant
+    from kumo_core.object_store_sink import export_occupant
+
+    store = file_store(connector, destination)
+    if store is not None and export_occupant(*store, export_id) not in (
+            Occupant.NOTHING, Occupant.THIS_EXPORT):
+        raise ArtifactDestinationConflict(
+            f"Output directory '{destination}' already contains data, and "
+            f"{type(connector.sink_backend).__name__} can't replace it. "
+            "Choose an empty destination path.")
+
+
+def _reject_nesting(paths: Mapping[str, str],
+                    targets: Mapping[str, str]) -> None:
+    """Refuse outputs whose ``targets`` hold one another: writing or
+    replacing the outer folder would mix in or delete the inner output.
+    Case and quotes are ignored, as stage names and some local filesystems
+    can spell one folder several ways."""
+    folders = {
+        kind: [
+            part for part in target.casefold().replace('"', '').split('/')
+            if part
+        ]
+        for kind, target in targets.items()
+    }
+    for (first, a), (second, b) in combinations(folders.items(), 2):
+        shared = min(len(a), len(b))
+        if a[:shared] == b[:shared]:
+            raise ValueError(
+                f"The {first} destination '{paths[first]}' and the {second} "
+                f"destination '{paths[second]}' overlap; give each output a "
+                "folder of its own.")
 
 
 @dataclass(frozen=True)
