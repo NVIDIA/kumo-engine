@@ -12,6 +12,7 @@ from typing import Any, Optional, cast
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+
 from kumo.engine._explainability import _format as fmt
 from kumo.engine._explainability._run import (
     REGRESSION,

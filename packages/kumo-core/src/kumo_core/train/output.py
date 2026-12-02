@@ -10,6 +10,7 @@ import os
 import os.path as osp
 import tempfile
 import zipfile
+from array import array
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from typing import Any, Final, Protocol, Self, cast
@@ -137,15 +138,11 @@ class TargetPredictionHeatMap:
                 f')')
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Chunk:
     source: pa.Table | str
     num_rows: int
     schema: pa.Schema
-
-    @classmethod
-    def of(cls, table: pa.Table, source: pa.Table | str) -> Self:
-        return cls(source, table.num_rows, table.schema)
 
     def load(self, columns: list[str] | None = None) -> pa.Table:
         if isinstance(self.source, str):
@@ -196,7 +193,28 @@ class EvalFrames:
         self._dir = (
             tempfile.TemporaryDirectory(prefix='kumo-eval-frames-') if spool else None
         )
-        self._chunks: list[_Chunk] = []
+        self._row_counts = array('Q')
+        self._schema_runs: list[tuple[int, pa.Schema]] = []
+        self._tables: list[pa.Table] = []
+
+    @property
+    def _chunks(self) -> list[_Chunk]:
+        """Derive read descriptors from compact row counts and schema runs."""
+        chunks = []
+        schema_index = 0
+        for index, rows in enumerate(self._row_counts):
+            if (
+                schema_index + 1 < len(self._schema_runs)
+                and self._schema_runs[schema_index + 1][0] == index
+            ):
+                schema_index += 1
+            source = (
+                self._tables[index]
+                if self._dir is None
+                else osp.join(self._dir.name, f'{index:06d}.arrow')
+            )
+            chunks.append(_Chunk(source, rows, self._schema_runs[schema_index][1]))
+        return chunks
 
     @classmethod
     def of(cls, frame: pa.Table) -> Self:
@@ -215,7 +233,7 @@ class EvalFrames:
     @property
     def num_rows(self) -> int:
         """Return the total number of evaluation rows."""
-        return sum(chunk.num_rows for chunk in self._chunks)
+        return sum(self._row_counts)
 
     def append(self, table: pa.Table) -> None:
         """Append an Arrow table, preserving row order and schema metadata.
@@ -226,15 +244,21 @@ class EvalFrames:
         Returns:
             None. Rows are retained as Arrow buffers or an IPC spool file.
         """
-        source: pa.Table | str = table
         if self._dir is not None:
-            source = osp.join(self._dir.name, f'{len(self._chunks):06d}.arrow')
+            source = osp.join(self._dir.name, f'{len(self._row_counts):06d}.arrow')
             with (
                 pa.OSFile(source, 'wb') as sink,
                 pa.ipc.new_file(sink, table.schema) as writer,
             ):
                 writer.write_table(table)
-        self._chunks.append(_Chunk.of(table, source))
+        else:
+            self._tables.append(table)
+        schema = table.schema
+        if not self._schema_runs or not schema.equals(
+            self._schema_runs[-1][1], check_metadata=True
+        ):
+            self._schema_runs.append((len(self._row_counts), schema))
+        self._row_counts.append(table.num_rows)
 
     def __iter__(self) -> Iterator[pa.Table]:
         """Yield Arrow chunks, retaining the spool for the iterator lifetime."""
@@ -255,7 +279,7 @@ class EvalFrames:
 
     def to_table(self) -> pa.Table:
         """Join chunks without converting rows to Python or pandas objects."""
-        return pa.concat_tables(list(self)) if self._chunks else pa.table({})
+        return pa.concat_tables(list(self)) if self._row_counts else pa.table({})
 
     def column(self, name: str) -> pa.ChunkedArray:
         """Read one column without materializing other columns.
@@ -332,7 +356,7 @@ class EvalFrames:
                     else:
                         high = middle - 1
                 head = table.slice(0, low)
-                chunks.append(_Chunk.of(head, head))
+                chunks.append(_Chunk(head, head.num_rows, head.schema))
                 break
             chunks.append(chunk)
             used += table.nbytes

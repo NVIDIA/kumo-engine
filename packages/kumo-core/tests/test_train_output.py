@@ -16,6 +16,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
+import torch
 from kumo_core.train.artifact_stats import (
     PREDICTION_ARTIFACT_STATS_MAX_ROW_GROUP_BYTES,
     PREDICTION_ARTIFACT_STATS_MAX_ROW_GROUP_ROWS,
@@ -769,16 +770,16 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
     with context:
         output = trainer_module._build_ttng_lp_chunk_output(
             {
-                "pkey":
-                pa.array(["lhs-a", "lhs-b"]),
-                "target":
-                np.array([[1, 0], [2, -1 if invalid_id is None else invalid_id]
-                          ], dtype=np.int64),
-                "score":
-                np.array([[0.9, 0.8], [0.7, 0.6]], dtype=np.float32),
-                "time":
-                np.array([1_700_000_000_000_000_000, 1_700_000_001_000_000_000],
-                         dtype=np.int64),
+                "pkey": pa.array(["lhs-a", "lhs-b"]),
+                "target": np.array(
+                    [[1, 0], [2, -1 if invalid_id is None else invalid_id]],
+                    dtype=np.int64,
+                ),
+                "score": np.array([[0.9, 0.8], [0.7, 0.6]], dtype=np.float32),
+                "time": torch.tensor(
+                    [1_700_000_000_000_000_000, 1_700_000_001_000_000_000],
+                    dtype=torch.int64,
+                ),
             },
             rhs_node_ids=np.arange(3, dtype=np.int64),
             rhs_pk_arr=pa.array([str(first_key), None, "rhs-2"]),
@@ -861,17 +862,13 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
     from kumo_core.train import diskgraph_nested_trainer as trainer_module
 
     prediction = {
-        "pkey":
-        pa.array(["lhs-a", "lhs-b"]),
-        "target":
-        np.array([[0], [1]], dtype=np.int64),
-        "score":
-        np.array([[0.9], [0.8]], dtype=np.float32),
-        "time":
-        np.array([1_700_000_000_000_000_000, 1_700_000_001_000_000_000],
-                 dtype=np.int64),
-        "lhs_embedding":
-        np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
+        "pkey": pa.array(["lhs-a", "lhs-b"]),
+        "target": np.array([[0], [1]], dtype=np.int64),
+        "score": np.array([[0.9], [0.8]], dtype=np.float32),
+        "time": torch.tensor(
+            [1_700_000_000_000_000_000, 1_700_000_001_000_000_000], dtype=torch.int64
+        ),
+        "lhs_embedding": np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
     }
     output = trainer_module._build_ttng_lp_chunk_output(
         prediction,
@@ -893,7 +890,7 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
         "TYPE": ["users", "users"],
         "EMBEDDING": [row for row in prediction["lhs_embedding"]],
         "ANCHOR_TIMESTAMP":
-        prediction["time"].astype("datetime64[ns]"),
+        prediction["time"].numpy().astype("datetime64[ns]"),
     })
     legacy_schema = pa.Table.from_pandas(legacy, preserve_index=False).schema
     assert output.embedding.schema.equals(legacy_schema, check_metadata=False)
@@ -933,7 +930,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
             "pkey": pa.array(["lhs-a", "lhs-b"]),
             "target": np.array(targets, dtype=np.int64),
             "score": np.array([[0., 0.8], [0.7, 0.]], dtype=np.float32),
-            "time": time_values,
+            "time": torch.from_numpy(time_values),
             "lhs_embedding": embeddings,
         },
         rhs_node_ids=np.arange(3, dtype=np.int64),

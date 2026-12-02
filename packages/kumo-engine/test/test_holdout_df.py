@@ -5,20 +5,21 @@
 import re
 from pathlib import Path
 
-import kumo.engine as kumo
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
-from kumo.engine._scratch import get_scratch_dir
-from kumo.engine.explain import TrainingExplanations
-from kumo.engine.trainer._provenance import embedded_model
-from kumo.engine.trainer.trainer import _find_holdout
 from kumo_core.train.output import EvalOutput
 from kumoapi.graph import Edge
 from kumoapi.model_plan import ModelPlan
 from kumoapi.train import TrainingStage
 from kumoapi.typing import Stype
+
+import kumo.engine as kumo
+from kumo.engine._scratch import get_scratch_dir
+from kumo.engine.explain import TrainingExplanations
+from kumo.engine.trainer._provenance import embedded_model
+from kumo.engine.trainer.trainer import _find_holdout
 
 
 @pytest.fixture(scope='module')

@@ -14,9 +14,11 @@ import pytest
 import torch
 import torch_geometric.data as geometric
 from kumo_core.diskgraph import runtime_adapter as adapter
+from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.explain import subgraph_collector as collector
 from kumo_core.train import base_module as base
 from kumo_core.train import diskgraph_nested_trainer as nested
+from kumo_core.types import TaskType
 
 KEYS = [
     pa.array([2**53 + 3, None, -9], type=pa.int64()),
@@ -102,19 +104,36 @@ def test_evaluation_aggregation_empty_keys(dtype: pa.DataType, chunked: bool) ->
 
 
 @pytest.mark.parametrize("keys", KEYS)
-def test_output_formatter_preserves_key_type(keys: pa.Array) -> None:
-    """Keep nullable strings and large integers exact at the legacy frame boundary."""
-    frame = nested._pkey_frame(pa.chunked_array([keys]), ["entity_id"])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_output_formatter_preserves_key_type(keys: pa.Array, chunked: bool) -> None:
+    """Keep nullable strings and large integers exact in evaluation Arrow tables."""
+    values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
+    trainer = SimpleNamespace(
+        task=SimpleNamespace(task_type=TaskType.REGRESSION),
+        encoders=SimpleNamespace(
+            target=SimpleNamespace(col_name="TARGET", encoder=object())
+        ),
+        target_encoder=NumericalTargetEncoder(offset=0.0, scale=1.0),
+        datamodule=SimpleNamespace(
+            task_manifest=SimpleNamespace(
+                train_table_columns={"seed_id_column": "entity_id", "time_column": None}
+            )
+        ),
+        pl_model=SimpleNamespace(loss=None),
+    )
 
-    restored = pa.Table.from_pandas(frame, preserve_index=False).column("entity_id")
+    table = nested.DiskgraphNestedTrainer._build_eval_df(
+        trainer,
+        {
+            "pkey": values,
+            "target": torch.zeros(len(keys), 1),
+            "pred": torch.ones(len(keys), 1),
+        },
+    )
 
-    assert restored.combine_chunks().equals(keys)
-
-
-def test_output_formatter_rejects_multiple_names() -> None:
-    """Reject an ambiguous single-array mapping to multiple key columns."""
-    with pytest.raises(ValueError, match="one key column"):
-        nested._pkey_frame(pa.array([1]), ["first", "second"])
+    assert isinstance(table, pa.Table)
+    assert table["entity_id"].combine_chunks().equals(keys)
+    assert table.schema.pandas_metadata is None
 
 
 @pytest.mark.parametrize("keys", KEYS)
