@@ -6,7 +6,7 @@
 from dataclasses import asdict
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import SecretStr, TypeAdapter, ValidationError
 
 from kumoapi.data_source import (
     ADLSAmbientIdentityConfig,
@@ -39,11 +39,11 @@ def test_ambient_config_can_constrain_the_cloud(cloud: AzureCloud) -> None:
 def test_ambient_config_rejects_unused_stored_credentials() -> None:
     """An ambient principal cannot silently ignore supplied secret material."""
     config = ADLSAmbientIdentityConfig()
-    credentials = S3AccessKeyCredentials(
-        access_key_id="unused", secret_access_key="unused"
-    )
+    credentials = S3AccessKeyCredentials(access_key_id=SecretStr("unused"),
+                                         secret_access_key=SecretStr("unused"))
 
-    with pytest.raises(ValueError, match="config and credential types must match"):
+    with pytest.raises(ValueError,
+                       match="config and credential types must match"):
         validate_identity_credentials_match(config, credentials)
 
 
@@ -55,9 +55,9 @@ def test_hosted_identity_schema_remains_workload_only() -> None:
     assert set(fields["required"]) == {"tenant_id", "client_id", "cloud"}
     assert "ADLSAmbientIdentityConfig" not in schema["$defs"]
     with pytest.raises(ValidationError):
-        TypeAdapter(CreateIdentityArgs).validate_python(
-            {
-                "display_name": "ambient",
-                "config": asdict(ADLSAmbientIdentityConfig()),
-            }
-        )
+        TypeAdapter(CreateIdentityArgs).validate_python({
+            "display_name":
+            "ambient",
+            "config":
+            asdict(ADLSAmbientIdentityConfig()),
+        })
