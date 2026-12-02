@@ -28,13 +28,15 @@ function widget(task, dir, source = path.join(runs, task)) {
   const file = path.join(dir, task + '.html');
   execFileSync(process.env.PYTHON || 'python3', ['-c', `import glob, sys
 from dataclasses import replace
-from kumo.engine import PredictionExplanations, Trainer
+from kumo.engine import PredictionExplanations, ScoringDefaults, Trainer
 from kumo.engine.explain import TrainingExplanations
 if '${task}' == 'batch':
     view = PredictionExplanations.load(sys.argv[1]).visualize()
 else:
     run, = glob.glob(sys.argv[1] + '/scratch/trainers/*/runs/*-fit-*')
     result = Trainer.load(run + '/published-model', accelerator='cpu').result
+    if '${task}' == 'classification':
+        result = replace(result, scoring_defaults=ScoringDefaults(binary_classification_threshold=0.2))
     view = replace(result, explanations=TrainingExplanations.load(run)).visualize()
 open(sys.argv[2], 'w', encoding='utf-8').write('<!doctype html><meta charset="utf-8">' + view.html())`,
   source, file], {cwd: path.join(__dirname, '..'), stdio: 'inherit'});
@@ -129,6 +131,12 @@ async function alter(filename, change) {
         await page.getByRole('tab', {name: 'Evaluation', exact: true}).click();
         assert.equal(await page.locator('[data-card="cutoff"] .kx-cutoff-curves > *').count(), 3);
         const cutoff = page.locator('[data-card="cutoff"] input[type="range"]');
+        assert.equal(await cutoff.getAttribute('aria-valuetext'), '0.20');
+        const cutoffCard = page.locator('[data-card="cutoff"]');
+        await cutoffCard.getByRole('button', {name: 'False', exact: true}).click();
+        assert.equal(await cutoff.getAttribute('aria-valuetext'), '0.80');
+        await cutoffCard.getByRole('button', {name: 'True', exact: true}).click();
+        assert.equal(await cutoff.getAttribute('aria-valuetext'), '0.20');
         await cutoff.evaluate(el => { el.value = '30'; el.dispatchEvent(new Event('input', {bubbles: true})); });
         let metric, points, flipped;
         for (const tab of ['Training', 'Evaluation']) {

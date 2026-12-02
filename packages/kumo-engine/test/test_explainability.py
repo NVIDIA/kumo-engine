@@ -25,7 +25,7 @@ from kumoapi.typing import Stype
 from test_explanation_artifacts import _gradient, _graph
 from test_explanation_artifacts import _run as _retained_run
 
-from kumo.engine import _explainability
+from kumo.engine import ScoringDefaults, _explainability
 from kumo.engine._explainability import _classification, _columns
 from kumo.engine._explainability import _format as fmt
 from kumo.engine._explainability import (
@@ -807,6 +807,28 @@ def test_cutoff_card_counts_scores_above_the_cutoff(tmp_path):
     # The UI swaps the original confusion counts, including threshold ties.
     assert false['counts'][50] == [2, 1, 1, 2]
     assert true['counts'][100] == [0, 0, 3, 3]
+
+
+@pytest.mark.parametrize('threshold,expected,counts', [
+    (None, 0.50, [1, 0, 2, 2]),
+    (0.0, 0.0, [3, 2, 0, 0]),
+    (0.20, 0.20, [2, 1, 1, 1]),
+    (0.203, 0.203, [1, 1, 2, 1]),
+])
+def test_cutoff_card_defaults_to_scoring_threshold(tmp_path, threshold,
+                                                  expected, counts):
+    result = _binary(tmp_path, [0.9, 0.3, 0.203, 0.2, 0.1],
+                     [True, False, True, True, False])
+    result.scoring_defaults = ScoringDefaults(
+        binary_classification_threshold=threshold)
+    card = _card(_classification.cutoff_card, result)
+    true, false = card['classes']
+    default = card['default']
+    opposite = len(card['grid']) - 1 - default
+    assert card['grid'][default] == expected
+    assert float(card['grid_text'][default]) == expected
+    assert true['counts'][default] == counts
+    assert false['counts'][opposite] == counts[::-1]
 
 
 @pytest.mark.parametrize('outcome', [True, False])
