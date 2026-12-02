@@ -9,6 +9,7 @@ the destination is the connector's, the frame is whatever the run produced, and
 the only real decision is what to do about a table already sitting there.
 """
 
+from contextlib import nullcontext
 from typing import Optional
 
 import numpy as np
@@ -18,9 +19,11 @@ from kumo_snowflake.artifacts import _split_stage_location
 from kumo_snowflake.errors import is_lapsed_credential
 from kumo_snowflake.registry import SnowflakeModelRegistryMixin
 from kumo_snowflake.session import (
+    SnowflakeConnection,
     _owned_session,
+    _qualified,
     _require_snowpark,
-    _SnowflakeSessions,
+    _table_location,
     _target_config,
     resolved,
 )
@@ -58,7 +61,9 @@ def _refuse_nested_columns(frame: pd.DataFrame) -> None:
             f"exporting.")
 
 
-class _SnowflakeTables(SnowflakeModelRegistryMixin, _SnowflakeSessions):
+class _SnowflakeTables(SnowflakeModelRegistryMixin):
+    """Table writes behind the sink's stage-file routing layer."""
+
     def write_table(
         self,
         connector: SourceConnector,
@@ -94,27 +99,27 @@ class _SnowflakeTables(SnowflakeModelRegistryMixin, _SnowflakeSessions):
         # hold one. A warehouse write is a single statement, so there is
         # nothing here for a rerun to recognise.
         del project_id, export_id
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            _refuse_nested_columns(frame)
-            session.write_pandas(
-                frame,
-                table_name=table_name,
-                database=resolved(_target_config(connector).database),
-                schema=resolved(_target_config(connector).schema_name),
-                # Creates the table on first export and, with `overwrite`, on
-                # every later one. A prediction frame's schema is the model's
-                # output schema, so declaring it here would only restate what
-                # the frame already carries.
-                auto_create_table=True,
-                overwrite=write_mode == WriteMode.OVERWRITE,
-                quote_identifiers=True,
-                # Without it a tz-aware column lands as a number of nanoseconds
-                # rather than a timestamp, which is how an anchor time silently
-                # stops being a time.
-                use_logical_type=True,
-            )
-        return self._qualified(connector, table_name)
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        _refuse_nested_columns(frame)
+        session.write_pandas(
+            frame,
+            table_name=table_name,
+            database=resolved(_target_config(connector).database),
+            schema=resolved(_target_config(connector).schema_name),
+            # Creates the table on first export and, with `overwrite`, on
+            # every later one. A prediction frame's schema is the model's
+            # output schema, so declaring it here would only restate what
+            # the frame already carries.
+            auto_create_table=True,
+            overwrite=write_mode == WriteMode.OVERWRITE,
+            quote_identifiers=True,
+            # Without it a tz-aware column lands as a number of nanoseconds
+            # rather than a timestamp, which is how an anchor time silently
+            # stops being a time.
+            use_logical_type=True,
+        )
+        return _qualified(connector, table_name)
 
     def write_files(self, connector, table_name, files,
                     write_mode=WriteMode.OVERWRITE, project_id=None, *,
@@ -126,9 +131,9 @@ class _SnowflakeTables(SnowflakeModelRegistryMixin, _SnowflakeSessions):
         selected = [str(path) for path in selected_local_parquet_files(files)]
 
         def export(*, retry: bool = False) -> None:
-            session_context = (_owned_session(self._principal(connector),
-                                              connector)
-                               if retry else self._session(connector))
+            session_context = (
+                _owned_session(self._connection.identity, connector)
+                if retry else nullcontext(self._connection.get(connector)))
             with session_context as session:
                 _require_snowpark(session)
                 target = _LocalArtifactConnection(session, connector,
@@ -147,17 +152,33 @@ class _SnowflakeTables(SnowflakeModelRegistryMixin, _SnowflakeSessions):
             # refreshed mounted token and repeat only this idempotent
             # overwrite export; never repeat training or prediction.
             export(retry=True)
-        return self._qualified(connector, table_name)
+        return _qualified(connector, table_name)
 
 
 class SnowflakeSinkBackend(FileStoreRouting, _SnowflakeTables):
-    r"""Writes artifacts to Snowflake tables and models to its Model Registry.
-
-    Table identifiers are written as given, quoted.
+    """Write tables, stage files, and models through a connector-owned connection.
 
     Args:
-        identity: Principal used for all connections opened by this backend.
+        connection: Snowflake sessions shared with the source backend.
     """
+
+    def __init__(self, connection: SnowflakeConnection) -> None:
+        self._connection = connection
+
+    def table_location(self, connector: SourceConnector, table_name: str) -> str:
+        """Return the diagnostic account and qualified table location.
+
+        Args:
+            connector: Snowflake target configuration.
+            table_name: Unqualified table identifier.
+
+        Returns:
+            The table location used in diagnostics.
+
+        Raises:
+            ValueError: The connector belongs to a different provider.
+        """
+        return _table_location(self._connection.identity, connector, table_name)
 
     def holds_files(self, connector, path):
         """Whether ``path`` names a named internal stage location."""
@@ -170,12 +191,12 @@ class SnowflakeSinkBackend(FileStoreRouting, _SnowflakeTables):
     def filesystem(self, connector, path):
         """A pyarrow filesystem for an ``@DB.SCHEMA.STAGE/prefix`` path."""
         from kumo_snowflake.stage_fs import stage_filesystem
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            return stage_filesystem(session, path)
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        return stage_filesystem(session, path)
 
     def __repr__(self) -> str:
-        return f'SnowflakeSinkBackend(identity={self._identity!r})'
+        return f'SnowflakeSinkBackend(connection={self._connection!r})'
 
 
 class _LocalArtifactConnection:
@@ -186,7 +207,7 @@ class _LocalArtifactConnection:
         self.extra_columns = extra_columns
 
     def _qualified_table_name(self, table_name):
-        return _SnowflakeSessions._qualified(self.connector, table_name)
+        return _qualified(self.connector, table_name)
 
     def execute_meta_query(self, context, statement, *, creds_clause=None):
         if creds_clause:

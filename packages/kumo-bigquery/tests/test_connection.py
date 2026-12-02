@@ -5,6 +5,7 @@
 
 import pickle
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -13,6 +14,7 @@ from kumo_bigquery.backend import BigQuerySourceBackend
 from kumo_bigquery.sink import BigQuerySinkBackend
 from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
+    BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
     GoogleServiceAccountKeyAuthentication,
     GoogleServiceAccountKeyCredentials,
@@ -57,9 +59,17 @@ def test_clients_are_reused_only_within_their_owner(
     monkeypatch.setattr(session, f"_{kind}_client", build)
     first = session.BigQueryConnection(principals[0])
     second = session.BigQueryConnection(principals[1])
-    options = {"project": "sample-project"} if kind in {"query", "storage"} else {}
+    options: dict[str, object] = (
+        {"project": "sample-project"} if kind in {"query", "storage"} else {}
+    )
     if kind == "query":
-        options["location"] = "US"
+        options = {
+            "connector": SimpleNamespace(
+                config=BigQueryConnectorResourceConfig(
+                    project_id="sample-project", dataset_id="dataset", location="US"
+                )
+            )
+        }
 
     first_client = getattr(first, f"{kind}_client")(**options)
     repeated = getattr(first, f"{kind}_client")(**options)
@@ -142,3 +152,23 @@ def test_close_attempts_every_client_after_a_failure(
     write.close.assert_called_once_with()
     owner.close()
     assert read.close.call_count == 1
+
+
+def test_backend_table_locations_use_the_data_project(
+    principals: tuple[Principal, Principal],
+) -> None:
+    """Diagnostic locations identify source data independently of billing."""
+    connector = SimpleNamespace(
+        config=BigQueryConnectorResourceConfig(
+            project_id="sample-project",
+            dataset_id="dataset",
+            location="US",
+            billing_project_id="billing-project",
+        )
+    )
+    owner = session.BigQueryConnection(principals[0])
+    source = BigQuerySourceBackend(owner)
+    sink = BigQuerySinkBackend(owner)
+
+    assert source.table_location(connector, "events") == "sample-project.dataset.events"
+    assert sink.table_location(connector, "events") == "sample-project.dataset.events"

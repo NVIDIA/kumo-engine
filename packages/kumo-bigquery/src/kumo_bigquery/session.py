@@ -176,8 +176,17 @@ class BigQueryConnection:
         _require_credentials(credentials)
         return credentials
 
-    def query_client(self, *, project: str, location: str) -> Any:
-        """Return the cached query client for the given billing project and region."""
+    def query_client(self, connector: SourceConnector) -> Any:
+        """Return the cached query client for a connector's billing target.
+
+        Args:
+            connector: Dataset target, billing project, and region.
+
+        Returns:
+            The query client owned by this connection for that target.
+        """
+        project = _billing_project(connector)
+        location = _target_config(connector).location
         key = (project, location)
         with self._lock:
             client = self._query.get(key)
@@ -237,58 +246,3 @@ def _rows(client: Any, sql: str, job_config: Any = None) -> List[Any]:
     from kumo_bigquery.sql import query_result
 
     return [tuple(row) for row in query_result(client.query, sql, job_config)]
-
-
-class _BigQuerySessions:
-    r"""Resolving a connector to the BigQuery clients built from its
-    identity.
-
-    Args:
-        identity: Principal used for all connections opened by this backend.
-        connection: Connector-owned clients shared with its other backend.
-            Supply this instead of identity.
-    """
-
-    def __init__(self, identity: Principal | None = None, *,
-                 connection: BigQueryConnection | None = None) -> None:
-        if identity is not None and connection is not None:
-            raise ValueError("Pass identity or connection, not both.")
-        self._connection = (connection if connection is not None
-                            else BigQueryConnection(identity))
-
-    @property
-    def _identity(self) -> Principal | None:
-        return self._connection.identity
-
-    def _credentials(self, connector: SourceConnector) -> Credentials:
-        r"""Raw credentials for a connector, for the one caller that needs
-        them directly rather than a client built from them:
-        ``backend.py``'s reader construction hands a credentials object
-        straight to ``BigQuerySourceReader``.
-
-        Defined here rather than inlined at the call site so that a test
-        replacing ``_credentials_for`` at the module level -- see
-        ``test/_identities.py``'s ``use_session`` -- is seen by every path
-        that resolves credentials, including this one. A module that
-        imported ``_credentials_for`` directly would keep its own binding of
-        the original function and miss the replacement.
-        """
-        self._principal(connector)
-        return self._connection.credentials()
-
-    def table_location(self, connector: SourceConnector,
-                       table_name: str) -> str:
-        return _name(connector, table_name)
-
-    def _client(self, connector: SourceConnector) -> Any:
-        self._principal(connector)
-        return self._connection.query_client(
-            project=_billing_project(connector),
-            location=_target_config(connector).location)
-
-    def _principal(self, connector: SourceConnector) -> Principal:
-        if isinstance(self._identity, Principal):
-            return self._identity
-        raise ValueError(
-            f"Connector {connector.id!r} needs a Principal passed to its backend. "
-            "Identity name, ID, and slug lookup is no longer supported.")

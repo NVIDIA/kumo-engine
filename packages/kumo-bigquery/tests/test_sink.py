@@ -153,17 +153,16 @@ def make_sink(monkeypatch):
         monkeypatch.setattr(
             'google.cloud.bigquery_storage_v1.writer.AppendRowsStream',
             AppendRowsStream)
-        monkeypatch.setattr(BigQuerySinkBackend, '_client',
+        monkeypatch.setattr(session.BigQueryConnection, 'query_client',
                             lambda self, connector: warehouse)
         monkeypatch.setattr(BigQuerySinkBackend, '_storage',
                             lambda self, connector: storage)
-        monkeypatch.setattr(BigQuerySinkBackend, '_principal',
-                            lambda self, connector: SimpleNamespace(name='n'))
-        monkeypatch.setattr(BigQuerySinkBackend, '_credentials',
-                            lambda self, connector: object())
+        monkeypatch.setattr(session.BigQueryConnection, 'credentials',
+                            lambda self: object())
         monkeypatch.setattr(session.BigQueryConnection, 'write_client',
                             lambda self: write_client)
-        return BigQuerySinkBackend(**options), write_client
+        return BigQuerySinkBackend(connection=session.BigQueryConnection(None),
+                                   **options), write_client
 
     return make
 

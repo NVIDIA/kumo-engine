@@ -119,7 +119,6 @@ def test_session_is_the_readers_session(monkeypatch):
     monkeypatch.setattr(
         sessions.SnowflakeConnection, 'get',
         lambda self, target, fresh=False: calls.append(target) or 'live')
-    monkeypatch.setattr(type(connector.source_backend), '_principal',
-                        lambda self, target: 'principal')
+    assert connector.source_backend._connection is connector._connection
     assert connector.session() == 'live'
     assert calls == [connector]

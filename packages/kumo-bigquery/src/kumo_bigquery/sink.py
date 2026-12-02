@@ -23,14 +23,13 @@ from typing import Any, Iterator, Mapping, Optional
 from kumo_bigquery import errors, staging, streaming, write
 from kumo_bigquery.session import (
     BigQueryConnection,
-    _BigQuerySessions,
     _billing_project,
+    _name,
     _target_config,
 )
 from kumo_bigquery.staging import StagingLocation
 from kumo_core.sources.diagnostics import translated
 from kumo_core.sources.errors import SourceAccessDeniedError
-from kumo_core.sources.principals import Principal
 from kumo_core.sources.protocol import require_mode, staged_first
 from kumo_core.sources.types import Capability, ReadMode
 from kumoapi.jobs import WriteMode
@@ -49,13 +48,12 @@ class _LocalError(Exception):
     """Carries a local file error past the BigQuery error translation."""
 
 
-class BigQuerySinkBackend(_BigQuerySessions):
+class BigQuerySinkBackend:
     r"""Writes prediction Parquet files to a table in the connector's
     dataset.
 
     Args:
-        identity: Principal used for all connections opened by this backend.
-        connection: Connector-owned clients; supply instead of identity.
+        connection: Connector-owned clients shared with the source backend.
         staging_uri: Optional ``gs://`` prefix. Output is uploaded under
             ``<staging_uri>/_kumo.export/<id>/``, loaded by one job and
             deleted. Without one, output is streamed through the Storage
@@ -64,18 +62,32 @@ class BigQuerySinkBackend(_BigQuerySessions):
             :meth:`write_modes` offers first.
     """
 
-    def __init__(self, identity: Optional[Principal] = None, *,
+    def __init__(self, connection: BigQueryConnection, *,
                  staging_uri: Optional[str] = None,
-                 mode: Optional[ReadMode] = None,
-                 connection: Optional[BigQueryConnection] = None) -> None:
+                 mode: Optional[ReadMode] = None) -> None:
         if mode is ReadMode.STAGED and not staging_uri:
             raise ValueError('mode=STAGED needs a staging_uri')
-        super().__init__(identity, connection=connection)
+        self._connection = connection
         self.staging_uri = staging_uri
         self.mode = mode
         self._staging = (StagingLocation.parse(staging_uri)
                          if staging_uri else None)
         self._staging_capability: Optional[Capability] = None
+
+    def table_location(self, connector: SourceConnector, table_name: str) -> str:
+        """Return the fully qualified BigQuery table location.
+
+        Args:
+            connector: BigQuery target configuration.
+            table_name: Unqualified table identifier.
+
+        Returns:
+            The table location used in diagnostics.
+
+        Raises:
+            ValueError: The connector belongs to a different provider.
+        """
+        return _name(connector, table_name)
 
     def preflight_write_files(
         self,
@@ -140,7 +152,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
                     client, self._connection.write_client(),
                     selected, ref, replace=replace, existing=existing,
                     extra_columns=extra_columns,
-                    credentials=self._credentials(connector))
+                    credentials=self._connection.credentials())
         return ref
 
     def write_table(
@@ -168,7 +180,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
                 f'{table_name!r}.')
         config = _target_config(connector)
         dataset = f'{config.project_id}.{config.dataset_id}'
-        client = self._client(connector)
+        client = self._connection.query_client(connector)
         write.require_dataset(client, dataset, config.location)
         return client, dataset
 
@@ -250,5 +262,5 @@ class BigQuerySinkBackend(_BigQuerySessions):
             raise local.__cause__ from None  # type: ignore[misc]
 
     def __repr__(self) -> str:
-        return (f'BigQuerySinkBackend(identity={self._identity!r}, '
+        return (f'BigQuerySinkBackend(connection={self._connection!r}, '
                 f'staging_uri={self.staging_uri!r}, mode={self.mode!r})')

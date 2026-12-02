@@ -97,17 +97,20 @@ Kumo is not yet a uv workspace. These commands operate on `packages/kumo-core` e
 
 ## Source identities
 
-Source and sink backends accept `kumo_core.sources.principals.Principal` values.
-Engine connectors convert convenience identities such as `S3Identity` into a
-principal before constructing their backends. When calling a backend directly,
-pass `identity.principal` or construct a `Principal` yourself. Configuration and
-explicit credentials travel with that value; ambient credentials and token-file
-contents are resolved on the receiving worker. Identity names, IDs, and objects
-containing only a slug no longer resolve through a process-global registry.
+Provider authentication uses `kumo_core.sources.principals.Principal` values.
+Engine connectors normalize convenience identities such as `S3Identity` before
+constructing their backends. Configuration and explicit credentials travel with
+that value; ambient credentials and token-file contents are resolved on the
+receiving worker. Identity names, IDs, and slug-only metadata no longer resolve
+through a process-global registry.
 
-Pass a convenience identity on an engine connector, or supply `identity=principal`
-to a backend when a hosted connector contains only credential-free metadata. For
-example:
+Snowflake and BigQuery backends require a `SnowflakeConnection` or
+`BigQueryConnection`, constructed by their engine connector and shared between its
+backends. Direct provider callers must explicitly construct that owner from a
+principal, for example `SnowflakeSourceBackend(SnowflakeConnection(principal))`.
+These backends no longer accept an `identity` argument or create their own owner.
+
+Other provider backends accept `identity=principal`. For example:
 
 ```python
 from kumo_core.sources.principals import Principal

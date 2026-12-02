@@ -28,13 +28,13 @@ from kumo_core.sources.backend import (
 )
 from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
-from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumo_snowflake.session import (
     SnowflakeConnection,
     SnowflakeSession,
+    _qualified,
     _require_snowpark,
-    _SnowflakeSessions,
+    _table_location,
     _target_config,
     resolved,
 )
@@ -53,36 +53,50 @@ from kumoapi.source_table import (
 from kumoapi.typing import Dtype
 
 
-class SnowflakeSourceBackend(_SnowflakeSessions):
+class SnowflakeSourceBackend:
     r"""Resolves source tables by querying Snowflake.
 
     Args:
-        identity: Principal used for all connections opened by this backend.
-        connection: Connector-owned sessions; supply instead of identity.
+        connection: Connector-owned sessions shared with the sink backend.
+        mode: Explicit read mode, or None for the staged-only provider default.
 
     Example:
         >>> from kumo_core.sources.principals import Principal
+        >>> from kumo_snowflake.session import SnowflakeConnection
         >>> from kumoapi.data_source import (
         ...     SnowflakeAuthenticationKind, SnowflakeIdentityConfig)
         >>> principal = Principal('prod-sf', SnowflakeIdentityConfig(
         ...     account='account',
         ...     authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
-        >>> backend = SnowflakeSourceBackend(identity=principal)
+        >>> backend = SnowflakeSourceBackend(SnowflakeConnection(principal))
     """
 
     source_type = DataSourceType.SNOWFLAKE
 
     def __init__(
         self,
-        identity: Optional[Principal] = None,
+        connection: SnowflakeConnection,
         mode: Optional[ReadMode] = None,
-        *,
-        connection: Optional[SnowflakeConnection] = None,
     ) -> None:
-        super().__init__(identity, connection=connection)
+        self._connection = connection
         #: Snowflake unloads and offers nothing else; the argument exists so
         #: one caller can name a mode whichever warehouse it reaches.
         self.mode = mode
+
+    def table_location(self, connector: SourceConnector, table_name: str) -> str:
+        """Return the diagnostic account and qualified table location.
+
+        Args:
+            connector: Snowflake target configuration.
+            table_name: Unqualified table identifier.
+
+        Returns:
+            The table location used in diagnostics.
+
+        Raises:
+            ValueError: The connector belongs to a different provider.
+        """
+        return _table_location(self._connection.identity, connector, table_name)
 
     # Source area ##########################################################
 
@@ -94,14 +108,14 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         del project_id
         from kumo_snowflake.catalog import tables
         config = _target_config(connector)
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            cursor = session.connection.cursor()
-            try:
-                names = tables(cursor, database=resolved(config.database),
-                               schema=resolved(config.schema_name))
-            finally:
-                cursor.close()
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        cursor = session.connection.cursor()
+        try:
+            names = tables(cursor, database=resolved(config.database),
+                           schema=resolved(config.schema_name))
+        finally:
+            cursor.close()
         return SourceTableListResponse(table_names=names)
 
     def get_table_config(
@@ -151,16 +165,16 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         del project_id
 
         query = self._embeddable(connector, sql)
-        source = (f'({query})' if query is not None else self._qualified(
+        source = (f'({query})' if query is not None else _qualified(
             connector, table_name))
         # One span for both statements: the columns and the rows they name
         # have to come from the same warehouse.
-        with self._session(connector) as session:
-            columns = self._columns(connector, table_name, query)
-            from kumo_snowflake.results import sample
-            frame = sample(session.connection, source, sample_rows,
-                           timeout=sample_timeout(timeout, query))
-            rows = frame.itertuples(index=False, name=None)
+        session = self._connection.get(connector)
+        columns = self._columns(connector, table_name, query)
+        from kumo_snowflake.results import sample
+        frame = sample(session.connection, source, sample_rows,
+                       timeout=sample_timeout(timeout, query))
+        rows = frame.itertuples(index=False, name=None)
         return sampled_table(table_name, columns, rows)
 
     def get_download_urls(
@@ -188,8 +202,8 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         unload that would otherwise establish it.
         """
         del project_id  # a local runtime has no projects
-        with self._session(connector) as session:
-            return self._reader(connector, session).data_version(table_name)
+        session = self._connection.get(connector)
+        return self._reader(connector, session).data_version(table_name)
 
     def prepare_ingest(
         self,
@@ -224,11 +238,11 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         # Held for the whole unload, not just to select the warehouse: the
         # reader runs on the connection behind this session, so a connector
         # that took it mid-read would move the unload to its own warehouse.
-        with self._session(connector) as session:
-            staged = read_table(
-                self._reader(connector, session), table_name, str(destination),
-                columns=self._declared(connector, table_name, dtypes, query),
-                mode=self.mode, sql=query, version=data_version)
+        session = self._connection.get(connector)
+        staged = read_table(
+            self._reader(connector, session), table_name, str(destination),
+            columns=self._declared(connector, table_name, dtypes, query),
+            mode=self.mode, sql=query, version=data_version)
         if not staged.num_rows:
             raise PermanentSourceError(
                 f'Unloading {table_name} returned no rows. An empty source '
@@ -267,15 +281,15 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
     def _exists(self, connector: SourceConnector, table_name: str) -> bool:
         from kumo_snowflake.catalog import table_exists
         config = _target_config(connector)
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            cursor = session.connection.cursor()
-            try:
-                return table_exists(cursor, database=resolved(config.database),
-                                    schema=resolved(config.schema_name),
-                                    table=table_name)
-            finally:
-                cursor.close()
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        cursor = session.connection.cursor()
+        try:
+            return table_exists(cursor, database=resolved(config.database),
+                                schema=resolved(config.schema_name),
+                                table=table_name)
+        finally:
+            cursor.close()
 
     def _embeddable(self, connector: SourceConnector,
                     sql: Optional[str]) -> Optional[str]:
@@ -296,14 +310,14 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
 
     def _described(self, connector: SourceConnector,
                    sql: str) -> List[SourceColumn]:
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            cursor = session.connection.cursor()
-            try:
-                return source_columns(
-                    describe_columns(cursor, f'SELECT * FROM ({sql})'))
-            finally:
-                cursor.close()
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        cursor = session.connection.cursor()
+        try:
+            return source_columns(
+                describe_columns(cursor, f'SELECT * FROM ({sql})'))
+        finally:
+            cursor.close()
 
     def _columns(self, connector: SourceConnector, table_name: str,
                  sql: Optional[str] = None) -> List[SourceColumn]:
@@ -312,15 +326,15 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         from kumo_snowflake.catalog import columns
 
         config = _target_config(connector)
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            cursor = session.connection.cursor()
-            try:
-                metadata = columns(cursor, database=resolved(config.database),
-                                   schema=resolved(config.schema_name),
-                                   table=table_name)
-            finally:
-                cursor.close()
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        cursor = session.connection.cursor()
+        try:
+            metadata = columns(cursor, database=resolved(config.database),
+                               schema=resolved(config.schema_name),
+                               table=table_name)
+        finally:
+            cursor.close()
         if not metadata:
             raise SourceNotFoundError(
                 f'Invalid table {table_name}: it has no columns in '
@@ -340,4 +354,4 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         return dtype_for(data_type, numeric_scale)
 
     def __repr__(self) -> str:
-        return f'SnowflakeSourceBackend(identity={self._identity!r})'
+        return f'SnowflakeSourceBackend(connection={self._connection!r})'

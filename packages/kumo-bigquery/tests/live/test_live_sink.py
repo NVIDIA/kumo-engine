@@ -39,6 +39,7 @@ import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
 from google.api_core.exceptions import NotFound  # noqa: E402
 from google.cloud import bigquery, storage  # noqa: E402
+from kumo_bigquery.session import BigQueryConnection  # noqa: E402
 from kumo_bigquery.sink import BigQuerySinkBackend  # noqa: E402
 from kumo_bigquery.write import OutputSchemaMismatchError  # noqa: E402
 from kumo_core.sources.errors import (  # noqa: E402
@@ -90,8 +91,10 @@ def client():
 @pytest.fixture(params=["staged", "streamed"])
 def sink(request):
     if request.param == "streamed":
-        return BigQuerySinkBackend(identity=IDENTITY)
-    return BigQuerySinkBackend(identity=IDENTITY, staging_uri=STAGING_URI, mode=ReadMode.STAGED)
+        return BigQuerySinkBackend(connection=BigQueryConnection(IDENTITY))
+    return BigQuerySinkBackend(
+        connection=BigQueryConnection(IDENTITY), staging_uri=STAGING_URI,
+        mode=ReadMode.STAGED)
 
 
 def staged_objects():
@@ -281,7 +284,7 @@ def test_failed_load_leaves_table(client, sink, tmp_path, mode):
 
 def test_extra_columns_are_stamped(client, tmp_path):
     name = f"preds_{uuid.uuid4().hex[:6]}"
-    BigQuerySinkBackend(identity=IDENTITY).write_files(
+    BigQuerySinkBackend(connection=BigQueryConnection(IDENTITY)).write_files(
         connector(), name, shards(tmp_path, [2, 3]), extra_columns={"RUN": "r1"})
     values = {
         row.RUN
@@ -310,7 +313,7 @@ def test_preflight_accepts_writable_destination(client, sink, tmp_path):
 
 
 def test_preflight_rejects_unusable_destinations(client):
-    sink = BigQuerySinkBackend(identity=IDENTITY)
+    sink = BigQuerySinkBackend(connection=BigQueryConnection(IDENTITY))
     with pytest.raises(SourceNotFoundError, match="does not exist"):
         sink.preflight_write_files(connector(dataset=f"missing_{RUN}"), "preds")
     with pytest.raises(SourceNotFoundError, match="does not exist"):
@@ -325,9 +328,11 @@ def test_preflight_rejects_unusable_destinations(client):
         sink.preflight_write_files(connector(), "other.preds")
     denied = "gs://gcp-public-data-landsat/kumo"
     with pytest.raises(UnsupportedReadModeError, match="offers streamed"):
-        BigQuerySinkBackend(identity=IDENTITY, staging_uri=denied, mode=ReadMode.STAGED).\
-            preflight_write_files(connector(), "preds")
-    fallback = BigQuerySinkBackend(identity=IDENTITY, staging_uri=denied)
+        BigQuerySinkBackend(
+            connection=BigQueryConnection(IDENTITY), staging_uri=denied,
+            mode=ReadMode.STAGED).preflight_write_files(connector(), "preds")
+    fallback = BigQuerySinkBackend(
+        connection=BigQueryConnection(IDENTITY), staging_uri=denied)
     fallback.preflight_write_files(connector(), "preds")
     assert fallback.write_modes(connector()) == (ReadMode.STREAMED, )
     with pytest.raises(NotFound):

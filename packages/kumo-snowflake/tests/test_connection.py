@@ -86,8 +86,8 @@ def test_source_and_sink_share_owner_without_serializing_live_sessions(
     owner = session.SnowflakeConnection(principals[0])
     source = SnowflakeSourceBackend(connection=owner)
     sink = SnowflakeSinkBackend(connection=owner)
-    with source._session(connector) as live, sink._session(connector) as same:
-        assert same is live
+    live = source._connection.get(connector)
+    assert sink._connection.get(connector) is live
 
     restored_source, restored_sink = pickle.loads(pickle.dumps((source, sink)))
     restored = restored_source._connection
@@ -96,8 +96,7 @@ def test_source_and_sink_share_owner_without_serializing_live_sessions(
     assert restored is not owner
     assert restored.identity == owner.identity
     assert connect.call_count == 1
-    with restored_source._session(connector) as worker_session:
-        assert worker_session is not live
+    assert restored_source._connection.get(connector) is not live
     assert connect.call_count == 2
     live.close.assert_not_called()
 
@@ -153,3 +152,26 @@ def test_distinct_targets_never_reuse_session_context(
 
     assert owner.get(connector) is not owner.get(other)
     assert connect.call_count == 2
+
+
+def test_backends_keep_account_qualified_table_locations(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+) -> None:
+    """Removing the base class preserves table quoting and diagnostic locations."""
+    owner = session.SnowflakeConnection(principals[0])
+    source = SnowflakeSourceBackend(owner)
+    sink = SnowflakeSinkBackend(owner)
+    expected = 'account-1/"DB"."SCHEMA"."table""name"'
+
+    assert source.table_location(connector, 'table"name') == expected
+    assert sink.table_location(connector, 'table"name') == expected
+
+
+def test_table_locations_without_credentials_remain_available(
+    connector: SourceConnector,
+) -> None:
+    """Diagnostics do not need to authenticate or open a session."""
+    source = SnowflakeSourceBackend(session.SnowflakeConnection(None))
+
+    assert source.table_location(connector, "events") == '"DB"."SCHEMA"."events"'

@@ -114,8 +114,7 @@ class SnowflakeConnector(Connector):
 
     def session(self) -> Any:
         r"""The Snowpark session this connector reads through."""
-        with self.source_backend._session(self) as session:
-            return session
+        return self._connection.get(self)
 
     def source_table_for(self, table_name: str) -> SnowflakeSourceTable:
         return SnowflakeSourceTable(

@@ -345,13 +345,15 @@ class SnowflakeConnection:
 
 
 @contextmanager
-def _owned_session(principal: Principal,
+def _owned_session(principal: Principal | None,
                    connector: Optional[SourceConnector]) -> Iterator[Session]:
     """Open one uncached session and close it when the caller finishes.
 
     Recovery uses this instead of replacing a cache entry because another
     request can legitimately still be using that shared session.
     """
+    if principal is None:
+        raise ValueError("Snowflake connection needs a Principal.")
     session = _connect(principal, connector)
     try:
         yield session
@@ -403,64 +405,17 @@ def probe(principal: Principal) -> None:
             pass
 
 
-class _SnowflakeSessions:
-    r"""Resolving a connector to a live Snowpark session.
+def _qualified(connector: SourceConnector, table_name: str) -> str:
+    """Return the quoted database, schema, and table identifier."""
+    config = _target_config(connector)
+    return (f'{_quoted(resolved(config.database))}.'
+            f'{_quoted(resolved(config.schema_name))}.{_quoted(table_name)}')
 
-    Shared by the two areas that talk to a warehouse --
-    :class:`~kumo_snowflake.backend.SnowflakeSourceBackend` and
-    :class:`~kumo_snowflake.sink.SnowflakeSinkBackend` --
-    because a session is resolved the same way whichever direction the data is
-    moving. A reader that resolved identities differently from the writer
-    beside it is the whole reason this class is not written twice.
 
-    Args:
-        identity: Principal used for all connections opened by this backend.
-        connection: Connector-owned connection shared with its other backend.
-            Supply this instead of identity.
-    """
-
-    def __init__(self, identity: Principal | None = None, *,
-                 connection: SnowflakeConnection | None = None) -> None:
-        if identity is not None and connection is not None:
-            raise ValueError("Pass identity or connection, not both.")
-        self._connection = (connection if connection is not None
-                            else SnowflakeConnection(identity))
-
-    @property
-    def _identity(self) -> Principal | None:
-        return self._connection.identity
-
-    @contextmanager
-    def _session(self, connector: SourceConnector, *,
-                 fresh: bool = False) -> Iterator[SnowflakeSession]:
-        r"""Yields a session already pointed at this connector's target.
-
-        No lock and nothing to restore: the session belongs to this
-        ``(identity, target)`` pair, so no other caller can move it out from
-        under the statements run here.
-        """
-        self._principal(connector)
-        yield self._connection.get(connector, fresh=fresh)
-
-    def _principal(self, connector: SourceConnector) -> Principal:
-        if isinstance(self._identity, Principal):
-            return self._identity
-        raise ValueError(
-            f"Connector {connector.id!r} needs a Principal passed to its backend. "
-            "Identity name, ID, and slug lookup is no longer supported.")
-
-    def table_location(self, connector: SourceConnector,
-                       table_name: str) -> str:
-        """``account/"DB"."SCHEMA"."TABLE"``; the account when it resolves."""
-        try:
-            account = _snowflake_config(self._principal(connector)).account
-        except Exception:
-            account = None
-        qualified = self._qualified(connector, table_name)
-        return f'{account}/{qualified}' if account else qualified
-
-    @staticmethod
-    def _qualified(connector: SourceConnector, table_name: str) -> str:
-        return (f'{_quoted(resolved(_target_config(connector).database))}.'
-                f'{_quoted(resolved(_target_config(connector).schema_name))}.'
-                f'{_quoted(table_name)}')
+def _table_location(principal: Principal | None, connector: SourceConnector,
+                    table_name: str) -> str:
+    """Return an account-qualified diagnostic location when configured."""
+    qualified = _qualified(connector, table_name)
+    if principal is not None and isinstance(principal.config, SnowflakeIdentityConfig):
+        return f'{principal.config.account}/{qualified}'
+    return qualified

@@ -72,6 +72,11 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
     }
     connector = connectors[provider]()
     backend = connector.source_backend
+    if provider == "bigquery":
+        principal = backend._connection.identity
+        assert principal == connector.identity.principal
+        assert connector.sink_backend._connection is backend._connection
+        return
     principal = backend._identity
     assert isinstance(principal, Principal)
     assert principal == connector.identity.principal
@@ -84,7 +89,3 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
 
     other = Principal("other", principal.config, principal.credentials)
     assert backend._principal(SimpleNamespace(id="remote", identity=other)) is principal
-
-    if provider == "bigquery":
-        assert backend._connection is connector.sink_backend._connection
-        assert backend._connection is connector._connection

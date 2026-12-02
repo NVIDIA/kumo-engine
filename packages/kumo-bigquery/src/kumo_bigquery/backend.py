@@ -19,7 +19,6 @@ from typing import Any, List, Mapping, Optional
 
 from kumo_bigquery.session import (
     BigQueryConnection,
-    _BigQuerySessions,
     _billing_project,
     _name,
     _qualified,
@@ -37,7 +36,6 @@ from kumo_core.sources.backend import (
 )
 from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
-from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumoapi.data_source import DataSourceType
 from kumoapi.plugin import PrepareIngestResult, SourceConnector
@@ -53,12 +51,11 @@ from kumoapi.typing import Dtype
 logger = logging.getLogger(__name__)
 
 
-class BigQuerySourceBackend(_BigQuerySessions):
+class BigQuerySourceBackend:
     r"""Resolves source tables by querying BigQuery.
 
     Args:
-        identity: Principal used for all connections opened by this backend.
-        connection: Connector-owned clients; supply instead of identity.
+        connection: Connector-owned clients shared with the sink backend.
         mode: The read mode every table is read under, or ``None`` to take
             whichever the reader offers first.
         staging_uri: A ``gs://`` prefix this run may export Parquet to. Without
@@ -68,26 +65,40 @@ class BigQuerySourceBackend(_BigQuerySessions):
 
     Example:
         >>> from kumo_core.sources.principals import Principal
+        >>> from kumo_bigquery.session import BigQueryConnection
         >>> from kumoapi.data_source import (
         ...     BigQueryIdentityConfig, GoogleAmbientAuthentication)
         >>> principal = Principal('prod-bq', BigQueryIdentityConfig(
         ...     authentication=GoogleAmbientAuthentication()), None)
-        >>> backend = BigQuerySourceBackend(identity=principal)
+        >>> backend = BigQuerySourceBackend(BigQueryConnection(principal))
     """
 
     source_type = DataSourceType.BIGQUERY
 
     def __init__(
         self,
-        identity: Optional[Principal] = None,
+        connection: BigQueryConnection,
         mode: Optional[ReadMode] = None,
         staging_uri: Optional[str] = None,
-        *,
-        connection: Optional[BigQueryConnection] = None,
     ) -> None:
-        super().__init__(identity, connection=connection)
+        self._connection = connection
         self.mode = mode
         self.staging_uri = staging_uri
+
+    def table_location(self, connector: SourceConnector, table_name: str) -> str:
+        """Return the fully qualified BigQuery table location.
+
+        Args:
+            connector: BigQuery target configuration.
+            table_name: Unqualified table identifier.
+
+        Returns:
+            The table location used in diagnostics.
+
+        Raises:
+            ValueError: The connector belongs to a different provider.
+        """
+        return _name(connector, table_name)
 
     # Source area ##########################################################
 
@@ -100,7 +111,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
         config = _target_config(connector)
         dataset = f'{config.project_id}.{config.dataset_id}'
         return SourceTableListResponse(
-            table_names=table_names(self._client(connector), dataset))
+            table_names=table_names(self._connection.query_client(connector), dataset))
 
     def get_table_config(
         self,
@@ -176,7 +187,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
             dataset=config.dataset_id,
             max_bytes_billed=SQL_SAMPLE_MAX_SCAN_BYTES,
             job_timeout_ms=_milliseconds(sample_timeout(timeout, query)))
-        rows = _rows(self._client(connector), statement, job_config)
+        rows = _rows(self._connection.query_client(connector), statement, job_config)
         return sampled_table(table_name, columns, rows)
 
     def _table_sample(self, connector: SourceConnector, table_name: str,
@@ -184,7 +195,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
         from kumo_core.custom_sql import sample_select
         columns = self._columns(connector, table_name)
         rows = _rows(
-            self._client(connector),
+            self._connection.query_client(connector),
             sample_select(_qualified(connector, table_name), sample_rows))
         return sampled_table(table_name, columns, rows)
 
@@ -267,12 +278,12 @@ class BigQuerySourceBackend(_BigQuerySessions):
         r"""Built per call: the reader is a thin wrapper and cheap to build,
         even though the clients it wraps are now cached.
         """
-        credentials = self._credentials(connector)
+        credentials = self._connection.credentials()
         billing = _billing_project(connector)
         storage = (self._connection.storage_client(project=billing)
                    if self.staging_uri is not None else None)
         return BigQuerySourceReader(
-            self._client(connector),
+            self._connection.query_client(connector),
             project=_target_config(connector).project_id,
             dataset=_target_config(connector).dataset_id,
             read_client=self._connection.read_client(),
@@ -290,7 +301,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
         """
         from google.api_core.exceptions import NotFound
         try:
-            return self._client(connector).get_table(
+            return self._connection.query_client(connector).get_table(
                 _name(connector, table_name))
         except NotFound as error:
             config = _target_config(connector)
@@ -314,7 +325,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
 
     def _plan(self, connector: SourceConnector, sql: str) -> QueryPlan:
         from kumo_bigquery.sql import query_plan
-        return query_plan(self._client(connector), sql,
+        return query_plan(self._connection.query_client(connector), sql,
                           project=_target_config(connector).project_id,
                           dataset=_target_config(connector).dataset_id)
 
@@ -335,7 +346,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
         return dtype_for(field_type, mode, precision, scale)
 
     def __repr__(self) -> str:
-        return f'BigQuerySourceBackend(identity={self._identity!r})'
+        return f'BigQuerySourceBackend(connection={self._connection!r})'
 
 
 def _milliseconds(seconds: Optional[int]) -> Optional[int]:

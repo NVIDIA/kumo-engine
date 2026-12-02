@@ -5,6 +5,7 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from kumo_core.sources.principals import Principal
 from kumo_snowflake import session, sink
@@ -76,15 +77,14 @@ class _ExpiredTokenError(Exception):
 
 def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
         monkeypatch):
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
     cached_sessions = []
     retry_sessions = []
     exports = []
 
-    @contextmanager
     def open_session(_connector):
         cached_sessions.append(1)
-        yield _Session()
+        return _Session()
 
     @contextmanager
     def open_retry_session(_principal, _connector):
@@ -106,10 +106,9 @@ def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
                                      "PREDICTIONS", "/tmp/predictions.parquet",
                                      replace=True, upload_local=upload)
 
-    monkeypatch.setattr(backend, "_session", open_session)
-    monkeypatch.setattr(backend, "_principal", lambda _connector: object())
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_owned_session", open_retry_session)
-    monkeypatch.setattr(backend, "_qualified", lambda *_: '"PREDICTIONS"')
+    monkeypatch.setattr(sink, "_qualified", lambda *_: '"PREDICTIONS"')
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     monkeypatch.setattr(
         "kumo_core.artifact_staging.selected_local_parquet_files",
@@ -126,13 +125,12 @@ def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
 
 
 def test_an_append_does_not_retry_after_token_expiry(monkeypatch):
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
 
-    @contextmanager
     def open_session(_connector):
-        yield _Session()
+        return _Session()
 
-    monkeypatch.setattr(backend, "_session", open_session)
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     monkeypatch.setattr(
         "kumo_core.artifact_staging.selected_local_parquet_files",
@@ -155,15 +153,14 @@ def test_an_append_loads_files_stamped_with_extra_columns(monkeypatch,
     import pandas as pd
     import pyarrow.parquet as pq
 
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
     artifact = tmp_path / "part-0.parquet"
     pd.DataFrame({"ENTITY": ["a"]}).to_parquet(artifact)
 
-    @contextmanager
     def open_session(_connector):
-        yield _Session()
+        return _Session()
 
-    monkeypatch.setattr(backend, "_session", open_session)
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     loads = []
 
@@ -175,7 +172,7 @@ def test_an_append_loads_files_stamped_with_extra_columns(monkeypatch,
                           pq.read_table(staged).to_pydict()))
 
     monkeypatch.setattr("kumo_snowflake.write.write_artifacts_to_table", load)
-    monkeypatch.setattr(backend, "_qualified", lambda _c, name: name)
+    monkeypatch.setattr(sink, "_qualified", lambda _c, name: name)
     backend.write_files(SimpleNamespace(), "PREDICTIONS", [str(artifact)],
                         WriteMode.APPEND, extra_columns={"PREDICTION_ID": "p1"})
 
