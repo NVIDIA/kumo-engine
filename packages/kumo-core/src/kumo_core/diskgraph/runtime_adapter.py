@@ -14,12 +14,9 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeAlias, TypedDict, cast
+from typing import Any, TypeAlias, TypedDict
 
-import numpy as np
-import pandas as pd
 import pyarrow as pa
-import pyarrow.compute as pc
 import torch
 from diskgraph.runtime_batch import (
     RuntimeBatch,
@@ -30,30 +27,18 @@ from diskgraph.runtime_batch import (
     RuntimeTask,
 )
 from torch_frame import TensorFrame
-from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 from torch_geometric.sampler.base import HeteroSamplerOutput
 
 from kumo_core.diskgraph.metadata import normalize_diskgraph_edge_type
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.tensor_frame import get_tf
-from kumo_core.encoders.tensor_mapper import (
-    CategoricalTensorMapper,
-    MultiCategoricalTensorMapper,
-    TensorMapper,
-)
+from kumo_core.encoders.tensor_mapper import TensorMapper
 
 # A column value as handed across the diskgraph FFI boundary: the wheel
 # always builds these through pyarrow (see diskgraph-pybind's py_*_array
 # helpers), so this is Arrow-or-absent, never a plain Python list.
 ArrowArray: TypeAlias = pa.Array | pa.ChunkedArray | None
-
-_CLASSIFICATION_TASK_TYPES = frozenset({
-    "binary_classification",
-    "multiclass_classification",
-    "multilabel_classification",
-    "multilabel_ranking",
-})
 
 # LP targets are RHS node ids — must stay int64 (float32 loses ids > 2**24).
 _LINK_PRED_TASK_TYPES = frozenset({
@@ -481,7 +466,7 @@ def _normalize_task_payload(task: RuntimeTask) -> NormalizedTask:
 
     # Set target only when one is present (predict has none). The wheel
     # emits ``task.target`` as a RecordBatch for multi-TARGET; unwrap the
-    # single column to an Array for ``_shape_target``.
+    # single column to an Array for target mapping.
     target = task.target
     if target is not None:
         if isinstance(target, pa.RecordBatch):
@@ -803,7 +788,12 @@ def _attach_seed_table(
 
     target = task.target
     if target is not None and task_type != "forecasting":
-        seed_block.y = _shape_target(target, task_type, target_encoder)
+        if task_type in _LINK_PRED_TASK_TYPES:
+            seed_block.y = _values_to_tensor(target, dtype=torch.long).view(-1)
+        else:
+            if target_encoder is None:
+                raise ValueError("A target encoder is required for non-LP targets")
+            seed_block.y = target_encoder.tensor_mapper(target)
     target_mask = task.target_mask
     if target_mask is not None:
         # bool[B], True == TARGET1 PK did not resolve to an RHS node id.
@@ -967,189 +957,6 @@ def _attach_lp_exclude(
     entity_block.exclude_rhs_index = exclude_rhs_index
     seed_block.exclude_lhs_batch = exclude_lhs_batch
     seed_block.exclude_rhs_index = exclude_rhs_index
-
-
-def _shape_target(
-    target: pa.Array | pa.ChunkedArray,
-    task_type: str | None,
-    target_encoder: TargetEncoder | None = None,
-) -> torch.Tensor | MultiNestedTensor:
-    """Promote target to the shape expected by the Kumo task modules.
-
-    ``target`` has already passed through ``_normalize_task_payload``, which
-    unwraps any single-column TT-NG multi-TARGET ``RecordBatch`` into a plain
-    Arrow array -- so this never sees a ``RecordBatch``.
-    """
-    # LP targets are int64 RHS node ids — keep 1-D; get_ground_truth reads
-    # ``batch[lhs].y`` as node ids.
-    if task_type in _LINK_PRED_TASK_TYPES:
-        return _values_to_tensor(target, dtype=torch.long).view(-1)
-    if task_type in {"multilabel_classification", "multilabel_ranking"}:
-        return _shape_multilabel_target(target, target_encoder)
-
-    if (task_type is not None and task_type in _CLASSIFICATION_TASK_TYPES
-            and target_encoder is not None):
-        return _categorical_indices(target, target_encoder).long().view(-1, 1)
-
-    y = _arrow_array_to_tensor(target)
-
-    if task_type is None:
-        return y
-    if task_type in _CLASSIFICATION_TASK_TYPES:
-        return y.long().view(-1, 1)
-    if y.dim() == 1:
-        return y.to(dtype=torch.float32).view(-1, 1)
-    return y.to(dtype=torch.float32)
-
-
-def _shape_multilabel_target(
-    target: pa.Array | pa.ChunkedArray,
-    target_encoder: TargetEncoder | None,
-) -> MultiNestedTensor:
-    sep = None
-    if target_encoder is not None:
-        sep = getattr(target_encoder.tensor_mapper, "sep", None)
-    if isinstance(target, pa.ChunkedArray):
-        target = target.combine_chunks()
-    if pa.types.is_string(target.type) or pa.types.is_large_string(target.type):
-        target = pc.split_pattern(target, pattern=sep or "|")
-        flat = pc.list_flatten(target)
-        keep = pc.and_(pc.is_valid(flat), pc.not_equal(flat, ""))
-    elif (
-        pa.types.is_list(target.type)
-        or pa.types.is_large_list(target.type)
-        or pa.types.is_fixed_size_list(target.type)
-    ):
-        flat = pc.list_flatten(target)
-        keep = pc.is_valid(flat)
-    else:
-        flat = target
-        keep = pc.is_valid(flat)
-
-    if flat is target:
-        lengths = np.ones(len(target), dtype=np.int64)
-    else:
-        lengths = pc.fill_null(pc.list_value_length(target), 0).to_numpy()
-    offsets = np.empty(len(target) + 1, dtype=np.int64)
-    offsets[0] = 0
-    np.cumsum(lengths, out=offsets[1:])
-    valid_prefix = np.empty(len(flat) + 1, dtype=np.int64)
-    valid_prefix[0] = 0
-    np.cumsum(
-        pc.fill_null(keep, False).to_numpy(zero_copy_only=False), out=valid_prefix[1:]
-    )
-    offsets = valid_prefix[offsets]
-    flat = pc.filter(flat, keep)
-
-    if target_encoder is None:
-        indices = _values_to_tensor(flat.cast(pa.int64(), safe=False), dtype=torch.long)
-    else:
-        indices = _categorical_indices(flat, target_encoder, offsets=offsets)
-    return MultiNestedTensor(
-        num_rows=len(target),
-        num_cols=1,
-        values=indices,
-        offset=torch.from_numpy(offsets),
-    )
-
-
-def _coerce_numeric_label(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    stripped = value.strip()
-    if stripped == "" or stripped != value:
-        return value
-    try:
-        int_value = int(stripped)
-    except ValueError:
-        try:
-            float_value = float(stripped)
-        except ValueError:
-            return value
-        return float_value if np.isfinite(float_value) else value
-    return int_value if stripped == str(int_value) else value
-
-
-def _target_label_indices(
-    values: np.ndarray,
-    mapping: pd.Index,
-    offsets: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    indices = mapping.get_indexer(values)
-    if (indices >= 0).all():
-        return values, indices
-    unresolved_rows = (
-        np.diff(np.r_[0, np.cumsum(indices < 0)][offsets]) > 0
-        if offsets is not None
-        else None
-    )
-    for coerce in (str, _coerce_numeric_label):
-        candidate = (
-            values.astype(str)
-            if coerce is str
-            else np.fromiter(map(coerce, values), dtype=object, count=len(values))
-        )
-        candidate_indices = mapping.get_indexer(candidate)
-        if offsets is None:
-            if (candidate_indices >= 0).all():
-                return candidate, candidate_indices
-            continue
-        invalid_prefix = np.empty(len(values) + 1, dtype=np.int64)
-        invalid_prefix[0] = 0
-        np.cumsum(candidate_indices < 0, out=invalid_prefix[1:])
-        # Apply coercion only when every label in an unresolved row matches.
-        valid_rows = (np.diff(invalid_prefix[offsets]) == 0) & unresolved_rows
-        unresolved_rows &= ~valid_rows
-        use_candidate = np.repeat(valid_rows, np.diff(offsets))
-        indices[use_candidate] = candidate_indices[use_candidate]
-        if (indices >= 0).all():
-            return values, indices
-    return values, indices
-
-
-def _categorical_indices(
-    target: pa.Array | pa.ChunkedArray,
-    target_encoder: TargetEncoder,
-    *,
-    offsets: np.ndarray | None = None,
-) -> torch.Tensor:
-    values = target.to_numpy(zero_copy_only=False)
-
-    mapping = cast(
-        CategoricalTensorMapper | MultiCategoricalTensorMapper,
-        target_encoder.tensor_mapper,
-    ).mapping
-    values, indices = _target_label_indices(values, mapping, offsets)
-    if (indices < 0).any():
-        unknown = [values[i] for i, idx in enumerate(indices) if idx < 0]
-        kind = "categorical" if offsets is None else "multilabel"
-        raise ValueError(
-            f"TT-NG {kind} target contains labels not present in target "
-            f"encoder mapping: {unknown[:5]}"
-        )
-    return torch.from_numpy(indices).long()
-
-
-def _arrow_array_to_tensor(values: ArrowArray) -> torch.Tensor:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    if isinstance(values, pa.Array) and (
-        pa.types.is_list(values.type)
-        or pa.types.is_large_list(values.type)
-        or pa.types.is_fixed_size_list(values.type)
-    ):
-        if len(values) == 0:
-            return torch.empty(0, dtype=torch.float32)
-        if values.null_count:
-            raise ValueError("Dense targets must contain non-null lists")
-        lengths = pc.list_value_length(values).to_numpy(zero_copy_only=False)
-        width = int(lengths[0])
-        if not np.all(lengths == width):
-            raise ValueError("Dense targets must contain non-null, equal-length lists")
-        return _values_to_tensor(pc.list_flatten(values), dtype=torch.float32).reshape(
-            len(values), width
-        )
-    return _values_to_tensor(values, dtype=torch.float32)
 
 
 def _all_present(values: ArrowArray) -> bool:
