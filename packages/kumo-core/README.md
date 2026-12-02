@@ -126,3 +126,15 @@ A name or ID supplied without a principal raises a migration error. Leaving the
 identity unset still selects ambient authentication for backends that support it.
 The service SDK's remote identity-management API is separate from this local
 connection interface.
+
+Snowflake and BigQuery engine connectors each own their lazy authenticated
+connections and share them between their source and sink backends. Separate
+connectors never share sessions or clients, even with identical principal names.
+Call `connector.close()` to release those resources; later operations reconnect.
+Serialization retains authentication configuration and explicit credentials, but
+not live connections or locks, so receiving workers open their own connections.
+The provider-level global `close(name)` APIs are removed.
+
+Snowflake stage access uses the connector's sink filesystem, including snapshot
+export/restore and MLOps artifacts. The unused `StageArtifactLocation` adapter is
+removed; its shared stage-filesystem helpers remain.

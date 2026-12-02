@@ -17,16 +17,14 @@ adopting a session the caller already had and issuing ``USE WAREHOUSE`` on it
 serialized with a lock, left the caller's session pointing somewhere it had
 not asked for, and could not apply ``role`` at all.
 
-Sessions are cached per ``(identity, target)``. Two connectors that name the
-same identity but different warehouses therefore get one connection each and
-do not contend; two that name the same target share one. The target is in the
-key because it is baked into the connection: a warehouse, role, database and
-schema chosen at connect time are properties of that connection, so two
-targets are necessarily two connections.
+Each engine connector owns its sessions and shares them between its source
+and sink backends. Independent connectors never share authenticated sessions.
 """
 
+from __future__ import annotations
+
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeAlias, Union
 
 from kumo_core.sources.principals import Principal
@@ -54,15 +52,7 @@ DEFAULT_TOKEN_PATH = '/snowflake/session/token'
 #: key pair reaches the driver as DER bytes while everything else is a string.
 _ConnectSettings = Dict[str, Union[str, bytes, bool]]
 
-#: A target reduced to something hashable, so two connectors naming the same
-#: warehouse, database, schema and role share one connection.
 _TargetKey = Tuple[Tuple[str, str], ...]
-
-#: Identity name and target -- what a connection *is*. Nothing about the
-#: credential's freshness belongs here: a session already open authenticates as
-#: the same principal after a rotation as before, so the identity area closes
-#: these by name instead, when it has a reason to.
-_CacheKey = Tuple[str, _TargetKey]
 
 
 def _target_config(
@@ -285,57 +275,73 @@ def _is_live(session: Session) -> bool:
         return False
 
 
-class _SessionCache:
-    r"""Live sessions, by identity and target.
+class SnowflakeConnection:
+    """Own lazy Snowflake sessions for one connector's authentication.
 
-    Module-level rather than per backend: the source and the sink are separate
-    objects, and a reader that opened its own connection while the writer
-    beside it opened another would double the connections an account sees for
-    no gain.
+    Args:
+        identity: Explicit principal used to open every session.
+
+    Sessions are separated by target when a backend is used directly. Pickling
+    retains only the principal; receiving workers open their own sessions.
     """
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._sessions: Dict[_CacheKey, Session] = {}
 
-    def get(self, principal: Principal, connector: Optional[SourceConnector], *,
-            fresh: bool = False) -> Session:
-        key: _CacheKey = (principal.name, _target_key(connector))
+    def __init__(self, identity: Principal | None) -> None:
+        self._identity = identity
+        self._lock = threading.RLock()
+        self._sessions: dict[_TargetKey, Session] = {}
+
+    @property
+    def identity(self) -> Principal | None:
+        """Return the principal bound to this connection owner."""
+        return self._identity
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[SnowflakeConnection], tuple[Principal | None]]:
+        """Serialize authentication without live sessions or locks."""
+        return type(self), (self.identity,)
+
+    def get(self, connector: SourceConnector | None, *, fresh: bool = False) -> Session:
+        """Return a live session for the target, opening or replacing it as needed.
+
+        Args:
+            connector: Target database, schema, warehouse, and role.
+            fresh: Close and replace an existing session.
+
+        Returns:
+            A session owned by this connection.
+
+        Raises:
+            TypeError: No explicit principal was supplied.
+            RuntimeError: Snowflake authentication or connection creation fails.
+        """
+        if not isinstance(self.identity, Principal):
+            raise TypeError(
+                "Snowflake backend needs a Principal containing "
+                "authentication configuration.")
+        key = _target_key(connector)
         with self._lock:
             session = self._sessions.get(key)
             if session is not None and not fresh and _is_live(session):
                 return session
             if session is not None:
                 del self._sessions[key]
-                try:
-                    session.close()
-                except Exception:
-                    pass
-            session = _connect(principal, connector)
+                session.close()
+            session = _connect(self.identity, connector)
             self._sessions[key] = session
             return session
 
-    def close(self, name: Optional[str] = None) -> None:
-        r"""Closes and forgets sessions, for one identity or for all.
+    def close(self) -> None:
+        """Forget and close all owned sessions; subsequent calls reopen them.
 
-        This module opens the connections, so it owns closing them. A caller
-        that never asks still leaks nothing indefinitely: Snowflake expires an
-        idle session on its own.
+        Raises:
+            Exception: A driver fails to close a session, after all closes run.
         """
-        with self._lock:
-            keys = [
-                key for key in self._sessions if name is None or key[0] == name
-            ]
-            for key in keys:
-                session = self._sessions.pop(key)
-                try:
-                    session.close()
-                except Exception:
-                    # Already gone server-side, most likely. Nothing here can
-                    # act on it, and raising would mask the caller's own work.
-                    pass
-
-
-_sessions = _SessionCache()
+        with self._lock, ExitStack() as cleanup:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            for session in sessions:
+                cleanup.callback(session.close)
 
 
 @contextmanager
@@ -397,24 +403,6 @@ def probe(principal: Principal) -> None:
             pass
 
 
-def close(identity_name: Optional[str] = None) -> None:
-    r"""Closes the sessions opened as :obj:`identity_name`, or all of them.
-
-    The other half of the ``kumoai_studio.identities`` lifecycle, and the half only a
-    plugin that caches defines. The identity area calls it when material is
-    rotated or an identity is deleted -- neither of which this module can see
-    for itself, and neither of which it is subscribed to.
-
-    Rotation is not a correctness problem for a session already open: it
-    authenticates as the same principal afterwards, since a rotation replaces
-    material and never the config. What it is is a *recovery* problem. A caller
-    who rotates has usually just been told a connection no longer
-    authenticates, and answering the retry from that very connection would
-    make the documented recovery impossible.
-    """
-    _sessions.close(identity_name)
-
-
 class _SnowflakeSessions:
     r"""Resolving a connector to a live Snowpark session.
 
@@ -427,10 +415,20 @@ class _SnowflakeSessions:
 
     Args:
         identity: Principal used for all connections opened by this backend.
+        connection: Connector-owned connection shared with its other backend.
+            Supply this instead of identity.
     """
 
-    def __init__(self, identity: Optional[Principal] = None) -> None:
-        self._identity = identity
+    def __init__(self, identity: Principal | None = None, *,
+                 connection: SnowflakeConnection | None = None) -> None:
+        if identity is not None and connection is not None:
+            raise ValueError("Pass identity or connection, not both.")
+        self._connection = (connection if connection is not None
+                            else SnowflakeConnection(identity))
+
+    @property
+    def _identity(self) -> Principal | None:
+        return self._connection.identity
 
     @contextmanager
     def _session(self, connector: SourceConnector, *,
@@ -441,7 +439,8 @@ class _SnowflakeSessions:
         ``(identity, target)`` pair, so no other caller can move it out from
         under the statements run here.
         """
-        yield _sessions.get(self._principal(connector), connector, fresh=fresh)
+        self._principal(connector)
+        yield self._connection.get(connector, fresh=fresh)
 
     def _principal(self, connector: SourceConnector) -> Principal:
         if isinstance(self._identity, Principal):

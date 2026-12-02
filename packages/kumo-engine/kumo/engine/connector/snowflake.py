@@ -80,6 +80,18 @@ class SnowflakeConnector(Connector):
         return self._config
 
     @cached_property
+    def _connection(self) -> Any:
+        connection_type = import_provider(
+            "kumo_snowflake.session", "snowflake").SnowflakeConnection
+        # cached_property may run concurrently on first access.
+        return self.__dict__.setdefault("_connection", connection_type(self._principal))
+
+    def close(self) -> None:
+        """Close this connector's clients; later operations reconnect lazily."""
+        if "_connection" in self.__dict__:
+            self._connection.close()
+
+    @cached_property
     def source_backend(self) -> SourceBackend:
         # Lazily imported: kumo_snowflake is only installed with the
         # `snowflake` extra, and this package has plain `kumo.engine.Connector`
@@ -87,7 +99,7 @@ class SnowflakeConnector(Connector):
         # installed.
         SnowflakeSourceBackend = import_provider(
             "kumo_snowflake.backend", "snowflake").SnowflakeSourceBackend
-        return SnowflakeSourceBackend(identity=self._principal)
+        return SnowflakeSourceBackend(connection=self._connection)
 
     @cached_property
     def sink_backend(self) -> ArtifactSink:
@@ -98,7 +110,7 @@ class SnowflakeConnector(Connector):
         """
         SnowflakeSinkBackend = import_provider("kumo_snowflake.sink",
                                                "snowflake").SnowflakeSinkBackend
-        return SnowflakeSinkBackend(identity=self._principal)
+        return SnowflakeSinkBackend(connection=self._connection)
 
     def session(self) -> Any:
         r"""The Snowpark session this connector reads through."""

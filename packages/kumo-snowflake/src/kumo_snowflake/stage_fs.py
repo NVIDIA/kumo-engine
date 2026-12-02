@@ -54,7 +54,7 @@ class StageFileSystemHandler(ChunkedFileHandler):
     def __init__(self, session: SnowflakeSession, root: str) -> None:
         self._stage = _split_stage_location(root)[0]
         self._session = session
-        self._files = _StageFiles(session, parallel=1)
+        self._files = _StageFiles(session)
         self._urls: Dict[str, str] = {}
         self._http = threading.local()
         self._downloads: Dict[str, Tuple[threading.Lock, list]] = {}

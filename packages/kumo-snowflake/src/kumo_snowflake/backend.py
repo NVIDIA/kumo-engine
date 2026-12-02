@@ -31,6 +31,7 @@ from kumo_core.sources.layout import staging_dir
 from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumo_snowflake.session import (
+    SnowflakeConnection,
     SnowflakeSession,
     _require_snowpark,
     _SnowflakeSessions,
@@ -57,6 +58,7 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
 
     Args:
         identity: Principal used for all connections opened by this backend.
+        connection: Connector-owned sessions; supply instead of identity.
 
     Example:
         >>> from kumo_core.sources.principals import Principal
@@ -74,8 +76,10 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
         self,
         identity: Optional[Principal] = None,
         mode: Optional[ReadMode] = None,
+        *,
+        connection: Optional[SnowflakeConnection] = None,
     ) -> None:
-        super().__init__(identity)
+        super().__init__(identity, connection=connection)
         #: Snowflake unloads and offers nothing else; the argument exists so
         #: one caller can name a mode whichever warehouse it reaches.
         self.mode = mode

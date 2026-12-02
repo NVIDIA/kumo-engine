@@ -15,7 +15,7 @@ class Principal:
     """Configuration and credentials used to open a provider connection.
 
     Args:
-        name: Stable connection-cache key, independent of credential contents.
+        name: Diagnostic label, independent of credentials and connection ownership.
         config: Provider account and authentication configuration.
         credentials: Explicit credentials, or None for worker-local authentication.
     """

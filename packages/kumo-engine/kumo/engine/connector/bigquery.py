@@ -8,7 +8,7 @@ that exists only to round-trip a server-side connector registry. See
 """
 
 from functools import cached_property
-from typing import Optional
+from typing import Any, Optional
 
 from kumoapi.data_source import BigQueryConnectorResourceConfig, DataSourceType
 from kumoapi.source_table import BigQuerySourceTable
@@ -78,12 +78,24 @@ class BigQueryConnector(Connector):
         return self._config
 
     @cached_property
+    def _connection(self) -> Any:
+        connection_type = import_provider(
+            "kumo_bigquery.session", "bigquery").BigQueryConnection
+        # cached_property may run concurrently on first access.
+        return self.__dict__.setdefault("_connection", connection_type(self._principal))
+
+    def close(self) -> None:
+        """Close this connector's clients; later operations reconnect lazily."""
+        if "_connection" in self.__dict__:
+            self._connection.close()
+
+    @cached_property
     def source_backend(self):
         BigQuerySourceBackend = import_provider(
             "kumo_bigquery.backend", "bigquery").BigQuerySourceBackend
         from kumo_core.sources.types import ReadMode
         return BigQuerySourceBackend(
-            identity=self._principal,
+            connection=self._connection,
             staging_uri=self.staging_uri,
             mode=ReadMode.STAGED if self.require_staged else None,
         )
@@ -94,7 +106,7 @@ class BigQueryConnector(Connector):
                                               "bigquery").BigQuerySinkBackend
         from kumo_core.sources.types import ReadMode
         return BigQuerySinkBackend(
-            identity=self._principal,
+            connection=self._connection,
             staging_uri=self.staging_uri,
             mode=ReadMode.STAGED if self.require_staged else None,
         )

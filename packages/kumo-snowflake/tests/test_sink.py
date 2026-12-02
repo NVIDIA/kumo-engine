@@ -6,9 +6,14 @@
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from kumo_core.sources.principals import Principal
 from kumo_snowflake import session, sink
 from kumo_snowflake.sink import SnowflakeSinkBackend
 from kumo_snowflake.write import write_artifacts_to_table
+from kumoapi.data_source import (
+    SnowflakeAuthenticationKind,
+    SnowflakeIdentityConfig,
+)
 from kumoapi.jobs import WriteMode
 
 
@@ -23,8 +28,9 @@ class _Session:
 
 def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
     opened = []
-    cache = session._SessionCache()
-    principal = SimpleNamespace(name="oauth")
+    principal = Principal("oauth", SnowflakeIdentityConfig(
+        account="account", authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
+    cache = session.SnowflakeConnection(principal)
 
     def connect(*_):
         value = _Session()
@@ -33,8 +39,8 @@ def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
 
     monkeypatch.setattr(session, "_connect", connect)
 
-    first = cache.get(principal, None)
-    second = cache.get(principal, None, fresh=True)
+    first = cache.get(None)
+    second = cache.get(None, fresh=True)
 
     assert first is opened[0]
     assert second is opened[1]
@@ -43,8 +49,9 @@ def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
 
 def test_an_owned_session_leaves_the_cached_connection_open(monkeypatch):
     opened = []
-    cache = session._SessionCache()
-    principal = SimpleNamespace(name="oauth")
+    principal = Principal("oauth", SnowflakeIdentityConfig(
+        account="account", authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
+    cache = session.SnowflakeConnection(principal)
 
     def connect(*_):
         value = _Session()
@@ -52,14 +59,14 @@ def test_an_owned_session_leaves_the_cached_connection_open(monkeypatch):
         return value
 
     monkeypatch.setattr(session, "_connect", connect)
-    cached = cache.get(principal, None)
+    cached = cache.get(None)
 
     with session._owned_session(principal, None) as retry:
         assert retry is opened[1]
 
     assert cached.close_calls == 0
     assert retry.close_calls == 1
-    assert cache.get(principal, None) is cached
+    assert cache.get(None) is cached
 
 
 class _ExpiredTokenError(Exception):

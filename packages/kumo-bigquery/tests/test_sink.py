@@ -161,8 +161,8 @@ def make_sink(monkeypatch):
                             lambda self, connector: SimpleNamespace(name='n'))
         monkeypatch.setattr(BigQuerySinkBackend, '_credentials',
                             lambda self, connector: object())
-        monkeypatch.setattr(session._clients, 'write_client',
-                            lambda principal: write_client)
+        monkeypatch.setattr(session.BigQueryConnection, 'write_client',
+                            lambda self: write_client)
         return BigQuerySinkBackend(**options), write_client
 
     return make

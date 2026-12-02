@@ -18,9 +18,9 @@ import logging
 from typing import Any, List, Mapping, Optional
 
 from kumo_bigquery.session import (
+    BigQueryConnection,
     _BigQuerySessions,
     _billing_project,
-    _clients,
     _name,
     _qualified,
     _rows,
@@ -58,6 +58,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
 
     Args:
         identity: Principal used for all connections opened by this backend.
+        connection: Connector-owned clients; supply instead of identity.
         mode: The read mode every table is read under, or ``None`` to take
             whichever the reader offers first.
         staging_uri: A ``gs://`` prefix this run may export Parquet to. Without
@@ -81,8 +82,10 @@ class BigQuerySourceBackend(_BigQuerySessions):
         identity: Optional[Principal] = None,
         mode: Optional[ReadMode] = None,
         staging_uri: Optional[str] = None,
+        *,
+        connection: Optional[BigQueryConnection] = None,
     ) -> None:
-        super().__init__(identity)
+        super().__init__(identity, connection=connection)
         self.mode = mode
         self.staging_uri = staging_uri
 
@@ -264,16 +267,15 @@ class BigQuerySourceBackend(_BigQuerySessions):
         r"""Built per call: the reader is a thin wrapper and cheap to build,
         even though the clients it wraps are now cached.
         """
-        principal = self._principal(connector)
         credentials = self._credentials(connector)
         billing = _billing_project(connector)
-        storage = (_clients.storage_client(principal, project=billing)
+        storage = (self._connection.storage_client(project=billing)
                    if self.staging_uri is not None else None)
         return BigQuerySourceReader(
             self._client(connector),
             project=_target_config(connector).project_id,
             dataset=_target_config(connector).dataset_id,
-            read_client=_clients.read_client(principal),
+            read_client=self._connection.read_client(),
             storage_client=storage,
             staging_uri=self.staging_uri,
             billing_project=_target_config(connector).billing_project_id,

@@ -22,9 +22,9 @@ from typing import Any, Iterator, Mapping, Optional
 
 from kumo_bigquery import errors, staging, streaming, write
 from kumo_bigquery.session import (
+    BigQueryConnection,
     _BigQuerySessions,
     _billing_project,
-    _clients,
     _target_config,
 )
 from kumo_bigquery.staging import StagingLocation
@@ -55,6 +55,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
 
     Args:
         identity: Principal used for all connections opened by this backend.
+        connection: Connector-owned clients; supply instead of identity.
         staging_uri: Optional ``gs://`` prefix. Output is uploaded under
             ``<staging_uri>/_kumo.export/<id>/``, loaded by one job and
             deleted. Without one, output is streamed through the Storage
@@ -65,10 +66,11 @@ class BigQuerySinkBackend(_BigQuerySessions):
 
     def __init__(self, identity: Optional[Principal] = None, *,
                  staging_uri: Optional[str] = None,
-                 mode: Optional[ReadMode] = None) -> None:
+                 mode: Optional[ReadMode] = None,
+                 connection: Optional[BigQueryConnection] = None) -> None:
         if mode is ReadMode.STAGED and not staging_uri:
             raise ValueError('mode=STAGED needs a staging_uri')
-        super().__init__(identity)
+        super().__init__(identity, connection=connection)
         self.staging_uri = staging_uri
         self.mode = mode
         self._staging = (StagingLocation.parse(staging_uri)
@@ -135,7 +137,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
                     extra_columns=extra_columns)
             else:
                 write.streamed_write(
-                    client, _clients.write_client(self._principal(connector)),
+                    client, self._connection.write_client(),
                     selected, ref, replace=replace, existing=existing,
                     extra_columns=extra_columns,
                     credentials=self._credentials(connector))
@@ -174,7 +176,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
         from google.api_core.exceptions import Forbidden
         from google.cloud import bigquery
 
-        write_client = _clients.write_client(self._principal(connector))
+        write_client = self._connection.write_client()
         table = bigquery.TableReference.from_string(ref)
         try:
             streaming.probe_write_stream(
@@ -189,8 +191,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
                 f'staging_uri.', table=ref) from None
 
     def _storage(self, connector: SourceConnector) -> Any:
-        return _clients.storage_client(self._principal(connector),
-                                       project=_billing_project(connector))
+        return self._connection.storage_client(project=_billing_project(connector))
 
     def probe_staging(self, connector: SourceConnector) -> Capability:
         """As :meth:`BigQuerySourceReader.probe_staging`: answered once and

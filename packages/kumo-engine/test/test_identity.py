@@ -77,7 +77,6 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
     assert principal == connector.identity.principal
     assert connector.sink_backend._identity is principal
     assert backend._principal(connector) is principal
-    backend._identity = principal
     assert (
         backend._principal(SimpleNamespace(id="remote", identity_id="remote-id"))
         is principal
@@ -86,13 +85,6 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
     other = Principal("other", principal.config, principal.credentials)
     assert backend._principal(SimpleNamespace(id="remote", identity=other)) is principal
 
-    backend._identity = None
-    if provider in {"s3", "gcs"}:
-        assert backend._principal(connector) is None
-    else:
-        with pytest.raises(ValueError, match="needs a Principal"):
-            backend._principal(connector)
-
-    backend._identity = "legacy"
-    with pytest.raises(ValueError, match="lookup is no longer supported"):
-        backend._principal(connector)
+    if provider == "bigquery":
+        assert backend._connection is connector.sink_backend._connection
+        assert backend._connection is connector._connection
