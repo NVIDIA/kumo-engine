@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 from typing import Any, Optional, Union
 
-import kumo_s3
 from kumo_core.sources.errors import ReconnectRequiredError
 from kumo_core.sources.object_store_access import ObjectStoreAccess
 from kumo_core.sources.object_store_backend import ObjectStoreSourceBackend
@@ -13,7 +12,6 @@ from kumo_core.sources.object_store_sessions import (
 )
 from kumo_core.sources.principals import IdentityRef, Principal
 from kumo_core.sources.types import ReadMode
-from kumo_s3.session import anonymous_filesystem, arrow_connection_options
 from kumoapi.data_source import (
     DataSourceType,
     S3AccessKeyAuthentication,
@@ -35,6 +33,9 @@ from kumoapi.source_table import S3RelativeSource, S3SourceTable, S3URISource
 from pyarrow.fs import S3FileSystem
 from pydantic import SecretStr
 
+import kumo_s3
+from kumo_s3.session import anonymous_filesystem, arrow_connection_options
+
 #: What an S3 identity resolves to: a ready filesystem, or a
 #: ``boto3.session.Session`` whose resolved credentials are read off it.
 S3Session = Union[S3FileSystem, Any]
@@ -48,10 +49,9 @@ class S3Sessions(ObjectStoreSessions):
     cannot resolve to two different principals.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an identity ID or the name it was created
-            under. Unset is the common case, and the one the ambient
-            credential chain serves.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its
@@ -158,9 +158,9 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
     setup.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate an S3 table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its

@@ -94,3 +94,33 @@ Run commands from the repository worktree after installing the normal Kumo devel
 On a CUDA-capable development machine, `make test-kumo-core-gpu` selects the retained device-parametrized package cases. The focused, non-required Kumo Core GPU workflow runs on manual dispatch and, for trusted in-repository PRs, when the existing `ml-algorithms` component label triggers a workflow event or a labeled PR is subsequently updated; bot-applied labels may require that subsequent update because `GITHUB_TOKEN` events do not launch workflows. The retired Triton workflow is not part of this package.
 
 Kumo is not yet a uv workspace. These commands operate on `packages/kumo-core` explicitly and do not rely on workspace discovery.
+
+## Source identities
+
+Source and sink backends accept a `kumo_core.sources.principals.Principal` or
+an identity object exposing a `.principal` property. Configuration and explicit
+credentials travel with that object; ambient credentials and token-file contents
+are resolved on the receiving worker. Identity names, IDs, and objects containing
+only a slug no longer resolve through a process-global registry.
+
+Pass the identity directly on a connector, or supply `identity=principal` to its
+backend when a hosted connector contains only credential-free metadata. For
+example:
+
+```python
+from kumo_core.sources.principals import Principal
+from kumo_s3.backend import S3SourceBackend
+from kumoapi.data_source import S3AmbientAuthentication, S3IdentityConfig
+
+principal = Principal(
+    name="source-reader",
+    config=S3IdentityConfig(authentication=S3AmbientAuthentication()),
+    credentials=None,
+)
+backend = S3SourceBackend(identity=principal)
+```
+
+A name or ID supplied without a principal raises a migration error. Leaving the
+identity unset still selects ambient authentication for backends that support it.
+The service SDK's remote identity-management API is separate from this local
+connection interface.

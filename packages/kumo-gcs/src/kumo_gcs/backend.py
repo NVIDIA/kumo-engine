@@ -11,7 +11,6 @@ from kumo_core.sources.object_store_sessions import (
 )
 from kumo_core.sources.principals import IdentityRef, Principal
 from kumo_core.sources.types import ReadMode
-from kumo_gcs.session import GCS_NAMESPACE, _gcs_session_for, _live_token
 from kumoapi.data_source import (
     DataSourceType,
     GCSConnectorResourceConfig,
@@ -28,6 +27,8 @@ from kumoapi.source_table import (
 )
 from pyarrow import fs
 
+from kumo_gcs.session import GCS_NAMESPACE, _gcs_session_for, _live_token
+
 
 class GCSSessions(ObjectStoreSessions):
     r"""Resolving a connector and a table name to a reader over a live bucket.
@@ -39,10 +40,9 @@ class GCSSessions(ObjectStoreSessions):
     has gone stale -- see :func:`_live_token`.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an identity ID or the name it was created
-            under. Unset is the common case, and the one the ambient
-            credential chain serves.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             Google Cloud Storage; name a compatible service explicitly, or its
@@ -122,9 +122,9 @@ class GCSSourceBackend(GCSSessions, ObjectStoreSourceBackend):
     the shared downloader handles native and SDK transfers.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a GCS table contributes. Defaults to
             Google Cloud Storage.

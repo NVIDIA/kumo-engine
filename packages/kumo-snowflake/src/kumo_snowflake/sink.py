@@ -14,6 +14,9 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from kumo_core.object_store_sink import FileStoreRouting
+from kumoapi.jobs import WriteMode
+from kumoapi.plugin import SourceConnector
+
 from kumo_snowflake.artifacts import _split_stage_location
 from kumo_snowflake.errors import is_lapsed_credential
 from kumo_snowflake.registry import SnowflakeModelRegistryMixin
@@ -24,8 +27,6 @@ from kumo_snowflake.session import (
     _target_config,
     resolved,
 )
-from kumoapi.jobs import WriteMode
-from kumoapi.plugin import SourceConnector
 
 # Snowflake ARRAY and VARIANT are acquired as JSON strings, so nested
 # predictions cannot round-trip as typed lists or mappings. NumPy arrays
@@ -122,6 +123,7 @@ class _SnowflakeTables(SnowflakeModelRegistryMixin, _SnowflakeSessions):
         """COPY selected Parquet into a table."""
         del project_id, export_id
         from kumo_core.artifact_staging import selected_local_parquet_files
+
         from kumo_snowflake.write import export_table_files
         selected = [str(path) for path in selected_local_parquet_files(files)]
 
@@ -159,8 +161,7 @@ class SnowflakeSinkBackend(FileStoreRouting, _SnowflakeTables):
         identity: Fallback identity for connectors that name none.
     """
 
-    _default_hint = ('LocalBackend(sinks={DataSourceType.SNOWFLAKE: '
-                     'SnowflakeSinkBackend(identity=identity)})')
+    _default_hint = 'SnowflakeSinkBackend(identity=identity)'
 
     def holds_files(self, connector, path):
         """Whether ``path`` names a named internal stage location."""
@@ -229,6 +230,7 @@ class _LocalArtifactConnection:
         from functools import partial
 
         from kumo_core.artifact_export import prepared_artifact_file
+
         from kumo_snowflake.write import (
             _upload_local_parquet_to_user_stage,
             write_artifacts_to_table,

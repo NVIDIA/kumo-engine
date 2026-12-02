@@ -27,14 +27,15 @@ from typing import Optional, Sequence
 import pandas as pd
 from databricks.sql.client import Connection
 from kumo_core.object_store_sink import FileStoreRouting
-from kumo_databricks.registry import DatabricksModelRegistryMixin
-from kumo_databricks.session import _target_config
-from kumo_databricks.volume import is_volume_path, volume_filesystem
-from kumo_databricks.write import RunVolume
 from kumoapi.data_source import DataSourceType
 from kumoapi.jobs import WriteMode
 from kumoapi.plugin import SourceConnector
 from pyarrow.fs import FileSystem
+
+from kumo_databricks.registry import DatabricksModelRegistryMixin
+from kumo_databricks.session import _target_config
+from kumo_databricks.volume import is_volume_path, volume_filesystem
+from kumo_databricks.write import RunVolume
 
 
 class _DatabricksTables(DatabricksModelRegistryMixin):
@@ -113,6 +114,7 @@ class _DatabricksTables(DatabricksModelRegistryMixin):
 
         from kumo_core.artifact_export import prepared_artifact_file
         from kumo_core.artifact_staging import selected_local_parquet_files
+
         from kumo_databricks import output, sql, write
 
         selected = selected_local_parquet_files(files)
@@ -151,8 +153,7 @@ class DatabricksSinkBackend(FileStoreRouting, _DatabricksTables):
 
     source_type = DataSourceType.DATABRICKS
 
-    _default_hint = ('LocalBackend(sinks={DataSourceType.DATABRICKS: '
-                     'DatabricksSinkBackend(identity=identity)})')
+    _default_hint = 'DatabricksSinkBackend(identity=identity)'
 
     def holds_files(self, connector: SourceConnector, path: str) -> bool:
         return is_volume_path(path)

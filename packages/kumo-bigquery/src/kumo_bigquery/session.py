@@ -18,13 +18,14 @@ from typing import Any, Dict, List, Optional, Tuple
 import google.auth.transport.requests
 from google.auth.credentials import Credentials
 from google.cloud import bigquery, bigquery_storage, storage
-from kumo_bigquery.auth import google_credentials
 from kumo_core.sources.principals import IdentityRef, Principal, resolve
 from kumoapi.data_source import (
     BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
 )
 from kumoapi.plugin import SourceConnector
+
+from kumo_bigquery.auth import google_credentials
 
 #: What an impersonated token is minted for. The platform uses the same scope
 #: for BigQuery (``rest/config/identity.py``'s ``_google_scope``), so a local
@@ -167,10 +168,10 @@ class _ClientCache:
     """
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._query: Dict[Tuple[str, str, str], Any] = {}
+        self._query: Dict[Tuple[str, ...], Any] = {}
         self._read: Dict[str, Any] = {}
         self._write: Dict[str, Any] = {}
-        self._storage: Dict[Tuple[str, str], Any] = {}
+        self._storage: Dict[Tuple[str, ...], Any] = {}
 
     def query_client(self, principal: Principal, *, project: str,
                      location: str) -> Any:
@@ -223,11 +224,11 @@ class _ClientCache:
                         key for key in cache if name is None or key[0] == name
                 ]:
                     del cache[key]
-            for cache in (self._read, self._write):
-                for key in [
-                        key for key in cache if name is None or key == name
+            for client_cache in (self._read, self._write):
+                for client_name in [
+                        key for key in client_cache if name is None or key == name
                 ]:
-                    del cache[key]
+                    del client_cache[client_name]
 
 
 _clients = _ClientCache()
@@ -248,9 +249,9 @@ class _BigQuerySessions:
     identity.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts the identity object the SDK handed back, an
-            identity ID, or the name it was created under.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
     """
 
     #: How a subclass spells "supply a default identity" in its own terms. The
@@ -289,11 +290,9 @@ class _BigQuerySessions:
 
     def _principal(self, connector: SourceConnector) -> Principal:
         return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
+            (getattr(connector, 'identity', None), self._identity,
+             getattr(connector, 'identity_id', None)),
             connector=connector,
-            config_example='BigQueryIdentityConfig(...), credentials=...',
-            connector_example='BigQueryConnector(identity=identity, ...)',
             fallback=(f'A default for sources that name none is also '
                       f'accepted, as {self._default_hint}.'),
         )

@@ -67,9 +67,7 @@ class Identity:
 
     @property
     def slug(self) -> str:
-        r"""Satisfies `kumo_core.sources.principals.Named`, so this object is
-        directly usable wherever an `IdentityRef` is expected.
-        """
+        """Return the stable, credential-independent identity slug."""
         return self._slug
 
     def __repr__(self) -> str:

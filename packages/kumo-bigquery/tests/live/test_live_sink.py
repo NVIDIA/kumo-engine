@@ -47,17 +47,20 @@ from kumo_core.sources.errors import (  # noqa: E402
     SourceNotFoundError,
     UnsupportedReadModeError,
 )
-from kumo_core.sources.principals import store  # noqa: E402
+from kumo_core.sources.principals import Principal  # noqa: E402
 from kumo_core.sources.types import ReadMode  # noqa: E402
 from kumoapi.data_source import (  # noqa: E402
     BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
-    CreateIdentityArgs,
     GoogleAmbientAuthentication,
 )
 from kumoapi.jobs import WriteMode  # noqa: E402
 
-IDENTITY = f"bq-sink-live-{RUN}"
+IDENTITY = Principal(
+    name=f"bq-sink-live-{RUN}",
+    config=BigQueryIdentityConfig(authentication=GoogleAmbientAuthentication()),
+    credentials=None,
+)
 
 
 def connector(dataset=DATASET, location="US", project=PROJECT):
@@ -71,10 +74,6 @@ def connector(dataset=DATASET, location="US", project=PROJECT):
 
 @pytest.fixture(scope="module")
 def client():
-    store.create(
-        CreateIdentityArgs(
-            display_name=IDENTITY, slug=IDENTITY, config=BigQueryIdentityConfig(
-                authentication=GoogleAmbientAuthentication())))
     bq = bigquery.Client(project=PROJECT, credentials=CREDENTIALS)
     bq.create_dataset(bigquery.Dataset(f"{PROJECT}.{DATASET}"))
     try:
@@ -224,7 +223,7 @@ def test_append_widens_and_accepts_all_null(client, sink, tmp_path):
     loaded = sorted(
         (row.entity, row.score, row.label)
         for row in client.query(f"SELECT * FROM `{PROJECT}.{DATASET}.{name}`"))
-    assert [(int(e), s, l) for e, s, l in loaded] == [(1, 3.0, None),
+    assert [(int(entity), score, label) for entity, score, label in loaded] == [(1, 3.0, None),
                                                       (2, 4.0, None)]
 
 

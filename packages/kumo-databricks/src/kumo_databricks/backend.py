@@ -35,11 +35,6 @@ from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
 from kumo_core.sources.principals import IdentityRef
 from kumo_core.sources.types import ReadMode
-from kumo_databricks import sql as dbx_sql
-from kumo_databricks.catalog import table_names
-from kumo_databricks.session import _DatabricksSessions, _target_config
-from kumo_databricks.source import DatabricksSourceReader
-from kumo_databricks.types import dtype_for
 from kumoapi.data_source import DataSourceType
 from kumoapi.plugin import PrepareIngestResult, SourceConnector
 from kumoapi.source_table import (
@@ -51,17 +46,20 @@ from kumoapi.source_table import (
 )
 from kumoapi.typing import Dtype
 
+from kumo_databricks import sql as dbx_sql
+from kumo_databricks.catalog import table_names
+from kumo_databricks.session import _DatabricksSessions, _target_config
+from kumo_databricks.source import DatabricksSourceReader
+from kumo_databricks.types import dtype_for
+
 
 class DatabricksSourceBackend(_DatabricksSessions):
     r"""Resolves source tables by querying Databricks.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under. Leaving it unset is the
-            common case: a bound
-            :class:`~kumoai_studio.connector.DatabricksConnector` records the
-            identity it was created with.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         mode: A :class:`~kumo_core.sources.types.ReadMode` to force, when a
             run needs to know which path it took rather than only that the
             table was read. ``None`` takes the cheapest the reader offers.
@@ -72,33 +70,17 @@ class DatabricksSourceBackend(_DatabricksSessions):
             ``SELECT`` the table already required.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumoapi.data_source import (  # doctest: +SKIP
-        ...     CreateIdentityArgs, DatabricksIdentityConfig,
-        ...     DatabricksOAuthCredentials)
-        >>> from pydantic import SecretStr  # doctest: +SKIP
-        >>> identity = kumo.create_identity(  # doctest: +SKIP
-        ...     CreateIdentityArgs(
-        ...         display_name='prod-dbx',
-        ...         config=DatabricksIdentityConfig(
-        ...             host='https://workspace.cloud.databricks.com',
-        ...             client_id='service-principal-id'),
-        ...         credentials=DatabricksOAuthCredentials(
-        ...             client_secret=SecretStr('...'))))
-        >>> kumo.set_backend(kumo.LocalBackend(  # doctest: +SKIP
-        ...     sources={kumo.DataSourceType.DATABRICKS:
-        ...              DatabricksSourceBackend(
-        ...                  staging_volume_path='/Volumes/main/kumo/staging')}
-        ... ))
-        >>> bricks = kumo.DatabricksConnector(  # doctest: +SKIP
-        ...     name='analytics', catalog='main', schema_name='features',
-        ...     warehouse_id='warehouse-id', identity=identity)
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import (
+        ...     DatabricksAuthenticationKind, DatabricksIdentityConfig)
+        >>> principal = Principal('prod-dbx', DatabricksIdentityConfig(
+        ...     authentication=DatabricksAuthenticationKind.AMBIENT), None)
+        >>> backend = DatabricksSourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.DATABRICKS
 
-    _default_hint = ('LocalBackend(sources={DataSourceType.DATABRICKS: '
-                     'DatabricksSourceBackend(identity=identity)})')
+    _default_hint = 'DatabricksSourceBackend(identity=identity)'
 
     def __init__(
         self,

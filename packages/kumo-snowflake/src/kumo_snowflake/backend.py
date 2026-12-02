@@ -30,16 +30,6 @@ from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
 from kumo_core.sources.principals import IdentityRef
 from kumo_core.sources.types import ReadMode
-from kumo_snowflake.session import (
-    SnowflakeSession,
-    _require_snowpark,
-    _SnowflakeSessions,
-    _target_config,
-    resolved,
-)
-from kumo_snowflake.source import SnowflakeSourceReader
-from kumo_snowflake.sql import describe_columns
-from kumo_snowflake.types import dtype_for
 from kumoapi.data_source import DataSourceType
 from kumoapi.plugin import PrepareIngestResult, SourceConnector
 from kumoapi.source_table import (
@@ -51,42 +41,39 @@ from kumoapi.source_table import (
 )
 from kumoapi.typing import Dtype
 
+from kumo_snowflake.session import (
+    SnowflakeSession,
+    _require_snowpark,
+    _SnowflakeSessions,
+    _target_config,
+    resolved,
+)
+from kumo_snowflake.source import SnowflakeSourceReader
+from kumo_snowflake.sql import describe_columns
+from kumo_snowflake.types import dtype_for
+
 
 class SnowflakeSourceBackend(_SnowflakeSessions):
     r"""Resolves source tables by querying Snowflake.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under. Leaving it unset is the
-            common case: a bound
-            :class:`~kumoai_studio.connector.SnowflakeConnector` records the identity
-            it was created with, which is what makes this reader stateless
-            enough for :class:`~kumoai_studio.backend.LocalBackend` to register by
-            default.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumoapi.data_source import (  # doctest: +SKIP
-        ...     CreateIdentityArgs, SnowflakeAuthenticationKind,
-        ...     SnowflakeIdentityConfig)
-        >>> identity = kumo.create_identity(  # doctest: +SKIP
-        ...     CreateIdentityArgs(
-        ...         display_name='prod-sf',
-        ...         config=SnowflakeIdentityConfig(
-        ...             account='xy12345',
-        ...             authentication=(
-        ...                 SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE))))
-        >>> kumo.set_backend(kumo.LocalBackend())  # doctest: +SKIP
-        >>> snow = kumo.SnowflakeConnector(  # doctest: +SKIP
-        ...     name='analytics', warehouse='WH', database='ANALYTICS',
-        ...     schema_name='PUBLIC', identity=identity)
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import (
+        ...     SnowflakeAuthenticationKind, SnowflakeIdentityConfig)
+        >>> principal = Principal('prod-sf', SnowflakeIdentityConfig(
+        ...     account='account',
+        ...     authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
+        >>> backend = SnowflakeSourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.SNOWFLAKE
 
-    _default_hint = ('LocalBackend(sources={DataSourceType.SNOWFLAKE: '
-                     'SnowflakeSourceBackend(identity=identity)})')
+    _default_hint = 'SnowflakeSourceBackend(identity=identity)'
 
     def __init__(
         self,

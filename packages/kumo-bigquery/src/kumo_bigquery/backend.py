@@ -17,18 +17,6 @@ because that name is already the platform reader's.
 import logging
 from typing import Any, List, Mapping, Optional
 
-from kumo_bigquery.session import (
-    _BigQuerySessions,
-    _billing_project,
-    _clients,
-    _name,
-    _qualified,
-    _rows,
-    _target_config,
-)
-from kumo_bigquery.source import BigQuerySourceReader
-from kumo_bigquery.sql import QueryPlan, sample_request, table_names
-from kumo_bigquery.types import dtype_for, schema_columns
 from kumo_core.sources.backend import (
     ingest_result,
     sampled_table,
@@ -50,6 +38,19 @@ from kumoapi.source_table import (
 )
 from kumoapi.typing import Dtype
 
+from kumo_bigquery.session import (
+    _BigQuerySessions,
+    _billing_project,
+    _clients,
+    _name,
+    _qualified,
+    _rows,
+    _target_config,
+)
+from kumo_bigquery.source import BigQuerySourceReader
+from kumo_bigquery.sql import QueryPlan, sample_request, table_names
+from kumo_bigquery.types import dtype_for, schema_columns
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,12 +58,9 @@ class BigQuerySourceBackend(_BigQuerySessions):
     r"""Resolves source tables by querying BigQuery.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under. Leaving it unset is
-            the common case: a bound
-            :class:`~kumoai_studio.connector.BigQueryConnector` records the identity
-            it was created with.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
         mode: The read mode every table is read under, or ``None`` to take
             whichever the reader offers first.
         staging_uri: A ``gs://`` prefix this run may export Parquet to. Without
@@ -71,29 +69,17 @@ class BigQuerySourceBackend(_BigQuerySessions):
             an error: no bucket is a complete configuration.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumoapi.data_source import (  # doctest: +SKIP
-        ...     BigQueryIdentityConfig, CreateIdentityArgs,
-        ...     GoogleWorkloadIdentityAuthentication)
-        >>> identity = kumo.create_identity(  # doctest: +SKIP
-        ...     CreateIdentityArgs(
-        ...         display_name='prod-bq',
-        ...         config=BigQueryIdentityConfig(
-        ...             authentication=GoogleWorkloadIdentityAuthentication(
-        ...                 service_account_email='kumo@data-project'
-        ...                 '.iam.gserviceaccount.com'))))
-        >>> kumo.set_backend(kumo.LocalBackend(  # doctest: +SKIP
-        ...     sources={kumo.DataSourceType.BIGQUERY: BigQuerySourceBackend(
-        ...         staging_uri='gs://bucket/kumo')}))
-        >>> events = kumo.BigQueryConnector(  # doctest: +SKIP
-        ...     name='events', project_id='data-project',
-        ...     dataset_id='analytics', identity=identity)
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import (
+        ...     BigQueryIdentityConfig, GoogleAmbientAuthentication)
+        >>> principal = Principal('prod-bq', BigQueryIdentityConfig(
+        ...     authentication=GoogleAmbientAuthentication()), None)
+        >>> backend = BigQuerySourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.BIGQUERY
 
-    _default_hint = ('LocalBackend(sources={DataSourceType.BIGQUERY: '
-                     'BigQuerySourceBackend(identity=identity)})')
+    _default_hint = 'BigQuerySourceBackend(identity=identity)'
 
     def __init__(
         self,

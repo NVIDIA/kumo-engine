@@ -15,7 +15,7 @@ a process would outlive the identity it was minted from.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, TypeAlias
 
 from databricks import sql
 from databricks.sdk import WorkspaceClient
@@ -31,7 +31,7 @@ from kumoapi.plugin import SourceConnector
 from pydantic import SecretStr
 
 #: What this module builds and hands upward.
-DatabricksSession = WorkspaceClient
+DatabricksSession: TypeAlias = WorkspaceClient
 
 #: A warehouse is addressed by its own ID alone; a cluster is addressed
 #: through the workspace it belongs to, which only the workspace can report.
@@ -131,9 +131,9 @@ class _DatabricksSessions:
     r"""Resolving a connector to a live Databricks SQL connection.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts the identity object the SDK handed back, an
-            identity ID, or the name it was created under.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
     """
 
     #: How a subclass spells "supply a default identity" in its own terms. The
@@ -187,11 +187,9 @@ class _DatabricksSessions:
 
     def _principal(self, connector: SourceConnector) -> Principal:
         return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
+            (getattr(connector, 'identity', None), self._identity,
+             getattr(connector, 'identity_id', None)),
             connector=connector,
-            config_example='DatabricksIdentityConfig(...), credentials=...',
-            connector_example='DatabricksConnector(identity=identity, ...)',
             fallback=(f'A default for sources that name none is also '
                       f'accepted, as {self._default_hint}.'),
         )
@@ -209,7 +207,7 @@ class _DatabricksSessions:
         """
         from kumo_databricks import sql as dbx
         config = _target_config(connector)
-        parts = (config.catalog, config.schema_name)
+        parts: tuple[str, ...] = (config.catalog, config.schema_name)
         if table_name is not None:
             parts += (table_name, )
         return dbx.qualified_name(*parts)

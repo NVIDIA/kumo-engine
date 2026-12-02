@@ -8,20 +8,14 @@ import uuid
 
 import pytest
 from kumo.engine.connector.identity import S3Identity
-from kumo_core.sources.principals import PrincipalStore, identity_id, resolve
-from kumoapi.data_source import CreateIdentityArgs
+from kumo_core.sources.principals import resolve
 
 
-def test_direct_identity_survives_pickle_without_store(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_direct_identity_survives_pickle_without_store() -> None:
     """Workers resolve credentials even when their identity store is empty."""
-    isolated = PrincipalStore()
-    monkeypatch.setattr("kumo_core.sources.principals.store", isolated)
     original = S3Identity(access_key_id="example", secret_access_key="secret")
     identity = pickle.loads(pickle.dumps(original))
-    principal = resolve([identity], connector="s3", config_example="", fallback="")
-    assert isolated.names() == []
+    principal = resolve([identity], connector="s3")
     assert identity.slug == original.slug
     assert principal.credentials.secret_access_key.get_secret_value() == "secret"
     assert "secret" not in repr(identity)
@@ -47,32 +41,55 @@ def test_colliding_slugs_do_not_alias_credentials(
     assert second.principal.credentials.access_key_id.get_secret_value() == "second"
 
 
-def test_legacy_name_id_and_slug_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Existing registered callers still resolve by every legacy identifier."""
-    isolated = PrincipalStore()
-    monkeypatch.setattr("kumo_core.sources.principals.store", isolated)
-    identity = S3Identity()
-    isolated.create(
-        CreateIdentityArgs(
-            display_name="legacy", slug="legacy-slug", config=identity.principal.config
-        )
-    )
-    for reference in ("legacy", "legacy-slug", identity_id("legacy")):
-        principal = resolve([reference], connector="s3", config_example="", fallback="")
-        assert principal.name == "legacy"
+@pytest.mark.parametrize("reference", ["legacy", "legacy-slug", "identity-legacy"])
+def test_legacy_name_and_id_require_explicit_identity(reference: str) -> None:
+    """Names and IDs cannot select credentials from a removed global registry."""
+    with pytest.raises(ValueError, match="lookup is no longer supported"):
+        resolve([reference], connector="s3", optional=True)
 
 
-def test_structural_direct_identity_needs_no_store_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_structural_direct_identity_needs_no_store_name() -> None:
     """Core accepts principal-bearing objects without importing engine types."""
     from types import SimpleNamespace
 
-    isolated = PrincipalStore()
-    monkeypatch.setattr("kumo_core.sources.principals.store", isolated)
     identity = SimpleNamespace(principal=S3Identity().principal)
-    assert (
-        resolve([identity], connector="s3", config_example="", fallback="")
-        == identity.principal
+    assert resolve([identity], connector="s3") == identity.principal
+
+
+@pytest.mark.parametrize("provider", ["s3", "gcs", "bigquery", "databricks"])
+def test_source_backends_use_explicit_principals(provider: str) -> None:
+    """Provider authentication paths consume supplied identities without lookup."""
+    from types import SimpleNamespace
+
+    from kumo.engine.connector import (
+        BigQueryConnector,
+        BigQueryIdentity,
+        DatabricksConnector,
+        DatabricksIdentity,
+        GCSConnector,
+        GCSIdentity,
+        S3Connector,
     )
-    assert isolated.names() == []
+
+    connectors = {
+        "s3": lambda: S3Connector(identity=S3Identity()),
+        "gcs": lambda: GCSConnector(identity=GCSIdentity()),
+        "bigquery": lambda: BigQueryConnector(
+            project_id="test-project", dataset_id="dataset", identity=BigQueryIdentity()
+        ),
+        "databricks": lambda: DatabricksConnector(
+            catalog="catalog",
+            schema_name="schema",
+            warehouse_id="warehouse",
+            identity=DatabricksIdentity(),
+        ),
+    }
+    connector = connectors[provider]()
+    backend = connector.source_backend
+    principal = connector.identity.principal
+    assert backend._principal(connector) == principal
+    backend._identity = principal
+    assert (
+        backend._principal(SimpleNamespace(id="remote", identity_id="remote-id"))
+        is principal
+    )

@@ -29,11 +29,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
-# Aliased: three methods below take a `SnapshotStore` parameter named
-# `store`, and one name meaning two stores inside one class is how a line
-# reaching for the identity store quietly gets the snapshot store instead.
-from kumo_core.sources.principals import IdentityRef
-from kumo_core.sources.principals import store as identity_store
+from kumo_core.sources.principals import IdentityRef, resolve
+from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
+
 from kumo_snowflake.session import (
     SnowflakeSession,
     _quoted_literal,
@@ -42,7 +40,6 @@ from kumo_snowflake.session import (
     _sessions,
     resolved,
 )
-from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
 
 _Item = TypeVar('_Item')
 _Result = TypeVar('_Result')
@@ -492,10 +489,8 @@ class StageArtifactLocation:
         root: Fully-qualified stage URI, optionally with a prefix, such as
             ``@PROD.ML.KUMO_ARTIFACTS/local-backend``. The stage must already
             exist. Its role needs database/schema usage plus stage read/write.
-        identity: A name, local identity ID, or
-            :class:`~kumoai_studio.identity.Identity` created through
-            :func:`kumoai_studio.create_identity`. Its role needs the stage
-            privileges below.
+        identity: A Principal or self-contained identity object. Its role
+            needs the stage privileges below. Names and IDs are not accepted.
         parallel: Concurrent file transfers, from 1 through 99.
 
     The local working artifact directory is derived from ``Storage.scratch``;
@@ -526,15 +521,8 @@ class StageArtifactLocation:
         borrow a connector's, since a stage location is independent of
         whatever table happened to be read last.
         """
-        name = identity_store.resolve(self.identity)
-        if name is None:
-            known = ', '.join(repr(item) for item in identity_store.names()) or 'none'
-            raise ValueError(
-                f'Snowflake stage {self.root!r} names identity '
-                f'{self.identity!r}, which does not exist in this process. '
-                f'Create it with kumoai_studio.create_identity first. '
-                f'Existing: {known}.')
-        session = _sessions.get(identity_store.get(name), None)
+        principal = resolve((self.identity,), connector=self.root)
+        session = _sessions.get(principal, None)
         _require_snowpark(session)
         return session
 

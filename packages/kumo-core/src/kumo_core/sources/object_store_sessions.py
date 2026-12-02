@@ -166,10 +166,9 @@ class ObjectStoreSessions(ABC):
 
     def _principal(self, connector: SourceConnector) -> Optional[Principal]:
         return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
+            (getattr(connector, 'identity', None), self._identity,
+             getattr(connector, 'identity_id', None)),
             connector=connector,
-            config_example=f'{self.provider}IdentityConfig(...)',
             fallback=('Leaving the identity unset is also supported, and '
                       'signs with the ambient credential chain.'),
             optional=True,

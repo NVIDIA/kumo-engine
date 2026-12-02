@@ -233,9 +233,8 @@ def _databricks_token(client: Any) -> Iterator[None]:
 
 
 def _sagemaker(target: SageMakerMLflow) -> Target:
-    from kumoapi.data_source import S3AmbientAuthentication
-
     from kumo.engine.connector import S3Connector
+    from kumoapi.data_source import S3AmbientAuthentication
 
     arn = target.tracking_server_arn
     assets = S3Connector(identity=target.identity)

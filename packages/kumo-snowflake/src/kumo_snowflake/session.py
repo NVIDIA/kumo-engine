@@ -27,11 +27,10 @@ targets are necessarily two connections.
 
 import threading
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeAlias, Union
 
 from kumo_core.sources.principals import IdentityRef, Principal, resolve
 from kumo_core.sources.sql import resolve_snowflake_identifier
-from kumo_snowflake.keys import load_private_key, private_key_bytes
 from kumoapi.data_source import (
     SnowflakeAuthenticationKind,
     SnowflakeConnectorResourceConfig,
@@ -43,8 +42,10 @@ from kumoapi.plugin import SourceConnector
 from pydantic import SecretStr
 from snowflake.snowpark import Session
 
+from kumo_snowflake.keys import load_private_key, private_key_bytes
+
 #: What this module builds and hands upward.
-SnowflakeSession = Session
+SnowflakeSession: TypeAlias = Session
 
 #: Where Snowpark Container Services mounts the OAuth token, when an identity
 #: names no path of its own.
@@ -426,9 +427,9 @@ class _SnowflakeSessions:
     beside it is the whole reason this class is not written twice.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts the identity object the SDK handed back, an
-            identity ID, or the name it was created under.
+        identity: A fallback Principal or self-contained identity object for
+            connectors without their own principal. Names, IDs, and slug-only
+            metadata cannot authenticate. Omit it to use a connector's identity.
     """
 
     #: How a subclass spells "supply a default identity" in its own terms. The
@@ -453,11 +454,9 @@ class _SnowflakeSessions:
 
     def _principal(self, connector: SourceConnector) -> Principal:
         return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
+            (getattr(connector, 'identity', None), self._identity,
+             getattr(connector, 'identity_id', None)),
             connector=connector,
-            config_example='SnowflakeIdentityConfig(...), credentials=...',
-            connector_example='SnowflakeConnector(identity=identity, ...)',
             fallback=(f'A default for sources that name none is also '
                       f'accepted, as {self._default_hint}.'),
         )
