@@ -261,10 +261,14 @@ def prepare_payload(root, runtime, source, approved=None):
         if path.name not in allowed and not (
                 path.name.startswith('kumo_engine-') and path.suffix == '.whl'):
             raise ValueError('Unexpected lifecycle payload file: ' + path.name)
-    config_fields = {'wheel_file', 'wheel_sha256', 'expected_version', 'mode'}
+    package_environment = config.get('package_environment')
+    config_fields = {'wheel_file', 'wheel_sha256', 'expected_version', 'mode',
+                     'package_environment'}
     if custom is not None:
         config_fields.add('workload')
-    if set(config) != config_fields:
+    if (set(config) != config_fields
+            or package_environment not in ('native', 'isolated')
+            or package_environment != approved.get('package_environment')):
         raise ValueError('Unknown lifecycle configuration fields')
     if config['mode'] not in ('preflight', 'lifecycle', 'negative'):
         raise ValueError('Select preflight, lifecycle, or negative')
@@ -272,7 +276,7 @@ def prepare_payload(root, runtime, source, approved=None):
         raise ValueError('Workload differs from the reviewed manifest')
     if {
             key: value
-            for key, value in config.items() if key not in ('mode', 'workload')
+            for key, value in config.items() if key not in ('mode', 'workload', 'package_environment')
     } != approved['candidate']:
         raise ValueError('Candidate differs from the reviewed manifest')
     expected_files = approved['modes'][config['mode']]
@@ -329,6 +333,7 @@ def prepare_payload(root, runtime, source, approved=None):
     execute_sql = f"EXECUTE CODE BUNDLE {bundle} ENTRYPOINT = 'lifecycle.ipynb' ARGUMENTS = ({literal(stage)})"
     manifest.update(
         kind='lifecycle', mode=config['mode'], source_directory=str(source),
+        package_environment=package_environment,
         create_sql=create_sql, execute_sql=execute_sql,
         wheel_sha256=config['wheel_sha256'], payload_sha256={
             path.name: sha(path)
@@ -993,7 +998,11 @@ def execute(root, manifest, connection, timeout):
                     if not (receipt.get('wheel_sha256')
                             == manifest['wheel_sha256']):
                         raise AssertionError('Unexpected candidate wheel')
-                if not (receipt['status'] in ('passed', 'failed', 'blocked')):
+                if (manifest.get('package_environment') not in ('native', 'isolated')
+                        or receipt.get('package_environment') != manifest['package_environment']):
+                    raise AssertionError('Notebook returned another package environment')
+                if not (receipt['status']
+                        in ('passed', 'failed', 'blocked')):
                     raise AssertionError('Invalid notebook result status')
                 artifacts = receipt.get('artifacts', {})
                 logical = receipt.get('logical_files', {})
@@ -1018,10 +1027,14 @@ def execute(root, manifest, connection, timeout):
                         manifest['mode'] == 'lifecycle'
                         and 'lifecycle/summary.json' in by_path):
                     required = {
-                        'venv.log', 'install.log', 'pip-check.log',
+                        'install.log', 'pip-check.log',
                         'child-auth.stdout.json', 'child-auth.stderr.log',
                         'dependency-manifest.json', 'cached-files.json'
                     }
+                    if manifest['package_environment'] == 'native':
+                        required |= {'packages-before.json', 'pip-check-before.log'}
+                    else:
+                        required.add('venv.log')
                     if manifest['mode'] == 'preflight':
                         required |= {
                             'candidate-admission.json',
@@ -1140,7 +1153,12 @@ def execute(root, manifest, connection, timeout):
 
 def run_pipeline(root, plans, key_file, timeout):
     """Unlock once and reuse one connection; never dispatch training after failed preflight."""
+    environments = {plan.get('package_environment')
+                    for plan in plans.values()}
+    if len(environments) != 1 or not environments <= {'native', 'isolated'}:
+        raise ValueError('Preflight and lifecycle must use the same package environment')
     report = dict(status='running', started_unix=time.time(), stages={},
+                  package_environment=environments.pop(),
                   scope=('Installed-wheel notebook tests; UI excluded'))
     started = time.monotonic()
     connection = None

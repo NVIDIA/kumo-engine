@@ -22,6 +22,34 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
+def test_native_pip_policy_preserves_preexisting_conflicts_and_qualifies_allowlist(tmp_path):
+    baseline = tmp_path / 'pip-check-before.log'
+    after = tmp_path / 'pip-check.log'
+    unchanged = 'jupyterlab 4.6.3 requires jupyter-lsp, which is not installed.'
+    worsened_before = 'torchvision 0.21.0 has requirement torch==2.6.0, but you have torch 2.7.0.'
+    worsened_after = worsened_before.replace('torch 2.7.0.', 'torch 2.15.0.')
+    accepted = 'virtualenv 20.29.3 has requirement filelock<4,>=3.24.2, but you have filelock 4.2.1.'
+    baseline.write_text(unchanged + '\n' + worsened_before + '\n')
+    after.write_text('\n'.join([unchanged, worsened_after, accepted]) + '\n')
+    assert runner.pip_conflicts(
+        after, baseline=baseline, platform='databricks') == [worsened_after]
+    assert runner.pip_conflicts(
+        after, baseline=baseline, platform='snowflake') == [worsened_after, accepted]
+    assert runner.pip_conflicts(after) == [unchanged, worsened_after, accepted]
+
+
+@pytest.mark.parametrize('returncode,stdout', [(1, ''), (2, 'diagnostic')])
+def test_pip_check_errors_cannot_be_treated_as_an_empty_baseline(
+        monkeypatch, tmp_path, returncode, stdout):
+    monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(command, returncode, stdout, 'pip error'))
+    log = tmp_path / 'pip-check.log'
+    with pytest.raises(runner.PrerequisiteError, match='could not inspect'):
+        runner.capture_pip_check(sys.executable, '-I', log)
+    assert log.read_text() == stdout
+    assert (tmp_path / 'pip-check.stderr.log').read_text() == 'pip error'
+
+
 def output():
     p = np.linspace(0.1, 0.9, runner.POPULATION)
     return SimpleNamespace(
@@ -117,7 +145,9 @@ def test_phase_timeout_is_bounded(tmp_path):
 def test_worker_access_blocker_stays_blocked(tmp_path, monkeypatch):
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def blocked(command, cwd, log, timeout):
         runner.write(cwd / 'fit.json', {
@@ -229,7 +259,9 @@ def test_installed_components_must_be_supplied_by_exact_wheel(
 def test_cleanup_failure_is_failed_not_blocked(tmp_path, monkeypatch):
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def completed(command, cwd, log, timeout):
         (cwd / 'scratch-fit').mkdir()
@@ -255,10 +287,13 @@ def test_platform_permission_prerequisite_runs_before_any_fit(
         tmp_path, monkeypatch, ready):
     root = tmp_path / 'attempt'
     profile = SimpleNamespace(config=dict(
-        environment='managed', execution_context='snowflake_notebook'))
+        platform='snowflake', environment='managed',
+        execution_context='snowflake_notebook'))
     monkeypatch.setattr(runner, 'platform_backend', lambda _: profile)
     monkeypatch.setattr(runner, 'check_install', lambda *args, **kwargs: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
     phases = []
 
     def blocked(command, cwd, log, timeout):
@@ -352,7 +387,9 @@ def test_final_scratch_failure_overrides_all_passed_phase_receipts(
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'platform_backend', lambda _: None)
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def completed(command, cwd, log, timeout):
         phase = command[command.index('--phase') + 1]
@@ -399,7 +436,9 @@ def test_customer_workload_owns_phases_and_does_not_use_kumo_helpers(
     path = customer_module(tmp_path)
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
     phases = []
 
     def completed(command, cwd, log, timeout):
@@ -445,10 +484,13 @@ def test_custom_platform_workload_preserves_permission_gate(
         tmp_path, monkeypatch, ready):
     path = customer_module(tmp_path)
     profile = SimpleNamespace(
-        config=dict(environment='managed', execution_context='sagemaker'))
+        config=dict(platform='sagemaker', environment='managed',
+                    execution_context='sagemaker'))
     monkeypatch.setattr(runner, 'platform_backend', lambda _: profile)
     monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
     phases = []
 
     def completed(command, cwd, log, timeout):
@@ -535,7 +577,9 @@ def test_customer_run_fails_if_workload_changes_between_phases(tmp_path, monkeyp
     root = tmp_path / 'attempt'
     original = runner.digest(path)
     monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **kw: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def completed(command, cwd, log, timeout):
         name = command[command.index('--phase') + 1]
