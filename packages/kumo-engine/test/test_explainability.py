@@ -816,8 +816,8 @@ def test_cutoff_card_counts_scores_above_the_cutoff(tmp_path):
     (0.20, 0.20, [2, 1, 1, 1]),
     (0.203, 0.203, [1, 1, 2, 1]),
 ])
-def test_cutoff_card_defaults_to_scoring_threshold(tmp_path, threshold,
-                                                  expected, counts):
+def test_cutoff_card_defaults_to_scoring_threshold(
+        tmp_path, threshold, expected, counts):
     result = _binary(tmp_path, [0.9, 0.3, 0.203, 0.2, 0.1],
                      [True, False, True, True, False])
     result.scoring_defaults = ScoringDefaults(
