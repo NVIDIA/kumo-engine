@@ -193,7 +193,7 @@ class SnowflakeSinkBackend(FileStoreRouting, _SnowflakeTables):
         from kumo_snowflake.stage_fs import stage_filesystem
         session = self._connection.get(connector)
         _require_snowpark(session)
-        return stage_filesystem(session, path)
+        return stage_filesystem(session, path, owner=self._connection)
 
     def __repr__(self) -> str:
         return f'SnowflakeSinkBackend(connection={self._connection!r})'

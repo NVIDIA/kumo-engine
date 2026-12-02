@@ -1,11 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Self-contained connection principals with no process-global identity registry."""
+"""Provider connection configuration and credentials."""
 
 from dataclasses import dataclass
 
-from kumoapi.data_source import IdentityConfig, IdentityCredentials, IdentityType
+from kumoapi.data_source import (
+    ADLSAmbientIdentityConfig,
+    IdentityConfig,
+    IdentityCredentials,
+    IdentityType,
+)
 
 __all__ = ["Principal"]
 
@@ -21,7 +26,7 @@ class Principal:
     """
 
     name: str
-    config: IdentityConfig
+    config: IdentityConfig | ADLSAmbientIdentityConfig
     credentials: IdentityCredentials | None
 
     @property

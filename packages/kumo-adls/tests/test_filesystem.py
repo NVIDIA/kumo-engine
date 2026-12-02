@@ -21,6 +21,7 @@ from kumo_core.sources.errors import (
     TransientSourceError,
 )
 from pyarrow.fs import FileType, FSSpecHandler, PyFileSystem
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 AUTHORITY = 'curated@companylake.dfs.core.windows.net'
 
@@ -128,7 +129,7 @@ def test_directory_metadata_is_case_insensitive(service, connector, monkeypatch,
     arrow = PyFileSystem(FSSpecHandler(filesystem))
     directory = AUTHORITY + '/orders'
     assert arrow.get_file_info(directory).type == FileType.Directory
-    assert ADLSSourceBackend().list_tables(
+    assert ADLSSourceBackend(AMBIENT_PRINCIPAL).list_tables(
         connector()).table_names == ['events']
     with pytest.raises(ValueError, match='versioned file'):
         filesystem.object_identity(directory)

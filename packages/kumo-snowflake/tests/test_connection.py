@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Connector-owned Snowpark sessions isolate accounts and worker state."""
 
+import gc
+import logging
 import pickle
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -175,3 +178,110 @@ def test_table_locations_without_credentials_remain_available(
     source = SnowflakeSourceBackend(session.SnowflakeConnection(None))
 
     assert source.table_location(connector, "events") == '"DB"."SCHEMA"."events"'
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_failed_stale_session_cleanup_still_reconnects(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+    connect: Mock,
+    caplog: pytest.LogCaptureFixture,
+    fresh: bool,
+) -> None:
+    """Cleanup errors do not prevent replacing an unusable or forced-fresh session."""
+    owner = session.SnowflakeConnection(principals[0])
+    stale = owner.get(connector)
+    stale.connection.is_closed = lambda: not fresh
+    stale.close.side_effect = RuntimeError("sensitive credential detail")
+    caplog.set_level(logging.ERROR, logger=session.__name__)
+
+    replacement = owner.get(connector, fresh=fresh)
+
+    assert replacement is not stale
+    assert owner.get(connector) is replacement
+    stale.close.assert_called_once_with()
+    assert connect.call_count == 2
+    assert "reconnecting" in caplog.text
+    assert "sensitive credential detail" not in caplog.text
+
+
+def test_reconnection_failure_is_not_hidden_by_cleanup_handling(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+    connect: Mock,
+) -> None:
+    """Connection creation errors still propagate after stale-session cleanup fails."""
+    owner = session.SnowflakeConnection(principals[0])
+    stale = owner.get(connector)
+    stale.connection.is_closed = lambda: True
+    stale.close.side_effect = RuntimeError("old session cleanup failed")
+    connect.side_effect = RuntimeError("replacement connection failed")
+
+    with pytest.raises(RuntimeError, match="replacement connection failed"):
+        owner.get(connector)
+
+
+def test_discarded_owner_closes_its_sessions(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+    connect: Mock,
+) -> None:
+    """Snowpark's session registry does not keep an otherwise unused owner alive."""
+    owner = session.SnowflakeConnection(principals[0])
+    live = owner.get(connector)
+    owner_ref = weakref.ref(owner)
+
+    del owner
+    gc.collect()
+
+    assert owner_ref() is None
+    live.close.assert_called_once_with()
+    assert connect.call_count == 1
+
+
+def test_stage_filesystem_retains_its_connection_owner(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+    connect: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A borrowed filesystem keeps its owner alive after the connector is discarded."""
+    monkeypatch.setattr("kumo_snowflake.sink._require_snowpark", lambda _: None)
+    monkeypatch.setattr("kumo_snowflake.artifacts._require_snowpark", lambda _: None)
+    owner = session.SnowflakeConnection(principals[0])
+    live = owner.get(connector)
+    backend = SnowflakeSinkBackend(owner)
+    filesystem, _ = backend.filesystem(connector, "@DB.SCHEMA.STAGE/root")
+    owner_ref = weakref.ref(owner)
+
+    del owner, backend
+    gc.collect()
+    assert owner_ref() is not None
+    live.close.assert_not_called()
+
+    del filesystem
+    gc.collect()
+    assert owner_ref() is None
+    live.close.assert_called_once_with()
+    assert connect.call_count == 1
+
+
+def test_destructor_logs_cleanup_failure_without_secret_contents(
+    principals: tuple[Principal, Principal],
+    connector: SourceConnector,
+    connect: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Finalization reports failure without leaking credentials or raising."""
+    owner = session.SnowflakeConnection(principals[0])
+    live = owner.get(connector)
+    live.close.side_effect = RuntimeError("sensitive credential detail")
+    caplog.set_level(logging.ERROR, logger=session.__name__)
+
+    del owner
+    gc.collect()
+
+    live.close.assert_called_once_with()
+    assert connect.call_count == 1
+    assert "Snowflake connection cleanup failed (RuntimeError)" in caplog.text
+    assert "sensitive credential detail" not in caplog.text

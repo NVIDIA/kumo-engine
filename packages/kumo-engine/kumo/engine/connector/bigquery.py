@@ -28,8 +28,8 @@ class BigQueryConnector(Connector):
     Args:
         project_id: Google Cloud project containing the dataset.
         dataset_id: BigQuery dataset ID.
-        identity: A `BigQueryIdentity`, passed directly. `None` defers to
-            `kumo_bigquery`'s own ambient-credential resolution.
+        identity: A `BigQueryIdentity`, passed directly. None selects
+            `BigQueryIdentity()` for ambient Google credentials.
         location: BigQuery dataset location, e.g. `"US"` or
             `"europe-west1"`.
         billing_project_id: Optional Google Cloud project to bill for
@@ -55,7 +55,8 @@ class BigQueryConnector(Connector):
     ) -> None:
         if require_staged and not staging_uri:
             raise ValueError("require_staged needs a staging_uri")
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else BigQueryIdentity())
         self._config = BigQueryConnectorResourceConfig(
             project_id=project_id,
             dataset_id=dataset_id,

@@ -65,7 +65,8 @@ class GCSConnector(Connector):
         identity: Optional[GCSIdentity] = None,
         requester_pays_project: Optional[str] = None,
     ) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else GCSIdentity())
         target: GCSConnectorTarget
         if root_dir is None:
             target = GCSAnyURIConnectorTarget()

@@ -12,6 +12,7 @@ from typing import Optional
 
 from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
+    ADLSAmbientIdentityConfig,
     ADLSIdentityConfig,
     AzureCloud,
     BigQueryIdentityConfig,
@@ -52,7 +53,7 @@ class Identity:
 
     def __init__(
         self,
-        config: IdentityConfig,
+        config: IdentityConfig | ADLSAmbientIdentityConfig,
         credentials: Optional[IdentityCredentials] = None,
     ) -> None:
         validate_identity_credentials_match(config, credentials)
@@ -271,15 +272,28 @@ class DatabricksIdentity(Identity):
 
 
 class ADLSIdentity(Identity):
-    """An Azure application authenticated through a projected workload token.
+    """Azure authentication through ambient credentials or a workload token.
 
-    ``AZURE_FEDERATED_TOKEN_FILE`` supplies the assertion. No secrets are
-    stored. Omit the connector identity to use Azure's ambient credentials.
-    Identity probing validates token acquisition, not storage permissions.
+    Args:
+        tenant_id: Workload tenant, supplied together with client_id. Omit both
+            to select the ambient Azure credential chain.
+        client_id: Workload application, supplied together with tenant_id.
+        cloud: Optional cloud constraint for ambient authentication. Workload
+            identities default to public Azure. Ambient storage connections
+            infer the cloud from their target endpoint when this is omitted.
+
+    Raises:
+        ValueError: Only one workload identifier is supplied, or fields are invalid.
     """
 
-    def __init__(self, *, tenant_id: str, client_id: str,
-                 cloud: AzureCloud = AzureCloud.PUBLIC) -> None:
-        super().__init__(
-            ADLSIdentityConfig(tenant_id=tenant_id, client_id=client_id,
-                               cloud=cloud))
+    def __init__(self, *, tenant_id: str | None = None,
+                 client_id: str | None = None,
+                 cloud: AzureCloud | None = None) -> None:
+        if tenant_id is None and client_id is None:
+            super().__init__(ADLSAmbientIdentityConfig(cloud=cloud))
+            return
+        if tenant_id is None or client_id is None:
+            raise ValueError("tenant_id and client_id must be supplied together.")
+        super().__init__(ADLSIdentityConfig(
+            tenant_id=tenant_id, client_id=client_id,
+            cloud=AzureCloud.PUBLIC if cloud is None else cloud))

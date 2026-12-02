@@ -35,7 +35,8 @@ class ADLSConnector(Connector):
     """
     def __init__(self, *, root_dir: Optional[str] = None,
                  identity: Optional[ADLSIdentity] = None) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else ADLSIdentity())
         if root_dir is None:
             target = ADLSAnyURIConnectorTarget()
         else:

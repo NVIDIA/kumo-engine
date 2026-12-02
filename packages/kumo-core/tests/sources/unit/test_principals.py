@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Principals carry explicit authentication without registry lookup or fallback."""
+"""Explicit principals carry provider configuration and credential material."""
 
 import pickle
 from types import SimpleNamespace
@@ -54,44 +54,24 @@ def test_ambient_principal_needs_no_stored_credentials() -> None:
     assert principal.credentials is None
 
 
-@pytest.mark.parametrize("connector_identity", [None, "legacy", "other-principal"])
-def test_object_store_uses_only_backend_principal(
-    principal: Principal,
-    connector_identity: object,
-) -> None:
-    """Connector identity metadata cannot override the backend's credentials."""
-    other = Principal("other", principal.config, principal.credentials)
-    connector = SimpleNamespace(
-        id="source",
-        identity=other
-        if connector_identity == "other-principal"
-        else connector_identity,
+def test_object_store_accepts_explicit_ambient_principal() -> None:
+    """An ambient configuration is still an explicit authentication choice."""
+    principal = Principal(
+        "ambient", S3IdentityConfig(authentication=S3AmbientAuthentication()), None
     )
-    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=principal))
+    backend = cast(ObjectStoreSessions, SimpleNamespace(namespace="s3"))
 
-    assert ObjectStoreSessions._principal(backend, connector) is principal
+    ObjectStoreSessions.__init__(backend, principal)
 
-
-def test_object_store_without_principal_uses_ambient_authentication(
-    principal: Principal,
-) -> None:
-    """A principal on a connector cannot replace an unset backend principal."""
-    connector = SimpleNamespace(id="source", identity=principal)
-    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=None))
-
-    assert ObjectStoreSessions._principal(backend, connector) is None
+    assert backend._identity is principal
 
 
 @pytest.mark.parametrize(
-    "identity", ["name", "identity-id", "", SimpleNamespace(slug="slug")]
+    "identity", [None, "name", "identity-id", "", SimpleNamespace(slug="slug")]
 )
-def test_invalid_backend_identity_is_rejected(
-    principal: Principal,
-    identity: object,
-) -> None:
-    """Invalid backend credentials fail even when a connector has a principal."""
-    connector = SimpleNamespace(id="source", identity=principal)
-    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=identity))
+def test_missing_or_invalid_backend_identity_is_rejected(identity: object) -> None:
+    """Missing principals fail before credential discovery or connector lookup."""
+    backend = cast(ObjectStoreSessions, SimpleNamespace(namespace="s3"))
 
-    with pytest.raises(ValueError, match="lookup is no longer supported"):
-        ObjectStoreSessions._principal(backend, connector)
+    with pytest.raises(TypeError, match="explicit Principal"):
+        ObjectStoreSessions.__init__(backend, cast(Principal, identity))

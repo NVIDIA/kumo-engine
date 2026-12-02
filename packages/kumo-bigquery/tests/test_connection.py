@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Connector-owned Google clients isolate authentication and worker state."""
 
+import gc
+import logging
 import pickle
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -210,3 +213,43 @@ def test_backend_table_locations_use_the_data_project(
 
     assert source.table_location(connector, "events") == "sample-project.dataset.events"
     assert sink.table_location(connector, "events") == "sample-project.dataset.events"
+
+
+def test_discarded_owner_closes_its_transport(
+    principals: tuple[Principal, Principal],
+    monkeypatch: pytest.MonkeyPatch,
+    read_builder: Mock,
+) -> None:
+    """Dropping the owner releases clients even if callers never close explicitly."""
+    monkeypatch.setattr(session, "_credentials_for", lambda _: Mock(token="token"))
+    owner = session.BigQueryConnection(principals[0])
+    read = owner.read_client()
+    owner_ref = weakref.ref(owner)
+
+    del owner
+    gc.collect()
+
+    assert owner_ref() is None
+    read.transport.close.assert_called_once_with()
+    assert read_builder.call_count == 1
+
+
+def test_destructor_logs_cleanup_failure_without_secret_contents(
+    principals: tuple[Principal, Principal],
+    monkeypatch: pytest.MonkeyPatch,
+    read_builder: Mock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Best-effort finalization logs only the error type and does not raise."""
+    monkeypatch.setattr(session, "_credentials_for", lambda _: Mock(token="token"))
+    owner = session.BigQueryConnection(principals[0])
+    read = owner.read_client()
+    read.transport.close.side_effect = RuntimeError("sensitive credential detail")
+    caplog.set_level(logging.ERROR, logger=session.__name__)
+
+    del owner
+    gc.collect()
+
+    read.transport.close.assert_called_once_with()
+    assert "BigQuery connection cleanup failed (RuntimeError)" in caplog.text
+    assert "sensitive credential detail" not in caplog.text

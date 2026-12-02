@@ -101,16 +101,19 @@ Provider authentication uses `kumo_core.sources.principals.Principal` values.
 Engine connectors normalize convenience identities such as `S3Identity` before
 constructing their backends. Configuration and explicit credentials travel with
 that value; ambient credentials and token-file contents are resolved on the
-receiving worker. Identity names, IDs, and slug-only metadata no longer resolve
-through a process-global registry.
+receiving worker. Backends authenticate from explicit principals,
+not from names, IDs, or slug-only metadata.
 
 Snowflake and BigQuery backends require a `SnowflakeConnection` or
 `BigQueryConnection`, constructed by their engine connector and shared between its
 backends. Direct provider callers must explicitly construct that owner from a
 principal, for example `SnowflakeSourceBackend(SnowflakeConnection(principal))`.
-These backends no longer accept an `identity` argument or create their own owner.
+These backends use the supplied connection owner for every operation.
 
-Other provider backends accept `identity=principal`. For example:
+Object-store connectors default to explicit ambient identities: `S3Identity()`,
+`GCSIdentity()`, and `ADLSIdentity()`. Their backends require `identity=principal`,
+including for ambient authentication; connector metadata does not select credentials.
+For example:
 
 ```python
 from kumo_core.sources.principals import Principal
@@ -125,19 +128,28 @@ principal = Principal(
 backend = S3SourceBackend(identity=principal)
 ```
 
-A name or ID supplied without a principal raises a migration error. Leaving the
-identity unset still selects ambient authentication for backends that support it.
-The service SDK's remote identity-management API is separate from this local
-connection interface.
+ADLS ambient principals use `ADLSAmbientIdentityConfig`, which selects Azure's
+runtime credential chain and derives the cloud from the storage endpoint unless
+explicitly constrained. `ADLSIdentity(tenant_id=..., client_id=...)` selects a
+workload identity. Hosted ADLS identity configuration requires tenant, client, and
+cloud bindings; the service SDK's identity-management API is separate.
+
+Missing principals and name/ID-only inputs are rejected before credential discovery.
 
 Snowflake and BigQuery engine connectors each own their lazy authenticated
 connections and share them between their source and sink backends. Separate
 connectors never share sessions or clients, even with identical principal names.
-Call `connector.close()` to release those resources; later operations reconnect.
+Connection owners release resources in `__del__` as best-effort garbage-collection
+cleanup. Call `connector.close()` or `connection.close()` for prompt release;
+later operations reconnect. Call `close()` from a `finally` block when cleanup
+must run at a known lifetime boundary. Retain the connector or owner while using
+borrowed SDK clients or raw Snowpark sessions. Stage filesystems retain their
+connection owner for as long as the filesystem is referenced.
 Serialization retains authentication configuration and explicit credentials, but
 not live connections or locks, so receiving workers open their own connections.
-The provider-level global `close(name)` APIs are removed.
+ADLS separately maintains its provider-owned process cache and exposes
+`kumo_adls.session.close()` for cleanup.
 
 Snowflake stage access uses the connector's sink filesystem, including snapshot
-export/restore and MLOps artifacts. The unused `StageArtifactLocation` adapter is
-removed; its shared stage-filesystem helpers remain.
+export/restore and MLOps artifacts. Shared stage-filesystem helpers implement
+the file operations.

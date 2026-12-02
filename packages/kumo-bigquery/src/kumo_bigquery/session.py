@@ -14,11 +14,13 @@ at all did not already cost.
 
 from __future__ import annotations
 
+import logging
 import threading
 from contextlib import ExitStack
 from typing import Any, List
 
 import google.auth.transport.requests
+from google.api_core.exceptions import GoogleAPIError
 from google.auth.credentials import Credentials
 from google.cloud import bigquery, bigquery_storage, storage
 from kumo_bigquery.auth import google_credentials
@@ -139,13 +141,26 @@ class BigQueryConnection:
     Pickling retains only the principal; clients and locks are worker-local.
     """
 
+    _logger = logging.getLogger(__name__)
+    _CLOSE_ERRORS = (GoogleAPIError, OSError, RuntimeError, AttributeError)
+
     def __init__(self, identity: Principal | None) -> None:
         self._identity = identity
-        self._lock = threading.RLock()
         self._query: dict[tuple[str, str], Any] = {}
         self._read: Any = None
         self._write: Any = None
         self._storage: dict[str, Any] = {}
+        self._lock = threading.RLock()
+
+    def __del__(self) -> None:
+        """Release owned resources during normal garbage collection, best effort."""
+        if not hasattr(self, "_lock"):
+            return
+        try:
+            self.close()
+        except self._CLOSE_ERRORS as error:
+            self._logger.error("BigQuery connection cleanup failed (%s).",
+                               type(error).__name__)
 
     @property
     def identity(self) -> Principal | None:

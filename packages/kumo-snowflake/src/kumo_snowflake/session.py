@@ -23,6 +23,7 @@ and sink backends. Independent connectors never share authenticated sessions.
 
 from __future__ import annotations
 
+import logging
 import threading
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeAlias, Union
@@ -39,7 +40,9 @@ from kumoapi.data_source import (
 )
 from kumoapi.plugin import SourceConnector
 from pydantic import SecretStr
+from snowflake.connector.errors import Error as SnowflakeConnectorError
 from snowflake.snowpark import Session
+from snowflake.snowpark.exceptions import SnowparkClientException
 
 #: What this module builds and hands upward.
 SnowflakeSession: TypeAlias = Session
@@ -285,10 +288,24 @@ class SnowflakeConnection:
     retains only the principal; receiving workers open their own sessions.
     """
 
+    _logger = logging.getLogger(__name__)
+    _CLOSE_ERRORS = (SnowparkClientException, SnowflakeConnectorError,
+                     OSError, RuntimeError, AttributeError)
+
     def __init__(self, identity: Principal | None) -> None:
         self._identity = identity
-        self._lock = threading.RLock()
         self._sessions: dict[_TargetKey, Session] = {}
+        self._lock = threading.RLock()
+
+    def __del__(self) -> None:
+        """Release owned resources during normal garbage collection, best effort."""
+        if not hasattr(self, "_lock"):
+            return
+        try:
+            self.close()
+        except self._CLOSE_ERRORS as error:
+            self._logger.error("Snowflake connection cleanup failed (%s).",
+                               type(error).__name__)
 
     @property
     def identity(self) -> Principal | None:
@@ -326,7 +343,12 @@ class SnowflakeConnection:
                 return session
             if session is not None:
                 del self._sessions[key]
-                session.close()
+                try:
+                    session.close()
+                except self._CLOSE_ERRORS as error:
+                    self._logger.error(
+                        "Could not close stale Snowflake session (%s); reconnecting.",
+                        type(error).__name__)
             session = _connect(self.identity, connector)
             self._sessions[key] = session
             return session

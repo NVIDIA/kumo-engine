@@ -95,7 +95,7 @@ class ADLSSessions(ObjectStoreSessions):
         del region
         _, host = bucket.split('@', 1)
         account, suffix = host.split('.', 1)
-        client = session_for(self._principal(connector), account, suffix)
+        client = session_for(self._identity, account, suffix)
         return source_access(client, account, suffix)
 
     def _over(self, connector, bucket, root, region):
@@ -140,7 +140,7 @@ class ADLSSourceBackend(ADLSSessions, ObjectStoreSourceBackend):
     uri_source = ADLSURISource
     source_table = ADLSSourceTable
 
-    def __init__(self, identity: Optional[Principal] = None,
+    def __init__(self, identity: Principal,
                  storage_namespace: Optional[str] = None,
                  mode: Optional[ReadMode] = None):
         super().__init__(identity, storage_namespace)

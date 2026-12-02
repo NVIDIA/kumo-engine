@@ -72,7 +72,8 @@ class S3Connector(Connector):
         identity: Optional[S3Identity] = None,
         region: Optional[str] = None,
     ) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else S3Identity())
         if root_dir is None:
             if region is not None:
                 raise ValueError(

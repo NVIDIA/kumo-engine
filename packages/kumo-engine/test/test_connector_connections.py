@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Engine connectors own and share provider connections without global caches."""
+"""Engine source and sink backends share connector-owned provider connections."""
 
 import pickle
 from unittest.mock import Mock

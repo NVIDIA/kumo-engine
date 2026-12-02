@@ -46,8 +46,9 @@ class SnowflakeConnector(Connector):
         warehouse: Snowflake virtual warehouse used for queries.
         database: Snowflake database containing the target schema.
         schema_name: Schema within `database`.
-        identity: A `SnowflakeIdentity`, passed directly. `None` defers to
-            `kumo_snowflake`'s own ambient-session resolution.
+        identity: A `SnowflakeIdentity` is required to connect. Use
+            `from_spcs_env()` or `from_connection_toml()` to construct a
+            connector with an identity from the execution environment.
         role: Optional Snowflake role to activate for this target.
     """
     def __init__(
@@ -113,7 +114,7 @@ class SnowflakeConnector(Connector):
         return SnowflakeSinkBackend(connection=self._connection)
 
     def session(self) -> Any:
-        r"""The Snowpark session this connector reads through."""
+        """Return the borrowed Snowpark session; retain this connector while using it."""
         return self._connection.get(self)
 
     def source_table_for(self, table_name: str) -> SnowflakeSourceTable:

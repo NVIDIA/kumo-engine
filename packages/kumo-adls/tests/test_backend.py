@@ -11,12 +11,13 @@ from kumo_adls.sink import ADLSSinkBackend
 from kumo_core.sources.errors import UnsupportedReadModeError
 from kumo_core.sources.types import ReadMode
 from kumoapi.source_table import ADLSRelativeSource, ADLSURISource
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 URI = 'abfss://curated@companylake.dfs.core.windows.net/orders/'
 
 
 def test_discovery_schema_sample_and_ingestion(service, connector, tmp_path):
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector()
     assert source.list_tables(target).table_names == ['events']
     config = source.get_table_config(target, 'events').source_table
@@ -39,7 +40,7 @@ def test_discovery_schema_sample_and_ingestion(service, connector, tmp_path):
 
 
 def test_rootless_exact_source_and_source_only_contract(service, connector):
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector(any_uri=True)
     uri = URI + 'events.parquet'
     config = source.get_table_config(target, uri).source_table
@@ -48,12 +49,14 @@ def test_rootless_exact_source_and_source_only_contract(service, connector):
     with pytest.raises(NotImplementedError, match='cannot list'):
         source.list_tables(target)
     with pytest.raises(NotImplementedError, match='source-only'):
-        ADLSSinkBackend().write_table(target, uri, pd.DataFrame({'id': [1]}))
+        ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+            target, uri, pd.DataFrame({"id": [1]})
+        )
 
 
 def test_versions_separate_accounts_clouds_and_same_second_rewrites(
         service, connector):
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     first = source.get_data_version(connector(), 'events')
     assert first != source.get_data_version(connector(account='otherlake'),
                                             'events')
@@ -71,10 +74,11 @@ def test_versions_separate_accounts_clouds_and_same_second_rewrites(
 ])
 def test_read_and_write_fences_before_storage_access(service, connector, path):
     with pytest.raises(ValueError):
-        ADLSSourceBackend().get_columns(connector(), path)
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_columns(connector(), path)
     with pytest.raises(ValueError):
-        ADLSSinkBackend().write_table(connector(), path,
-                                      pd.DataFrame({'id': [1]}))
+        ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+            connector(), path, pd.DataFrame({"id": [1]})
+        )
     assert not service.created
 
 
@@ -82,24 +86,28 @@ def test_read_and_write_fences_before_storage_access(service, connector, path):
                          ['scores.parquet', 'scores.csv', 'scores/'])
 def test_output_roundtrip(service, connector, filename):
     target = connector()
-    uri = ADLSSinkBackend().write_table(target, filename,
-                                        pd.DataFrame({'id': [3, 4]}))
+    uri = ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+        target, filename, pd.DataFrame({"id": [3, 4]})
+    )
     assert uri.startswith(URI + filename.rstrip('/'))
-    sample = ADLSSourceBackend().get_sample(target, filename, 2).sample_rows
+    sample = (
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_sample(target, filename, 2).sample_rows
+    )
     assert '3' in sample and '4' in sample
 
 
 def test_encoded_uri_paths_and_decoded_relative_paths(service, connector):
     service.files['curated/orders/space name.parquet'] = service.files[
         'curated/orders/events.parquet']
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     assert source.get_download_urls(
         connector(), 'space name.parquet') == [URI + 'space%20name.parquet']
     assert source.get_columns(connector(), URI + 'space%20name.parquet').cols
     assert source.get_columns(connector(any_uri=True),
                               URI + 'space%20name.parquet').cols
-    uri = ADLSSinkBackend().write_table(connector(), 'new name.parquet',
-                                        pd.DataFrame({'id': [1]}))
+    uri = ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+        connector(), "new name.parquet", pd.DataFrame({"id": [1]})
+    )
     assert uri == URI + 'new%20name.parquet'
 
 
@@ -107,7 +115,7 @@ def test_model_bundle_roundtrip(service, connector, tmp_path):
     bundle = tmp_path / 'bundle'
     bundle.mkdir()
     (bundle / 'model.bin').write_bytes(b'model-bytes')
-    sink = ADLSSinkBackend()
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     published = sink.publish_model(connector(), str(bundle),
                                    path='model bundle')
     assert published.uri == URI + 'model%20bundle'
@@ -119,9 +127,11 @@ def test_model_bundle_roundtrip(service, connector, tmp_path):
 
 def test_rejects_sql_and_staged_reads(service, connector, tmp_path):
     with pytest.raises(UnsupportedReadModeError):
-        ADLSSourceBackend().get_columns(connector(), 'events', sql='SELECT 1')
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_columns(
+            connector(), "events", sql="SELECT 1"
+        )
     with pytest.raises(UnsupportedReadModeError):
-        ADLSSourceBackend(mode=ReadMode.STAGED).prepare_ingest(
+        ADLSSourceBackend(AMBIENT_PRINCIPAL, mode=ReadMode.STAGED).prepare_ingest(
             connector(), 'events', str(tmp_path / 'ingest'))
 
 
@@ -131,7 +141,7 @@ def test_requested_version_is_stamped_without_refresh(service, connector,
 
     from kumo_adls.backend import ADLSSourceReader
 
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector()
     version = source.get_data_version(target, 'events')
     original = service.files['curated/orders/events.parquet']
@@ -171,8 +181,9 @@ def test_mutation_during_read_discards_staging(service, connector, tmp_path,
 
     monkeypatch.setattr(ADLSFileSystem, 'fetch', fetch_then_mutate)
     with pytest.raises(TransientSourceError, match='changed while'):
-        ADLSSourceBackend().prepare_ingest(connector(), 'events',
-                                           str(tmp_path / 'ingest'))
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).prepare_ingest(
+            connector(), "events", str(tmp_path / "ingest")
+        )
     assert not list((tmp_path / 'ingest').rglob('*.parquet'))
 
 
@@ -181,14 +192,18 @@ def test_stream_file_export_and_retry_marker(service, connector, tmp_path):
 
     source = tmp_path / 'predictions.parquet'
     pq.write_table(pa.table({'score': [0.5, 0.75]}), source)
-    sink = ADLSSinkBackend()
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     target = connector()
     first = sink.write_files(target, 'predictions/', [str(source)],
                              export_id='test-run')
     second = sink.write_files(target, 'predictions/', [str(source)],
                               export_id='test-run')
     assert first == second
-    assert ADLSSourceBackend().get_sample(target, 'predictions', 2).sample_rows
+    assert (
+        ADLSSourceBackend(AMBIENT_PRINCIPAL)
+        .get_sample(target, "predictions", 2)
+        .sample_rows
+    )
     with pytest.raises(NotImplementedError):
         sink.write_table(target, 'predictions', pd.DataFrame({'score': [1.0]}),
                          write_mode=WriteMode.APPEND)
@@ -198,7 +213,7 @@ def test_declared_ingest_dtype_preserves_physical_source_type(
         service, connector, tmp_path):
     from kumoapi.typing import Dtype
 
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector()
     assert source.source_types(target, 'events') == {
         'id': 'int64',
@@ -218,7 +233,7 @@ def test_csv_ingestion_downloads_raw_files_before_local_conversion(
 
     name = 'curated/orders/csv_events.csv'
     service.files[name] = b'id,value\n1,10.5\n2,20.5\n'
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector()
     version = source.get_data_version(target, 'csv_events.csv')
     output = source.prepare_ingest(
@@ -251,7 +266,7 @@ def test_hive_parquet_ingestion_preserves_partition_values(
         service.files[f'{directory}/part.parquet'] = buffer.getvalue(
         ).to_pybytes()
 
-    output = ADLSSourceBackend().prepare_ingest(
+    output = ADLSSourceBackend(AMBIENT_PRINCIPAL).prepare_ingest(
         connector(), 'partitioned', str(tmp_path / 'ingest'), dtypes={
             'id': Dtype.int64,
             'region': Dtype.string
@@ -284,8 +299,9 @@ def test_rootless_invalid_authority_fails_before_source_access(
     access = Mock(side_effect=AssertionError('must not access storage'))
     monkeypatch.setattr('kumo_adls.backend.source_access', access)
     with pytest.raises(ValueError):
-        ADLSSourceBackend().get_columns(connector(any_uri=True),
-                                        f'abfss://{authority}/events.parquet')
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_columns(
+            connector(any_uri=True), f"abfss://{authority}/events.parquet"
+        )
     access.assert_not_called()
 
 
@@ -299,8 +315,9 @@ def test_full_uri_sibling_and_filesystem_escape_is_rejected(
     access = Mock(side_effect=AssertionError('must not access storage'))
     monkeypatch.setattr('kumo_adls.backend.source_access', access)
     with pytest.raises(ValueError, match='source is outside'):
-        ADLSSourceBackend().get_columns(connector(), path)
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_columns(connector(), path)
     with pytest.raises(ValueError, match='destination is outside'):
-        ADLSSinkBackend().write_table(connector(), path,
-                                      pd.DataFrame({'id': [1]}))
+        ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+            connector(), path, pd.DataFrame({"id": [1]})
+        )
     access.assert_not_called()

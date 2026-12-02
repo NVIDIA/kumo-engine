@@ -50,9 +50,8 @@ class Connector(ABC):
     Args:
         identity: Credentials to authenticate as -- an `Identity` object
             (e.g. `SnowflakeIdentity`, `S3Identity`), passed directly rather
-            than by name/id. `None` defers to whatever the underlying plugin
-            package treats as its ambient default (e.g. the local AWS/GCP
-            credential chain for S3/GCS).
+            than by name/id. Concrete connectors select an ambient identity by default where
+            supported; Snowflake requires a configured identity to connect.
     """
     def __init__(self, identity: Optional[Identity] = None) -> None:
         self.identity = identity
