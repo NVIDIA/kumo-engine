@@ -120,7 +120,7 @@ Steps:
 ### Raw-weight index
 
 Ingest writes `weighted.bin` for relations with a configured weight and at least
-8,192 retained entries in a source row. Rows whose positive weights cannot share
+2,048 retained entries in a source row. Rows whose positive weights cannot share
 a lossless `u64` mass scale, or whose temporary table exceeds the available
 ingest memory budget, use packed-edge sampling. An all-zero row needs only a
 directory entry. Each indexed entry in a positive-mass row occupies

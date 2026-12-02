@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const WEIGHTED_FILENAME: &str = "weighted.bin";
-pub(crate) const MIN_DEGREE: usize = 8192;
+pub(crate) const MIN_DEGREE: usize = 2048;
 const MAGIC: &[u8; 8] = b"DGWGHT01";
 // offsets.bin ends with this magic + a SHA-256 of the indexed input rows and their layout.
 pub(crate) const TAG: usize = 40;
