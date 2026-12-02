@@ -9,6 +9,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from google.cloud.bigquery_storage_v1.services.big_query_read.transports.base import (
+    BigQueryReadTransport,
+)
+from google.cloud.bigquery_storage_v1.services.big_query_write.transports.base import (
+    BigQueryWriteTransport,
+)
 from kumo_bigquery import session
 from kumo_bigquery.backend import BigQuerySourceBackend
 from kumo_bigquery.sink import BigQuerySinkBackend
@@ -43,6 +49,19 @@ def principals() -> tuple[Principal, Principal]:
         )
 
     return principal(1), principal(2)
+
+
+@pytest.fixture
+def read_builder(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Build strict Storage Read client mocks with transport-owned cleanup."""
+    build = Mock(
+        side_effect=lambda _: Mock(
+            spec_set=session.bigquery_storage.BigQueryReadClient,
+            transport=Mock(spec_set=BigQueryReadTransport),
+        )
+    )
+    monkeypatch.setattr(session, "_read_client", build)
+    return build
 
 
 @pytest.mark.parametrize("kind", ["query", "read", "write", "storage"])
@@ -85,11 +104,10 @@ def test_clients_are_reused_only_within_their_owner(
 def test_source_and_sink_share_owner_without_serializing_live_clients(
     monkeypatch: pytest.MonkeyPatch,
     principals: tuple[Principal, Principal],
+    read_builder: Mock,
 ) -> None:
     """Worker deserialization preserves sharing but opens independent clients."""
     monkeypatch.setattr(session, "_credentials_for", lambda _: Mock(token="token"))
-    build = Mock(side_effect=lambda _: Mock())
-    monkeypatch.setattr(session, "_read_client", build)
     owner = session.BigQueryConnection(principals[0])
     source = BigQuerySourceBackend(connection=owner)
     sink = BigQuerySinkBackend(connection=owner)
@@ -102,20 +120,19 @@ def test_source_and_sink_share_owner_without_serializing_live_clients(
     assert restored is restored_sink._connection
     assert restored is not owner
     assert restored.identity == owner.identity
-    assert build.call_count == 1
+    assert read_builder.call_count == 1
     assert restored.read_client() is not live
-    assert build.call_count == 2
-    live.close.assert_not_called()
+    assert read_builder.call_count == 2
+    live.transport.close.assert_not_called()
 
 
 def test_concurrent_calls_open_one_client_and_close_allows_reopening(
     monkeypatch: pytest.MonkeyPatch,
     principals: tuple[Principal, Principal],
+    read_builder: Mock,
 ) -> None:
     """Concurrent users share one lazy client; close retires it exactly once."""
     monkeypatch.setattr(session, "_credentials_for", lambda _: Mock(token="token"))
-    build = Mock(side_effect=lambda _: Mock())
-    monkeypatch.setattr(session, "_read_client", build)
     owner = session.BigQueryConnection(principals[0])
 
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -125,33 +142,54 @@ def test_concurrent_calls_open_one_client_and_close_allows_reopening(
     reopened = owner.read_client()
 
     assert all(client is clients[0] for client in clients)
-    clients[0].close.assert_called_once_with()
+    clients[0].transport.close.assert_called_once_with()
     assert reopened is not clients[0]
-    assert build.call_count == 2
+    assert read_builder.call_count == 2
 
 
-def test_close_attempts_every_client_after_a_failure(
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_close_uses_sdk_cleanup_apis_and_attempts_every_client(
     monkeypatch: pytest.MonkeyPatch,
     principals: tuple[Principal, Principal],
+    read_builder: Mock,
+    fail_cleanup: bool,
 ) -> None:
-    """Cleanup errors cannot leave other owned clients unclosed or cached."""
+    """Use each SDK's cleanup API, including when a transport fails to close."""
     monkeypatch.setattr(session, "_credentials_for", lambda _: Mock(token="token"))
-    read = Mock()
-    read.close.side_effect = RuntimeError("close failed")
-    write = Mock()
-    monkeypatch.setattr(session, "_read_client", lambda _: read)
+    query = Mock(spec_set=session.bigquery.Client)
+    storage = Mock(spec_set=session.storage.Client)
+    write = Mock(
+        spec_set=session.bigquery_storage.BigQueryWriteClient,
+        transport=Mock(spec_set=BigQueryWriteTransport),
+    )
+    monkeypatch.setattr(session, "_query_client", lambda *_, **__: query)
+    monkeypatch.setattr(session, "_storage_client", lambda *_, **__: storage)
     monkeypatch.setattr(session, "_write_client", lambda _: write)
     owner = session.BigQueryConnection(principals[0])
-    owner.read_client()
+    connector = SimpleNamespace(
+        config=BigQueryConnectorResourceConfig(
+            project_id="sample-project", dataset_id="dataset", location="US"
+        )
+    )
+    owner.query_client(connector)
+    owner.storage_client(project="sample-project")
+    read = owner.read_client()
     owner.write_client()
+    if fail_cleanup:
+        read.transport.close.side_effect = RuntimeError("close failed")
 
-    with pytest.raises(RuntimeError, match="close failed"):
+    if fail_cleanup:
+        with pytest.raises(RuntimeError, match="close failed"):
+            owner.close()
+    else:
         owner.close()
-
-    read.close.assert_called_once_with()
-    write.close.assert_called_once_with()
     owner.close()
-    assert read.close.call_count == 1
+
+    query.close.assert_called_once_with()
+    storage.close.assert_called_once_with()
+    read.transport.close.assert_called_once_with()
+    write.transport.close.assert_called_once_with()
+    assert read_builder.call_count == 1
 
 
 def test_backend_table_locations_use_the_data_project(

@@ -226,16 +226,16 @@ class BigQueryConnection:
             Exception: A client fails to close, after all closes run.
         """
         with self._lock, ExitStack() as cleanup:
-            clients = [*self._query.values(), *self._storage.values()]
+            resources = [*self._query.values(), *self._storage.values()]
             if self._read is not None:
-                clients.append(self._read)
+                resources.append(self._read.transport)
             if self._write is not None:
-                clients.append(self._write)
+                resources.append(self._write.transport)
             self._query.clear()
             self._storage.clear()
             self._read = self._write = None
-            for client in clients:
-                cleanup.callback(client.close)
+            for resource in resources:
+                cleanup.callback(resource.close)
 
 
 def _rows(client: Any, sql: str, job_config: Any = None) -> List[Any]:
