@@ -36,6 +36,7 @@ from kumo.engine._explainability import (
     _subgraphs,
 )
 from kumo.engine.explain import TrainingExplanations
+from kumo.engine.trainer._scoring import write_scoring_defaults
 from kumo.engine.trainer.trainer import TrainingResult
 
 MINUS = '−'
@@ -1089,6 +1090,20 @@ def test_open_run_reads_a_retained_run_with_its_bundle(tmp_path, remote):
     cards = {c['id']: c for tab in data['tabs'] for c in tab['cards']}
     assert 'holdout' not in data['header']
     assert {'predicted', 'importance', 'history'} <= set(cards)
+
+
+def test_open_run_uses_bundled_cutoff(tmp_path):
+    result = _binary(tmp_path, [0.8, 0.4, 0.1], [True, True, False])
+    bundle = result.bundle_dir
+    for role, path in result.artifact_paths.items():
+        add_bundle_file(bundle, role, str(Path(path).relative_to(bundle)))
+    write_scoring_defaults(bundle, ScoringDefaults(
+        binary_classification_threshold=0.2))
+    data = _explainability.open_run(result.explanations.run_root).data
+    card = next(c for tab in data['tabs'] for c in tab['cards']
+                if c['id'] == 'cutoff')
+    assert card['grid'][card['default']] == 0.2
+    assert card['classes'][0]['counts'][card['default']] == [2, 0, 0, 1]
 
 
 @pytest.mark.parametrize('failure', [None, 'missing', 'dangling', 'malformed'])
