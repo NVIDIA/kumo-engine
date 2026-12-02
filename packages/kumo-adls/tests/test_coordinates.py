@@ -7,6 +7,7 @@ import pytest
 from kumo_adls.backend import ADLSSourceBackend
 from kumo_adls.sink import ADLSSinkBackend
 from kumoapi.source_table import ADLSRelativeSource, ADLSURISource
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 URI = 'abfss://curated@companylake.dfs.core.windows.net/orders/'
 
@@ -29,8 +30,8 @@ def test_full_uri_output_obeys_rooted_relative_policy_before_storage(
     native = Mock(side_effect=AssertionError('must not bind native output'))
     monkeypatch.setattr('kumo_adls.backend.source_access', access)
     monkeypatch.setattr('kumo_adls.sink.filesystem_for', native)
-    source = ADLSSourceBackend()
-    sink = ADLSSinkBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
 
     with pytest.raises(ValueError):
         source.get_table_config(target, uri)
@@ -55,10 +56,11 @@ def test_valid_full_uri_export_roundtrips_through_source_schema(
     target = connector(prefix=prefix)
     root = URI.removesuffix('orders/') + (prefix + '/' if prefix else '')
     uri = root + quote(filename)
-    returned = ADLSSinkBackend().write_table(target, uri,
-                                             pd.DataFrame({'id': [3, 4]}))
+    returned = ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+        target, uri, pd.DataFrame({"id": [3, 4]})
+    )
     assert returned == uri
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     config = source.get_table_config(target, returned).source_table
     assert isinstance(config.source, ADLSRelativeSource)
     assert config.source.path == filename
@@ -78,9 +80,11 @@ def test_empty_root_relative_output_fails_before_storage(
     access = Mock(side_effect=AssertionError('must not access storage'))
     monkeypatch.setattr('kumo_adls.backend.source_access', access)
     with pytest.raises(ValueError):
-        ADLSSourceBackend().get_table_config(target, uri)
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_table_config(target, uri)
     with pytest.raises(ValueError):
-        ADLSSinkBackend().write_table(target, uri, pd.DataFrame({'id': [1]}))
+        ADLSSinkBackend(AMBIENT_PRINCIPAL).write_table(
+            target, uri, pd.DataFrame({"id": [1]})
+        )
     access.assert_not_called()
 
 
@@ -88,7 +92,7 @@ def test_rootless_full_uri_keeps_exact_source_policy(service, connector):
     uri = URI + 'scores%23review.parquet'
     service.files['curated/orders/scores#review.parquet'] = service.files[
         'curated/orders/events.parquet']
-    source = ADLSSourceBackend()
+    source = ADLSSourceBackend(AMBIENT_PRINCIPAL)
     target = connector(any_uri=True)
     config = source.get_table_config(target, uri).source_table
     assert isinstance(config.source, ADLSURISource)
@@ -110,7 +114,7 @@ def test_full_root_model_directory_roundtrip(service, connector, tmp_path,
     (bundle / 'nested').mkdir(parents=True)
     (bundle / 'model.bin').write_bytes(b'model')
     (bundle / 'nested/weights.bin').write_bytes(b'weights')
-    sink = ADLSSinkBackend()
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     original_files = dict(service.files)
 
     published = sink.publish_model(target, str(bundle), path=root_uri)
@@ -129,7 +133,7 @@ def test_full_root_model_directory_roundtrip(service, connector, tmp_path,
     with pytest.raises(ValueError):
         sink.write_table(target, root_uri, pd.DataFrame({'id': [1]}))
     with pytest.raises(ValueError):
-        ADLSSourceBackend().get_table_config(target, root_uri)
+        ADLSSourceBackend(AMBIENT_PRINCIPAL).get_table_config(target, root_uri)
 
 
 @pytest.mark.parametrize('coordinate', [
@@ -150,7 +154,7 @@ def test_model_directory_rejection_precedes_storage_and_local_replacement(
     destination.mkdir()
     retained = destination / 'retained.bin'
     retained.write_bytes(b'keep')
-    sink = ADLSSinkBackend()
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
 
     with pytest.raises(ValueError):
         sink.publish_model(target, str(destination), path=coordinate)
@@ -163,7 +167,7 @@ def test_model_directory_rejection_precedes_storage_and_local_replacement(
 
 def test_rootless_model_directory_remains_unsupported(connector, tmp_path):
     target = connector(any_uri=True)
-    sink = ADLSSinkBackend()
+    sink = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     for operation in (sink.publish_model, sink.fetch_model):
         with pytest.raises(NotImplementedError, match='source-only'):
             operation(target, str(tmp_path / 'bundle'), path=URI)

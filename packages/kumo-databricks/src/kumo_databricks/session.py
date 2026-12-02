@@ -15,12 +15,12 @@ a process would outlive the identity it was minted from.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, TypeAlias
 
 from databricks import sql
 from databricks.sdk import WorkspaceClient
 from databricks.sql.client import Connection
-from kumo_core.sources.principals import IdentityRef, Principal, resolve
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     DatabricksAuthenticationKind,
     DatabricksConnectorResourceConfig,
@@ -31,7 +31,7 @@ from kumoapi.plugin import SourceConnector
 from pydantic import SecretStr
 
 #: What this module builds and hands upward.
-DatabricksSession = WorkspaceClient
+DatabricksSession: TypeAlias = WorkspaceClient
 
 #: A warehouse is addressed by its own ID alone; a cluster is addressed
 #: through the workspace it belongs to, which only the workspace can report.
@@ -131,17 +131,10 @@ class _DatabricksSessions:
     r"""Resolving a connector to a live Databricks SQL connection.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts the identity object the SDK handed back, an
-            identity ID, or the name it was created under.
+        identity: Principal used for all connections opened by this backend.
     """
 
-    #: How a subclass spells "supply a default identity" in its own terms. The
-    #: message resolution raises is the only place a caller learns the
-    #: constructor to reach for.
-    _default_hint = ''
-
-    def __init__(self, identity: Optional[IdentityRef] = None) -> None:
+    def __init__(self, identity: Optional[Principal] = None) -> None:
         self._identity = identity
 
     def _client(self, connector: SourceConnector) -> DatabricksSession:
@@ -186,15 +179,11 @@ class _DatabricksSessions:
             connection.close()
 
     def _principal(self, connector: SourceConnector) -> Principal:
-        return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
-            connector=connector,
-            config_example='DatabricksIdentityConfig(...), credentials=...',
-            connector_example='DatabricksConnector(identity=identity, ...)',
-            fallback=(f'A default for sources that name none is also '
-                      f'accepted, as {self._default_hint}.'),
-        )
+        if isinstance(self._identity, Principal):
+            return self._identity
+        raise ValueError(
+            f"Connector {connector.id!r} needs a Principal passed to its backend. "
+            "Identity name, ID, and slug lookup is no longer supported.")
 
     def table_location(self, connector: SourceConnector,
                        table_name: str) -> str:
@@ -209,7 +198,7 @@ class _DatabricksSessions:
         """
         from kumo_databricks import sql as dbx
         config = _target_config(connector)
-        parts = (config.catalog, config.schema_name)
+        parts: tuple[str, ...] = (config.catalog, config.schema_name)
         if table_name is not None:
             parts += (table_name, )
         return dbx.qualified_name(*parts)

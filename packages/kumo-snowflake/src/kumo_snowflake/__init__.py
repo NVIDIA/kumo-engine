@@ -7,8 +7,8 @@ Two readers live here and they are not the same thing.
 :class:`SnowflakeSourceReader` implements ``kumo_core``'s ``SourceReader`` and
 is what the platform binds through. :class:`SnowflakeSourceBackend` implements
 :class:`kumoapi.plugin.SourceBackend` and is what a ``LocalBackend`` registers
-for ``DataSourceType.SNOWFLAKE``; the sink, the stage artifact location and the
-identity lifecycle beside it are the rest of that plugin.
+for ``DataSourceType.SNOWFLAKE``; its sink handles tables, model registry
+operations, and named-stage files through the connector's session.
 
 Nothing here imports ``kumoai_studio``. That is what lets one distribution serve both
 callers, and ``tests/test_package_boundary.py`` enforces it rather than leaving
@@ -35,8 +35,6 @@ _LAZY_EXPORTS = {
     "SnowflakeSinkBackend": "sink",
     "SnowflakeSourceBackend": "backend",
     "SourceConnector": "session",
-    "StageArtifactLocation": "artifacts",
-    "close": "session",
     "probe": "session",
 }
 

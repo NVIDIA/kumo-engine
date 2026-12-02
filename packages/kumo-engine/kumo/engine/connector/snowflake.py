@@ -46,8 +46,9 @@ class SnowflakeConnector(Connector):
         warehouse: Snowflake virtual warehouse used for queries.
         database: Snowflake database containing the target schema.
         schema_name: Schema within `database`.
-        identity: A `SnowflakeIdentity`, passed directly. `None` defers to
-            `kumo_snowflake`'s own ambient-session resolution.
+        identity: A `SnowflakeIdentity` is required to connect. Use
+            `from_spcs_env()` or `from_connection_toml()` to construct a
+            connector with an identity from the execution environment.
         role: Optional Snowflake role to activate for this target.
     """
     def __init__(
@@ -80,6 +81,18 @@ class SnowflakeConnector(Connector):
         return self._config
 
     @cached_property
+    def _connection(self) -> Any:
+        connection_type = import_provider(
+            "kumo_snowflake.session", "snowflake").SnowflakeConnection
+        # cached_property may run concurrently on first access.
+        return self.__dict__.setdefault("_connection", connection_type(self._principal))
+
+    def close(self) -> None:
+        """Close this connector's clients; later operations reconnect lazily."""
+        if "_connection" in self.__dict__:
+            self._connection.close()
+
+    @cached_property
     def source_backend(self) -> SourceBackend:
         # Lazily imported: kumo_snowflake is only installed with the
         # `snowflake` extra, and this package has plain `kumo.engine.Connector`
@@ -87,7 +100,7 @@ class SnowflakeConnector(Connector):
         # installed.
         SnowflakeSourceBackend = import_provider(
             "kumo_snowflake.backend", "snowflake").SnowflakeSourceBackend
-        return SnowflakeSourceBackend(identity=self.identity)
+        return SnowflakeSourceBackend(connection=self._connection)
 
     @cached_property
     def sink_backend(self) -> ArtifactSink:
@@ -98,12 +111,11 @@ class SnowflakeConnector(Connector):
         """
         SnowflakeSinkBackend = import_provider("kumo_snowflake.sink",
                                                "snowflake").SnowflakeSinkBackend
-        return SnowflakeSinkBackend(identity=self.identity)
+        return SnowflakeSinkBackend(connection=self._connection)
 
     def session(self) -> Any:
-        r"""The Snowpark session this connector reads through."""
-        with self.source_backend._session(self) as session:
-            return session
+        """Return the borrowed Snowpark session; retain this connector while using it."""
+        return self._connection.get(self)
 
     def source_table_for(self, table_name: str) -> SnowflakeSourceTable:
         return SnowflakeSourceTable(

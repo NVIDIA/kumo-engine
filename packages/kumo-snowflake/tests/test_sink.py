@@ -5,10 +5,16 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+from kumo_core.sources.principals import Principal
 from kumo_snowflake import session, sink
 from kumo_snowflake.sink import SnowflakeSinkBackend
 from kumo_snowflake.write import write_artifacts_to_table
+from kumoapi.data_source import (
+    SnowflakeAuthenticationKind,
+    SnowflakeIdentityConfig,
+)
 from kumoapi.jobs import WriteMode
 
 
@@ -23,8 +29,9 @@ class _Session:
 
 def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
     opened = []
-    cache = session._SessionCache()
-    principal = SimpleNamespace(name="oauth")
+    principal = Principal("oauth", SnowflakeIdentityConfig(
+        account="account", authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
+    cache = session.SnowflakeConnection(principal)
 
     def connect(*_):
         value = _Session()
@@ -33,8 +40,8 @@ def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
 
     monkeypatch.setattr(session, "_connect", connect)
 
-    first = cache.get(principal, None)
-    second = cache.get(principal, None, fresh=True)
+    first = cache.get(None)
+    second = cache.get(None, fresh=True)
 
     assert first is opened[0]
     assert second is opened[1]
@@ -43,8 +50,9 @@ def test_a_forced_session_refresh_discards_the_cached_connection(monkeypatch):
 
 def test_an_owned_session_leaves_the_cached_connection_open(monkeypatch):
     opened = []
-    cache = session._SessionCache()
-    principal = SimpleNamespace(name="oauth")
+    principal = Principal("oauth", SnowflakeIdentityConfig(
+        account="account", authentication=SnowflakeAuthenticationKind.OAUTH_TOKEN_FILE), None)
+    cache = session.SnowflakeConnection(principal)
 
     def connect(*_):
         value = _Session()
@@ -52,14 +60,14 @@ def test_an_owned_session_leaves_the_cached_connection_open(monkeypatch):
         return value
 
     monkeypatch.setattr(session, "_connect", connect)
-    cached = cache.get(principal, None)
+    cached = cache.get(None)
 
     with session._owned_session(principal, None) as retry:
         assert retry is opened[1]
 
     assert cached.close_calls == 0
     assert retry.close_calls == 1
-    assert cache.get(principal, None) is cached
+    assert cache.get(None) is cached
 
 
 class _ExpiredTokenError(Exception):
@@ -69,15 +77,14 @@ class _ExpiredTokenError(Exception):
 
 def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
         monkeypatch):
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
     cached_sessions = []
     retry_sessions = []
     exports = []
 
-    @contextmanager
     def open_session(_connector):
         cached_sessions.append(1)
-        yield _Session()
+        return _Session()
 
     @contextmanager
     def open_retry_session(_principal, _connector):
@@ -99,10 +106,9 @@ def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
                                      "PREDICTIONS", "/tmp/predictions.parquet",
                                      replace=True, upload_local=upload)
 
-    monkeypatch.setattr(backend, "_session", open_session)
-    monkeypatch.setattr(backend, "_principal", lambda _connector: object())
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_owned_session", open_retry_session)
-    monkeypatch.setattr(backend, "_qualified", lambda *_: '"PREDICTIONS"')
+    monkeypatch.setattr(sink, "_qualified", lambda *_: '"PREDICTIONS"')
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     monkeypatch.setattr(
         "kumo_core.artifact_staging.selected_local_parquet_files",
@@ -119,13 +125,12 @@ def test_an_overwrite_retries_once_with_a_fresh_session_after_token_expiry(
 
 
 def test_an_append_does_not_retry_after_token_expiry(monkeypatch):
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
 
-    @contextmanager
     def open_session(_connector):
-        yield _Session()
+        return _Session()
 
-    monkeypatch.setattr(backend, "_session", open_session)
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     monkeypatch.setattr(
         "kumo_core.artifact_staging.selected_local_parquet_files",
@@ -148,15 +153,14 @@ def test_an_append_loads_files_stamped_with_extra_columns(monkeypatch,
     import pandas as pd
     import pyarrow.parquet as pq
 
-    backend = SnowflakeSinkBackend()
+    backend = SnowflakeSinkBackend(connection=Mock(identity=object()))
     artifact = tmp_path / "part-0.parquet"
     pd.DataFrame({"ENTITY": ["a"]}).to_parquet(artifact)
 
-    @contextmanager
     def open_session(_connector):
-        yield _Session()
+        return _Session()
 
-    monkeypatch.setattr(backend, "_session", open_session)
+    monkeypatch.setattr(backend._connection, "get", open_session)
     monkeypatch.setattr(sink, "_require_snowpark", lambda _session: None)
     loads = []
 
@@ -168,7 +172,7 @@ def test_an_append_loads_files_stamped_with_extra_columns(monkeypatch,
                           pq.read_table(staged).to_pydict()))
 
     monkeypatch.setattr("kumo_snowflake.write.write_artifacts_to_table", load)
-    monkeypatch.setattr(backend, "_qualified", lambda _c, name: name)
+    monkeypatch.setattr(sink, "_qualified", lambda _c, name: name)
     backend.write_files(SimpleNamespace(), "PREDICTIONS", [str(artifact)],
                         WriteMode.APPEND, extra_columns={"PREDICTION_ID": "p1"})
 

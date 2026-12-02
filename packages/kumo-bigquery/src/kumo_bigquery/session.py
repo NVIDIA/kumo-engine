@@ -12,14 +12,19 @@ them too), so importing them here costs nothing that importing this package
 at all did not already cost.
 """
 
+from __future__ import annotations
+
+import logging
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import ExitStack
+from typing import Any, List
 
 import google.auth.transport.requests
+from google.api_core.exceptions import GoogleAPIError
 from google.auth.credentials import Credentials
 from google.cloud import bigquery, bigquery_storage, storage
 from kumo_bigquery.auth import google_credentials
-from kumo_core.sources.principals import IdentityRef, Principal, resolve
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
@@ -97,28 +102,12 @@ def probe(principal: Principal) -> None:
     r"""Proves an identity can authenticate.
 
     Half of the ``kumoai_studio.identities`` lifecycle. Deliberately not cached, and
-    not routed through :data:`_clients`: this is asked when a caller wants to
+    not routed through a connector: this is asked when a caller wants to
     know whether the credentials work *now*.
     """
     credentials = _credentials_for(principal)
     _require_credentials(credentials)
     credentials.refresh(google.auth.transport.requests.Request())
-
-
-def close(identity_name: Optional[str] = None) -> None:
-    r"""Drops the cached clients built for :obj:`identity_name`, or all of
-    them.
-
-    The other half of the ``kumoai_studio.identities`` lifecycle. A client built from
-    :data:`_clients` carries the credentials it was resolved from, so
-    rotating or deleting the identity underneath it must drop the client too
-    -- otherwise a rotated credential's caller would keep talking to BigQuery
-    as the identity that no longer exists, through a client already built
-    from the old material. There is nothing to close on a BigQuery client
-    itself; forgetting it is enough, and the next call rebuilds one from
-    whatever the identity now resolves to.
-    """
-    _clients.close(identity_name)
 
 
 def _query_client(credentials: Credentials, *, project: str,
@@ -143,94 +132,125 @@ def _storage_client(credentials: Credentials, *, project: str) -> Any:
     return storage.Client(credentials=credentials, project=project)
 
 
-class _ClientCache:
-    r"""The BigQuery clients :func:`_query_client`, :func:`_read_client`,
-    :func:`_write_client` and :func:`_storage_client` build, by identity and
-    target.
+class BigQueryConnection:
+    """Own lazy Google clients for one connector's authentication.
 
-    Module-level rather than per backend, for the reason
-    :class:`kumo_snowflake.session._SessionCache` is: a reader and a writer
-    over the same connector must not resolve to two different clients, and a
-    default backend instance is thrown away and rebuilt more often than the
-    identity it authenticates as changes.
+    Args:
+        identity: Explicit principal used to authenticate every client.
 
-    Keyed on ``(identity, project, location)`` rather than holding the
-    resolved credentials object the way an earlier version of this module
-    did: caching the credentials alone and rebuilding a client from them on
-    every call is not caching the client at all, and a client is what this
-    module is actually asked for on every read.
-
-    Calls the module-level builders by name rather than inlining the
-    client construction, so a caller can still replace one of them (a test
-    stands in a fake client this way) and have every path that resolves a
-    client -- cached or not -- see the replacement.
+    Pickling retains only the principal; clients and locks are worker-local.
     """
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self._query: Dict[Tuple[str, str, str], Any] = {}
-        self._read: Dict[str, Any] = {}
-        self._write: Dict[str, Any] = {}
-        self._storage: Dict[Tuple[str, str], Any] = {}
 
-    def query_client(self, principal: Principal, *, project: str,
-                     location: str) -> Any:
-        key = (principal.name, project, location)
+    _logger = logging.getLogger(__name__)
+    _CLOSE_ERRORS = (GoogleAPIError, OSError, RuntimeError, AttributeError)
+
+    def __init__(self, identity: Principal | None) -> None:
+        self._identity = identity
+        self._query: dict[tuple[str, str], Any] = {}
+        self._read: Any = None
+        self._write: Any = None
+        self._storage: dict[str, Any] = {}
+        self._lock = threading.RLock()
+
+    def __del__(self) -> None:
+        """Release owned resources during normal garbage collection, best effort."""
+        if not hasattr(self, "_lock"):
+            return
+        try:
+            self.close()
+        except self._CLOSE_ERRORS as error:
+            self._logger.error("BigQuery connection cleanup failed (%s).",
+                               type(error).__name__)
+
+    @property
+    def identity(self) -> Principal | None:
+        """Return the principal bound to this connection owner."""
+        return self._identity
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[BigQueryConnection], tuple[Principal | None]]:
+        """Serialize authentication without live Google clients or locks."""
+        return type(self), (self.identity,)
+
+    def credentials(self) -> Credentials:
+        """Build credentials from this connection's explicit principal.
+
+        Returns:
+            Google authentication credentials.
+
+        Raises:
+            ValueError: The principal config is invalid for BigQuery.
+            TypeError: The principal is absent or credentials are unsupported.
+        """
+        if not isinstance(self.identity, Principal):
+            raise TypeError(
+                "BigQuery backend needs a Principal containing "
+                "authentication configuration.")
+        credentials = _credentials_for(self.identity)
+        _require_credentials(credentials)
+        return credentials
+
+    def query_client(self, connector: SourceConnector) -> Any:
+        """Return the cached query client for a connector's billing target.
+
+        Args:
+            connector: Dataset target, billing project, and region.
+
+        Returns:
+            The query client owned by this connection for that target.
+        """
+        project = _billing_project(connector)
+        location = _target_config(connector).location
+        key = (project, location)
         with self._lock:
             client = self._query.get(key)
             if client is None:
-                credentials = _credentials_for(principal)
-                _require_credentials(credentials)
-                client = _query_client(credentials, project=project,
+                client = _query_client(self.credentials(), project=project,
                                        location=location)
                 self._query[key] = client
             return client
 
-    def read_client(self, principal: Principal) -> Any:
+    def read_client(self) -> Any:
+        """Return this connection's cached Storage Read API client."""
         with self._lock:
-            client = self._read.get(principal.name)
+            if self._read is None:
+                self._read = _read_client(self.credentials())
+            return self._read
+
+    def write_client(self) -> Any:
+        """Return this connection's cached Storage Write API client."""
+        with self._lock:
+            if self._write is None:
+                self._write = _write_client(self.credentials())
+            return self._write
+
+    def storage_client(self, *, project: str) -> Any:
+        """Return the cached Cloud Storage client for the given billing project."""
+        with self._lock:
+            client = self._storage.get(project)
             if client is None:
-                credentials = _credentials_for(principal)
-                _require_credentials(credentials)
-                client = _read_client(credentials)
-                self._read[principal.name] = client
+                client = _storage_client(self.credentials(), project=project)
+                self._storage[project] = client
             return client
 
-    def write_client(self, principal: Principal) -> Any:
-        with self._lock:
-            client = self._write.get(principal.name)
-            if client is None:
-                credentials = _credentials_for(principal)
-                _require_credentials(credentials)
-                client = _write_client(credentials)
-                self._write[principal.name] = client
-            return client
+    def close(self) -> None:
+        """Forget and close every owned client; subsequent calls reopen them.
 
-    def storage_client(self, principal: Principal, *, project: str) -> Any:
-        key = (principal.name, project)
-        with self._lock:
-            client = self._storage.get(key)
-            if client is None:
-                credentials = _credentials_for(principal)
-                _require_credentials(credentials)
-                client = _storage_client(credentials, project=project)
-                self._storage[key] = client
-            return client
-
-    def close(self, name: Optional[str] = None) -> None:
-        with self._lock:
-            for cache in (self._query, self._storage):
-                for key in [
-                        key for key in cache if name is None or key[0] == name
-                ]:
-                    del cache[key]
-            for cache in (self._read, self._write):
-                for key in [
-                        key for key in cache if name is None or key == name
-                ]:
-                    del cache[key]
-
-
-_clients = _ClientCache()
+        Raises:
+            Exception: A client fails to close, after all closes run.
+        """
+        with self._lock, ExitStack() as cleanup:
+            resources = [*self._query.values(), *self._storage.values()]
+            if self._read is not None:
+                resources.append(self._read.transport)
+            if self._write is not None:
+                resources.append(self._write.transport)
+            self._query.clear()
+            self._storage.clear()
+            self._read = self._write = None
+            for resource in resources:
+                cleanup.callback(resource.close)
 
 
 def _rows(client: Any, sql: str, job_config: Any = None) -> List[Any]:
@@ -241,59 +261,3 @@ def _rows(client: Any, sql: str, job_config: Any = None) -> List[Any]:
     from kumo_bigquery.sql import query_result
 
     return [tuple(row) for row in query_result(client.query, sql, job_config)]
-
-
-class _BigQuerySessions:
-    r"""Resolving a connector to the BigQuery clients built from its
-    identity.
-
-    Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts the identity object the SDK handed back, an
-            identity ID, or the name it was created under.
-    """
-
-    #: How a subclass spells "supply a default identity" in its own terms. The
-    #: message resolution raises is the only place a caller learns the
-    #: constructor to reach for.
-    _default_hint = ''
-
-    def __init__(self, identity: Optional[IdentityRef] = None) -> None:
-        self._identity = identity
-
-    def _credentials(self, connector: SourceConnector) -> Credentials:
-        r"""Raw credentials for a connector, for the one caller that needs
-        them directly rather than a client built from them:
-        ``backend.py``'s reader construction hands a credentials object
-        straight to ``BigQuerySourceReader``.
-
-        Defined here rather than inlined at the call site so that a test
-        replacing ``_credentials_for`` at the module level -- see
-        ``test/_identities.py``'s ``use_session`` -- is seen by every path
-        that resolves credentials, including this one. A module that
-        imported ``_credentials_for`` directly would keep its own binding of
-        the original function and miss the replacement.
-        """
-        credentials = _credentials_for(self._principal(connector))
-        _require_credentials(credentials)
-        return credentials
-
-    def table_location(self, connector: SourceConnector,
-                       table_name: str) -> str:
-        return _name(connector, table_name)
-
-    def _client(self, connector: SourceConnector) -> Any:
-        return _clients.query_client(
-            self._principal(connector), project=_billing_project(connector),
-            location=_target_config(connector).location)
-
-    def _principal(self, connector: SourceConnector) -> Principal:
-        return resolve(
-            (getattr(connector, 'identity', None),
-             getattr(connector, 'identity_id', None), self._identity),
-            connector=connector,
-            config_example='BigQueryIdentityConfig(...), credentials=...',
-            connector_example='BigQueryConnector(identity=identity, ...)',
-            fallback=(f'A default for sources that name none is also '
-                      f'accepted, as {self._default_hint}.'),
-        )

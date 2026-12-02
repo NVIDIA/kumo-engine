@@ -8,7 +8,7 @@ that exists only to round-trip a server-side connector registry. See
 """
 
 from functools import cached_property
-from typing import Optional
+from typing import Any, Optional
 
 from kumoapi.data_source import BigQueryConnectorResourceConfig, DataSourceType
 from kumoapi.source_table import BigQuerySourceTable
@@ -28,8 +28,8 @@ class BigQueryConnector(Connector):
     Args:
         project_id: Google Cloud project containing the dataset.
         dataset_id: BigQuery dataset ID.
-        identity: A `BigQueryIdentity`, passed directly. `None` defers to
-            `kumo_bigquery`'s own ambient-credential resolution.
+        identity: A `BigQueryIdentity`, passed directly. None selects
+            `BigQueryIdentity()` for ambient Google credentials.
         location: BigQuery dataset location, e.g. `"US"` or
             `"europe-west1"`.
         billing_project_id: Optional Google Cloud project to bill for
@@ -55,7 +55,8 @@ class BigQueryConnector(Connector):
     ) -> None:
         if require_staged and not staging_uri:
             raise ValueError("require_staged needs a staging_uri")
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else BigQueryIdentity())
         self._config = BigQueryConnectorResourceConfig(
             project_id=project_id,
             dataset_id=dataset_id,
@@ -78,12 +79,24 @@ class BigQueryConnector(Connector):
         return self._config
 
     @cached_property
+    def _connection(self) -> Any:
+        connection_type = import_provider(
+            "kumo_bigquery.session", "bigquery").BigQueryConnection
+        # cached_property may run concurrently on first access.
+        return self.__dict__.setdefault("_connection", connection_type(self._principal))
+
+    def close(self) -> None:
+        """Close this connector's clients; later operations reconnect lazily."""
+        if "_connection" in self.__dict__:
+            self._connection.close()
+
+    @cached_property
     def source_backend(self):
         BigQuerySourceBackend = import_provider(
             "kumo_bigquery.backend", "bigquery").BigQuerySourceBackend
         from kumo_core.sources.types import ReadMode
         return BigQuerySourceBackend(
-            identity=self.identity,
+            connection=self._connection,
             staging_uri=self.staging_uri,
             mode=ReadMode.STAGED if self.require_staged else None,
         )
@@ -94,7 +107,7 @@ class BigQueryConnector(Connector):
                                               "bigquery").BigQuerySinkBackend
         from kumo_core.sources.types import ReadMode
         return BigQuerySinkBackend(
-            identity=self.identity,
+            connection=self._connection,
             staging_uri=self.staging_uri,
             mode=ReadMode.STAGED if self.require_staged else None,
         )

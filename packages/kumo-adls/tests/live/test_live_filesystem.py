@@ -14,6 +14,7 @@ from kumo_adls.sdk_filesystem import ADLSFileSystem
 from kumo_adls.session import session_for
 from kumoapi.adls import normalize_adls_root_uri
 from pyarrow.fs import FileType, FSSpecHandler, PyFileSystem
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 ROOT = os.environ.get('KUMO_ADLS_LIVE_ROOT')
 if not ROOT:
@@ -27,8 +28,9 @@ def live_directory():
     parsed = urlsplit(normalize_adls_root_uri(ROOT))
     _, host = parsed.netloc.split('@', 1)
     account, suffix = host.split('.', 1)
-    filesystem = ADLSFileSystem(session_for(None, account, suffix), account,
-                                suffix)
+    filesystem = ADLSFileSystem(
+        session_for(AMBIENT_PRINCIPAL, account, suffix), account, suffix
+    )
     path = parsed.netloc + unquote(parsed.path).rstrip('/')
     return filesystem, path
 

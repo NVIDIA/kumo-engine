@@ -29,7 +29,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    ContextManager,
     Dict,
     Iterator,
     List,
@@ -38,7 +37,7 @@ from typing import (
 )
 
 from kumo_snowflake.session import (
-    SnowflakeSession,
+    SnowflakeConnection,
     _require_snowpark,
     _target_config,
     resolved,
@@ -433,24 +432,9 @@ def _next_version(registry: Any, model_name: str) -> str:
 
 
 class SnowflakeModelRegistryMixin:
-    r"""The model half of :class:`SnowflakeSinkBackend`.
+    """Model-registry operations using the sink's connector-owned connection."""
 
-    Mixed in rather than written inline so the module holding it -- and the
-    ``snowflake.ml`` import it needs -- is loaded only when a model actually
-    moves. It reaches the warehouse through the same
-    :class:`~kumo_snowflake.session._SnowflakeSessions`
-    resolution the table path uses, so a model is published under the identity
-    its connector names and not some other one.
-    """
-    if TYPE_CHECKING:
-        # The one thing this mixin needs from its host, declared rather than
-        # reached for blindly: every class that mixes it in also inherits
-        # `_SnowflakeSessions`, which supplies the implementation.
-        def _session(
-            self,
-            connector: SourceConnector,
-        ) -> ContextManager[SnowflakeSession]:
-            ...
+    _connection: SnowflakeConnection
 
     def check_model_location(self, connector: SourceConnector,
                              location: ModelRegistryLocation) -> None:
@@ -468,13 +452,13 @@ class SnowflakeModelRegistryMixin:
         r"""A registry statement is a session statement, so the caller keeps
         the warehouse for as long as it is asking the registry anything.
         """
-        with self._session(connector) as session:
-            _require_snowpark(session)
-            yield _require_registry()(
-                session=session,
-                database_name=resolved(_target_config(connector).database),
-                schema_name=resolved(_target_config(connector).schema_name),
-            )
+        session = self._connection.get(connector)
+        _require_snowpark(session)
+        yield _require_registry()(
+            session=session,
+            database_name=resolved(_target_config(connector).database),
+            schema_name=resolved(_target_config(connector).schema_name),
+        )
 
     def publish_model(
         self,
@@ -622,10 +606,8 @@ class SnowflakeModelRegistryMixin:
                 'ModelRegistryLocation.')
 
         destination = Path(local_dir)
-        with self._registry(connector) as registry, \
-                self._session(connector) as session:
-            # Resolved before anything on disk is touched: a name the registry
-            # does not know must not cost the caller the bundle already there.
+        session = self._connection.get(connector)
+        with self._registry(connector) as registry:
             model = registry.get_model(location.model_name)
             if location.alias is not None:
                 if resolved(location.alias) not in _alias_holders(model):

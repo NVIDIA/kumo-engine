@@ -72,7 +72,8 @@ class S3Connector(Connector):
         identity: Optional[S3Identity] = None,
         region: Optional[str] = None,
     ) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else S3Identity())
         if root_dir is None:
             if region is not None:
                 raise ValueError(
@@ -102,12 +103,12 @@ class S3Connector(Connector):
     def source_backend(self):
         S3SourceBackend = import_provider("kumo_s3.backend",
                                           "s3").S3SourceBackend
-        return S3SourceBackend(identity=self.identity)
+        return S3SourceBackend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         S3SinkBackend = import_provider("kumo_s3.sink", "s3").S3SinkBackend
-        return S3SinkBackend(identity=self.identity)
+        return S3SinkBackend(identity=self._principal)
 
     def source_table_for(self, table_name: str) -> S3SourceTable:
         """Resolve source format and addressing through the provider reader."""

@@ -15,6 +15,7 @@ from pyarrow.fs import (
     PyFileSystem,
     SubTreeFileSystem,
 )
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 AUTHORITY = 'curated@companylake.dfs.core.windows.net'
 
@@ -120,7 +121,7 @@ def test_sink_generated_table_routes_native_and_reads_sdk(
 
     monkeypatch.setattr(ADLSFileSystem, 'put_file', unexpected_upload)
     monkeypatch.setattr(FakeFile, 'upload_data', unexpected_upload)
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     backend.write_table(connector(), 'result.' + extension,
                         pd.DataFrame({'id': [1, 2]}),
                         write_mode=WriteMode.OVERWRITE)
@@ -155,7 +156,9 @@ def test_sink_factory_is_lazy_for_reads_and_reused_for_concurrent_outputs(
         return FakeNativeFilesystem(service)
 
     monkeypatch.setattr('kumo_adls.sink.filesystem_for', factory)
-    filesystem, _ = ADLSSinkBackend()._destination(connector(), 'unused')
+    filesystem, _ = ADLSSinkBackend(AMBIENT_PRINCIPAL)._destination(
+        connector(), "unused"
+    )
     with filesystem.open_input_file(AUTHORITY +
                                     '/orders/events.parquet') as stream:
         assert stream.read(4) == b'PAR1'
@@ -183,7 +186,7 @@ def test_sink_unsupported_output_factory_does_not_block_model_reads(
         raise NotImplementedError('unsupported native output identity')
 
     monkeypatch.setattr('kumo_adls.sink.filesystem_for', unsupported)
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     filesystem, path = backend._destination(connector(), 'events.parquet')
     output = tmp_path / 'model.parquet'
     backend._download_file(filesystem, path, str(output))
@@ -199,7 +202,7 @@ def test_sink_integrates_real_local_native_stream_and_shared_copy(
     native = SubTreeFileSystem(str(tmp_path), LocalFileSystem())
     native.create_dir('curated/orders')
     monkeypatch.setattr('kumo_adls.sink.filesystem_for', lambda *args: native)
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     filesystem, destination = backend._destination(connector(), 'native.bin')
     source = tmp_path / 'prepared.bin'
     source.write_bytes(b'native output')
@@ -219,7 +222,7 @@ def test_export_metadata_fence_rejects_other_identity_before_native_open(
 
     source = tmp_path / 'source.parquet'
     pq.write_table(pa.table({'id': [1]}), source)
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     backend.write_files(connector(), 'predictions/', [str(source)],
                         export_id='first')
     marker = 'curated/orders/predictions/_KUMO_EXPORT'
@@ -253,7 +256,7 @@ def test_unsupported_native_config_fails_before_sdk_mutation(
     initial_directories = set(service.directories)
     initial_files = dict(service.files)
     initial_created = list(service.created)
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     source = tmp_path / 'source.parquet'
     pq.write_table(pa.table({'id': [1]}), source)
     bundle = tmp_path / 'bundle'
@@ -291,7 +294,7 @@ def test_native_exports_skip_sdk_directory_preparation(service, connector,
     # Preparing this root must not attempt to create its ancestor "orders".
     target = connector(prefix='orders/team')
     prefix = 'curated/orders/team/'
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     if operation == 'write_table':
         backend.write_table(target, 'new/results.parquet',
                             pd.DataFrame({'id': [1]}))
@@ -333,8 +336,9 @@ def test_directory_preparation_validates_without_creating_output(
         return FakeNativeFilesystem(service)
 
     monkeypatch.setattr('kumo_adls.sink.filesystem_for', factory)
-    filesystem, path = ADLSSinkBackend()._destination(connector(),
-                                                      'new/nested/')
+    filesystem, path = ADLSSinkBackend(AMBIENT_PRINCIPAL)._destination(
+        connector(), "new/nested/"
+    )
     initial_directories = set(service.directories)
     initial_files = dict(service.files)
 
