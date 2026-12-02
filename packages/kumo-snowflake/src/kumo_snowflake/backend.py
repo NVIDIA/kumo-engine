@@ -30,17 +30,6 @@ from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
 from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
-from kumoapi.data_source import DataSourceType
-from kumoapi.plugin import PrepareIngestResult, SourceConnector
-from kumoapi.source_table import (
-    SnowflakeSourceTable,
-    SourceColumn,
-    SourceTableConfigResponse,
-    SourceTableDataResponse,
-    SourceTableListResponse,
-)
-from kumoapi.typing import Dtype
-
 from kumo_snowflake.session import (
     SnowflakeSession,
     _require_snowpark,
@@ -51,6 +40,16 @@ from kumo_snowflake.session import (
 from kumo_snowflake.source import SnowflakeSourceReader
 from kumo_snowflake.sql import describe_columns
 from kumo_snowflake.types import dtype_for
+from kumoapi.data_source import DataSourceType
+from kumoapi.plugin import PrepareIngestResult, SourceConnector
+from kumoapi.source_table import (
+    SnowflakeSourceTable,
+    SourceColumn,
+    SourceTableConfigResponse,
+    SourceTableDataResponse,
+    SourceTableListResponse,
+)
+from kumoapi.typing import Dtype
 
 
 class SnowflakeSourceBackend(_SnowflakeSessions):

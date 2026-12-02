@@ -18,14 +18,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import google.auth.transport.requests
 from google.auth.credentials import Credentials
 from google.cloud import bigquery, bigquery_storage, storage
+from kumo_bigquery.auth import google_credentials
 from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
 )
 from kumoapi.plugin import SourceConnector
-
-from kumo_bigquery.auth import google_credentials
 
 #: What an impersonated token is minted for. The platform uses the same scope
 #: for BigQuery (``rest/config/identity.py``'s ``_google_scope``), so a local

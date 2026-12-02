@@ -18,9 +18,6 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import urlsplit
 
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import S3Identity
 from kumoapi.data_source import (
     DataSourceType,
     S3AnyURIConnectorTarget,
@@ -29,6 +26,10 @@ from kumoapi.data_source import (
     S3RootedConnectorTarget,
 )
 from kumoapi.source_table import S3SourceTable
+
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import S3Identity
 
 
 def _parse_s3_root_dir(root_dir: str,

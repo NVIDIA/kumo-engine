@@ -7,9 +7,6 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import unquote, urlsplit
 
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import ADLSIdentity
 from kumoapi.adls import normalize_adls_root_uri
 from kumoapi.data_source import (
     ADLSAnyURIConnectorTarget,
@@ -17,6 +14,10 @@ from kumoapi.data_source import (
     ADLSRootedConnectorTarget,
     DataSourceType,
 )
+
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import ADLSIdentity
 
 
 class ADLSConnector(Connector):

@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from typing import Any, Optional, Union
 
+import kumo_s3
 from kumo_core.sources.errors import ReconnectRequiredError
 from kumo_core.sources.object_store_access import ObjectStoreAccess
 from kumo_core.sources.object_store_backend import ObjectStoreSourceBackend
@@ -12,6 +13,7 @@ from kumo_core.sources.object_store_sessions import (
 )
 from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
+from kumo_s3.session import anonymous_filesystem, arrow_connection_options
 from kumoapi.data_source import (
     DataSourceType,
     S3AccessKeyAuthentication,
@@ -32,9 +34,6 @@ from kumoapi.s3 import (
 from kumoapi.source_table import S3RelativeSource, S3SourceTable, S3URISource
 from pyarrow.fs import S3FileSystem
 from pydantic import SecretStr
-
-import kumo_s3
-from kumo_s3.session import anonymous_filesystem, arrow_connection_options
 
 #: What an S3 identity resolves to: a ready filesystem, or a
 #: ``boto3.session.Session`` whose resolved credentials are read off it.

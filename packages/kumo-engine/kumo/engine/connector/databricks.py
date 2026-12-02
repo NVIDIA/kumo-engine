@@ -10,9 +10,6 @@ that exists only to round-trip a server-side connector registry. See
 from functools import cached_property
 from typing import Optional
 
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import DatabricksIdentity
 from kumoapi.data_source import (
     DatabricksConnectorResourceConfig,
     DataSourceType,
@@ -20,6 +17,10 @@ from kumoapi.data_source import (
 from kumoapi.plugin import ArtifactSink, SourceBackend
 from kumoapi.source_table import DatabricksSourceTable
 from typing_extensions import Self
+
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import DatabricksIdentity
 
 
 class DatabricksConnector(Connector):

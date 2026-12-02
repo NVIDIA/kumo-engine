@@ -30,8 +30,6 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 from kumo_core.sources.principals import Principal
-from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
-
 from kumo_snowflake.session import (
     SnowflakeSession,
     _quoted_literal,
@@ -40,6 +38,7 @@ from kumo_snowflake.session import (
     _sessions,
     resolved,
 )
+from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
 
 _Item = TypeVar('_Item')
 _Result = TypeVar('_Result')

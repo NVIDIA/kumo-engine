@@ -14,9 +14,6 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import urlsplit
 
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import GCSIdentity
 from kumoapi.data_source import (
     DataSourceType,
     GCSAnyURIConnectorTarget,
@@ -25,6 +22,10 @@ from kumoapi.data_source import (
     GCSRootedConnectorTarget,
 )
 from kumoapi.source_table import GCSSourceTable
+
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import GCSIdentity
 
 
 def _parse_gcs_root_dir(root_dir: str) -> GCSConnectorTarget:

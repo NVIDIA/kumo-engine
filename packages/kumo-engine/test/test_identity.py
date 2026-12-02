@@ -7,8 +7,9 @@ import pickle
 import uuid
 
 import pytest
-from kumo.engine.connector.identity import S3Identity
 from kumo_core.sources.principals import Principal
+
+from kumo.engine.connector.identity import S3Identity
 
 
 def test_direct_identity_survives_pickle_without_store() -> None:

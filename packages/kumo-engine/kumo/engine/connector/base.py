@@ -30,12 +30,13 @@ from functools import cached_property
 from pathlib import Path
 from typing import List, Literal, Optional, Union
 
-from kumo.engine._local_schema import FileConnectorConfig, LocalSourceTableType
-from kumo.engine._scratch import fingerprint
-from kumo.engine.connector.identity import Identity
 from kumo_core.sources.principals import Principal
 from kumoapi.data_source import ConnectorResourceConfig, DataSourceType
 from kumoapi.plugin import ArtifactSink, SourceBackend
+
+from kumo.engine._local_schema import FileConnectorConfig, LocalSourceTableType
+from kumo.engine._scratch import fingerprint
+from kumo.engine.connector.identity import Identity
 
 
 class Connector(ABC):

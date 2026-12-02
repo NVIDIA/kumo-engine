@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from kumo.engine.connector.databricks import DatabricksConnector
-from kumo.engine.connector.identity import DatabricksIdentity
 from kumo_core.sources.types import ReadMode
 from kumoapi.data_source import DatabricksAuthenticationKind
+
+from kumo.engine.connector.databricks import DatabricksConnector
+from kumo.engine.connector.identity import DatabricksIdentity
 
 
 @pytest.mark.parametrize(

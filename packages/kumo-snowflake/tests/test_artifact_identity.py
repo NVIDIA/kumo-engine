@@ -11,7 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 from kumo_core.sources.principals import Principal
-from kumoapi.data_source import SnowflakeAuthenticationKind, SnowflakeIdentityConfig
+from kumoapi.data_source import (
+    SnowflakeAuthenticationKind,
+    SnowflakeIdentityConfig,
+)
 
 
 @pytest.fixture

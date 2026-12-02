@@ -11,6 +11,7 @@ from kumo_core.sources.object_store_sessions import (
 )
 from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
+from kumo_gcs.session import GCS_NAMESPACE, _gcs_session_for, _live_token
 from kumoapi.data_source import (
     DataSourceType,
     GCSConnectorResourceConfig,
@@ -26,8 +27,6 @@ from kumoapi.source_table import (
     GCSURISource,
 )
 from pyarrow import fs
-
-from kumo_gcs.session import GCS_NAMESPACE, _gcs_session_for, _live_token
 
 
 class GCSSessions(ObjectStoreSessions):

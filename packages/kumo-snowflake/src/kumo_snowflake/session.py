@@ -31,6 +31,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeAlias, Union
 
 from kumo_core.sources.principals import Principal
 from kumo_core.sources.sql import resolve_snowflake_identifier
+from kumo_snowflake.keys import load_private_key, private_key_bytes
 from kumoapi.data_source import (
     SnowflakeAuthenticationKind,
     SnowflakeConnectorResourceConfig,
@@ -41,8 +42,6 @@ from kumoapi.data_source import (
 from kumoapi.plugin import SourceConnector
 from pydantic import SecretStr
 from snowflake.snowpark import Session
-
-from kumo_snowflake.keys import load_private_key, private_key_bytes
 
 #: What this module builds and hands upward.
 SnowflakeSession: TypeAlias = Session

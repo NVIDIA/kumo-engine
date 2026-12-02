@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+from kumo_core.sources.types import ReadMode
+
 from kumo.engine.connector.bigquery import BigQueryConnector
 from kumo.engine.connector.identity import BigQueryIdentity
-from kumo_core.sources.types import ReadMode
 
 
 @pytest.mark.parametrize(
@@ -67,9 +68,10 @@ def test_sink_backend_is_cached_and_carries_configuration():
 
 
 def test_fit_rejects_model_export_to_bigquery_up_front():
+    from kumoapi.model_plan import ModelPlan
+
     from kumo.engine.trainer.output_config import ModelOutputConfig
     from kumo.engine.trainer.trainer import Trainer
-    from kumoapi.model_plan import ModelPlan
 
     connector = BigQueryConnector(project_id='data-project',
                                   dataset_id='analytics')

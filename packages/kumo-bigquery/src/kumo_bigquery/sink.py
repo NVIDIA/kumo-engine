@@ -20,14 +20,6 @@ from contextlib import contextmanager
 from functools import partial
 from typing import Any, Iterator, Mapping, Optional
 
-from kumo_core.sources.diagnostics import translated
-from kumo_core.sources.errors import SourceAccessDeniedError
-from kumo_core.sources.principals import Principal
-from kumo_core.sources.protocol import require_mode, staged_first
-from kumo_core.sources.types import Capability, ReadMode
-from kumoapi.jobs import WriteMode
-from kumoapi.plugin import SourceConnector
-
 from kumo_bigquery import errors, staging, streaming, write
 from kumo_bigquery.session import (
     _BigQuerySessions,
@@ -36,6 +28,13 @@ from kumo_bigquery.session import (
     _target_config,
 )
 from kumo_bigquery.staging import StagingLocation
+from kumo_core.sources.diagnostics import translated
+from kumo_core.sources.errors import SourceAccessDeniedError
+from kumo_core.sources.principals import Principal
+from kumo_core.sources.protocol import require_mode, staged_first
+from kumo_core.sources.types import Capability, ReadMode
+from kumoapi.jobs import WriteMode
+from kumoapi.plugin import SourceConnector
 
 logger = logging.getLogger(__name__)
 

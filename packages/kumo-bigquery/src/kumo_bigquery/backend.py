@@ -17,6 +17,18 @@ because that name is already the platform reader's.
 import logging
 from typing import Any, List, Mapping, Optional
 
+from kumo_bigquery.session import (
+    _BigQuerySessions,
+    _billing_project,
+    _clients,
+    _name,
+    _qualified,
+    _rows,
+    _target_config,
+)
+from kumo_bigquery.source import BigQuerySourceReader
+from kumo_bigquery.sql import QueryPlan, sample_request, table_names
+from kumo_bigquery.types import dtype_for, schema_columns
 from kumo_core.sources.backend import (
     ingest_result,
     sampled_table,
@@ -37,19 +49,6 @@ from kumoapi.source_table import (
     SourceTableListResponse,
 )
 from kumoapi.typing import Dtype
-
-from kumo_bigquery.session import (
-    _BigQuerySessions,
-    _billing_project,
-    _clients,
-    _name,
-    _qualified,
-    _rows,
-    _target_config,
-)
-from kumo_bigquery.source import BigQuerySourceReader
-from kumo_bigquery.sql import QueryPlan, sample_request, table_names
-from kumo_bigquery.types import dtype_for, schema_columns
 
 logger = logging.getLogger(__name__)
 

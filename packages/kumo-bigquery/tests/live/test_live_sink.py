@@ -223,8 +223,10 @@ def test_append_widens_and_accepts_all_null(client, sink, tmp_path):
     loaded = sorted(
         (row.entity, row.score, row.label)
         for row in client.query(f"SELECT * FROM `{PROJECT}.{DATASET}.{name}`"))
-    assert [(int(entity), score, label) for entity, score, label in loaded] == [(1, 3.0, None),
-                                                      (2, 4.0, None)]
+    assert [(int(entity), score, label) for entity, score, label in loaded] == [
+        (1, 3.0, None),
+        (2, 4.0, None),
+    ]
 
 
 def test_overwrite_keeps_column_descriptions(client, sink, tmp_path):

@@ -10,11 +10,12 @@ that exists only to round-trip a server-side connector registry. See
 from functools import cached_property
 from typing import Optional
 
+from kumoapi.data_source import BigQueryConnectorResourceConfig, DataSourceType
+from kumoapi.source_table import BigQuerySourceTable
+
 from kumo.engine.connector._extras import import_provider
 from kumo.engine.connector.base import Connector
 from kumo.engine.connector.identity import BigQueryIdentity
-from kumoapi.data_source import BigQueryConnectorResourceConfig, DataSourceType
-from kumoapi.source_table import BigQuerySourceTable
 
 
 class BigQueryConnector(Connector):
