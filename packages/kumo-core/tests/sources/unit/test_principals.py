@@ -53,10 +53,11 @@ def test_ambient_principal_needs_no_stored_credentials() -> None:
     assert principal.credentials is None
 
 
-def test_structural_identity_resolves_directly(principal: Principal) -> None:
-    """A principal-bearing object needs no SDK-specific class or store name."""
+def test_identity_wrappers_require_engine_normalization(principal: Principal) -> None:
+    """Core accepts connection data rather than inspecting wrapper interfaces."""
     identity = SimpleNamespace(principal=principal)
-    assert resolve([identity], connector="source") is principal
+    with pytest.raises(ValueError, match="needs a Principal"):
+        resolve([identity], connector="source")
 
 
 def test_connector_identity_precedes_backend_default(principal: Principal) -> None:
@@ -99,13 +100,13 @@ def test_names_and_ids_cannot_silently_select_ambient_authentication(
 
 def test_missing_required_identity_reports_provider_instructions() -> None:
     """Failures describe direct identity inputs rather than a removed registry."""
-    with pytest.raises(ValueError, match="Pass SnowflakeIdentity") as error:
-        resolve([None], connector="source", fallback="Pass SnowflakeIdentity(...).")
-    assert "identity object or Principal" in str(error.value)
+    with pytest.raises(ValueError, match="Pass a Principal") as error:
+        resolve([None], connector="source", fallback="Pass a Principal.")
+    assert "needs a Principal" in str(error.value)
     assert "create_identity" not in str(error.value)
 
 
 def test_invalid_principal_property_is_rejected() -> None:
-    """A structural match cannot return arbitrary authentication objects."""
-    with pytest.raises(TypeError, match="must return a Principal"):
+    """Core rejects wrappers regardless of the shape of their principal property."""
+    with pytest.raises(ValueError, match="needs a Principal"):
         resolve([SimpleNamespace(principal="invalid")], connector="source")

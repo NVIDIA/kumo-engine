@@ -20,6 +20,14 @@ from contextlib import contextmanager
 from functools import partial
 from typing import Any, Iterator, Mapping, Optional
 
+from kumo_core.sources.diagnostics import translated
+from kumo_core.sources.errors import SourceAccessDeniedError
+from kumo_core.sources.principals import Principal
+from kumo_core.sources.protocol import require_mode, staged_first
+from kumo_core.sources.types import Capability, ReadMode
+from kumoapi.jobs import WriteMode
+from kumoapi.plugin import SourceConnector
+
 from kumo_bigquery import errors, staging, streaming, write
 from kumo_bigquery.session import (
     _BigQuerySessions,
@@ -28,13 +36,6 @@ from kumo_bigquery.session import (
     _target_config,
 )
 from kumo_bigquery.staging import StagingLocation
-from kumo_core.sources.diagnostics import translated
-from kumo_core.sources.errors import SourceAccessDeniedError
-from kumo_core.sources.principals import IdentityRef
-from kumo_core.sources.protocol import require_mode, staged_first
-from kumo_core.sources.types import Capability, ReadMode
-from kumoapi.jobs import WriteMode
-from kumoapi.plugin import SourceConnector
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +66,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
 
     _default_hint = 'BigQuerySinkBackend(identity=identity)'
 
-    def __init__(self, identity: Optional[IdentityRef] = None, *,
+    def __init__(self, identity: Optional[Principal] = None, *,
                  staging_uri: Optional[str] = None,
                  mode: Optional[ReadMode] = None) -> None:
         if mode is ReadMode.STAGED and not staging_uri:

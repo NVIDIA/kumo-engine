@@ -13,6 +13,9 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import SnowflakeIdentity
 from kumoapi.data_source import (
     DataSourceType,
     SnowflakeConnectorResourceConfig,
@@ -20,10 +23,6 @@ from kumoapi.data_source import (
 from kumoapi.plugin import ArtifactSink, SourceBackend
 from kumoapi.source_table import SnowflakeSourceTable
 from typing_extensions import Self
-
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import SnowflakeIdentity
 
 #: Warehouse/database/schema environment variables Snowpark Container
 #: Services exports alongside the account/host `kumo_snowflake.spcs` already
@@ -87,7 +86,7 @@ class SnowflakeConnector(Connector):
         # installed.
         SnowflakeSourceBackend = import_provider(
             "kumo_snowflake.backend", "snowflake").SnowflakeSourceBackend
-        return SnowflakeSourceBackend(identity=self.identity)
+        return SnowflakeSourceBackend(identity=self._principal)
 
     @cached_property
     def sink_backend(self) -> ArtifactSink:
@@ -98,7 +97,7 @@ class SnowflakeConnector(Connector):
         """
         SnowflakeSinkBackend = import_provider("kumo_snowflake.sink",
                                                "snowflake").SnowflakeSinkBackend
-        return SnowflakeSinkBackend(identity=self.identity)
+        return SnowflakeSinkBackend(identity=self._principal)
 
     def session(self) -> Any:
         r"""The Snowpark session this connector reads through."""

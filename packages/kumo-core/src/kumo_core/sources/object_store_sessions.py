@@ -14,7 +14,7 @@ from pyarrow.fs import FileSystem
 from .layout import within_root
 from .object_store import ObjectStoreSourceReader
 from .object_store_access import ObjectStoreAccess
-from .principals import IdentityRef, Principal, resolve
+from .principals import Principal, resolve
 
 _KEY_SAFE = "/-._~!$&'()*+,;=:@"
 
@@ -45,7 +45,7 @@ class ObjectStoreSessions(ABC):
     rooted: type[Any]
     resource_config: type[Any]
 
-    def __init__(self, identity: Optional[IdentityRef] = None,
+    def __init__(self, identity: Optional[Principal] = None,
                  storage_namespace: Optional[str] = None) -> None:
         self._identity = identity
         self.storage_namespace = storage_namespace or self.namespace

@@ -11,7 +11,7 @@ from kumo_core.sources.object_store_sessions import (
     ObjectStoreRoot,
     ObjectStoreSessions,
 )
-from kumo_core.sources.principals import IdentityRef
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumoapi.adls import (
     normalize_adls_root_uri,
@@ -140,7 +140,7 @@ class ADLSSourceBackend(ADLSSessions, ObjectStoreSourceBackend):
     uri_source = ADLSURISource
     source_table = ADLSSourceTable
 
-    def __init__(self, identity: Optional[IdentityRef] = None,
+    def __init__(self, identity: Optional[Principal] = None,
                  storage_namespace: Optional[str] = None,
                  mode: Optional[ReadMode] = None):
         super().__init__(identity, storage_namespace)

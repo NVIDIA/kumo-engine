@@ -11,16 +11,15 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from kumo.engine import ADLSConnector, ADLSIdentity, Table
+from kumo.engine._portable import _source_table_name, portable_graph_config
+from kumo.engine.trainer._scoring import ScoringDefaults
 from kumo_core.sources.object_store_access import ObjectStoreAccess
 from kumoapi.data_source import AzureCloud, DataSourceType
 from kumoapi.jobs import PredictionArtifactType, WriteMode
 from kumoapi.model_plan import ModelPlan
 from kumoapi.source_table import ADLSRelativeSource, ADLSSourceTable
 from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
-
-from kumo.engine import ADLSConnector, ADLSIdentity, Table
-from kumo.engine._portable import _source_table_name, portable_graph_config
-from kumo.engine.trainer._scoring import ScoringDefaults
 
 ROOT = 'abfss://curated@companylake.dfs.core.windows.net/orders/'
 
@@ -70,7 +69,7 @@ def test_invalid_roots_fail_locally(root):
         ADLSConnector(root_dir=root)
 
 
-def test_workload_identity_is_registered_without_credentials():
+def test_workload_identity_is_normalized_without_credentials():
     identity = ADLSIdentity(tenant_id='tenant', client_id='client',
                             cloud=AzureCloud.PUBLIC)
     connector = ADLSConnector(root_dir=ROOT, identity=identity)
@@ -78,8 +77,8 @@ def test_workload_identity_is_registered_without_credentials():
     assert connector.identity_id == identity.slug
     assert identity._credentials is None
     assert 'tenant' not in repr(identity)
-    assert connector.source_backend._identity is identity
-    assert connector.sink_backend._identity is identity
+    assert connector.source_backend._identity == identity.principal
+    assert connector.sink_backend._identity is connector.source_backend._identity
     assert connector.source_backend is connector.source_backend
     assert connector.sink_backend is connector.sink_backend
 
@@ -129,9 +128,8 @@ def test_rootless_graph_coordinate_contains_exact_source(storage):
 def test_invalid_prediction_output_fails_before_scoring(monkeypatch, tmp_path,
                                                         snapshot, case, error,
                                                         match):
-    from kumo_core.types import TaskType
-
     from kumo.engine import PredictionOutputConfig, PredictionTable, Trainer
+    from kumo_core.types import TaskType
 
     monkeypatch.setenv('AZURE_TENANT_ID', 'tenant')
     monkeypatch.setenv('AZURE_CLIENT_ID', 'client')

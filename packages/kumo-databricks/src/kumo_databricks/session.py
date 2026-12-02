@@ -20,7 +20,7 @@ from typing import Iterator, List, Optional, TypeAlias
 from databricks import sql
 from databricks.sdk import WorkspaceClient
 from databricks.sql.client import Connection
-from kumo_core.sources.principals import IdentityRef, Principal, resolve
+from kumo_core.sources.principals import Principal, resolve
 from kumoapi.data_source import (
     DatabricksAuthenticationKind,
     DatabricksConnectorResourceConfig,
@@ -131,7 +131,7 @@ class _DatabricksSessions:
     r"""Resolving a connector to a live Databricks SQL connection.
 
     Args:
-        identity: A fallback Principal or self-contained identity object for
+        identity: A fallback Principal for
             connectors without their own principal. Names, IDs, and slug-only
             metadata cannot authenticate. Omit it to use a connector's identity.
     """
@@ -141,7 +141,7 @@ class _DatabricksSessions:
     #: constructor to reach for.
     _default_hint = ''
 
-    def __init__(self, identity: Optional[IdentityRef] = None) -> None:
+    def __init__(self, identity: Optional[Principal] = None) -> None:
         self._identity = identity
 
     def _client(self, connector: SourceConnector) -> DatabricksSession:

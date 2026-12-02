@@ -10,7 +10,7 @@ from kumo_core.sources.object_store_sessions import (
     ObjectStorePaths,
     ObjectStoreSessions,
 )
-from kumo_core.sources.principals import IdentityRef, Principal
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumoapi.data_source import (
     DataSourceType,
@@ -49,7 +49,7 @@ class S3Sessions(ObjectStoreSessions):
     cannot resolve to two different principals.
 
     Args:
-        identity: A fallback Principal or self-contained identity object for
+        identity: A fallback Principal for
             connectors without their own principal. Names, IDs, and slug-only
             metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
@@ -158,7 +158,7 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
     setup.
 
     Args:
-        identity: A fallback Principal or self-contained identity object for
+        identity: A fallback Principal for
             connectors without their own principal. Names, IDs, and slug-only
             metadata cannot authenticate. Omit it to use a connector's identity.
         storage_namespace: The storage system this process reaches, recorded
@@ -185,7 +185,7 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
 
     def __init__(
         self,
-        identity: Optional[IdentityRef] = None,
+        identity: Optional[Principal] = None,
         storage_namespace: Optional[str] = None,
         mode: Optional[ReadMode] = None,
     ) -> None:

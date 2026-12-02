@@ -14,6 +14,9 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import urlsplit
 
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import GCSIdentity
 from kumoapi.data_source import (
     DataSourceType,
     GCSAnyURIConnectorTarget,
@@ -22,10 +25,6 @@ from kumoapi.data_source import (
     GCSRootedConnectorTarget,
 )
 from kumoapi.source_table import GCSSourceTable
-
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import GCSIdentity
 
 
 def _parse_gcs_root_dir(root_dir: str) -> GCSConnectorTarget:
@@ -95,12 +94,12 @@ class GCSConnector(Connector):
     def source_backend(self):
         GCSSourceBackend = import_provider("kumo_gcs.backend",
                                            "gcs").GCSSourceBackend
-        return GCSSourceBackend(identity=self.identity)
+        return GCSSourceBackend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         GCSSinkBackend = import_provider("kumo_gcs.sink", "gcs").GCSSinkBackend
-        return GCSSinkBackend(identity=self.identity)
+        return GCSSinkBackend(identity=self._principal)
 
     def source_table_for(self, table_name: str) -> GCSSourceTable:
         """Resolve source format and addressing through the provider reader."""

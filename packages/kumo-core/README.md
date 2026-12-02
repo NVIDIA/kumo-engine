@@ -97,14 +97,16 @@ Kumo is not yet a uv workspace. These commands operate on `packages/kumo-core` e
 
 ## Source identities
 
-Source and sink backends accept a `kumo_core.sources.principals.Principal` or
-an identity object exposing a `.principal` property. Configuration and explicit
-credentials travel with that object; ambient credentials and token-file contents
-are resolved on the receiving worker. Identity names, IDs, and objects containing
-only a slug no longer resolve through a process-global registry.
+Source and sink backends accept `kumo_core.sources.principals.Principal` values.
+Engine connectors convert convenience identities such as `S3Identity` into a
+principal before constructing their backends. When calling a backend directly,
+pass `identity.principal` or construct a `Principal` yourself. Configuration and
+explicit credentials travel with that value; ambient credentials and token-file
+contents are resolved on the receiving worker. Identity names, IDs, and objects
+containing only a slug no longer resolve through a process-global registry.
 
-Pass the identity directly on a connector, or supply `identity=principal` to its
-backend when a hosted connector contains only credential-free metadata. For
+Pass a convenience identity on an engine connector, or supply `identity=principal`
+to a backend when a hosted connector contains only credential-free metadata. For
 example:
 
 ```python

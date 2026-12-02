@@ -6,7 +6,7 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
@@ -37,9 +37,8 @@ def artifacts(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return module
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_stage_uses_supplied_principal(artifacts: ModuleType, wrapped: bool) -> None:
-    """Both plain principals and engine-style identities open target-free sessions."""
+def test_stage_uses_supplied_principal(artifacts: ModuleType) -> None:
+    """Explicit principals open target-free sessions without wrapper adapters."""
     principal = Principal(
         "stage-test",
         SnowflakeIdentityConfig(
@@ -48,8 +47,7 @@ def test_stage_uses_supplied_principal(artifacts: ModuleType, wrapped: bool) -> 
         ),
         None,
     )
-    identity = SimpleNamespace(principal=principal) if wrapped else principal
-    location = artifacts.StageArtifactLocation("@DB.SCHEMA.ARTIFACTS/root", identity)
+    location = artifacts.StageArtifactLocation("@DB.SCHEMA.ARTIFACTS/root", principal)
     result = location._session()
     artifacts._sessions.get.assert_called_once_with(principal, None)
     artifacts._require_snowpark.assert_called_once_with(result)

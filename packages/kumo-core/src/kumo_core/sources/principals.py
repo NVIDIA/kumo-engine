@@ -5,11 +5,11 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, overload, runtime_checkable
+from typing import Literal, overload
 
 from kumoapi.data_source import IdentityConfig, IdentityCredentials, IdentityType
 
-__all__ = ["DirectIdentity", "IdentityRef", "Principal", "resolve"]
+__all__ = ["Principal", "resolve"]
 
 
 @dataclass(frozen=True)
@@ -32,22 +32,9 @@ class Principal:
         return self.config.type
 
 
-@runtime_checkable
-class DirectIdentity(Protocol):
-    """An identity supplying its connection principal directly."""
-
-    @property
-    def principal(self) -> Principal:
-        """Return configuration and credentials for a fresh local session."""
-        ...
-
-
-IdentityRef = Principal | DirectIdentity
-
-
 @overload
 def resolve(
-    candidates: Sequence[object],
+    candidates: Sequence[Principal | None],
     *,
     connector: object,
     fallback: str = "",
@@ -57,7 +44,7 @@ def resolve(
 
 @overload
 def resolve(
-    candidates: Sequence[object],
+    candidates: Sequence[Principal | None],
     *,
     connector: object,
     fallback: str = "",
@@ -67,7 +54,7 @@ def resolve(
 
 @overload
 def resolve(
-    candidates: Sequence[object],
+    candidates: Sequence[Principal | None],
     *,
     connector: object,
     fallback: str = "",
@@ -76,16 +63,16 @@ def resolve(
 
 
 def resolve(
-    candidates: Sequence[object],
+    candidates: Sequence[Principal | None],
     *,
     connector: object,
     fallback: str = "",
     optional: bool = False,
 ) -> Principal | None:
-    """Select the first supplied principal or principal-bearing identity.
+    """Select the first supplied connection principal.
 
     Args:
-        candidates: Connector identity and backend default, in preference order.
+        candidates: Connector principal and backend default, in preference order.
             None entries are ignored. Names, IDs, and credential-free metadata
             cannot authenticate; a later explicit principal may supply a default.
         connector: Connector identifier used in error messages.
@@ -96,7 +83,6 @@ def resolve(
         The first available principal, or None when optional and none was supplied.
 
     Raises:
-        TypeError: An identity's principal property returns an invalid value.
         ValueError: Supplied references cannot authenticate or an identity is required.
     """
     supplied = False
@@ -106,16 +92,11 @@ def resolve(
         supplied = True
         if isinstance(candidate, Principal):
             return candidate
-        if isinstance(candidate, DirectIdentity):
-            principal = candidate.principal
-            if not isinstance(principal, Principal):
-                raise TypeError("Identity.principal must return a Principal.")
-            return principal
     if optional and not supplied:
         return None
     raise ValueError(
-        f"Connector {getattr(connector, 'id', connector)!r} needs an identity "
-        "object or Principal containing authentication configuration. "
+        f"Connector {getattr(connector, 'id', connector)!r} needs a Principal "
+        "containing authentication configuration. "
         "Identity name, ID, and slug lookup is no longer supported. "
         f"{fallback}".rstrip()
     )

@@ -28,7 +28,7 @@ from kumo_core.sources.backend import (
 )
 from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
-from kumo_core.sources.principals import IdentityRef
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumoapi.data_source import DataSourceType
 from kumoapi.plugin import PrepareIngestResult, SourceConnector
@@ -57,7 +57,7 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
     r"""Resolves source tables by querying Snowflake.
 
     Args:
-        identity: A fallback Principal or self-contained identity object for
+        identity: A fallback Principal for
             connectors without their own principal. Names, IDs, and slug-only
             metadata cannot authenticate. Omit it to use a connector's identity.
 
@@ -77,7 +77,7 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
 
     def __init__(
         self,
-        identity: Optional[IdentityRef] = None,
+        identity: Optional[Principal] = None,
         mode: Optional[ReadMode] = None,
     ) -> None:
         super().__init__(identity)

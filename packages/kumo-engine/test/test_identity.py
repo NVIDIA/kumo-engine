@@ -8,14 +8,14 @@ import uuid
 
 import pytest
 from kumo.engine.connector.identity import S3Identity
-from kumo_core.sources.principals import resolve
+from kumo_core.sources.principals import Principal, resolve
 
 
 def test_direct_identity_survives_pickle_without_store() -> None:
-    """Workers resolve credentials even when their identity store is empty."""
+    """Transported convenience identities supply explicit connection principals."""
     original = S3Identity(access_key_id="example", secret_access_key="secret")
     identity = pickle.loads(pickle.dumps(original))
-    principal = resolve([identity], connector="s3")
+    principal = resolve([identity.principal], connector="s3")
     assert identity.slug == original.slug
     assert principal.credentials.secret_access_key.get_secret_value() == "secret"
     assert "secret" not in repr(identity)
@@ -48,12 +48,10 @@ def test_legacy_name_and_id_require_explicit_identity(reference: str) -> None:
         resolve([reference], connector="s3", optional=True)
 
 
-def test_structural_direct_identity_needs_no_store_name() -> None:
-    """Core accepts principal-bearing objects without importing engine types."""
-    from types import SimpleNamespace
-
-    identity = SimpleNamespace(principal=S3Identity().principal)
-    assert resolve([identity], connector="s3") == identity.principal
+def test_core_rejects_unnormalized_engine_identity() -> None:
+    """Convenience identities are normalized in engine, outside the core API."""
+    with pytest.raises(ValueError, match="needs a Principal"):
+        resolve([S3Identity()], connector="s3")
 
 
 @pytest.mark.parametrize("provider", ["s3", "gcs", "bigquery", "databricks"])
@@ -86,8 +84,11 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
     }
     connector = connectors[provider]()
     backend = connector.source_backend
-    principal = connector.identity.principal
-    assert backend._principal(connector) == principal
+    principal = backend._identity
+    assert isinstance(principal, Principal)
+    assert principal == connector.identity.principal
+    assert connector.sink_backend._identity is principal
+    assert backend._principal(connector) is principal
     backend._identity = principal
     assert (
         backend._principal(SimpleNamespace(id="remote", identity_id="remote-id"))

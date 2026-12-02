@@ -30,12 +30,12 @@ from functools import cached_property
 from pathlib import Path
 from typing import List, Literal, Optional, Union
 
-from kumoapi.data_source import ConnectorResourceConfig, DataSourceType
-from kumoapi.plugin import ArtifactSink, SourceBackend
-
 from kumo.engine._local_schema import FileConnectorConfig, LocalSourceTableType
 from kumo.engine._scratch import fingerprint
 from kumo.engine.connector.identity import Identity
+from kumo_core.sources.principals import Principal
+from kumoapi.data_source import ConnectorResourceConfig, DataSourceType
+from kumoapi.plugin import ArtifactSink, SourceBackend
 
 
 class Connector(ABC):
@@ -43,7 +43,8 @@ class Connector(ABC):
 
     Instances are immutable and are threaded directly through `Table`
     construction and through output/export configs -- never referenced by a
-    string id.
+    string id. The original convenience identity stays on ``identity``;
+    provider backends receive its normalized connection principal.
 
     Args:
         identity: Credentials to authenticate as -- an `Identity` object
@@ -52,8 +53,10 @@ class Connector(ABC):
             package treats as its ambient default (e.g. the local AWS/GCP
             credential chain for S3/GCS).
     """
-    def __init__(self, identity: Optional[Identity] = None):
+    def __init__(self, identity: Optional[Identity] = None) -> None:
         self.identity = identity
+        self._principal: Principal | None = (
+            None if identity is None else identity.principal)
         self.identity_id = identity.slug if identity is not None else None
 
     @property

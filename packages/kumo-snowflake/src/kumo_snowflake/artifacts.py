@@ -29,7 +29,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
-from kumo_core.sources.principals import IdentityRef, resolve
+from kumo_core.sources.principals import Principal, resolve
 from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
 
 from kumo_snowflake.session import (
@@ -489,7 +489,7 @@ class StageArtifactLocation:
         root: Fully-qualified stage URI, optionally with a prefix, such as
             ``@PROD.ML.KUMO_ARTIFACTS/local-backend``. The stage must already
             exist. Its role needs database/schema usage plus stage read/write.
-        identity: A Principal or self-contained identity object. Its role
+        identity: A Principal with provider configuration and credentials. Its role
             needs the stage privileges below. Names and IDs are not accepted.
         parallel: Concurrent file transfers, from 1 through 99.
 
@@ -498,7 +498,7 @@ class StageArtifactLocation:
     ``kumo_core``.
     """
     root: str
-    identity: IdentityRef
+    identity: Principal
     parallel: int = 16
 
     def __post_init__(self) -> None:

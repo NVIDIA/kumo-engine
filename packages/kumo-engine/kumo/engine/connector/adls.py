@@ -7,6 +7,9 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import unquote, urlsplit
 
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import ADLSIdentity
 from kumoapi.adls import normalize_adls_root_uri
 from kumoapi.data_source import (
     ADLSAnyURIConnectorTarget,
@@ -14,10 +17,6 @@ from kumoapi.data_source import (
     ADLSRootedConnectorTarget,
     DataSourceType,
 )
-
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import ADLSIdentity
 
 
 class ADLSConnector(Connector):
@@ -64,12 +63,12 @@ class ADLSConnector(Connector):
     @cached_property
     def source_backend(self):
         backend = import_provider('kumo_adls.backend', 'adls').ADLSSourceBackend
-        return backend(identity=self.identity)
+        return backend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         backend = import_provider('kumo_adls.sink', 'adls').ADLSSinkBackend
-        return backend(identity=self.identity)
+        return backend(identity=self._principal)
 
     def source_table_for(self, table_name: str):
         return self.source_backend.get_table_config(self,

@@ -3,10 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from kumo_core.sources.types import ReadMode
-
 from kumo.engine.connector.bigquery import BigQueryConnector
 from kumo.engine.connector.identity import BigQueryIdentity
+from kumo_core.sources.types import ReadMode
 
 
 @pytest.mark.parametrize(
@@ -32,7 +31,7 @@ def test_read_configuration_reaches_the_cached_backend(staging_uri,
     backend = connector.source_backend
 
     assert connector.source_backend is backend
-    assert backend._identity is identity
+    assert backend._identity == identity.principal
     assert backend.staging_uri == staging_uri
     assert backend.mode is expected_mode
 
@@ -63,15 +62,14 @@ def test_sink_backend_is_cached_and_carries_configuration():
 
     assert connector.sink_backend is sink
     assert isinstance(sink, BigQuerySinkBackend)
-    assert sink._identity is identity
+    assert sink._identity == identity.principal
     assert sink.staging_uri == 'gs://staging/kumo'
 
 
 def test_fit_rejects_model_export_to_bigquery_up_front():
-    from kumoapi.model_plan import ModelPlan
-
     from kumo.engine.trainer.output_config import ModelOutputConfig
     from kumo.engine.trainer.trainer import Trainer
+    from kumoapi.model_plan import ModelPlan
 
     connector = BigQueryConnector(project_id='data-project',
                                   dataset_id='analytics')

@@ -29,7 +29,7 @@ import threading
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TypeAlias, Union
 
-from kumo_core.sources.principals import IdentityRef, Principal, resolve
+from kumo_core.sources.principals import Principal, resolve
 from kumo_core.sources.sql import resolve_snowflake_identifier
 from kumoapi.data_source import (
     SnowflakeAuthenticationKind,
@@ -427,7 +427,7 @@ class _SnowflakeSessions:
     beside it is the whole reason this class is not written twice.
 
     Args:
-        identity: A fallback Principal or self-contained identity object for
+        identity: A fallback Principal for
             connectors without their own principal. Names, IDs, and slug-only
             metadata cannot authenticate. Omit it to use a connector's identity.
     """
@@ -438,7 +438,7 @@ class _SnowflakeSessions:
     #: under different keyword arguments.
     _default_hint = ''
 
-    def __init__(self, identity: Optional[IdentityRef] = None) -> None:
+    def __init__(self, identity: Optional[Principal] = None) -> None:
         self._identity = identity
 
     @contextmanager

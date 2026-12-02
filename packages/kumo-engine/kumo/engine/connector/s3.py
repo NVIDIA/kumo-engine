@@ -18,6 +18,9 @@ from functools import cached_property
 from typing import Optional
 from urllib.parse import urlsplit
 
+from kumo.engine.connector._extras import import_provider
+from kumo.engine.connector.base import Connector
+from kumo.engine.connector.identity import S3Identity
 from kumoapi.data_source import (
     DataSourceType,
     S3AnyURIConnectorTarget,
@@ -26,10 +29,6 @@ from kumoapi.data_source import (
     S3RootedConnectorTarget,
 )
 from kumoapi.source_table import S3SourceTable
-
-from kumo.engine.connector._extras import import_provider
-from kumo.engine.connector.base import Connector
-from kumo.engine.connector.identity import S3Identity
 
 
 def _parse_s3_root_dir(root_dir: str,
@@ -102,12 +101,12 @@ class S3Connector(Connector):
     def source_backend(self):
         S3SourceBackend = import_provider("kumo_s3.backend",
                                           "s3").S3SourceBackend
-        return S3SourceBackend(identity=self.identity)
+        return S3SourceBackend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         S3SinkBackend = import_provider("kumo_s3.sink", "s3").S3SinkBackend
-        return S3SinkBackend(identity=self.identity)
+        return S3SinkBackend(identity=self._principal)
 
     def source_table_for(self, table_name: str) -> S3SourceTable:
         """Resolve source format and addressing through the provider reader."""
