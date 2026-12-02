@@ -49,9 +49,8 @@ class S3Sessions(ObjectStoreSessions):
     cannot resolve to two different principals.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
+            None selects ambient authentication.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its
@@ -158,9 +157,8 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
     setup.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
+            None selects ambient authentication.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate an S3 table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its

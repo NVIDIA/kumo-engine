@@ -57,9 +57,7 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
     r"""Resolves source tables by querying Snowflake.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
 
     Example:
         >>> from kumo_core.sources.principals import Principal
@@ -72,8 +70,6 @@ class SnowflakeSourceBackend(_SnowflakeSessions):
     """
 
     source_type = DataSourceType.SNOWFLAKE
-
-    _default_hint = 'SnowflakeSourceBackend(identity=identity)'
 
     def __init__(
         self,

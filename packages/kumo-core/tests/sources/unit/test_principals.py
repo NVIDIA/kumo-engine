@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Principals resolve from supplied values without process-local registration."""
+"""Principals carry explicit authentication without registry lookup or fallback."""
 
 import pickle
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
-from kumo_core.sources.principals import Principal, resolve
+from kumo_core.sources.object_store_sessions import ObjectStoreSessions
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     IdentityType,
     S3AmbientAuthentication,
@@ -48,65 +50,48 @@ def test_ambient_principal_needs_no_stored_credentials() -> None:
     principal = Principal(
         "ambient", S3IdentityConfig(authentication=S3AmbientAuthentication()), None
     )
-    assert resolve([principal], connector="source") is principal
     assert principal.type is IdentityType.S3
     assert principal.credentials is None
 
 
-def test_identity_wrappers_require_engine_normalization(principal: Principal) -> None:
-    """Core accepts connection data rather than inspecting wrapper interfaces."""
-    identity = SimpleNamespace(principal=principal)
-    with pytest.raises(ValueError, match="needs a Principal"):
-        resolve([identity], connector="source")
+@pytest.mark.parametrize("connector_identity", [None, "legacy", "other-principal"])
+def test_object_store_uses_only_backend_principal(
+    principal: Principal,
+    connector_identity: object,
+) -> None:
+    """Connector identity metadata cannot override the backend's credentials."""
+    other = Principal("other", principal.config, principal.credentials)
+    connector = SimpleNamespace(
+        id="source",
+        identity=other
+        if connector_identity == "other-principal"
+        else connector_identity,
+    )
+    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=principal))
+
+    assert ObjectStoreSessions._principal(backend, connector) is principal
 
 
-def test_connector_identity_precedes_backend_default(principal: Principal) -> None:
-    """Resolution retains caller preference among explicit principals."""
-    default = Principal("default", principal.config, principal.credentials)
-    assert resolve([principal, default], connector="source") is principal
-
-
-def test_supplied_default_can_authenticate_credential_free_metadata(
+def test_object_store_without_principal_uses_ambient_authentication(
     principal: Principal,
 ) -> None:
-    """Hosted connector metadata can be paired with an explicit backend principal."""
-    metadata = SimpleNamespace(slug="remote-identity")
-    assert (
-        resolve([metadata, "remote-identity", principal], connector="source")
-        is principal
-    )
+    """A principal on a connector cannot replace an unset backend principal."""
+    connector = SimpleNamespace(id="source", identity=principal)
+    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=None))
 
-
-@pytest.mark.parametrize("candidates", [[], [None], [None, None]])
-def test_unset_optional_identity_selects_ambient_authentication(
-    candidates: list[None],
-) -> None:
-    """Ambient authentication is selected only when no identity was supplied."""
-    assert resolve(candidates, connector="source", optional=True) is None
+    assert ObjectStoreSessions._principal(backend, connector) is None
 
 
 @pytest.mark.parametrize(
-    "reference", ["name", "identity-id", "", SimpleNamespace(slug="slug")]
+    "identity", ["name", "identity-id", "", SimpleNamespace(slug="slug")]
 )
-@pytest.mark.parametrize("optional", [False, True])
-def test_names_and_ids_cannot_silently_select_ambient_authentication(
-    reference: object,
-    optional: bool,
+def test_invalid_backend_identity_is_rejected(
+    principal: Principal,
+    identity: object,
 ) -> None:
-    """Removed references raise an actionable error without echoing their contents."""
+    """Invalid backend credentials fail even when a connector has a principal."""
+    connector = SimpleNamespace(id="source", identity=principal)
+    backend = cast(ObjectStoreSessions, SimpleNamespace(_identity=identity))
+
     with pytest.raises(ValueError, match="lookup is no longer supported"):
-        resolve([reference], connector="source", optional=optional)
-
-
-def test_missing_required_identity_reports_provider_instructions() -> None:
-    """Failures describe direct identity inputs rather than a removed registry."""
-    with pytest.raises(ValueError, match="Pass a Principal") as error:
-        resolve([None], connector="source", fallback="Pass a Principal.")
-    assert "needs a Principal" in str(error.value)
-    assert "create_identity" not in str(error.value)
-
-
-def test_invalid_principal_property_is_rejected() -> None:
-    """Core rejects wrappers regardless of the shape of their principal property."""
-    with pytest.raises(ValueError, match="needs a Principal"):
-        resolve([SimpleNamespace(principal="invalid")], connector="source")
+        ObjectStoreSessions._principal(backend, connector)

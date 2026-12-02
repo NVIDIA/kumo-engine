@@ -55,7 +55,7 @@ class BigQuerySinkBackend(_BigQuerySessions):
     dataset.
 
     Args:
-        identity: A fallback identity for connectors that name none.
+        identity: Principal used for all connections opened by this backend.
         staging_uri: Optional ``gs://`` prefix. Output is uploaded under
             ``<staging_uri>/_kumo.export/<id>/``, loaded by one job and
             deleted. Without one, output is streamed through the Storage
@@ -63,8 +63,6 @@ class BigQuerySinkBackend(_BigQuerySessions):
         mode: The mode every write uses, or ``None`` to take whichever
             :meth:`write_modes` offers first.
     """
-
-    _default_hint = 'BigQuerySinkBackend(identity=identity)'
 
     def __init__(self, identity: Optional[Principal] = None, *,
                  staging_uri: Optional[str] = None,

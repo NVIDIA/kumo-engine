@@ -29,7 +29,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
-from kumo_core.sources.principals import Principal, resolve
+from kumo_core.sources.principals import Principal
 from kumoapi.plugin import IngestResult, SnapshotStore, _Handle
 
 from kumo_snowflake.session import (
@@ -521,10 +521,13 @@ class StageArtifactLocation:
         borrow a connector's, since a stage location is independent of
         whatever table happened to be read last.
         """
-        principal = resolve((self.identity,), connector=self.root)
-        session = _sessions.get(principal, None)
-        _require_snowpark(session)
-        return session
+        if isinstance(self.identity, Principal):
+            session = _sessions.get(self.identity, None)
+            _require_snowpark(session)
+            return session
+        raise ValueError(
+            "Stage artifact storage needs a Principal. "
+            "Identity name, ID, and slug lookup is no longer supported.")
 
     def preflight(self) -> None:
         r"""Validates stage type and effective transfer privileges."""

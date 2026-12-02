@@ -14,7 +14,7 @@ from pyarrow.fs import FileSystem
 from .layout import within_root
 from .object_store import ObjectStoreSourceReader
 from .object_store_access import ObjectStoreAccess
-from .principals import Principal, resolve
+from .principals import Principal
 
 _KEY_SAFE = "/-._~!$&'()*+,;=:@"
 
@@ -165,11 +165,8 @@ class ObjectStoreSessions(ABC):
         return self._filesystem(connector, bucket, region), path
 
     def _principal(self, connector: SourceConnector) -> Optional[Principal]:
-        return resolve(
-            (getattr(connector, 'identity', None), self._identity,
-             getattr(connector, 'identity_id', None)),
-            connector=connector,
-            fallback=('Leaving the identity unset is also supported, and '
-                      'signs with the ambient credential chain.'),
-            optional=True,
-        )
+        if self._identity is None or isinstance(self._identity, Principal):
+            return self._identity
+        raise ValueError(
+            f"Connector {connector.id!r} needs a Principal passed to its backend. "
+            "Identity name, ID, and slug lookup is no longer supported.")

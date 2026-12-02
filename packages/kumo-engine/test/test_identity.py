@@ -8,14 +8,14 @@ import uuid
 
 import pytest
 from kumo.engine.connector.identity import S3Identity
-from kumo_core.sources.principals import Principal, resolve
+from kumo_core.sources.principals import Principal
 
 
 def test_direct_identity_survives_pickle_without_store() -> None:
     """Transported convenience identities supply explicit connection principals."""
     original = S3Identity(access_key_id="example", secret_access_key="secret")
     identity = pickle.loads(pickle.dumps(original))
-    principal = resolve([identity.principal], connector="s3")
+    principal = identity.principal
     assert identity.slug == original.slug
     assert principal.credentials.secret_access_key.get_secret_value() == "secret"
     assert "secret" not in repr(identity)
@@ -39,19 +39,6 @@ def test_colliding_slugs_do_not_alias_credentials(
     second = S3Identity(access_key_id="second", secret_access_key="secret2")
     assert first.slug == second.slug
     assert second.principal.credentials.access_key_id.get_secret_value() == "second"
-
-
-@pytest.mark.parametrize("reference", ["legacy", "legacy-slug", "identity-legacy"])
-def test_legacy_name_and_id_require_explicit_identity(reference: str) -> None:
-    """Names and IDs cannot select credentials from a removed global registry."""
-    with pytest.raises(ValueError, match="lookup is no longer supported"):
-        resolve([reference], connector="s3", optional=True)
-
-
-def test_core_rejects_unnormalized_engine_identity() -> None:
-    """Convenience identities are normalized in engine, outside the core API."""
-    with pytest.raises(ValueError, match="needs a Principal"):
-        resolve([S3Identity()], connector="s3")
 
 
 @pytest.mark.parametrize("provider", ["s3", "gcs", "bigquery", "databricks"])
@@ -94,3 +81,17 @@ def test_source_backends_use_explicit_principals(provider: str) -> None:
         backend._principal(SimpleNamespace(id="remote", identity_id="remote-id"))
         is principal
     )
+
+    other = Principal("other", principal.config, principal.credentials)
+    assert backend._principal(SimpleNamespace(id="remote", identity=other)) is principal
+
+    backend._identity = None
+    if provider in {"s3", "gcs"}:
+        assert backend._principal(connector) is None
+    else:
+        with pytest.raises(ValueError, match="needs a Principal"):
+            backend._principal(connector)
+
+    backend._identity = "legacy"
+    with pytest.raises(ValueError, match="lookup is no longer supported"):
+        backend._principal(connector)

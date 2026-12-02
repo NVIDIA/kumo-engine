@@ -158,10 +158,8 @@ class SnowflakeSinkBackend(FileStoreRouting, _SnowflakeTables):
     Table identifiers are written as given, quoted.
 
     Args:
-        identity: Fallback identity for connectors that name none.
+        identity: Principal used for all connections opened by this backend.
     """
-
-    _default_hint = 'SnowflakeSinkBackend(identity=identity)'
 
     def holds_files(self, connector, path):
         """Whether ``path`` names a named internal stage location."""

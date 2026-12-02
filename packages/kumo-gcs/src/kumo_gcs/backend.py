@@ -40,9 +40,8 @@ class GCSSessions(ObjectStoreSessions):
     has gone stale -- see :func:`_live_token`.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
+            None selects ambient authentication.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             Google Cloud Storage; name a compatible service explicitly, or its
@@ -122,9 +121,8 @@ class GCSSourceBackend(GCSSessions, ObjectStoreSourceBackend):
     the shared downloader handles native and SDK transfers.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
+            None selects ambient authentication.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a GCS table contributes. Defaults to
             Google Cloud Storage.

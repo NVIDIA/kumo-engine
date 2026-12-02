@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import google.auth.transport.requests
 from google.auth.credentials import Credentials
 from google.cloud import bigquery, bigquery_storage, storage
-from kumo_core.sources.principals import Principal, resolve
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     BigQueryConnectorResourceConfig,
     BigQueryIdentityConfig,
@@ -249,15 +249,8 @@ class _BigQuerySessions:
     identity.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
     """
-
-    #: How a subclass spells "supply a default identity" in its own terms. The
-    #: message resolution raises is the only place a caller learns the
-    #: constructor to reach for.
-    _default_hint = ''
 
     def __init__(self, identity: Optional[Principal] = None) -> None:
         self._identity = identity
@@ -289,10 +282,8 @@ class _BigQuerySessions:
             location=_target_config(connector).location)
 
     def _principal(self, connector: SourceConnector) -> Principal:
-        return resolve(
-            (getattr(connector, 'identity', None), self._identity,
-             getattr(connector, 'identity_id', None)),
-            connector=connector,
-            fallback=(f'A default for sources that name none is also '
-                      f'accepted, as {self._default_hint}.'),
-        )
+        if isinstance(self._identity, Principal):
+            return self._identity
+        raise ValueError(
+            f"Connector {connector.id!r} needs a Principal passed to its backend. "
+            "Identity name, ID, and slug lookup is no longer supported.")

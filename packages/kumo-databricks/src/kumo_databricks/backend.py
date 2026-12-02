@@ -57,9 +57,7 @@ class DatabricksSourceBackend(_DatabricksSessions):
     r"""Resolves source tables by querying Databricks.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
         mode: A :class:`~kumo_core.sources.types.ReadMode` to force, when a
             run needs to know which path it took rather than only that the
             table was read. ``None`` takes the cheapest the reader offers.
@@ -79,8 +77,6 @@ class DatabricksSourceBackend(_DatabricksSessions):
     """
 
     source_type = DataSourceType.DATABRICKS
-
-    _default_hint = 'DatabricksSourceBackend(identity=identity)'
 
     def __init__(
         self,

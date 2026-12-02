@@ -58,9 +58,7 @@ class BigQuerySourceBackend(_BigQuerySessions):
     r"""Resolves source tables by querying BigQuery.
 
     Args:
-        identity: A fallback Principal for
-            connectors without their own principal. Names, IDs, and slug-only
-            metadata cannot authenticate. Omit it to use a connector's identity.
+        identity: Principal used for all connections opened by this backend.
         mode: The read mode every table is read under, or ``None`` to take
             whichever the reader offers first.
         staging_uri: A ``gs://`` prefix this run may export Parquet to. Without
@@ -78,8 +76,6 @@ class BigQuerySourceBackend(_BigQuerySessions):
     """
 
     source_type = DataSourceType.BIGQUERY
-
-    _default_hint = 'BigQuerySourceBackend(identity=identity)'
 
     def __init__(
         self,
