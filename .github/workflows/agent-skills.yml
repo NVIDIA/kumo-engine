@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   test:
+    name: agent-skills
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
@@ -35,11 +36,13 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
         with:
+          fail_on_initial_diff_error: true
+          output_renamed_files_as_deleted_and_added: true
+          # skills/ is the published copy and must match agent-skills/ (publish_nvskills.py).
+          # The skills cite these packages; renaming a cited module or SDK name must fail here.
           files: |
             agent-skills/**
-            # The copy NVIDIA/skills publishes; it must match agent-skills/ (publish_nvskills.py).
             skills/**
-            # The skills cite modules and names from these packages; a rename must fail here.
             packages/kumo-engine/**
             packages/kumo-core/**
             packages/kumo-api/**
@@ -48,7 +51,7 @@ jobs:
             .github/workflows/agent-skills.yml
 
       - name: Set up Python and uv
-        if: github.event_name != 'pull_request' || steps.changes.outputs.any_changed == 'true'
+        if: github.event_name != 'pull_request' || steps.changes.outputs.any_modified == 'true'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           python-version: "3.14"
@@ -57,7 +60,7 @@ jobs:
       # Builds every host package and fails on any reference it does not ship, and checks that
       # every Kumo module and SDK name the skills cite still exists.
       - name: Test skill packaging and scripts
-        if: github.event_name != 'pull_request' || steps.changes.outputs.any_changed == 'true'
+        if: github.event_name != 'pull_request' || steps.changes.outputs.any_modified == 'true'
         run: |
           uvx --python 3.14 --from pytest==9.0.3 --with filelock==3.29.5 \
             python -m pytest -c /dev/null --confcutdir=agent-skills/tests \
