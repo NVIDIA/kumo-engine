@@ -1,4 +1,4 @@
-# W = 2 pods x 4 GPUs = 8 ranks: an Indexed Job, one pod per g5.12xlarge, torchrun in each.
+# W = 2 pods x 4 GPUs = 8 ranks: an Indexed Job, one pod per GPU node, torchrun in each.
 # Pod 0 hosts torchrun's store; global rank 0 (on pod 0) leads the runtime and launches the
 # feeder pods. Rendered with envsubst ('${IMAGE} ${RUN_ID}'); RUN_ID becomes the job id
 # that labels the feeder pods.

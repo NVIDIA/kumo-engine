@@ -11,7 +11,7 @@ This demo shows feasibility, correctness and scale-out. It does not measure perf
 | Cluster | A shared EKS dev cluster (k8s 1.33, IPv6 pod network). Namespace `arch04-proto`. Managed node groups tainted and labelled for the demo. |
 | Trainers | 2 × **g4dn.12xlarge** (4 × T4 each). There was no **g5.12xlarge (A10G) capacity in us-west-2**: the node group failed with `InsufficientInstanceCapacity` in us-west-2a, 2b and 2c for about 27 minutes. |
 | Trainer pods | One Indexed Job ([k8s/trainers.yaml](k8s/trainers.yaml)) with 2 pods, one per node. Each pod runs `torchrun --nnodes=2 --nproc-per-node=4` with NCCL. Global rank 0 leads the runtime and launches the feeders. |
-| Feeders | 4 bare pods on 4 × i4i.4xlarge, 8 producers each, Flight. Created by rank 0 through `Cluster.k8s`, in-cluster, with the trainer service account, which may only create and delete pods in the namespace ([k8s/setup.yaml](k8s/setup.yaml)). |
+| Feeders | 4 bare pods on 4 × i4i.4xlarge, 8 build workers each, Flight. Created by rank 0 through `Cluster.k8s`, in-cluster, with the trainer service account, which may only create and delete pods in the namespace ([k8s/setup.yaml](k8s/setup.yaml)). |
 | Store | S3 bucket, reached through IRSA with access to that bucket only. The base index was committed by [k8s/seed.yaml](k8s/seed.yaml), as the ingest job would have done. Feeders fetch it by build ID. |
 | Data | H&M, size S: 32,000 train anchors. Ingested once; data and index are baked into the image. |
 | Image | ubuntu:22.04 plus a uv venv (torch 2.12.0+cu126), the package code and kubectl, pushed to a temporary ECR repo. |

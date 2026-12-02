@@ -8,5 +8,5 @@ cluster:
   resources: {cpus: 12, memory: 48Gi}
   store: ${STORE}                    # s3://<bucket>/kumo-artifacts: index, task artifacts, roster
   channels: [flight]
-producers_per_feeder: 8
+producers_per_feeder: 8   # prototype-only: build workers inside one feeder; internal in the design
 channels: [flight]
