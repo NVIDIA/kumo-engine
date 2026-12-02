@@ -513,6 +513,10 @@ Source: shipped package (`kumo_core.prediction.generate_prediction_table`,
 from kumoapi.model_plan import RunMode
 
 model_plan = pquery.suggest_model_plan(snapshot, run_mode=RunMode.FAST)
+print("Full suggested search, not a smoke test:",
+      "num_experiments=", model_plan.training_job.num_experiments,
+      "max_epochs=", model_plan.optimization.max_epochs,
+      "max_steps_per_epoch=", model_plan.optimization.max_steps_per_epoch)
 trainer = kumo.Trainer(model_plan)
 training_result = trainer.fit(training_table, snapshot=snapshot)
 print(training_result.metrics)
@@ -739,6 +743,10 @@ prediction_table = pquery.generate_prediction_table(
 
 # 6. Train — snapshot= is required.
 model_plan = pquery.suggest_model_plan(snapshot, run_mode=RunMode.FAST)
+print("Full suggested search, not a smoke test:",
+      "num_experiments=", model_plan.training_job.num_experiments,
+      "max_epochs=", model_plan.optimization.max_epochs,
+      "max_steps_per_epoch=", model_plan.optimization.max_steps_per_epoch)
 trainer = kumo.Trainer(model_plan)
 training_result = trainer.fit(training_table, snapshot=snapshot)
 print(training_result.metrics)
