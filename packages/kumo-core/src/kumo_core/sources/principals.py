@@ -27,6 +27,7 @@ from kumoapi.data_source import (
 )
 
 __all__ = [
+    "DirectIdentity",
     "IdentityRef",
     "Named",
     "Principal",
@@ -50,12 +51,6 @@ class Named(Protocol):
     @property
     def slug(self) -> str:
         ...
-
-
-#: Anything that names an identity: the object the SDK handed back, the ID a
-#: bound connector recorded, the slug, or the display name it was created
-#: under. All four resolve to one store name.
-IdentityRef = Union[str, Named]
 
 
 def identity_id(name: str) -> str:
@@ -100,6 +95,20 @@ class Principal:
     @property
     def type(self) -> IdentityType:
         return self.config.type
+
+
+@runtime_checkable
+class DirectIdentity(Protocol):
+    """An identity carrying its connection principal without store lookup."""
+
+    @property
+    def principal(self) -> Principal:
+        """Return configuration and credentials for a fresh local session."""
+        ...
+
+
+#: A self-contained principal or a legacy object, ID, slug, or store name.
+IdentityRef = Union[str, Named, DirectIdentity]
 
 
 @dataclass(frozen=True)
@@ -299,6 +308,8 @@ def resolve(
     """
     named = [reference for reference in candidates if reference]
     for reference in named:
+        if isinstance(reference, DirectIdentity):
+            return reference.principal
         name = store.resolve(reference)
         if name is not None:
             return store.get(name)

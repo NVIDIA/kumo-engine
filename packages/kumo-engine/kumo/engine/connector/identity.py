@@ -1,54 +1,20 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-r"""Identity objects: pass credentials directly, not by reference.
+"""Self-contained provider identities with random, credential-independent slugs.
 
-`kumo_core.sources.principals.SourceBackend`/`Sessions` classes resolve
-identity through `kumo_core`'s own process-wide `PrincipalStore`, addressed by
-name (`kumo_core.sources.principals.IdentityRef = Union[str, Named]`). That's
-a registry, and a caller who wants to pass credentials directly would
-otherwise have to register them under a name first and then pass the name --
-exactly the indirection this package avoids elsewhere.
-
-`Identity` (and its five per-provider subclasses below) hides that: a caller
-builds e.g. `SnowflakeIdentity(account=..., username=..., password=...)` and
-passes it straight to `SnowflakeConnector(identity=...)`. Construction
-registers the identity into `kumo_core`'s store under a random slug and the
-object exposes that slug (`Named.slug`), so from `kumo_core`'s point of view
-it's still going through `PrincipalStore` -- credentials still live only in
-that process-local store, never copied elsewhere -- but the caller never
-sees the "register, then reference by name" two-step.
-
-The slug is a random per-registration key, not derived from `config`/
-`credentials` in any way: a slug computed from credential content, even
-hashed, would be a deterministic, externally-visible function of a
-(frequently low-entropy) secret -- logged or otherwise leaked, it becomes
-an offline verifier an attacker can check a guessed credential against,
-for a connection configuration that's often already known. A random slug
-has none of that risk, at the cost of two `Identity`s built from
-identical config/credentials no longer coalescing into one store entry --
-each `Identity()` call is its own registration, which is fine here:
-nothing in this package looks two `Identity` objects up by whether they
-happen to share credentials, and `PrincipalStore` is a process-local,
-per-run registry, not a durable one two separate `Identity()` calls need
-to agree on.
-
-Config/credential dataclasses (`SnowflakeIdentityConfig`,
-`SnowflakePasswordCredentials`, ...) are reused unchanged from
-`kumoapi.data_source` -- the same pure, wire-format dataclasses the cloud SDK
-uses, including their validation (`validate_identity_credentials_match`,
-per-field normalization).
+Explicit credentials travel with identities when pickled. Ambient authentication
+and referenced token files are resolved independently on each worker.
 """
 
 import uuid
 from typing import Optional
 
-from kumo_core.sources.principals import store
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import (
     ADLSIdentityConfig,
     AzureCloud,
     BigQueryIdentityConfig,
-    CreateIdentityArgs,
     DatabricksAuthenticationKind,
     DatabricksIdentityConfig,
     DatabricksOAuthCredentials,
@@ -92,30 +58,12 @@ class Identity:
         validate_identity_credentials_match(config, credentials)
         self._config = config
         self._credentials = credentials
-        # A random key, not derived from config/credentials at all -- see
-        # the module docstring for why. `uuid4().hex` is 32 lowercase hex
-        # characters, comfortably inside the slug format (kumoapi.
-        # data_source's validate_resource_slug: 3-48 lowercase ASCII
-        # letters/digits/hyphens, starting with a letter, ending with a
-        # letter or digit).
         self._slug = "identity-" + uuid.uuid4().hex
-        # Always a fresh name in practice (birthday collision on a random
-        # 128-bit value) -- but unlike the earlier credential-derived slug,
-        # a collision here is never expected to be the *same* registration,
-        # so it must not be treated as one. Call store.create unconditionally
-        # rather than guarding on `self._slug not in store.names()` first:
-        # store.create already raises on a name that already exists, and a
-        # guard that silently skipped registration on that outcome would
-        # silently alias this Identity to a stored Principal it doesn't
-        # actually share credentials with -- the exact hazard this random
-        # scheme exists to avoid, reintroduced by trying to avoid it.
-        store.create(
-            CreateIdentityArgs(
-                display_name=self._slug,
-                slug=self._slug,
-                config=self._config,
-                credentials=self._credentials,
-            ))
+
+    @property
+    def principal(self) -> Principal:
+        """Return this identity's connection principal, including credentials."""
+        return Principal(self._slug, self._config, self._credentials)
 
     @property
     def slug(self) -> str:
