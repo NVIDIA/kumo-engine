@@ -159,13 +159,17 @@ class PretrainModel(nn.Module):
 
         articles = batch.inputs["articles"]
         ids, present = articles["value_ids"], articles["valid"]
+        nxt = batch.targets["next"]
+        values, valid = nxt["values"], nxt["valid"]
+        if ids.shape[1] == 0:  # no customer has bought yet (e.g. a padding batch): one empty slot
+            ids, values = ids.new_zeros(ids.shape[0], 1), values.new_zeros(values.shape[0], 1)
+            present, valid = present.new_zeros(ids.shape), valid.new_zeros(ids.shape)
         length = ids.shape[1]
         hidden = self.encoder.tokens(ids) + self.positions.weight[:length]
         causal = torch.triu(torch.ones(length, length, dtype=torch.bool, device=ids.device), 1)
         hidden = self.causal(hidden, mask=causal, src_key_padding_mask=~present, is_causal=True)
-        nxt = batch.targets["next"]
-        supervised = present & nxt["valid"]
-        tokens = _Tokens(nxt["values"], batch.targets["group"]["values"])
+        supervised = present & valid
+        tokens = _Tokens(values, batch.targets["group"]["values"])
         next_loss = self.next(ModelState(hidden, supervised, {}, {}), tokens).loss
         contrastive_loss = self.contrastive(
             ModelState(hidden, supervised, {"entity": customer}, {}), tokens

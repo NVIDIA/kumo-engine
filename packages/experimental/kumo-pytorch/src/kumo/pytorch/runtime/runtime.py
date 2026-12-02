@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextvars
 import dataclasses
 import hashlib
+import json
 import logging
 import threading
 import uuid
@@ -78,7 +79,7 @@ from kumo.pytorch.task import Task
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["Runtime", "RuntimeHandle", "TaskHandle", "current_runtime", "set_runtime"]
+__all__ = ["Runtime", "RuntimeConfig", "RuntimeHandle", "TaskHandle", "current_runtime", "set_runtime"]
 
 #: Channel preference when the runtime names none: same-host first, then the network.
 DEFAULT_CHANNELS = ("shm", "flight", "grpc", "tcp")
@@ -130,9 +131,12 @@ class Runtime:
         return _LOCAL
 
     @staticmethod
-    def from_config(config: Mapping[str, Any]) -> Runtime:
-        """A runtime from declared configuration (``{"cluster": {"kind": ...}, ...}``)."""
-        cluster = dict(config.get("cluster", {"kind": "local"}))
+    def from_config(config: RuntimeConfig | Mapping[str, Any]) -> Runtime:
+        """A runtime from declared configuration: a `RuntimeConfig`, or its mapping
+        (``{"cluster": {"kind": ...}, ...}``)."""
+        if not isinstance(config, RuntimeConfig):
+            config = RuntimeConfig.parse(config)
+        cluster = dict(config.cluster)
         kind = cluster.pop("kind")
         if kind == "local":
             return Runtime.local()
@@ -152,9 +156,9 @@ class Runtime:
         built = factories[kind](**cluster)
         return Runtime(
             cluster=built,
-            prefetch=config.get("prefetch", "2Gi"),
-            producers_per_feeder=int(config.get("producers_per_feeder", 1)),
-            channels=config.get("channels"),
+            prefetch=config.prefetch,
+            producers_per_feeder=config.producers_per_feeder,
+            channels=config.channels,
         )
 
     @property
@@ -407,6 +411,54 @@ class Runtime:
                 f"no channel reaches feeder {feeder.id}: it serves {sorted(served)}, "
                 f"the runtime prefers {list(self.channels or DEFAULT_CHANNELS)}"
             )
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """A runtime, declared; ``Runtime.from_config(RuntimeConfig.load("runtime.yaml"))``.
+
+    ``cluster`` is ``kind`` (local, subprocess, endpoints, ray, k8s, ec2) plus that
+    factory's arguments; a relative ``pod_template`` is relative to the file.
+    """
+
+    cluster: Mapping[str, Any] = field(default_factory=lambda: {"kind": "local"})
+    prefetch: str | int = "2Gi"
+    producers_per_feeder: int = 1
+    channels: tuple[str, ...] | None = None
+
+    @staticmethod
+    def load(path: str | Path) -> RuntimeConfig:
+        """From a YAML (needs PyYAML) or ``.json`` file."""
+        source = Path(path)
+        text = source.read_text()
+        if source.suffix == ".json":
+            raw = json.loads(text)
+        else:
+            import yaml  # optional dependency: only YAML configuration needs it
+
+            raw = yaml.safe_load(text)
+        return RuntimeConfig.parse(raw, base=source.parent)
+
+    @staticmethod
+    def parse(raw: Mapping[str, Any], *, base: Path | None = None) -> RuntimeConfig:
+        """Checked before anything launches: unknown settings and a missing kind fail here."""
+        known = {item.name for item in dataclasses.fields(RuntimeConfig)}
+        unknown = sorted(set(raw) - known)
+        if unknown:
+            raise ValueError(f"unknown runtime settings {unknown}; known: {sorted(known)}")
+        cluster = dict(raw.get("cluster") or {"kind": "local"})
+        if "kind" not in cluster:
+            raise ValueError("the runtime's cluster needs a kind")
+        template = cluster.get("pod_template")
+        if isinstance(template, str) and base is not None and not Path(template).is_absolute():
+            cluster["pod_template"] = str(base / template)
+        channels = raw.get("channels")
+        return RuntimeConfig(
+            cluster=cluster,
+            prefetch=raw.get("prefetch", "2Gi"),
+            producers_per_feeder=int(raw.get("producers_per_feeder", 1)),
+            channels=None if channels is None else tuple(channels),
+        )
 
 
 @dataclass(frozen=True)

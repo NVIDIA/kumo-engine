@@ -1,0 +1,58 @@
+# W = 2 pods x 4 GPUs = 8 ranks: an Indexed Job, one pod per g5.12xlarge, torchrun in each.
+# Pod 0 hosts torchrun's store; global rank 0 (on pod 0) leads the runtime and launches the
+# feeder pods. Rendered with envsubst ('${IMAGE} ${RUN_ID}'); RUN_ID becomes the job id
+# that labels the feeder pods.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arch04-train
+  namespace: arch04-proto
+spec:
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: {app.kubernetes.io/part-of: arch04-mnmg}
+    spec:
+      restartPolicy: Never
+      subdomain: arch04-train
+      serviceAccountName: arch04-trainer
+      nodeSelector: {arch04-proto/role: trainer}
+      tolerations:
+        - {key: dedicated, operator: Equal, value: arch04-proto, effect: NoSchedule}
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector: {matchLabels: {job-name: arch04-train}}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: ranks
+          image: ${IMAGE}
+          command: [bash, -c]
+          args:
+            - |
+              until getent hosts arch04-train-0.arch04-train >/dev/null; do sleep 2; done
+              exec python -m torch.distributed.run \
+                --nnodes=2 --nproc-per-node=4 --node-rank=$JOB_COMPLETION_INDEX \
+                --master-addr=arch04-train-0.arch04-train --master-port=29500 --rdzv-id=${RUN_ID} \
+                proto/demos/mnmg_k8s/train.py \
+                --runtime-config /etc/kumo/runtime.yaml --data /opt/kumo-demo/hm --epochs 2
+          env:
+            - {name: NCCL_SOCKET_IFNAME, value: eth0}
+            - {name: GLOO_SOCKET_IFNAME, value: eth0}
+            - {name: OMP_NUM_THREADS, value: "4"}
+            - {name: AWS_REGION, value: us-west-2}
+          resources:
+            requests: {cpu: "32", memory: 128Gi, nvidia.com/gpu: 4}
+            limits: {nvidia.com/gpu: 4}
+          volumeMounts:
+            - {name: runtime, mountPath: /etc/kumo}
+            - {name: shm, mountPath: /dev/shm}
+      volumes:
+        - name: runtime
+          configMap: {name: arch04-runtime}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}

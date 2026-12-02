@@ -26,6 +26,7 @@ from kumo.pytorch.runtime.cluster import (
 from kumo.pytorch.runtime.ranks import RankContext, spawn_ranks
 from kumo.pytorch.runtime.runtime import (
     Runtime,
+    RuntimeConfig,
     RuntimeHandle,
     TaskHandle,
     current_runtime,
@@ -45,6 +46,7 @@ __all__ = [
     "Resources",
     "RankContext",
     "Runtime",
+    "RuntimeConfig",
     "RuntimeHandle",
     "TaskHandle",
     "current_runtime",

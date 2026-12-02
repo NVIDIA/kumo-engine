@@ -338,20 +338,23 @@ class Cluster:
     def k8s(
         replicas: int,
         *,
-        image: str,
-        context: str,
         store: str,
+        pod_template: str | Mapping[str, object] | None = None,
+        image: str | None = None,
+        context: str | None = None,
         resources: Resources | None = None,
         job_id: str | None = None,
         policy: FaultPolicy | None = None,
         channels: Sequence[str] = ("tcp", "flight"),
         **launcher: object,
     ) -> Cluster:
-        """Feeders as bare pods (``restartPolicy: Never``) in one kube context."""
+        """Feeders as bare pods (``restartPolicy: Never``) in one kube context, or in this
+        pod's cluster when ``context`` is None. ``pod_template``: a Pod manifest (file or
+        mapping) carrying the image, node selector, tolerations, service account, volumes."""
         from kumo.pytorch.runtime.launchers.k8s import K8sLauncher
 
         return Cluster(
-            K8sLauncher(image=image, context=context, **launcher),  # type: ignore[arg-type]
+            K8sLauncher(image=image, context=context, pod_template=pod_template, **launcher),  # type: ignore[arg-type]
             replicas=replicas, store=store, job_id=job_id, policy=policy, channels=channels,
             resources=resources,
         )

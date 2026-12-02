@@ -1,0 +1,57 @@
+# Namespace-scoped setup for the demo; rendered with envsubst ('${ROLE_ARN}'), then
+#   kubectl apply -f setup.yaml
+#   kubectl -n arch04-proto create configmap arch04-runtime --from-file=runtime.yaml --from-file=feeder-pod.yaml
+# ROLE_ARN: an IAM role for service accounts allowed only on the store bucket.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: arch04-proto
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arch04-feeder
+  namespace: arch04-proto
+  annotations:
+    eks.amazonaws.com/role-arn: ${ROLE_ARN}
+---
+# Trainer pods: rank 0 leads the runtime and launches the feeder pods, so it may create and delete pods here.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: arch04-trainer
+  namespace: arch04-proto
+  annotations:
+    eks.amazonaws.com/role-arn: ${ROLE_ARN}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: feeder-launcher
+  namespace: arch04-proto
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [create, delete, get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: feeder-launcher
+  namespace: arch04-proto
+subjects:
+  - {kind: ServiceAccount, name: arch04-trainer, namespace: arch04-proto}
+roleRef:
+  {apiGroup: rbac.authorization.k8s.io, kind: Role, name: feeder-launcher}
+---
+# Stable DNS for trainer pod 0 (arch04-train-0.arch04-train): torchrun's master.
+apiVersion: v1
+kind: Service
+metadata:
+  name: arch04-train
+  namespace: arch04-proto
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    job-name: arch04-train

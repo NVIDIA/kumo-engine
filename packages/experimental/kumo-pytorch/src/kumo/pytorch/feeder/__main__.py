@@ -22,13 +22,18 @@ from kumo.pytorch.feeder.service import FeederService
 from kumo.pytorch.runtime import wire
 
 
+def url_host(address: str) -> str:
+    """An address as a URL's host: IPv6 literals in brackets."""
+    return f"[{address}]" if ":" in address and not address.startswith("[") else address
+
+
 def advertised(listen_host: str, advertise: str) -> str:
     """The address to report: explicit, ``KUMO_ADVERTISE`` (a pod's IP), or the outbound one."""
     if advertise != "auto":
-        return advertise
+        return url_host(advertise)
     if os.environ.get("KUMO_ADVERTISE"):
-        return os.environ["KUMO_ADVERTISE"]
-    if listen_host not in ("0.0.0.0", "", "::"):
+        return url_host(os.environ["KUMO_ADVERTISE"])
+    if listen_host not in ("0.0.0.0", "", "::", "[::]"):
         return listen_host
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.connect(("10.255.255.255", 1))  # no packet is sent; picks the routed interface
@@ -55,10 +60,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     torch.set_num_threads(args.torch_threads)
     kumo.settings.configure(scratch_dir=args.data_root)
     host, _, port = args.listen.rpartition(":")
+    advertise = advertised(host, args.advertise)
+    if advertise.startswith("[") and host in ("0.0.0.0", ""):
+        host = "[::]"  # an IPv6 pod network (e.g. an IPv6 EKS cluster)
     service = FeederService(
         f"grpc+tcp://{host}:{port}",
         host=host,
-        advertise=advertised(host, args.advertise),
+        advertise=advertise,
         data_root=args.data_root,
         labels={"job_id": args.job_id, "slot": args.slot, "incarnation": args.incarnation},
         lease_ttl=args.lease_ttl,

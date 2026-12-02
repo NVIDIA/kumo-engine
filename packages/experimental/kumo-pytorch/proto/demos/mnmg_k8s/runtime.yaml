@@ -1,0 +1,12 @@
+# A RuntimeConfig: Runtime.from_config(RuntimeConfig.load("runtime.yaml")) builds the runtime.
+# Mounted into the trainer pods from a ConfigMap (k8s/setup.yaml); ${STORE} is filled in
+# when the ConfigMap is created. Rank 0 launches the feeders; the other ranks attach.
+cluster:
+  kind: k8s
+  replicas: 4                        # N = 4 feeder pods
+  pod_template: feeder-pod.yaml      # image, namespace, node selector, tolerations, service account
+  resources: {cpus: 12, memory: 48Gi}
+  store: ${STORE}                    # s3://<bucket>/kumo-artifacts: index, task artifacts, roster
+  channels: [flight]
+producers_per_feeder: 8
+channels: [flight]
