@@ -142,8 +142,10 @@ entity. Confirmation is what lifts that restriction, not the existence of a cand
 When a key repeats, test whether it is unique together with an **id-like** column that the table
 shares with the tables linking to it — a tenant, organisation, account or region id; never a
 time, amount or other measure, which can make any key look unique:
-`COUNT(DISTINCT <KEY>, <COL>) = COUNT(*)`. If one is, say the key is only unique within `<COL>`
-and suggest a single combined key built upstream; Kumo keys are one column, and the agent never
+count the groups in `SELECT <KEY>, <COL> FROM <table> GROUP BY <KEY>, <COL>` and compare with
+`COUNT(*)`, also requiring zero nulls in either column. Use the active host's identifier quoting;
+this grouped-subquery form works on BigQuery too. If one is, say the key is only unique within
+`<COL>` and suggest a single combined key built upstream; Kumo keys are one column, and the agent never
 builds one. If you cannot run the probe, do not ask the user to run it and do not take a go-ahead
 as its result: the notebook runs it before `graph.snapshot()` and stops when the key repeats
 (`kumoai-reference/references/troubleshooting_signals.md` §1).
@@ -208,15 +210,17 @@ A link is proposed when a column in table A has the **same name** as the primary
 taken as well, where the source declares any. Nothing else is inferred — no fuzzy matching,
 no value overlap checks, no joins executed.
 
-**A link out of an event table must repeat.** For every link whose source is an event table (it
-has a time column and its rows are occurrences), probe the foreign key with the §3 count:
-`N_DISTINCT = N_NON_NULL` means no parent has more than one event, so no entity has a history to
-learn from — typically a per-event id where the stable entity id belongs. List it under
-`Not found` with the counts and whether the link was inferred or supplied, and ask for the stable
-id. A one-to-one link between two entity tables is normal and needs no probe. If the probe cannot
-run here, the notebook runs it before the snapshot and stops when it fails
-(`kumoai-reference/references/troubleshooting_signals.md` §2); a user's go-ahead is not a probe
-result.
+**Check event-link repetition; uniqueness alone is not an invalid link.** For every link whose
+source is an event table (it has a time column and its rows are occurrences), probe the foreign
+key with the §3 count. `N_DISTINCT = N_NON_NULL` means at most one event per parent through this
+link, not that the link is wrong: `orders.shipment_id` can be unique while `orders.customer_id`
+repeats. Report the counts and whether the link was inferred or supplied; ask whether the link
+is intended or a different stable entity id is needed. Do not put it under `Not found` solely
+for uniqueness. After the user explicitly confirms that non-repeating link, retain it and record
+the confirmation. A one-to-one link between two entity tables needs no repetition probe. If the
+probe cannot run here, the notebook runs it before the snapshot and pauses for confirmation of
+an observed unique link (`kumoai-reference/references/troubleshooting_signals.md` §2). A generic
+go-ahead is neither a probe result nor confirmation of an observation not yet reported.
 Each link line names its basis: `declared`, `same name`, or `[supplied]` for a link the user
 named. A column whose name only resembles another table's key — a prefix or suffix added, a
 synonym, an abbreviation (`buyer_id` or `xuser_id` beside `user_id`, `sku` beside `product_id`) —
@@ -236,8 +240,11 @@ a transfer — are a decision for the user, not two ordinary links. Kumo accepts
 that aggregates across that table to the shared parent fails query validation with
 `Ambiguous link between tables` (the foreign key is not unique). Report the pair in the proposal,
 under `Not found`, and ask which the user wants:
-1. **One direction** — keep one link: the graph gets a single `Edge` for the column they name, and
-   the other column is left out of the table's columns.
+1. **One direction** — the graph gets a single `Edge` for the column they name. Removing the
+   extra `Edge` resolves the ambiguous path; it does not require removing the other column.
+   Keep that column when a confirmed query uses it. PQL confirmation follows this proposal, so
+   do not require a confirmed query here: retain the column pending that check and apply the
+   normal column-availability rules before code generation.
 2. **Both, directed** — keep both links; fine as long as no query aggregates across that table to
    the shared parent.
 3. **Undirected** — the user writes each row twice upstream, the second copy with the two columns
@@ -309,7 +316,8 @@ confirmation format. `Column types` follows router Node 1c, *Column types*.
 - Prepare, transform, aggregate or materialize **model inputs** — joining, cleaning,
   deduplicating, creating labels. A diagnostic scalar aggregate over source rows is permitted
   solely as evidence for the proposal: row, distinct and null counts for a proposed or candidate key,
-  and the matched share of a proposed link (§6). Its
+  distinct and null counts for an event link's foreign key, and the matched share of a proposed
+  link (§6). Its
   result is reported and then discarded; it is never written anywhere and never reaches training.
 - Rank tables by relevance or drop tables the user did not ask to drop.
 - Proceed to PQL before the proposal is confirmed.

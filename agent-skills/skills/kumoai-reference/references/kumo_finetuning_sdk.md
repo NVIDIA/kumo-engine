@@ -718,6 +718,7 @@ confirmed output destination (§12).
 ```python
 from datetime import datetime
 from pathlib import Path
+import warnings
 
 import kumo.engine as kumo
 from kumo.engine import Edge
@@ -727,6 +728,7 @@ from kumoapi.typing import Stype
 from snowflake.snowpark.context import get_active_session
 
 OUTPUT_DATABASE, OUTPUT_SCHEMA, OUTPUT_TABLE = '<db>', '<schema>', '<table>'  # confirmed destination
+DATA_LOSS_ACCEPTED = False      # True only after the user sees the warnings and accepts the loss
 
 session = get_active_session()   # §3.3: only where the host provides the session
 
@@ -768,12 +770,27 @@ pquery = kumo.PredictiveQuery(
     query=('PREDICT LIST_DISTINCT(transaction_events.location_id, 0, 30, days) '
            'RANK TOP 10 FOR EACH account_profile.account_id'),
 )
-pquery.validate()
+response = pquery.validate()
 print('task type:', pquery.get_task_type())
+type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch']
+if type_warnings:
+    raise RuntimeError('Query validation warned about a semantic type; resolve before training:\n'
+                       + '\n'.join(type_warnings))
 
 # 5. Materialize. PREDICTION_TIME is NAIVE — a tz-aware datetime raises ValueError.
 PREDICTION_TIME = datetime(2026, 8, 1)
-snapshot = graph.snapshot()                         # wrapped in the §7 data-warning stop
+DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
+                 'invalid values found', 'non-null rows')
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    snapshot = graph.snapshot()
+for w in caught:
+    print(f'{w.category.__name__}: {w.message}')
+data_problems = [str(w.message) for w in caught
+                 if any(s in str(w.message) for s in DATA_WARNINGS)]
+if data_problems and not DATA_LOSS_ACCEPTED:
+    raise RuntimeError('Kumo reported a problem in the data; stopped before training:\n'
+                       + '\n'.join(data_problems))
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
     snapshot, prediction_time=PREDICTION_TIME,       # NAIVE datetime, inside the event history
@@ -902,10 +919,11 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
 - [ ] `Graph(tables=[...], edges=[Edge(...)])` — list form; `graph.validate()` emitted.
 - [ ] `pquery.validate()` and `get_task_type()` run before training, both called with no arguments.
 - [ ] Every link out of an event table that preflight did not probe is probed before
-      `graph.snapshot()`, and the notebook stops if it never repeats
-      (`troubleshooting_signals.md` §2).
+      `graph.snapshot()`. A non-repeating link is reported for explicit confirmation, not rejected
+      as invalid; continue after recording the user's confirmation (`troubleshooting_signals.md` §2).
 - [ ] Every link's match rate probed before `graph.snapshot()`; the notebook stops when fewer
-      than half its rows match (`troubleshooting_signals.md` §2).
+      than half its rows match unless the user explicitly accepted that link's measured loss
+      (`troubleshooting_signals.md` §2).
 - [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
       notebook stops when it repeats (`troubleshooting_signals.md` §1).
 - [ ] `graph.snapshot()` before generating any table, inside the §7 data-warning stop, with

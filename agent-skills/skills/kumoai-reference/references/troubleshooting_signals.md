@@ -41,6 +41,33 @@ Inspect a table through `.definition` (`.pkey`, `.time_col`, `.end_time_col`) an
 
 ---
 
+### 0.1 Read-only diagnostics on the active host
+
+The SQL cells in §1 and §2 are **Snowflake examples**, not portable cells to copy unchanged.
+Use the active `hosts/<host>/runtime.md` reader and identifier quoting. On Snowflake use
+`connector.session()`, not an unrelated active session. On other sources translate the following
+checks into that reader's SQL or Arrow operations, before `graph.snapshot()` and training.
+Build and validate the confirmed graph before measuring link coverage so the SDK rejects
+incompatible key types before a reader's implicit coercion can hide them; preserve allowed
+lossless integer widening rather than imposing exact source-type equality:
+
+| Check | Required result and action |
+|---|---|
+| Primary keys not probed in preflight (§1) | Report total, non-null and distinct counts. Stop on missing or repeated keys; report an empty table separately. Test only shared id-like scope columns, requiring both columns non-null and one distinct pair per row, before suggesting a combined key upstream. |
+| Every confirmed link (§2) | Report non-null child rows, matched rows and share, unmatched rows, distinct unmatched values and nulls. Use distinct parent keys so duplicate parent rows cannot multiply counts. Report key-type incompatibility before comparing; do not coerce it into a match. Present any unmatched rows for a user decision, even above 50% coverage. The low-coverage stop defaults on; only explicit acceptance of that link's measured loss permits continuation. |
+| Leading-zero diagnosis (§2) | Compare string representations only in diagnostic results, never model inputs. Count hypothetical zero-padded matches only for child values no longer than the parent width; never truncate longer values into a match. Report the counts, without padding or casting the source supplied to the graph. |
+| Unprobed event links (§2) | Report non-null and distinct foreign-key counts. If all non-null values are unique, ask whether that relationship is intended; retain it after recording specific confirmation, rather than rejecting it solely for uniqueness. |
+
+A failed, unavailable or unauthorized reader is **unresolved**, not zero coverage or a successful
+check. Name the affected table/columns and reason, then raise before snapshot/training; never
+silently skip it, switch identities, or treat `coverage: not measured yet` as measured. Do not
+request the user to run an unspecified probe. Explain the missing access or reader support and
+wait for it or a corrected confirmed graph. Successful diagnostics remain read-only evidence:
+no transformed rows, joins or scalar results become model inputs, and no graph choices change
+without the user's confirmation.
+
+---
+
 ## 1. Table definition
 
 ### Symptom: `connector.table("X")` raises `ValueError`
@@ -85,13 +112,23 @@ def q(name):                                   # a quoted Snowflake identifier
 KEYS = [('<table>', '<key>', ['<shared_id_column>'])]   # keys preflight did not probe
 for table, key, scopes in KEYS:
     src = f'{DATABASE}.{SCHEMA}.{q(table)}'
-    n, n_distinct, n_non_null = session.sql(    # the session from kumo_finetuning_sdk.md §3.3
+    n, n_distinct, n_non_null = connector.session().sql(
         f'SELECT COUNT(*), COUNT(DISTINCT {q(key)}), COUNT({q(key)}) FROM {src}').collect()[0]
     print(f'{table}.{key}: {n} rows, {n_distinct} distinct, {n_non_null} non-null')
-    if n and n_distinct == n_non_null == n:
+    if not n:
+        raise RuntimeError(f'{table}.{key}: table is empty; no key values could be checked.')
+    if n_distinct == n_non_null == n:
         continue
-    unique_within = [c for c in scopes if session.sql(
-        f'SELECT COUNT(DISTINCT {q(key)}, {q(c)}) FROM {src}').collect()[0][0] == n]
+    unique_within = []
+    for c in scopes:
+        pairs = connector.session().sql(
+            f'SELECT COUNT(*) FROM (SELECT {q(key)}, {q(c)} FROM {src} '
+            f'GROUP BY {q(key)}, {q(c)}) pairs').collect()[0][0]
+        non_null = connector.session().sql(
+            f'SELECT COUNT(*) FROM {src} '
+            f'WHERE {q(key)} IS NOT NULL AND {q(c)} IS NOT NULL').collect()[0][0]
+        if pairs == non_null == n:
+            unique_within.append(c)
     raise RuntimeError(f'{table}.{key} is not unique ({n} rows, {n_distinct} distinct, '
                        f'{n_non_null} non-null); unique together with: {unique_within or "none"}')
 ```
@@ -148,11 +185,12 @@ print(table.has_primary_key())
 ### Symptom: an edge is declared but the model learns nothing from it
 **Cause:** FK values do not actually match PK values. Rows with missing or unmatched key values are
 **silently ignored** when linkages are built, so a broken join looks like a sparse one. If the two
-linked columns have different types, both are **cast to strings** — values equal as numbers may not
-match as strings (`1.0` vs `1`).
+linked columns have incompatible types, `graph.validate()` rejects the graph before ingestion;
+it permits matching types and lossless integer widening, not arbitrary numeric/text coercion.
 **Fix:** There is **no `get_edge_stats()` in this SDK.** The snapshot warns about a low match
 rate (§1a) but keeps going, so the notebook measures it itself, read-only, before
-`graph.snapshot()`, for every link, and stops when fewer than half the rows match. It also counts
+`graph.snapshot()`, for every link, and stops when fewer than half the rows match unless the
+user has explicitly accepted that link's measured loss. It also counts
 how many would match if the foreign key were padded with leading zeros to the primary key's
 width — the signature of an id that was read as a number somewhere upstream (`007` became `7`):
 ```python
@@ -160,25 +198,30 @@ def q(name):                                   # a quoted Snowflake identifier
     return '"' + name.replace('"', '""') + '"'
 
 LINKS = [('<src_table>', '<fkey>', '<dst_table>', '<pkey>')]   # every confirmed link
+ACCEPTED_UNMATCHED_LINKS = set()   # (src, fk, dst, pk), only after the user accepts measured loss
 for src, fk, dst, pk in LINKS:
-    n, matched, padded = session.sql(          # the session from kumo_finetuning_sdk.md §3.3
+    n, matched, padded = connector.session().sql(
         f'WITH p AS (SELECT DISTINCT TO_VARCHAR({q(pk)}) AS k FROM {DATABASE}.{SCHEMA}.{q(dst)}), '
         f'w AS (SELECT MAX(LENGTH(k)) AS w FROM p) '
         f'SELECT COUNT(f.{q(fk)}), COUNT(a.k), COUNT(b.k) '
         f'FROM {DATABASE}.{SCHEMA}.{q(src)} f CROSS JOIN w '
         f'LEFT JOIN p a ON a.k = TO_VARCHAR(f.{q(fk)}) '
-        f'LEFT JOIN p b ON b.k = LPAD(TO_VARCHAR(f.{q(fk)}), w.w, \'0\')').collect()[0]
+        f'LEFT JOIN p b ON LENGTH(TO_VARCHAR(f.{q(fk)})) <= w.w '
+        f'AND b.k = LPAD(TO_VARCHAR(f.{q(fk)}), w.w, \'0\')').collect()[0]
     print(f'{src}.{fk} -> {dst}.{pk}: {matched} of {n} rows match; {padded} if zero-padded')
-    if n and matched < 0.5 * n:
+    if n and matched < 0.5 * n and (src, fk, dst, pk) not in ACCEPTED_UNMATCHED_LINKS:
         raise RuntimeError(f'{src}.{fk} matched {matched} of {n} rows to {dst}.{pk} '
                            f'({padded} would match zero-padded to the key width).')
 ```
 The probe only diagnoses; it never feeds the graph. Report the counts and put the choice to the
-user before training. When the zero-padded count is high, say that the ids lost their leading
-zeros, that this cannot be recovered in the notebook, and that the fix is upstream: load or store
+user before training. Record only the particular link whose measured loss the user accepted in
+`ACCEPTED_UNMATCHED_LINKS`; a generic go-ahead or confirmation of the link's identity is not
+acceptance of unmatched rows. Other links still stop by default. When the zero-padded count is
+high, say that the ids lost their leading zeros, that this cannot be recovered in the notebook, and that the fix is upstream: load or store
 `<table>.<fkey>` as text so the zeros survive. Otherwise the link is wrong, or the parent rows are
 missing. Do not cast or pad either side in the notebook.
-A link that loses fewer rows than that passes the snapshot silently. The host runtime's link check cell, run before the graph, counts matched, unmatched and
+A link that loses fewer rows than that passes the snapshot silently. The host runtime's link
+check cell, run after `graph.validate()` and before the snapshot, counts matched, unmatched and
 null values for every link. Report each link's share, and put any unmatched rows to the user before
 training: a wrong link to correct, parent rows missing upstream, or keys to fix upstream so both
 sides hold the same values in the same type; or continue knowing those rows get no edge. Do not
@@ -187,29 +230,33 @@ Set every foreign key to `Stype.ID`; left as numerical it is treated as a featur
 link.
 
 ### Symptom: an event table's foreign key never repeats
-**Cause:** The column holds a per-event id (a new value on every row) instead of the stable id of
-the customer or other entity. Every entity then has a single event and no history; Kumo says
-nothing, and training may still return confident scores or fail without saying why.
-**Fix:** Kumo does not check this, so the notebook does, read-only, before `graph.snapshot()`,
-for every link whose source table is an event table — unless preflight already probed it — and
-stops with the counts:
+**Possible cause:** A per-event id was used instead of a stable entity id. But one event per
+parent is valid too: `orders.shipment_id` can be unique while `orders.customer_id` repeats.
+Uniqueness alone does not invalidate a link or prove that the table has no history.
+**Fix:** Report the counts and ask the user to confirm the relationship. For event links not
+already probed in preflight, run this read-only check before `graph.snapshot()`. Record explicit
+confirmation of each observed non-repeating link in `CONFIRMED_UNIQUE_EVENT_LINKS`; leave the set
+empty until the user has seen the counts and confirmed that link, not merely said go ahead.
 ```python
 def q(name):                                   # a quoted Snowflake identifier
     return '"' + name.replace('"', '""') + '"'
 
-EVENT_LINKS = [('<event_table>', '<foreign_key>')]   # every link out of an event table
+EVENT_LINKS = [('<event_table>', '<foreign_key>')]   # every unprobed event link
+CONFIRMED_UNIQUE_EVENT_LINKS = set()                # (table, fkey), only after explicit confirmation
 for table, fkey in EVENT_LINKS:
-    n, n_distinct = session.sql(                     # the session from kumo_finetuning_sdk.md §3.3
+    n, n_distinct = connector.session().sql(
         f'SELECT COUNT({q(fkey)}), COUNT(DISTINCT {q(fkey)}) '
         f'FROM {DATABASE}.{SCHEMA}.{q(table)}').collect()[0]
     print(f'{table}.{fkey}: {n} non-null rows, {n_distinct} distinct values')
     if n and n_distinct == n:
-        raise RuntimeError(f'{table}.{fkey} never repeats ({n} rows, {n} distinct): no entity '
-                           'has more than one event. Ask for the stable entity id.')
+        print(f'WARNING: {table}.{fkey} never repeats; confirm whether this link is intended.')
+        if (table, fkey) not in CONFIRMED_UNIQUE_EVENT_LINKS:
+            raise RuntimeError(f'{table}.{fkey}: awaiting confirmation of the reported unique link.')
 ```
-Report the table, the column, the counts and whether the link was inferred or supplied, and ask
-the user for the column that repeats across an entity's events. Do not drop the link or train
-anyway. A one-to-one link between two entity tables is normal; do not probe it.
+Report the table, column, counts and whether the link was inferred or supplied. Let the user
+confirm the link or name another stable id; after explicit confirmation, continue with the
+retained link and its recorded confirmation. Never replace or drop it silently. A one-to-one
+link between two entity tables is normal; do not probe it.
 
 ### Symptom: the edge direction looks wrong / no neighbors are sampled
 **Cause:** `src_table` must be the table holding the **foreign key**; `dst_table` holds the matching **primary key**. Edges are bidirectional once declared, but the declaration itself is directional.
