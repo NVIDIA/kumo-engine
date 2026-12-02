@@ -83,13 +83,21 @@ def test_prepared_timed_metadata_uses_direct_graph_and_normalized_history(
 def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
     variant, monkeypatch, tmp_path
 ):
+    from threading import current_thread
+
     pytest.importorskip("kumo.pytorch.api")
     pytest.importorskip("diskgraph")
+    pytest.importorskip("kumo_core.sources.cpu")
     if variant != "smoke":
         pytest.importorskip("kumo_core.modeling.gnn.hetero")
+    from kumo.pytorch import api
+    from kumo.pytorch.task import Task
+    from kumo_core.sources import cpu
+
     from tfm.data import native_history
     from tfm.data.adapters import registry
     from tfm.data.graph import GraphSampler
+    from tfm.data.native_tensors import NativeTensorAdapter
     from tfm.features.tokenizers.key_value_time import KeyValueTimeTokenizer
     from tfm.runtime import relational
 
@@ -98,6 +106,29 @@ def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
             "Source-native recipes must consume native tensors, not Python events/windows/tokenization"
         )
 
+    native_calls, index_threads, direct_modes = [], [], set()
+    original_batches = Task.batches
+    original_engine = api.DiskGraphEngine._initialize
+    original_encode = NativeTensorAdapter.encode_input
+
+    def observe_batches(task, *args, **kwargs):
+        native_calls.append((task.contract.batch.inputs, kwargs, current_thread().name))
+        return original_batches(task, *args, **kwargs)
+
+    def observe_engine(engine, *args, **kwargs):
+        original_engine(engine, *args, **kwargs)
+        index_threads.append(engine.num_threads)
+
+    def observe_encode(adapter, name, *args):
+        result = original_encode(adapter, name, *args)
+        if name == "history" and result is not NotImplemented:
+            direct_modes.add(adapter.mode)
+        return result
+
+    monkeypatch.setattr(cpu, "cpu_budget", lambda: 12)
+    monkeypatch.setattr(Task, "batches", observe_batches)
+    monkeypatch.setattr(api.DiskGraphEngine, "_initialize", observe_engine)
+    monkeypatch.setattr(NativeTensorAdapter, "encode_input", observe_encode)
     monkeypatch.setattr(relational, "load_adapter_events", forbidden)
     monkeypatch.setattr(registry, "load_adapter_events", forbidden)
     monkeypatch.setattr(native_history, "NativeHistories", forbidden)
@@ -107,6 +138,21 @@ def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
     monkeypatch.setattr(KeyValueTimeTokenizer, "collate", forbidden)
     config = Path(f"recipes/relational_inputs/config.{variant}.yaml")
     out = run_command("smoke", config_path=config, run_dir=tmp_path / "run", device="cpu")
+    assert native_calls and index_threads and set(index_threads) == {8}
+    if variant == "graph_smoke":
+        assert not direct_modes
+    else:
+        assert ("sequence" if variant == "smoke" else "hybrid") in direct_modes
+    for inputs, kwargs, worker in native_calls:
+        if "history" not in inputs:
+            assert "retrieval_group_size" not in kwargs and "model_adapter" not in kwargs
+            continue
+        assert kwargs["retrieval_group_size"] == 8
+        adapter = kwargs["model_adapter"]
+        assert type(adapter) is NativeTensorAdapter
+        assert worker.startswith(
+            "tfm-native-read" if adapter.mode == "hybrid" else "tfm-native-batch"
+        )
     assert all((out / name).is_file() for name in REQUIRED_ARTIFACTS)
     metadata = json.loads((out / "model.manifest.json").read_text())
     assert metadata["input_loader"]["pipeline"] == "source_tables_native_tensors_v1"
@@ -512,7 +558,7 @@ def test_source_loader_import_provider_runs_shared_recipe_pipeline(variant, monk
     created, closed = [], []
 
     def engine(resources, *, work_dir, num_threads):
-        assert work_dir.is_dir() and num_threads > 0
+        assert work_dir.is_dir() and num_threads == 1
         created.append(work_dir)
         resources.callback(lambda: closed.append(work_dir))
         return temporary_engine(resources, num_threads=2)

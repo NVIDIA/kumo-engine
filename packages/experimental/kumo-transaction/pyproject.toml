@@ -38,8 +38,9 @@ xgboost = ["xgboost>=2.0"]
 # Optuna hyperparameter search, the task-specific reference a lift is measured against.
 baselines = ["xgboost>=2.0", "optuna>=4.0"]
 huggingface = ["transformers>=4.44"]
-# Graph encoders import the actual HeteroGNN shipped by this optional distribution.
-native = ["kumo-pytorch==1.0.0.dev0"]
+# Native recipes share Engine's cgroup-aware CPU budget.
+native = ["kumo-core>=0.1.0.dev1", "kumo-pytorch==1.0.0.dev0"]
+# Graph encoders also use the HeteroGNN shipped by kumo-core.
 kumo = ["kumo-core>=0.1.0.dev1", "kumo-pytorch==1.0.0.dev0"]
 pragmatiq = ["pragmatiq==1.1.0"]
 # UMAP matches the Blueprint's notebook-04 view; PCA is the no-extra default.
@@ -82,12 +83,12 @@ required-version = "==0.13.8"
 # One tested source snapshot for the unpublished native loader and optional GNN.
 # Avoid installing the older bundled kumo-engine wheel over DiskGraph's namespace.
 [tool.uv.sources]
-kumo-pytorch = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/experimental/kumo-pytorch" }
-diskgraph = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/diskgraph" }
-kumo-settings = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/kumo-settings" }
-kumo-core = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/kumo-core" }
-kumo-api = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/kumo-api" }
-kumo-pql = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "5c3a22cacc43e8de99531693e3b6612f0b34d637", subdirectory = "packages/kumo-pql" }
+kumo-pytorch = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/experimental/kumo-pytorch" }
+diskgraph = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/diskgraph" }
+kumo-settings = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/kumo-settings" }
+kumo-core = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/kumo-core" }
+kumo-api = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/kumo-api" }
+kumo-pql = { git = "https://github.com/NVIDIA/kumo-engine.git", rev = "411ed60fe9f9db6eeb0736353b811c1fe057badb", subdirectory = "packages/kumo-pql" }
 
 [tool.ruff]
 target-version = "py312"

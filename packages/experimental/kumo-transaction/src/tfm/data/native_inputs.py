@@ -39,8 +39,11 @@ from tfm.data.native_spec import anchor_fitted_engine, history_contract, with_gr
 from tfm.data.native_tensors import NativeTensorAdapter
 from tfm.data.native_views import SourceRows, source_view
 from tfm.extras.kumo_pytorch import SOURCE_REVISION, native_api
+from tfm.training.distributed import distributed_info, launcher_topology
 
 Mode = Literal["history", "sequence", "graph", "hybrid", "flat"]
+_MAX_NATIVE_THREADS = 8
+_HISTORY_GROUP_SIZE = 8
 
 
 class NativeInputs(AbstractContextManager["NativeInputs"]):
@@ -84,7 +87,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         fanout: int = 10,
         observation_seconds: int | None = None,
         amount_key: str = "amount",
-        num_threads: int = 1,
+        num_threads: int | None = None,
         features: FeaturesConfig | None = None,
         graph_only: bool = False,
     ) -> None:
@@ -101,6 +104,9 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         self.loader = resolve_loader(loader)
         if self.loader.engine_factory is None:
             raise ValueError("Source-table NativeInputs requires an engine-backed loader")
+        self._single_rank_native = (
+            loader == "kumo_pytorch" and distributed_info()[0] == launcher_topology()[0] == 1
+        )
         self.resources = ExitStack()
         self._closed = False
         self.root, self.depth, self.fanout = root, depth, fanout
@@ -167,6 +173,11 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                 ):
                     raise SchemaError("Native owner/window history paths overlap for one root")
             self.api = native_api()
+            self._num_threads = 1 if num_threads is None else num_threads
+            if num_threads is None and self._single_rank_native:
+                from kumo_core.sources.cpu import cpu_budget
+
+                self._num_threads = min(cpu_budget(), _MAX_NATIVE_THREADS)
             if anchors is None and anchor_factory is not None:
                 anchors = anchor_factory(
                     self.normalized, self.directory / "generated-anchors.parquet"
@@ -200,7 +211,6 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             self._indexes: dict[str, Any] = {}
             self._fitted_directory: Path | None = None
             self._expected_tasks: dict[str, dict[str, str]] = {}
-            self._num_threads = num_threads
             self._history_state: dict[str, Any] | None = None
             self._history_sources: dict[str, TableSource] = {}
             self._history_view_options: dict[str, dict[str, Any]] = {}
@@ -619,22 +629,36 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             history_limit=history_limit,
         )
 
-        def adapt(value: Any) -> Any:
-            batch = adapter(value)
+        def post_adapt(batch: Any) -> Any:
             batch = batch if decorate is None else decorate(batch)
             key = f"first_batch:{mode}:{view}"
             if key not in self.preparation_seconds:
                 self.preparation_seconds[key] = time.perf_counter() - self._preparation_started
             return batch
 
+        optimize_history = False
+        if self._single_rank_native and mode != "graph":
+            spec = task.contract.batch
+            history = spec.inputs.get("history")
+            if history is not None and isinstance(history.layout, self.api.Nested):
+                # Canonical labels are anchor metadata. Keep batch targets on
+                # the ordinary path until grouped delivery handles their axes.
+                optimize_history = (
+                    isinstance(history.layout.events, self.api.Padded)
+                    and isinstance(history.layout.fields, self.api.Padded)
+                    and not spec.targets
+                )
         return self.resources.enter_context(
             NativeBatches(
                 task,
-                adapt,
+                adapter,
                 split=split,
                 batch_size=batch_size or self.batch_size,
                 seed=seed,
                 shuffle=shuffle,
+                retrieval_group_size=_HISTORY_GROUP_SIZE if optimize_history else 1,
+                direct_adapter=optimize_history,
+                post_adapt=post_adapt,
             )
         )
 

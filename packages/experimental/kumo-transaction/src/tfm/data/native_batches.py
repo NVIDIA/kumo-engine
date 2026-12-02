@@ -59,11 +59,14 @@ class NativeBatches[BatchT: TrainableBatch]:
         world_size: int = 1,
         retrieval_group_size: int = 1,
         direct_adapter: bool = False,
+        post_adapt: Callable[[BatchT], BatchT] | None = None,
     ) -> None:
         if batch_size < 1 or world_size < 1 or not 0 <= rank < world_size:
             raise ValueError("Native batches require positive sizes and a valid rank")
         self.task, self.adapter = task, adapter
-        self.retrieval_group_size, self.direct_adapter = retrieval_group_size, direct_adapter
+        self.retrieval_group_size = retrieval_group_size if world_size == 1 else 1
+        self.direct_adapter = direct_adapter and world_size == 1
+        self.post_adapt = post_adapt
         self.split, self.batch_size = split, batch_size
         self.seed, self.shuffle = seed, shuffle
         self.rank, self.world_size = rank, world_size
@@ -101,6 +104,7 @@ class NativeBatches[BatchT: TrainableBatch]:
             world_size=world_size,
             retrieval_group_size=self.retrieval_group_size,
             direct_adapter=self.direct_adapter,
+            post_adapt=self.post_adapt,
         )
 
     def __iter__(self) -> Iterator[BatchT]:
@@ -180,7 +184,10 @@ class NativeBatches[BatchT: TrainableBatch]:
                 value = read_pending.result()
                 if value is not None:
                     read_pending = reader.submit(read_ahead)
-            return None if value is None else self.adapter(value)
+            if value is None:
+                return None
+            batch = self.adapter(value)
+            return batch if self.post_adapt is None else self.post_adapt(batch)
 
         def close_source() -> None:
             close = getattr(source, "close", None)

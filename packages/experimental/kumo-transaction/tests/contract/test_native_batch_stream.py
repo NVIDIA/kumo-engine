@@ -129,13 +129,30 @@ def test_grouped_direct_hybrid_overlaps_read_and_preserves_reader_close(monkeypa
 
 def test_rank_selection_and_validation_order_are_native():
     task = Task()
-    with NativeBatches(task, adapt, batch_size=2, seed=9, shuffle=False) as batches:
+    decorated = []
+
+    def post_adapt(batch):
+        decorated.append(batch)
+        return batch
+
+    with NativeBatches(
+        task,
+        adapt,
+        batch_size=2,
+        seed=9,
+        shuffle=False,
+        retrieval_group_size=8,
+        direct_adapter=True,
+        post_adapt=post_adapt,
+    ) as batches:
         with batches.for_rank(1, 2) as ranked:
             assert len(ranked) == 2
-            list(ranked)
-            list(ranked)
+            delivered = [*ranked, *ranked]
+    assert len(decorated) == len(delivered)
+    assert all(a is b for a, b in zip(decorated, delivered, strict=True))
     assert all(c["rank"] == 1 and c["world_size"] == 2 for c in task.calls)
     assert all(c["epoch"] == 0 and not c["shuffle"] for c in task.calls)
+    assert all("model_adapter" not in c and "retrieval_group_size" not in c for c in task.calls)
 
 
 def test_active_sources_reject_concurrent_consumers():

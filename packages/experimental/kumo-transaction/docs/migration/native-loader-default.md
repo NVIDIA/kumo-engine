@@ -41,18 +41,16 @@ uv run --no-sync tfm smoke --recipe blueprint_v1
 uv run --no-sync tfm smoke --recipe blueprint_v2
 ```
 
-Graph and hybrid computation also require `--extra kumo`:
+Graph and hybrid recipes can use the same native installation:
 
 ```bash
-cd packages/experimental/kumo-transaction
-uv sync --frozen --extra dev --extra native --extra kumo
 uv run --no-sync tfm smoke --recipe gnn_encoder
 uv run --no-sync tfm smoke --recipe gnn_sequence
 ```
 
 The lockfile pins matching Kumo Engine packages, including the unpublished
 `kumo-pytorch` package and DiskGraph runtime, at
-`5c3a22cacc43e8de99531693e3b6612f0b34d637`. Install rustup, a C/C++ compiler
+`411ed60fe9f9db6eeb0736353b811c1fe057badb`. Install rustup, a C/C++ compiler
 and Linux build tools first. A cold native build can take tens of minutes.
 Do not install the older published `kumo-engine==1.0.1` bundle over these
 packages: it also owns the `diskgraph` namespace.
@@ -87,6 +85,15 @@ cutoff. A producer adapts one owned CPU lookahead batch while the consumer runs
 the model. It closes on completion, early stopping or error, before index
 resources are released.
 
+The built-in single-rank loader retrieves compatible padded histories for up
+to eight logical minibatches together, then delivers each minibatch in its
+original order. The Transaction adapter builds its event layout directly from
+fitted encodings. Hybrid batches also read ahead while the adapter runs.
+Graph-only, multi-rank and unsupported history layouts use ordinary
+per-minibatch delivery.
+The built-in single-rank DiskGraph worker default follows the CPU quota and
+affinity, capped at eight threads.
+
 The tensor adapter consumes delivered features, masks and clocks directly. It
 does not look up Python events or invoke a Python tokenizer during model
 batching. Native graph deliveries still pass the graph contracts, including
@@ -97,8 +104,7 @@ The original disjoint graph is validated before sharing. Hop ordering uses
 bounded tensor distance propagation and stable shell ordering. Scalar feature
 buffers may be borrowed during assembly; masked and stacked output features
 own their storage. Native buffers are never modified, and non-finite/missing
-values and finite-to-float32 overflow retain their existing rules. Producer
-lookahead and worker count are unchanged.
+values and finite-to-float32 overflow retain their existing rules.
 
 Undated profile attributes retain their static contract. Dated milestones are
 retrieved separately at the prediction cutoff and carry their own ages. They

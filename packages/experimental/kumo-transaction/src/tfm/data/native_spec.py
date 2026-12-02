@@ -56,18 +56,20 @@ class _AnchorFitSource:
     def sample_graph(self, *args: Any, **kwargs: Any) -> Any:
         return self.source.sample_graph(*args, **kwargs)
 
-    def materialize_anchors(self, table: Any, sample: Any, *, directory: Any = None) -> Any:
-        # Keep the same fitting view on the assembler and native iterator.
-        from kumo.pytorch.engines.native_anchors import NativeAnchors
-
-        return NativeAnchors(self, sample, table, directory=directory)
-
     @property
     def artifact_identity(self) -> Any:
         return self.source.artifact_identity
 
     def close(self) -> None:
         self.source.close()
+
+
+class _DiskGraphAnchorFitSource(_AnchorFitSource):
+    def materialize_anchors(self, table: Any, sample: Any, *, directory: Any = None) -> Any:
+        # Keep the same fitting view on the assembler and native iterator.
+        from kumo.pytorch.engines.native_anchors import NativeAnchors
+
+        return NativeAnchors(self, sample, table, directory=directory)
 
 
 class _AnchorFittedEngineBase:
@@ -84,7 +86,12 @@ class _AnchorFittedEngineBase:
         return str(self.engine.name)
 
     def open(self, *args: Any, **kwargs: Any) -> _AnchorFitSource:
-        return _AnchorFitSource(self.engine.open(*args, **kwargs))
+        from kumo.pytorch.engines.diskgraph import DiskGraphSource
+
+        source = self.engine.open(*args, **kwargs)
+        if isinstance(source, DiskGraphSource):
+            return _DiskGraphAnchorFitSource(source)
+        return _AnchorFitSource(source)
 
     def materialize_anchors(self, *args: Any, **kwargs: Any) -> Any:
         return self.engine.materialize_anchors(*args, **kwargs)

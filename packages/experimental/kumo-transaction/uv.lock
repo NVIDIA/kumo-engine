@@ -828,7 +828,7 @@ wheels = [
 [[package]]
 name = "diskgraph"
 version = "0.2.0"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fdiskgraph&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fdiskgraph&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 dependencies = [
     { name = "numpy" },
     { name = "pyarrow" },
@@ -1678,7 +1678,7 @@ wheels = [
 [[package]]
 name = "kumo-api"
 version = "3.0.0"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-api&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-api&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 dependencies = [
     { name = "numpy" },
     { name = "pandas" },
@@ -1691,13 +1691,14 @@ dependencies = [
 [[package]]
 name = "kumo-core"
 version = "0.1.0.dev1"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-core&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-core&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 dependencies = [
     { name = "diskgraph" },
     { name = "filelock" },
     { name = "fsspec" },
     { name = "kumo-api" },
     { name = "kumo-pql" },
+    { name = "kumo-settings" },
     { name = "matplotlib" },
     { name = "numpy" },
     { name = "optuna" },
@@ -1721,7 +1722,7 @@ dependencies = [
 [[package]]
 name = "kumo-pql"
 version = "0.1.0"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-pql&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-pql&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 dependencies = [
     { name = "antlr4-python3-runtime" },
     { name = "kumo-api" },
@@ -1731,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "kumo-pytorch"
 version = "1.0.0.dev0"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 dependencies = [
     { name = "diskgraph" },
     { name = "kumo-settings" },
@@ -1744,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "kumo-settings"
 version = "0.1.0.dev1"
-source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-settings&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637#5c3a22cacc43e8de99531693e3b6612f0b34d637" }
+source = { git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-settings&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb#411ed60fe9f9db6eeb0736353b811c1fe057badb" }
 
 [[package]]
 name = "lark"
@@ -4232,6 +4233,7 @@ kumo = [
     { name = "kumo-pytorch" },
 ]
 native = [
+    { name = "kumo-core" },
     { name = "kumo-pytorch" },
 ]
 notebooks = [
@@ -4254,9 +4256,10 @@ xgboost = [
 requires-dist = [
     { name = "ipykernel", marker = "extra == 'notebooks'", specifier = ">=6.29" },
     { name = "jupyter", marker = "extra == 'notebooks'", specifier = ">=1.0" },
-    { name = "kumo-core", marker = "extra == 'kumo'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-core&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637" },
-    { name = "kumo-pytorch", marker = "extra == 'kumo'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637" },
-    { name = "kumo-pytorch", marker = "extra == 'native'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=5c3a22cacc43e8de99531693e3b6612f0b34d637" },
+    { name = "kumo-core", marker = "extra == 'kumo'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-core&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb" },
+    { name = "kumo-core", marker = "extra == 'native'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fkumo-core&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb" },
+    { name = "kumo-pytorch", marker = "extra == 'kumo'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb" },
+    { name = "kumo-pytorch", marker = "extra == 'native'", git = "https://github.com/NVIDIA/kumo-engine.git?subdirectory=packages%2Fexperimental%2Fkumo-pytorch&rev=411ed60fe9f9db6eeb0736353b811c1fe057badb" },
     { name = "matplotlib", marker = "extra == 'notebooks'", specifier = ">=3.8" },
     { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6" },
     { name = "mkdocs-gen-files", marker = "extra == 'docs'", specifier = ">=0.5" },

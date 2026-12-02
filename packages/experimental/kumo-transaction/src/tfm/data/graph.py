@@ -563,9 +563,7 @@ def order_graph_by_hop(batch: GraphBatch, depth: int) -> GraphBatch:
             np.stack((inverse[source][index[0, selected]], inverse[target][index[1, selected]]))
         )
         clocks[role] = batch.edge_available_us[role][torch.from_numpy(selected)]
-        edge_counts[role] = tuple(
-            np.bincount(receiver_hops[selected], minlength=depth).tolist()
-        )
+        edge_counts[role] = tuple(np.bincount(receiver_hops[selected], minlength=depth).tolist())
     return replace(
         batch,
         node_features={name: x[orders[name]] for name, x in batch.node_features.items()},

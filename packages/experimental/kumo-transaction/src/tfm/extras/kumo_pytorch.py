@@ -13,7 +13,7 @@ from typing import Any
 
 from tfm.contracts.errors import ExtraUnavailableError
 
-SOURCE_REVISION = "5c3a22cacc43e8de99531693e3b6612f0b34d637"
+SOURCE_REVISION = "411ed60fe9f9db6eeb0736353b811c1fe057badb"
 
 
 def native_api() -> Any:
@@ -24,7 +24,7 @@ def native_api() -> Any:
     except ImportError as error:
         raise ExtraUnavailableError(
             "The native loader requires kumo-pytorch and DiskGraph from the pinned "
-            "Kumo Engine main revision. Run `uv sync --frozen --extra dev --extra native`; see "
+            "Kumo Engine revision. Run `uv sync --frozen --extra dev --extra native`; see "
             "examples/kumo-engine/README.md for build prerequisites. "
             "Choose data.loader: python explicitly for the reference loader."
         ) from error
