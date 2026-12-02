@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable, Generator, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -43,6 +44,8 @@ INITIAL_CREDITS = 2
 MAX_CREDITS = 64
 #: Reopened streams one pass may use before it gives up and raises.
 REROUTES = 16
+#: How often a waiting rank checks whether the leader fenced the stream's feeder.
+FENCE_CHECK = 1.0
 
 
 class StreamStalled(TimeoutError):
@@ -87,9 +90,11 @@ class Stream:
         stall_after: float | None = None,
         rank: int | None = None,
         slot: int | None = None,
+        fenced: Callable[[object], bool] | None = None,
     ) -> None:
         self._pipe = pipe
         self._stall_after = stall_after or None
+        self._fenced = fenced
         self.rank = rank
         self.slot = slot
         self.target: object = None  # what the runtime opened it on; read back on failure
@@ -155,10 +160,21 @@ class Stream:
     def take(self) -> Message | None:
         """The next message; a batch taken returns its credit to the producer."""
         self._drill()
-        try:
-            item = self._inbox.get(timeout=self._stall_after)
-        except queue.Empty:
-            raise StreamStalled(f"no message for {self._stall_after:.1f}s") from None
+        deadline = None if self._stall_after is None else time.monotonic() + self._stall_after
+        while True:
+            wait = FENCE_CHECK if self._fenced is not None else None
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise StreamStalled(f"no message for {self._stall_after:.1f}s")
+                wait = left if wait is None else min(wait, left)
+            try:
+                item = self._inbox.get(timeout=wait)
+                break
+            except queue.Empty:
+                # A host that vanished may never reset the connection: follow the roster.
+                if self._fenced is not None and self._fenced(self.target):
+                    raise wire.FencedError(f"the leader fenced {self.target}") from None
         if isinstance(item, BaseException):
             raise item
         if item is not None and item.kind == wire.BATCH:

@@ -316,6 +316,8 @@ def _serve_deal(
                 if stop.is_set():
                     return
                 built = host.chunk(key, arguments, chunk_anchors, chunk)
+                if stop.is_set():
+                    return
                 pipe.send(wire.COUNT, {"chunk": chunk, "count": len(built)})
                 chunk += producers
         except BaseException as error:
@@ -359,6 +361,8 @@ def _serve_deal(
         stop.set()
         with wanted:
             wanted.notify_all()
+        # The channel may free the stream once this returns; a send after that crashes (Flight).
+        ahead.join()
 
 
 # -- the producer process ----------------------------------------------------------------

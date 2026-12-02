@@ -6,13 +6,16 @@
 
 An instance boots, runs ``bootstrap`` (whatever puts kumo-pytorch on it: an AMI that has it
 does nothing), formats its instance-store NVMe as the feeder's data root, runs the feeder
-command and powers off when it exits. Shutdown behaviour is ``terminate``, so a feeder's
+command and powers off when it exits. A launch template carries the rest: image, instance
+profile, network, volumes; its user data runs first, as bootstrap, and its instance tags
+are kept. Shutdown behaviour is ``terminate``, so a feeder's
 exit (shutdown, or an expired lease) frees the machine. No auto-scaling group: nothing
 replaces an instance on its own.
 """
 
 from __future__ import annotations
 
+import base64
 import shlex
 from collections.abc import Iterator, Mapping, Sequence
 
@@ -38,7 +41,7 @@ set -x
 disk=$(lsblk -dpno NAME,MODEL | awk '/Instance Storage/ {{print $1; exit}}')
 mkdir -p {data_root}
 if [ -n "$disk" ]; then mkfs.ext4 -F -q "$disk" && mount "$disk" {data_root}; fi
-cd {workdir}
+{cd}
 {env} {command} --data-root {data_root}/{name}
 echo "feeder exited with $?"
 shutdown -h now
@@ -62,7 +65,7 @@ class Ec2Launcher:
         instance_profile: str | None = None,
         bootstrap: str = "",
         python: str = "python3",
-        workdir: str = "/",
+        workdir: str = "",
         data_root: str = "/nvme",
         volume_gb: int = 0,
         tags: Mapping[str, str] | None = None,
@@ -84,13 +87,37 @@ class Ec2Launcher:
         self.volume_gb = volume_gb
         self.tags = dict(tags or {})
         self._ec2 = boto3.client("ec2", region_name=region)
+        self._template_data: tuple[str, list[dict[str, str]]] | None = None
+
+    def _template(self) -> tuple[str, list[dict[str, str]]]:
+        """The launch template's user data (shebang dropped) and instance tags; once."""
+        if self.launch_template is None:
+            return "", []
+        if self._template_data is None:
+            versions = self._ec2.describe_launch_template_versions(
+                LaunchTemplateName=self.launch_template, Versions=["$Default"]
+            )["LaunchTemplateVersions"]
+            data = versions[0]["LaunchTemplateData"]
+            script = base64.b64decode(data.get("UserData", "")).decode()
+            lines = script.splitlines()
+            if lines and lines[0].startswith("#!"):
+                lines = lines[1:]
+            tags = [
+                {"Key": tag["Key"], "Value": tag["Value"]}
+                for spec in data.get("TagSpecifications", [])
+                if spec["ResourceType"] == "instance"
+                for tag in spec["Tags"]
+            ]
+            self._template_data = ("\n".join(lines), tags)
+        return self._template_data
 
     def user_data(self, spec: FeederSpec) -> str:
         command = [self.python if part == PYTHON else part for part in spec.command]
+        template, _ = self._template()
         return _USER_DATA.format(
-            bootstrap=self.bootstrap,
+            bootstrap="\n".join(part for part in (template, self.bootstrap) if part),
             data_root=shlex.quote(self.data_root),
-            workdir=shlex.quote(self.workdir),
+            cd=f"cd {shlex.quote(self.workdir)}" if self.workdir else "",
             env=" ".join(f"{key}={shlex.quote(value)}" for key, value in spec.env.items()),
             command=shlex.join(command),
             name=spec.labels.name(),
@@ -98,13 +125,16 @@ class Ec2Launcher:
 
     def _request(self, spec: FeederSpec) -> dict[str, object]:
         labels = spec.labels
-        tags = [
-            {"Key": "Name", "Value": labels.name()},
-            {"Key": JOB, "Value": labels.job_id},
-            {"Key": SLOT, "Value": str(labels.slot)},
-            {"Key": INCARNATION, "Value": str(labels.incarnation)},
-            *({"Key": key, "Value": value} for key, value in self.tags.items()),
-        ]
+        _, template_tags = self._template()
+        merged = {
+            **{tag["Key"]: tag["Value"] for tag in template_tags},
+            **self.tags,
+            "Name": labels.name(),
+            JOB: labels.job_id,
+            SLOT: str(labels.slot),
+            INCARNATION: str(labels.incarnation),
+        }
+        tags = [{"Key": key, "Value": value} for key, value in merged.items()]
         request: dict[str, object] = {
             "MinCount": 1,
             "MaxCount": 1,

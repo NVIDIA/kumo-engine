@@ -781,6 +781,14 @@ class _HostedTask:
         faults.record("stream opened", rank=rank, target=stream.target, generation=generation)
         return stream
 
+    def _fenced(self, target: object) -> bool:
+        """The leader no longer serves this (slot, incarnation, producer): its slot is empty
+        or holds a newer incarnation in the newest roster this rank has seen."""
+        if not isinstance(target, tuple):
+            return False
+        feeder = self._runtime._latest_topology().slot(target[0])
+        return feeder is None or feeder.incarnation != target[1]
+
     def _exclude(self, target: tuple[int, int, int], error: BaseException, rank: int) -> None:
         """Stop using a producer; a stalled one takes its whole feeder with it (it is paused)."""
         slot, incarnation, local = target
@@ -857,7 +865,7 @@ class _HostedTask:
         def make(pipe: Pipe, slot: int) -> Stream:
             return Stream(
                 pipe, budget=runtime.prefetch, streams=count, stats=runtime.stats,
-                stall_after=self._stall_after, rank=rank, slot=slot,
+                stall_after=self._stall_after, rank=rank, slot=slot, fenced=self._fenced,
             )
 
         def open_stream(k: int, taken: int, failure: tuple[Stream, BaseException] | None) -> Stream:
@@ -888,7 +896,7 @@ class _HostedTask:
             def make(pipe: Pipe, slot: int) -> Stream:
                 return Stream(
                     pipe, budget=runtime.prefetch, streams=count, counts=counts, stats=runtime.stats,
-                    stall_after=self._stall_after, rank=rank, slot=slot,
+                    stall_after=self._stall_after, rank=rank, slot=slot, fenced=self._fenced,
                 )
 
             request = {
