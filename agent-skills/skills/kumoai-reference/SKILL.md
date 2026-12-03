@@ -98,6 +98,11 @@ Before returning code:
   (`kumoai-reference/references/kumo_finetuning_sdk.md` §3.3), never the Kumo connector, and
   prints each table, the number kept and the count. It reports; it never filters or aggregates.
 - Confirm that the output table in the generated code matches the output location from the original request.
+- In every read-only check cell, quote each table and column name exactly as preflight listed
+  it (`"orders"`, `"delivered_date"`): Snowflake upper-cases an unquoted name, and a lower-case
+  table then "does not exist or not authorized". When a check cell fails, fix the cell and keep
+  it; never remove a check to get the notebook through. Its printed result is what the report
+  leads with.
 - Check against known error patterns in `kumoai-reference/references/troubleshooting_signals.md`.
 
 ---
