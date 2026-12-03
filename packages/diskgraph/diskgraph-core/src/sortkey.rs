@@ -114,6 +114,11 @@ impl SortKeyDecoder {
         self.has_weight
     }
 
+    /// Whether the relation stores an edge timestamp.
+    pub fn has_timestamp(&self) -> bool {
+        self.has_timestamp
+    }
+
     /// Whether descending stored keys guarantee nonincreasing decoded timestamps.
     pub fn timestamps_follow_packed_order(&self, stored_bits: u8) -> bool {
         !self.has_timestamp
@@ -349,6 +354,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
 
@@ -429,6 +435,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -490,6 +497,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::UInt16,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -517,6 +525,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float16,
                 },
+                sampling_index: true,
             }),
         };
         let decoder_f16 = SortKeyDecoder::new(&meta_f16);
@@ -584,6 +593,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Byte,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -665,6 +675,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
         let encoder = SortKeyEncoder::new(&meta);
@@ -839,6 +850,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Byte,
                 },
+                sampling_index: true,
             }),
         };
         let encoder = SortKeyEncoder::new(&meta);

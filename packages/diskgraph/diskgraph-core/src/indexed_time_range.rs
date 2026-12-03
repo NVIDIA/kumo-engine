@@ -137,6 +137,7 @@ mod tests {
                         meta.weight = Some(EdgeSortKeyWeightMetadata {
                             table: "events".into(), expr: "amount".into(),
                             encoding: EdgeSortKeyWeightEncoding { dtype: EdgeSortKeyWeightKind::Byte },
+                            sampling_index: true,
                         });
                     }
                     let clock = IndexedTimeRange::matching(Some(&meta), "events", "time").unwrap();

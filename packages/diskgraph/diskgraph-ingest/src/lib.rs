@@ -6966,6 +6966,7 @@ struct SortKeyWeightConfig {
     table: String,
     expr: String,
     encoding: WeightEncodingSpec,
+    sampling_index: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -7061,6 +7062,7 @@ fn build_relation_sort_key_config(
             table: w.table.clone(),
             expr: w.expr.clone(),
             encoding,
+            sampling_index: w.sampling_index,
         }
     });
     if width_bits == 0 {
@@ -7106,6 +7108,7 @@ fn build_sort_key_metadata(cfg: &RelationSortKeyConfig) -> EdgeSortKeyMetadata {
                     WeightEncodingKind::Float32 => EdgeSortKeyWeightKind::Float32,
                 },
             },
+            sampling_index: w.sampling_index,
         }),
     }
 }

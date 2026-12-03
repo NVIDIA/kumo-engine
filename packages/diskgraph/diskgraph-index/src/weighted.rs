@@ -124,6 +124,17 @@ impl<'a> WeightedRow<'a> {
         self.tree
     }
 
+    /// Destination stored for the entry at row position `pos`.
+    #[inline]
+    pub fn dst(&self, pos: u32) -> u64 {
+        let at = &self.alias[pos as usize * (12 + 2 * self.width) + 12..];
+        if self.width == 4 {
+            u64::from(u32_at(at))
+        } else {
+            u64_at(at)
+        }
+    }
+
     /// Walker alias draw. Caller supplies a uniform slot and an integer coin in [0, total).
     #[inline]
     pub fn probe(&self, slot: u32, coin: u64) -> (u32, u64) {
@@ -172,7 +183,7 @@ impl WeightedWriter {
             let key = rel
                 .dest_sort_key
                 .as_ref()
-                .filter(|key| key.weight.is_some());
+                .filter(|key| key.weight.as_ref().is_some_and(|w| w.sampling_index));
             if let Some(key) = key {
                 fingerprint.update(serde_json::to_vec(key)?);
             }

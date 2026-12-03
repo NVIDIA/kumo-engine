@@ -2,41 +2,88 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact sampling without replacement from a timestamp-visible suffix of packed edges.
+//! Weighted sampling without replacement from a timestamp-visible suffix of packed edges.
 use crate::edge_unpacker::EdgeUnpacker;
 use crate::errors::{EngineError, Result};
 use diskgraph_core::sortkey::SortKeyDecoder;
-use diskgraph_index::weighted::{weight_parts, WeightedRow};
-use num_bigint::{BigUint, RandBigInt};
+use diskgraph_index::weighted::WeightedRow;
 use rand::distributions::{Distribution, Uniform};
 use rand::{Rng, SeedableRng};
 use smallvec::SmallVec;
-use std::collections::HashSet;
-use std::ops::SubAssign;
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 
 type Picks = SmallVec<[(u32, u64); 32]>;
 
+/// A time decay applied to each edge's weight by its age in clock ticks.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Decay {
+    /// `exp(-rate * age)`.
+    Exponential { rate: f64 },
+    /// `max(0, 1 - age / span)`.
+    Linear { span: f64 },
+}
+
+impl Decay {
+    fn factor(self, age: f64) -> f64 {
+        match self {
+            Self::Exponential { rate } => (-rate * age).exp(),
+            Self::Linear { span } => (1.0 - age / span).max(0.0),
+        }
+    }
+}
+
+/// Draw up to `k` visible entries in proportion to their weights, without replacement.
+///
+/// `edges` is the timestamp-visible suffix of the row. `mask`, when present, hides further
+/// destinations (for example facts after the batch's pseudo time). `decay` multiplies each
+/// stored weight (1 when the relation stores none) by its decay at the edge's age before
+/// the anchor, or before the newest visible edge when the root has no anchor. Exponential
+/// ages always count from the newest visible edge: that only rescales every weight by the
+/// same factor, and keeps long histories from underflowing to zero. Decay needs `row: None`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sample(
     row: Option<WeightedRow<'_>>,
     mut edges: EdgeUnpacker<'_>,
     decoder: &SortKeyDecoder,
     k: usize,
     seed: Option<u64>,
-    visible_dst: impl Fn(u64) -> bool,
+    mask: Option<impl Fn(u64) -> bool>,
+    decay: Option<(Decay, Option<i64>)>,
     mut emit: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
+    debug_assert!(decay.is_none() || row.is_none());
     let visible = edges.len();
     if visible == 0 || k == 0 || row.is_some_and(|r| r.total() == 0) {
         return Ok(());
     }
-    let weight = |dst, key| {
-        if visible_dst(dst) {
-            decoder
-                .decode_weight(key)
-                .filter(|w| w.is_finite() && *w > 0.0)
-        } else {
-            None
+    let shown = |dst| mask.as_ref().is_none_or(|m| m(dst));
+    let reference = decay.and_then(|(decay, anchor)| match (decay, anchor) {
+        (Decay::Linear { .. }, Some(at)) => Some(at),
+        _ => {
+            let (mut dst, mut key) = ([0], [0]);
+            (edges.clone().unpack_batch(&mut dst, &mut key) == 1)
+                .then(|| decoder.decode(key[0]).0)
+                .flatten()
         }
+    });
+    let weight = |dst, key| {
+        if !shown(dst) {
+            return None;
+        }
+        let stored = match (decoder.decode_weight(key), decay) {
+            (Some(w), _) => w,
+            (None, Some(_)) => 1.0,
+            (None, None) => return None,
+        };
+        let w = match decay {
+            None => stored,
+            Some((decay, _)) => {
+                let age = (reference? - decoder.decode(key).0?).max(0) as f64;
+                stored * decay.factor(age)
+            }
+        };
+        (w.is_finite() && w > 0.0).then_some(w)
     };
     if k >= visible {
         return scan(&mut edges, visible, |_, dst, key| {
@@ -50,54 +97,88 @@ pub(super) fn sample(
     let mut picks = Picks::new();
     if let Some(row) = row {
         let first = row.count() as usize - visible;
-        if k >= visible.div_ceil(4) {
-            let mut selected = vec![0u64; visible.div_ceil(64)];
-            let mut wanted = k;
-            if first == 0 && k == visible / 2 {
-                wanted = propose(row, k, k.saturating_mul(8), &mut rng, |pos, _| {
-                    let word = &mut selected[pos as usize / 64];
-                    let bit = 1 << (pos % 64);
-                    let fresh = *word & bit == 0;
-                    *word |= bit;
-                    fresh
-                });
-            }
-            if wanted > 0 {
-                complete_from_tree(
-                    row.fenwick_bytes(),
-                    &mut selected,
-                    visible,
-                    wanted,
-                    &mut rng,
-                );
-            }
-            return emit_bits(edges, visible, &selected, emit);
+        let tree = row.fenwick_bytes();
+        // Without a timestamp cutoff the visible mass is the stored total; skip the tree reads.
+        let visible_mass = if first == 0 {
+            row.total()
+        } else {
+            tree_prefix(tree, visible)
+        };
+        if visible_mass == 0 {
+            return Ok(());
         }
-        let mut occupied = 0u64;
-        let wanted = propose(
-            row,
-            k,
-            k.saturating_mul(16).max(128),
+        let mut wanted = k;
+        if k < visible.div_ceil(4) {
+            let budget = k.saturating_mul(16).max(128);
+            // A proposal lands in the timestamp-visible suffix with probability
+            // visible_mass / total. Probe only when that should finish within half the
+            // budget; a restrictive cutoff reads the visible tree prefix instead.
+            if (k as u128) * u128::from(row.total()) * 2
+                <= (budget as u128) * u128::from(visible_mass)
+            {
+                let mut occupied = 0u64;
+                wanted = propose(row, k, budget, &mut rng, |pos, dst| {
+                    if (pos as usize) < first || !shown(dst) {
+                        return false;
+                    }
+                    let local = pos - first as u32;
+                    let bit = 1u64 << (local % 64);
+                    if occupied & bit != 0 && picks.iter().any(|&(i, _)| i == local) {
+                        return false;
+                    }
+                    occupied |= bit;
+                    picks.push((local, dst));
+                    true
+                });
+                if wanted == 0 {
+                    return emit_picks(&mut picks, emit);
+                }
+            }
+        }
+        let mut selected = vec![0u64; visible.div_ceil(64)];
+        for &(local, _) in &picks {
+            selected[local as usize / 64] |= 1 << (local % 64);
+        }
+        if picks.is_empty() && first == 0 && k == visible / 2 {
+            wanted = propose(row, k, k.saturating_mul(8), &mut rng, |pos, dst| {
+                if !shown(dst) {
+                    return false;
+                }
+                let word = &mut selected[pos as usize / 64];
+                let bit = 1 << (pos % 64);
+                let fresh = *word & bit == 0;
+                *word |= bit;
+                fresh
+            });
+        }
+        // Skewed rows and stalled proposals continue from the stored tree. Masked entries
+        // are discovered on draw and removed, which keeps the draw conditional on visibility.
+        let hidden = mask
+            .as_ref()
+            .map(|m| move |local: usize| !m(row.dst((first + local) as u32)));
+        wanted = complete_from_tree(
+            tree,
+            &mut selected,
+            visible,
+            wanted,
             &mut rng,
-            |pos, dst| {
-                if (pos as usize) < first {
-                    return false;
-                }
-                let local = pos - first as u32;
-                let bit = 1u64 << (local % 64);
-                if occupied & bit != 0 && picks.iter().any(|&(i, _)| i == local) {
-                    return false;
-                }
-                occupied |= bit;
-                picks.push((local, dst));
-                true
-            },
+            hidden,
+            k.max(64),
         );
         if wanted == 0 {
-            return emit_picks(&mut picks, emit);
+            return emit_bits(edges, visible, &selected, emit);
+        }
+        // The mask hid too many draws. Continue exactly from the accepted entries.
+        picks.clear();
+        for (block, &word) in selected.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let local = block * 64 + bits.trailing_zeros() as usize;
+                picks.push((local as u32, row.dst((first + local) as u32)));
+                bits &= bits - 1;
+            }
         }
     }
-    // Continue from accepted proposals when skew or a restrictive cutoff exhausts the budget.
     complete_from_packed(edges, k, &mut picks, weight, &mut rng)?;
     emit_picks(&mut picks, emit)
 }
@@ -156,16 +237,26 @@ fn emit_bits(
     Ok(())
 }
 
-struct Fenwick<T> {
-    nodes: Vec<T>,
+fn tree_node(raw: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(raw[(i - 1) * 8..i * 8].try_into().unwrap())
 }
 
-impl<T> Fenwick<T>
-where
-    T: PartialOrd,
-    for<'a> T: SubAssign<&'a T>,
-{
-    fn remove(&mut self, pos: usize, weight: &T) {
+/// Total stored mass of the first `n` leaves of a persisted (reversed) tree.
+fn tree_prefix(raw: &[u8], mut n: usize) -> u64 {
+    let mut sum = 0;
+    while n != 0 {
+        sum += tree_node(raw, n);
+        n &= n - 1;
+    }
+    sum
+}
+
+struct Fenwick {
+    nodes: Vec<u64>,
+}
+
+impl Fenwick {
+    fn remove(&mut self, pos: usize, weight: u64) {
         let mut i = pos + 1;
         while i < self.nodes.len() {
             self.nodes[i] -= weight;
@@ -175,22 +266,20 @@ where
 
     // Return both the selected leaf and the ticket relative to its start.
     #[inline]
-    fn locate(&self, mut ticket: T) -> (usize, T) {
+    fn locate(&self, mut ticket: u64) -> (usize, u64) {
         let mut pos = 0;
         let mut step = 1usize << (self.nodes.len() - 1).ilog2();
         while step > 0 {
             let next = pos + step;
             if next < self.nodes.len() && self.nodes[next] <= ticket {
-                ticket -= &self.nodes[next];
+                ticket -= self.nodes[next];
                 pos = next;
             }
             step >>= 1;
         }
         (pos, ticket)
     }
-}
 
-impl Fenwick<u64> {
     fn leaf(&self, pos: usize) -> u64 {
         let i = pos + 1;
         let mut value = self.nodes[i];
@@ -204,13 +293,18 @@ impl Fenwick<u64> {
     }
 }
 
+/// Draw `wanted` more entries from the visible tree prefix, skipping `selected` ones.
+/// `hidden` reports masked entries by visible position; each is removed when drawn, at
+/// most `rejections` times. Returns how many draws remain when that limit is reached.
 fn complete_from_tree(
     raw: &[u8],
     selected: &mut [u64],
     visible: usize,
-    wanted: usize,
+    mut wanted: usize,
     rng: &mut impl Rng,
-) {
+    hidden: Option<impl Fn(usize) -> bool>,
+    mut rejections: usize,
+) -> usize {
     // The persisted tree uses reverse edge order: a timestamp-visible suffix is a tree prefix.
     let mut nodes = Vec::with_capacity(visible + 1);
     nodes.push(0);
@@ -222,46 +316,80 @@ fn complete_from_tree(
             .map(|&bytes| u64::from_le_bytes(bytes)),
     );
     let mut tree = Fenwick { nodes };
-    let mut remaining = 0;
-    let mut i = visible;
-    while i != 0 {
-        remaining += tree.nodes[i];
-        i &= i - 1;
-    }
+    let mut remaining = tree_prefix(raw, visible);
     for (block, &word) in selected.iter().enumerate() {
         let mut bits = word;
         while bits != 0 {
             let pos = visible - 1 - (block * 64 + bits.trailing_zeros() as usize);
             let weight = tree.leaf(pos);
-            tree.remove(pos, &weight);
+            tree.remove(pos, weight);
             remaining -= weight;
             bits &= bits - 1;
         }
     }
-    for _ in 0..wanted {
-        if remaining == 0 {
-            break;
-        }
+    while wanted > 0 && remaining > 0 {
         let ticket = rng.gen_range(0..remaining);
         let (pos, _) = tree.locate(remaining - 1 - ticket);
         let weight = tree.leaf(pos);
-        tree.remove(pos, &weight);
+        tree.remove(pos, weight);
         remaining -= weight;
         let physical = visible - 1 - pos;
+        if hidden.as_ref().is_some_and(|h| h(physical)) {
+            if rejections == 0 {
+                return wanted;
+            }
+            rejections -= 1;
+            continue;
+        }
         selected[physical / 64] |= 1 << (physical % 64);
+        wanted -= 1;
+    }
+    0
+}
+
+struct Key {
+    log: f64,
+    pos: u32,
+    dst: u64,
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.log
+            .total_cmp(&other.log)
+            .then(self.pos.cmp(&other.pos))
+    }
+}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Key {}
+
+/// A uniform draw in (0, 1].
+fn open_unit(rng: &mut impl Rng) -> f64 {
+    1.0 - rng.gen::<f64>()
+}
+
+/// Weight to skip before the next reservoir replacement, given the smallest log key.
+fn skip_mass(threshold: f64, rng: &mut impl Rng) -> f64 {
+    if threshold < 0.0 {
+        open_unit(rng).ln() / threshold
+    } else {
+        f64::INFINITY
     }
 }
 
-// Every positive stored weight (Float16/32 or an unsigned integer) is a multiple of 2^-149.
-// Wide integers keep even the smallest positive Float32 selectable next to the largest.
-fn exact_mass(weight: f64) -> BigUint {
-    let (mantissa, exp) = weight_parts(weight);
-    BigUint::from(mantissa) << (exp + 149) as usize
-}
-
-// Build at most k block totals. One ticket chooses a block and its residual selects
-// the entry. This takes one initial scan and at most k scans of ceil(visible/k) edges,
-// with O(k) scratch even for a high-degree row with arbitrary destination visibility.
+// Continue successive draws in one streaming pass with O(k) scratch, using the
+// Efraimidis-Spirakis exponential-jump reservoir. Given the accepted `picks`, the remaining
+// draws are proportional to weight among the unpicked eligible entries. Keys are kept as
+// logarithms so Float16, Float32 and integer weights of any magnitude stay comparable.
 fn complete_from_packed(
     edges: EdgeUnpacker<'_>,
     k: usize,
@@ -269,60 +397,45 @@ fn complete_from_packed(
     weight: impl Fn(u64, u64) -> Option<f64>,
     rng: &mut impl Rng,
 ) -> Result<()> {
+    let Some(wanted) = k.checked_sub(picks.len()).filter(|&n| n > 0) else {
+        return Ok(());
+    };
+    let mut used: SmallVec<[u32; 32]> = picks.iter().map(|&(pos, _)| pos).collect();
+    used.sort_unstable();
+    let mut used = used.into_iter().peekable();
+    let mut reservoir: BinaryHeap<Reverse<Key>> = BinaryHeap::with_capacity(wanted);
+    let mut skip = 0.0;
     let visible = edges.len();
-    let width = visible.div_ceil(k);
-    let mut nodes = vec![BigUint::default(); visible.div_ceil(width) + 1];
-    let mut used: HashSet<u32> = picks.iter().map(|&(pos, _)| pos).collect();
     scan(&mut edges.clone(), visible, |pos, dst, key| {
-        if !used.contains(&(pos as u32)) {
-            if let Some(w) = weight(dst, key) {
-                nodes[pos / width + 1] += exact_mass(w);
-            }
+        let pos = pos as u32;
+        if used.next_if_eq(&pos).is_some() {
+            return Ok(());
         }
+        let Some(w) = weight(dst, key) else {
+            return Ok(());
+        };
+        if reservoir.len() < wanted {
+            let log = open_unit(rng).ln() / w;
+            reservoir.push(Reverse(Key { log, pos, dst }));
+            if reservoir.len() == wanted {
+                skip = skip_mass(reservoir.peek().unwrap().0.log, rng);
+            }
+            return Ok(());
+        }
+        skip -= w;
+        if skip > 0.0 {
+            return Ok(());
+        }
+        // The entrant's key is uniform above the current threshold raised to its weight.
+        let mut top = reservoir.peek_mut().unwrap();
+        let threshold = top.0.log;
+        let log = (rng.gen::<f64>() * (threshold * w).exp_m1()).ln_1p() / w;
+        *top = Reverse(Key { log, pos, dst });
+        drop(top);
+        skip = skip_mass(reservoir.peek().unwrap().0.log, rng);
         Ok(())
     })?;
-    let mut remaining: BigUint = nodes.iter().sum();
-    for i in 1..nodes.len() {
-        let parent = i + i.isolate_lowest_one();
-        if parent < nodes.len() {
-            let (left, right) = nodes.split_at_mut(parent);
-            right[0] += &left[i];
-        }
-    }
-    let mut tree = Fenwick { nodes };
-    let zero = BigUint::default();
-    while picks.len() < k && remaining > zero {
-        let (block, mut ticket) = tree.locate(rng.gen_biguint_below(&remaining));
-        let start = block * width;
-        let mut slice = edges.clone();
-        slice.advance(start);
-        let mut drawn = None;
-        scan(
-            &mut slice,
-            width.min(visible - start),
-            |offset, dst, key| {
-                let pos = (start + offset) as u32;
-                if drawn.is_none() && !used.contains(&pos) {
-                    if let Some(w) = weight(dst, key) {
-                        let mass = exact_mass(w);
-                        if ticket < mass {
-                            drawn = Some((pos, dst, mass));
-                        } else {
-                            ticket -= mass;
-                        }
-                    }
-                }
-                Ok(())
-            },
-        )?;
-        let (pos, dst, mass) = drawn.ok_or_else(|| {
-            EngineError::DataCorruption("weighted ticket outside packed edges".into())
-        })?;
-        used.insert(pos);
-        picks.push((pos, dst));
-        tree.remove(block, &mass);
-        remaining -= mass;
-    }
+    picks.extend(reservoir.into_iter().map(|Reverse(key)| (key.pos, key.dst)));
     Ok(())
 }
 
@@ -353,6 +466,116 @@ mod tests {
     use diskgraph_index::layout::RelationLayout;
     use rand_chacha::ChaCha8Rng;
 
+    const NO_MASK: Option<fn(usize) -> bool> = None;
+
+    fn tree_bytes(physical: &[u64]) -> Vec<u8> {
+        let mut nodes: Vec<u64> = physical.iter().rev().copied().collect();
+        for i in 1..=nodes.len() {
+            let parent = i + i.isolate_lowest_one();
+            if parent <= nodes.len() {
+                nodes[parent - 1] += nodes[i - 1];
+            }
+        }
+        nodes.into_iter().flat_map(u64::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn tree_draws_skip_masked_entries_and_report_an_exhausted_budget() {
+        // Physical order [1000, 9, 1]; the mask hides the heavy entry.
+        let raw = tree_bytes(&[1000, 9, 1]);
+        assert_eq!(tree_prefix(&raw, 3), 1010);
+        let mut rng = ChaCha8Rng::seed_from_u64(29);
+        let mut nine = 0;
+        for _ in 0..4000 {
+            let mut selected = [0];
+            let left = complete_from_tree(
+                &raw,
+                &mut selected,
+                3,
+                1,
+                &mut rng,
+                Some(|p: usize| p == 0),
+                1,
+            );
+            assert_eq!(left, 0);
+            assert!(matches!(selected[0], 0b010 | 0b100));
+            nine += usize::from(selected[0] == 0b010);
+        }
+        // P(9) = 0.9; four standard deviations is about 76 draws.
+        assert!((3524..=3676).contains(&nine), "{nine}");
+        // Without a rejection allowance the first masked draw hands back the request.
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let mut selected = [0];
+        let left = complete_from_tree(
+            &raw,
+            &mut selected,
+            3,
+            2,
+            &mut rng,
+            Some(|p: usize| p == 0),
+            0,
+        );
+        assert_eq!(selected[0] & 1, 0);
+        assert!(left > 0 || selected[0] == 0b110);
+    }
+
+    #[test]
+    fn streaming_draws_match_successive_sampling_without_replacement() {
+        let layout = RelationLayout {
+            relation_id: 0,
+            dst_bits: 4,
+            dst_mask: 15,
+            dest_sort_key_bits: Some(4),
+            dest_sort_key_mask: Some(15),
+            entry_bytes: 1,
+        };
+        // Destinations 0..4 carry weights 1, 2, 3, 4 in their sort-key nibble.
+        let data = [0x10, 0x21, 0x32, 0x43];
+        let w = [1.0, 2.0, 3.0, 4.0];
+        let total: f64 = w.iter().sum();
+        // Exact inclusion probability for two successive proportional draws.
+        let expected: Vec<f64> = (0..4)
+            .map(|i| {
+                w[i] / total
+                    + (0..4)
+                        .filter(|&j| j != i)
+                        .map(|j| w[j] / total * w[i] / (total - w[j]))
+                        .sum::<f64>()
+            })
+            .collect();
+        let trials = 40_000;
+        let mut counts = [0usize; 4];
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        for _ in 0..trials {
+            let mut picks = Picks::new();
+            complete_from_packed(
+                EdgeUnpacker::new(&data, &layout),
+                2,
+                &mut picks,
+                |_, key| Some(key as f64),
+                &mut rng,
+            )
+            .unwrap();
+            assert_eq!(picks.len(), 2);
+            assert_ne!(picks[0].0, picks[1].0);
+            for &(pos, dst) in &picks {
+                assert_eq!(pos as u64, dst);
+                counts[pos as usize] += 1;
+            }
+        }
+        for i in 0..4 {
+            let p = expected[i];
+            let sd = (trials as f64 * p * (1.0 - p)).sqrt();
+            let diff = (counts[i] as f64 - trials as f64 * p).abs();
+            assert!(
+                diff < 4.5 * sd,
+                "entry {i}: {} vs {}",
+                counts[i],
+                trials as f64 * p
+            );
+        }
+    }
+
     #[test]
     fn integer_ticket_boundaries_at_u64_max() {
         let huge = u64::MAX - 3;
@@ -363,7 +586,7 @@ mod tests {
         assert_eq!(tree.locate(huge - 1), (1, huge - 1));
         assert_eq!(tree.locate(huge), (2, 0));
         assert_eq!(tree.locate(u64::MAX - 1), (3, 0));
-        tree.remove(1, &huge);
+        tree.remove(1, huge);
         assert_eq!(tree.locate(2), (3, 0));
     }
 
@@ -379,7 +602,8 @@ mod tests {
         let mut heavy = 0;
         for _ in 0..2000 {
             let mut selected = [1];
-            complete_from_tree(&raw, &mut selected, 3, 1, &mut rng);
+            let left = complete_from_tree(&raw, &mut selected, 3, 1, &mut rng, NO_MASK, 0);
+            assert_eq!(left, 0);
             assert!(matches!(selected[0], 0b011 | 0b101));
             heavy += usize::from(selected[0] == 0b011);
         }
@@ -406,11 +630,6 @@ mod tests {
             0.,
             f64::from(u32::MAX),
         ];
-        assert_eq!(exact_mass(quantum), BigUint::from(1u32));
-        assert_eq!(
-            exact_mass(f64::from(u32::MAX)),
-            BigUint::from(u32::MAX) << 149
-        );
         let mut rng = ChaCha8Rng::seed_from_u64(53);
         let mut heavy = 0;
         for _ in 0..2000 {

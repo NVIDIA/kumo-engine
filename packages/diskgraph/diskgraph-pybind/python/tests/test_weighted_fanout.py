@@ -5,6 +5,7 @@
 """Native fanout samples individual indexed edges using their stored weights."""
 
 import json
+import math
 from collections import Counter
 from shutil import copytree
 
@@ -185,6 +186,29 @@ def test_first_visit_dense_and_full_fanouts(weighted_hub):
             assert set(selected) <= positive
 
 
+def test_sampling_index_opt_out_keeps_weighted_draws(tmp_path):
+    # Degree 4,098 would be indexed by default; the relation opts out at ingest.
+    weights = [9.0, 1.0] + [1.0] * 4096
+    times = [60, 60] + [120] * 4096
+    engine, rel, *_ = build_graph(
+        tmp_path, times_override=times, weights=weights, sampling_index=False
+    )
+    path = tmp_path / "index"
+    assert not list(path.rglob("weighted.bin"))
+    assert any('"sampling_index":false' in p.read_text().replace(" ", "")
+               for p in path.rglob("*.json"))
+    nine, one = engine.lookup_node_ids("events", pa.array([0, 1]))
+    [picked] = _sample(engine, [_fanout(rel, 25)], [120])[rel]
+    assert len(set(picked)) == 25
+    draws = Counter()
+    for seed in range(256):
+        engine = dg.SamplerEngine(str(path), random_seed=seed, num_threads=1)
+        [[hit]] = _sample(engine, [_fanout(rel, 1)], [60])[rel]
+        draws[hit] += 1
+    assert set(draws) == {nine, one}
+    assert 0.82 <= draws[nine] / 256 <= 0.97
+
+
 def test_wide_weight_range_reaches_small_remaining_entries(tmp_path):
     # The common-unit integer total would require over 180 bits.
     weights = [2.0**90, 2.0**-90, 9 * 2.0**-90] + [0.0] * 8190
@@ -198,3 +222,38 @@ def test_wide_weight_range_reaches_small_remaining_entries(tmp_path):
         draws.update(set(pair) - {heavy})
     assert set(draws) == {one, nine}
     assert 0.8 < draws[nine] / 256 < 0.97
+
+
+def _shares(path, rel, ids, mode, cutoff, draws=400):
+    counts = Counter()
+    for seed in range(draws):
+        engine = dg.SamplerEngine(str(path), random_seed=seed, num_threads=1)
+        [[hit]] = _sample(engine, [_fanout(rel, 1, mode=mode)], [cutoff])[rel]
+        counts[ids.index(hit)] += 1
+    return [counts[i] / draws for i in range(len(ids))]
+
+
+@pytest.mark.parametrize("weights", [None, [4.0, 1.0, 1.0]])
+def test_time_decay_multiplies_stored_weights_by_age(tmp_path, weights):
+    # Edges one hour apart; without stored weights every edge starts at weight 1.
+    times = [0, 3600, 7200]
+    engine, rel, *_ = build_graph(tmp_path, times_override=times, weights=weights)
+    ids = engine.lookup_node_ids("events", pa.array([0, 1, 2]))
+    base = weights or [1.0, 1.0, 1.0]
+    path = tmp_path / "index"
+
+    def expect(factors):
+        mass = [w * f for w, f in zip(base, factors)]
+        return [m / sum(mass) for m in mass]
+
+    hourly = dg.WeightedSampling(dg.ExponentialDecay(math.log(2) / 3600))
+    got = _shares(path, rel, ids, hourly, 7200)
+    assert got == pytest.approx(expect([0.25, 0.5, 1.0]), abs=0.08)
+    # Linear weight reaches zero two hours before the anchor, so the oldest edge never wins.
+    linear = dg.WeightedSampling(dg.LinearDecay(7200))
+    got = _shares(path, rel, ids, linear, 7200)
+    assert got[0] == 0
+    assert got == pytest.approx(expect([0.0, 0.5, 1.0]), abs=0.08)
+    # Ages count from each root's own anchor; later edges stay hidden.
+    got = _shares(path, rel, ids, linear, 3600)
+    assert got == pytest.approx(expect([0.5, 1.0, 0.0]), abs=0.08)

@@ -125,6 +125,9 @@ Notes:
 - Encodings:
   - timestamp `kind`: `int8|int16|int32`
   - weight `dtype`: `byte|uint16|uint32|float16|float32`
+- A graph-config weight accepts `"sampling_index": false` to skip the raw-weight
+  sampling index for rows of at least 2,048 edges. The default builds it; see the
+  [index format](../diskgraph-index/README.md#raw-weight-index) for its size.
 
 ### ColumnSpec
 

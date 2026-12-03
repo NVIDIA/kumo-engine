@@ -502,6 +502,28 @@ fn node_key(type_id: usize, global_id: u64) -> u64 {
     (global_id << 8) | type_id as u64
 }
 
+/// The decay of a supported weighted mode, converted to clock ticks: `Some(None)` draws by
+/// the stored weight alone, `None` is not a supported weighted mode.
+fn weighted_decay(mode: &SamplingMode, clock: TimeUnit) -> Option<Option<crate::weighted::Decay>> {
+    use crate::weighted::Decay;
+    let (SamplingMode::Weighted { weighting } | SamplingMode::TemporalWeighted { weighting }) =
+        mode
+    else {
+        return None;
+    };
+    let seconds_per_tick = clock.tick_nanos() as f64 / 1e9;
+    match weighting {
+        Weighting::Indexed => Some(None),
+        Weighting::ExponentialDecay { lambda } => Some(Some(Decay::Exponential {
+            rate: lambda * seconds_per_tick,
+        })),
+        Weighting::LinearDecay { half_life_seconds } => Some(Some(Decay::Linear {
+            span: *half_life_seconds as f64 / seconds_per_tick,
+        })),
+        Weighting::CustomExpression { .. } => None,
+    }
+}
+
 fn uses_indexed_weight(mode: &SamplingMode) -> bool {
     matches!(
         mode,
@@ -2165,6 +2187,24 @@ impl DiskGraphEngine {
         let requires_weight = |spec: &FanoutSpec| {
             uses_indexed_weight(&spec.mode) && spec.absent_key_policy == AbsentKeyPolicy::RejectPlan
         };
+        let requires_time = |spec: &FanoutSpec| {
+            weighted_decay(&spec.mode, self.timestamp_unit).is_some_and(|d| d.is_some())
+                && spec.absent_key_policy == AbsentKeyPolicy::RejectPlan
+        };
+        let check_time = |id: usize, name: &str| {
+            if self
+                .decoders
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(SortKeyDecoder::has_timestamp)
+            {
+                Ok(())
+            } else {
+                Err(EngineError::InvalidRequest(format!(
+                    "relation `{name}` has no edge time to decay"
+                )))
+            }
+        };
         let check_weight = |id: usize, name: &str| {
             if self
                 .decoders
@@ -2185,6 +2225,9 @@ impl DiskGraphEngine {
                 if let Some(&id) = self.rel_name_to_id.get(name) {
                     if requires_weight(spec) {
                         check_weight(id, name)?;
+                    }
+                    if requires_time(spec) {
+                        check_time(id, name)?;
                     }
                     fanouts.insert(id, spec.clone());
                 }
@@ -2717,11 +2760,12 @@ impl DiskGraphEngine {
         mut on_edge: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
         let k = fanout_spec.fanout as usize;
-        let indexed = uses_indexed_weight(&fanout_spec.mode);
+        let weighted = weighted_decay(&fanout_spec.mode, self.timestamp_unit);
+        let indexed = matches!(weighted, Some(None));
         let mut edge_count = segment.count as usize;
         if edge_count == 0
             || (k == 0
-                && (indexed
+                && (weighted.is_some()
                     || matches!(
                         fanout_spec.mode,
                         SamplingMode::Uniform
@@ -2735,14 +2779,14 @@ impl DiskGraphEngine {
         let cutoff = cutoff.filter(|c| self.relation_info.get(rel_id) == Some(&c.type_id));
         let decoder = self.decoders.get(rel_id).and_then(Option::as_ref);
         let mut unpacker = EdgeUnpacker::new(segment.data, &segment.layout);
-        let row = if indexed && cutoff.is_none() {
+        let row = if indexed {
             shard.and_then(|s| s.weighted_row(segment))
         } else {
             None
         };
         // A root occurrence inherits the timestamp of its own seed type and seed index.
         let mut anchor = None;
-        if indexed || matches!(fanout_spec.mode, SamplingMode::TemporalMostRecent) {
+        if weighted.is_some() || matches!(fanout_spec.mode, SamplingMode::TemporalMostRecent) {
             anchor = anchors
                 .get(node.seed_type_id as usize)
                 .copied()
@@ -2760,21 +2804,25 @@ impl DiskGraphEngine {
         }
         // A missing indexed weight with RejectPlan was rejected during compilation.
         // Uniform fallback sees the same temporal suffix and fact visibility mask.
-        let mode = if indexed && !decoder.is_some_and(SortKeyDecoder::has_weight) {
+        let decay = weighted.flatten();
+        let mode = if (indexed && !decoder.is_some_and(SortKeyDecoder::has_weight))
+            || (decay.is_some() && !decoder.is_some_and(SortKeyDecoder::has_timestamp))
+        {
             &SamplingMode::Uniform
         } else {
             &fanout_spec.mode
         };
 
         match mode {
-            mode if uses_indexed_weight(mode) => {
+            mode if weighted_decay(mode, self.timestamp_unit).is_some() => {
                 return crate::weighted::sample(
                     row,
                     unpacker,
-                    decoder.expect("indexed weight checked above"),
+                    decoder.expect("weight or edge time checked above"),
                     k,
                     self.sampling_seed(node, rel_id, mode),
-                    |dst| cutoff.is_none_or(|c| c.visible(dst)),
+                    cutoff.map(|c| move |dst| c.visible(dst)),
+                    decay.map(|decay| (decay, anchor)),
                     on_edge,
                 );
             }

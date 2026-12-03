@@ -120,7 +120,9 @@ Steps:
 ### Raw-weight index
 
 Ingest writes `weighted.bin` for relations with a configured weight and at least
-2,048 retained entries in a source row. Rows whose positive weights cannot share
+2,048 retained entries in a source row. Setting the weight's `sampling_index` to
+`false` in the graph config skips the index for that relation; weighted fanout
+then uses packed-edge sampling with the same probabilities. Rows whose positive weights cannot share
 a lossless `u64` mass scale, or whose temporary table exceeds the available
 ingest memory budget, use packed-edge sampling. An all-zero row needs only a
 directory entry. Each indexed entry in a positive-mass row occupies
@@ -129,6 +131,13 @@ Walker alias record with its two destinations and one reversed Fenwick node.
 The shard adds 40 directory bytes per indexed row, a 56-byte file header, and a
 40-byte tag at the end of `offsets.bin`. Readers verify the matching tag and
 packed shard size before using the index. Older snapshots read their packed weights.
+
+The sampler uses the index for timestamp cutoffs and for destination visibility
+masks such as fact pseudo times. Small draws probe the alias table when the
+visible weight makes that likely to finish; otherwise, and when probes stall on
+skewed or masked weight, they continue from the visible tree prefix. Masked
+entries are removed from the request-local tree when drawn. Packed-edge sampling
+streams the row once, keeping O(fanout) scratch.
 
 ### Efficiency considerations
 - No binary search for offsets; chunk position is arithmetic.

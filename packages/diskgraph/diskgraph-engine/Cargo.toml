@@ -20,7 +20,6 @@ thiserror = { workspace = true }
 half = { workspace = true }
 serde = { workspace = true }
 rand = "0.8"
-num-bigint = { version = "0.4", features = ["rand"] }
 rand_chacha = "0.3"
 tracing = { workspace = true }
 gxhash = "3.5"

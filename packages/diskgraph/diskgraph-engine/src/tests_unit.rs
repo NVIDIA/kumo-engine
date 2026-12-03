@@ -1737,6 +1737,7 @@ fn test_temporal_most_recent_matches_linear_scan() {
                 table: "t".into(),
                 expr: "w".into(),
                 encoding: EdgeSortKeyWeightEncoding { dtype },
+                sampling_index: true,
             }),
         }
     };

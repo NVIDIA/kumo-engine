@@ -320,7 +320,7 @@ def test_typed_plans_produce_native_batches_and_unsupported_mode_errors(
         )
     )
     assert typed_count == seed_table_fixture["n_seeds"]
-    if isinstance(mode, WeightedSampling):
+    if isinstance(mode, WeightedSampling) and isinstance(mode.weighting, CustomExpression):
         with pytest.raises(DiskgraphConfigError, match="not supported"):
             next(typed)
     else:

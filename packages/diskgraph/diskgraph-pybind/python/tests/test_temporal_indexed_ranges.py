@@ -16,7 +16,7 @@ import pytest
 
 def build_graph(root, *, unit="minute", bits=16, anchor=0, null=False, weighted=False,
                 adversarial=False, index_clock="seconds", times_override=None, physical_unit="s",
-                weights=None):
+                weights=None, sampling_index=True):
     step = {"minute": 60, "hour": 3600, "day": 86400}[unit]
     # Interior bucket boundaries and timestamps beyond both encoded endpoints.
     floor, ceiling = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
@@ -61,6 +61,8 @@ def build_graph(root, *, unit="minute", bits=16, anchor=0, null=False, weighted=
     if weighted or weights is not None:
         config["tables"][1]["fkeys"][0]["reverse"]["weight"] = {
             "table": "events", "expr": "amount", "dtype": "float32"}
+        if not sampling_index:
+            config["tables"][1]["fkeys"][0]["reverse"]["weight"]["sampling_index"] = False
     diskgraph.ingest(json.dumps(config), str(root / "index"), col_stats=False,
                      context_threads=2, encode_threads=2, pk_map_threads=2,
                      edges_map_threads=2, index_threads=2)
