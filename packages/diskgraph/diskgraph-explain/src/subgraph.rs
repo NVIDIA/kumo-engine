@@ -9,7 +9,7 @@
 //! 2. Look up attributes for collected nodes
 
 use crate::config::ExplainConfig;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -81,6 +81,10 @@ pub struct SubgraphExtractor {
 
 impl SubgraphExtractor {
     pub fn new(reader: GraphIndexReader, config: &ExplainConfig) -> Result<Self> {
+        ensure!(
+            !reader.tables().iter().any(|table| table.has_versions()),
+            "the index has a versions sidecar, which the explainer does not read"
+        );
         let reader = Arc::new(reader);
         let root_table = reader
             .table(&config.root_table)

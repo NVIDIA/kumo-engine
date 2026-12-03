@@ -11,6 +11,7 @@ use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use diskgraph_explain::run;
 use diskgraph_explain::ExplainConfig;
+use diskgraph_ingest::versions::{build_versions, HistorySpec};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
@@ -184,9 +185,7 @@ fn write_config(path: &PathBuf, users: &PathBuf, devices: &PathBuf, edges: &Path
     Ok(())
 }
 
-#[test]
-fn e2e_explain_with_graph_features() -> Result<()> {
-    let tmp = TempDir::new()?;
+fn ingest_and_config(tmp: &TempDir) -> Result<ExplainConfig> {
     let users = tmp.path().join("users.parquet");
     let devices = tmp.path().join("devices.parquet");
     let edges = tmp.path().join("edges.parquet");
@@ -209,7 +208,7 @@ fn e2e_explain_with_graph_features() -> Result<()> {
         options,
     )?;
 
-    let config: ExplainConfig = serde_json::from_value(serde_json::json!({
+    Ok(serde_json::from_value(serde_json::json!({
         "input_parquet": input,
         "output_parquet": explanations,
         "index_path": index_path,
@@ -231,11 +230,15 @@ fn e2e_explain_with_graph_features() -> Result<()> {
         "attributes": [
             {"table": "devices", "columns": [{"name": "os", "kind": "categorical"}]}
         ]
-    }))?;
+    }))?)
+}
 
-    run(config)?;
+#[test]
+fn e2e_explain_with_graph_features() -> Result<()> {
+    let tmp = TempDir::new()?;
+    run(ingest_and_config(&tmp)?)?;
 
-    let expl_file = File::open(&explanations)?;
+    let expl_file = File::open(tmp.path().join("explanations.parquet"))?;
     let expl_reader = ParquetRecordBatchReaderBuilder::try_new(expl_file)?.build()?;
     let mut rows = 0;
     let mut has_android = false;
@@ -258,5 +261,49 @@ fn e2e_explain_with_graph_features() -> Result<()> {
     assert_eq!(rows, 6);
     assert!(has_android);
 
+    Ok(())
+}
+
+#[test]
+fn explain_refuses_index_with_versions() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let config = ingest_and_config(&tmp)?;
+    let audit = tmp.path().join("users_audit.parquet");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("column_name", DataType::Utf8, false),
+        Field::new("old_value", DataType::Utf8, false),
+        Field::new("new_value", DataType::Utf8, false),
+        Field::new(
+            "changed_at",
+            DataType::Timestamp(TimeUnit::Second, None),
+            false,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["u1"])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["country"])),
+            Arc::new(StringArray::from(vec!["us"])),
+            Arc::new(StringArray::from(vec!["ca"])),
+            Arc::new(TimestampSecondArray::from(vec![1_000])),
+        ],
+    )?;
+    write_parquet(&audit, schema, batch)?;
+    let spec = HistorySpec::from_json(
+        &serde_json::json!({"tables": {"users": {"audit_log": {
+            "paths": [audit], "key": "id", "column": "column_name",
+            "old_value": "old_value", "new_value": "new_value", "changed_at": "changed_at"
+        }}}})
+        .to_string(),
+    )?;
+    build_versions(&tmp.path().join("index"), &spec)?;
+
+    let error = run(config).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("versions sidecar"),
+        "{error:#}"
+    );
     Ok(())
 }
