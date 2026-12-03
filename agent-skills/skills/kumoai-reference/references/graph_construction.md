@@ -215,6 +215,21 @@ correction is declared with `with_column`.
   user: keep it `numerical`, declare it `categorical` (up to 4,000 distinct values; above that,
   `ID`), or store it upstream as text with its zeros. Do not change the type without that answer.
   (An integer named `*_code` is typed `ID` by name instead.)
+- **A list in a string is split on a separator Kumo picks.** In a string column's sampled values,
+  Kumo looks for `,` `|` `;` and tab, and takes the one found in the most rows (at least 1% of
+  them; ties in that order) — never a colon, and never inside a `[...]` list. It types the column
+  `multicategorical` when splitting leaves far fewer distinct labels than distinct values, and no
+  more than 500. A comma also splits values such as `Smith, John`, and a column that holds
+  several separators is split on one only. A column that holds several labels per row —
+  keywords, categories, skills, genres — is a list, not free text: do not exclude it as text.
+  Report it at the gate, as a `Column types` line even when Kumo will type it
+  `multicategorical` on its own, with the separator you expect Kumo to split on and that a comma or a
+  mixed separator would mis-split, and ask the user to confirm the separator or turn splitting
+  off. Declare the answer:
+  `with_column('<col>', stype=Stype.multicategorical, multicategorical_delimiter='|')` (one of
+  `','`, `'|'`, `';'`, `'\t'`), or `stype=Stype.categorical` for no splitting. The notebook
+  prints each such column's resolved `stype` and `multicategorical_delimiter` from
+  `.definition.cols`.
 
 Source: shipped package (`kumo_core.stype_inference`, `kumo.engine.table`)
 
