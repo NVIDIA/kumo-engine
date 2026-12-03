@@ -199,7 +199,8 @@ correction is declared with `with_column`.
   more than 500. A comma also splits values such as `Smith, John`, and a column that holds
   several separators is split on one only. A column that holds several labels per row —
   keywords, categories, skills, genres — is a list, not free text: do not exclude it as text.
-  Report it at the gate with the separator you expect Kumo to split on and that a comma or a
+  Report it at the gate, as a `Column types` line even when Kumo will type it
+  `multicategorical` on its own, with the separator you expect Kumo to split on and that a comma or a
   mixed separator would mis-split, and ask the user to confirm the separator or turn splitting
   off. Declare the answer:
   `with_column('<col>', stype=Stype.multicategorical, multicategorical_delimiter='|')` (one of
