@@ -26,19 +26,41 @@ const runs = process.env.KUMO_EXPLAINABILITY_RUNS;
 assert.ok(runs, 'Set KUMO_EXPLAINABILITY_RUNS to the retained runs (<task>/scratch/trainers/*/runs/*-fit-*).');
 function widget(task, dir, source = path.join(runs, task)) {
   const file = path.join(dir, task + '.html');
-  execFileSync(process.env.PYTHON || 'python3', ['-c', `import glob, sys
+  execFileSync(process.env.PYTHON || 'python3', ['-c', `import glob, json, sys
 from dataclasses import replace
-from kumo.engine import PredictionExplanations, Trainer
+from kumo.engine import PredictionExplanations, ScoringDefaults, Trainer
+from kumo.engine._explainability._run import load
 from kumo.engine.explain import TrainingExplanations
 if '${task}' == 'batch':
     view = PredictionExplanations.load(sys.argv[1]).visualize()
 else:
     run, = glob.glob(sys.argv[1] + '/scratch/trainers/*/runs/*-fit-*')
     result = Trainer.load(run + '/published-model', accelerator='cpu').result
-    view = replace(result, explanations=TrainingExplanations.load(run)).visualize()
+    result = replace(result, explanations=TrainingExplanations.load(run))
+    if '${task}' == 'classification':
+        threshold = 0.2
+        result = replace(result, scoring_defaults=ScoringDefaults(binary_classification_threshold=threshold))
+        holdout = load(result).holdout
+        predicted = holdout['True_PROB'] > threshold
+        actual = holdout['TARGET'].astype(bool)
+        with open(sys.argv[2] + '.json', 'w', encoding='utf-8') as f:
+            json.dump([int(mask.sum()) for mask in
+                       (predicted & actual, predicted & ~actual, ~predicted & actual, ~predicted & ~actual)], f)
+    view = result.visualize()
 open(sys.argv[2], 'w', encoding='utf-8').write('<!doctype html><meta charset="utf-8">' + view.html())`,
   source, file], {cwd: path.join(__dirname, '..'), stdio: 'inherit'});
   return pathToFileURL(file).href;
+}
+async function assertCutoff(card, threshold, [tp, fp, fn, tn]) {
+  assert.equal(await card.locator('input[type="range"]').getAttribute('aria-valuetext'), threshold);
+  const cells = card.locator('.kx-cutoff-matrix .kx-t-cell');
+  await cells.last().waitFor();
+  assert.deepEqual((await cells.allTextContents()).map(v => Number(v.replaceAll(',', ''))), [tp, fn, fp, tn]);
+  const rates = await card.locator('.kx-strip b').allTextContents();
+  const [precision, recall] = rates.map(Number);
+  const tolerance = 0.0005 + Number.EPSILON;
+  assert.ok(Math.abs(precision - (tp + fp ? tp / (tp + fp) : 1)) <= tolerance, 'precision');
+  assert.ok(Math.abs(recall - (tp + fn ? tp / (tp + fn) : 0)) <= tolerance, 'recall');
 }
 async function plots(page, selector) {
   const geometry = await page.locator(selector).evaluateAll(svgs => svgs.map(svg => {
@@ -76,6 +98,7 @@ async function alter(filename, change) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'kumo-exports-')), results = [];
   try {
     const [training, forecast, regression] = ['classification', 'forecasting', 'regression'].map(task => widget(task, tmp));
+    const counts = JSON.parse(await fs.readFile(path.join(tmp, 'classification.html.json'), 'utf8'));
     const batch = process.env.KUMO_BATCH_EXPLANATIONS && widget('batch', tmp, process.env.KUMO_BATCH_EXPLANATIONS);
     for (const engine of [chromium, firefox, webkit]) {
       const browser = await engine.launch(), context = await browser.newContext({acceptDownloads: true});
@@ -128,7 +151,13 @@ async function alter(filename, change) {
         assert.deepEqual(await reopened.locator('.kx-sg-class-outcome .kx-sg-pager span').allTextContents(), ['1 of 3', '1 of 3']);
         await page.getByRole('tab', {name: 'Evaluation', exact: true}).click();
         assert.equal(await page.locator('[data-card="cutoff"] .kx-cutoff-curves > *').count(), 3);
-        const cutoff = page.locator('[data-card="cutoff"] input[type="range"]');
+        const cutoffCard = page.locator('[data-card="cutoff"]');
+        await assertCutoff(cutoffCard, '0.20', counts);
+        await cutoffCard.getByRole('button', {name: 'False', exact: true}).click();
+        await assertCutoff(cutoffCard, '0.80', [...counts].reverse());
+        await cutoffCard.getByRole('button', {name: 'True', exact: true}).click();
+        await assertCutoff(cutoffCard, '0.20', counts);
+        const cutoff = cutoffCard.locator('input[type="range"]');
         await cutoff.evaluate(el => { el.value = '30'; el.dispatchEvent(new Event('input', {bubbles: true})); });
         let metric, points, flipped;
         for (const tab of ['Training', 'Evaluation']) {

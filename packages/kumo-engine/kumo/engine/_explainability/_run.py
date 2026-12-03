@@ -130,6 +130,7 @@ class Run:
     # rows its cohort pass processed, when recorded.
     batch: bool = False
     cohort_rows: Optional[int] = None
+    binary_threshold: Optional[float] = None
 
     @property
     def entities(self) -> str:
@@ -356,7 +357,8 @@ def load(result: 'TrainingResult') -> Run:
             and math.isfinite(value)
         }, None if holdout is None or holdout.empty else holdout, truncated,
         full_refit, history, result.explanations, *directories,
-        input_manifest=mapping(read_json(paths.get('input_manifest'))))
+        input_manifest=mapping(read_json(paths.get('input_manifest'))),
+        binary_threshold=result.scoring_defaults.binary_classification_threshold)
 
 
 def equal_count_groups(values: np.ndarray, entities: np.ndarray,
