@@ -35,6 +35,7 @@ from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
 
 if TYPE_CHECKING:
+    from kumo.engine.pquery.predictive_query import PredictiveQuery
     from kumo.engine.trainer.output_config import TrainingTableOutputConfig
 
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
@@ -44,11 +45,10 @@ _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
 class TrainingTable:
     r"""An immutable training table materialized from a predictive query.
 
-    `Trainer.fit` consumes the generated paths, `required_stages`, and
-    `generation_plan` without regenerating the table. It independently builds
-    task metadata from the graph snapshot selected for that fit. This keeps
-    the physical rows, anchors, splits, and effective forecast settings owned
-    by the generated table rather than by a graph-bound training plan.
+    Factories prepare an ingested sampling extension bound to the exact native
+    snapshot build. `Trainer.fit` reuses that extension and builds independent
+    task metadata for each fit. Original row paths, split settings, and export
+    identity remain available without keeping a model-specific training plan.
     """
 
     query: str
@@ -60,6 +60,9 @@ class TrainingTable:
     #: Effective generation settings carried forward into ``Trainer.fit``.
     generation_plan: TrainingTableGenerationPlan
     id: Optional[str] = field(default=None, compare=False)
+    _ingested_path: Path | None = field(default=None, compare=False, repr=False)
+    _ingested_snapshot_build: str | None = field(
+        default=None, compare=False, repr=False)
 
     @property
     def tt_id(self) -> str:
@@ -133,8 +136,9 @@ class TrainingTable:
                             snapshot: GraphSnapshot) -> "TrainingTable":
         r"""Load a table written by :meth:`export` against ``snapshot``.
 
-        A folder must be a complete export (with ``_SUCCESS``); load other
-        folders with :meth:`from_source_table`.
+        Rows are normalized and ingested once against ``snapshot`` before
+        returning. A folder must be a complete export (with ``_SUCCESS``);
+        load other folders with :meth:`from_source_table`.
         """
         import shutil
 
@@ -231,9 +235,9 @@ class TrainingTable:
         inferred split) assigns the caller's rows to stages.
 
         ``snapshot`` supplies the index used to validate and normalize the
-        rows. The returned object retains only the materialized rows and
-        generation metadata; :meth:`Trainer.fit` independently selects its
-        graph through its own required ``snapshot=`` argument. With MLOps on
+        rows and ingest them into a reusable sampling extension. The returned
+        object retains row/export metadata and is bound to this native snapshot
+        build; :meth:`Trainer.fit` requires that same build. With MLOps on
         (``mlops=`` or a ``kumo.mlops`` block), the table is also stored
         under the artifact root.
 
@@ -451,7 +455,9 @@ def finish_generated(table: TrainingTable, snapshot: GraphSnapshot,
         except Exception as error:
             raise_on_error(settings, error, 'Training table generation',
                            stacklevel=3)
-    return table
+    from kumo.engine.pquery._ingestion import prepare_training_table
+
+    return prepare_training_table(table, snapshot)
 
 
 def _table_id(table: TrainingTable, snapshot: GraphSnapshot,
@@ -463,8 +469,11 @@ def _table_id(table: TrainingTable, snapshot: GraphSnapshot,
         from kumo.engine._scratch import new_run_id
         return f'tt-{new_run_id()}'
     build = provenance.environment()
+    native_metadata = snapshot.index_path / 'index_metadata.json'
+    native_build = (json.loads(native_metadata.read_text()).get('index_build_id')
+                    if native_metadata.is_file() else None)
     key = json.dumps([
-        snapshot.id, table.query,
+        snapshot.id, native_build, table.query,
         to_json_dict(table.generation_plan), seed,
         None if source_version is None else str(source_version),
         build.kumo_engine, build.build_commit, build.diskgraph,

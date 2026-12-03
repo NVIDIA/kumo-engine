@@ -93,6 +93,15 @@ def test_object_store_format_comes_from_reader(connector_type, tmp_path):
                                                      'partitioned_events')
 
 
+@pytest.fixture(autouse=True)
+def prepared_extension_binding(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Isolate task-forwarding tests from native extension validation."""
+    monkeypatch.setattr(
+        'kumo.engine.pquery._ingestion.validate_ingested_table',
+        lambda table, index: tmp_path / 'prepared-tt')
+
+
 def test_naive_prediction_time_is_utc_under_non_utc_host(monkeypatch):
     import os
     import time
@@ -381,6 +390,7 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
 
     generation_plan = TrainingTableGenerationPlan(lag_timesteps=3)
     train_table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT users.label FOR EACH users.id',
         train_table_path=tmp_path / 'train.parquet',
         manifest_path=tmp_path / 'manifest.json',
@@ -404,7 +414,8 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
             artifact_root=str(Path(kwargs['artifact_dir']) / 'task_dataset'))
 
     def fake_materialize(request, task_dataset, generated, **kwargs):
-        calls.append((request, task_dataset, generated, kwargs.get('tt_id')))
+        calls.append((request, task_dataset, generated,
+                      Path(generated.extension_path).name))
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
@@ -413,7 +424,7 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -436,14 +447,13 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
     request, task_dataset, generated, tt_id = calls[0]
     assert trainer.model_plan is replacement
     assert request.model_plan.optimization.max_epochs == 7
-    assert task_dataset.job_id in tt_id
+    assert tt_id == 'prepared-tt'
     assert Path(task_dataset.artifact_root).parent.name == task_dataset.job_id
     assert built[0]['required_stages'] == ('train', 'val', 'test')
     assert built[0]['graph_index_path'] == str(snapshot.index_path)
     assert tt_id == built[0]['tt_id']
-    assert generated.train_table_path == str(train_table.train_table_path)
-    assert generated.manifest_path == str(train_table.manifest_path)
-    assert generated.staging_dir == str(train_table.staging_dir)
+    assert generated.manifest_path == str(tmp_path / 'prepared-tt/manifest.json')
+    assert generated.extension_path == str(tmp_path / 'prepared-tt')
     assert request.training_table_generation_plan is generation_plan
     assert request.model_plan.training_table_generation == \
         CoreModelPlan().training_table_generation
@@ -460,7 +470,7 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
 def test_fit_materializes_existing_rows_against_explicit_snapshot(
         snapshot, tmp_path, staged_seed_dir, monkeypatch, updated_snapshot_id,
         add_feature, expected_features) -> None:
-    r"""An explicit snapshot supplies graph features, not train-table rows."""
+    r"""After binding validation, per-fit metadata uses the selected graph features."""
     from kumo_core.model_plan import ModelPlan as CoreModelPlan
     from kumo_core.model_plan import TrainingTableGenerationPlan
     from kumo_core.resolved_task import ResolvedNumericalTask
@@ -526,6 +536,7 @@ def test_fit_materializes_existing_rows_against_explicit_snapshot(
     monkeypatch.setattr('kumo_core.pquery.read_col_stats', stats)
     generation_plan = TrainingTableGenerationPlan(lag_timesteps=3)
     train_table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT COUNT(orders.*, 0, 1, days) FOR EACH users.id',
         train_table_path=tmp_path / 'rows.parquet',
         manifest_path=tmp_path / 'rows-manifest.json',
@@ -544,7 +555,7 @@ def test_fit_materializes_existing_rows_against_explicit_snapshot(
                                bundle_dir=str(tmp_path))
 
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -570,9 +581,8 @@ def test_fit_materializes_existing_rows_against_explicit_snapshot(
     assert request.prepared_graph.index_path == str(updated_snapshot.index_path)
     features = task_dataset.feature_schema['node_types']['users']
     assert features['feature_columns'] == expected_features
-    assert generated.train_table_path == str(train_table.train_table_path)
-    assert generated.manifest_path == str(train_table.manifest_path)
-    assert generated.staging_dir == str(train_table.staging_dir)
+    assert generated.manifest_path == str(tmp_path / 'prepared-tt/manifest.json')
+    assert generated.extension_path == str(tmp_path / 'prepared-tt')
     assert task_dataset.task_family == 'node_prediction'
     assert task_dataset.is_temporal is True
     assert task_dataset.required_stages == train_table.required_stages
@@ -596,6 +606,7 @@ def test_fit_uses_selected_graph_task_semantics_without_regenerating_rows(
     original_snapshot = GraphSnapshot(snapshot.id, snapshot.index_path,
                                       original_config)
     train_table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT users.label FOR EACH users.id',
         train_table_path=tmp_path / 'rows.parquet',
         manifest_path=tmp_path / 'rows-manifest.json',
@@ -621,7 +632,7 @@ def test_fit_uses_selected_graph_task_semantics_without_regenerating_rows(
                                bundle_dir=str(tmp_path))
 
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -644,7 +655,7 @@ def test_fit_uses_selected_graph_task_semantics_without_regenerating_rows(
     assert captured['request'].prepared_graph.index_id == selected.id
     assert captured['request'].prepared_graph.index_path == str(
         selected.index_path)
-    assert captured['generated'].staging_dir == str(train_table.staging_dir)
+    assert captured['generated'].extension_path == str(tmp_path / 'prepared-tt')
 
 
 def test_repeated_predict_calls_get_distinct_ingest_targets(
@@ -761,10 +772,10 @@ def test_repeated_predict_calls_get_distinct_ingest_targets(
         assert model_dir.parent.name == task_dataset.job_id
 
 
-def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
+def test_repeated_fit_calls_reuse_ingest_with_distinct_task_targets(snapshot, tmp_path,
                                                         staged_seed_dir,
                                                         monkeypatch) -> None:
-    r"""Every fit call owns its ingest and task-dataset coordinates."""
+    r"""Fits share an immutable extension and own their task-dataset coordinates."""
     from kumo_core.model_plan import ModelPlan as CoreModelPlan
     from kumo_core.model_plan import TrainingTableGenerationPlan
     from kumo_core.resolved_task import ResolvedNumericalTask
@@ -778,6 +789,7 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
                         lambda *args, **kwargs: None)
 
     train_table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT users.label FOR EACH users.id',
         train_table_path=tmp_path / 'train.parquet',
         manifest_path=tmp_path / 'manifest.json',
@@ -796,7 +808,7 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
             artifact_root=str(Path(kwargs['artifact_dir']) / 'task_dataset'))
 
     def fake_materialize(request, task_dataset, generated, **kwargs):
-        tt_ids.append(kwargs.get('tt_id'))
+        tt_ids.append(Path(generated.extension_path).name)
         task_datasets.append(task_dataset)
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
@@ -806,7 +818,7 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -821,29 +833,29 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
                         lambda *args, **kwargs: None)
 
     # One Trainer called twice and an independent Trainer reuse the same
-    # generated table. All calls need distinct mutable destinations.
+    # generated table. All calls need distinct mutable task destinations.
     trainer1 = Trainer(ModelPlan())
     monkeypatch.setattr(type(trainer1), 'scratch_dir',
                         property(lambda _: tmp_path))
     trainer1.fit(train_table, snapshot=snapshot)
     trainer1.fit(train_table, snapshot=snapshot)
     assert len(tt_ids) == 2
-    assert tt_ids[0] != tt_ids[1]
+    assert tt_ids[0] == tt_ids[1]
     assert 'tt-1' not in tt_ids
 
-    # A different Trainer fit()-ing the same table gets a distinct id.
+    # Independent trainers reuse the same native extension.
     trainer2 = Trainer(ModelPlan())
     monkeypatch.setattr(type(trainer2), 'scratch_dir',
                         property(lambda _: tmp_path))
     trainer2.fit(train_table, snapshot=snapshot)
-    assert tt_ids[2] not in tt_ids[:2]
+    assert tt_ids[2] == tt_ids[0]
     assert 'tt-1' not in tt_ids
     assert len({item.job_id for item in task_datasets}) == 3
     assert all(
         len(item.job_id.rsplit('-', 1)[-1]) == 32 for item in task_datasets)
     assert len({item.artifact_root for item in task_datasets}) == 3
     for tt_id, task_dataset in zip(tt_ids, task_datasets):
-        assert task_dataset.job_id in tt_id
+        assert tt_id == 'prepared-tt'
         assert Path(
             task_dataset.artifact_root).parent.name == (task_dataset.job_id)
     assert train_table == original
@@ -865,6 +877,7 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
                         lambda *args, **kwargs: None)
 
     train_table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT users.label FOR EACH users.id',
         train_table_path=tmp_path / 'train.parquet',
         manifest_path=tmp_path / 'manifest.json',
@@ -882,7 +895,8 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
 
     def fake_materialize(request, task_dataset, generated, **kwargs):
         with records_lock:
-            records.append((kwargs['tt_id'], task_dataset, request.run_id))
+            records.append((Path(generated.extension_path).name, task_dataset,
+                            request.run_id))
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
@@ -902,7 +916,7 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training', fake_train)
@@ -938,7 +952,8 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
     tt_ids = [record[0] for record in records]
     task_datasets = [record[1] for record in records]
     run_ids = [record[2] for record in records]
-    assert len(set(tt_ids)) == len(set(run_ids)) == 2
+    assert len(set(tt_ids)) == 1
+    assert len(set(run_ids)) == 2
     assert len({item.job_id for item in task_datasets}) == 2
     assert len({item.artifact_root for item in task_datasets}) == 2
     assert {result.metrics['run_name'] for result in results} == set(run_ids)

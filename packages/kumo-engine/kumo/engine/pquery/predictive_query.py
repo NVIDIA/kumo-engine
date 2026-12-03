@@ -239,9 +239,10 @@ class PredictiveQuery:
         `snapshot` of this query's graph. Mirrors the cloud SDK's
         `PredictiveQuery.generate_training_table`.
 
-        `Trainer.fit` consumes the returned `TrainingTable` directly. Its
-        generated artifacts, required split stages, and effective generation
-        settings are retained without keeping a graph-bound task plan.
+        Generation includes native training-table ingestion. The returned
+        table is ready for sampling against this exact native snapshot build.
+        `Trainer.fit` reuses the ingested extension and creates per-fit task
+        metadata without generating or ingesting rows again.
 
         Args:
             snapshot: a snapshot of this query's graph to compile against.
@@ -287,8 +288,7 @@ class PredictiveQuery:
         started = start()
         run_dir = train_table_scratch_dir(new_run_id())
         run_dir.mkdir(parents=True, exist_ok=True)
-        workflow, task_plan, generated = self._generate(
-            snapshot, options, run_dir)
+        workflow, task_plan = self._prepare_generation(snapshot, options, run_dir)
 
         generation_plan = options
         if workflow.query.query_type == 'temporal':
@@ -311,6 +311,8 @@ class PredictiveQuery:
                                     or {})),
             )
 
+        generated = generate_train_table(task_plan.train_table)
+
         table = TrainingTable(
             query=self.query,
             train_table_path=Path(generated.train_table_path),
@@ -326,6 +328,16 @@ class PredictiveQuery:
                   run_dir: Path, *, timestamps: tuple[int, ...] = (),
                   validate_targets: bool = True,
                   purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING) -> tuple:
+        workflow, task_plan = self._prepare_generation(
+            snapshot, options, run_dir, timestamps=timestamps, purpose=purpose)
+        return workflow, task_plan, generate_train_table(
+            task_plan.train_table, validate_targets=validate_targets)
+
+    def _prepare_generation(self, snapshot: GraphSnapshot,
+                            options: CoreGenerationPlan, run_dir: Path, *,
+                            timestamps: tuple[int, ...] = (),
+                            purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING
+                            ) -> tuple:
         workflow = TrainingWorkflowRequest.from_spec(
             graph=snapshot.graph_config,
             predictive_query=self.query,
@@ -341,8 +353,7 @@ class PredictiveQuery:
         )
         with no_encoder_inference_warnings():
             task_plan = build_training_task_plan(workflow, purpose=purpose)
-        return workflow, task_plan, generate_train_table(
-            task_plan.train_table, validate_targets=validate_targets)
+        return workflow, task_plan
 
     @contextmanager
     def _label_parts(

@@ -47,6 +47,7 @@ def test_fit_runs_shared_explanations_after_training(tmp_path, snapshot,
     monkeypatch.setattr('kumo.engine.trainer.trainer.new_run_id',
                         lambda: 'explanation-test')
     table = TrainingTable(
+        _ingested_path=tmp_path / 'prepared-tt',
         query='PREDICT users.label FOR EACH users.id',
         train_table_path=tmp_path / 'train.parquet',
         manifest_path=tmp_path / 'manifest.json',
@@ -111,13 +112,16 @@ def test_fit_runs_shared_explanations_after_training(tmp_path, snapshot,
             published_counts=None,
         )
 
+    monkeypatch.setattr(
+        'kumo.engine.pquery._ingestion.validate_ingested_table',
+        lambda table, index: tmp_path / 'prepared-tt')
     core_plan = CoreModelPlan()
     core_plan.training_job.disable_explain = disabled
     monkeypatch.setattr(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         lambda **kwargs: SimpleNamespace(feature_schema={'node_types': {}}))
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         lambda *args, **kwargs: SimpleNamespace(
             task=Mock(spec=ResolvedNumericalTask, split=_SPLIT), model_plan=core_plan,
             bundle_dir=str(tmp_path)))

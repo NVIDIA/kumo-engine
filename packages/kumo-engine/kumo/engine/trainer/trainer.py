@@ -1233,9 +1233,10 @@ class Trainer:
     ) -> TrainingResult:
         r"""Train a model against `train_table`.
 
-        The table supplies rows, labels, splits, and generation settings.
-        ``snapshot`` independently supplies the graph data, topology, and
-        feature schema. Fitting consumes the table without regenerating it.
+        The table supplies rows, labels, splits, generation settings, and an
+        ingested sampling extension. ``snapshot`` must use the exact native
+        build against which the table was prepared. Fitting reuses ingestion
+        and builds model-specific task metadata for this run.
 
         Unless ``model_plan.training_job.disable_explain`` is set, supported
         tasks also produce gradient scores, column analysis, and subgraph
@@ -1248,7 +1249,7 @@ class Trainer:
         Args:
             train_table: a table produced by `PredictiveQuery.
                 generate_training_table(snapshot)`.
-            snapshot: graph data and features to train against.
+            snapshot: the native graph build used to prepare this table.
             export_config: if given, publishes the trained model bundle.
             scoring_defaults: arguments ``predict`` applies when omitted.
             warm_start: a fitted trainer or one restored with ``load`` or
@@ -1265,7 +1266,15 @@ class Trainer:
 
         Each call returns a new `TrainingResult`; `Trainer.result` holds the
         latest.
+
+        Raises:
+            ValueError: The table is unprepared or belongs to another native
+                snapshot build. Regenerate it or reload exported rows against
+                the intended snapshot before fitting.
         """
+        from kumo.engine.pquery._ingestion import validate_ingested_table
+
+        validate_ingested_table(train_table, snapshot.index_path)
         if export_config is not None:
             _require_publisher(export_config)
         from kumo.engine._mlops import raise_on_error, resolve
@@ -1426,12 +1435,13 @@ class Trainer:
     def _materialize_training(self, workflow: TrainingWorkflowRequest,
                               train_table: TrainingTable, run_dir: Path,
                               effective_plan: ModelPlan) -> Any:
-        from kumo_core.training.table import GeneratedTrainTableResult
+        from kumo_core.training.table import TrainTableIngestResult
         from kumo_core.training.workflow import (
-            materialize_generated_training_task,
+            materialize_ingested_training_task,
         )
 
-        ingest_tt_id = f'tt-{workflow.run_id}'
+        extension = train_table._ingested_path
+        assert extension is not None
         lag_timesteps = inferred_or_missing_type_to_none(
             train_table.generation_plan.lag_timesteps)
         year_over_year = inferred_or_missing_type_to_none(
@@ -1444,7 +1454,7 @@ class Trainer:
                 graph_index_path=workflow.prepared_graph.index_path,
                 run_id=workflow.run_id,
                 artifact_dir=str(run_dir),
-                tt_id=ingest_tt_id,
+                tt_id=extension.name,
                 required_stages=train_table.required_stages,
                 lag_timesteps=(None if lag_timesteps is None else
                                int(lag_timesteps)),
@@ -1454,15 +1464,9 @@ class Trainer:
             self._embedding_models, task_dataset.feature_schema,
             effective_plan.column_processing.encoder_overrides)
         run_dir.mkdir(parents=True, exist_ok=True)
-        materialized = materialize_generated_training_task(
-            workflow,
-            task_dataset,
-            GeneratedTrainTableResult(
-                train_table_path=str(train_table.train_table_path),
-                manifest_path=str(train_table.manifest_path),
-                staging_dir=str(train_table.staging_dir),
-            ),
-            tt_id=ingest_tt_id,
+        materialized = materialize_ingested_training_task(
+            workflow, task_dataset,
+            TrainTableIngestResult(str(extension), str(extension / "manifest.json")),
         )
         if (materialized.task.split.stage_counts.get('test') == 0
                 and not materialized.task.task_type.is_link_pred):

@@ -4,6 +4,7 @@
 
 import json
 import os
+from pathlib import Path
 from collections import Counter
 from dataclasses import replace
 from functools import partial
@@ -118,7 +119,7 @@ def _export(graph, query, name, plan=None):
     ('temporal', 'PREDICT COUNT(events.*, 0, 7, days) > 0 FOR EACH ents.ID'),
     ('static', LABEL),
 ])
-def test_node_export_roundtrip(graph, name, query):
+def test_node_export_roundtrip(graph, name, query, monkeypatch):
     _, snapshot, connector, out = graph
     pquery, table, exported = _export(graph, query, name)
     seeds, counts = _seeds(table)
@@ -144,11 +145,15 @@ def test_node_export_roundtrip(graph, name, query):
         TrainingTableSpec(weight_col='WEIGHT', split_col='SPLIT'),
         pq=pquery, snapshot=snapshot)
     assert _seeds(reimported)[1] == counts
+    assert reimported._ingested_path.is_dir()
 
     plan = ModelPlan()
     plan.training_job.disable_explain = True
     plan.optimization.max_epochs = 1
     plan.optimization.max_steps_per_epoch = 2
+    monkeypatch.setattr(
+        'kumo_core.training.table.ingest_train_table',
+        Mock(side_effect=AssertionError('fit repeated table ingestion')))
     kumo.Trainer(model_plan=plan).fit(reimported, snapshot=snapshot)
 
 
@@ -172,7 +177,8 @@ def test_link_export_roundtrip(graph, reload, window, invalid_targets,
              'RANK TOP 3 FOR EACH ents.ID')
     name = f'link_{reload}_{invalid_targets}_{window.split(",")[1].strip()}'
     plan = TrainingTableGenerationPlan(
-        timeframe_step=1, split='ApproxDateOffsetSplit([0.6, 0.2, 0.2])')
+        timeframe_step=(30 if window == '7, days' else 1),
+        split='ApproxDateOffsetSplit([0.6, 0.2, 0.2])')
     pquery, table, exported = _export((base, snapshot, connector, out), query,
                                       name, plan)
     seeds, counts = _seeds(table)
@@ -611,3 +617,26 @@ def test_a_table_rewritten_while_loading_says_so(graph, tmp_path,
         kumo.TrainingTable.load_from_connector(
             cfg, path=f'training_tables/{table.id}', pquery=pquery,
             snapshot=graph[1])
+
+
+def test_untrainable_link_split_fails_during_preparation(
+    graph: tuple[kumo.Graph, kumo.GraphSnapshot, kumo.FileConnector, Path],
+) -> None:
+    """Native evaluation restrictions are reported before a table is returned."""
+    from diskgraph import DiskgraphConfigError
+
+    source_graph, _, _, _ = graph
+    events = source_graph.tables['events']
+    items = kumo.Table.from_source_table(
+        events.connector['events.parquet'], primary_key='EID',
+        time_column='TS').infer_metadata()
+    source_graph = replace(source_graph, tables=dict(source_graph.tables, items=items))
+    snapshot = source_graph.snapshot()
+    query = kumo.PredictiveQuery(
+        graph=source_graph,
+        query=('PREDICT LIST_DISTINCT(events.ITEM_ID, 0, 7, days) '
+               'RANK TOP 3 FOR EACH ents.ID'))
+    plan = TrainingTableGenerationPlan(
+        timeframe_step=1, split='ApproxDateOffsetSplit([0.6, 0.2, 0.2])')
+    with pytest.raises(DiskgraphConfigError, match='exactly one timeframe'):
+        query.generate_training_table(snapshot, plan)

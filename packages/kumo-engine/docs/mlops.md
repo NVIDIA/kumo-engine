@@ -145,6 +145,12 @@ table = kumo.TrainingTable.load_from_connector(cfg, path=f"training_tables/{tabl
 
 `location=` loads the version an alias (or `version=`) names from the tracker's registry, one way on every platform. A loaded model is a `Trainer`; its `result` is the `TrainingResult` (`.id`, `.manifest`, `.metrics`, `.scoring_defaults`, `.holdout_df()`).
 
+`TrainingTable.from_source_table()` and row-export loading also normalize and
+ingest rows before returning. `fit()` reuses the resulting extension and requires
+the same native snapshot build. Reload exported rows against another snapshot to
+prepare a table for that build. Ingestion failures propagate during preparation
+even with `on_error="warn"`; that policy only controls optional MLOps operations.
+
 ## Train and register
 
 `fit` inside the block stores the bundle under `models/<id>/`, records the fit as one run (a child run per hyperparameter-search trial attempt on MLflow, `trial-<n>-attempt-<m>/` names inside the run on Snowflake), and registers the model as a new version of the registry location, moving its alias to it.
