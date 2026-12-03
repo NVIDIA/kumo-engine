@@ -939,6 +939,56 @@ fn synth_static_custom_tt_parquet(out_path: &Path, entity_pks: &[i64], has_targe
     write_parquet(out_path, &batch);
 }
 
+/// Imported/exported rows must build a vocabulary with the same physical type.
+#[test]
+fn test_custom_tt_categorical_stats_preserve_target_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_users_only_graph(dir.path(), 3);
+    let targets: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(vec![0, i64::MAX, 0])),
+        Arc::new(Float64Array::from(vec![0.5, 2.5, 0.5])),
+        Arc::new(arrow_array::StringArray::from(vec!["001", "2", "001"])),
+        Arc::new(arrow_array::BooleanArray::from(vec![false, true, false])),
+    ];
+    let expected = [
+        serde_json::json!([[0, 2], [i64::MAX, 1]]),
+        serde_json::json!([[0.5, 2], [2.5, 1]]),
+        serde_json::json!([["001", 2], ["2", 1]]),
+        serde_json::json!([[false, 2], [true, 1]]),
+    ];
+    for (target, expected_counts) in targets.into_iter().zip(expected) {
+        let pq = dir.path().join("typed_custom_tt.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ENTITY1", DataType::Int64, false),
+            Field::new("TARGET1", target.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![0, 1, 2])), target],
+        )
+        .unwrap();
+        write_parquet(&pq, &batch);
+        let mut plan = make_custom_tt_target_only_node_plan();
+        plan.target_stype = Some("categorical".to_string());
+        let out_dir = tempfile::tempdir().unwrap();
+        let custom = CustomTtSource {
+            target_window_end: None,
+            parquet_path: pq,
+            input_timestamp_unit: diskgraph_core::time::TimeUnit::Nanoseconds,
+            on_error: diskgraph_train_table::custom_tt_row_errors::IngestOnError::Abort,
+            allow_negative_weight: false,
+            timestamp_reference: None,
+        };
+        let output =
+            execute_tt_pass_with_source(&plan, &index, out_dir.path(), Some(custom)).unwrap();
+        let stats = output.stats.unwrap().parsed_train_table_col_stats.unwrap();
+        assert_eq!(
+            stats["stats"]["TARGET1__kumo.categorical__CATEGORY_COUNTS__False"]["value"],
+            expected_counts
+        );
+    }
+}
+
 /// STATIC custom TRAIN: a parquet with no TIMESTAMP column must NOT error;
 /// DG synthesizes the native-static sentinel (raw 0 → epoch 0) for every row.
 #[test]

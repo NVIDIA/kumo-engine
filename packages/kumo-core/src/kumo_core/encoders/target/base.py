@@ -58,7 +58,7 @@ class TargetEncoder(Module, Generic[T], ABC):
             category_counts = encoder._stats[ColStatType.CATEGORY_COUNTS]
             return CategoricalTargetEncoder(
                 task_type,
-                CategoricalTensorMapper(category_counts=category_counts),
+                CategoricalTensorMapper(category_counts=category_counts, strict=True),
             )
 
         elif isinstance(encoder, MultiCategorical):
@@ -67,6 +67,7 @@ class TargetEncoder(Module, Generic[T], ABC):
                 MultiCategoricalTensorMapper(
                     category_counts=category_counts,
                     sep=encoder._stats[ColStatType.MULTI_CATEGORIES_SEPARATOR],
+                    strict=True,
                 ))
 
         elif isinstance(encoder, Numerical):

@@ -5,10 +5,12 @@
 use std::collections::HashMap;
 
 use arrow_array::{Array, ListArray};
+use arrow_schema::DataType;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use crate::custom_tt_row_errors::SourceRowStats;
+use crate::errors::{TTGenError, TTGenResult};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SequenceFeatureStats {
@@ -191,11 +193,8 @@ pub(crate) struct ChunkStats<U: UnitSystem> {
     pub(crate) timestamp_welford: Option<WelfordAccumulator>,
     pub(crate) timestamp_tdigest: Option<TDigestEstimator>,
     pub(crate) timestamp_hll: Option<HyperLogLog>,
-    /// Mirrors the StatsMerger field. Set once per chunk from
-    /// ``plan.primary_target_dtype() == DataType::Boolean`` and OR'd into the
-    /// merger so CATEGORY_COUNTS emits JSON booleans (not lowercase
-    /// strings) for bool targets.
-    pub(crate) target_is_bool_dtype: bool,
+    /// Physical target type used to restore typed category values at publication.
+    pub(crate) target_dtype: Option<DataType>,
     pub(crate) sequence_feature_stats: HashMap<String, SequenceFeatureStats>,
     /// Custom-TT row validation tally; untouched on the PQL path.
     pub(crate) source_rows: SourceRowStats,
@@ -231,7 +230,7 @@ impl<U: UnitSystem> Default for ChunkStats<U> {
             timestamp_welford: None,
             timestamp_tdigest: None,
             timestamp_hll: None,
-            target_is_bool_dtype: false,
+            target_dtype: None,
             sequence_feature_stats: HashMap::new(),
             source_rows: SourceRowStats::default(),
         }
@@ -269,9 +268,7 @@ pub(crate) struct StatsMerger<U: UnitSystem> {
     timestamp_welford: Option<WelfordAccumulator>,
     timestamp_tdigest: Option<TDigestEstimator>,
     timestamp_hll: Option<HyperLogLog>,
-    /// True when the TARGET Arrow column was BooleanArray. Required so
-    /// CATEGORY_COUNTS gets emitted as JSON booleans (matching GE/Spark).
-    pub(crate) target_is_bool_dtype: bool,
+    pub(crate) target_dtype: Option<DataType>,
     pub(crate) sequence_feature_stats: HashMap<String, SequenceFeatureStats>,
     pub(crate) source_rows: SourceRowStats,
 }
@@ -305,7 +302,7 @@ impl<U: UnitSystem> Default for StatsMerger<U> {
             timestamp_welford: None,
             timestamp_tdigest: None,
             timestamp_hll: None,
-            target_is_bool_dtype: false,
+            target_dtype: None,
             sequence_feature_stats: HashMap::new(),
             source_rows: SourceRowStats::default(),
         }
@@ -406,9 +403,9 @@ impl<U: UnitSystem> StatsMerger<U> {
                 .get_or_insert_with(HyperLogLog::new)
                 .merge(&chunk_h);
         }
-        // Sticky: any chunk that observed a bool target column flips the
-        // merger flag for the rest of the run.
-        self.target_is_bool_dtype |= chunk.target_is_bool_dtype;
+        if chunk.target_dtype.is_some() {
+            self.target_dtype = chunk.target_dtype;
+        }
 
         for (name, stats) in chunk.sequence_feature_stats {
             self.sequence_feature_stats
@@ -428,7 +425,7 @@ impl<U: UnitSystem> StatsMerger<U> {
         target_category_counts: Option<HashMap<String, u64>>,
         target_stype: &str,
         entity_category_counts: Option<HashMap<String, u64>>,
-    ) -> TrainTableStatsPayload {
+    ) -> TTGenResult<TrainTableStatsPayload> {
         // Cardinality is HLL-only. For PassThrough or any path
         // that left the HLL as None, fall back to 0 — same defensive value
         // the prior empty-HashSet branch returned.
@@ -573,7 +570,7 @@ impl<U: UnitSystem> StatsMerger<U> {
                 "v1",
                 target_category_counts,
                 target_stype,
-                self.target_is_bool_dtype,
+                self.target_dtype.as_ref(),
                 &self.entity_hll,
                 &self.entity_welford,
                 &mut self.entity_tdigest,
@@ -582,10 +579,10 @@ impl<U: UnitSystem> StatsMerger<U> {
                 &mut self.timestamp_tdigest,
                 &self.timestamp_hll,
                 self.sequence_feature_stats.clone(),
-            )
+            )?
         };
 
-        TrainTableStatsPayload {
+        Ok(TrainTableStatsPayload {
             version: 2,
             num_total_rows,
             num_train_rows: self.num_train_rows,
@@ -605,7 +602,7 @@ impl<U: UnitSystem> StatsMerger<U> {
                 frequency: frequency_stats,
                 entity_include_bit: include_bit_stats,
             },
-        }
+        })
     }
 }
 
@@ -625,7 +622,7 @@ pub fn build_inline_col_stats(
     data_version: &str,
     target_category_counts: Option<HashMap<String, u64>>,
     target_stype: &str,
-    target_is_bool_dtype: bool,
+    target_dtype: Option<&DataType>,
     entity_hll: &Option<HyperLogLog>,
     entity_welford: &Option<WelfordAccumulator>,
     entity_tdigest: &mut Option<TDigestEstimator>,
@@ -634,7 +631,7 @@ pub fn build_inline_col_stats(
     timestamp_tdigest: &mut Option<TDigestEstimator>,
     timestamp_hll: &Option<HyperLogLog>,
     sequence_feature_stats: HashMap<String, SequenceFeatureStats>,
-) -> Option<JsonValue> {
+) -> TTGenResult<Option<JsonValue>> {
     let mut stats = serde_json::Map::new();
     let dv = data_version;
 
@@ -694,33 +691,15 @@ pub fn build_inline_col_stats(
                 kumo_entry(json!(0.0), false, dv, count),
             );
 
-            // CATEGORY_COUNTS: [[key, count], ...]
-            //
-            // For boolean targets we emit JSON booleans (true/false), not
-            // strings, so the kumo encoder builds its mapping with bool keys
-            // — matching pandas/GE behaviour. Otherwise pd.Series.map() over
-            // a bool column with string keys yields all-NaN -> all -1, and
-            // the trainer fails the val-imbalance check on the first batch.
             let mut pairs: Vec<(&String, &u64)> = cat_counts.iter().collect();
-            pairs.sort_by(|a, b| b.1.cmp(a.1)); // descending by count
-                                                // target_stype "boolean" OR Arrow BooleanArray rehydration both
-                                                // signal that the kumo encoder will see a bool-dtype column.
-            let target_is_boolean = target_stype == "boolean" || target_is_bool_dtype;
-            let category_array: Vec<JsonValue> = pairs
+            pairs.sort_by(|a, b| b.1.cmp(a.1));
+            let category_array = pairs
                 .iter()
-                .map(|(k, c)| {
-                    let key_value = if target_is_boolean {
-                        match k.as_str() {
-                            "true" => json!(true),
-                            "false" => json!(false),
-                            _ => json!(k),
-                        }
-                    } else {
-                        json!(k)
-                    };
-                    json!([key_value, c])
+                .map(|(key, count)| {
+                    let value = typed_target_category(key, target_dtype)?;
+                    Ok(json!([value, count]))
                 })
-                .collect();
+                .collect::<TTGenResult<Vec<_>>>()?;
             stats.insert(
                 kumo_key(name, stype, "CATEGORY_COUNTS", false),
                 kumo_entry(json!(category_array), false, dv, count),
@@ -767,7 +746,21 @@ pub fn build_inline_col_stats(
                 Some("|"), // standard LIST_DISTINCT delimiter
                 &sorted_cats,
             );
-            for (key, value) in pairs {
+            let category_dtype = match target_dtype {
+                Some(
+                    DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::FixedSizeList(field, _),
+                ) => Some(field.data_type()),
+                _ => None,
+            };
+            let category_key = kumo_key(name, stype, "MULTI_CATEGORY_COUNTS", false);
+            for (key, mut value) in pairs {
+                if key == category_key && category_dtype.is_some() {
+                    for (index, (label, _)) in sorted_cats.iter().enumerate() {
+                        value["value"][index][0] = typed_target_category(label, category_dtype)?;
+                    }
+                }
                 stats.insert(key, value);
             }
         }
@@ -1206,16 +1199,42 @@ pub fn build_inline_col_stats(
     }
 
     if stats.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(json!({
+        Ok(Some(json!({
             "version": 1,
             "kind": "tt_train_table_col_stats",
             "stats_format": "kumo_col_stats_v1",
             "row_count": num_total_rows,
             "stats": stats,
             "provided_fields": ["stats"]
-        }))
+        })))
+    }
+}
+
+/// Restore category values using the output column type, never by guessing
+/// whether a string label happens to look numeric.
+fn typed_target_category(key: &str, dtype: Option<&DataType>) -> TTGenResult<JsonValue> {
+    let invalid = || {
+        TTGenError::SchemaError(format!(
+            "TARGET1 category {key:?} cannot be represented as {dtype:?}"
+        ))
+    };
+    match dtype {
+        Some(DataType::Boolean) => key.parse::<bool>().map(|v| json!(v)).map_err(|_| invalid()),
+        Some(DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64) => {
+            key.parse::<i64>().map(|v| json!(v)).map_err(|_| invalid())
+        }
+        Some(DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64) => {
+            key.parse::<u64>().map(|v| json!(v)).map_err(|_| invalid())
+        }
+        Some(DataType::Float32 | DataType::Float64) => {
+            let value = key.parse::<f64>().map_err(|_| invalid())?;
+            serde_json::Number::from_f64(value)
+                .map(JsonValue::Number)
+                .ok_or_else(invalid)
+        }
+        _ => Ok(json!(key)),
     }
 }
 
@@ -1566,7 +1585,9 @@ fn merge_chunk_stats_into<U: UnitSystem>(dst: &mut ChunkStats<U>, src: ChunkStat
             .merge(&s);
     }
 
-    dst.target_is_bool_dtype |= src.target_is_bool_dtype;
+    if src.target_dtype.is_some() {
+        dst.target_dtype = src.target_dtype;
+    }
 
     for (name, stats) in src.sequence_feature_stats {
         dst.sequence_feature_stats
@@ -1613,7 +1634,9 @@ mod tests {
         chunk.include_false_count = 1;
 
         merger.merge(chunk);
-        let out = merger.finalize(4, true, true, true, None, "numerical", None);
+        let out = merger
+            .finalize(4, true, true, true, None, "numerical", None)
+            .unwrap();
 
         assert_eq!(out.version, 2);
         assert_eq!(out.num_total_rows, 4);
@@ -1626,54 +1649,117 @@ mod tests {
         assert_eq!(out.exact_stats.entity_include_bit.unwrap().false_count, 1);
     }
     #[test]
-    fn test_merge_propagates_target_is_bool_dtype_when_chunk_sets_it() {
-        // A single chunk that observed a bool target dtype must flip the
-        // merger flag. This is the regression guard for the ttgen path.
+    fn test_merge_propagates_target_dtype() {
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
-        assert!(!merger.target_is_bool_dtype, "merger starts false");
+        assert!(
+            merger.target_dtype.is_none(),
+            "merger starts without a target dtype"
+        );
 
         let chunk: ChunkStats<Seconds> = ChunkStats {
-            target_is_bool_dtype: true,
+            target_dtype: Some(DataType::Boolean),
             ..Default::default()
         };
         merger.merge(chunk);
         assert!(
-            merger.target_is_bool_dtype,
-            "merge must OR target_is_bool_dtype from chunk into merger"
+            merger.target_dtype == Some(DataType::Boolean),
+            "merge must retain the target dtype"
         );
     }
 
     #[test]
-    fn test_merge_target_is_bool_dtype_is_sticky_across_chunks() {
-        // Once any chunk flips the flag, subsequent chunks (even with
-        // false) must not unset it. Defensive in case some chunks see
-        // an empty target column and default to false.
+    fn test_merge_retains_target_dtype_across_empty_chunks() {
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
 
         merger.merge(ChunkStats::<Seconds> {
-            target_is_bool_dtype: true,
+            target_dtype: Some(DataType::Boolean),
             ..Default::default()
         });
         merger.merge(ChunkStats::<Seconds> {
-            target_is_bool_dtype: false,
+            target_dtype: None,
             ..Default::default()
         });
         assert!(
-            merger.target_is_bool_dtype,
-            "false-valued chunk must not clear the flag"
+            merger.target_dtype == Some(DataType::Boolean),
+            "an empty chunk must not clear the target dtype"
+        );
+    }
+
+    #[test]
+    fn typed_categories_round_trip_through_json() {
+        for (dtype, spelling, expected) in [
+            (DataType::Int64, "9223372036854775807", json!(i64::MAX)),
+            (DataType::Int64, "-42", json!(-42)),
+            (DataType::UInt64, "18446744073709551615", json!(u64::MAX)),
+            (DataType::Float64, "2.5", json!(2.5)),
+            (DataType::Float32, "2", json!(2.0)),
+            (DataType::Boolean, "true", json!(true)),
+            (DataType::Utf8, "001", json!("001")),
+            (DataType::Utf8, "true", json!("true")),
+        ] {
+            let value = typed_target_category(spelling, Some(&dtype)).unwrap();
+            let decoded: JsonValue = serde_json::from_str(&value.to_string()).unwrap();
+            assert_eq!(decoded, expected, "dtype={dtype:?}");
+        }
+        for spelling in ["invalid", "1.5"] {
+            assert!(typed_target_category(spelling, Some(&DataType::Int64)).is_err());
+        }
+        assert!(typed_target_category("NaN", Some(&DataType::Float64)).is_err());
+    }
+
+    #[test]
+    fn finalize_preserves_integer_multilabel_categories() {
+        let mut merger: StatsMerger<Seconds> = StatsMerger::default();
+        merger.merge(ChunkStats {
+            target_dtype: Some(DataType::List(std::sync::Arc::new(
+                arrow_schema::Field::new("item", DataType::Int64, true),
+            ))),
+            ..Default::default()
+        });
+        let counts = HashMap::from([("42".to_string(), 7), ("0".to_string(), 3)]);
+        let payload = merger
+            .finalize(
+                10,
+                false,
+                false,
+                false,
+                Some(counts),
+                "multicategorical",
+                None,
+            )
+            .unwrap();
+        let stats = payload.parsed_train_table_col_stats.unwrap();
+        assert_eq!(
+            stats["stats"]["TARGET1__kumo.multicategorical__MULTI_CATEGORY_COUNTS__False"]["value"],
+            json!([[42, 7], [0, 3]])
+        );
+    }
+
+    #[test]
+    fn finalize_preserves_integer_target_categories() {
+        let mut merger: StatsMerger<Seconds> = StatsMerger::default();
+        merger.merge(ChunkStats {
+            target_dtype: Some(DataType::Int64),
+            ..Default::default()
+        });
+        merger.merge(ChunkStats::default());
+        let counts = HashMap::from([("9223372036854775807".to_string(), 7), ("0".to_string(), 3)]);
+        let payload = merger
+            .finalize(10, false, false, false, Some(counts), "categorical", None)
+            .unwrap();
+        let stats = payload.parsed_train_table_col_stats.unwrap();
+        assert_eq!(
+            stats["stats"]["TARGET1__kumo.categorical__CATEGORY_COUNTS__False"]["value"],
+            json!([[i64::MAX, 7], [0, 3]])
         );
     }
 
     #[test]
     fn test_finalize_emits_json_booleans_for_bool_target() {
-        // End-to-end: a categorical target with target_is_bool_dtype = true
-        // and string-keyed category counts ("true"/"false", as ttgen records
-        // them via Display for bool) must surface as JSON booleans in the
-        // emitted CATEGORY_COUNTS array.
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
         merger.merge(ChunkStats::<Seconds> {
             num_train_rows: 10,
-            target_is_bool_dtype: true,
+            target_dtype: Some(DataType::Boolean),
             ..Default::default()
         });
 
@@ -1681,7 +1767,9 @@ mod tests {
         counts.insert("false".to_string(), 7);
         counts.insert("true".to_string(), 3);
 
-        let payload = merger.finalize(10, false, false, false, Some(counts), "categorical", None);
+        let payload = merger
+            .finalize(10, false, false, false, Some(counts), "categorical", None)
+            .unwrap();
 
         let outer = payload
             .parsed_train_table_col_stats
@@ -1709,16 +1797,11 @@ mod tests {
     }
 
     #[test]
-    fn test_finalize_emits_string_keys_when_target_is_bool_dtype_is_false() {
-        // Mirror of the previous test: when the flag is NOT set and stype
-        // is "categorical" (kumo's convention for binary classification),
-        // emit must NOT promote string keys to JSON booleans. Asserts the
-        // fix is gated correctly and doesn't over-fire on plain string
-        // categoricals that happen to use "true"/"false" as labels.
+    fn test_finalize_keeps_string_categories_without_physical_dtype() {
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
         merger.merge(ChunkStats::<Seconds> {
             num_train_rows: 10,
-            target_is_bool_dtype: false,
+            target_dtype: None,
             ..Default::default()
         });
 
@@ -1726,7 +1809,9 @@ mod tests {
         counts.insert("false".to_string(), 7);
         counts.insert("true".to_string(), 3);
 
-        let payload = merger.finalize(10, false, false, false, Some(counts), "categorical", None);
+        let payload = merger
+            .finalize(10, false, false, false, Some(counts), "categorical", None)
+            .unwrap();
         let outer = payload.parsed_train_table_col_stats.unwrap();
         let stats = outer.get("stats").expect("outer must have 'stats' wrapper");
         let key = stats
@@ -1963,7 +2048,9 @@ mod tests {
         chunk.num_train_rows = 6;
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
         merger.merge(chunk);
-        let out = merger.finalize(6, false, false, false, None, "numerical", None);
+        let out = merger
+            .finalize(6, false, false, false, None, "numerical", None)
+            .unwrap();
         assert_eq!(out.num_entities, 5);
         assert_eq!(out.num_targets, 3);
         assert_eq!(out.exact_stats.timestamp.num_unique, Some(4));
@@ -2000,15 +2087,17 @@ mod tests {
         let mut merger: StatsMerger<U> = StatsMerger::default();
         let train_rows = chunk.num_train_rows;
         merger.merge(chunk);
-        merger.finalize(
-            num_total_rows.max(train_rows),
-            is_link_prediction,
-            false,
-            false,
-            target_category_counts,
-            target_stype,
-            None,
-        )
+        merger
+            .finalize(
+                num_total_rows.max(train_rows),
+                is_link_prediction,
+                false,
+                false,
+                target_category_counts,
+                target_stype,
+                None,
+            )
+            .unwrap()
     }
 
     /// The entity column is a foreign key resolved to graph node ids; it is
@@ -2033,16 +2122,18 @@ mod tests {
 
         let mut merger: StatsMerger<Seconds> = StatsMerger::default();
         merger.merge(chunk);
-        let payload = merger.finalize(
-            5,
-            false,
-            false,
-            false,
-            Some(target_counts),
-            "categorical",
-            // What the executor hands over: entity counting is not done at all.
-            None,
-        );
+        let payload = merger
+            .finalize(
+                5,
+                false,
+                false,
+                false,
+                Some(target_counts),
+                "categorical",
+                // What the executor hands over: entity counting is not done at all.
+                None,
+            )
+            .unwrap();
 
         let stats = payload
             .parsed_train_table_col_stats
@@ -2432,6 +2523,7 @@ mod sequence_feature_emission_tests {
         }
         merger
             .finalize(num_rows, false, false, false, None, "numerical", None)
+            .unwrap()
             .parsed_train_table_col_stats
             .expect("sequence statistics must emit the Kumo envelope")
     }

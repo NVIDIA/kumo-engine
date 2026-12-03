@@ -645,16 +645,13 @@ pub(crate) fn custom_tt_chunk_processor<U: UnitSystem, D: SplitDecider<U> + Clon
     // Read the actual target dtype the chunk processor will emit (resolved
     // from the customer parquet schema in `output_mode_for_custom_tt`),
     // not from `plan.primary_target_dtype()` — that helper falls through
-    // to `Float64` for empty-stages custom-TT plans, which would lose the
-    // Boolean signal needed for JSON-bool CATEGORY_COUNTS emission.
-    let actual_target_is_bool = match &mode {
-        OutputMode::Node { target_dtypes } => {
-            matches!(target_dtypes.first(), Some(DataType::Boolean))
+    // to `Float64` for empty-stages custom-TT plans. CATEGORY_COUNTS must
+    // preserve the customer's physical label type.
+    let actual_target_dtype = match &mode {
+        OutputMode::Node { target_dtypes } | OutputMode::LinkArray { target_dtypes, .. } => {
+            target_dtypes.first().cloned()
         }
-        OutputMode::LinkArray { target_dtypes, .. } => {
-            matches!(target_dtypes.first(), Some(DataType::Boolean))
-        }
-        OutputMode::PassThrough | OutputMode::Forecasting { .. } => false,
+        OutputMode::PassThrough | OutputMode::Forecasting { .. } => None,
     };
     let time_col_name = plan
         .entity_table_spec
@@ -714,7 +711,7 @@ pub(crate) fn custom_tt_chunk_processor<U: UnitSystem, D: SplitDecider<U> + Clon
         }
     );
     let mut stats: ChunkStats<U> = ChunkStats {
-        target_is_bool_dtype: actual_target_is_bool,
+        target_dtype: actual_target_dtype,
         ..ChunkStats::default()
     };
     if target_is_numerical {
