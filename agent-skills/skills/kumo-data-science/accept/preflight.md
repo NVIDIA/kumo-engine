@@ -139,6 +139,13 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
+**When you cannot run a probe yourself, the notebook runs it; never ask the user to.** Do not
+send the user a probe query or ask for its counts, and do not hold the proposal for them. Tag the
+key `[inferred, unverified]`, say in the proposal that the notebook probes it, and go on through
+the gates. The notebook runs the same probe as a read-only check cell before `graph.snapshot()`,
+printing the three counts and stopping with the table, column and counts when
+`N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. A count the user volunteers replaces the check.
+
 ## 4. Time column per table
 
 The first `TIMESTAMP*`, `DATE`, or `DATETIME` column, preferring names ending in `_AT`, `_TS`,
@@ -175,6 +182,16 @@ A link is proposed when a column in table A has the **same name** as the primary
 (`FRAUD_EVENTS.CUSTOMER_ID → CUSTOMERS.CUSTOMER_ID`). Foreign-key constraints, if declared, are
 taken as well, where the source declares any. Nothing else is inferred — no fuzzy matching,
 no value overlap checks, no joins executed.
+
+**A link out of an event table must repeat.** For every link whose source is an event table (it
+has a time column and its rows are occurrences), probe the foreign key with the §3 count:
+`N_DISTINCT = N_NON_NULL` means no parent has more than one event, so no entity has a history to
+learn from — typically a per-event id where the stable entity id belongs. List it under
+`Not found` with the counts and whether the link was inferred or supplied, and ask for the stable
+id. A one-to-one link between two entity tables is normal and needs no probe. If the probe cannot
+run here, the notebook runs it before the snapshot and stops when it fails
+(`kumoai-reference/references/troubleshooting_signals.md` §2); a user's go-ahead is not a probe
+result.
 
 ## 7. Seeds and table mode
 

@@ -344,6 +344,8 @@ in the same or a later turn. Then, per `kumoai-reference/references/kumo_finetun
   type or the query to make such a message go away
   (`kumoai-reference/references/troubleshooting_signals.md` §1a). A failure that is not about the
   data — an import, a misspelled argument — is the code's: fix it and run again
+- **Quote every read-only check cell's printed result** in the report, by table and column, even
+  a zero: a count the run printed and the report left out is a finding the user never saw
 - Let the notebook's own predict step run; predictions land at the confirmed destination — **the
   name is written verbatim**, no suffix, no case change; report it in the destination's own
   form (`DB.SCHEMA.TABLE`, or a path)
