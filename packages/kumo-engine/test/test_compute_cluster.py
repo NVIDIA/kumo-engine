@@ -50,9 +50,9 @@ def test_mlops_context_is_rejected_only_for_cluster_preparation(
     monkeypatch.setattr(cluster_module, "_CURRENT", Mock())
     settings = kumo.MLOps(str(tmp_path))
     with pytest.raises(ValueError, match="cannot use"):
-        cluster_module.preparation_cluster(settings)
+        cluster_module.compute_cluster(settings)
     with kumo.mlops(settings), pytest.raises(ValueError, match="cannot use"):
-        cluster_module.preparation_cluster()
+        cluster_module.compute_cluster()
 
 
 def test_matching_concurrent_calls_share_one_generation() -> None:

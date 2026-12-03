@@ -838,9 +838,9 @@ class Graph:
                 SQL text.
             callbacks: called with each progress `Event`.
         """
-        from kumo.engine._compute_cluster import preparation_cluster
+        from kumo.engine._compute_cluster import compute_cluster
 
-        cluster = preparation_cluster(mlops)
+        cluster = compute_cluster(mlops)
         if cluster is not None:
             if callbacks:
                 raise ValueError(

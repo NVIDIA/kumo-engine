@@ -430,7 +430,7 @@ def configure_cluster(config: ComputeClusterConfig) -> None:
         _CURRENT = ComputeCluster(config)
 
 
-def preparation_cluster(mlops: Any = None) -> ComputeCluster | None:
+def compute_cluster(mlops: Any = None) -> ComputeCluster | None:
     """Select cluster routing and reject overlapping MLOps scopes."""
     if _CURRENT is not None and resolve(mlops) is not None:
         raise ValueError(

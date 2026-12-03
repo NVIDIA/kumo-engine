@@ -252,9 +252,9 @@ class PredictiveQuery:
             mlops: a `kumo.MLOps`; with MLOps on (this or a `kumo.mlops`
                 block), the table is also stored under the artifact root.
         """
-        from kumo.engine._compute_cluster import preparation_cluster
+        from kumo.engine._compute_cluster import compute_cluster
 
-        cluster = preparation_cluster(mlops)
+        cluster = compute_cluster(mlops)
         if cluster is not None:
             return cluster.table(self, snapshot, plan)
         self._require_matching_snapshot(snapshot)
