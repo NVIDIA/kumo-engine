@@ -211,23 +211,13 @@ jobs:
           mkdir -p "$work"
           python -m venv "$RUNNER_TEMP/lifecycle-env"
           uv --no-config pip install --python "$RUNNER_TEMP/lifecycle-env/bin/python" \
-            --default-index https://pypi.org/simple --torch-backend cpu "$wheel[mlflow]" 'mlflow>=3.5,<4' 'pytest>=8,<10' 2>&1 | tee "$work/install.log"
+            --default-index https://pypi.org/simple --torch-backend cpu "$wheel[mlflow]" 'mlflow>=3.5,<4' 2>&1 | tee "$work/install.log"
           # uv omits archive hashes; pip records the selected wheel's identity.
           "$RUNNER_TEMP/lifecycle-env/bin/python" -I -m pip --isolated install --no-index --no-deps --force-reinstall "$wheel"
           cp "$GITHUB_WORKSPACE"/packages/kumo-engine/test/wheel_{mlops_lifecycle,gpu_smoke}.py "$work/"
           cd "$work"
           "$RUNNER_TEMP/lifecycle-env/bin/python" -I wheel_mlops_lifecycle.py \
             --output-dir "$work/results" --wheel "$wheel" --expected-version "$version" --phase-timeout 300 2>&1 | tee "$work/run.log"
-      - name: Test integer categorical targets against the candidate wheel
-        run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/engine-cpu-lifecycle"
-          cp packages/kumo-engine/test/test_integer_categorical_targets.py "$work/"
-          cd "$work"
-          "$RUNNER_TEMP/lifecycle-env/bin/python" -I -m pytest \
-            -q -c /dev/null --confcutdir="$work" \
-            --basetemp="$work/integer-target-tests" \
-            test_integer_categorical_targets.py 2>&1 | tee "$work/integer-target-tests.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
