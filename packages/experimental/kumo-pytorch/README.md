@@ -101,7 +101,7 @@ uv pip install --torch-backend cpu "kumo-engine[pytorch]"
 Replace `cpu` with `cu130`, or use `auto` to select according to the installed
 GPU driver. Apple silicon uses PyTorch's MPS device without a separate CUDA build.
 
-See kumo-engine's [installation requirements](https://github.com/NVIDIA/kumo-engine/tree/main/packages/kumo-engine#installation) for the supported Python versions, platforms and hardware.
+See kumo-engine's [installation requirements](https://github.com/NVIDIA/kumo-engine/tree/main/packages/clients/kumo-engine#installation) for the supported Python versions, platforms and hardware.
 
 ## Quick start
 
@@ -257,7 +257,7 @@ anchors](docs/04-engines-and-data.md#anchor-tables).
 
 ## Development
 
-To work on kumo-pytorch itself, use the [NVIDIA/kumo-engine](https://github.com/NVIDIA/kumo-engine) workspace the way its CI does. You'll need [uv](https://docs.astral.sh/uv/getting-started/installation/), a Rust toolchain and C/C++ build tools; [rustup](https://rustup.rs/) picks the Rust version from `packages/diskgraph/rust-toolchain.toml`. From the root of a checkout, install the CPU build of PyTorch, then kumo-pytorch with its `dev` and `examples` extras, which builds DiskGraph from `packages/diskgraph`:
+To work on kumo-pytorch itself, use the [NVIDIA/kumo-engine](https://github.com/NVIDIA/kumo-engine) workspace the way its CI does. You'll need [uv](https://docs.astral.sh/uv/getting-started/installation/), a Rust toolchain and C/C++ build tools; [rustup](https://rustup.rs/) picks the Rust version from `packages/data/diskgraph/rust-toolchain.toml`. From the root of a checkout, install the CPU build of PyTorch, then kumo-pytorch with its `dev` and `examples` extras, which builds DiskGraph from `packages/data/diskgraph`:
 
 ```bash
 uv sync --locked --extra cpu

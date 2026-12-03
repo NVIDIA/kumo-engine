@@ -22,6 +22,8 @@ import os
 import subprocess
 import sys
 
+SETUP_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "development", "config", "setup.cfg")
+
 
 def main():
     """Main hook entry point."""
@@ -48,7 +50,7 @@ def main():
     # Step 1: Run isort to auto-fix import ordering
     try:
         result = subprocess.run(
-            ["isort", file_path],
+            ["isort", "--settings-path", SETUP_CFG, file_path],
             capture_output=True,
             text=True,
             timeout=10
@@ -71,7 +73,7 @@ def main():
     # Step 2: Run flake8 to check for violations
     try:
         result = subprocess.run(
-            ["flake8", file_path],
+            ["flake8", "--config", SETUP_CFG, file_path],
             capture_output=True,
             text=True,
             timeout=10

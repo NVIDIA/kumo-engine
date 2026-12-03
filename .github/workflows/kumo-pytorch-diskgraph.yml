@@ -6,7 +6,7 @@ name: kumo-pytorch DiskGraph
 
 # Both engines against the same golden cases, the whole suite with no test
 # skipped for a missing import, and every example notebook from a fresh kernel,
-# on DiskGraph built from this commit's packages/diskgraph. Runs on DiskGraph
+# on DiskGraph built from this commit's packages/data/diskgraph. Runs on DiskGraph
 # changes too: the package builds against the workspace DiskGraph. The installed
 # package is tested from the kumo-engine wheel, which bundles it
 # (kumo-engine-pr.yml).
@@ -19,13 +19,13 @@ on:  # yamllint disable-line rule:truthy
       - 'packages/experimental/kumo-transaction/pyproject.toml'
       - 'packages/experimental/kumo-transaction/recipes/blueprint_v2/config.smoke.yaml'
       - 'packages/experimental/kumo-transaction/tests/recipe_smoke/test_kumo_engine_example.py'
-      - 'packages/kumo-engine/**'
-      - 'packages/kumo-core/**'
-      - 'packages/kumo-api/**'
-      - 'packages/kumo-pql/**'
-      - 'packages/kumo-settings/**'
-      - 'packages/diskgraph/**'
-      - 'scripts/diskgraph'
+      - 'packages/clients/kumo-engine/**'
+      - 'packages/runtime/kumo-core/**'
+      - 'packages/contracts/kumo-api/**'
+      - 'packages/contracts/kumo-pql/**'
+      - 'packages/contracts/kumo-settings/**'
+      - 'packages/data/diskgraph/**'
+      - 'development/tooling/scripts/diskgraph'
       - '.github/workflows/_diskgraph-wheel.yml'
       - '.github/actions/kumo-pytorch-setup/**'
       - '.github/workflows/kumo-pytorch-diskgraph.yml'
@@ -38,13 +38,13 @@ on:  # yamllint disable-line rule:truthy
       - 'packages/experimental/kumo-transaction/pyproject.toml'
       - 'packages/experimental/kumo-transaction/recipes/blueprint_v2/config.smoke.yaml'
       - 'packages/experimental/kumo-transaction/tests/recipe_smoke/test_kumo_engine_example.py'
-      - 'packages/kumo-engine/**'
-      - 'packages/kumo-core/**'
-      - 'packages/kumo-api/**'
-      - 'packages/kumo-pql/**'
-      - 'packages/kumo-settings/**'
-      - 'packages/diskgraph/**'
-      - 'scripts/diskgraph'
+      - 'packages/clients/kumo-engine/**'
+      - 'packages/runtime/kumo-core/**'
+      - 'packages/contracts/kumo-api/**'
+      - 'packages/contracts/kumo-pql/**'
+      - 'packages/contracts/kumo-settings/**'
+      - 'packages/data/diskgraph/**'
+      - 'development/tooling/scripts/diskgraph'
       - '.github/workflows/_diskgraph-wheel.yml'
       - '.github/actions/kumo-pytorch-setup/**'
       - '.github/workflows/kumo-pytorch-diskgraph.yml'

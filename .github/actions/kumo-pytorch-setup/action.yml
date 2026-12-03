@@ -8,7 +8,7 @@ description: >-
   torch-geometric) plus kumo-pytorch and its dev extra (with notebooks: 'true',
   also its examples extra and a pinned Jupyter kernel and client); with
   diskgraph-wheel-artifact, also DiskGraph from that wheel of this commit's
-  packages/diskgraph.
+  packages/data/diskgraph.
 inputs:
   python-version:
     required: false
@@ -44,7 +44,7 @@ runs:
     - name: Install DiskGraph from the wheel
       if: inputs.diskgraph-wheel-artifact != ''
       shell: bash
-      run: ./scripts/diskgraph install --python "$(command -v python)" -f --wheel /tmp/diskgraph-wheel
+      run: ./development/tooling/scripts/diskgraph install --python "$(command -v python)" -f --wheel /tmp/diskgraph-wheel
     - name: Install the locked workspace environment, then kumo-pytorch into it
       shell: bash
       env:
@@ -55,7 +55,7 @@ runs:
         examples=()
         if [ "$NOTEBOOKS" = true ]; then examples=(--extra examples); fi
         # --inexact keeps the DiskGraph wheel installed above and the root environment.
-        uv sync --locked --inexact --no-install-package diskgraph --extra "$TORCH_BACKEND"
+        uv sync --package kumo --locked --inexact --no-install-package diskgraph --extra "$TORCH_BACKEND"
         uv sync --locked --inexact --no-install-package diskgraph --no-install-package torch \
           --package kumo-pytorch --extra dev "${examples[@]}"
         # The notebook runner's tools are not package dependencies.

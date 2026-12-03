@@ -93,14 +93,14 @@ from its own checkout. On macOS (no `faiss-gpu` wheel), with `KE` an empty
 directory, `KUMO_ENGINE` a kumo-engine checkout and `SHA` the kumo-engine commit:
 
 ```bash
-git -C $KUMO_ENGINE archive $SHA packages 3rdparty pyproject.toml | tar -x -C $KE
+git -C $KUMO_ENGINE archive $SHA packages development/third-party pyproject.toml | tar -x -C $KE
 uv venv -p 3.12 $KE/.venv
-uv build --wheel -o $KE/wheels $KE/packages/diskgraph   # needs Rust; on macOS also SDKROOT
+uv build --wheel -o $KE/wheels $KE/packages/data/diskgraph   # needs Rust; on macOS also SDKROOT
 uv pip install --no-sources -p $KE/.venv/bin/python 'torch<2.13' \
-  $KE/wheels/diskgraph-*.whl $KE/3rdparty/kumo-wheels/torch_geometric-2.9.0-py3-none-any.whl \
-  $KE/packages/kumo-api $KE/packages/kumo-pql "$KE/packages/kumo-core[faiss-cpu]"
+  $KE/wheels/diskgraph-*.whl $KE/development/third-party/kumo-wheels/torch_geometric-2.9.0-py3-none-any.whl \
+  $KE/packages/contracts/kumo-api $KE/packages/contracts/kumo-pql "$KE/packages/runtime/kumo-core[faiss-cpu]"
 uv pip install --no-sources --no-deps -p $KE/.venv/bin/python \
-  $KE/packages/kumo-settings $KE/packages/kumo-engine
+  $KE/packages/contracts/kumo-settings $KE/packages/clients/kumo-engine
 uv pip install -p $KE/.venv/bin/python pandas filelock typing_extensions pydantic
 ```
 

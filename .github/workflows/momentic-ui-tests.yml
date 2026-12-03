@@ -58,8 +58,8 @@ jobs:
         id: pre_checkout_cleanup
         shell: bash
         run: |
-          sudo rm -rf "${{ github.workspace }}/kumo/ui/build" 2>/dev/null || true
-          sudo rm -rf "${{ github.workspace }}/kumo/ui/node_modules" 2>/dev/null || true
+          sudo rm -rf "${{ github.workspace }}/kumo/apps/studio/ui/build" 2>/dev/null || true
+          sudo rm -rf "${{ github.workspace }}/kumo/apps/studio/ui/node_modules" 2>/dev/null || true
           if [[ -d "${{ github.workspace }}/kumo" ]]; then
             sudo chown -R "$(id -u):$(id -g)" "${{ github.workspace }}/kumo" 2>/dev/null || true
           fi
@@ -118,7 +118,7 @@ jobs:
               "$@"
           }
           hash_input=""
-          for f in setup.py pyproject.toml uv.lock scripts/update_packages.sh; do
+          for f in apps/studio/setup.py pyproject.toml uv.lock development/tooling/scripts/update_packages.sh; do
             [[ -f "$f" ]] && hash_input+="$(sha256sum "$f")"
           done
           venv_hash=$(echo "$hash_input" | sha256sum | awk '{print $1}')
@@ -151,7 +151,7 @@ jobs:
           KUMO_HOME: ${{ vars.KUMO_HOME || '/mnt/localssd/kumo-home' }}
         run: |
           set -euo pipefail
-          MAIN_PY="$KUMO_REPO_PATH/rest/devserver/main.py"
+          MAIN_PY="$KUMO_REPO_PATH/apps/studio/rest/devserver/main.py"
           if [[ -f "$MAIN_PY" ]] && grep -q 'panels.append(ui_panel(web_ui_port, rest_api_port, docker_label))' "$MAIN_PY"; then
             sed -i 's/panels\.append(ui_panel(web_ui_port, rest_api_port, docker_label))/pass  # UI panel disabled in CI: docker npm ci runs as root/' "$MAIN_PY"
           fi
@@ -182,18 +182,18 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: kumo/ui/package-lock.json
+          cache-dependency-path: kumo/apps/studio/ui/package-lock.json
 
       - name: Install UI Dependencies
         id: install_ui_dependencies
-        working-directory: kumo/ui
+        working-directory: kumo/apps/studio/ui
         run: |
           npm run install:catalog
           npm ci
 
       - name: Build UI
         id: build_ui
-        working-directory: kumo/ui
+        working-directory: kumo/apps/studio/ui
         run: |
           bash scripts/setup-tsconfig.sh --reset
           npm run build
@@ -204,7 +204,7 @@ jobs:
 
       - name: Start UI preview server
         id: start_ui_preview_server
-        working-directory: kumo/ui
+        working-directory: kumo/apps/studio/ui
         run: |
           nohup npx vite preview > /tmp/vite-ui.log 2>&1 &
         env:
@@ -213,7 +213,7 @@ jobs:
 
       - name: Wait for UI
         id: wait_for_ui
-        working-directory: kumo/ui
+        working-directory: kumo/apps/studio/ui
         run: |
           npx wait-on "http-get://localhost:${{ env.UI_PORT }}" --timeout 120000 \
             || { echo "--- vite log ---"; cat /tmp/vite-ui.log; exit 1; }
@@ -587,8 +587,8 @@ jobs:
           tmux -L devserver kill-server 2>/dev/null || true
           tmux kill-session -t local_temporal 2>/dev/null || true
           rm -rf /tmp/devserver-* /tmp/vite-ui.log /tmp/devserver.pid 2>/dev/null || true
-          sudo rm -rf "${{ github.workspace }}/kumo/ui/build" 2>/dev/null || true
-          sudo rm -rf "${{ github.workspace }}/kumo/ui/node_modules" 2>/dev/null || true
+          sudo rm -rf "${{ github.workspace }}/kumo/apps/studio/ui/build" 2>/dev/null || true
+          sudo rm -rf "${{ github.workspace }}/kumo/apps/studio/ui/node_modules" 2>/dev/null || true
           if [[ -d "${{ github.workspace }}/kumo" ]]; then
             sudo chown -R "$(id -u):$(id -g)" "${{ github.workspace }}/kumo" 2>/dev/null || true
           fi

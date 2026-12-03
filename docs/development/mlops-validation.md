@@ -13,7 +13,7 @@ Tracked local phases set both ambient MLflow URIs to the attempt's SQLite databa
 
 ## Scenario
 
-The [runner](../../packages/kumo-engine/test/wheel_mlops_lifecycle.py) executes
+The [runner](../../packages/clients/kumo-engine/test/wheel_mlops_lifecycle.py) executes
 five separate processes locally (managed profiles use the first four):
 
 1. **Fit:** export the training snapshot/table, train and register two versions,
@@ -68,8 +68,8 @@ python3 -m venv /tmp/mlops-venv
   '/absolute/path/kumo_engine-CANDIDATE.whl[mlflow]' 'mlflow>=3.5,<4' \
   --extra-index-url https://download.pytorch.org/whl/cpu
 mlops_tools_dir="$(mktemp -d /tmp/mlops-tools-XXXXXX)"
-cp packages/kumo-engine/test/wheel_mlops_lifecycle.py \
-  packages/kumo-engine/test/wheel_gpu_smoke.py "$mlops_tools_dir/"
+cp packages/clients/kumo-engine/test/wheel_mlops_lifecycle.py \
+  packages/clients/kumo-engine/test/wheel_gpu_smoke.py "$mlops_tools_dir/"
 /tmp/mlops-venv/bin/python -I "$mlops_tools_dir/wheel_mlops_lifecycle.py" \
   --wheel /absolute/path/kumo_engine-CANDIDATE.whl \
   --expected-version CANDIDATE \
@@ -98,8 +98,8 @@ Databricks, Snowflake, SageMaker, or their UI.
 Run the harness checks and existing shared-runner checks without training:
 
 ```sh
-.venv/bin/python -m pytest -q -c /dev/null --confcutdir=test/scripts \
-  test/scripts/test_engine_mlops_lifecycle.py test/scripts/test_engine_gpu_smoke.py
+.venv/bin/python -m pytest -q -c /dev/null --confcutdir=development/tooling/scripts/tests \
+  development/tooling/scripts/tests/test_engine_mlops_lifecycle.py development/tooling/scripts/tests/test_engine_gpu_smoke.py
 ```
 
 ## Customer models and kumo-pytorch
@@ -136,7 +136,7 @@ must be installed in the environment; isolated workers do not add the workload's
 directory to Python's import path. Keep imports and execution inside `run_phase`
 where possible so missing dependencies produce a blocked worker receipt.
 
-The [regression example](../../packages/kumo-engine/test/wheel_mlops_pytorch.py)
+The [regression example](../../packages/clients/kumo-engine/test/wheel_mlops_pytorch.py)
 uses experimental `kumo-pytorch` batches with a user-owned `torch.nn.Linear`
 model and optimizer. It derives a log feature, verifies input normalization
 was fitted on the training split, and logs
@@ -181,14 +181,14 @@ Run the optional real regression lifecycle with `kumo-pytorch` and MLflow
 installed (it skips when either is absent):
 
 ```sh
-python -m pytest -q -c /dev/null --confcutdir=test/scripts \
-  test/scripts/test_engine_mlops_pytorch.py
+python -m pytest -q -c /dev/null --confcutdir=development/tooling/scripts/tests \
+  development/tooling/scripts/tests/test_engine_mlops_pytorch.py
 ```
 
 
 ## CPU and GPU platform matrix
 
-The [shared platform test](../../packages/kumo-engine/test/byom_platform_test.py)
+The [shared platform test](../../packages/clients/kumo-engine/test/byom_platform_test.py)
 uses one workload contract across Databricks, SageMaker and Snowflake. It installs
 the candidate Engine wheel with the `pytorch` extra. The wheel bundles DiskGraph
 and `kumo.pytorch`. Engine supplies platform connectors and MLOps configuration;
@@ -237,7 +237,7 @@ A repository admin can select **Start all waiting jobs** for a pending deploymen
 The same test can run locally with already configured platform credentials:
 
 ```sh
-python packages/kumo-engine/test/byom_platform_test.py --execute \
+python packages/clients/kumo-engine/test/byom_platform_test.py --execute \
   --platform all --accelerator all \
   --wheel /absolute/path/kumo_engine-CANDIDATE.whl \
   --cpu-cluster-id CPU_CLUSTER_ID --gpu-cluster-id GPU_CLUSTER_ID \

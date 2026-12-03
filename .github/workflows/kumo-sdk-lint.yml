@@ -9,13 +9,17 @@ on:  # yamllint disable-line rule:truthy
     branches:
       - main
     paths:
-      - 'packages/kumo-api/**'
-      - 'packages/kumo-sdk/**'
+      - 'packages/contracts/kumo-api/**'
+      - 'packages/clients/kumo-sdk/**'
+      - 'packages/clients/kumo-engine/setup.py'
+      - 'apps/studio/setup.py'
       - '.github/workflows/kumo-sdk-*'
   pull_request:
     paths:
-      - 'packages/kumo-api/**'
-      - 'packages/kumo-sdk/**'
+      - 'packages/contracts/kumo-api/**'
+      - 'packages/clients/kumo-sdk/**'
+      - 'packages/clients/kumo-engine/setup.py'
+      - 'apps/studio/setup.py'
       - '.github/workflows/kumo-sdk-*'
   merge_group:
 
@@ -49,14 +53,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/pre-commit
-          key: kumo-sdk-pre-commit-${{ hashFiles('packages/kumo-sdk/.pre-commit-config.yaml') }}
+          key: kumo-sdk-pre-commit-${{ hashFiles('packages/clients/kumo-sdk/.pre-commit-config.yaml') }}
 
       - name: Run pre-commit
         run: |
           uv pip install pre-commit
           uv run --no-project pre-commit run \
-            --config packages/kumo-sdk/.pre-commit-config.yaml \
-            --files $(git ls-files packages/kumo-sdk)
+            --config packages/clients/kumo-sdk/.pre-commit-config.yaml \
+            --files $(git ls-files packages/clients/kumo-sdk)
         env:
           SKIP: 'no-commit-to-branch'
 
@@ -83,8 +87,8 @@ jobs:
           # every dependency (including kumo-api) to install normally; it
           # doesn't affect kumo-sdk itself since this job re-installs from
           # the checked-out tree fresh each run.
-          uv pip install packages/kumo-api
-          uv pip install --no-editable -e 'packages/kumo-sdk[test]'
+          uv pip install packages/contracts/kumo-api
+          uv pip install --no-editable -e 'packages/clients/kumo-sdk[test]'
           # The Snowflake client libraries, named directly rather than through
           # `kumoai-studio[snowflake]`: that extra now installs the `kumo-snowflake`
           # plugin and `kumo-core` with it, which are first-party and absent
@@ -96,7 +100,7 @@ jobs:
 
       - name: Run type checker
         run: |
-          cd packages/kumo-sdk
+          cd packages/clients/kumo-sdk
           uv pip install ty==0.0.74
           uv run --no-project ty check --error-on-warning
 
@@ -111,19 +115,23 @@ jobs:
           import re
           from pathlib import Path
 
-          api_project = (Path('packages/kumo-api/pyproject.toml')
+          api_project = (Path('packages/contracts/kumo-api/pyproject.toml')
                          .read_text(encoding='utf-8'))
-          sdk_setup = Path('packages/kumo-sdk/setup.py').read_text(
+          sdk_setup = Path('packages/clients/kumo-sdk/setup.py').read_text(
               encoding='utf-8')
           api_version = re.search(
               r'^\[project\]\s*$.*?^version\s*=\s*[\'\"]([^\'\"]+)',
               api_project, re.MULTILINE | re.DOTALL).group(1)
-          sdk_fallback = re.search(
-              r"^kumo_api_release_ver = '([^']+)'$", sdk_setup,
-              re.MULTILINE).group(1)
-          if sdk_fallback != api_version:
-              raise SystemExit(
-                  f'SDK API fallback {sdk_fallback} != API {api_version}')
+          for setup_py in ('packages/clients/kumo-sdk/setup.py',
+                           'packages/clients/kumo-engine/setup.py',
+                           'apps/studio/setup.py'):
+              fallback = re.search(
+                  r"^kumo_api_release_ver = '([^']+)'$",
+                  Path(setup_py).read_text(encoding='utf-8'),
+                  re.MULTILINE).group(1)
+              if fallback != api_version:
+                  raise SystemExit(
+                      f'{setup_py} API fallback {fallback} != API {api_version}')
           if 'github.com/kumo-ai/kumo-api' in sdk_setup:
               raise SystemExit('SDK setup still references standalone kumo-api')
           print(f'SDK uses colocated kumo-api {api_version}')

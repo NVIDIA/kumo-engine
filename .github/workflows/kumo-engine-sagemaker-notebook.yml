@@ -84,7 +84,7 @@ jobs:
             echo 'PyTorch requires scenario=engine and engine_checks_only=true' >&2
             exit 1
           fi
-          python3 packages/kumo-engine/test/sagemaker_notebook/check_environment.py
+          python3 packages/clients/kumo-engine/test/sagemaker_notebook/check_environment.py
   wheel:
     needs: configuration
     uses: ./.github/workflows/kumo-engine-pr.yml
@@ -132,11 +132,11 @@ jobs:
         with:
           node-version: '22'
       - name: Install host runner tools
-        run: pip install --require-hashes -r packages/kumo-engine/test/sagemaker_notebook/requirements.txt
+        run: pip install --require-hashes -r packages/clients/kumo-engine/test/sagemaker_notebook/requirements.txt
       - name: Install shared locked browser tools
         run: |
-          npm ci --prefix packages/kumo-engine/test/snowflake_notebook/browser
-          node packages/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install --with-deps chromium
+          npm ci --prefix packages/clients/kumo-engine/test/snowflake_notebook/browser
+          node packages/clients/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install --with-deps chromium
       - name: Download this dispatch's wheel
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -146,7 +146,7 @@ jobs:
         run: |
           export SAGEMAKER_TEST_CANDIDATE="$RUNNER_TEMP/sagemaker-candidate.json"
           printf 'SAGEMAKER_TEST_CANDIDATE=%s\n' "$SAGEMAKER_TEST_CANDIDATE" >> "$GITHUB_ENV"
-          python packages/kumo-engine/test/sagemaker_notebook/candidate.py \
+          python packages/clients/kumo-engine/test/sagemaker_notebook/candidate.py \
             --wheel "$RUNNER_TEMP"/sagemaker-wheel/*.whl \
             --source-ref "$GITHUB_SHA" --github-run "$GITHUB_RUN_ID" \
             --output "$SAGEMAKER_TEST_CANDIDATE"
@@ -167,7 +167,7 @@ jobs:
           import os
           from pathlib import Path
           import boto3
-          fixture = json.loads(Path('packages/kumo-engine/test/pr172/inputs.json').read_text())
+          fixture = json.loads(Path('packages/clients/kumo-engine/test/pr172/inputs.json').read_text())
           boto3.client('s3').download_file(fixture['bucket'], fixture['key'], os.environ['FIXTURE'])
           PY
       - name: Execute the same installed-wheel notebook scenario as local testing
@@ -183,7 +183,7 @@ jobs:
           import subprocess
           import sys
           from pathlib import Path
-          base = Path('packages/kumo-engine/test/sagemaker_notebook')
+          base = Path('packages/clients/kumo-engine/test/sagemaker_notebook')
           candidate = json.loads(Path(os.environ['SAGEMAKER_TEST_CANDIDATE']).read_text())['candidate']
           temp = Path(os.environ['RUNNER_TEMP'])
           command = [sys.executable, str(base / 'run.py'), '--execute',
@@ -201,13 +201,13 @@ jobs:
       - name: Recover owned SageMaker attempt resources
         if: always()
         timeout-minutes: 12
-        run: python packages/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir "$RUNNER_TEMP/sagemaker-notebook"
+        run: python packages/clients/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir "$RUNNER_TEMP/sagemaker-notebook"
       - name: Prepare public aggregate results
         if: always()
         env:
           SCENARIO: ${{ inputs.scenario }}
         run: |
-          python packages/kumo-engine/test/platform_summary.py \
+          python packages/clients/kumo-engine/test/platform_summary.py \
             --platform sagemaker --scenario "$SCENARIO" \
             --input "$RUNNER_TEMP/sagemaker-notebook" \
             --output "$RUNNER_TEMP/sagemaker-public"

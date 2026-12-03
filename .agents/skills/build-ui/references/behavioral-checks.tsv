@@ -7,7 +7,7 @@ PR Mode Continuation	.agents/skills/build-ui/references/workflow-test-scenarios.
 Bare Number Target	.agents/skills/build-ui/SKILL.md	A bare integer is never inferred as `pr` mode.
 Bare Number Target	.agents/skills/build-ui/references/workflow-test-scenarios.md	treats the target as issue mode
 Catalog Dependency	.agents/skills/build-ui/SKILL.md	If a required catalog variant is missing, stop unless the user explicitly approves the catalog-first path or a temporary local exception.
-Catalog Dependency	.agents/skills/build-ui/references/decision-tables.md	Add it in `packages/kumo-ui-catalog` and update UI callers in the same repository
+Catalog Dependency	.agents/skills/build-ui/references/decision-tables.md	Add it in `packages/ui/kumo-ui-catalog` and update UI callers in the same repository
 Resume Mismatch	.agents/skills/build-ui/SKILL.md	Resume Mismatch
 Resume Mismatch	.agents/skills/build-ui/SKILL.md	trust the branch state and report the mismatch explicitly before continuing
 Resume Mismatch	.agents/skills/build-ui/references/workflow-test-scenarios.md	workflow trusts actual branch state over requested stage

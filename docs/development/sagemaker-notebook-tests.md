@@ -42,7 +42,7 @@ An authorized administrator with Skopeo can populate the existing test repositor
 without changing its manifest or layers:
 
 ```sh
-test_registry="$(PYTHONPATH=packages/kumo-engine/test/sagemaker_notebook \
+test_registry="$(PYTHONPATH=packages/clients/kumo-engine/test/sagemaker_notebook \
   python -c 'from config import ACCOUNT, REGION; print(f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com")')"
 aws ecr get-login-password --region us-west-2 | skopeo login \
   --username AWS --password-stdin "$test_registry"
@@ -145,7 +145,7 @@ qualify managed MLflow UI. If the producer stopped before cleanup, use:
 
 ```sh
 SAGEMAKER_TEST_DOMAIN_ID=d-YOUR_TEST_DOMAIN \
-python packages/kumo-engine/test/sagemaker_notebook/run.py --execute \
+python packages/clients/kumo-engine/test/sagemaker_notebook/run.py --execute \
   --ui-run /path/to/retained-evidence --producer-commit PRODUCER_SHA \
   --candidate /path/to/original-candidate.json \
   --output-dir /path/to/new-ui-result
@@ -171,7 +171,7 @@ and clean up. Actions also runs a recovery step using the attempt's local
 `resources.json`. To retry cleanup from a retained attempt directory, run:
 
 ```sh
-python packages/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir /path/to/attempt
+python packages/clients/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir /path/to/attempt
 ```
 
 Recovery requires the dedicated SageMaker test credentials and verifies
@@ -181,7 +181,7 @@ shutdown bounds unattended Studio app lifetime.
 ## Test resources and authentication
 
 Configuration is in
-[`config.py`](../../packages/kumo-engine/test/sagemaker_notebook/config.py).
+[`config.py`](../../packages/clients/kumo-engine/test/sagemaker_notebook/config.py).
 The suite uses account `926922431314`, region `us-west-2`, the existing
 `kumo-test-dataplane-bucket/mlops-validation/sagemaker/` prefix,
 `kumo-mlops-validation` managed MLflow server, and
@@ -223,7 +223,7 @@ This document describes prerequisites, not evidence that a policy was applied.
 Full UI checks require the existing `kumo-test-validation` user profile and
 `kumo-test-validation-space` private space in the dedicated test domain.
 Their expected settings are checked by
-[`studio.py`](../../packages/kumo-engine/test/sagemaker_notebook/studio.py).
+[`studio.py`](../../packages/clients/kumo-engine/test/sagemaker_notebook/studio.py).
 Set `SAGEMAKER_TEST_DOMAIN_ID` in the GitHub environment and for local full-UI
 runs. No domain identifier is committed to source. Local credentials need
 scoped access independently; the environment-only OIDC role does not grant
@@ -243,22 +243,22 @@ Install host tools into a dedicated virtual environment:
 ```sh
 python3.11 -m venv /tmp/kumo-sagemaker-runner
 /tmp/kumo-sagemaker-runner/bin/pip install \
-  -r packages/kumo-engine/test/sagemaker_notebook/requirements.txt
-npm ci --prefix packages/kumo-engine/test/snowflake_notebook/browser
-node packages/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install chromium
+  -r packages/clients/kumo-engine/test/sagemaker_notebook/requirements.txt
+npm ci --prefix packages/clients/kumo-engine/test/snowflake_notebook/browser
+node packages/clients/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install chromium
 ```
 
 Commit the exact test inputs before execution. GitHub builds the complete wheel
 from the dispatched `github.sha`, downloads that same run’s artifact, and generates
 a private runtime manifest with its source, filename, SHA256 and version. It does
 not select a historical build or require a committed pin update. The fixture
-manifest is `packages/kumo-engine/test/pr172/inputs.json`.
+manifest is `packages/clients/kumo-engine/test/pr172/inputs.json`.
 
 Locally, build the wheel from the current checkout and generate the same manifest:
 
 ```sh
-packages/kumo-engine/scripts/build_wheel.sh --output-dir /tmp/kumo-wheel
-python packages/kumo-engine/test/sagemaker_notebook/candidate.py \
+packages/clients/kumo-engine/scripts/build_wheel.sh --output-dir /tmp/kumo-wheel
+python packages/clients/kumo-engine/test/sagemaker_notebook/candidate.py \
   --wheel /tmp/kumo-wheel/*.whl --source-ref "$(git rev-parse HEAD)" \
   --output /tmp/kumo-sagemaker-candidate.json
 ```
@@ -266,7 +266,7 @@ python packages/kumo-engine/test/sagemaker_notebook/candidate.py \
 ```sh
 AWS_PROFILE=<authorized-test-profile> SAGEMAKER_TEST_DOMAIN_ID=<test-domain-id> \
   /tmp/kumo-sagemaker-runner/bin/python \
-  packages/kumo-engine/test/sagemaker_notebook/run.py \
+  packages/clients/kumo-engine/test/sagemaker_notebook/run.py \
   --execute --scenario all \
   --candidate /tmp/kumo-sagemaker-candidate.json \
   --wheel /path/to/built.whl \
@@ -298,7 +298,7 @@ run locally without cloud credentials; automatic platform-regression CI remains
 a separate follow-up.
 
 The runner and isolated kernel requirements are generated hash locks. Edit their `.in` files
-and run `python packages/kumo-engine/test/sagemaker_notebook/compile_requirements.py`
+and run `python packages/clients/kumo-engine/test/sagemaker_notebook/compile_requirements.py`
 with uv 0.13.7. Actions install the runner tools with `--require-hashes`.
 The candidate wheel is selected separately by its verified hash. Its `[sagemaker]`
 dependencies are resolved from PyPI against the packages already in the image.
@@ -354,11 +354,11 @@ Initialization installs these wheels with the Engine product, separately from
 locked kernel tools, and retains `pip check` and installed-wheel identity checks.
 
 ```sh
-python packages/kumo-engine/test/sagemaker_notebook/run.py \
+python packages/clients/kumo-engine/test/sagemaker_notebook/run.py \
   --execute --scenario engine --engine-checks-only \
   --candidate /absolute/path/candidate.json \
   --wheel /absolute/path/kumo_engine-CANDIDATE.whl \
-  --workload packages/kumo-engine/test/wheel_mlops_pytorch.py \
+  --workload packages/clients/kumo-engine/test/wheel_mlops_pytorch.py \
   --output-dir /tmp/sagemaker-customer-model-001
 ```
 

@@ -13,8 +13,8 @@ on:  # yamllint disable-line rule:truthy
     branches: [main]
     paths:
       - 'packages/experimental/kumo-pytorch/**'
-      - 'packages/diskgraph/**'
-      - 'scripts/diskgraph'
+      - 'packages/data/diskgraph/**'
+      - 'development/tooling/scripts/diskgraph'
       - '.github/workflows/_diskgraph-wheel.yml'
       - '.github/actions/kumo-pytorch-setup/**'
       - '.github/workflows/kumo-pytorch-t2a.yml'

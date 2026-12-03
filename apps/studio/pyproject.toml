@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=77", "setuptools-scm[toml]==8.3.1", "toml>=0.10.2", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools_scm]
+root = "../.."
+fallback_root = "."
+git_describe_command = "git describe --dirty --tags --long --match v[1-9]*"
+
+[tool.setuptools]
+# Ship Python modules only, as the root project did.
+include-package-data = false
+
+[project]
+name = "kumo"
+description = "AI on the Modern Data Stack"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0 AND BSD-3-Clause AND MIT"
+license-files = ["LICENSE", "KUMO-THIRD-PARTY.txt"]
+dynamic = [
+    "version",
+    "authors",
+    "keywords",
+    "classifiers",
+    "dependencies",
+    "optional-dependencies",
+]
+
+[dependency-groups]
+# Public engine tests use CPU Torch with the engine's GPU Faiss dependency.
+public-tests = ["torch"]
+
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cpu", extra = "cpu" },
+  { index = "pytorch-cpu", group = "public-tests" },
+  { index = "pytorch-cu130", extra = "cu130" },
+  { index = "pytorch-cu132", extra = "cu132" },
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+addopts = ["--capture=no", "--color=yes", "-vv", "-m", "not benchmark and not compose_e2e"]
+norecursedirs = ["submodules/*"]
+filterwarnings = ["ignore::DeprecationWarning:tensorboard.*", "ignore:distutils:DeprecationWarning", "ignore:invalid escape sequence", "ignore:.*pkg_resources.*", "ignore::DeprecationWarning:pkg_resources.*"]
+xfail_strict = true
+python_files = ["test_*.py", "*_test.py", "kumo/testing/*.py"]
+markers = ["slow: marks tests as slow (deselect with '-m \"not slow\"')", "compose_e2e: end-to-end test that boots a docker compose stack; opt-in via '-m compose_e2e'"]
+# Defaults mirroring the CI test env (.github/workflows/testing.yml).
+# D: prefix sets only when unset, so shell/CI exports win.
+# AWS_REQUEST_CHECKSUM_CALCULATION: botocore >=1.36 streams uploads with
+# aws-chunked checksum trailers by default; moto 4.x can't parse that framing
+# and stores corrupted bodies (verified against moto 4.2.14 + botocore
+# 1.42.97). "when_required" restores the pre-1.36 behavior for mocked S3.
+env = ["D:DEPLOY_STAGE=test", "D:KUMO_TESTING=True", "D:MAX_DATA_BACKEND_WORKER_PROCESSES=1", "D:AWS_REQUEST_CHECKSUM_CALCULATION=when_required"]
+pythonpath = [".", "../../development/tooling", "../../development/testing"]
+
+[tool.coverage.run]
+source = ["async_utils", "io_utils", "kumo", "rest", "service_framework", "temporalio_commons"]
+omit = ["*/apps/studio/kumo/testing/*", "*/apps/studio/rest/devserver/*", "*/apps/studio/rest/scripts/*"]
+branch = true
+concurrency = ["thread", "multiprocessing"]
+relative_files = true
+
+[tool.coverage.report]
+exclude_lines = ["pragma: no cover", "warn", "raise", "except", "raise NotImplementedError", "if 0:", "if __name__ == .__main__.:", "@(abc\\.)?abstractmethod"]
