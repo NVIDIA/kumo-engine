@@ -139,6 +139,13 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
+**When you cannot run a probe yourself, ask for its counts once.** If the user's next reply
+carries no counts (a go-ahead, a confirmation), do not ask again: their confirmation at the gate
+stands, the key stays tagged `[inferred, unverified]`, and the notebook runs the same probe as a
+read-only check cell before `graph.snapshot()`, printing the three counts and stopping with the
+table, column and counts when `N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. Then write the
+notebook.
+
 ## 4. Time column per table
 
 The first `TIMESTAMP*`, `DATE`, or `DATETIME` column, preferring names ending in `_AT`, `_TS`,
