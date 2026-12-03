@@ -70,7 +70,7 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     let mut changes = Vec::new();
     if !audits.is_empty() {
         let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
-        let index = GraphIndexReader::open_subset(
+        let index = GraphIndexReader::open_subset_without_versions(
             &index_dir.join(INDEX_METADATA_FILENAME),
             index_dir,
             &names,

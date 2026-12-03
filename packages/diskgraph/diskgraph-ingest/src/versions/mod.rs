@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod audit;
+mod fold;
 mod gate;
 mod roles;
 mod spec;
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::errors::VersionsGateError;
+pub use fold::build_versions;
 pub use gate::{read_and_gate, CellChange, GatedHistory};
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
 
@@ -37,6 +39,8 @@ pub mod reasons {
     pub const NOT_AFTER_CREATE_TIME: &str = "a change at or before the row's create time";
     pub const DUPLICATE_CELL_TIME: &str = "two changes of one cell at one changed_at";
     pub const EMPTY_BASE_ROW: &str = "the base row is empty";
+    pub const OLD_VALUE_MISMATCH: &str = "an old_value differs from the value before the change";
+    pub const ROW_TOO_LONG: &str = "a version row is over the node-data limit";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

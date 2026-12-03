@@ -245,6 +245,30 @@ fn open_rejects_bad_sizes() {
 }
 
 #[test]
+fn open_rejects_bad_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = vec![entry(3, &[100], &[A]), entry(5, &[200], &[B])];
+    let manifest = write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
+    let meta = manifest.tables["Users"].shards[0];
+    let shard_dir = dir
+        .path()
+        .join("versions")
+        .join("users")
+        .join("shard-00001");
+    assert!(ShardVersions::open(&shard_dir, &meta).is_ok());
+    let len = fs::metadata(shard_dir.join("versions.bin")).unwrap().len();
+    let second = 4 + 12 + A.len() as u64;
+    for offsets in [[0, len + 7, len], [8, second, len]] {
+        let bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
+        fs::write(shard_dir.join("offsets.bin"), bytes).unwrap();
+        assert!(
+            ShardVersions::open(&shard_dir, &meta).is_err(),
+            "{offsets:?}"
+        );
+    }
+}
+
+#[test]
 fn writer_replaces_existing_dir() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &two_shards()).unwrap();

@@ -157,7 +157,7 @@ impl<'a> AuditTable<'a> {
         column: Option<&str>,
     ) -> Result<std::result::Result<Cell, Refusal>> {
         let refuse = |reason: &'static str, detail: String| Ok(Err((reason, detail)));
-        if self.access.array(0)?.is_null(row) {
+        if is_null(self.access.array(0)?, row) {
             return refuse(reasons::NEW_ROW, "the key is null".into());
         }
         let (table, reader) = (self.table, self.reader);
@@ -288,8 +288,12 @@ fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     i64::try_from(nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0)).ok()
 }
 
+fn is_null(array: &ArrayRef, row: usize) -> bool {
+    array.is_null(row) || array.data_type() == &DataType::Null
+}
+
 fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
-    if array.is_null(row) {
+    if is_null(array, row) {
         return Ok(None);
     }
     let text = if let Some(strings) = array.as_string_opt::<i32>() {
@@ -304,7 +308,7 @@ fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
     Ok(Some(text.to_string()))
 }
 
-fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
+pub(super) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
     if let Ok(text) = text_at(array, row) {
         return text;
     }

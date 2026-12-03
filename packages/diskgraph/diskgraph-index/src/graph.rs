@@ -1010,7 +1010,7 @@ pub struct GraphIndexReader {
 
 impl GraphIndexReader {
     pub fn open(metadata_path: &Path, root: &Path) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None)
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None, true)
     }
 
     /// Open ONLY the named tables of an index (mmaps, pk maps, and rowpack
@@ -1026,7 +1026,15 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables))
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), true)
+    }
+
+    pub fn open_subset_without_versions(
+        metadata_path: &Path,
+        root: &Path,
+        only_tables: &std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), false)
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1041,7 +1049,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
     ) -> Result<Self> {
-        Self::open_impl(metadata, root, external_node_types, None)
+        Self::open_impl(metadata, root, external_node_types, None, true)
     }
 
     fn open_impl(
@@ -1049,6 +1057,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
         only_tables: Option<&std::collections::HashSet<String>>,
+        load_versions: bool,
     ) -> Result<Self> {
         let mut tables = HashMap::new();
         tracing::info!(
@@ -1069,7 +1078,11 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
-        let index_versions = IndexVersions::load(root, &metadata)?;
+        let index_versions = if load_versions {
+            IndexVersions::load(root, &metadata)?
+        } else {
+            None
+        };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
                 if !only.contains(&node_type.name) {
