@@ -20,11 +20,13 @@ from kumoapi.model_plan import \
 from kumoapi.train import TrainingTableSpec
 
 from kumo.engine import _provenance as provenance
+from kumo.engine._artifact_repository import ArtifactHandle
 from kumo.engine._manifest import (
     SourceTableEntry,
     TrainingTableManifest,
     TrainingTableParents,
     embedded,
+    manifest_bytes,
     read_manifest,
     stamp,
     stub,
@@ -35,6 +37,7 @@ from kumo.engine.connector.source_table import SourceTable
 from kumo.engine.graph import GraphSnapshot
 
 if TYPE_CHECKING:
+    from kumo.engine.pquery.predictive_query import PredictiveQuery
     from kumo.engine.trainer.output_config import TrainingTableOutputConfig
 
 _RANDOM_SPLITS = ('RandomSplit', 'RandomLinkSplit')
@@ -61,6 +64,17 @@ class TrainingTable:
     generation_plan: TrainingTableGenerationPlan
     id: Optional[str] = field(default=None, compare=False)
 
+    _artifact_handle: ArtifactHandle | None = field(
+        default=None, compare=False, repr=False)
+    _ingested_path: Path | None = field(default=None, compare=False, repr=False)
+    _stored_manifest: TrainingTableManifest | None = field(
+        default=None, compare=False, repr=False)
+
+    @property
+    def artifact_handle(self) -> ArtifactHandle | None:
+        """Pinned cluster reference to generated rows or an ingested extension."""
+        return self._artifact_handle
+
     @property
     def tt_id(self) -> str:
         """The DiskGraph id of this table."""
@@ -71,6 +85,8 @@ class TrainingTable:
     @property
     def manifest(self) -> Optional[TrainingTableManifest]:
         """The recorded manifest, if any."""
+        if self._stored_manifest is not None:
+            return self._stored_manifest
         return read_manifest(self.staging_dir / PROVENANCE_FILE,
                              TrainingTableManifest)
 
@@ -116,6 +132,8 @@ class TrainingTable:
         return {'sidecars': sidecars} if sidecars else {}
 
     def _sidecars(self) -> Dict[str, bytes]:
+        if self._stored_manifest is not None:
+            return {PROVENANCE_FILE: manifest_bytes(self._stored_manifest)}
         manifest = self.staging_dir / PROVENANCE_FILE
         try:
             if not manifest.is_file():

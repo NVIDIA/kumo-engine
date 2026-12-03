@@ -76,6 +76,16 @@ class DatabricksConnector(Connector):
         self.staging_volume_path = staging_volume_path
         self.require_staged = require_staged
 
+        self._constructor_settings = {
+            'catalog': catalog,
+            'schema_name': schema_name,
+            'identity': self.identity,
+            'warehouse_id': warehouse_id,
+            'cluster_id': cluster_id,
+            'staging_volume_path': staging_volume_path,
+            'require_staged': require_staged,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.DATABRICKS

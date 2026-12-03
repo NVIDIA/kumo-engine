@@ -1,18 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-r"""Local, in-process relational deep learning with Kumo.
+"""Relational deep learning with local training and optional Ray preparation.
 
-No `Backend` protocol, no `set_backend`, no remote/hosted mode, no
-hosted project.
-There is nothing to call analogous to the cloud SDK's
-`kumoai_studio.init(url=..., api_key=...)`: connectors and tables are constructed
-and threaded through directly (`Table`, `Graph`, `Connector` subclasses), and
-`Graph`/`Trainer` objects carry their own scratch-directory identity, so no
-process-wide setup call is *required* before use. `configure(...)` is the one
-*optional* one -- see `kumo.engine.config` -- for pointing the shared scratch-
-directory root (DiskGraph ingest, GNN training) at, e.g., a local NVMe SSD
-mount.
+Construct connectors, graphs, and trainers directly. ``configure`` selects a
+scratch root and, optionally, a compute cluster for preparing shared snapshots
+and native training tables.
 """
 
 import sys
@@ -35,6 +28,13 @@ from kumoapi.plugin import ModelRegistryLocation
 from kumoapi.table import Column
 
 from kumo.engine import _quiet  # noqa: F401
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import (
+    ComputeClusterConfig,
+    ComputeClusterHandle,
+    get_compute_cluster_handle,
+    shutdown_compute_cluster,
+)
 from kumo.engine._manifest import (
     ModelManifest,
     PredictionManifest,
@@ -92,6 +92,11 @@ __all__ = [
     "ADLSIdentity",
     "__version__",
     "configure",
+    "ArtifactHandle",
+    "ComputeClusterConfig",
+    "ComputeClusterHandle",
+    "get_compute_cluster_handle",
+    "shutdown_compute_cluster",
     "install_skills",
     "EvaluationResult",
     "DriftReport",

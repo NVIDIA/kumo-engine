@@ -37,6 +37,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `text` | Encoding for free-text columns, such as descriptions or reviews, with GloVe 6B 50d word vectors |
 | `mlflow` | MLflow run tracking and model registry |
 | `sagemaker` | SageMaker managed MLflow |
+| `cluster` | Ray for remote snapshot and training-table preparation |
 | `pytorch` | (Experimental) `kumo.pytorch`, for training your own PyTorch models on your tables |
 
 Kumo Engine defaults to CPU for training and model loading on native Windows; use WSL2 for NVIDIA GPU workloads. On other platforms it selects an NVIDIA GPU or an Apple silicon GPU when available, and CPU otherwise. To choose the device explicitly, pass `accelerator="gpu"`, `"mps"`, or `"cpu"` to `Trainer`.
@@ -98,6 +99,63 @@ local statistics, or provide an MLOps root holding their exports. Loading an
 export imports it into the current root; `graph=` compares its schema and
 sources, not its destination root. Kumo manages local snapshot storage;
 export locations and logical snapshot IDs remain stable.
+
+`generate_training_table()`, `TrainingTable.from_source_table()`, and row-export
+loading produce rows and split metadata. `Trainer.fit()` owns native ingestion
+against the snapshot selected for that fit.
+
+## Prepare artifacts on Ray
+
+Install the `cluster` extra and initialize a Ray cluster with a CPU-capable
+node other than the driver. Configure shared artifact storage once:
+
+```python
+import kumo.engine as kumo
+import ray
+
+ray.init(address="auto")
+cfg = kumo.MLOps("s3://my-bucket/kumo", on_error="raise")
+kumo.configure(compute_cluster=kumo.ComputeClusterConfig(mlops=cfg))
+snapshot = graph.snapshot()
+table = pquery.generate_training_table(snapshot)
+```
+
+Snapshot and row generation run on one remote producer. Snapshot files stream
+to every targeted node as uploads finish. Generated rows are exported through
+MLOps and persisted in a private `generated_training_tables/<id>/` bundle for
+driver loading and producer recovery; they are not broadcast to sampling nodes.
+The driver retains a row copy for existing validation and export APIs.
+
+`Trainer.fit(table, snapshot=snapshot)` offloads native ingestion to the remote
+producer, using the fit's selected snapshot and a per-fit extension identity.
+The ingested extension is published under `native_training_tables/<fit-id>/`
+and restored on each targeted node before sampling/task materialization proceeds.
+Generation itself performs no ingestion. Without ComputeCluster, fit retains
+its normal local ingestion path. Model training and tracking remain on the caller.
+
+Matching concurrent preparation requests share work. Valid publications are
+reused on retries. Snapshot identity includes timestamp precision and source
+recording; unknown source versions select fresh snapshots. The snapshot export
+format stays unchanged. Pinned snapshot handles reject replaced generations.
+
+All workers need the same engine and native builds, access to source paths and
+credential files, and a scratch directory shared by processes on each node.
+Pass explicit identities to transport credentials; ambient authentication is
+resolved on each worker. Trackers and registries stay outside preparation.
+Use `mlops=` and `kumo.mlops` for model training as usual; cluster-routed
+preparation rejects both.
+
+For subsequent Ray tasks, pass `kumo.get_compute_cluster_handle()` and
+`snapshot.artifact_handle` or `table.artifact_handle`. Inside a task,
+`runtime.load(handle)` returns the artifact on that node, including nodes
+that joined after publication. Call `kumo.shutdown_compute_cluster()` to stop
+owned actors and clear configuration. Ray and stored artifacts are retained.
+
+The opt-in smoke test starts a local Ray cluster with multiple logical nodes:
+
+```bash
+KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+```
 
 ## Next Steps
 

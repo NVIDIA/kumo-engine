@@ -1,0 +1,468 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Remote preparation with a serial producer and bounded streaming replicas."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from kumo.engine._artifact_publishers import (
+    ingest_table,
+    load_artifact,
+    observe_publication,
+    publish_rows,
+    repository,
+)
+from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
+from kumo.engine._mlops import MLOps, resolve
+from kumo.engine._scratch import get_scratch_dir
+from kumo.engine.connector.base import Connector
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ComputeClusterConfig:
+    """Configure preparation on an already initialized multi-node Ray cluster.
+
+    Args:
+        mlops: Shared artifact settings with snapshots and training tables enabled.
+
+    Raises:
+        ValueError: Required artifact storage is disabled.
+        TypeError: mlops is not MLOps settings.
+    """
+
+    mlops: MLOps
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mlops, MLOps):
+            raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
+        if not {"snapshot", "training_table"} <= self.mlops.kinds:
+            raise ValueError(
+                "ComputeCluster needs snapshot and training_table storage."
+            )
+
+
+def _ray() -> Any:
+    try:
+        import ray
+    except ImportError as error:
+        raise ImportError("Cluster preparation needs kumo-engine[cluster].") from error
+    return ray
+
+
+class _Replica:
+    def __init__(self, connector: Connector, path: str, uri: str, scratch: str) -> None:
+        import kumo.settings
+
+        kumo.settings.configure(scratch_dir=scratch)
+        settings = MLOps(
+            (connector, path),
+            tracking=None,
+            store=("snapshot", "training_table"),
+            on_error="raise",
+        )
+        object.__setattr__(settings, "root", replace(settings.root, _uri=uri))
+        self.repo = repository(settings)
+        self.originals: dict[ArtifactHandle, Path] = {}
+
+    def ready(self) -> bool:
+        return True
+
+    def receive(self, event: ArtifactEvent) -> None:
+        self.repo.receive(event)
+
+    def prepare(self, handle: ArtifactHandle, local: str | None = None) -> None:
+        if local is not None:
+            self.originals[handle] = Path(local)
+        load_artifact(self.repo, handle, self.originals.get(handle))
+
+    def load(self, handle: ArtifactHandle) -> Any:
+        return load_artifact(self.repo, handle, self.originals.get(handle))
+
+
+class _Producer:
+    def __init__(self, connector: Connector, path: str, uri: str, scratch: str) -> None:
+        import kumo.settings
+
+        kumo.settings.configure(scratch_dir=scratch)
+        self.settings = MLOps(
+            (connector, path),
+            tracking=None,
+            store=("snapshot", "training_table"),
+            on_error="raise",
+        )
+        object.__setattr__(self.settings, "root", replace(self.settings.root, _uri=uri))
+        self.scratch = scratch
+        self.replicas: dict[str, Any] = {}
+        self.rows: dict[ArtifactHandle, Any] = {}
+        self.pending: list[Any] = []
+        self._notification_lock = threading.Lock()
+        self.max_pending = 16
+
+    def replica_for(self, node: str) -> Any:
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+        ray = _ray()
+        existing = self.replicas.get(node)
+        if existing is not None:
+            try:
+                ray.get(existing.ready.remote())
+                return existing
+            except ray.exceptions.RayActorError:
+                logger.warning("Replacing failed artifact replica on node %s", node)
+                del self.replicas[node]
+        actor = (
+            ray.remote(_Replica)
+            .options(
+                num_cpus=0,
+                max_restarts=0,
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False),
+            )
+            .remote(
+                self.settings.root.connector,
+                self.settings.root.path,
+                self.settings.root._uri,
+                self.scratch,
+            )
+        )
+        try:
+            ray.get(actor.ready.remote())
+        except BaseException:
+            ray.kill(actor, no_restart=True)
+            raise
+        self.replicas[node] = actor
+        return actor
+
+    def register(self) -> dict[str, Any]:
+        live = {node["NodeID"] for node in _ray().nodes() if node["Alive"]}
+        for node in self.replicas.keys() - live:
+            del self.replicas[node]
+        for node in live:
+            self.replica_for(node)
+        return self.replicas
+
+    def _notify(self, event: ArtifactEvent) -> None:
+        ray = _ray()
+        producer_node = ray.get_runtime_context().get_node_id()
+        with self._notification_lock:
+            for node, replica in self.replicas.items():
+                if node == producer_node:
+                    continue
+                self.pending.append(replica.receive.remote(event))
+                if len(self.pending) >= self.max_pending:
+                    done, self.pending = ray.wait(self.pending, num_returns=1)
+                    ray.get(done)
+
+    def _finish(self, artifact: Any, targets: dict[str, Any]) -> ArtifactHandle:
+        ray = _ray()
+        handle = artifact._artifact_handle
+        if not isinstance(handle, ArtifactHandle):
+            raise TypeError("Producer did not publish a pinned artifact.")
+        ray.get(self.pending)
+        self.pending.clear()
+        local = str(
+            artifact.index_path
+            if handle.kind == "snapshot"
+            else (
+                artifact._ingested_path
+                if handle.kind == "ingested_training_table"
+                else artifact.staging_dir
+            )
+        )
+        producer_node = ray.get_runtime_context().get_node_id()
+        ray.get(
+            [
+                replica.prepare.remote(handle, local if node == producer_node else None)
+                for node, replica in targets.items()
+            ]
+        )
+        return handle
+
+    def snapshot(
+        self, graph: Any, precision: str, record_sources: bool
+    ) -> ArtifactHandle:
+        self.pending.clear()
+        targets = dict(self.register())
+        with observe_publication(self._notify):
+            artifact = graph.snapshot(
+                precision, record_sources=record_sources, mlops=self.settings
+            )
+        return self._finish(artifact, targets)
+
+    def table(self, query: Any, snapshot: ArtifactHandle, plan: Any) -> ArtifactHandle:
+        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
+        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        with observe_publication(self._notify):
+            artifact = query.generate_training_table(
+                local_snapshot, plan, mlops=self.settings
+            )
+        handle = publish_rows(artifact, self.settings)
+        self.rows[handle] = replace(artifact, _artifact_handle=handle)
+        return handle
+
+    def ingest(
+        self, rows: ArtifactHandle, snapshot: ArtifactHandle, tt_id: str
+    ) -> ArtifactHandle:
+        self.pending.clear()
+        targets = dict(self.register())
+        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
+        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        table = self.rows.get(rows)
+        if table is None:
+            table = load_artifact(repository(self.settings), rows)
+        with observe_publication(self._notify):
+            artifact = ingest_table(table, local_snapshot, self.settings, tt_id)
+        return self._finish(artifact, targets)
+
+    def shutdown(self) -> None:
+        for actor in self.replicas.values():
+            _ray().kill(actor, no_restart=True)
+        self.replicas.clear()
+
+
+@dataclass(frozen=True)
+class ComputeClusterHandle:
+    """Serializable actor reference for loading pinned artifacts on worker nodes."""
+
+    _producer: Any
+
+    def load(self, handle: ArtifactHandle) -> Any:
+        """Load an artifact locally, registering newly joined nodes on demand.
+
+        Args:
+            handle: A snapshot or training table's artifact_handle.
+
+        Returns:
+            A complete node-local snapshot or training table.
+
+        Raises:
+            ValueError: Committed contents fail compatibility or integrity checks.
+        """
+        ray = _ray()
+        node = ray.get_runtime_context().get_node_id()
+        replica = ray.get(self._producer.replica_for.remote(node))
+        return ray.get(replica.load.remote(handle))
+
+
+class ComputeCluster:
+    """Process-owned remote producer; concurrent matching requests share a future."""
+
+    def __init__(self, config: ComputeClusterConfig) -> None:
+        ray = _ray()
+        if not ray.is_initialized():
+            raise RuntimeError("Initialize Ray before configuring compute_cluster.")
+        driver = ray.get_runtime_context().get_node_id()
+        workers = [
+            node["NodeID"]
+            for node in ray.nodes()
+            if node["Alive"]
+            and node["NodeID"] != driver
+            and node["Resources"].get("CPU", 0) >= 1
+        ]
+        if not workers:
+            raise RuntimeError(
+                "ComputeCluster requires a CPU node other than the driver."
+            )
+        self.config = config
+        self._lock = threading.Lock()
+        self._inflight: dict[tuple, Future] = {}
+        self._worker = workers[0]
+        self._broken = False
+        self._start_producer()
+
+    def _start_producer(self) -> None:
+        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+        ray = _ray()
+        self.producer = (
+            ray.remote(_Producer)
+            .options(
+                num_cpus=1,
+                max_restarts=0,
+                scheduling_strategy=NodeAffinitySchedulingStrategy(
+                    self._worker, soft=False
+                ),
+            )
+            .remote(
+                self.config.mlops.root.connector,
+                self.config.mlops.root.path,
+                self.config.mlops.root._uri,
+                str(get_scratch_dir().resolve()),
+            )
+        )
+        try:
+            ray.get(self.producer.register.remote())
+        except BaseException:
+            try:
+                ray.get(self.producer.shutdown.remote())
+            except ray.exceptions.RayError:
+                logger.warning("Could not shut down failed cluster initialization")
+            ray.kill(self.producer, no_restart=True)
+            raise
+        self.handle = ComputeClusterHandle(self.producer)
+        self._broken = False
+
+    def _recover(self) -> None:
+        if self._broken:
+            with self._lock:
+                if self._broken:
+                    ray = _ray()
+                    driver = ray.get_runtime_context().get_node_id()
+                    workers = [
+                        node["NodeID"]
+                        for node in ray.nodes()
+                        if node["Alive"]
+                        and node["NodeID"] != driver
+                        and node["Resources"].get("CPU", 0) >= 1
+                    ]
+                    if not workers:
+                        raise RuntimeError(
+                            "No remote CPU node available for preparation."
+                        )
+                    self._worker = workers[0]
+                    self._start_producer()
+
+    def _coalesce(self, key: tuple, operation: Callable[[], Any]) -> Any:
+        with self._lock:
+            future = self._inflight.get(key)
+            owner = future is None
+            if owner:
+                future = Future()
+                self._inflight[key] = future
+        assert future is not None
+        if not owner:
+            return future.result()
+        try:
+            result = operation()
+            future.set_result(result)
+            return result
+        except BaseException as error:
+            if isinstance(error, _ray().exceptions.RayActorError):
+                self._broken = True
+            future.set_exception(error)
+            raise
+        finally:
+            with self._lock:
+                del self._inflight[key]
+
+    def snapshot(self, graph: Any, precision: str, record_sources: bool) -> Any:
+        self._recover()
+        return self._coalesce(
+            ("snapshot", graph.id, precision, record_sources),
+            lambda: self.handle.load(
+                _ray().get(
+                    self.producer.snapshot.remote(graph, precision, record_sources)
+                )
+            ),
+        )
+
+    def table(self, query: Any, snapshot: Any, plan: Any) -> Any:
+        self._recover()
+        handle = snapshot._artifact_handle
+        if not isinstance(handle, ArtifactHandle):
+            raise TypeError("Cluster preparation needs a cluster-published snapshot.")
+        return self._coalesce(
+            ("table", query.query, handle, repr(plan)),
+            lambda: self.handle.load(
+                _ray().get(self.producer.table.remote(query, handle, plan))
+            ),
+        )
+
+    def ingest(self, table: Any, snapshot: Any, tt_id: str) -> Any:
+        """Ingest fit-selected rows remotely and restore the extension on each node.
+
+        Args:
+            table: Generated or loaded row table selected for the fit.
+            snapshot: Cluster-published snapshot selected for the fit.
+            tt_id: Per-fit extension identity used for retry-safe publication.
+
+        Returns:
+            Node-local table referencing a complete ingested sampling extension.
+
+        Raises:
+            TypeError: The fit snapshot is not published through cluster storage.
+            ValueError: Native publication or restoration fails validation.
+        """
+        self._recover()
+        snapshot_handle = snapshot.artifact_handle
+        if not isinstance(snapshot_handle, ArtifactHandle):
+            raise TypeError("Remote fit ingestion needs a cluster-published snapshot.")
+        rows = table.artifact_handle
+        if rows is None:
+            rows = publish_rows(table, self.config.mlops)
+        if rows.kind != "training_table":
+            raise TypeError("Remote fit ingestion expects generated rows.")
+        return self._coalesce(
+            ("ingest", rows, snapshot_handle, tt_id),
+            lambda: self.handle.load(
+                _ray().get(self.producer.ingest.remote(rows, snapshot_handle, tt_id))
+            ),
+        )
+
+    def shutdown(self) -> None:
+        try:
+            _ray().get(self.producer.shutdown.remote())
+        finally:
+            _ray().kill(self.producer, no_restart=True)
+
+
+_CURRENT: ComputeCluster | None = None
+_CONFIG_LOCK = threading.RLock()
+
+
+def configure_cluster(config: ComputeClusterConfig) -> None:
+    """Create the process singleton; equal repeated configuration is a no-op."""
+    global _CURRENT
+    with _CONFIG_LOCK:
+        if _CURRENT is not None:
+            if _CURRENT.config != config:
+                raise ValueError("Compute cluster is already configured differently.")
+            return
+        _CURRENT = ComputeCluster(config)
+
+
+def preparation_cluster(mlops: Any = None) -> ComputeCluster | None:
+    """Select cluster routing and reject overlapping MLOps scopes."""
+    if _CURRENT is not None and resolve(mlops) is not None:
+        raise ValueError(
+            "Cluster preparation cannot use mlops= or a kumo.mlops context."
+        )
+    return _CURRENT
+
+
+def ingestion_cluster() -> ComputeCluster | None:
+    """Select fit routing independently of model tracking and MLOps scopes.
+
+    Returns:
+        The configured cluster, or None for local fit-time ingestion.
+    """
+    return _CURRENT
+
+
+def get_compute_cluster_handle() -> ComputeClusterHandle:
+    """Return the serializable runtime loader.
+
+    Raises:
+        RuntimeError: No compute cluster is configured.
+    """
+    if _CURRENT is None:
+        raise RuntimeError("No compute cluster configured.")
+    return _CURRENT.handle
+
+
+def shutdown_compute_cluster() -> None:
+    """Release owned actors and singleton state, keeping Ray and artifacts intact."""
+    global _CURRENT
+    with _CONFIG_LOCK:
+        current, _CURRENT = _CURRENT, None
+        if current is not None:
+            current.shutdown()

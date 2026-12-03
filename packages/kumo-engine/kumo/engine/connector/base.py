@@ -53,11 +53,16 @@ class Connector(ABC):
             than by name/id. Concrete connectors select an ambient identity by default where
             supported; Snowflake requires a configured identity to connect.
     """
+    _constructor_settings: dict
+
     def __init__(self, identity: Optional[Identity] = None) -> None:
         self.identity = identity
         self._principal: Principal | None = (
             None if identity is None else identity.principal)
         self.identity_id = identity.slug if identity is not None else None
+
+    def __reduce__(self) -> tuple:
+        return _reconstruct_connector, (type(self), self._constructor_settings)
 
     @property
     @abstractmethod
@@ -167,3 +172,9 @@ class Connector(ABC):
 
     def __contains__(self, table_name: str) -> bool:
         return self.has_table(table_name)
+
+
+def _reconstruct_connector(
+        connector_type: type[Connector], settings: dict) -> Connector:
+    """Open worker-local backends from constructor inputs only."""
+    return connector_type(**settings)

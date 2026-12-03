@@ -84,6 +84,12 @@ class GCSConnector(Connector):
             target, GCSRootedConnectorTarget) else None)
         self.requester_pays_project = self._config.requester_pays_project
 
+        self._constructor_settings = {
+            'root_dir': root_dir,
+            'identity': self.identity,
+            'requester_pays_project': requester_pays_project,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.GCS

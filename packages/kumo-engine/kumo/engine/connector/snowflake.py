@@ -72,6 +72,14 @@ class SnowflakeConnector(Connector):
         self.database = self._config.database
         self.schema_name = self._config.schema_name
 
+        self._constructor_settings = {
+            'warehouse': warehouse,
+            'database': database,
+            'schema_name': schema_name,
+            'identity': self.identity,
+            'role': role,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.SNOWFLAKE

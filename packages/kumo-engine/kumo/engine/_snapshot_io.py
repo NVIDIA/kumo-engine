@@ -204,7 +204,19 @@ def export_location(snapshot: Any, path: str) -> str:
     return f"{path.rstrip('/')}/{graph_key}/{data_version[:16]}"
 
 
-def store(snapshot: Any, settings: Any) -> None:
+def store(snapshot: Any, settings: Any) -> Any:
+    """Store a snapshot using its existing export format.
+
+    Args:
+        snapshot: Complete local snapshot to persist.
+        settings: MLOps artifact root and publication settings.
+
+    Returns:
+        Reference pinned to the published snapshot generation.
+
+    Raises:
+        RuntimeError: Snapshot export or manifest loading fails.
+    """
     from kumo.engine._manifest import SnapshotManifest
     from kumo.engine._mlops import snapshot_path
 
@@ -222,12 +234,29 @@ def store(snapshot: Any, settings: Any) -> None:
         if not (isinstance(marker, dict) and marker.get('format') == _FORMAT
                 and marker.get('snapshot_id') == snapshot.id):
             export(snapshot, connector, path)
+        from kumo.engine._artifact_publishers import repository
+
+        return repository(settings).lookup('snapshot', snapshot.id)
     except Exception as error:
         raise RuntimeError(f"Could not store snapshot {snapshot.id} under the "
                            f"artifact root: {error}") from error
 
 
 def export(snapshot: Any, connector: Any, path: str) -> str:
+    """Export a snapshot and notify any active cluster replicas as files finish.
+
+    Args:
+        snapshot: Complete local native snapshot.
+        connector: Destination storage connector.
+        path: Parent directory for graph/version exports.
+
+    Returns:
+        Snapshot export location within the destination connector.
+
+    Raises:
+        OSError: A payload or manifest cannot be published.
+        ValueError: Snapshot files or metadata are invalid.
+    """
     from diskgraph import snapshot_range_checksums
 
     from kumo.engine._provenance import environment
@@ -245,6 +274,11 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
     generation = uuid.uuid4().hex
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
+    from kumo.engine._artifact_publishers import publication_event
+    from kumo.engine._artifact_repository import ArtifactHandle
+
+    handle = ArtifactHandle('snapshot', snapshot.id, generation, location)
+    publication_event('start', handle)
 
     def upload(client: FileSystem, name: str, stop: threading.Event) -> None:
         size = sizes[name]
@@ -257,34 +291,40 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
                     raise OSError(f'{source / name} changed while it was '
                                   'exported')
                 writer.write(chunk)
+        publication_event('file', handle, name, size)
 
-    names = sorted(sizes, key=lambda name: -sizes[name])
-    with ThreadPoolExecutor(1) as pool:
-        checksums = pool.submit(snapshot_range_checksums, str(source),
-                                _RANGE_BYTES)
-        _transfer(connector, location, names,
-                  [sizes[name] for name in names], upload, 'export')
-        crc32 = checksums.result()
-    _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
-    _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
-    marker = {
-        'format': _FORMAT,
-        'snapshot_id': snapshot.id,
-        'generation': generation,
-        'graph_key': graph_key,
-        'data_version': data_version,
-        'index_manifest': _fingerprint(index_manifest),
-        'graph_config': snapshot.graph_config,
-        'environment': environment().to_dict(),
-        'range_bytes': _RANGE_BYTES,
-        'crc32': crc32,
-    }
-    _commit(filesystem, root, generation, json.dumps(marker).encode())
     try:
-        (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
-    except OSError:
-        pass
-    return location
+        names = sorted(sizes, key=lambda name: -sizes[name])
+        with ThreadPoolExecutor(1) as pool:
+            checksums = pool.submit(snapshot_range_checksums, str(source),
+                                    _RANGE_BYTES)
+            _transfer(connector, location, names,
+                      [sizes[name] for name in names], upload, 'export')
+            crc32 = checksums.result()
+        _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
+        _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+        marker = {
+            'format': _FORMAT,
+            'snapshot_id': snapshot.id,
+            'generation': generation,
+            'graph_key': graph_key,
+            'data_version': data_version,
+            'index_manifest': _fingerprint(index_manifest),
+            'graph_config': snapshot.graph_config,
+            'environment': environment().to_dict(),
+            'range_bytes': _RANGE_BYTES,
+            'crc32': crc32,
+        }
+        _commit(filesystem, root, generation, json.dumps(marker).encode())
+        publication_event('commit', handle)
+        try:
+            (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
+        except OSError:
+            pass
+        return location
+    except BaseException:
+        publication_event('abort', handle)
+        raise
 
 
 def _holds_copy(connector: Any, location: str, snapshot_id: str,

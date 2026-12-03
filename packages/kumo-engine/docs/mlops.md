@@ -145,6 +145,24 @@ table = kumo.TrainingTable.load_from_connector(cfg, path=f"training_tables/{tabl
 
 `location=` loads the version an alias (or `version=`) names from the tracker's registry, one way on every platform. A loaded model is a `Trainer`; its `result` is the `TrainingResult` (`.id`, `.manifest`, `.metrics`, `.scoring_defaults`, `.holdout_df()`).
 
+Snapshots use the existing `kumo_snapshot.json` export format, including its
+native file manifest, checksums, provenance, and generation directory.
+Training tables are stored as labeled Parquet rows with a `SPLIT` column and
+provenance under `training_tables/<id>/`, just like explicit row exports.
+
+[Ray preparation](../README.md#prepare-artifacts-on-ray) preserves those public
+export formats. Generation returns rows; ingestion remains part of `Trainer.fit()`.
+Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
+the producer and waits for validated native extensions on all targeted nodes.
+
+Private generated-row bundles under `generated_training_tables/<id>/` support
+driver validation/export and producer recovery; rows are not broadcast to sampling
+nodes. Native extensions are stored separately under
+`native_training_tables/<fit-id>/` and bound to the snapshot selected by the fit.
+These private cluster bundles use inventories. Existing snapshot exports and
+MLOps row exports retain their formats. Ingestion and transfer failures propagate
+regardless of the model-tracking `on_error` policy.
+
 ## Train and register
 
 `fit` inside the block stores the bundle under `models/<id>/`, records the fit as one run (a child run per hyperparameter-search trial attempt on MLflow, `trial-<n>-attempt-<m>/` names inside the run on Snowflake), and registers the model as a new version of the registry location, moving its alias to it.

@@ -1,22 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-r"""`configure(...)`: the one process-wide, opt-in setup call this package
-has.
+"""Process-wide scratch placement and optional remote artifact preparation.
 
-Everything else in `kumo.engine` is constructed and threaded through directly, no
-`Backend`/`kumoai_studio.init(...)` needed. Scratch-directory placement is the
-one exception: `Graph.snapshot()`'s DiskGraph ingest and `Trainer.fit`/`predict`
-all read and write a shared local filesystem root
-(`kumo.settings.scratch_dir()`, default `~/.cache/kumo-engine`)
-directly, for the same reason `kumo_core.config.NativeRuntimeConfig` keeps
-`scratch_root` explicit rather than hardcoded -- so it can be pointed at a
-local NVMe SSD mount instead.
-
-Call `configure(...)` once, early -- before constructing any `Graph`/
-`Trainer`/etc. -- not mid-session: nothing here re-reads it after a
-scratch-directory path has already been computed and used by an
-in-progress `Graph`/`Trainer`.
+Configure before starting work. Existing artifact objects retain their own
+physical paths when the scratch setting changes.
 """
 
 from pathlib import Path
@@ -24,13 +12,15 @@ from typing import Optional, Union
 
 import kumo.settings
 
+from kumo.engine._compute_cluster import ComputeClusterConfig, configure_cluster
+
 
 def configure(
     *,
     scratch_dir: Optional[Union[str, Path]] = None,
+    compute_cluster: ComputeClusterConfig | None = None,
 ) -> None:
-    r"""Sets process-wide configuration for this package. Same as
-    `kumo.settings.configure`.
+    r"""Set scratch placement and optionally enable Ray preparation.
 
     Args:
         scratch_dir: where `Graph.snapshot()`'s DiskGraph ingest and
@@ -42,7 +32,13 @@ def configure(
             remote URI (an `s3://`/`gs://` path, a Snowflake stage) isn't
             accepted here. `None` leaves the current setting unchanged.
 
+        compute_cluster: Enable remote preparation on an initialized Ray cluster.
+            Equal repeated configuration is a no-op; conflicting settings fail.
+
     Raises:
-        ValueError: if `scratch_dir` isn't a local filesystem path.
+        ValueError: Scratch is remote or cluster reconfiguration conflicts.
+        RuntimeError: Ray is uninitialized or no remote CPU node is available.
     """
     kumo.settings.configure(scratch_dir=scratch_dir)
+    if compute_cluster is not None:
+        configure_cluster(compute_cluster)

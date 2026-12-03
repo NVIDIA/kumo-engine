@@ -91,6 +91,12 @@ class S3Connector(Connector):
         self.region = (target.region
                        if isinstance(target, S3RootedConnectorTarget) else None)
 
+        self._constructor_settings = {
+            'root_dir': root_dir,
+            'identity': self.identity,
+            'region': region,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.S3

@@ -70,6 +70,16 @@ class BigQueryConnector(Connector):
         self.staging_uri = staging_uri
         self.require_staged = require_staged
 
+        self._constructor_settings = {
+            'project_id': project_id,
+            'dataset_id': dataset_id,
+            'identity': self.identity,
+            'location': location,
+            'billing_project_id': billing_project_id,
+            'staging_uri': staging_uri,
+            'require_staged': require_staged,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.BIGQUERY

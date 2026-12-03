@@ -43,9 +43,8 @@ letting two different data versions of the same graph build in parallel.
 `FileLock`, not `SoftFileLock`: it's a real OS-level advisory lock
 (`flock`/`LockFileEx`), so the kernel releases it even if a process
 crashes mid-build, unlike a lock-file-existence mutex, which would leave a
-stale lock behind. Deliberately not ported from the cloud SDK: its
-`Storage`/`ArtifactLocation`-backed durable restore/checkpoint layer (a
-remote/durable cache, e.g. a Snowflake stage) -- out of scope for now.
+stale lock behind. MLOps and optional Ray
+preparation share immutable publication through the private artifact repository.
 """
 
 import json
@@ -74,6 +73,7 @@ from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
 
+from kumo.engine._artifact_repository import ArtifactHandle
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -421,7 +421,8 @@ def _source_change(table: Table, recorded: Optional[SourceTableEntry],
     now = _current_source(table, record_sources)
     before = None if recorded is None else recorded.version
     current = None if now is None else now.version
-    known = (None not in (recorded, now, before, current)
+    known = (recorded is not None and now is not None
+             and before is not None and current is not None
              and {recorded.version_kind, now.version_kind} <= _COMPARABLE
              and _place(recorded) == _place(now))
     status = ('unknown' if not known else
@@ -468,6 +469,13 @@ class GraphSnapshot:
     graph_config: Dict[str, Any]
     record_sources: bool | None = field(default=None, compare=False)
     _version: str | None = field(default=None, compare=False, repr=False)
+    _artifact_handle: ArtifactHandle | None = field(
+        default=None, compare=False, repr=False)
+
+    @property
+    def artifact_handle(self) -> ArtifactHandle | None:
+        """Pinned reference for worker-local loading, if published."""
+        return self._artifact_handle
 
     @property
     def _graph_key(self) -> str:
@@ -524,7 +532,13 @@ class GraphSnapshot:
         snapshot = cls(id=manifest['snapshot_id'],
                        index_path=Path(result.index_path),
                        _version=manifest['data_version'],
-                       graph_config=manifest['graph_config'])
+                       graph_config=manifest['graph_config'],
+                       _artifact_handle=ArtifactHandle(
+                           'snapshot', manifest['snapshot_id'],
+                           manifest['generation'], path))
+        provenance = snapshot.manifest
+        if provenance is not None:
+            snapshot = replace(snapshot, record_sources=provenance.record_sources)
         if graph is not None:
             snapshot._warn_changed_sources(graph, path)
         return snapshot
@@ -824,6 +838,15 @@ class Graph:
                 SQL text.
             callbacks: called with each progress `Event`.
         """
+        from kumo.engine._compute_cluster import preparation_cluster
+
+        cluster = preparation_cluster(mlops)
+        if cluster is not None:
+            if callbacks:
+                raise ValueError(
+                    'Cluster snapshot progress uses storage notifications; '
+                    'callbacks are not supported.')
+            return cluster.snapshot(self, timestamp_precision, record_sources)
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)
@@ -864,6 +887,11 @@ class Graph:
         events.emit('snapshot_started', params={
             'graph': graph_key, 'tables': list(self._named_tables)})
         with _lock(graph_key):
+            if settings is not None and settings.wants('snapshot'):
+                cached = self._cached_snapshot(settings, timestamp_precision,
+                                               record_sources)
+                if cached is not None:
+                    return cached
             snapshot = self._snapshot_no_lock(graph_key, persist_dir,
                                               timestamp_precision,
                                               record_sources, events,
@@ -873,10 +901,43 @@ class Graph:
             from kumo.engine._snapshot_io import store
 
             try:
-                store(snapshot, settings)
+                snapshot = replace(snapshot, _artifact_handle=store(snapshot, settings))
             except Exception as error:
                 raise_on_error(settings, error, 'Graph.snapshot')
         return snapshot
+
+    def _cached_snapshot(self, settings: Any, timestamp_precision: TimestampPrecision,
+                         record_sources: bool) -> Optional[GraphSnapshot]:
+        from kumoapi.source_table import CustomSQLSourceTable
+
+        from kumo.engine._artifact_publishers import load_artifact, repository
+
+        versions = {}
+        reusable = True
+        for alias, table in self._named_tables.items():
+            if isinstance(table.definition.source_table, CustomSQLSourceTable):
+                from kumo.engine._infer import infer_source_columns
+
+                infer_source_columns(table.connector, table.table_name,
+                                     sql=table.definition.source_table.sql)
+                reusable = False
+                continue
+            version = table.connector.source_backend.get_data_version(
+                table.connector, table.table_name)
+            if version_kind(version) == 'unknown':
+                reusable = False
+            versions[alias] = version
+        if not reusable:
+            return None
+        parts = [json.dumps(versions, sort_keys=True).encode()]
+        if timestamp_precision != 'seconds':
+            parts.append(timestamp_precision.encode())
+        if not record_sources:
+            parts.append(b'redacted')
+        version = fingerprint(*parts)
+        repo = repository(settings)
+        handle = repo.lookup('snapshot', _snapshot_id(self.id, version))
+        return None if handle is None else load_artifact(repo, handle)
 
     def _snapshot_no_lock(
             self, graph_key: str, persist_dir: Path,
@@ -971,6 +1032,8 @@ class Graph:
             ]
             if timestamp_precision != 'seconds':
                 version_parts.append(timestamp_precision.encode())
+            if not record_sources:
+                version_parts.append(b'redacted')
             unknown = sorted(alias
                              for alias, version in table_data_versions.items()
                              if version_kind(version) == 'unknown')

@@ -442,20 +442,18 @@ def test_failed_upload_is_retried_with_a_fresh_client(
     assert len(clients) == 2 and clients[0] is not clients[1]
 
 
-def test_reexport_after_redaction_publishes_the_redacted_manifest(
+def test_redacted_snapshot_has_independent_identity_and_provenance(
         tmp_path, scratch, graph, exports):
     full = graph.snapshot()
     location, exported = _export(full, exports, tmp_path)
     first = _generation(exported)
+    original = (first / '_provenance.json').read_bytes()
     redacted = graph.snapshot(record_sources=False)
-    assert redacted.id == full.id
-    assert _put(redacted, exports) == location
-    committed = _generation(exported)
-    assert committed != first
-    assert (committed / '_provenance.json').read_bytes() == (
-        redacted.index_path / '_provenance.json').read_bytes()
-    assert json.loads((committed / '_provenance.json').read_text())[
-        'record_sources'] is False
+    assert redacted.id != full.id
+    assert _put(redacted, exports) != location
+    assert (first / '_provenance.json').read_bytes() == original
+    assert redacted.manifest.record_sources is False
+
 
 
 @pytest.mark.parametrize('damage', ['missing_file', 'damaged'])
@@ -1360,3 +1358,28 @@ def test_a_different_idless_export_cannot_replace_a_healthy_legacy_fallback(
     assert {name: (legacy / name).stat().st_ino for name in before[0]} == inodes
     assert _local_index(retained.id) == legacy
     assert graph.snapshot().index_path == legacy
+
+
+def test_native_snapshot_cache_skips_staging_and_invalidates_versions(
+        tmp_path, scratch, graph, monkeypatch):
+    """Source discovery selects committed snapshots before staging or ingest."""
+    from kumo_core.sources.identity import SourceVersion
+
+    cfg = kumo.MLOps(str(tmp_path / 'native'), on_error='raise')
+    first = graph.snapshot(mlops=cfg)
+    monkeypatch.setattr('kumo_core.diskgraph.ingest.execute_diskgraph_ingest',
+                        Mock(side_effect=AssertionError('cache hit generated')))
+    monkeypatch.setattr('kumo.engine._artifact_repository._open_output',
+                        Mock(side_effect=AssertionError('cache hit uploaded')))
+    for table in graph._named_tables.values():
+        monkeypatch.setattr(table.connector.source_backend, 'prepare_ingest',
+                            Mock(side_effect=AssertionError('cache hit staged')))
+    assert graph.snapshot(mlops=cfg).artifact_handle == first.artifact_handle
+    for table in graph._named_tables.values():
+        monkeypatch.setattr(table.connector.source_backend, 'get_data_version',
+                            lambda *args: SourceVersion('changed', 'exact'))
+    assert graph._cached_snapshot(cfg, 'seconds', True) is None
+    for table in graph._named_tables.values():
+        monkeypatch.setattr(table.connector.source_backend, 'get_data_version',
+                            lambda *args: SourceVersion('unproven', 'unknown'))
+    assert graph._cached_snapshot(cfg, 'seconds', True) is None
