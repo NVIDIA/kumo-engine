@@ -47,8 +47,8 @@ use crate::split_decider::{
 use crate::split_stats::TargetHistogram;
 use crate::ttgen_accumulator::{hash_i64, hash_str, hash_value, Accumulator};
 use crate::ttgen_filter::{
-    compare_values, eval_row_filter, eval_stage_filter, is_nullish_filter_value,
-    resolve_remote_node,
+    compare_values, eval_row_filter, eval_row_filter_on_row, eval_stage_filter,
+    is_nullish_filter_value, resolve_remote_node,
 };
 use crate::ttgen_output::{
     BatchMessage, ChannelBatchWriter, ExtraColumnOutput, ExtraValueRef, OutputMode,
@@ -1851,30 +1851,21 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         .map(Abs::<U>::from_raw);
 
     // 2. Pre-resolve entity column values (for filter RHS EntityColumn)
-    let entity_cols: Vec<Option<Value>> = plan
-        .entity_col_indices
-        .iter()
-        .map(|(_, col_idx)| read_column_number(&plan.entity_table, entity_node, *col_idx))
-        .collect();
-    let split_value = plan
-        .split_projection
-        .as_ref()
-        .and_then(|projection| projection.entity_col_idx)
-        .map(|col_idx| {
-            read_column_value_nullable(&plan.entity_table, entity_node, col_idx)
-                .flatten()
-                .unwrap_or_else(|| Value::Str("None".to_string()))
-        });
-
     // 3. Entity-level filter
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
     //    Instead, emit rows with entity_include_bit = false (needed for
     //    autoregressive lag features in the ML model).
-    let entity_include_bit = match plan.entity_filter {
-        Some(ref filter) => eval_row_filter(filter, entity_node, &plan.entity_table, &entity_cols),
-        None => true,
+    let entity_rows = plan
+        .entity_table
+        .has_versions()
+        .then(|| VersionedRow::new(&plan.entity_table, entity_node))
+        .transpose()?
+        .flatten();
+    let mut seed = match entity_rows {
+        Some(_) => EntitySeed::default(),
+        None => entity_seed(plan, entity_node, node_row(&plan.entity_table, entity_node)),
     };
-    if !entity_include_bit && plan.lag_timesteps <= 0 {
+    if entity_rows.is_none() && !seed.include && plan.lag_timesteps <= 0 {
         return Ok(());
     }
 
@@ -1893,13 +1884,23 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         if !plan.fits_clock(Abs::<U>::from_raw(0)) {
             return Ok(());
         }
+        let mut label = None;
+        if let Some(rows) = &entity_rows {
+            let row = rows.row(rows.version(ts.raw())?)?;
+            seed = entity_seed(plan, entity_node, row);
+            if !seed.include && plan.lag_timesteps <= 0 {
+                return Ok(());
+            }
+            label = Some(row);
+        }
         link_frequencies.clear();
         link_split_values.clear();
         if execute_stages(
             plan,
             entity_node,
-            &entity_cols,
+            &seed.cols,
             None,
+            label.map(|row| (row, seed.cols.as_slice())),
             aliases,
             link_frequencies,
             link_split_values,
@@ -1911,8 +1912,8 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
                 aliases,
                 link_frequencies,
                 link_split_values.as_slice(),
-                split_value.as_ref(),
-                entity_include_bit,
+                seed.split_value.as_ref(),
+                seed.include,
                 target_is_numerical,
                 target_is_categorical,
                 target_stype,
@@ -1947,15 +1948,36 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     };
 
     // 5. Iterate valid timestamps
+    let mut seed_version = None;
     for &ts in timestamps.iter().take(last_valid).skip(first_valid) {
+        let mut label = None;
+        if let Some(rows) = &entity_rows {
+            let version = rows.version(ts.raw())?;
+            if seed_version != Some(version) {
+                seed = entity_seed(plan, entity_node, rows.row(version)?);
+                seed_version = Some(version);
+            }
+            if !seed.include && plan.lag_timesteps <= 0 {
+                continue;
+            }
+            let label_version = rows.version(plan.label_end(ts).raw())?;
+            let row = rows.row(label_version)?;
+            label = Some((
+                row,
+                (label_version != version).then(|| entity_columns(plan, row)),
+            ));
+        }
         // Execute all stages for this (entity, timestamp)
         link_frequencies.clear();
         link_split_values.clear();
         if execute_stages(
             plan,
             entity_node,
-            &entity_cols,
+            &seed.cols,
             Some(ts),
+            label
+                .as_ref()
+                .map(|(row, cols)| (*row, cols.as_deref().unwrap_or(&seed.cols))),
             aliases,
             link_frequencies,
             link_split_values,
@@ -1967,8 +1989,8 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
                 aliases,
                 link_frequencies,
                 link_split_values.as_slice(),
-                split_value.as_ref(),
-                entity_include_bit,
+                seed.split_value.as_ref(),
+                seed.include,
                 target_is_numerical,
                 target_is_categorical,
                 target_stype,
@@ -1983,6 +2005,47 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     }
 
     Ok(())
+}
+
+type EntityLabel<'a> = (Option<&'a [u8]>, &'a [Option<Value>]);
+
+#[derive(Default)]
+struct EntitySeed {
+    cols: Vec<Option<Value>>,
+    split_value: Option<Value>,
+    include: bool,
+}
+
+fn entity_seed<U: UnitSystem>(
+    plan: &ResolvedPlan<U>,
+    entity_node: u64,
+    row: Option<&[u8]>,
+) -> EntitySeed {
+    let table = &plan.entity_table;
+    let cols = entity_columns(plan, row);
+    let split_value = plan
+        .split_projection
+        .as_ref()
+        .and_then(|projection| projection.entity_col_idx)
+        .map(|col_idx| {
+            row_column_value(table, row, col_idx).unwrap_or_else(|| Value::Str("None".to_string()))
+        });
+    let include = plan
+        .entity_filter
+        .as_ref()
+        .is_none_or(|filter| eval_row_filter_on_row(filter, entity_node, table, row, &cols));
+    EntitySeed {
+        cols,
+        split_value,
+        include,
+    }
+}
+
+fn entity_columns<U: UnitSystem>(plan: &ResolvedPlan<U>, row: Option<&[u8]>) -> Vec<Option<Value>> {
+    plan.entity_col_indices
+        .iter()
+        .map(|(_, col_idx)| row_column_number(&plan.entity_table, row, *col_idx))
+        .collect()
 }
 
 /// Write the target value(s) for one (entity, timestamp) pair.
@@ -2683,15 +2746,21 @@ fn execute_target_sequence<U: UnitSystem>(
 ///
 /// `link_frequencies` is populated with occurrence counts when a `ListDistinct`
 /// aggregation runs. Only the last ListDistinct's counts are kept (the target).
+#[allow(clippy::too_many_arguments)]
 fn execute_stages<U: UnitSystem>(
     plan: &ResolvedPlan<U>,
     entity_node: u64,
     entity_cols: &[Option<Value>],
     observation_ts: Option<Abs<U>>,
+    entity_label: Option<EntityLabel<'_>>,
     aliases: &mut [Option<Value>],
     link_frequencies: &mut Vec<i64>,
     link_split_values: &mut Vec<Value>,
 ) -> TTGenResult<bool> {
+    let op_cols = |alias: usize| match entity_label {
+        Some((_, cols)) if plan.label_aliases.contains(&alias) => cols,
+        _ => entity_cols,
+    };
     for stage in &plan.stages {
         let mut position = 0;
         while position < stage.ops.len() {
@@ -2770,7 +2839,7 @@ fn execute_stages<U: UnitSystem>(
                         aliases[aggregate.alias_idx] = execute_aggregate(
                             entity_node,
                             aggregate,
-                            entity_cols,
+                            op_cols(aggregate.alias_idx),
                             observation_ts,
                             link_frequencies,
                             link_split_values,
@@ -2785,17 +2854,25 @@ fn execute_stages<U: UnitSystem>(
                 ResolvedOp::Aggregate(agg) => execute_aggregate(
                     entity_node,
                     agg,
-                    entity_cols,
+                    op_cols(agg.alias_idx),
                     observation_ts,
                     link_frequencies,
                     link_split_values,
                 ),
-                ResolvedOp::HasEdges(has_edges) => {
-                    execute_has_edges(plan, entity_node, has_edges, entity_cols, observation_ts)
-                }
+                ResolvedOp::HasEdges(has_edges) => execute_has_edges(
+                    plan,
+                    entity_node,
+                    has_edges,
+                    op_cols(has_edges.alias_idx),
+                    observation_ts,
+                ),
                 ResolvedOp::Column(col) => {
                     match resolve_remote_node(&col.path, entity_node) {
                         Some(column_node) => {
+                            let row = match entity_label {
+                                Some((row, _)) if col.path.is_empty() => row,
+                                _ => node_row(&col.table, column_node),
+                            };
                             // Route A direct-target read site (kumo#28400). For
                             // multicat sources, emit `Value::List(tokens)` so the
                             // downstream alias consumer (the writer) sees the row's
@@ -2804,9 +2881,9 @@ fn execute_stages<U: UnitSystem>(
                                 col.target_semantic_type.as_deref() == Some("multicategorical");
                             if is_multicat {
                                 let mut tokens: Vec<Value> = Vec::new();
-                                let outcome = dispatch_multicat_source(
+                                let outcome = dispatch_multicat_row(
                                     &col.table,
-                                    column_node,
+                                    row,
                                     col.col_idx,
                                     true,
                                     |tok| {
@@ -2824,7 +2901,7 @@ fn execute_stages<U: UnitSystem>(
                                     None
                                 }
                             } else {
-                                read_column_number(&col.table, column_node, col.col_idx)
+                                row_column_number(&col.table, row, col.col_idx)
                             }
                         }
                         None => None,

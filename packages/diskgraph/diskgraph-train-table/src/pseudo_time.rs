@@ -21,7 +21,7 @@ use diskgraph_index::graph::{GraphIndexReader, TableReader};
 
 use crate::custom_tt_chunk_processor::{cell_to_value, value_to_pk_key};
 use crate::errors::{TTGenError, TTGenResult};
-use crate::ttgen_resolve::{resolve_path, ResolvedEdge};
+use crate::ttgen_resolve::{refuse_changed_columns, resolve_path, ResolvedEdge};
 use crate::ttgen_traversal::{iter_edge, read_column_value};
 
 pub const FACT_PSEUDO_TIME_FILE: &str = "fact_pseudo_time.bin";
@@ -151,6 +151,7 @@ impl FactPseudoTime {
                     spec.target_col, spec.table
                 ))
             })?;
+        refuse_changed_columns(&fact, &[target_idx], "the fact pseudo time")?;
         Ok(Self {
             entities,
             fact,

@@ -11,9 +11,11 @@ use diskgraph_core::time::{convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::Value;
 use diskgraph_index::graph::TableReader;
 use diskgraph_index::layout::RelationLayout;
+use diskgraph_index::versions::ShardVersions;
 use diskgraph_rowpack::{IngestedType, RowPackDecodeScratch, ValueRef};
 use std::sync::Arc;
 
+use crate::errors::{TTGenError, TTGenResult};
 use crate::ttgen_resolve::ResolvedEdge;
 
 /// Encoded temporal bounds: an optional exclusive lower bound and an inclusive
@@ -199,6 +201,52 @@ pub fn read_column_value(
 /// A node's raw rowpack bytes, or `None` if it has none or cannot be read.
 pub fn node_row(table: &TableReader, node_id: u64) -> Option<&[u8]> {
     table.edges_for_node(node_id).ok()?.node_data().ok()?
+}
+
+pub struct VersionedRow<'a> {
+    base: Option<&'a [u8]>,
+    shard: Arc<ShardVersions>,
+    local: u64,
+}
+
+impl<'a> VersionedRow<'a> {
+    pub fn new(table: &'a TableReader, node_id: u64) -> TTGenResult<Option<Self>> {
+        let versions = table
+            .shard_for_node(node_id)
+            .and_then(|(shard, local)| Some((table.shard_versions(shard)?, local)));
+        let Some((shard, local)) = versions else {
+            return Ok(None);
+        };
+        if shard.version_at(local, i64::MAX).map_err(sidecar_error)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            base: node_row(table, node_id),
+            shard,
+            local,
+        }))
+    }
+
+    pub fn version(&self, tau: i64) -> TTGenResult<u32> {
+        self.shard
+            .version_at(self.local, tau)
+            .map_err(sidecar_error)
+    }
+
+    pub fn row(&self, version: u32) -> TTGenResult<Option<&[u8]>> {
+        match version {
+            0 => Ok(self.base),
+            version => self
+                .shard
+                .row(self.local, version)
+                .map(Some)
+                .map_err(sidecar_error),
+        }
+    }
+}
+
+fn sidecar_error(error: impl std::fmt::Display) -> TTGenError {
+    TTGenError::SystemError(format!("versions sidecar: {error:#}"))
 }
 
 /// [`read_column_value`] on a row already fetched with [`node_row`].

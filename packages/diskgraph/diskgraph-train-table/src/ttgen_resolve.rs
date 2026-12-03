@@ -127,6 +127,8 @@ pub struct ResolvedPlan<U: UnitSystem> {
     /// no temporal columns or no `custom_target_pk_table`.
     pub custom_target_temporal_create_col_idx: Option<usize>,
     pub custom_target_temporal_end_col_idx: Option<usize>,
+    pub label_aliases: Vec<usize>,
+    pub label_windows: Vec<ResolvedWindow<U>>,
 }
 
 #[derive(Clone)]
@@ -286,6 +288,7 @@ pub struct ResolvedEdge {
 /// `Calendar` is used for months/years which require calendar-aware arithmetic
 /// to match Kumo's `pd.DateOffset` behavior (e.g., 3 months from Jul 1 = Oct 1,
 /// not Sep 29).
+#[derive(Clone)]
 pub enum ResolvedWindow<U: UnitSystem> {
     Fixed {
         offset_lo: Option<Dur<U>>,
@@ -717,6 +720,8 @@ pub fn resolve_plan<U: UnitSystem>(
         custom_target_pk_table,
         custom_target_temporal_create_col_idx,
         custom_target_temporal_end_col_idx,
+        label_aliases: Vec::new(),
+        label_windows: Vec::new(),
     };
     resolved.timestamps = resolved
         .timestamps
@@ -724,7 +729,200 @@ pub fn resolve_plan<U: UnitSystem>(
         .copied()
         .filter(|&ts| resolved.fits_clock(ts))
         .collect();
+    resolved.label_aliases = label_aliases(&resolved.stages, &resolved.target_alias_indices);
+    resolved.label_windows = resolved
+        .stages
+        .iter()
+        .flat_map(|stage| &stage.ops)
+        .filter(|op| resolved.label_aliases.contains(&op.alias_idx()))
+        .filter_map(|op| match op {
+            ResolvedOp::Aggregate(aggregate) => aggregate.window.clone(),
+            ResolvedOp::HasEdges(has_edges) => has_edges.window.clone(),
+            _ => None,
+        })
+        .collect();
+    refuse_versioned_reads(&resolved)?;
     Ok(resolved)
+}
+
+fn label_aliases<U: UnitSystem>(stages: &[ResolvedStage<U>], targets: &[usize]) -> Vec<usize> {
+    let mut labels = targets.to_vec();
+    let mut next = 0;
+    while let Some(&alias) = labels.get(next) {
+        next += 1;
+        for op in stages.iter().flat_map(|stage| &stage.ops) {
+            let inputs = match op {
+                ResolvedOp::Compare(compare) if compare.alias_idx == alias => {
+                    std::slice::from_ref(&compare.lhs_alias_idx)
+                }
+                ResolvedOp::LogicalOp(logical) if logical.alias_idx == alias => {
+                    logical.operand_indices.as_slice()
+                }
+                _ => &[],
+            };
+            for input in inputs {
+                if !labels.contains(input) {
+                    labels.push(*input);
+                }
+            }
+        }
+    }
+    labels
+}
+
+type EntityColumns<'a> = Option<(&'a TableReader, &'a [(String, usize)])>;
+
+pub(crate) fn refuse_changed_columns(
+    table: &TableReader,
+    columns: &[usize],
+    site: &str,
+) -> TTGenResult<()> {
+    let changed = table.changed_columns();
+    let Some(decoder) = table.node_data_decoder().filter(|_| !changed.is_empty()) else {
+        return Ok(());
+    };
+    match columns
+        .iter()
+        .filter_map(|&index| decoder.context().columns.get(index))
+        .find(|column| changed.contains(&column.name))
+    {
+        Some(column) => Err(TTGenError::InvalidPlan(format!(
+            "cannot read column '{}' of table '{}' in {site}: the column changes over time in the versions sidecar, and only entity seed checks and entity column labels read it at an anchor time",
+            column.name,
+            table.node_type()
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn refuse_changed_remote(path: &[ResolvedEdge], col_idx: usize, site: &str) -> TTGenResult<()> {
+    path.last()
+        .map_or(Ok(()), |edge| refuse_changed_columns(&edge.dst_table, &[col_idx], site))
+}
+
+fn refuse_changed_entity_column(entity: EntityColumns, index: usize, site: &str) -> TTGenResult<()> {
+    match entity.and_then(|(table, columns)| Some((table, columns.get(index)?.1))) {
+        Some((table, col_idx)) => refuse_changed_columns(table, &[col_idx], site),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn refuse_changed_filter(
+    filter: &ResolvedRowFilter,
+    row_table: Option<&TableReader>,
+    entity: EntityColumns,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            match (lhs, row_table) {
+                (ResolvedRowFilterLhs::Column { col_idx, .. }, Some(table)) => {
+                    refuse_changed_columns(table, &[*col_idx], site)?
+                }
+                (ResolvedRowFilterLhs::Remote { path, col_idx }, _) => {
+                    refuse_changed_remote(path, *col_idx, site)?
+                }
+                _ => {}
+            }
+            match rhs {
+                ResolvedRowFilterRhs::Constant(_) => Ok(()),
+                ResolvedRowFilterRhs::EntityColumn(index) => {
+                    refuse_changed_entity_column(entity, *index, site)
+                }
+                ResolvedRowFilterRhs::Remote { path, col_idx } => {
+                    refuse_changed_remote(path, *col_idx, site)
+                }
+            }
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_changed_filter(filter, row_table, entity, site)),
+        ResolvedRowFilter::Not(filter) => refuse_changed_filter(filter, row_table, entity, site),
+    }
+}
+
+fn refuse_changed_stage_filter(filter: &ResolvedStageFilter, entity: EntityColumns) -> TTGenResult<()> {
+    let site = "a stage filter";
+    match filter {
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::EntityColumn(index),
+            ..
+        } => refuse_changed_entity_column(entity, *index, site),
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::Remote { path, col_idx },
+            ..
+        } => refuse_changed_remote(path, *col_idx, site),
+        ResolvedStageFilter::Compare { .. } | ResolvedStageFilter::NonEmptyList { .. } => Ok(()),
+        ResolvedStageFilter::And(filters) | ResolvedStageFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_changed_stage_filter(filter, entity)),
+        ResolvedStageFilter::Not(filter) => refuse_changed_stage_filter(filter, entity),
+    }
+}
+
+pub(crate) fn refuse_changed_op<U: UnitSystem>(
+    op: &ResolvedOp<U>,
+    entity: EntityColumns,
+    labels: &[usize],
+) -> TTGenResult<()> {
+    let (path, filter) = match op {
+        ResolvedOp::Aggregate(aggregate) => {
+            let target = aggregate
+                .target_col_idx
+                .filter(|_| aggregate.func != AggFunc::Count);
+            let columns: Vec<usize> = target
+                .into_iter()
+                .chain(aggregate.link_split_col_idx)
+                .collect();
+            if let Some(edge) = aggregate.path.last() {
+                refuse_changed_columns(&edge.dst_table, &columns, "an aggregate")?;
+            }
+            (&aggregate.path, &aggregate.row_filter)
+        }
+        ResolvedOp::HasEdges(has_edges) => (&has_edges.path, &has_edges.row_filter),
+        ResolvedOp::Column(column) => {
+            let site = match (column.path.is_empty(), labels.contains(&column.alias_idx)) {
+                (true, true) => return Ok(()),
+                (true, false) => "an entity column op outside the label",
+                (false, _) => "a column op on a related table",
+            };
+            return refuse_changed_columns(&column.table, &[column.col_idx], site);
+        }
+        ResolvedOp::Autoregression(sequence) => {
+            return refuse_changed_op(&sequence.target_op, entity, &[])
+        }
+        ResolvedOp::FutureLabels(sequence) => {
+            return refuse_changed_op(&sequence.target_op, entity, &[])
+        }
+        ResolvedOp::Compare(_) | ResolvedOp::LogicalOp(_) => return Ok(()),
+    };
+    let entity = entity.filter(|_| !labels.contains(&op.alias_idx()));
+    match (path.last(), filter) {
+        (Some(edge), Some(filter)) => {
+            refuse_changed_filter(filter, Some(&edge.dst_table), entity, "a row filter")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<()> {
+    let entity = plan.entity_table.as_ref();
+    let times: Vec<usize> =
+        plan.entity_time_col_idx.into_iter().chain(plan.entity_valid_to_col_idx).collect();
+    refuse_changed_columns(entity, &times, "the entity time columns")?;
+    if let Some(filter) = &plan.entity_filter {
+        refuse_changed_filter(filter, None, None, "the entity filter")?;
+    }
+    let columns = Some((entity, plan.entity_col_indices.as_slice()));
+    for stage in &plan.stages {
+        for op in &stage.ops {
+            refuse_changed_op(op, columns, &plan.label_aliases)?;
+        }
+        if let Some(filter) = &stage.filter {
+            refuse_changed_stage_filter(filter, columns)?;
+        }
+    }
+    Ok(())
 }
 
 impl<U: UnitSystem> ResolvedPlan<U> {
@@ -733,6 +931,15 @@ impl<U: UnitSystem> ResolvedPlan<U> {
         self.stages
             .iter()
             .all(|stage| stage.ops.iter().all(|op| op.fits_clock(obs)))
+    }
+
+    pub fn label_end(&self, tau: Abs<U>) -> Abs<U> {
+        self.label_windows
+            .iter()
+            .filter_map(|window| window.bounds(tau))
+            .map(|(_, end)| end)
+            .max()
+            .unwrap_or(tau)
     }
 
     /// Convenience accessor: the primary (slot 0) ENTITY rowpack column index.
