@@ -100,10 +100,10 @@ sources, not its destination root. Kumo manages local snapshot storage;
 export locations and logical snapshot IDs remain stable.
 
 `generate_training_table()`, `TrainingTable.from_source_table()`, and row-export
-loading return tables with reusable ingested extensions. `Trainer.fit()` reuses
-that ingestion and requires the exact native snapshot build used during table
-preparation. To use another build, regenerate the table or reload exported rows
-against the desired snapshot. Preparation reports ingestion errors immediately,
+loading each ingest their rows into a fresh extension, even when their logical
+table IDs match. `Trainer.fit()` reuses that ingestion and requires the exact
+native snapshot build used during table preparation. To use another build,
+regenerate the table or reload exported rows against the desired snapshot. Preparation reports ingestion errors immediately,
 including native restrictions on temporal link-prediction evaluation stages.
 
 ## Next Steps

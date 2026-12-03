@@ -136,7 +136,7 @@ def _users_table(root):
 def test_a_missing_model_fails_fit_before_any_work(fitted, monkeypatch):
     _, _, snapshot, table, _, trainer, _, _ = fitted
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         lambda *args, **kwargs: pytest.fail('fit did work'))
     unfitted = Trainer(trainer.model_plan, accelerator='cpu')
     with pytest.raises(EmbeddingModelNotFoundError,

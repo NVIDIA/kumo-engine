@@ -23,7 +23,7 @@ PreparationInputs = tuple[kumo.GraphSnapshot, TrainingTable, Mock]
 def preparation_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> PreparationInputs:
-    """Provide isolated row files and a native ingestion double with real publication."""
+    """Provide isolated rows and a native ingestion double that writes manifests."""
     index = tmp_path / "index"
     index.mkdir()
     (index / "index_metadata.json").write_text(json.dumps({"index_build_id": "build"}))
@@ -81,63 +81,90 @@ def preparation_inputs(
     return snapshot, table, native
 
 
-def test_concurrent_preparation_reuses_one_complete_ingest(
+def test_concurrent_preparations_ingest_into_distinct_final_extensions(
     preparation_inputs: PreparationInputs,
 ) -> None:
-    """Stable native preparation is locked while row metadata remains per-generation."""
+    """Each preparation ingests its own rows without rewriting native bindings."""
     snapshot, table, native = preparation_inputs
+
     with ThreadPoolExecutor(4) as pool:
         prepared = list(
             pool.map(
                 lambda _: _ingestion.prepare_training_table(table, snapshot), range(4)
             )
         )
-    assert native.call_count == 1
+
+    assert native.call_count == 4
+    extensions = {result._ingested_path for result in prepared}
+    assert len(extensions) == 4
+    assert {path.name for path in extensions if path is not None} == {
+        call.kwargs["tt_id"] for call in native.call_args_list
+    }
     for result in prepared:
         extension = _ingestion.validate_ingested_table(result, snapshot.index_path)
-        assert extension == snapshot.index_path / "train_tables" / table.id
+        assert extension.parent == snapshot.index_path / "train_tables"
+        assert result.id == table.id
         assert result.staging_dir == table.staging_dir
+        assert result.train_table_path == table.train_table_path
+        assert result.manifest_path == table.manifest_path
         assert result.tt_id == "original-export-id"
         native_manifest = json.loads(
             (extension / "diskgraph_manifest.json").read_text()
         )
-        assert native_manifest["tt_id"] == table.id
+        assert native_manifest["tt_id"] == extension.name
         assert native_manifest["tt_extension_path"] == str(extension)
+        assert not (extension / "_kumo_ingested.json").exists()
+    assert table._ingested_path is None
 
 
-def test_failed_preparation_is_not_exposed_and_can_retry(
-    preparation_inputs: PreparationInputs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A failure after native ingest cannot publish an incomplete reusable table."""
-    snapshot, table, native = preparation_inputs
-    atomic_write = _ingestion.atomic_write_bytes
-    with monkeypatch.context() as failed:
-        failed.setattr(
-            _ingestion, "atomic_write_bytes", Mock(side_effect=OSError("full"))
-        )
-        with pytest.raises(OSError, match="full"):
-            _ingestion.prepare_training_table(table, snapshot)
-    target = snapshot.index_path / "train_tables" / table.id
-    assert not target.exists()
-    assert list(target.parent.glob("tt-example-*")) == []
-    assert _ingestion.atomic_write_bytes is atomic_write
-    prepared = _ingestion.prepare_training_table(table, snapshot)
-    assert native.call_count == 2
-    assert _ingestion.validate_ingested_table(prepared, snapshot.index_path) == target
-
-
-def test_corrupt_extension_is_rejected_without_overwriting(
+def test_failed_ingestion_can_retry_with_a_fresh_extension(
     preparation_inputs: PreparationInputs,
 ) -> None:
-    """An existing corrupt extension cannot be overwritten beneath a running fit."""
+    """A failed ingest cannot cause a retry to reuse its partial extension."""
+    snapshot, table, native = preparation_inputs
+    ingest = native.side_effect
+    failed_extensions: list[Path] = []
+
+    def fail_ingest(*, staging_dir: str, index_path: str, tt_id: str) -> None:
+        """Simulate native ingestion leaving partial output before failure."""
+        extension = Path(index_path) / "train_tables" / tt_id
+        extension.mkdir(parents=True)
+        failed_extensions.append(extension)
+        raise RuntimeError("ingest failed")
+
+    native.side_effect = fail_ingest
+    with pytest.raises(RuntimeError, match="ingest failed"):
+        _ingestion.prepare_training_table(table, snapshot)
+    assert table._ingested_path is None
+    native.side_effect = ingest
+
+    prepared = _ingestion.prepare_training_table(table, snapshot)
+
+    assert native.call_count == 2
+    assert prepared._ingested_path not in failed_extensions
+    assert _ingestion.validate_ingested_table(prepared, snapshot.index_path).is_dir()
+
+
+def test_new_preparation_does_not_reuse_or_overwrite_existing_rows(
+    preparation_inputs: PreparationInputs,
+) -> None:
+    """Matching logical IDs cannot substitute old ingested rows for new rows."""
     snapshot, table, native = preparation_inputs
     prepared = _ingestion.prepare_training_table(table, snapshot)
-    damaged = prepared._ingested_path / "train/part.parquet"
-    damaged.write_bytes(b"truncated")
-    with pytest.raises(ValueError, match="Incomplete ingested"):
-        _ingestion.prepare_training_table(table, snapshot)
-    assert native.call_count == 1
-    assert damaged.read_bytes() == b"truncated"
+    assert prepared._ingested_path is not None
+    old_rows = prepared._ingested_path / "train/part.parquet"
+    old_rows.write_bytes(b"previous generation")
+
+    regenerated = _ingestion.prepare_training_table(table, snapshot)
+
+    assert native.call_count == 2
+    assert regenerated.id == prepared.id
+    assert regenerated._ingested_path != prepared._ingested_path
+    assert old_rows.read_bytes() == b"previous generation"
+    assert regenerated._ingested_path is not None
+    assert (regenerated._ingested_path / "train/part.parquet").read_bytes() == (
+        b"native seed bytes"
+    )
 
 
 def test_fit_rejects_unprepared_tables_without_ingestion(
@@ -168,7 +195,7 @@ def test_exact_snapshot_build_is_required(
     assert native.call_count == 1
 
 
-def test_local_generation_and_repeated_fits_never_reingest(
+def test_each_generation_ingests_once_and_repeated_fits_reuse_its_extension(
     graph: kumo.Graph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A real generated table supports independent fit metadata and native sampling."""
@@ -184,8 +211,9 @@ def test_local_generation_and_repeated_fits_never_reingest(
     monkeypatch.setattr(native_tables, "ingest_train_table", native)
     table = query.generate_training_table(snapshot)
     repeated = query.generate_training_table(snapshot)
-    assert native.call_count == 1
-    assert table._ingested_path == repeated._ingested_path
+    assert native.call_count == 2
+    assert table.id == repeated.id
+    assert table._ingested_path != repeated._ingested_path
     assert table.tt_id != repeated.tt_id
     native.side_effect = AssertionError("fit ingested rows")
     trainer = object.__new__(kumo.Trainer)
@@ -221,7 +249,7 @@ def test_local_generation_and_repeated_fits_never_reingest(
         )
         is not None
     )
-    assert native.call_count == 1
+    assert native.call_count == 2
 
 
 def test_ingest_failure_is_not_an_optional_mlops_warning(

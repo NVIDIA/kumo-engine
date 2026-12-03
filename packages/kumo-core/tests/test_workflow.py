@@ -505,6 +505,7 @@ def test_materialize_training_task_composes_the_activity_chain(
         task_dataset="task-dataset",
     )
     generated = SimpleNamespace(staging_dir="staging")
+    ingested = SimpleNamespace(extension_path="extension", manifest_path="manifest")
     materialized = SimpleNamespace(bundle_dir="bundle")
     runtime = object()
     monkeypatch.setattr(
@@ -520,9 +521,13 @@ def test_materialize_training_task_composes_the_activity_chain(
     )
     monkeypatch.setattr(
         workflow,
-        "materialize_generated_training_task",
-        lambda *args, **kwargs: calls.append(
-            ("materialize", args, kwargs)) or materialized,
+        "ingest_train_table",
+        lambda **kwargs: calls.append(("ingest", kwargs)) or ingested,
+    )
+    monkeypatch.setattr(
+        workflow,
+        "materialize_ingested_training_task",
+        lambda *args: calls.append(("materialize", args)) or materialized,
     )
     value = request(tmp_path)
 
@@ -534,10 +539,13 @@ def test_materialize_training_task_composes_the_activity_chain(
         ("generate", plan.train_table, {
             "runtime": runtime
         }),
-        ("materialize", (value, "task-dataset", generated), {
+        ("ingest", {
+            "staging_dir": "staging",
+            "index_path": value.prepared_graph.index_path,
             "tt_id": "tt-1",
-            "runtime": runtime
+            "runtime": runtime,
         }),
+        ("materialize", (value, "task-dataset", ingested)),
     ]
 
 
@@ -583,12 +591,6 @@ def test_materialized_task_takes_its_metric_list_from_the_resolved_plan(
     task_dataset = _FakeTaskDatasetSpec("original-manifest")
     monkeypatch.setattr(
         workflow,
-        "ingest_train_table",
-        lambda **kwargs: SimpleNamespace(extension_path="extension",
-                                         manifest_path="manifest"),
-    )
-    monkeypatch.setattr(
-        workflow,
         "materialize_task_dataset",
         lambda **kwargs: SimpleNamespace(
             manifest_path="manifest",
@@ -600,11 +602,10 @@ def test_materialized_task_takes_its_metric_list_from_the_resolved_plan(
     monkeypatch.setattr(workflow, "DiskgraphTaskManifest",
                         SimpleNamespace(load=lambda path: manifest))
 
-    result = workflow.materialize_generated_training_task(
+    result = workflow.materialize_ingested_training_task(
         value,
         task_dataset,
-        SimpleNamespace(staging_dir="staging"),
-        tt_id="tt-1",
+        workflow.TrainTableIngestResult("extension", "manifest"),
     )
     assert loaded == [True]
 
@@ -616,10 +617,9 @@ def test_materialized_task_takes_its_metric_list_from_the_resolved_plan(
     assert asdict(value.model_plan) == caller_plan
 
 
-def test_materialize_generated_training_task_with_a_tt_id_override_reads_the_new_extension(
+def test_materialize_ingested_training_task_reads_the_selected_extension(
         monkeypatch, tmp_path):
-    r"""The task-dataset manifest placeholder must always be replaced by the
-    manifest produced by this call's selected-index ingest."""
+    """Replace the task-dataset placeholder with the selected extension manifest."""
     manifest = SimpleNamespace(
         task_type="binary_classification",
         train_table_name="train_table",
@@ -650,14 +650,9 @@ def test_materialize_generated_training_task_with_a_tt_id_override_reads_the_new
     original_spec = _FakeTaskDatasetSpec(
         tt_manifest_path=str(tmp_path / "index/train_tables/original-tt/"
                              "manifest.json"))
-    monkeypatch.setattr(
-        workflow,
-        "ingest_train_table",
-        lambda **kwargs: SimpleNamespace(
-            extension_path=str(tmp_path / "index/train_tables/fresh-tt"),
-            manifest_path=str(tmp_path /
-                              "index/train_tables/fresh-tt/manifest.json"),
-        ),
+    ingested = workflow.TrainTableIngestResult(
+        extension_path=str(tmp_path / "index/train_tables/fresh-tt"),
+        manifest_path=str(tmp_path / "index/train_tables/fresh-tt/manifest.json"),
     )
     materialize_calls = []
     monkeypatch.setattr(
@@ -673,12 +668,7 @@ def test_materialize_generated_training_task_with_a_tt_id_override_reads_the_new
     monkeypatch.setattr(workflow, "DiskgraphTaskManifest",
                         SimpleNamespace(load=lambda path: manifest))
 
-    result = workflow.materialize_generated_training_task(
-        value,
-        original_spec,
-        SimpleNamespace(staging_dir="staging"),
-        tt_id="fresh-tt",
-    )
+    result = workflow.materialize_ingested_training_task(value, original_spec, ingested)
 
     assert len(materialize_calls) == 1
     consumed_spec = materialize_calls[0]["spec"]
@@ -1177,12 +1167,6 @@ def test_static_link_fit_accepts_the_link_split_over_a_physical_timestamp(
 
     monkeypatch.setattr(
         workflow,
-        "ingest_train_table",
-        lambda **kwargs: SimpleNamespace(extension_path="extension",
-                                         manifest_path="manifest"),
-    )
-    monkeypatch.setattr(
-        workflow,
         "materialize_task_dataset",
         lambda **kwargs: SimpleNamespace(
             manifest_path="manifest",
@@ -1196,11 +1180,10 @@ def test_static_link_fit_accepts_the_link_split_over_a_physical_timestamp(
     monkeypatch.setattr(workflow, "infer_max_target_neighbors_per_entity",
                         lambda *args: None)
 
-    result = workflow.materialize_generated_training_task(
+    result = workflow.materialize_ingested_training_task(
         value,
         _FakeTaskDatasetSpec("original-manifest"),
-        SimpleNamespace(staging_dir="staging"),
-        tt_id="tt-1",
+        workflow.TrainTableIngestResult("extension", "manifest"),
     )
 
     assert result.model_plan.training_table_generation.split == (
