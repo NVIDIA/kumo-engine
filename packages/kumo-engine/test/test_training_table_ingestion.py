@@ -89,9 +89,7 @@ def test_concurrent_preparations_ingest_into_distinct_final_extensions(
 
     with ThreadPoolExecutor(4) as pool:
         prepared = list(
-            pool.map(
-                lambda _: _ingestion.prepare_training_table(table, snapshot), range(4)
-            )
+            pool.map(lambda _: table.prepare_training_table(snapshot), range(4))
         )
 
     assert native.call_count == 4
@@ -134,11 +132,11 @@ def test_failed_ingestion_can_retry_with_a_fresh_extension(
 
     native.side_effect = fail_ingest
     with pytest.raises(RuntimeError, match="ingest failed"):
-        _ingestion.prepare_training_table(table, snapshot)
+        table.prepare_training_table(snapshot)
     assert table._ingested_path is None
     native.side_effect = ingest
 
-    prepared = _ingestion.prepare_training_table(table, snapshot)
+    prepared = table.prepare_training_table(snapshot)
 
     assert native.call_count == 2
     assert prepared._ingested_path not in failed_extensions
@@ -150,12 +148,12 @@ def test_new_preparation_does_not_reuse_or_overwrite_existing_rows(
 ) -> None:
     """Matching logical IDs cannot substitute old ingested rows for new rows."""
     snapshot, table, native = preparation_inputs
-    prepared = _ingestion.prepare_training_table(table, snapshot)
+    prepared = table.prepare_training_table(snapshot)
     assert prepared._ingested_path is not None
     old_rows = prepared._ingested_path / "train/part.parquet"
     old_rows.write_bytes(b"previous generation")
 
-    regenerated = _ingestion.prepare_training_table(table, snapshot)
+    regenerated = table.prepare_training_table(snapshot)
 
     assert native.call_count == 2
     assert regenerated.id == prepared.id
@@ -183,7 +181,7 @@ def test_exact_snapshot_build_is_required(
 ) -> None:
     """Equal logical snapshot identities do not authorize a different native build."""
     snapshot, table, native = preparation_inputs
-    prepared = _ingestion.prepare_training_table(table, snapshot)
+    prepared = table.prepare_training_table(snapshot)
     other = tmp_path / "other"
     other.mkdir()
     (other / "index_metadata.json").write_text(json.dumps({"index_build_id": "other"}))

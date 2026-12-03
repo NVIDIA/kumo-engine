@@ -1,14 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Snapshot-bound native training-table preparation, independent of storage."""
+"""Snapshot identity checks for ingested training tables."""
 
 import json
-from dataclasses import replace
 from pathlib import Path
-from uuid import uuid4
 
-from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
 
 
@@ -60,36 +57,3 @@ def validate_ingested_table(table: TrainingTable, index: Path) -> Path:
             "generate a new table or reload exported rows against this snapshot."
         )
     return extension
-
-
-def prepare_training_table(
-    table: TrainingTable, snapshot: GraphSnapshot
-) -> TrainingTable:
-    """Ingest this generation's rows directly into a fresh native extension.
-
-    Args:
-        table: Completed generated or normalized rows.
-        snapshot: Exact graph snapshot used to generate or normalize those rows.
-
-    Returns:
-        Table referencing a new native extension reusable across its fits.
-        Original row paths and logical identity remain unchanged.
-
-    Raises:
-        ValueError: Snapshot metadata has no native build identity.
-        OSError: Snapshot metadata cannot be read.
-        RuntimeError: Native ingestion fails.
-    """
-    from kumo_core.training.table import ingest_train_table
-
-    build = index_build_id(snapshot.index_path)
-    ingested = ingest_train_table(
-        staging_dir=str(table.staging_dir),
-        index_path=str(snapshot.index_path),
-        tt_id=f"tt-{uuid4().hex}",
-    )
-    return replace(
-        table,
-        _ingested_path=Path(ingested.extension_path),
-        _ingested_snapshot_build=build,
-    )

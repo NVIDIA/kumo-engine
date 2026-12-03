@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Self, Tuple
+from uuid import uuid4
 
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.model_plan import TrainingTableGenerationPlan
@@ -63,6 +64,36 @@ class TrainingTable:
     _ingested_path: Path | None = field(default=None, compare=False, repr=False)
     _ingested_snapshot_build: str | None = field(
         default=None, compare=False, repr=False)
+
+    def prepare_training_table(self, snapshot: GraphSnapshot) -> Self:
+        """Ingest this generation's rows directly into a fresh native extension.
+
+        Args:
+            snapshot: Exact graph snapshot used to generate or normalize those rows.
+
+        Returns:
+            Table referencing a new native extension reusable across its fits.
+            Original row paths and logical identity remain unchanged.
+
+        Raises:
+            ValueError: Snapshot metadata has no native build identity.
+            OSError: Snapshot metadata cannot be read.
+            RuntimeError: Native ingestion fails.
+        """
+        from kumo.engine.pquery._ingestion import index_build_id
+        from kumo_core.training.table import ingest_train_table
+
+        build = index_build_id(snapshot.index_path)
+        ingested = ingest_train_table(
+            staging_dir=str(self.staging_dir),
+            index_path=str(snapshot.index_path),
+            tt_id=f"tt-{uuid4().hex}",
+        )
+        return replace(
+            self,
+            _ingested_path=Path(ingested.extension_path),
+            _ingested_snapshot_build=build,
+        )
 
     @property
     def tt_id(self) -> str:
@@ -455,9 +486,7 @@ def finish_generated(table: TrainingTable, snapshot: GraphSnapshot,
         except Exception as error:
             raise_on_error(settings, error, 'Training table generation',
                            stacklevel=3)
-    from kumo.engine.pquery._ingestion import prepare_training_table
-
-    return prepare_training_table(table, snapshot)
+    return table.prepare_training_table(snapshot)
 
 
 def _table_id(table: TrainingTable, snapshot: GraphSnapshot,
