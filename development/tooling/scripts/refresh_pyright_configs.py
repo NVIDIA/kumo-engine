@@ -46,7 +46,7 @@ def refresh_config(base_config: str):
 
 if __name__ == "__main__":
     print("This script takes several hours, fyi")
-    # cd to repo root
-    os.chdir(osp.dirname(osp.dirname(osp.abspath(__file__))))
+    # cd to the shared config directory; pyright resolves paths from there
+    os.chdir(osp.join(osp.dirname(osp.abspath(__file__)), '..', '..', 'config'))
     for base_config in ['pyrightconfig.json', 'precommit-pyrightconfig.json']:
         refresh_config(base_config)

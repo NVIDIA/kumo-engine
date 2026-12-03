@@ -7,8 +7,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK_OSS_READINESS = REPO_ROOT / "scripts" / "check_oss_readiness.sh"
+REPO_ROOT = Path(__file__).resolve().parents[4]
+CHECK_OSS_READINESS = (REPO_ROOT / "development" / "tooling" / "scripts" /
+                       "check_oss_readiness.sh")
 CHILD_CHECKS = (
     ("check_public_references.py", "KUMO_TEST_PUBLIC_STATUS"),
     ("check_dead_code.sh", "KUMO_TEST_DEAD_STATUS"),

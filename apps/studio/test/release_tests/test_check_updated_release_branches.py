@@ -21,8 +21,8 @@ from test.release_tests.conftest import (
 
 import pytest
 
-SWEEP_SCRIPT_REL = "scripts/release/check_updated_release_branches.sh"
-KUMO3_HOTFIX_SCRIPT_REL = "scripts/release/make_kumo3_hotfix_release.sh"
+SWEEP_SCRIPT_REL = "development/tooling/scripts/release/check_updated_release_branches.sh"
+KUMO3_HOTFIX_SCRIPT_REL = "development/tooling/scripts/release/make_kumo3_hotfix_release.sh"
 V2_MAINTENANCE_REPO = "https://github.com/kumo-ai/kumo-v2-maintenance"
 
 
@@ -60,7 +60,7 @@ class SweepRepo(SandboxRepo):
 def sweep_repo(tmp_path):
     origin, root = init_sandbox_repo(tmp_path)
 
-    (root / "scripts" / "release").mkdir(parents=True)
+    (root / "development/tooling/scripts" / "release").mkdir(parents=True)
     (root / SWEEP_SCRIPT_REL).write_text(
         (REPO_ROOT / SWEEP_SCRIPT_REL).read_text())
     stub(root / KUMO3_HOTFIX_SCRIPT_REL, hotfix_stub())

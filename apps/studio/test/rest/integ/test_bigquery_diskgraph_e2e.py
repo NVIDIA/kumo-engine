@@ -20,7 +20,7 @@ Prerequisites:
     - GCP_STORAGE_TRANSFER_BUCKET set to a writable GCS bucket
 
 Usage:
-    python -m pytest test/rest/integ/test_bigquery_diskgraph_e2e.py -xvs \\
+    python -m pytest apps/studio/test/rest/integ/test_bigquery_diskgraph_e2e.py -xvs \\
         --timeout=1800 -m bigquery
 """
 import logging

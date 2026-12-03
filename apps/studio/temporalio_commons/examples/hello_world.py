@@ -69,9 +69,9 @@ async def main(args) -> None:
     3) spawn a workflow execution
 
     Example commands to run:
-        python temporalio_commons/examples/hello_world.py
-        python temporalio_commons/examples/hello_world.py -t local
-        python temporalio_commons/examples/hello_world.py -n '<namespace>'
+        python apps/studio/temporalio_commons/examples/hello_world.py
+        python apps/studio/temporalio_commons/examples/hello_world.py -t local
+        python apps/studio/temporalio_commons/examples/hello_world.py -n '<namespace>'
     """
     # Create the client helper.
     orchestration = (TemporalCloudConfig()

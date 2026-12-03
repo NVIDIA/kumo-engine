@@ -7,9 +7,9 @@
 The release version lives in the root ``VERSION`` file, shared by kumo-sdk,
 kumo-engine, the platform, the Studio images and the Helm charts. For a version
 of the form ``X.Y.Z``, ``X.Y.ZbN``, ``X.Y.ZrcN`` or ``X.Y.Z.devN`` this writes
-``VERSION`` and runs ``scripts/stamp_version.py``, which updates every site
-(including ``kumoai_studio/_version.py``). The release workflows then stage the
-result with ``git add -u``.
+``VERSION`` and runs ``development/tooling/scripts/stamp_version.py``, which
+updates every site (including ``kumoai_studio/_version.py``). The release
+workflows then stage the result with ``git add -u``.
 
 Any other version (an ad hoc temporary build version) only replaces the first
 line of ``kumoai_studio/_version.py`` and leaves ``VERSION`` alone. Replacing
@@ -22,8 +22,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-STAMP = REPO_ROOT / 'scripts' / 'stamp_version.py'
+REPO_ROOT = Path(__file__).resolve().parents[4]
+STAMP = REPO_ROOT / 'development' / 'tooling' / 'scripts' / 'stamp_version.py'
 VERSION_FILE = REPO_ROOT / 'VERSION'
 SDK_VERSION_FILE = Path(
     __file__).resolve().parent.parent / 'kumoai_studio' / '_version.py'

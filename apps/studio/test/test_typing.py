@@ -38,7 +38,7 @@ def test_dtype():
     assert Dtype('stringlist') == Dtype.stringlist
 
     # `str` is the bare value: `Dtype`/`Stype` are now kumoapi's, and
-    # kumoapi never prefixed. Only `kumo/data/cache/exact_stats.py`
+    # kumoapi never prefixed. Only `apps/studio/kumo/data/cache/exact_stats.py`
     # read the old `kumo.` prefix, and it strips an optional one.
     assert str(Dtype.bool) == 'bool'
     assert str(Dtype.int) == 'int'
@@ -219,7 +219,7 @@ def test_stype():
     assert Stype('sequence') == Stype.sequence
 
     # `str` is the bare value: `Dtype`/`Stype` are now kumoapi's, and
-    # kumoapi never prefixed. Only `kumo/data/cache/exact_stats.py`
+    # kumoapi never prefixed. Only `apps/studio/kumo/data/cache/exact_stats.py`
     # read the old `kumo.` prefix, and it strips an optional one.
     assert str(Stype.numerical) == 'numerical'
     assert str(Stype.categorical) == 'categorical'

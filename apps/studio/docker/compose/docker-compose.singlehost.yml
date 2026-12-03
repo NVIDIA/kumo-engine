@@ -42,7 +42,7 @@ x-cpu-backend-image: &cpu-backend-image ${KUMO_CPU_IMAGE:-${KUMO_IMAGE_REGISTRY:
 # derived state, so they keep their existing host-path defaults.
 x-common-volumes: &common-volumes
     - ${DISKGRAPH_DATA_ROOT:-/mnt/localssd}:/mnt/localssd
-    - ${LOCAL_DATAPLANE_HOST_MOUNT:-../../.cache/kumo/compose-local/dataplane}:${LOCAL_DATAPLANE_MOUNT:-/opt/app/.cache/kumo/compose-local/dataplane}
+    - ${LOCAL_DATAPLANE_HOST_MOUNT:-../../../../.cache/kumo/compose-local/dataplane}:${LOCAL_DATAPLANE_MOUNT:-/opt/app/.cache/kumo/compose-local/dataplane}
     - ${DEPLOY_ENV_CONFIG_PATH:-kumo_config}:${DEPLOY_ENV_CONFIG_MOUNT:-/etc/kumo/config}:ro
     - ${KUMO_SECRETS_DIR:-kumo_secrets}:/opt/kumo/secrets:ro
     - ${KUMO_GLOVE_DIR:-/opt/kumo/glove}:/opt/app/artifacts/glove:ro
@@ -80,7 +80,7 @@ services:
     # root so it can chown generated secrets to the runtime uid. Idempotent:
     # only absent artifacts are generated, so a run against already-populated
     # host binds (AMI firstboot / compose-local preflight) is a no-op. The
-    # module is mounted from the deploy/shared tree shipped alongside compose.
+    # module is mounted from the apps/studio/deploy/shared tree shipped alongside compose.
     kumo-bootstrap:
         image: *cpu-backend-image
         container_name: ${STACK:-kumo}-bootstrap

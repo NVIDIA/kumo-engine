@@ -33,7 +33,7 @@ logger = logging.getLogger('kumoai_studio')
 # Status codes the Kumo backend uses to signal authentication / authorization
 # failures. The Kumo REST service raises ``HTTPException`` with ``401`` for
 # missing/invalid/expired/blocked API keys and ``403`` for valid but
-# insufficient permissions (see ``rest/deps/authentication.py``). A ``404``
+# insufficient permissions (see ``apps/studio/rest/deps/authentication.py``). A ``404``
 # from the backend means the endpoint itself was not found (wrong URL /
 # version skew / proxy misroute), NOT an auth failure — so we deliberately
 # do not treat it as one.

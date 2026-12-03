@@ -9,13 +9,13 @@ import kumoai_studio
 import kumoapi.data_source as api
 from pydantic import TypeAdapter
 
-REPO_ROOT = Path(__file__).parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def test_first_party_sdk_and_api_import_together() -> None:
-    # The SDK now comes from packages/kumo-sdk while kumo-api is a
+    # The SDK now comes from packages/clients/kumo-sdk while kumo-api is a
     # workspace member too. The SDK shares the root VERSION file (stamped by
-    # scripts/stamp_version.py), so a version change is one deliberate edit.
+    # development/tooling/scripts/stamp_version.py), so a version change is one deliberate edit.
     assert kumoai_studio.__version__ == (REPO_ROOT /
                                          'VERSION').read_text().strip()
     assert api.CreateConnectorArgs is not None

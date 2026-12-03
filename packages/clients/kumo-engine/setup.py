@@ -13,7 +13,7 @@ from setuptools.command.build_py import build_py
 from setuptools.command.sdist import sdist
 
 kumo_api_release_ver = '3.0.0'
-api_pyproject = Path(__file__).parent.parent / 'kumo-api' / 'pyproject.toml'
+api_pyproject = Path(__file__).resolve().parents[2] / 'contracts/kumo-api/pyproject.toml'
 api_ver = kumo_api_release_ver
 if api_pyproject.exists():
     match = re.search(
@@ -31,11 +31,10 @@ kumo_api = f'kumo-api=={api_ver}'
 def _bundle_skills():
     # The agent skills ship inside this wheel, one package per host, so
     # `kumo.engine.install_skills()` installs the skill written for this
-    # exact SDK. A build from a checkout regenerates them from agent-skills/;
-    # a build from an sdist has no agent-skills/ and keeps the copy the sdist
-    # carries. Only wheel and sdist builds run this: an editable install
-    # reads the skill from the checkout.
-    package_skill_py = (Path(__file__).resolve().parents[2] / 'agent-skills' /
+    # exact SDK. Wheel and sdist builds regenerate them from agent-skills/
+    # next to this file; an editable install reads the skill from the
+    # checkout.
+    package_skill_py = (Path(__file__).resolve().parent / 'agent-skills' /
                         'scripts' / 'package_skill.py')
     if not package_skill_py.exists():
         return

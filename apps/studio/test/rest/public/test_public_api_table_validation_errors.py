@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end regression tests for kumo-ai/kumo#29794.
 
-The table-metadata validators in ``rest/driver/table_logic.py`` run inside
+The table-metadata validators in ``apps/studio/rest/driver/table_logic.py`` run inside
 data-backend single activities, and ``_raise_safe_single_activity_failure``
 masks any activity failure whose type is not in
 ``_SINGLE_ACTIVITY_PUBLIC_ERROR_TYPES`` as the generic "Data backend

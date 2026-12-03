@@ -3,7 +3,7 @@ ARCHITECTURE_META
 last_updated: 2026-09-29T00:00:00Z
 -->
 
-# kumo/pquery
+# apps/studio/kumo/pquery
 
 > **Related docs:** [DEVELOPMENT.md](DEVELOPMENT.md) (contribution rules) | [TESTING.md](TESTING.md) (testing guide)
 
@@ -11,7 +11,7 @@ Predictive Query Language orchestration within the Kumo monorepo. The module acc
 
 ## Overview
 
-Parsing and semantic validation are owned by the `kumopql` package. The `kumo/pquery` module picks up after validation and handles:
+Parsing and semantic validation are owned by the `kumopql` package. The `apps/studio/kumo/pquery` module picks up after validation and handles:
 
 1. **Table-generation orchestration** — route training and prediction table generation through DiskGraph adapters
 2. **Generation inputs** — derive temporal anchors, split configuration, task type, target shape, and other compiler options
@@ -23,7 +23,7 @@ DiskGraph is the sole PQL compiler and physical table generator. Its `DiskGraphP
 ## Directory Structure
 
 ```
-kumo/pquery/
+apps/studio/kumo/pquery/
 ├── predictive_query.py           # PredictiveQuery, PredictiveQueryV2 — ML pipeline entry point
 ├── parser.py                     # Thin wrapper: adds QueryDialect; parse errors raise ValidationException
 ├── predictive_query_validator.py # Injects connector credentials into validated queries
@@ -44,7 +44,7 @@ kumo/pquery/
     └── pred_table_validator.py   # Post-checks on generated prediction table
 ```
 
-Tests live in `test/pquery/`. DiskGraph table-generation adapter tests live in `test/data/generic/`.
+Tests live in `apps/studio/test/pquery/`. DiskGraph table-generation adapter tests live in `apps/studio/test/data/generic/`.
 
 ## Pipeline
 
@@ -61,14 +61,14 @@ Generation inputs: timestamps, task type, split, target shape
 DiskGraph-native plan and generated parquet
       │
       ▼  [pquery_validators + StatsManager]
-Validated tables + statistics  → consumed by kumo/train and REST ML workflows
+Validated tables + statistics  → consumed by apps/studio/kumo/train and REST ML workflows
 ```
 
 ## Compiler Ownership
 
-`TrainingTableGeneratorV2` and `PredictionTableGeneratorV2` require a `diskgraph_index_path` and delegate to `kumo.data.generic.diskgraph_train_table` and `kumo.data.generic.diskgraph_batch_pred`. The production training adapter delegates to `kumo_core.training.table.generate_train_table()` in `packages/kumo-core/src/kumo_core/training/table.py`, which instantiates `DiskGraphPlanCompiler`. The prediction adapter instantiates the compiler directly. Both pass the validated query to the compiler from the `diskgraph` wheel.
+`TrainingTableGeneratorV2` and `PredictionTableGeneratorV2` require a `diskgraph_index_path` and delegate to `kumo.data.generic.diskgraph_train_table` and `kumo.data.generic.diskgraph_batch_pred`. The production training adapter delegates to `kumo_core.training.table.generate_train_table()` in `packages/runtime/kumo-core/src/kumo_core/training/table.py`, which instantiates `DiskGraphPlanCompiler`. The prediction adapter instantiates the compiler directly. Both pass the validated query to the compiler from the `diskgraph` wheel.
 
-The retired Python planner and `DataProcessingBackend` execution model are not part of production paths. Compiler semantics and plan-node changes belong with [DiskGraph in this repository](../../docs/development/generated-artifacts.md#diskgraph-source), with compatible adapter changes in this repository when the wheel interface changes.
+The retired Python planner and `DataProcessingBackend` execution model are not part of production paths. Compiler semantics and plan-node changes belong with [DiskGraph in this repository](../../../../docs/development/generated-artifacts.md#diskgraph-source), with compatible adapter changes in this repository when the wheel interface changes.
 
 ## Key Components
 
@@ -104,7 +104,7 @@ The retired Python planner and `DataProcessingBackend` execution model are not p
 | Generate training table | `PredictiveQueryV2.generate_train_table()` in `predictive_query.py` |
 | Generate prediction table | `PredictiveQueryV2.generate_current_pred_table()` in `predictive_query.py` |
 | Parse a PQL string | `parse_query_string_v2()` in `parser.py` |
-| Modify compiler semantics | `DiskGraphPlanCompiler`; edit `packages/diskgraph` directly |
+| Modify compiler semantics | `DiskGraphPlanCompiler`; edit `packages/data/diskgraph` directly |
 | Modify generated parquet behavior | `kumo.data.generic.diskgraph_*` and the `diskgraph` wheel |
 | Add a generation-time check | `pquery_validators/` |
-| Run tests | `.venv/bin/pytest test/pquery` and `.venv/bin/pytest test/data/generic` |
+| Run tests | `.venv/bin/pytest apps/studio/test/pquery` and `.venv/bin/pytest apps/studio/test/data/generic` |

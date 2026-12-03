@@ -98,7 +98,7 @@ ambient credential selection can differ from the Python SDK read chain.
 Directory exports use the shared eight-file scheduler, while model bundles
 upload files sequentially. Reserve memory headroom for native uploads.
 
-See the [storage contract](../../docs/cloud-storage/adls.md)
+See the [storage contract](../../../apps/studio/docs/cloud-storage/adls.md)
 and [implementation and resource controls](docs/implementation.md) for
 authentication scope, consistency, memory estimates, and export behavior.
 
@@ -107,18 +107,18 @@ authentication scope, consistency, memory estimates, and export behavior.
 From the repository root, run public tests without cloud credentials:
 
 ```sh
-python3 scripts/test_public.py --group adls
+python3 development/tooling/scripts/test_public.py --group adls
 ```
 
-See the [public test guide](../../docs/development/public-tests.md) for setup
-and the [test matrix](../../docs/connector-test-matrix.md#reader-groups) for coverage.
+See the [public test guide](../../../docs/development/public-tests.md) for setup
+and the [test matrix](../../../docs/connector-test-matrix.md#reader-groups) for coverage.
 
 Read-only live filesystem checks require an existing HNS directory and ambient
 credentials; they do not create or delete cloud paths:
 
 ```sh
 KUMO_ADLS_LIVE_ROOT='abfss://filesystem@account.dfs.core.windows.net/existing-directory/' \
-python -m pytest packages/kumo-adls/tests/live --confcutdir=packages/kumo-adls/tests
+python -m pytest packages/integrations/kumo-adls/tests/live --confcutdir=packages/integrations/kumo-adls/tests
 ```
 
 Live token renewal, RBAC/ACL propagation, sovereign endpoints, and full graph

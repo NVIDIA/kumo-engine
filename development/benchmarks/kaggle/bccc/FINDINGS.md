@@ -1,6 +1,6 @@
 # `kaggle_bccc_flow_attack_type_20gb` on the SDK's local backend
 
-Row 3 of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md), run
+Row 3 of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md), run
 end to end in-process, the same way [row 1](../ethereum/FINDINGS.md) and
 [row 2](../iot23/FINDINGS.md) were. The first **multiclass** fixture.
 
@@ -367,11 +367,12 @@ quoted as detection quality.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc/probe_bccc_fixture.py
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc/build_bccc_tables.py --rebuild-raw --raw-only
-scripts/kaggle/bccc/run_bccc_tier.sh small
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc/probe_bccc_fixture.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc/build_bccc_tables.py --rebuild-raw --raw-only
+development/benchmarks/kaggle/bccc/run_bccc_tier.sh small
 ```
 
 The raw build is ~25 min on KUMO_L and only needs doing once; every tier derives

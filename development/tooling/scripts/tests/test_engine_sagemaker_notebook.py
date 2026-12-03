@@ -15,8 +15,8 @@ from unittest.mock import Mock
 
 import pytest
 
-HERE = (Path(__file__).resolve().parents[2] /
-        'packages/kumo-engine/test/sagemaker_notebook')
+HERE = (Path(__file__).resolve().parents[4] /
+        'packages/clients/kumo-engine/test/sagemaker_notebook')
 
 
 @pytest.fixture
@@ -2067,7 +2067,7 @@ def test_actions_dispatch_selects_customer_workload(tmp_path, monkeypatch, selec
 
     import yaml
 
-    workflow = yaml.safe_load((Path(__file__).resolve().parents[2] / '.github/workflows/kumo-engine-sagemaker-notebook.yml').read_text())
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[4] / '.github/workflows/kumo-engine-sagemaker-notebook.yml').read_text())
     steps = workflow['jobs']['notebook']['steps']
     step = next(step for step in steps if step.get('name', '').startswith('Execute the same installed-wheel'))
     script = step['run'].split("python - <<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]

@@ -4,7 +4,7 @@
 
 [tools]
 # Python is managed by uv, not mise -- see .python-version and
-# scripts/install_venv.sh (`uv python install` / `uv venv`). uv creates and
+# development/tooling/scripts/install_venv.sh (`uv python install` / `uv venv`). uv creates and
 # owns .venv directly; mise's only remaining Python-adjacent job is
 # auto-activating it (see `_.python.venv` below).
 node = "22"

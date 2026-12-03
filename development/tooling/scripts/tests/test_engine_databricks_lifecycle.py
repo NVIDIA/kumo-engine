@@ -10,8 +10,8 @@ from urllib.parse import quote
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-DIRECTORY = ROOT / 'packages/kumo-engine/test/databricks_notebook'
+ROOT = Path(__file__).resolve().parents[4]
+DIRECTORY = ROOT / 'packages/clients/kumo-engine/test/databricks_notebook'
 
 
 @pytest.fixture
@@ -429,7 +429,7 @@ def test_lifecycle_uses_mounted_files_but_keeps_native_tracking_registry(
 
     module = importlib.import_module('wheel_mlops_platform')
     config = json.loads(
-        (ROOT / 'packages/kumo-engine/test/mlops_platforms/databricks.json'
+        (ROOT / 'packages/clients/kumo-engine/test/mlops_platforms/databricks.json'
          ).read_text())
     profile = module.Mlflow(config, 'a' * 12)
     native = object()

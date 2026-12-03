@@ -6,13 +6,13 @@ Copy a directory from Databricks, S3, or Snowflake to the local filesystem.
 
 Example usage:
 
-python scripts/debug/data_copy.py --s3_base_path \
+python development/tooling/scripts/debug/data_copy.py --s3_base_path \
     "s3://<bucket>/<path>"
 
-python scripts/debug/data_copy.py --databricks_base_path \
+python development/tooling/scripts/debug/data_copy.py --databricks_base_path \
     "dbfs:/Volumes/<path>"
 
-python scripts/debug/data_copy.py --snowflake_relative_path \
+python development/tooling/scripts/debug/data_copy.py --snowflake_relative_path \
     data-persist-dir --snowflake_app_name DM_TRIAL_1 \
         --snowflake_schema_name KUMO_APP_SCHEMA \
         --snowflake_stage_name LOCAL_STAGE \
@@ -28,7 +28,7 @@ from typing import Optional
 from io_utils import fsutil
 from io_utils.snowflake.session import setup_fsutil_session
 
-kumo_repo_base = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+kumo_repo_base = os.path.join(os.path.dirname(__file__), '..', '..', '..', '..')
 
 logger = logging.getLogger(__name__)
 

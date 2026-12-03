@@ -5,12 +5,12 @@
 
 # This script is used to convert a json fixture into a REST fixture that can be
 # loaded by fixture_utils. This lets you trigger the fixture through the REST
-# API. The resulting code should be copied into rest/routers/fixture_XXX.py
-# See rest/routers/fixture_worldcup.py for an example.
+# API. The resulting code should be copied into apps/studio/rest/routers/fixture_XXX.py
+# See apps/studio/rest/routers/fixture_worldcup.py for an example.
 #
 # Example Usage:
 #
-#   ./rest/scripts/fixture2python.py s3://example-bucket/ux_e2e_stability_tests/fixtures/test/MANY_TABLES_SNOWFLAKE.json # noqa
+#   ./apps/studio/rest/scripts/fixture2python.py s3://example-bucket/ux_e2e_stability_tests/fixtures/test/MANY_TABLES_SNOWFLAKE.json # noqa
 #
 
 import argparse

@@ -13,7 +13,7 @@ if [[ "$DRY_RUN" == "false" ]]; then
     # Copy the Kumo 3 hotfix script before checking out any release branch so
     # the version we run cannot depend on the branch being swept.
     temp_kumo3_hotfix_script=$(mktemp)
-    cp ./scripts/release/make_kumo3_hotfix_release.sh "$temp_kumo3_hotfix_script"
+    cp ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh "$temp_kumo3_hotfix_script"
     chmod +x "$temp_kumo3_hotfix_script"
     echo "temp_kumo3_hotfix_script: $temp_kumo3_hotfix_script"
 fi

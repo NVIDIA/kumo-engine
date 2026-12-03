@@ -12,7 +12,7 @@
 set -e
 
 UI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CATALOG_LOCAL_PATH="${UI_CATALOG_PATH:-$UI_DIR/../packages/kumo-ui-catalog}"
+CATALOG_LOCAL_PATH="${UI_CATALOG_PATH:-$UI_DIR/../../../packages/ui/kumo-ui-catalog}"
 
 show_usage() {
     echo "Usage: $0 [--local|--reset]"
@@ -28,7 +28,7 @@ check_catalog_exists() {
         echo "Error: kumo-ui-catalog repo not found at $CATALOG_LOCAL_PATH"
         echo ""
         echo "The in-tree catalog source must be present:"
-        echo "  git status -- packages/kumo-ui-catalog"
+        echo "  git status -- packages/ui/kumo-ui-catalog"
         echo ""
         echo "Or set UI_CATALOG_PATH to point to your catalog location."
         exit 1

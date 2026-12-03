@@ -20,8 +20,9 @@ with a ``connections.toml`` entry, as the ``snow`` CLI does::
     python -m kumo.engine.skills coco --scope workspace --workspace MY_WS \
         --connection my_conn
 
-One host package per agent, built from ``agent-skills/`` in the repository
-(``agent-skills/scripts/package_skill.py``):
+One host package per agent, built from
+``packages/clients/kumo-engine/agent-skills/`` in the repository
+(``packages/clients/kumo-engine/agent-skills/scripts/package_skill.py``):
 
 =========  =========  ==============================================================
 agent      package    ``scope`` → where the skill directory goes
@@ -112,8 +113,9 @@ SCAN_POLL = 5.0
 
 _BUNDLED = Path(__file__).resolve().parent / '_skills'
 # In a source checkout (an editable install) the skill is built fresh from
-# agent-skills/, so an edit there is what gets installed.
-_PACKAGER = (Path(__file__).resolve().parents[4] / 'agent-skills' / 'scripts' /
+# packages/clients/kumo-engine/agent-skills/, so an edit there is what gets
+# installed.
+_PACKAGER = (Path(__file__).resolve().parents[2] / 'agent-skills' / 'scripts' /
              'package_skill.py')
 
 

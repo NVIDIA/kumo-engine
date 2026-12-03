@@ -6,12 +6,12 @@ UI Catalog will use Storybook to provide an accessible and interactive catalog a
 
 ### In-tree development and builds
 
-The catalog is maintained in this monorepo. `ui/package.json` consumes it through
-`file:../packages/kumo-ui-catalog`; no SSH checkout, GitHub npm registry token,
+The catalog is maintained in this monorepo. `apps/studio/ui/package.json` consumes it through
+`file:../packages/ui/kumo-ui-catalog`; no SSH checkout, GitHub npm registry token,
 release branch or standalone publishing step is required. The package is marked
 `private: true`.
 
-With Node 22, from `packages/kumo-ui-catalog`:
+With Node 22, from `packages/ui/kumo-ui-catalog`:
 
 ```bash
 npm ci --legacy-peer-deps
@@ -23,8 +23,8 @@ npm run test:visual
 ```
 
 Browser tests require the matching Playwright browser installation. The root
-[UI catalog workflow](../../.github/workflows/ui-catalog.yml) uses the matching
-Playwright container. Follow the [UI instructions](../../ui/README.md) to build
+[UI catalog workflow](../../../.github/workflows/ui-catalog.yml) uses the matching
+Playwright container. Follow the [UI instructions](../../../apps/studio/ui/README.md) to build
 and run the consuming application. Make catalog and consumer changes in the
 same Kumo PR; release/version policy is tracked in #30655/#31135.
 

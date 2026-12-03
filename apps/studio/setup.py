@@ -54,14 +54,19 @@ observability_requires = [
 
 # Source and consumers change atomically in this repository. Built Kumo wheels
 # retain an ordinary versioned dependency; developer and image builds install
-# packages/kumo-api first so they exercise the colocated source.
-kumo_api_ver = parse_project_version(
-    Path(__file__).parent / "packages" / "kumo-api" / "pyproject.toml")
+# packages/contracts/kumo-api first so they exercise the colocated source.
+# Source archives have no sibling workspace and use the released version, which
+# CI checks against packages/contracts/kumo-api.
+kumo_api_release_ver = '3.0.0'
+api_pyproject = (Path(__file__).resolve().parents[2] /
+                 'packages/contracts/kumo-api/pyproject.toml')
+kumo_api_ver = (parse_project_version(api_pyproject)
+                if api_pyproject.is_file() else kumo_api_release_ver)
 kumo_api_dep = f"kumo-api=={kumo_api_ver}"
 
 install_requires = major_dependencies + observability_requires + [
     # Internal component distributions imported by the platform package.
-    # scripts/update_packages.sh installs their colocated sources before the
+    # development/tooling/scripts/update_packages.sh installs their colocated sources before the
     # root resolve; keep ordinary requirements here so built metadata records
     # the real runtime ownership even though they are not public PyPI releases.
     # The faiss-cpu/faiss-gpu choice is NOT made here: a build-time env var
@@ -112,8 +117,8 @@ install_requires = major_dependencies + observability_requires + [
     # 38.x CVE set. The historical "newer cryptography rejects legacy-cipher
     # Snowflake keys" concern no longer reproduces: 50.0.0 loads DES3-,
     # MD5-DES-, RC2- and AES-encrypted PKCS#8 and traditional PEM keys
-    # identically to 38.0.4. test/connector/test_legacy_private_key.py guards
-    # this. It is a base dependency because io_utils/encryption.py and
+    # identically to 38.0.4. apps/studio/test/connector/test_legacy_private_key.py guards
+    # this. It is a base dependency because apps/studio/io_utils/encryption.py and
     # connector code import it outside the REST-only surface.
     "cryptography==50.0.0",
     "inflect==7.5.0",
@@ -134,7 +139,7 @@ install_requires = major_dependencies + observability_requires + [
     "ec2-metadata==2.10.0",
     "deprecated==1.3.1",
     # NOTE: historically we relied on internal details of the wrapt
-    # `@synchronized` decorator in kumo/connector/snowflake_connector.py;
+    # `@synchronized` decorator in apps/studio/kumo/connector/snowflake_connector.py;
     # that usage has since been removed. wrapt <1.17 ships no cp314 wheel, so
     # bump to a cp314-capable floor.
     "wrapt>=1.17,<2",
@@ -173,7 +178,7 @@ install_requires = major_dependencies + observability_requires + [
     "snowflake-connector-python>=4.3",
     # Floor >=1.49: first release admitting Python 3.14 (1.11.0/1.24 cap at
     # <3.12, so on 3.14 the resolver must pick >=1.49). Keep in sync with
-    # scripts/update_packages.sh.
+    # development/tooling/scripts/update_packages.sh.
     "snowflake-snowpark-python>=1.49",
     "databricks-sql-connector==4.9.0",
     "databricks-sdk==0.73.0",
@@ -256,10 +261,10 @@ data_platform_requires = [
     "sql_metadata==3.0.1",
     "sqlparse==0.6.0",
     # Custom SQL Tables parse/normalize user SQL via sqlglot
-    # (kumo/data/custom_sql.py). One minor, not a range: sqlglot normalizes
+    # (apps/studio/kumo/data/custom_sql.py). One minor, not a range: sqlglot normalizes
     # Custom SQL text into a digest that lands in `graph_id`. Must stay
-    # byte-identical to the sqlglot pin in `packages/kumo-core/pyproject.toml`;
-    # enforced by `packages/kumo-core/tests/test_custom_sql_golden.py`.
+    # byte-identical to the sqlglot pin in `packages/runtime/kumo-core/pyproject.toml`;
+    # enforced by `packages/runtime/kumo-core/tests/test_custom_sql_golden.py`.
     "sqlglot==30.17.*",
 ]
 
@@ -308,6 +313,15 @@ setup(
         "graph-neural-networks",
         "cloud-data-warehouse",
     ],
+    classifiers=[
+        "Development Status :: 1 - Planning",
+        "Programming Language :: Python",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
+    ],
     # Keep in sync with pyproject.toml [project].requires-python.
     python_requires=">=3.11",
     install_requires=install_requires,
@@ -345,14 +359,16 @@ setup(
         "bin/kumo-pred",
     ],
     # `kumo` lost its __init__.py so it can be a shared PEP 420 namespace
-    # package with packages/kumo-engine's own `kumo.engine` -- find_packages()
+    # package with packages/clients/kumo-engine's own `kumo.engine` -- find_packages()
     # alone can no longer see it or anything under it (it won't recurse into
     # a directory without an __init__.py at all), so union in a
     # namespace-aware pass scoped to just `kumo`/`kumo.*`.
-    packages=find_packages() +
+    packages=find_packages(exclude=['test', 'test.*']) +
     find_namespace_packages(include=["kumo", "kumo.*"]),
     setup_requires=["setuptools-scm==8.3.1"],
     setup_scm_version={
+        'root': '../..',
+        'fallback_root': '.',
         'git_describe_command':
         'git describe --dirty --tags --long --match v[1-9]*'
     },

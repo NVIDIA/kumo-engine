@@ -4,7 +4,7 @@
 """Rules an exported artifact obeys, wherever the export runs.
 
 A prediction artifact leaves Kumo either through a hosted workflow activity
-(``rest/backends/ml_backend/artifact_export.py``) or through a local sink
+(``apps/studio/rest/backends/ml_backend/artifact_export.py``) or through a local sink
 (``kumo_core.object_store_sink.ObjectStoreSinkBackend``). The rules differ in
 what they write with and how they classify a refusal; they must not differ in
 *what* they write. Both rules below are that shared part, and every side calls them.

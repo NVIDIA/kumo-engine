@@ -15,4 +15,4 @@ kumo.settings.scratch_dir()  # PosixPath('/mnt/nvme/kumo')
 
 From the monorepo root, run the tests with:
 
-    pytest packages/kumo-settings/tests -q
+    pytest packages/contracts/kumo-settings/tests -q

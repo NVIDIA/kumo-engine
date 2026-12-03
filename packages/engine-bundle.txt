@@ -1,0 +1,15 @@
+# First-party Python distributions merged into the kumo-engine wheel, relative
+# to packages/. Only listed projects are bundled; DiskGraph is built separately
+# as the native component.
+contracts/kumo-api
+contracts/kumo-pql
+contracts/kumo-settings
+runtime/kumo-core
+clients/kumo-engine
+integrations/kumo-s3
+integrations/kumo-gcs
+integrations/kumo-adls
+integrations/kumo-bigquery
+integrations/kumo-databricks
+integrations/kumo-snowflake
+experimental/kumo-pytorch

@@ -15,7 +15,7 @@
 # deps to block on yet.
 #
 # Scope: only packages with static PEP 621 `[project.dependencies]` are
-# covered. The root `kumo` distribution, kumo-engine, and kumo-sdk declare
+# covered. The Studio `kumo` distribution, kumo-engine, and kumo-sdk declare
 # their dependencies dynamically from setup.py, which deptry's PEP621 parser
 # cannot read; diskgraph is a native Rust/pybind package with no
 # conventional Python src/ to scan. None of these four are checked here.
@@ -28,23 +28,25 @@
 
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+cd "$(dirname "${BASH_SOURCE[0]}")/../../../.."
 
 # package_dir:src_root:known_first_party:extra_exclude:extra_ignores
 # extra_ignores is a `|`-separated list of modules pre-existing DEP001
 # findings reference -- `|` because --per-rule-ignores already uses `,` to
 # separate different rule=value mappings.
 PACKAGES=(
-  "packages/kumo-api:kumoapi:kumoapi::typing_extensions|pydantic_core"
-  "packages/kumo-pql:kumopql:kumopql:kumopql/grammar:"
-  "packages/kumo-core:src:kumo_core::google"
-  "packages/kumo-snowflake:src:kumo_snowflake::kumoapi|snowflake|cryptography|pydantic|numpy"
-  "packages/kumo-bigquery:src:kumo_bigquery::kumoapi|google"
-  "packages/kumo-databricks:src:kumo_databricks::databricks|kumoapi|pydantic"
-  "packages/kumo-gcs:src:kumo_gcs::kumoapi|google"
-  "packages/kumo-adls:src:kumo_adls::"
-  "packages/kumo-s3:src:kumo_s3::botocore|kumoapi|pydantic"
-  "packages/kumo-settings:src:kumo::"
+  "packages/contracts/kumo-api:kumoapi:kumoapi::typing_extensions|pydantic_core"
+  "packages/contracts/kumo-pql:kumopql:kumopql:kumopql/grammar:"
+  "packages/runtime/kumo-core:src:kumo_core::google"
+  "packages/integrations/kumo-snowflake:src:kumo_snowflake::kumoapi|snowflake|cryptography|pydantic|numpy"
+  "packages/integrations/kumo-bigquery:src:kumo_bigquery::kumoapi|google"
+  "packages/integrations/kumo-databricks:src:kumo_databricks::databricks|kumoapi|pydantic"
+  "packages/integrations/kumo-gcs:src:kumo_gcs::kumoapi|google"
+  "packages/integrations/kumo-adls:src:kumo_adls::"
+  "packages/integrations/kumo-s3:src:kumo_s3::botocore|kumoapi|pydantic"
+  "packages/contracts/kumo-settings:src:kumo::"
+  "packages/experimental/kumo-pytorch:src:kumo::"
+  "packages/models/glove-6b-50d:src:kumo_glove_6b_50d::"
 )
 
 # Module names deptry can't infer correctly from the distribution name.

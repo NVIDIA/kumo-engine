@@ -13,7 +13,7 @@ DataFrame, and assert that
 :meth:`Task._get_encoder_stats_from_cache_or_fail` resolves without
 hitting the strict-path ``RuntimeError: diskgraph strict path requires
 precomputed encoder stats; missing for ...`` raise at
-``kumo/task/task.py``.
+``apps/studio/kumo/task/task.py``.
 
 Without a DataFrame-friendly seed entry point, the only seeder
 (:meth:`Task.seed_train_table_col_stats_from_manifest`) requires a

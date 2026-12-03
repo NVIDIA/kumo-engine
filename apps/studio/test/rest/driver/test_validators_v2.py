@@ -22,7 +22,7 @@ not model views.
 """
 from test.rest.config import test_table as table_test_fixtures
 # Reuse the per-source-type TableDefinition factories already defined in
-# `test/rest/config/test_table.py` (and the v1 round-trip helper) so we
+# `apps/studio/test/rest/config/test_table.py` (and the v1 round-trip helper) so we
 # don't rebuild source-table fixtures here. Module-private (`_`-prefixed)
 # is fine — Python doesn't enforce import access, and pytest collects both
 # modules anyway.

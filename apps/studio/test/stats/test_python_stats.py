@@ -616,9 +616,9 @@ def test_ts_format_metadata_string_and_encoded_int_min_max_are_typed():
 
 def test_ts_bare_int_min_roundtrip_does_not_overflow():
     # When a Datetime encoder receives a bare-integer MIN stat,
-    # ``fetch_and_set_encoder_stats`` (kumo/graph/utils.py) serializes it by
+    # ``fetch_and_set_encoder_stats`` (apps/studio/kumo/graph/utils.py) serializes it by
     # prefixing ``str(value)`` with the internal timestamp marker. On
-    # deserialization ``_recursive_from_config`` (kumo/config/mixin.py) strips
+    # deserialization ``_recursive_from_config`` (apps/studio/kumo/config/mixin.py) strips
     # the prefix and routes the bare-integer string through
     # ``normalize_timestamp_like_value``, which magnitude-infers the unit for a
     # bare epoch, so the exact 2022 timestamp (millisecond precision) is
@@ -633,7 +633,7 @@ def test_ts_bare_int_min_roundtrip_does_not_overflow():
 
 def test_recursive_from_config_timestamp_deserialization_overflow_safe():
     # Consumer-side defense-in-depth for the ``kumo_timestamp_`` branch of
-    # ``_recursive_from_config`` (kumo/config/mixin.py).
+    # ``_recursive_from_config`` (apps/studio/kumo/config/mixin.py).
 
     # (a) A normal formatted timestamp string still deserializes to its
     # ``pd.Timestamp``.

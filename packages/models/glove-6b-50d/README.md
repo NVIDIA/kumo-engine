@@ -9,5 +9,5 @@ Build a complete wheel with `build_wheel.sh OUT_DIR` from a Git checkout. The sc
 Regenerate the scoped notice from the shared inventory with:
 
 ```bash
-python scripts/gen_third_party.py --artifact glove-6b-50d-bundled-data --output tools/glove-6b-50d/THIRD-PARTY.txt
+python development/tooling/scripts/gen_third_party.py --artifact glove-6b-50d-bundled-data --output packages/models/glove-6b-50d/THIRD-PARTY.txt
 ```

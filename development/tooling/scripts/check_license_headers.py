@@ -437,7 +437,7 @@ def check_paths(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    repository_root = Path(__file__).resolve().parents[1]
+    repository_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=repository_root)
     parser.add_argument("--policy", type=Path)
@@ -448,7 +448,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     root = args.root.resolve()
-    policy_path = args.policy or root / "scripts/license_header_policy.json"
+    policy_path = args.policy or root / "development/tooling/scripts/license_header_policy.json"
     policy = load_policy(policy_path)
     errors, scanned, excluded = check_paths(root, policy, tracked_files(root))
     if args.verbose:

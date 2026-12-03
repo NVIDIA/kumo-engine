@@ -6,7 +6,7 @@
 # SQLite console for the devserver StateDB.
 set -e
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
     DEFAULT_PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
 else

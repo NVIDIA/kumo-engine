@@ -32,8 +32,8 @@ The current CI build still uses private source/package and cloud artifact access
 
 ## Running Tests
 
-Run `make` and `scripts/...` commands from the repository root. Run all
-`npx playwright` commands below from `ui/`.
+Run `make` and `development/tooling/scripts/...` commands from the repository root. Run all
+`npx playwright` commands below from `apps/studio/ui/`.
 
 **Start/seed only:**
 ```bash
@@ -62,10 +62,10 @@ BASE_URL=http://127.0.0.1:18888 AUTH_DISABLED=true npx playwright test --ui
 
 **Specific browser only:**
 ```bash
-scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project chromium
-scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project firefox
-scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project webkit
-PLAYWRIGHT_ENABLE_EDGE=1 scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project edge
+development/tooling/scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project chromium
+development/tooling/scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project firefox
+development/tooling/scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project webkit
+PLAYWRIGHT_ENABLE_EDGE=1 development/tooling/scripts/run_playwright_local_stack.sh --reuse-stack --skip-build -- --project edge
 ```
 
 **Single test file:**

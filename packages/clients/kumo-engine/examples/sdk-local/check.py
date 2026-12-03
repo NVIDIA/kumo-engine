@@ -8,15 +8,15 @@ from tempfile import TemporaryDirectory
 
 
 def main():
-    expected = (Path(__file__).resolve().parents[2] /
-                'packages/kumo-engine/kumo/engine/__init__.py')
+    expected = (Path(__file__).resolve().parents[2] / 'kumo/engine/__init__.py')
     try:
         spec = find_spec('kumo.engine')
     except ModuleNotFoundError:
         spec = None
     if spec is None or not spec.origin or Path(spec.origin).resolve() != expected:
         raise SystemExit(
-            'Use the in-tree local SDK as described in examples/sdk-local/README.md.')
+            'Use the in-tree local SDK as described in '
+            'packages/clients/kumo-engine/examples/sdk-local/README.md.')
 
     from diskgraph import verify_snapshot_integrity
 

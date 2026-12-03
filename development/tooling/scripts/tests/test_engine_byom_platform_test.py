@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / 'packages/kumo-engine/test/byom_platform_test.py'
+ROOT = Path(__file__).resolve().parents[4]
+SCRIPT = ROOT / 'packages/clients/kumo-engine/test/byom_platform_test.py'
 SPEC = importlib.util.spec_from_file_location('byom_platform_test', SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)

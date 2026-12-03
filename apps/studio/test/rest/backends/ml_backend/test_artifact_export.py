@@ -601,7 +601,7 @@ def test_the_export_marker_is_the_digest_both_backends_write(tmp_path):
     That is all this asserts -- the function against itself -- because that is
     all this backend decides. The digest itself stays compatible with markers
     already sitting in customer buckets, and is pinned literally in
-    ``packages/kumo-core/tests/test_artifact_export.py::
+    ``packages/runtime/kumo-core/tests/test_artifact_export.py::
     test_the_marker_digests_the_identity_it_is_given``.
     """
     from kumo_core.artifact_export import EXPORT_MARKER_NAME, export_marker

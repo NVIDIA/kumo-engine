@@ -1,6 +1,6 @@
 # `kaggle_bccc_source_destination_static_lp_20gb` on the SDK's local backend
 
-Row 14 of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md), run
+Row 14 of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md), run
 end to end in-process the same way rows 1–5, 8, 9, 11, 12 and 16 were. The first
 **static** link-prediction row in the series. It reuses [row 3](../bccc/FINDINGS.md)'s
 fixture and row 3's fact table; **nothing here re-read the 20 GB stage.**
@@ -455,28 +455,29 @@ fact table.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # What row 14 compiles to under both foreign-key orders and with/without a time
 # column. One second, no data -- and it is what establishes §2 and §3.
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc_lp/probe_bccc_lp_query.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc_lp/probe_bccc_lp_query.py \
     --fkey-order both --no-time-column --variants
 
 # Every matrix claim, and what the target is worth with no model (§1, §4).
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc_lp/probe_bccc_lp_stats.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc_lp/probe_bccc_lp_stats.py --all
 
 # Build one tier and run row 14 on it, sampling free disk and RSS throughout.
 # Scales: lp_tiny | lp_smoke | lp_small | lp_part | lp_full.
-scripts/kaggle/bccc_lp/run_bccc_lp_tier.sh lp_tiny
+development/benchmarks/kaggle/bccc_lp/run_bccc_lp_tier.sh lp_tiny
 
 # The two deliberate rejections (§2, §3), both before ingest.
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc_lp/run_bccc_lp_local.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc_lp/run_bccc_lp_local.py \
     --scale lp_tiny --anchor-edge DST_IP --no-publish-snapshots
-"$KUMO_SDK_PYTHON" scripts/kaggle/bccc_lp/run_bccc_lp_local.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/bccc_lp/run_bccc_lp_local.py \
     --scale lp_tiny --time-column --no-publish-snapshots
 
 # The noise floor (§7): TOP 20 is byte-identical work.
-TAG=_top20 scripts/kaggle/bccc_lp/run_bccc_lp_tier.sh lp_tiny --top-k 20
+TAG=_top20 development/benchmarks/kaggle/bccc_lp/run_bccc_lp_tier.sh lp_tiny --top-k 20
 ```
 
 Recovery, if a run is interrupted or OOM-killed during ingest (NOAA / NYC — no

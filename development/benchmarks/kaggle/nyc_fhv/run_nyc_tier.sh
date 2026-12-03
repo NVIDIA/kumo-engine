@@ -6,7 +6,7 @@
 # Builds one NYC FHV tier if it is missing, then runs one matrix row on it,
 # unattended, sampling free disk throughout.
 #
-#   scripts/kaggle/nyc_fhv/run_nyc_tier.sh <row> <scale> [extra run args...]
+#   development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh <row> <scale> [extra run args...]
 #
 # `<row>` is 9, 12 or 16, and the two tier families are named apart because the
 # rows do not share one:
@@ -35,7 +35,7 @@ SCALE=${2:?usage: run_nyc_tier.sh <row: 9|12|16> <scale> [extra args...]}
 shift 2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/../../_env.sh"
+source "$SCRIPT_DIR/../../../../packages/clients/kumo-sdk/scripts/_env.sh"
 TAG=${TAG:-}
 BUILD_LOG=/tmp/nyc_build_${SCALE}.log
 RUN_LOG=/tmp/nyc_run_r${ROW}_${SCALE}${TAG}.log
@@ -53,7 +53,7 @@ fi
 
 if ! grep -q '^TOTAL' "$BUILD_LOG" 2>/dev/null; then
     # shellcheck disable=SC2086
-    "$KUMO_SDK_PYTHON" -u scripts/kaggle/nyc_fhv/build_nyc_tables.py \
+    "$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/build_nyc_tables.py" \
         --scale "$SCALE" $BUILD_ARGS > "$BUILD_LOG" 2>&1
     if ! grep -q '^TOTAL' "$BUILD_LOG"; then
         echo "build did not finish cleanly; not starting the run" >&2
@@ -72,7 +72,7 @@ fi
 ) > "$DISK_LOG" 2>&1 &
 SAMPLER=$!
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/nyc_fhv/run_nyc_local.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/run_nyc_local.py" \
     --row "$ROW" --scale "$SCALE" --no-publish-snapshots \
     "$@" > "$RUN_LOG" 2>&1
 STATUS=$?

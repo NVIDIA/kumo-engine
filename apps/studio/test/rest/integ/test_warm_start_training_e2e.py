@@ -30,7 +30,7 @@ from statedb.config.job_tag import TAG_KEY_WARM_START_JOB_ID
 # (/v1/graphs -> /v1/predictive_queries -> /v1/gentraintable_jobs -> training ->
 # warm-start retrain). The server-side gen-train-table / materialize activities
 # resolve the DiskGraph index deterministically from the graph key + version
-# (statedb/config/diskgraph.py:get_diskgraph_index_path_for_job) -- no fall-through to
+# (apps/studio/statedb/config/diskgraph.py:get_diskgraph_index_path_for_job) -- no fall-through to
 # legacy generic materialization. That work runs on the diskgraph pool task
 # queue, so bring up the pool worker for this module (same as
 # test_diskgraph_e2e). The earlier "legacy generic materialization" skip reason

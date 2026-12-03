@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for scripts/release/start_kumo3_release.sh.
+"""Tests for development/tooling/scripts/release/start_kumo3_release.sh.
 
 The script pushes branches, tags, and public GitHub releases, so every test
 here runs against a synthetic git repo with stubbed `gh` and `python3` on
@@ -22,7 +22,7 @@ from test.release_tests.conftest import (
 
 import pytest
 
-SCRIPT_REL = "scripts/release/start_kumo3_release.sh"
+SCRIPT_REL = "development/tooling/scripts/release/start_kumo3_release.sh"
 
 PYTHON_STUB = """#!/bin/bash
 exit 0
@@ -57,7 +57,7 @@ class ReleaseRepo(SandboxRepo):
 def release_repo(tmp_path):
     origin, root = init_sandbox_repo(tmp_path)
 
-    script_dir = root / "scripts" / "release"
+    script_dir = root / "development/tooling/scripts" / "release"
     script_dir.mkdir(parents=True)
     (script_dir / "start_kumo3_release.sh").write_text(
         (REPO_ROOT / SCRIPT_REL).read_text())
@@ -116,9 +116,9 @@ def test_builds_the_kumo3_lineup_and_offers_no_other_target(release_repo):
     proc = release_repo.run("--dry-run", "true", "v3.0")
     out = proc.stdout
 
-    assert ("+ python3 scripts/release/build_kumo_images.py v3.0.0 "
+    assert ("+ python3 development/tooling/scripts/release/build_kumo_images.py v3.0.0 "
             "--app kumo3 --target saas --publish_to_acr") in out
-    assert ("+ python3 scripts/release/build_kumo_images.py v3.0 "
+    assert ("+ python3 development/tooling/scripts/release/build_kumo_images.py v3.0 "
             "--app kumo3 --target saas --publish_to_acr") in out
 
     build_lines = [

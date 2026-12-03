@@ -15,7 +15,7 @@
 # Provisioning bypasses the normal deployment automation (this is OPTION B —
 # REST + controller run locally; only pool worker pods land in the
 # cluster, so we don't need a full eph deployment). See
-# scripts/dev/provision-pool-k8s-namespace.sh.
+# development/tooling/scripts/dev/provision-pool-k8s-namespace.sh.
 #
 # When this script completes successfully, `make devserver-pool-k8s`
 # is ready to run.
@@ -23,7 +23,7 @@
 set -u
 set -o pipefail
 
-KUMO_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+KUMO_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 EKS_CLUSTER='testing-uw4'
 EKS_REGION='us-west-2'
 AWS_ACCOUNT_ID='926922431314'
@@ -163,7 +163,7 @@ check_kubectl_eks() {
 # ── Step 3: Pool worker image version (~/kumo_version.txt) ───────────────
 # daemon_image_uri() reads ~/kumo_version.txt for the tag used when
 # spawning pool worker pods on the cluster. Those pods run the GPU image
-# (pool/images.py resolves both daemon and activity images to
+# (apps/studio/pool/images.py resolves both daemon and activity images to
 # kumo-backend-gpu), while the deployed services run the CPU one, so a
 # usable tag must exist in both repositories.
 _KUMO_BACKEND_REPOS=(kumo/kumo-backend-cpu kumo/kumo-backend-gpu)
@@ -304,7 +304,7 @@ check_tenant() {
     if ! prompt_yn "kubectl-apply the manifests now?"; then
         return 1
     fi
-    if ! bash "$KUMO_REPO_ROOT/scripts/dev/provision-pool-k8s-namespace.sh" \
+    if ! bash "$KUMO_REPO_ROOT/development/tooling/scripts/dev/provision-pool-k8s-namespace.sh" \
         "$tenant"; then
         fail "Provisioning script failed."
         return 1

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-DIRECTORY = Path(__file__).resolve().parents[2] / 'packages/kumo-engine/test'
+DIRECTORY = Path(__file__).resolve().parents[4] / 'packages/clients/kumo-engine/test'
 SPEC = importlib.util.spec_from_file_location(
     'platform_runner', DIRECTORY / 'wheel_mlops_platform.py')
 assert SPEC is not None and SPEC.loader is not None

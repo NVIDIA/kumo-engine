@@ -204,7 +204,7 @@ def ui_panel(web_ui_port: int, rest_api_port: int, docker_label: str,
         ui_volume_arg += f' {quote(ui_node_modules_volume)}'
     return config.Panel(
         title="Web UI",
-        command=("./scripts/run_ui_devserver.sh "
+        command=("./development/tooling/scripts/run_ui_devserver.sh "
                  f"{web_ui_port} {rest_api_port} {docker_label}{ui_catalog_arg}"
                  f'{ui_volume_arg}'),
         ssh_ports=[web_ui_port],
@@ -242,7 +242,7 @@ Register this exact Direct Connect OIDC callback URI (use localhost):
 def agent_panel(agent_port: int) -> config.Panel:
     return config.Panel(
         title="Agent",
-        command=(f"./scripts/run_agent_devserver.sh {agent_port}"),
+        command=(f"./development/tooling/scripts/run_agent_devserver.sh {agent_port}"),
         ssh_ports=[agent_port],
         web_urls=[
             ("Agent", f"http://localhost:{agent_port}/"),
@@ -253,7 +253,7 @@ def agent_panel(agent_port: int) -> config.Panel:
 def sqlite_db_panel() -> config.Panel:
     return config.Panel(
         title="SQLite DB",
-        command="./scripts/sqlite_sql_console.sh",
+        command="./development/tooling/scripts/sqlite_sql_console.sh",
         ssh_ports=[],
         web_urls=[],
     )
@@ -310,7 +310,7 @@ def temporal_deps(deploy_stage: str, is_local: bool) -> List[config.Dependency]:
             config.Dependency(
                 name="Local Temporal Cluster is running", command=(
                     f'DEPLOY_STAGE={deploy_stage} TEMPORAL_SERVER=localhost '
-                    f'{python} ./temporalio_commons/wait_server_ready.py -t 10'
+                    f'{python} ./apps/studio/temporalio_commons/wait_server_ready.py -t 10'
                 ), instructions="""
 Please make sure that you have local Temporal Cluster running by executing:
 
@@ -323,7 +323,7 @@ To tear down the local temporal cluster afterwards, run:
     return [
         config.Dependency(
             name="temporal is initalized",
-            command=f'{python} ./rest/scripts/init_temporal.py {deploy_stage}',
+            command=f'{python} ./apps/studio/rest/scripts/init_temporal.py {deploy_stage}',
             instructions="""
 Please make sure that you have access to temporal cloud. This may involve
 configuring the Temporal endpoint and certificate for your deployment.
@@ -355,7 +355,7 @@ def _eks_context_dep(pool_strategy: Optional[str]) -> config.Dependency:
 
     The pool controller pins its Python kubernetes client to the
     right cluster regardless of what kubectl's current-context is
-    (see pool/service.py — POOL_K8S_CLUSTER), so the controller can't
+    (see apps/studio/pool/service.py — POOL_K8S_CLUSTER), so the controller can't
     drift. But the operator's interactive ``kubectl`` commands DO
     follow current-context, so set it here for terminal convenience.
     Failing this dependency only blocks devserver startup if the
@@ -431,12 +431,12 @@ Please install tmux by running one of the following commands:
             command=(f"{python} -c "
                      "\"import importlib.metadata as m; "
                      "print('Version:', m.version('temporalio'))\""),
-            # temporalio is pinned as a range (>=1.18,<2) in setup.py;
+            # temporalio is pinned as a range (>=1.18,<2) in apps/studio/setup.py;
             # match the major so this gate doesn't rot on every minor bump.
             stdout_search_pattern=r"Version: 1\.",
             instructions="""
 Please make sure temporalio is installed at a supported version (the pin lives
-in setup.py). If not, (re)install it by running:
+in apps/studio/setup.py). If not, (re)install it by running:
 
     python -m pip uninstall -y temporalio ray && make update-packages
 
@@ -486,7 +486,7 @@ Run: gcloud auth application-default login
     deps.append(
         config.Dependency(
             name="diskgraph package is installed from the in-tree source",
-            command=(f"./scripts/diskgraph verify --python {python}"),
+            command=(f"./development/tooling/scripts/diskgraph verify --python {python}"),
             instructions="""
 DiskGraph is not installed from the repository's in-tree source.
 
@@ -882,9 +882,9 @@ def web_devserver(
     if rest_make_target == 'rest-api-autoreload':
         rest_api_launch_command = (
             'exec watchmedo auto-restart --directory=./ --pattern=*.py '
-            f'--recursive -- {python} rest/main.py')
+            f'--recursive -- {python} apps/studio/rest/main.py')
     else:
-        rest_api_launch_command = f'{python} rest/main.py'
+        rest_api_launch_command = f'{python} apps/studio/rest/main.py'
 
     rest_api_flags = (f"REST_API_PORT={rest_api_port} "
                       f"DISABLE_AUTH={disable_auth} "
@@ -989,7 +989,7 @@ random authentication token.
                 f"{_local_worker_metrics_env(ports['data_worker_metrics'])}"
                 f"{kumo_timing_flags}"
                 f"{connector_io_runtime_flags}"
-                f"{python} temporalio_commons/worker_main.py"),
+                f"{python} apps/studio/temporalio_commons/worker_main.py"),
             ssh_ports=[],
             web_urls=[
                 ("Temporal workflows",
@@ -1003,7 +1003,7 @@ random authentication token.
                      "FAST_TRAIN=1 "
                      f"{kumo_timing_flags}"
                      f"{connector_io_runtime_flags}"
-                     f"{python} temporalio_commons/worker_main.py"),
+                     f"{python} apps/studio/temporalio_commons/worker_main.py"),
             ssh_ports=[],
             web_urls=[],
         ),
@@ -1016,7 +1016,7 @@ random authentication token.
                      f"{kumo_timing_flags}"
                      f"{devserver_runtime_flags}"
                      f"{batch_prediction_retention_flags}"
-                     f"{python} rest/public/main.py"),
+                     f"{python} apps/studio/rest/public/main.py"),
             ssh_ports=[public_rest_api_port],
             web_urls=[
                 ("Public Rest API",
@@ -1032,7 +1032,7 @@ random authentication token.
             # Print memory usage every 10 seconds
             config.Panel(
                 title="memusage",
-                command=f"{python} ./tools/print_memory_usage.py",
+                command=f"{python} ./apps/studio/tools/print_memory_usage.py",
                 ssh_ports=[],
             ),
         ])
@@ -1041,7 +1041,7 @@ random authentication token.
                                   f"JAEGER_RESTART=y "
                                   f"GRAFANA_PORT={grafana_port} "
                                   f"REST_API_PORT={rest_api_port} "
-                                  f"bash ./monitoring/monitoring.sh")
+                                  f"bash ./apps/studio/monitoring/monitoring.sh")
             if not instance.is_legacy:
                 monitoring_command = (f"JAEGER_PORT={jaeger_otlp_port} "
                                       f"JAEGER_RESTART=y "
@@ -1051,7 +1051,7 @@ random authentication token.
                                       f"PROMETHEUS_PORT={prometheus_port} "
                                       f"REST_API_PORT={rest_api_port} "
                                       f"{devserver_runtime_flags}"
-                                      f"bash ./monitoring/monitoring.sh")
+                                      f"bash ./apps/studio/monitoring/monitoring.sh")
             panels.append(
                 config.Panel(
                     title="monitoring",

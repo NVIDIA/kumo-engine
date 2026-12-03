@@ -6,7 +6,7 @@ Parser and validator for Kumo's Predictive Query Language (PQL), a SQL-like DSL 
 
 ## Overview
 
-The `kumopql` package transforms PQL query strings into validated, structured representations (`ValidatedPredictiveQuery`) that in-tree service and local consumers (`kumo/pquery` and `kumo-core`) use to configure training and prediction jobs. The pipeline is:
+The `kumopql` package transforms PQL query strings into validated, structured representations (`ValidatedPredictiveQuery`) that in-tree service and local consumers (`apps/studio/kumo/pquery` and `kumo-core`) use to configure training and prediction jobs. The pipeline is:
 
 1. **Lex** the query string into tokens (ANTLR4)
 2. **Parse** tokens into a concrete syntax tree (ANTLR4)
@@ -168,7 +168,7 @@ The type validator (step 3) uses an abstract `NodeTypeInferrer` hierarchy to han
 
 ## AST Node Hierarchy
 
-AST nodes are defined in `kumoapi.pquery.AST` (owned by `packages/kumo-api`):
+AST nodes are defined in `kumoapi.pquery.AST` (owned by `packages/contracts/kumo-api`):
 
 | Node Type          | Purpose                                           |
 | ------------------ | ------------------------------------------------- |

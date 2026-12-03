@@ -33,7 +33,7 @@ const content = await format(JSON.stringify(registry), {
 if (args.includes("--check")) {
     if ((await readFile(output, "utf8")) !== content) {
         throw new Error(
-            "Editor help is stale. Run npm --prefix ui run generate:editor-help."
+            "Editor help is stale. Run npm --prefix apps/studio/ui run generate:editor-help."
         );
     }
     console.log("Editor help matches its authored registry.");

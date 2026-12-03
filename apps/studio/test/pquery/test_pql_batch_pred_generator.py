@@ -19,7 +19,7 @@ from kumo.testing.pquery import get_validated_query
 from kumo.validation.train_table_validation import TrainingTableGenerationError
 
 # The entity-dates node-pred + forecasting bp rows below are MIGRATED onto the
-# DG-indexed entity-dates fixture (`dg_indexed_entity_dates_graph`, test/
+# DG-indexed entity-dates fixture (`dg_indexed_entity_dates_graph`, apps/studio/test/
 # fixtures/dg_indexed_graph.py). The custom-pred-time LINK-pred rows remain
 # parked on the DG RHS/entity END-TIME ingest gap (see below) -- not on the
 # fixture, which now exists.
@@ -40,7 +40,7 @@ _SKIP_REASON_NEEDS_DG_RHS_END_TIME = (
     "fixture, which now exists: `dg_indexed_entity_dates_graph`). These "
     "custom-pred-time LINK-pred rows parametrize over RHS PRODUCTS start/"
     "end-date windows (`with_end_date_products`) to filter `valid_target_ids`, "
-    "but `_build_diskgraph_ingest_config` (test/fixtures/dg_indexed_graph.py) "
+    "but `_build_diskgraph_ingest_config` (apps/studio/test/fixtures/dg_indexed_graph.py) "
     "emits only `time_column` and has no end-time slot -- the end-time column "
     "is dropped from the emitted DG config. Same end-time gap B9c-ii cited for "
     "the mismatched-rhs-dates / coupon static-LP rows. Separately, a LINK-pred "
@@ -197,7 +197,7 @@ def test_empty_df(dg_indexed_temporal_synthetic_node_pred_graph,
     # (USERS/TRANSACTIONS) and asserted the in-process producer raised
     # `TrainingTableGenerationError("Empty batch prediction table")` when the
     # entity filter (`USERS.AGE > 150`) excluded every row. On DG the empty-bp
-    # guard lives in `kumo/data/generic/diskgraph_batch_pred.py`
+    # guard lives in `apps/studio/kumo/data/generic/diskgraph_batch_pred.py`
     # (`_raise_empty_prediction_table`) and raises the same exception type with
     # the message "No rows to predict" -- the genuine DG error string. The
     # temporal synthetic fixture's USERS.AGE maxes at ~39
@@ -223,7 +223,7 @@ def test_basic_temporal_link_pred_pred_table_generation(
     # gen-time HStack cross-product. The live TT-NG bp path resolves the
     # non-array request to the HStack layout and raises NotImplementedError
     # rather than producing it. Mirrors the removed-capability guard pinned by
-    # test/data/generic/test_diskgraph_bp_table_e2e.py::
+    # apps/studio/test/data/generic/test_diskgraph_bp_table_e2e.py::
     # test_linkpred_bp_fk_target_hstack. The array-target sibling below covers
     # the only supported TT-NG LP-BP arm. DROPPED: the returned-hstack-DataFrame
     # assertion (that layout no longer exists) + `na_values` / SNOWFLAKE.
@@ -246,7 +246,7 @@ def test_basic_temporal_link_pred_pred_table_generation_array(
     # seeded at INGEST, so no RHS parquet / HStack cross-product is materialized
     # at gen time (`materialize_bp_dg` therefore returns a single LHS df, not a
     # tuple). Asserts: TARGET absent, one LHS seed per entity {0..4} anchored at
-    # the max ORDERS.TIMESTAMP (2023-01-15). Mirrors test/data/generic/
+    # the max ORDERS.TIMESTAMP (2023-01-15). Mirrors apps/studio/test/data/generic/
     # test_diskgraph_bp_table_e2e.py::test_linkpred_bp_fk_target_arrayout.
     # DROPPED: the RHS-pool `rhs_df['TARGET']` assertion (RHS is an ingest
     # concern on TT-NG, not a gen output) + na_values + SNOWFLAKE.

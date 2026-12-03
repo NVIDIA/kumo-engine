@@ -479,7 +479,7 @@ def test_the_smoke_script_compiles(tmp_path):
             py_compile.compile(str(script), cfile=str(tmp_path / 'out'),
                                doraise=True)
             return
-    pytest.skip('examples/mlops is not in this checkout')
+    pytest.skip('packages/clients/kumo-engine/examples/mlops is not in this checkout')
 
 
 def test_a_service_principal_client_ignores_a_token_lent_to_mlflow(

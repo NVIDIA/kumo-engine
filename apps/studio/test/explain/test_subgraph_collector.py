@@ -16,7 +16,8 @@ were still exercising real code.
 ``datamodule.data -> (feature_store, graph_store)`` exposing
 ``table_names``/``get_pkey_name``/``get_time_col_name``/
 ``get_tensor_mapper`` (the ``feature_store`` side; same contract
-``ColumnAnalysis`` uses in ``test_column_analysis.py``) and
+``ColumnAnalysis`` uses in kumo-core's
+``tests/explain/test_column_analysis_correctness.py``) and
 ``get_foreign_keys`` (the ``graph_store`` side, only consulted for tables
 that declare a foreign key) -- none of that is DiskGraph-specific. This
 exercises the ``csv`` format path directly (per-entity CSV slicing +

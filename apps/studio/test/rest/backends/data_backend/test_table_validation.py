@@ -105,7 +105,7 @@ def test_validate_single_table_col_stats(make_default_table_def_v2):
     response = validator.post_col_stats(table_def.get_connector_id(), table_def,
                                         test_version)
     # INVALID_FRACTION is now vestigial under DiskGraph (see
-    # _VESTIGIAL_FULL_STATS in kumo/graph/column.py), so the
+    # _VESTIGIAL_FULL_STATS in apps/studio/kumo/graph/column.py), so the
     # "Large number invalid entries" warning path is unreachable.
     assert len(response.warnings) == 1
     assert any(e.title == 'Incomplete table statistics'
@@ -1460,7 +1460,7 @@ def test_graph_source_sizes_reject_an_unusable_source_size(
         make_default_table_def_v2, data_backend_ctx: DataBackendContext):
     """A zero SOURCE_SIZE fails, unless the table has its own error to report.
 
-    ``pool/service.py`` returns early on ``estimate_bytes <= 0``, so a total
+    ``apps/studio/pool/service.py`` returns early on ``estimate_bytes <= 0``, so a total
     of 0 would skip disk admission for the whole graph in silence. A direct
     Databricks estimate can produce this value before ingest.
     """

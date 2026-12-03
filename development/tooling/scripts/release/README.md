@@ -8,7 +8,7 @@ running a live release. These commands are not prerequisites for local
 development or documentation validation.
 
 For PR preparation and change-map requirements, read the
-[review guide](../../docs/development/review.md).
+[review guide](../../../../docs/development/review.md).
 
 How to perform a hotfix
 ------------------------
@@ -29,8 +29,8 @@ Process:
 2.  **Backport to release branches**.
     - For **each** affected release branch (for example, `v3.0`), create a backport PR via the backport script
     ```bash
-    # Example: ./scripts/release/backport_pr.sh <MASTER_PR_ID> <RELEASE_BRANCH>
-    ./scripts/release/backport_pr.sh 1234 v3.0
+    # Example: ./development/tooling/scripts/release/backport_pr.sh <MASTER_PR_ID> <RELEASE_BRANCH>
+    ./development/tooling/scripts/release/backport_pr.sh 1234 v3.0
     ```
 
 Release Process
@@ -54,7 +54,7 @@ source .venv/bin/activate
 1. Preview the release without creating or publishing release refs:
 
    ```bash
-   ./scripts/release/start_kumo3_release.sh --dry-run false v3.0
+   ./development/tooling/scripts/release/start_kumo3_release.sh --dry-run false v3.0
    ```
 
    `--dry-run` prints the commands that would create or publish a release.
@@ -65,7 +65,7 @@ source .venv/bin/activate
 2. Cut it for real:
 
    ```bash
-   ./scripts/release/start_kumo3_release.sh false v3.0
+   ./development/tooling/scripts/release/start_kumo3_release.sh false v3.0
    ```
 
    This creates branch `v3.0`, tags `v3.0.0`, publishes a GitHub release with
@@ -78,8 +78,8 @@ source .venv/bin/activate
    holds it. The script preflights this before pushing anything.
 
    ```bash
-   .venv/bin/python scripts/release/build_kumo_images.py v3.0.0 --app kumo3 --target saas
-   .venv/bin/python scripts/release/build_kumo_images.py v3.0   --app kumo3 --target saas
+   .venv/bin/python development/tooling/scripts/release/build_kumo_images.py v3.0.0 --app kumo3 --target saas
+   .venv/bin/python development/tooling/scripts/release/build_kumo_images.py v3.0   --app kumo3 --target saas
    ```
 
    The commands printed by the release scripts additionally pass
@@ -103,9 +103,9 @@ mise exec -- make install-venv
 source .venv/bin/activate
 # Preview it. Preflight checks, ref fetching, and GitHub reads still run.
 # Nothing is tagged, pushed, or published.
-./scripts/release/make_kumo3_hotfix_release.sh --dry-run false
+./development/tooling/scripts/release/make_kumo3_hotfix_release.sh --dry-run false
 # Cut it: tags v3.0.1, publishes the release, prints the image-build commands.
-./scripts/release/make_kumo3_hotfix_release.sh false
+./development/tooling/scripts/release/make_kumo3_hotfix_release.sh false
 ```
 
 It infers the next patch tag from the highest one on the branch. Pass `<TAG>`
@@ -117,15 +117,15 @@ the floating `v3.0` tag.
 
 SDK release branches use `kumo-sdk-vX.Y`; tags use `kumo-sdk-vX.Y.Z` with
 optional `bN` or `rcN` suffixes. See the
-[release preparation workflow](../../.github/workflows/kumo-sdk-release.yml)
-and [tag workflow](../../.github/workflows/kumo-sdk-release-on-tag.yml).
+[release preparation workflow](../../../../.github/workflows/kumo-sdk-release.yml)
+and [tag workflow](../../../../.github/workflows/kumo-sdk-release-on-tag.yml).
 
-The SDK version is the root [`VERSION`](../../VERSION) file, shared with
+The SDK version is the root [`VERSION`](../../../../VERSION) file, shared with
 kumo-engine, the platform and the charts: the release workflow changes it through
-`packages/kumo-sdk/scripts/set_version.py`, which also runs
-`scripts/stamp_version.py` and stages every stamped file (`git add -u`).
+`packages/clients/kumo-sdk/scripts/set_version.py`, which also runs
+`development/tooling/scripts/stamp_version.py` and stages every stamped file (`git add -u`).
 
-The [upload workflow](../../.github/workflows/kumo-sdk-upload-wheels.yml)
+The [upload workflow](../../../../.github/workflows/kumo-sdk-upload-wheels.yml)
 requires `KUMO_SDK_PUBLICATION_ENABLED=true` and the `kumo-sdk-release`
 environment, including tokens for the selected PyPI destinations. Before
 production publication, validate a TestPyPI-only upload with

@@ -11,7 +11,7 @@ configure_pytest_ci_output() {
 }
 
 start_ci_memory_monitor() {
-  ./tools/print_memory_usage.py \
+  ./apps/studio/tools/print_memory_usage.py \
     --interval "${KUMO_CI_MEMORY_LOG_INTERVAL_SECONDS:-60}" \
     --min-used-pct "${KUMO_CI_MEMORY_LOG_MIN_USED_PCT:-0.85}" \
     --always-first &

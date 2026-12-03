@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Usage:
-# python tools/ecr_cleanup.py --repo <repository-name> --delete
+# python development/tooling/ecr_cleanup.py --repo <repository-name> --delete
 # where repository-name is the name of the ECR repository to cleanup.
 # Use the --delete flag to actually delete the images.
 #
 # Example:
-# python tools/ecr_cleanup.py --repo kumo/kumo-rest --delete
+# python development/tooling/ecr_cleanup.py --repo kumo/kumo-rest --delete
 #
 # This will delete all images in the kumo/kumo-rest repository that are older than 30 days.
 #

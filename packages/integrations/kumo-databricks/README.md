@@ -84,7 +84,7 @@ trainer.predict(prediction_table, snapshot=snapshot, output_config=PredictionOut
     databricks, output_paths={"predictions": f"{root}/scores/"}))
 ```
 
-For an MLOps artifact root on a volume, see `packages/kumo-engine/docs/mlops.md`.
+For an MLOps artifact root on a volume, see `packages/clients/kumo-engine/docs/mlops.md`.
 
 A file written with a known size (bundle files, exported Parquet parts) is one
 object up to 4 GiB, readable directly by Spark and other tools. A larger one
@@ -150,16 +150,16 @@ live checks verified these endpoints on one workspace.
 From the repository root, run the public tests without cloud credentials:
 
 ```sh
-python3 scripts/test_public.py --group databricks
+python3 development/tooling/scripts/test_public.py --group databricks
 ```
 
-See the [public test guide](../../docs/development/public-tests.md) for Docker
+See the [public test guide](../../../docs/development/public-tests.md) for Docker
 prerequisites, Python-only setup, and results. The
-[test matrix](../../docs/connector-test-matrix.md#reader-groups) lists coverage
+[test matrix](../../../docs/connector-test-matrix.md#reader-groups) lists coverage
 and limits. These tests use generated data and fake clients, without a warehouse
 or staging volume.
 
-Run the complete non-live tier from `packages/kumo-databricks` in a prepared
+Run the complete non-live tier from `packages/integrations/kumo-databricks` in a prepared
 API/core environment with this package's runtime and `[test]` dependencies installed.
 Use the versions in [`pyproject.toml`](pyproject.toml), plus pandas and Arrow:
 
@@ -193,4 +193,4 @@ python -m pytest tests/live/test_live_conformance.py -q -rs
 
 This command also needs the matching `sources.conformance` test helper.
 Prepare the warehouse, Delta history, staging resources, and permissions listed
-in the [cloud test inventory](../../docs/credentialed-test-inventory.md#inputs-to-separate-from-assertions).
+in the [cloud test inventory](../../../docs/credentialed-test-inventory.md#inputs-to-separate-from-assertions).

@@ -357,7 +357,7 @@ Baked constant; kept in one place so config paths and volume mounts never drift.
 {{/*
 DEPLOY_ENV_CONFIG_JSON — the structured deploy config consumed by ALL kumo pods via
 service_framework deploy_env(). Emitted into the single kumo-config ConfigMap in the
-release namespace; shape mirrors RawDeployConfig (kumo: service_framework/_raw_deploy_config.py).
+release namespace; shape mirrors RawDeployConfig (kumo: apps/studio/service_framework/_raw_deploy_config.py).
 
 The DiskGraph-mode constants are BAKED here (the app's own defaults are wrong for this
 mode — K8s ml-compute, AWS_SM secrets, CloudWatch logging). The remaining sections are
@@ -575,7 +575,7 @@ when auth.enabled and the corresponding Secret is provided.
 
 INVARIANT (load-bearing): each env var NAME here MUST equal the ref's secret_key set in
 deployEnvConfigJson (KUMO_OIDC_CLIENT_SECRET / KUMO_DC_TEMP_PASSWORD). get_secrets wraps a raw
-env value as {name: value} (kumo io_utils/secrets.py) and the app looks up [secret_key], so
+env value as {name: value} (kumo apps/studio/io_utils/secrets.py) and the app looks up [secret_key], so
 name != secret_key would resolve to nil and fail at runtime. Keep the two in sync.
 (secret_key/secretKey under auth.* values is a DIFFERENT thing — the key in the operator's own
 k8s Secret, used only in the secretKeyRef below to source the raw value.)
@@ -606,10 +606,10 @@ The `| default dict` guards keep this nil-safe if an operator explicitly nulls a
 Secret key env (controlplane kumo-rest AND kumo-api). The app derives THREE things
 from one deployment secret (all default to secret `kumo-secret-key`, field
 `credentials_encryption_key`). Production startup fails if it is absent:
-  - API-key pepper (rest/driver/api_key_driver.py) — hashing/validating API keys; an explicit
+  - API-key pepper (apps/studio/rest/driver/api_key_driver.py) — hashing/validating API keys; an explicit
     value remains authoritative in every stage so existing hashes survive upgrades.
-  - password-reset token pepper (rest/driver/direct_connect_auth_storage.py) — password auth method.
-  - Fernet CredentialsEncryptor key (rest/config/encryption.py) — used under a non-preprod stage
+  - password-reset token pepper (apps/studio/rest/driver/direct_connect_auth_storage.py) — password auth method.
+  - Fernet CredentialsEncryptor key (apps/studio/rest/config/encryption.py) — used under a non-preprod stage
     for the OIDC login-state cookie, stored client secret, and stored connector credentials.
 We deliver ONE operator-provided value to all of them via env overrides the app checks before the
 secret file (get_secrets reads an env var of the matching name first), so no volume/field-matching

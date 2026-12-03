@@ -14,7 +14,7 @@ minutes of S3 round-trips per test module.
 Additive: does NOT touch ``setup_teardown_test_module`` (still required
 for module-scope backup/restore isolation) or ``CUSTOM_ARTIFACT_ROOT``
 (some integ tests need the S3 artifact root for GloVe resolution — see
-``test/conftest.py:88-93``). Session-scoped + autouse so it runs before
+``apps/studio/test/conftest.py:88-93``). Session-scoped + autouse so it runs before
 the module-scope fixture during pytest setup ordering.
 """
 from typing import Generator

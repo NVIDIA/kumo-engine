@@ -5,9 +5,9 @@
 import re
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parents[3]
-SCRIPT = REPO_ROOT / 'packages/kumo-engine/scripts/build_wheel.sh'
-ENGINE_PYPROJECT = REPO_ROOT / 'packages/kumo-engine/pyproject.toml'
+REPO_ROOT = Path(__file__).parents[4]
+SCRIPT = REPO_ROOT / 'packages/clients/kumo-engine/scripts/build_wheel.sh'
+ENGINE_PYPROJECT = REPO_ROOT / 'packages/clients/kumo-engine/pyproject.toml'
 
 
 def _script() -> str:

@@ -13,8 +13,9 @@ itself only needs: a real forward pass run inside
 save its input for `.backward()`), the resulting ``step_output`` dict
 (model logits), and ``batch.tf_dict``/``batch[table].batch`` -- none of
 that is specific to how the batch was produced. This builds the batch
-the same way as ``test_column_analysis.py`` (real ``TensorFrame`` via
-``kumo_core``'s own ``TensorMapper`` + ``get_tf``) and drives a real
+the same way as kumo-core's
+``tests/explain/test_column_analysis_correctness.py`` (real ``TensorFrame``
+via ``kumo_core``'s own ``TensorMapper`` + ``get_tf``) and drives a real
 ``NodeGNNLightningModule`` forward pass directly (bypassing ``Trainer
 .init()``'s DiskGraph/legacy-datamodule split, which nothing here needs).
 """

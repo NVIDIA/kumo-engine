@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).parents[3]
+REPO_ROOT = Path(__file__).parents[4]
 WORKFLOW = REPO_ROOT / '.github/workflows/kumo-sdk-release.yml'
 RELEASE_BRANCH_ASSIGNMENT = ('release_branch="kumo-sdk-v${version_final%.*}"')
 BASH = shutil.which('bash')

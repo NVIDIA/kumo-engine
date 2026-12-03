@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-DIRECTORY = Path(__file__).resolve().parents[2] / 'packages/kumo-engine/test'
+DIRECTORY = Path(__file__).resolve().parents[4] / 'packages/clients/kumo-engine/test'
 ATTEMPT = 'a' * 12
 NOW = 1000000
 

@@ -1,6 +1,6 @@
 # `kaggle_iot23_flow_malicious_10gb` on the SDK's local backend
 
-Row 2 of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md), run
+Row 2 of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md), run
 end to end in-process, the same way [row 1](../ethereum/FINDINGS.md) was.
 
 **Result: the pipeline works.** Three tiers complete end to end. But the headline number should not be quoted without §3: a model that
@@ -198,17 +198,18 @@ mind.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # One-time: external stage over the S3 fixture, then the raw fact table.
-"$KUMO_SDK_PYTHON" scripts/kaggle/iot23/probe_iot23_fixture.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/iot23/probe_iot23_fixture.py
 
 # Build one tier and run it, sampling free disk throughout.
 # Scales: smoke | small | part | half | full (parts per 10,000 of flow_id).
-scripts/kaggle/iot23/run_iot23_tier.sh small 100
+development/benchmarks/kaggle/iot23/run_iot23_tier.sh small 100
 
 # What the score actually measures.
-"$KUMO_SDK_PYTHON" scripts/kaggle/iot23/probe_iot23_leakage.py --scale small
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/iot23/probe_iot23_leakage.py --scale small
 ```
 
 Snowflake objects (account `TLB22710`): stage

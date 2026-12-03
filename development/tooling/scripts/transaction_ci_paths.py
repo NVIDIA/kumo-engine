@@ -13,14 +13,14 @@ from pathlib import Path
 POLICY_PATHS = frozenset({
     ".github/workflows/transaction-blueprint.yml",
     ".github/workflows/linting.yml",
-    "scripts/transaction_ci_paths.py",
-    "scripts/check_license_headers.py",
-    "scripts/license_header_policy.json",
-    "scripts/check_python_license_metadata.py",
-    "setup.cfg",
-    "test/scripts/test_transaction_ci_paths.py",
-    "test/scripts/test_check_license_headers.py",
-    "test/scripts/test_python_license_metadata.py",
+    "development/tooling/scripts/transaction_ci_paths.py",
+    "development/tooling/scripts/check_license_headers.py",
+    "development/tooling/scripts/license_header_policy.json",
+    "development/tooling/scripts/check_python_license_metadata.py",
+    "development/config/setup.cfg",
+    "development/tooling/scripts/tests/test_transaction_ci_paths.py",
+    "development/tooling/scripts/tests/test_check_license_headers.py",
+    "development/tooling/scripts/tests/test_python_license_metadata.py",
 })
 
 

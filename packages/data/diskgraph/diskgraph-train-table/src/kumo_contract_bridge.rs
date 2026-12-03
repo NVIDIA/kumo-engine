@@ -7,7 +7,7 @@
 //! Transitional `train_table_col_stats.json` sidecar; end-state is kumo reading
 //! col stats from the permanent `summary['stats']` payload (KumoContractStats).
 //! Current readers: kumo/engine/diskgraph_native_tt_artifacts.py
-//! (parse_train_table_col_stats_artifact) and kumo/task/task.py
+//! (parse_train_table_col_stats_artifact) and apps/studio/kumo/task/task.py
 //! (seed_train_table_col_stats_from_manifest). When they migrate: rm this file,
 //! drop the `write_all` call in ttgen_executor.rs, and remove the
 //! `train_table_col_stats` field from ArtifactRefs in manifest.rs.

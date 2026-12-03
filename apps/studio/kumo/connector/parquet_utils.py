@@ -119,7 +119,7 @@ def clean_parquet_table(
                 # TODO `pa.Decimal128` to `pa.string()` cast not yet
                 # supported.
                 # NOTE when precision >= 18, the behavior is different in
-                # kumo/data/utils.py, as the behavior here is legacy.
+                # apps/studio/kumo/data/utils.py, as the behavior here is legacy.
                 expected_type = pa.int64()  # Potentially unsafe cast!
             else:
                 expected_type = pa.float64()

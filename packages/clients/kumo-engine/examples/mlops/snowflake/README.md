@@ -6,7 +6,7 @@ generates is undocumented) and has not been run end to end; see
 [Unverified](#unverified). They may change without notice.
 
 `register_jobs.py` registers two ML Job definitions whose payload is this
-`examples/mlops` directory, and one Task per definition that runs it.
+`packages/clients/kumo-engine/examples/mlops` directory, and one Task per definition that runs it.
 
 - **`KUMO_TRAIN`** (`KUMO_TRAIN_TASK`, Sundays 02:00 UTC) runs `fit_job.py`
   on `USERS`, `ITEMS` and `ORDERS` in `<database>.<schema>`, publishes a new
@@ -22,7 +22,7 @@ generates is undocumented) and has not been run end to end; see
 
 To review a model before scoring, drop the alias from the registry location
 in `jobs.mlops` and move `champion` yourself
-([Promote a model](../../../packages/kumo-engine/docs/mlops.md#promote-a-model)).
+([Promote a model](../../../docs/mlops.md#promote-a-model)).
 If moving the alias fails, the fit still publishes and scoring keeps the
 previous `champion`. Each Task runs its job synchronously
 (`to_sql(job_args=..., use_async=False)`); `USER_TASK_TIMEOUT_MS` is 24 h for
@@ -31,7 +31,7 @@ train and 6 h for score.
 ## Before running
 
 1. Put the kumo-engine wheel in the payload: copy it into
-   `examples/mlops/wheels/` and pass
+   `packages/clients/kumo-engine/examples/mlops/wheels/` and pass
    `--requirement './wheels/<kumo_engine wheel>[snowflake]'`. The ML Jobs
    launcher runs `pip install -r requirements.txt` inside the payload
    directory, so a path relative to it works; pip cannot read an `@stage`
@@ -46,7 +46,7 @@ train and 6 h for score.
    works if the external access integration reaches it.
 3. Run:
    ```bash
-   python examples/mlops/snowflake/register_jobs.py --connection <connection> \
+   python packages/clients/kumo-engine/examples/mlops/snowflake/register_jobs.py --connection <connection> \
      --compute-pool <compute_pool> --stage <stage> --database <database> \
      --schema <schema> --warehouse <warehouse> \
      --artifact-root @<db>.<schema>.<root stage>/kumo \

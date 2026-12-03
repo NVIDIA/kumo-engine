@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for rest/utils/driver_common.py."""
+"""Tests for apps/studio/rest/utils/driver_common.py."""
 import asyncio
 import hashlib
 import os

@@ -23,7 +23,7 @@ runs:
   steps:
     - name: Install package and verify import
       shell: bash
-      working-directory: packages/kumo-api
+      working-directory: packages/contracts/kumo-api
       run: |
         if [ "${{ inputs.skip-install }}" != "true" ]; then
           if [ -n "${{ inputs.install-extras }}" ]; then

@@ -20,12 +20,12 @@ For example:
 There are two ways to configure and run workers:
 1. Create a ymal file of GlobalWorkerOptions, and pass the ymal file path via
 "SETTINGS_YAML" env variable, e.g.:
-    SETTINGS_YAML=/path/to/file.ymal python temporalio_commons/worker_main.py
+    SETTINGS_YAML=/path/to/file.ymal python apps/studio/temporalio_commons/worker_main.py
 
 2. pre-define worker's custom options in the GLOBAL_WORKER_OPTIONS from
 worker_registry.py, then, pass comma-separated worker names through "WORKERS"
 env variables to run the worker(s), e.g.:
-    WORKERS=<worker-1,worker-2,...> python temporalio_commons/worker_main.py
+    WORKERS=<worker-1,worker-2,...> python apps/studio/temporalio_commons/worker_main.py
 
 If neither "SETTINGS_YAML" or "WORKERS" is specified, by default all workers
 will be running with default or pre-defined options.

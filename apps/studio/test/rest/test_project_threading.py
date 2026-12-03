@@ -4,7 +4,7 @@
 """Tests for project_id threading through StateServices.
 
 Run with:
-    pytest test/rest/test_project_threading.py -v
+    pytest apps/studio/test/rest/test_project_threading.py -v
 """
 from __future__ import annotations
 

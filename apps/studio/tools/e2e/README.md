@@ -228,8 +228,8 @@ env UV_CACHE_DIR=/tmp/uv-cache \
 docker run --rm --network container:<nginx-container> \
   -v /tmp/kumo-e2e-sdk-deps:/sdk-deps:ro \
   -v "$PWD":/workspace \
-  -v "$PWD/packages/kumo-sdk":/kumo-sdk \
-  -v "$PWD/packages/kumo-api":/kumo-api \
+  -v "$PWD/packages/clients/kumo-sdk":/kumo-sdk \
+  -v "$PWD/packages/contracts/kumo-api":/kumo-api \
   -w /workspace \
   -e PYTHONPATH=/sdk-deps:/workspace:/kumo-sdk:/kumo-api:/opt/app \
   -e KUMO_E2E_STORAGE_ROOT="${KUMO_E2E_STORAGE_ROOT}" \

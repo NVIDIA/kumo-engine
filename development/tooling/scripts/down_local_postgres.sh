@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 
 CONTAINER="${KUMO_LOCAL_POSTGRES_CONTAINER:-kumo-local-postgres}"
 DATA_DIR="${KUMO_LOCAL_POSTGRES_DATA_DIR:-}"

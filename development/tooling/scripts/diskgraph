@@ -6,20 +6,20 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-DISKGRAPH_SOURCE="${REPO_ROOT}/packages/diskgraph"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+DISKGRAPH_SOURCE="${REPO_ROOT}/packages/data/diskgraph"
 
 usage() {
     cat <<'EOF'
 Usage:
-  scripts/diskgraph stage-source --out <dir>
-  scripts/diskgraph install [--python <python>] [-f] [--wheel <wheel-or-dir>]
-  scripts/diskgraph verify [--python <python>] [--require-pin]
-  scripts/diskgraph hash-source
-  scripts/diskgraph wheel-env
-  scripts/diskgraph wheel-key
+  development/tooling/scripts/diskgraph stage-source --out <dir>
+  development/tooling/scripts/diskgraph install [--python <python>] [-f] [--wheel <wheel-or-dir>]
+  development/tooling/scripts/diskgraph verify [--python <python>] [--require-pin]
+  development/tooling/scripts/diskgraph hash-source
+  development/tooling/scripts/diskgraph wheel-env
+  development/tooling/scripts/diskgraph wheel-key
 
-The source is packages/diskgraph in this Kumo checkout.
+The source is packages/data/diskgraph in this Kumo checkout.
 EOF
 }
 
@@ -186,7 +186,7 @@ cmd_wheel_env() {
 cmd_wheel_key() {
     require_source
     local tree settings toolchain
-    tree="$(git -C "$REPO_ROOT" rev-parse HEAD:packages/diskgraph)"
+    tree="$(git -C "$REPO_ROOT" rev-parse HEAD:packages/data/diskgraph)"
     toolchain="$(wheel_rust_toolchain)"
     settings="$(cmd_wheel_env | sha256sum | cut -c1-12)"
     echo "diskgraph-wheel-v2-${RUNNER_OS:-$(uname -s)}-${RUNNER_ARCH:-$(uname -m)}-${tree}-rust${toolchain}-${settings}"

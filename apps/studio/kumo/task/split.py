@@ -60,7 +60,7 @@ class Split(ConfigMixin, ABC):
         `ConfigMixin.from_config` resolves `_target_` to the concrete class
         inside its own frame, so an override on that class is never reached
         for the ``Split.from_config(cfg)`` call every caller makes
-        (`kumo/task/task.py`, `rest/.../activities/split.py`). This is the
+        (`apps/studio/kumo/task/task.py`, `apps/studio/rest/.../activities/split.py`). This is the
         one entry point that is.
         """
         return super().from_config(_normalize_legacy_split(cfg), *args,

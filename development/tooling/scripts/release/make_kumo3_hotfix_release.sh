@@ -15,14 +15,14 @@
 # Usage examples:
 #
 #    # Show exactly what would happen, changing nothing:
-#    ./scripts/release/make_kumo3_hotfix_release.sh --dry-run false
+#    ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh --dry-run false
 #
 #    # Cut the next patch on the current release branch, interactively:
-#    ./scripts/release/make_kumo3_hotfix_release.sh false
+#    ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh false
 #
 #    # Non-interactive, builds images automatically. This is how
 #    # check_updated_release_branches.sh invokes it.
-#    ./scripts/release/make_kumo3_hotfix_release.sh true
+#    ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh true
 #
 # Kumo 2 hotfixes are no longer created from this repository. Emergency
 # v2.21 maintenance runs in kumo-ai/kumo-v2-maintenance.
@@ -37,7 +37,7 @@ fi
 
 if [[ $# -lt 1 || $# -gt 3 ]]; then
   echo
-  echo "Usage: ./scripts/release/make_kumo3_hotfix_release.sh [--dry-run] <CI> [TAG] [PREV_TAG]"
+  echo "Usage: ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh [--dry-run] <CI> [TAG] [PREV_TAG]"
   echo
   echo "  --dry-run (optional): print every mutating command without running it"
   echo "  CI: 'true' to run non-interactively and build images automatically"
@@ -149,9 +149,9 @@ if [ -z "$PREV_TAG" ]; then
     echo "Could not find a patch tag on '${BRANCH}' to base this hotfix on." >&2
     echo "Expected a tag such as '${BRANCH}.0'. If the release branch was cut" >&2
     echo "but never tagged, finish that first:" >&2
-    echo "  ./scripts/release/start_kumo3_release.sh ${CI} ${BRANCH}" >&2
+    echo "  ./development/tooling/scripts/release/start_kumo3_release.sh ${CI} ${BRANCH}" >&2
     echo "Otherwise pass the tags explicitly:" >&2
-    echo "  ./scripts/release/make_kumo3_hotfix_release.sh ${CI} <TAG> <PREV_TAG>" >&2
+    echo "  ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh ${CI} <TAG> <PREV_TAG>" >&2
     exit 1
   fi
 fi
@@ -166,7 +166,7 @@ FLOATING_TAG=$BRANCH
 
 # kumo3 builds exactly three images: kumo-ui, kumo-backend-cpu,
 # kumo-backend-gpu. `--app kumo3` supports no target other than saas.
-BUILD_CMD=(python3 scripts/release/build_kumo_images.py)
+BUILD_CMD=(python3 development/tooling/scripts/release/build_kumo_images.py)
 BUILD_ARGS=(--app kumo3 --target saas --publish_to_acr)
 
 # The same pair of builds is printed as copy-pasteable instructions and run
@@ -241,7 +241,7 @@ CHANGES=$(git log "${PREV_TAG}".."${CHANGES_REF}" --oneline)
 if [[ -z "$CHANGES" && "$RESUME" == "false" ]]; then
   echo "No commits on '${BRANCH}' since '${PREV_TAG}', so '${TAG}' would be an" >&2
   echo "empty release. Merge the backport first:" >&2
-  echo "  ./scripts/release/backport_pr.sh <PULL_REQUEST> ${BRANCH}" >&2
+  echo "  ./development/tooling/scripts/release/backport_pr.sh <PULL_REQUEST> ${BRANCH}" >&2
   exit 1
 fi
 
@@ -263,7 +263,7 @@ if [[ "$CI" == "false" && "$DRY_RUN" == "false" ]]; then
   fi
   echo "If this is not correct, please specify <TAG> and <PREV_TAG> explicitly:"
   echo
-  echo "  ./scripts/release/make_kumo3_hotfix_release.sh ${CI} <TAG> <PREV_TAG>"
+  echo "  ./development/tooling/scripts/release/make_kumo3_hotfix_release.sh ${CI} <TAG> <PREV_TAG>"
   echo
   read -p "Do you wish to continue? [Y/N] " -n 1 -r
   echo

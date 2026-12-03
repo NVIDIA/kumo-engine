@@ -12,8 +12,8 @@ from zipfile import ZipFile
 
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] /
-          'packages/kumo-engine/scripts/verify_platform_wheel.py')
+SCRIPT = (Path(__file__).resolve().parents[4] /
+          'packages/clients/kumo-engine/scripts/verify_platform_wheel.py')
 VERIFY = runpy.run_path(str(SCRIPT))['verify_wheel']
 
 

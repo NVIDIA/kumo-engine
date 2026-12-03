@@ -17,4 +17,4 @@ Installing this distribution registers its source, sink and identity plugins.
 
 From the monorepo root, run the unit tests with no credentials:
 
-    pytest packages/kumo-s3/tests -q
+    pytest packages/integrations/kumo-s3/tests -q

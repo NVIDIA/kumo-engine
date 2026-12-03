@@ -20,8 +20,8 @@ boundary and optional reference examples.
 3. Review the rendered manifests locally:
 
    ```bash
-   helm lint helm/kumo-helm -f /path/to/values.yaml
-   helm template kumo helm/kumo-helm --namespace YOUR_NAMESPACE -f /path/to/values.yaml
+   helm lint apps/studio/helm/kumo-helm -f /path/to/values.yaml
+   helm template kumo apps/studio/helm/kumo-helm --namespace YOUR_NAMESPACE -f /path/to/values.yaml
    ```
 
    Run from the repository root. Rendered manifests can contain sensitive

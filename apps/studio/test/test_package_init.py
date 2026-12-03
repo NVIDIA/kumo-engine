@@ -22,7 +22,7 @@ from pathlib import Path
 
 import setuptools
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # Directory names whose entire subtree is skipped from the walk.
 _SKIP_DIR_NAMES = {
@@ -47,13 +47,13 @@ ALLOWED_MISSING_INIT: frozenset[str] = frozenset({
     '.agents/hooks',
     '.agents/scripts',
     '.claude/hooks',
-    'benchmark',
-    'benchmark/explain',
-    'docker',
-    'examples',
-    'examples/sdk-local',
-    'scripts/docs',
-    'test/scripts/docs',
+    'development/benchmarks',
+    'development/benchmarks/explain',
+    'apps/studio/docker',
+    'packages/clients/kumo-engine/examples',
+    'packages/clients/kumo-engine/examples/sdk-local',
+    'development/tooling/scripts/docs',
+    'development/tooling/scripts/tests/docs',
 })
 
 
@@ -83,7 +83,7 @@ def test_every_python_dir_has_init() -> None:
         'This breaks `setuptools.find_packages()` and Docker image builds. '
         'Add an __init__.py (preferred) or, if the directory is intentionally '
         'not a Python package, add it to ALLOWED_MISSING_INIT in '
-        'test/test_package_init.py.\nMissing:\n  - ' +
+        'apps/studio/test/test_package_init.py.\nMissing:\n  - ' +
         '\n  - '.join(sorted(missing)))
 
 
@@ -101,7 +101,7 @@ def test_allowed_missing_init_is_still_valid() -> None:
 
     assert not stale, (
         'ALLOWED_MISSING_INIT contains entries that are no longer valid. '
-        'Remove them from test/test_package_init.py:\n  - ' +
+        'Remove them from apps/studio/test/test_package_init.py:\n  - ' +
         '\n  - '.join(sorted(stale)))
 
 
@@ -110,7 +110,7 @@ def test_shipped_memory_tools_declare_psutil(monkeypatch) -> None:
     monkeypatch.setattr(setuptools, 'setup',
                         lambda **kwargs: captured.update(kwargs))
 
-    runpy.run_path(str(REPO_ROOT / 'setup.py'), run_name='kumo_setup_metadata')
+    runpy.run_path(str(REPO_ROOT / 'apps/studio/setup.py'), run_name='kumo_setup_metadata')
 
     assert 'tools.memory' in captured['packages']
     assert 'psutil==7.2.2' in captured['install_requires']

@@ -14,7 +14,7 @@ set -euo pipefail
 
 OUT="$(mkdir -p "${1:?usage: build_wheel.sh OUT_DIR}" && cd "$1" && pwd)"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$HERE/../.." && pwd)"
+REPO="$(cd "$HERE/../../.." && pwd)"
 ZIP_URL=https://downloads.cs.stanford.edu/nlp/data/glove.6B.zip
 ZIP_SHA256=617afb2fe6cbd085c235baf7a465b96f4112bd7f7ccb2b2cbd649fed9cbcf2fb
 # Byte-identical to the glove_6B_50d_emb.npy Kumo has always shipped.
@@ -44,13 +44,13 @@ if [ -z "${PYTHON:-}" ]; then
   fi
 fi
 
-"$PYTHON" "$REPO/scripts/gen_third_party.py" \
+"$PYTHON" "$REPO/development/tooling/scripts/gen_third_party.py" \
   --artifact glove-6b-50d-bundled-data --check "$HERE/THIRD-PARTY.txt"
 
 cp -r "$HERE" "$work/pkg"
 data="$work/pkg/src/kumo_glove_6b_50d/data"
 mkdir -p "$data"
-PYTHONPATH="$REPO/packages/kumo-core/src" "$PYTHON" - "$zip" "$work/cache" "$data" "$VOCAB_SHA256" <<'PY'
+PYTHONPATH="$REPO/packages/runtime/kumo-core/src" "$PYTHON" - "$zip" "$work/cache" "$data" "$VOCAB_SHA256" <<'PY'
 import hashlib
 import shutil
 import sys
@@ -70,6 +70,6 @@ PY
 (cd "$data" && echo "$VECTORS_SHA256  glove_6B_50d_emb.npy" | sha256sum --check --strict -)
 
 "$PYTHON" -m pip wheel --no-deps --no-build-isolation -q -w "$work/dist" "$work/pkg"
-"$PYTHON" "$REPO/scripts/check_python_license_metadata.py" --wheel-dir "$work/dist"
+"$PYTHON" "$REPO/development/tooling/scripts/check_python_license_metadata.py" --wheel-dir "$work/dist"
 (cd "$work/dist" && for wheel in kumo_glove_6b_50d-*.whl; do sha256sum "$wheel" > "$wheel.sha256"; done)
 cp "$work/dist/"* "$OUT/"

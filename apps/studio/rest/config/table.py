@@ -185,7 +185,7 @@ class ColumnStats:
                 break
 
         # NOTE: these getters tolerate a MISSING key, not just a None value.
-        # Vestigial stats (``_VESTIGIAL_FULL_STATS`` in kumo/graph/column.py:
+        # Vestigial stats (``_VESTIGIAL_FULL_STATS`` in apps/studio/kumo/graph/column.py:
         # INVALID_FRACTION, DROPPED_ROWS) are intentionally dropped from the
         # requested ``full_stats`` set, so they won't be present in
         # ``stats_dict`` even when ``from_stats_dict`` reads them

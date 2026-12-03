@@ -13,7 +13,7 @@
 set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/../../_env.sh"
+source "$SCRIPT_DIR/../../../../packages/clients/kumo-sdk/scripts/_env.sh"
 BUILD_LOG=/tmp/eth_build_full.log
 RUN_LOG=/tmp/eth_full.log
 DISK_LOG=/tmp/eth_full_disk.log
@@ -40,7 +40,7 @@ fi
 ) > "$DISK_LOG" 2>&1 &
 SAMPLER=$!
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/ethereum/run_ethereum_local.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/run_ethereum_local.py" \
     --scale full --no-publish-snapshots > "$RUN_LOG" 2>&1
 STATUS=$?
 

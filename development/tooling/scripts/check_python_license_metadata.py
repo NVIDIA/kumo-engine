@@ -58,47 +58,47 @@ class DerivedSourceRequirement:
 
 
 DISTRIBUTIONS = (
-    DistributionSpec("pyproject.toml", "kumo",
+    DistributionSpec("apps/studio/pyproject.toml", "kumo",
                      ("LICENSE", "KUMO-THIRD-PARTY.txt"),
                      notice_artifacts=("kumo-bundled-source", )),
-    DistributionSpec("packages/kumo-api/pyproject.toml", "kumo-api",
+    DistributionSpec("packages/contracts/kumo-api/pyproject.toml", "kumo-api",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-bigquery/pyproject.toml", "kumo-bigquery",
+    DistributionSpec("packages/integrations/kumo-bigquery/pyproject.toml", "kumo-bigquery",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-core/pyproject.toml", "kumo-core",
+    DistributionSpec("packages/runtime/kumo-core/pyproject.toml", "kumo-core",
                      ("LICENSE", "THIRD-PARTY.txt"),
                      notice_artifacts=("kumo-core-bundled-source", ),
-                     wheel_source_root="packages/kumo-core/src"),
-    DistributionSpec("packages/kumo-databricks/pyproject.toml",
+                     wheel_source_root="packages/runtime/kumo-core/src"),
+    DistributionSpec("packages/integrations/kumo-databricks/pyproject.toml",
                      "kumo-databricks", ("LICENSE", )),
-    DistributionSpec("packages/kumo-adls/pyproject.toml", "kumo-adls",
+    DistributionSpec("packages/integrations/kumo-adls/pyproject.toml", "kumo-adls",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-gcs/pyproject.toml", "kumo-gcs",
+    DistributionSpec("packages/integrations/kumo-gcs/pyproject.toml", "kumo-gcs",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-pql/pyproject.toml", "kumo-pql",
+    DistributionSpec("packages/contracts/kumo-pql/pyproject.toml", "kumo-pql",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-s3/pyproject.toml", "kumo-s3",
+    DistributionSpec("packages/integrations/kumo-s3/pyproject.toml", "kumo-s3",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-sdk/pyproject.toml", "kumoai-studio",
+    DistributionSpec("packages/clients/kumo-sdk/pyproject.toml", "kumoai-studio",
                      ("LICENSE", "THIRD-PARTY.txt"),
                      notice_artifacts=("kumo-sdk-bundled-source", )),
-    DistributionSpec("packages/kumo-settings/pyproject.toml", "kumo-settings",
+    DistributionSpec("packages/contracts/kumo-settings/pyproject.toml", "kumo-settings",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-snowflake/pyproject.toml", "kumo-snowflake",
+    DistributionSpec("packages/integrations/kumo-snowflake/pyproject.toml", "kumo-snowflake",
                      ("LICENSE", )),
-    DistributionSpec("packages/kumo-engine/pyproject.toml", "kumo-engine",
+    DistributionSpec("packages/clients/kumo-engine/pyproject.toml", "kumo-engine",
                      ("LICENSE", )),
     DistributionSpec("packages/experimental/kumo-pytorch/pyproject.toml",
                      "kumo-pytorch", ("LICENSE", )),
     DistributionSpec("packages/experimental/kumo-transaction/pyproject.toml",
                      "tfm", ("LICENSE", ), uses_repository_license=False),
-    DistributionSpec("tools/glove-6b-50d/pyproject.toml", "kumo-glove-6b-50d",
+    DistributionSpec("packages/models/glove-6b-50d/pyproject.toml", "kumo-glove-6b-50d",
                      ("LICENSE", "THIRD-PARTY.txt"),
                      notice_artifacts=("glove-6b-50d-bundled-data", )),
 )
 
 SPECIALIZED_MANIFESTS = frozenset({
-    "packages/diskgraph/pyproject.toml",
+    "packages/data/diskgraph/pyproject.toml",
 })
 
 
@@ -113,7 +113,8 @@ def tracked_pyprojects(root: Path) -> set[str]:
         check=True,
         stdout=subprocess.PIPE,
     )
-    return {path.decode("utf-8") for path in result.stdout.split(b"\0") if path}
+    return {path.decode("utf-8") for path in result.stdout.split(b"\0")
+            if path and "[project]" in (root / path.decode("utf-8")).read_text()}
 
 
 def setuptools_floor(requirements: Sequence[str]) -> int | None:
@@ -135,9 +136,9 @@ def resolve_distribution_specs(
         return tuple(specs), []
     try:
         if inventory is None:
-            inventory = load_json(root / "3rdparty/notices/inventory.json")
+            inventory = load_json(root / "development/third-party/notices/inventory.json")
         if policy is None:
-            policy = load_json(root / "3rdparty/notices/policy.json")
+            policy = load_json(root / "development/third-party/notices/policy.json")
         resolved = tuple(
             replace(
                 spec,
@@ -238,8 +239,8 @@ def metadata_version_at_least_24(value: str | None) -> bool:
 
 def derived_source_requirements(
         root: Path) -> tuple[DerivedSourceRequirement, ...]:
-    inventory = load_json(root / "3rdparty/notices/inventory.json")
-    provenance = load_json(root / "3rdparty/notices/source-provenance.json")
+    inventory = load_json(root / "development/third-party/notices/inventory.json")
+    provenance = load_json(root / "development/third-party/notices/source-provenance.json")
 
     components_by_license_file: dict[str, list[dict]] = {}
     for component in inventory["components"]:
@@ -385,7 +386,7 @@ def validate_wheel_directory(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    repository_root = Path(__file__).resolve().parents[1]
+    repository_root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=repository_root)
     parser.add_argument("--wheel-dir", type=Path)

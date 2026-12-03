@@ -6,7 +6,7 @@
 # Builds one BCCC link-prediction tier if it is missing, then runs matrix row 14
 # on it, unattended, sampling free disk and RSS throughout.
 #
-#   scripts/kaggle/bccc_lp/run_bccc_lp_tier.sh <scale> [extra run args...]
+#   development/benchmarks/kaggle/bccc_lp/run_bccc_lp_tier.sh <scale> [extra run args...]
 #
 # `<scale>` is lp_tiny | lp_smoke | lp_small | lp_part | lp_full -- a hash
 # sample of *source hosts* carried with all of their flows, because row 14's
@@ -30,14 +30,14 @@ SCALE=${1:?usage: run_bccc_lp_tier.sh <scale> [extra args...]}
 shift
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/../../_env.sh"
+source "$SCRIPT_DIR/../../../../packages/clients/kumo-sdk/scripts/_env.sh"
 TAG=${TAG:-}
 BUILD_LOG=/tmp/bccc_lp_build_${SCALE}.log
 RUN_LOG=/tmp/bccc_lp_run_${SCALE}${TAG}.log
 DISK_LOG=/tmp/bccc_lp_disk_${SCALE}${TAG}.log
 
 if ! grep -q '^held out:' "$BUILD_LOG" 2>/dev/null; then
-    "$KUMO_SDK_PYTHON" -u scripts/kaggle/bccc_lp/build_bccc_lp_tables.py \
+    "$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/build_bccc_lp_tables.py" \
         --scale "$SCALE" > "$BUILD_LOG" 2>&1
     if ! grep -q '^held out:' "$BUILD_LOG"; then
         echo "build did not finish cleanly; not starting the run" >&2
@@ -56,7 +56,7 @@ fi
 ) > "$DISK_LOG" 2>&1 &
 SAMPLER=$!
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/bccc_lp/run_bccc_lp_local.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/run_bccc_lp_local.py" \
     --scale "$SCALE" --no-publish-snapshots \
     "$@" > "$RUN_LOG" 2>&1
 STATUS=$?

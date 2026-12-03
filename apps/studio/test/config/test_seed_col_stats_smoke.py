@@ -29,7 +29,7 @@ def test_seed_col_stats_unblocks_compute_col_stats(
     tmp_path: pathlib.Path,
 ):
     # 1. Build a minimal one-table parquet graph. The autouse fixture in
-    #    test/conftest.py has already wired up the DG-backed cache, so
+    #    apps/studio/test/conftest.py has already wired up the DG-backed cache, so
     #    we can build the Graph and Connector freely.
     df = pd.DataFrame({
         'STORE_ID': np.arange(10),

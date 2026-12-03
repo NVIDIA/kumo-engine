@@ -24,7 +24,7 @@ from kumo.data.backend_cache import CACHE_DIR
 def _wipe_backend_cache_state() -> None:
     """Drop the lazily-built ``BackendCacheManager`` and remove its
     on-disk persisted entries under the shared ``data_persist_dir``
-    that ``test/conftest.py::run_before_and_after_tests`` points at."""
+    that ``apps/studio/test/conftest.py::run_before_and_after_tests`` points at."""
     # get_persist_dir() derives from deploy_env() and is always set.
     persist_dir = get_persist_dir()
     fsutil.rm(osp.join(persist_dir, CACHE_DIR), ignore_errors=True)

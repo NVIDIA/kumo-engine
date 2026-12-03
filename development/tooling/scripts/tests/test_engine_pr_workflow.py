@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-WORKFLOW = Path(__file__).resolve().parents[2] / (
+WORKFLOW = Path(__file__).resolve().parents[4] / (
     '.github/workflows/kumo-engine-pr.yml')
 JOBS = yaml.safe_load(WORKFLOW.read_text())['jobs']
 HEAD = 'a' * 40
@@ -30,17 +30,17 @@ def _run(job, **env):
             'filename': 'docs/check.md'
         }], HEAD, 1, 'false'),
         ([{
-            'filename': 'ui/src/App.tsx'
+            'filename': 'apps/studio/ui/src/App.tsx'
         }], HEAD, 1, 'false'),
         # A docs-only follow-up push still tests code changed earlier in the PR.
         ([{
             'filename': 'docs/check.md'
         }, {
-            'filename': 'packages/kumo-engine/a.py'
+            'filename': 'packages/clients/kumo-engine/a.py'
         }], HEAD, 2, 'true'),
         ([{
             'filename': 'docs/check.md',
-            'previous_filename': 'packages/kumo-engine/a.py'
+            'previous_filename': 'packages/clients/kumo-engine/a.py'
         }], HEAD, 1, 'true'),
         ([{
             'filename': 'docs/check.md'
@@ -100,7 +100,7 @@ if Path(sys.argv[0]).name == 'build_wheel.sh':
     ]:
         subprocess.run([os.environ[variable], *arguments], check=True)
 '''.format(python=sys.executable)
-    for name in ['python', 'cargo-zigbuild', 'packages/kumo-engine/scripts/build_wheel.sh']:
+    for name in ['python', 'cargo-zigbuild', 'packages/clients/kumo-engine/scripts/build_wheel.sh']:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(executable)
@@ -118,7 +118,7 @@ if Path(sys.argv[0]).name == 'build_wheel.sh':
                                      PATH=f'{tmp_path}:{os.environ["PATH"]}', CAPTURE=str(calls)))
     assert result.returncode == 0, result.stderr
     recorded = [json.loads(v) for v in calls.read_text().splitlines()]
-    expected = str(tmp_path / 'packages/diskgraph/target')
+    expected = str(tmp_path / 'packages/data/diskgraph/target')
     assert {v['target'] for v in recorded} == {expected}
     tools = recorded[0]['args']
     assert 'ziglang==0.17.0' in tools and 'cargo-zigbuild==0.24.0' in tools

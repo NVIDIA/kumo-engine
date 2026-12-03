@@ -5,7 +5,7 @@
 collection route must return a clean 404, never a 307 redirect.
 
 The public app is built with ``FastAPI(redirect_slashes=False)`` (see
-``rest/public/app.py``). Without it, ``GET /v1/projects/`` 307-redirects, and
+``apps/studio/rest/public/app.py``). Without it, ``GET /v1/projects/`` 307-redirects, and
 behind the reverse proxy the redirect ``Location`` is reconstructed from the
 app's own ASGI scope (``http://<host>:8080/...``): an https->http scheme
 downgrade, an internal-port disclosure, and a target unreachable from the

@@ -6,7 +6,7 @@
 # Builds one Yambda tier if it is missing, then runs one matrix row on it,
 # unattended, sampling free disk and RSS throughout.
 #
-#   scripts/kaggle/yambda/run_yambda_tier.sh <row: 6|7|10|13|15> <scale> [args...]
+#   development/benchmarks/kaggle/yambda/run_yambda_tier.sh <row: 6|7|10|13|15> <scale> [args...]
 #
 # `<scale>` is y_tiny | y_smoke | y_small | y_part | y_pool -- a hash sample of
 # *users* carried with all of their interactions, because four of the five rows
@@ -38,7 +38,7 @@ SCALE=${2:?usage: run_yambda_tier.sh <row> <scale> [extra args...]}
 shift 2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/../../_env.sh"
+source "$SCRIPT_DIR/../../../../packages/clients/kumo-sdk/scripts/_env.sh"
 TAG=${TAG:-}
 BUILD_ARGS=""
 BUILD_KEY=$SCALE
@@ -52,7 +52,7 @@ DISK_LOG=/tmp/yambda_disk_r${ROW}_${SCALE}${TAG}.log
 
 if ! grep -q '^TOTAL' "$BUILD_LOG" 2>/dev/null; then
     # shellcheck disable=SC2086
-    "$KUMO_SDK_PYTHON" -u scripts/kaggle/yambda/build_yambda_tables.py \
+    "$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/build_yambda_tables.py" \
         --scale "$SCALE" $BUILD_ARGS > "$BUILD_LOG" 2>&1
     if ! grep -q '^TOTAL' "$BUILD_LOG"; then
         echo "build did not finish cleanly; not starting the run" >&2
@@ -71,7 +71,7 @@ fi
 ) > "$DISK_LOG" 2>&1 &
 SAMPLER=$!
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/yambda/run_yambda_local.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/run_yambda_local.py" \
     --row "$ROW" --scale "$SCALE" --no-publish-snapshots \
     "$@" > "$RUN_LOG" 2>&1
 STATUS=$?

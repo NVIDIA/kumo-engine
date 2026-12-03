@@ -8,7 +8,7 @@
   },
   "secrets": {
     "backend": "k8s_mount",
-    "mount_path": "rest/devserver/secrets"
+    "mount_path": "apps/studio/rest/devserver/secrets"
   },
   "storage": {
     "data_plane_storage_root": "abfss://test-container@kumotestdataplane.dfs.core.windows.net/devserver2",

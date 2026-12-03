@@ -10,7 +10,7 @@ dev:
       - PYTHONPATH=/opt/app:/home/kumouser/.local/lib/python3.10/site-packages
     sync:
       - ../../temporalio_commons:/opt/app/temporalio_commons
-      - ../..:/opt/app/src
+      - ../../../..:/opt/app/src
     forward:
       - 5678:5678
     persistentVolume:
@@ -34,7 +34,7 @@ dev:
       - PYTHONPATH=/opt/app:/home/kumouser/.local/lib/python3.10/site-packages
     sync:
       - ../../temporalio_commons:/opt/app/temporalio_commons
-      - ../..:/opt/app/src
+      - ../../../..:/opt/app/src
     forward:
       - 5678:5678
     persistentVolume:
@@ -57,7 +57,7 @@ dev:
       - PYTHONPATH=/opt/app:/home/kumouser/.local/lib/python3.10/site-packages
     sync:
       - ../../temporalio_commons:/opt/app/temporalio_commons
-      - ../..:/opt/app/src
+      - ../../../..:/opt/app/src
     forward:
       - 5678:5678
     persistentVolume:

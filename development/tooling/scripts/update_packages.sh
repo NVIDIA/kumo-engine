@@ -23,7 +23,7 @@ Python virtual environment not found at ${VENV_PYTHON}.
 
 Create it first:
 
-  ./scripts/install_venv.sh
+  ./development/tooling/scripts/install_venv.sh
 EOF
     exit 1
 fi
@@ -47,7 +47,7 @@ else
     if [ -z "${VENV_PY_VER}" ]; then
         echo "WARNING: could not determine venv Python version from ${VENV_PYTHON}; skipping interpreter guard." >&2
     elif [ "${VENV_PY_VER}" != "${REQUIRED_PYTHON}" ]; then
-        MSG="virtualenv Python is ${VENV_PY_VER} but this branch requires ${REQUIRED_PYTHON} (.python-version). update-packages does NOT recreate the venv. Recreate it on the right interpreter: 'make install-venv' (or 'PYTHON_BIN=<py3.14> ./scripts/install_venv.sh'), then re-run. Set KUMO_ALLOW_PYTHON_MISMATCH=1 to override."
+        MSG="virtualenv Python is ${VENV_PY_VER} but this branch requires ${REQUIRED_PYTHON} (.python-version). update-packages does NOT recreate the venv. Recreate it on the right interpreter: 'make install-venv' (or 'PYTHON_BIN=<py3.14> ./development/tooling/scripts/install_venv.sh'), then re-run. Set KUMO_ALLOW_PYTHON_MISMATCH=1 to override."
         if [ "${KUMO_ALLOW_PYTHON_MISMATCH:-}" = "1" ]; then
             echo "WARNING (KUMO_ALLOW_PYTHON_MISMATCH=1): ${MSG}" >&2
         else
@@ -60,7 +60,7 @@ fi
 # Keep these instructions in sync with the runtime container configuration.
 
 # Auto-detect CUDA: GPU development uses the CUDA 13 / Blackwell wheel line.
-# Set CUDA=cpu to install the CPU stack instead. CUDA selects the torch build via `uv sync --extra ${CUDA}`.
+# Set CUDA=cpu to install the CPU stack instead. CUDA selects the torch build via `uv sync --package kumo --extra ${CUDA}`.
 if [ -z "${CUDA+x}" ]; then
     if command -v nvidia-smi &> /dev/null; then
         CUDA=cu130
@@ -90,12 +90,12 @@ is_linux_x86_64() {
 }
 
 if [ "${CUDA}" = "cu130" ] && ! is_linux_arm64; then
-    ./scripts/build_faiss_gpu_amd64_wheel.sh
+    ./development/tooling/scripts/build_faiss_gpu_amd64_wheel.sh
 fi
 
 FAISS_FIND_LINKS=()
 if is_linux_arm64 && [ "${CUDA}" != "cpu" ]; then
-    FAISS_GPU_WHEEL_DIR="$(./scripts/build_faiss_gpu_arm64_wheel.sh --python "${VENV_PYTHON}" --cuda "${CUDA}")"
+    FAISS_GPU_WHEEL_DIR="$(./development/tooling/scripts/build_faiss_gpu_arm64_wheel.sh --python "${VENV_PYTHON}" --cuda "${CUDA}")"
     FAISS_FIND_LINKS=(-f "${FAISS_GPU_WHEEL_DIR}")
 fi
 
@@ -109,4 +109,4 @@ fi
 # non-default override is actually honored as the install destination.
 export UV_PROJECT_ENVIRONMENT="$(cd "$(dirname "${VENV_PYTHON}")/.." && pwd)"
 
-uv sync --python "${VENV_PYTHON}" --extra full --extra dev --extra "${CUDA}" "${FAISS_FIND_LINKS[@]}"
+uv sync --package kumo --python "${VENV_PYTHON}" --extra full --extra dev --extra "${CUDA}" "${FAISS_FIND_LINKS[@]}"

@@ -86,7 +86,7 @@ class TrainingJobActivities:
             self, job_id: TrainingJobID, job_config_path: str,
             warning_msg: Optional[str] = None) -> Optional[PollJobResult]:
         log.error(f"Job `{job_id}` failed. Reproduce cmd: "
-                  f"./bin/kumo-auto --json {job_config_path}")
+                  f"./apps/studio/bin/kumo-auto --json {job_config_path}")
         # kumo-auto saves its curated message, traceback and warnings in the
         # home dir. The pool deletes the pod and its log on release.
         try:

@@ -15,8 +15,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] / 'packages' / 'kumo-engine' /
-          'test' / 'wheel_mlops_lifecycle.py')
+SCRIPT = (Path(__file__).resolve().parents[4] / 'packages' / 'clients' /
+          'kumo-engine' / 'test' / 'wheel_mlops_lifecycle.py')
 SPEC = importlib.util.spec_from_file_location('mlops_lifecycle', SCRIPT)
 runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)

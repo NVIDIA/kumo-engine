@@ -19,7 +19,7 @@ Prerequisites:
     - diskgraph Python package installed (provides pybind ingest)
 
 Usage:
-    python -m pytest test/rest/integ/test_diskgraph_e2e.py -xvs --timeout=1800
+    python -m pytest apps/studio/test/rest/integ/test_diskgraph_e2e.py -xvs --timeout=1800
 """
 import logging
 import math
@@ -78,7 +78,7 @@ log = logging.getLogger(__name__)
 # controlled by the ``storage_backend`` parametrize fixture.
 #
 # Default DEPLOY_ENV_CONFIG_FILE at module import time so the
-# ``deploy_env_config`` fixture (created by test/rest/conftest.py via
+# ``deploy_env_config`` fixture (created by apps/studio/test/rest/conftest.py via
 # ``DeployEnvConfig.for_test``) reads the diskgraph-test config — not
 # the default in-memory test config. Doing this in an autouse fixture is too
 # late: deploy_env_config has already cached its DeployEnvConfig by then.
@@ -90,7 +90,7 @@ if 'DEPLOY_ENV_CONFIG_FILE' not in os.environ:
 FIXTURE_PATH = Path(__file__).parent / "test_cases" / "test_e2e_fixtures.json"
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config, _pool_subprocesses)
-# live in ``test/rest/integ/conftest.py`` and are activated for every test in
+# live in ``apps/studio/test/rest/integ/conftest.py`` and are activated for every test in
 # this module via ``pytestmark`` below.
 pytestmark = pytest.mark.usefixtures("_pool_subprocesses")
 
@@ -233,7 +233,7 @@ async def _setup_and_train(
     """Create connectors/pquery and kick off training.
 
     Thin wrapper over the shared :func:`seed_and_train` helper (see
-    ``test/rest/integ/seed_helpers.py``); kept as a local alias so the rest
+    ``apps/studio/test/rest/integ/seed_helpers.py``); kept as a local alias so the rest
     of this module's call sites are unchanged.
     """
     return await seed_and_train(
@@ -465,7 +465,7 @@ def _check_diskgraph_train_table(training_job_id: TrainingJobID) -> None:
     # TT-NG producer tt.parquet carries the slot-0 entity/target columns (and
     # TIMESTAMP for temporal queries); it does NOT materialize a physical
     # ``arange`` row-index column (the row-index is the contiguous row position,
-    # synthesized by the split-mask consumers -- see kumo/task/split.py).
+    # synthesized by the split-mask consumers -- see apps/studio/kumo/task/split.py).
     assert schema_names is not None
     assert 'ENTITY1' in schema_names, (
         f"train table missing 'ENTITY1' column: {schema_names}")

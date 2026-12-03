@@ -114,7 +114,7 @@ class AppBuilder:
         self._table_driver = table_driver
         # Retain references to every product-metadata driver so startup_event
         # can configure each one's StateServices (these are direct in-process
-        # driver instances built in rest/public/main.py).
+        # driver instances built in apps/studio/rest/public/main.py).
         self._artifact_api_driver = artifact_api_driver
         self._graph_driver = graph_driver
         self._groups_driver = groups_driver

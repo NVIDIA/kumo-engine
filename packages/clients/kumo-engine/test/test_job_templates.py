@@ -22,7 +22,7 @@ def _examples() -> Path:
         candidate = parent / 'examples' / 'mlops'
         if (candidate / 'jobs.py').is_file():
             return candidate
-    pytest.skip('examples/mlops is not in this checkout')
+    pytest.skip('packages/clients/kumo-engine/examples/mlops is not in this checkout')
 
 
 def _module(name: str):

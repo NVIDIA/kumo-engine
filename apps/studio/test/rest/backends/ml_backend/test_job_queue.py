@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the StateDB-backed ML job queue
-(rest/backends/ml_backend/job_queue.py).
+(apps/studio/rest/backends/ml_backend/job_queue.py).
 
 These DB-backed queue tests run entirely against a real SQLite StateDB.
 

@@ -13,7 +13,7 @@ import pytest
 
 def _internal_env(repo_root, tmp_path, variant=None):
     env_file = tmp_path / '.env'
-    values = (repo_root / 'docker' / 'compose' /
+    values = (repo_root / 'apps/studio/docker' / 'compose' /
               'env.internal-testing.example').read_text(encoding='utf-8')
     values = values.replace('POSTGRES_PASSWORD=REPLACE_WITH_RANDOM_PASSWORD',
                             'POSTGRES_PASSWORD=test-password')
@@ -43,8 +43,8 @@ def test_internal_testing_entrypoint_resolves_backend_variant(
     expected_mode,
     file_slots,
 ):
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'docker' / 'compose' / 'kumo-compose'
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'apps/studio/docker' / 'compose' / 'kumo-compose'
     env_file = _internal_env(repo_root, tmp_path, file_variant)
     if file_slots is not None:
         with env_file.open('a', encoding='utf-8') as f:
@@ -103,9 +103,9 @@ def test_internal_testing_entrypoint_resolves_backend_variant(
 
 
 def test_internal_testing_entrypoint_rejects_placeholder_password():
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'docker' / 'compose' / 'kumo-compose'
-    env_file = (repo_root / 'docker' / 'compose' /
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'apps/studio/docker' / 'compose' / 'kumo-compose'
+    env_file = (repo_root / 'apps/studio/docker' / 'compose' /
                 'env.internal-testing.example')
 
     env = os.environ.copy()
@@ -123,13 +123,13 @@ def test_internal_testing_entrypoint_rejects_placeholder_password():
 
 
 def test_singlehost_entrypoint_works_without_local_override(tmp_path):
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[4]
     compose_dir = tmp_path / 'compose'
     compose_dir.mkdir()
     for name in ('kumo-compose', 'docker-compose.singlehost.yml',
                  'docker-compose.singlehost.postgres.yml',
                  'docker-compose.singlehost.gpu.yml'):
-        source = repo_root / 'docker' / 'compose' / name
+        source = repo_root / 'apps/studio/docker' / 'compose' / name
         destination = compose_dir / name
         destination.write_bytes(source.read_bytes())
         destination.chmod(source.stat().st_mode)
@@ -175,8 +175,8 @@ def test_singlehost_backend_variant_selects_image(tmp_path, variant,
                       check=False).returncode:
         pytest.skip('docker compose is unavailable')
 
-    repo_root = Path(__file__).resolve().parents[2]
-    compose = repo_root / 'docker' / 'compose'
+    repo_root = Path(__file__).resolve().parents[4]
+    compose = repo_root / 'apps/studio/docker' / 'compose'
     env_file = _internal_env(repo_root, tmp_path)
     values = dict(
         line.split('=', 1)
@@ -211,8 +211,8 @@ def test_singlehost_gpu_slots(tmp_path, monkeypatch, slots, expected):
     if slots is not None:
         monkeypatch.setenv('ML_MAX_GPU_WORKER_SLOTS', slots)
 
-    repo_root = Path(__file__).resolve().parents[2]
-    compose = repo_root / 'docker' / 'compose'
+    repo_root = Path(__file__).resolve().parents[4]
+    compose = repo_root / 'apps/studio/docker' / 'compose'
     result = subprocess.run([
         'docker', 'compose', '--env-file',
         _internal_env(repo_root, tmp_path), '-f',
@@ -229,11 +229,11 @@ def test_singlehost_gpu_slots(tmp_path, monkeypatch, slots, expected):
 
 
 def test_compose_local_defaults_to_prod_identity():
-    repo_root = Path(__file__).resolve().parents[2]
-    env_file = repo_root / 'docker' / 'compose' / '.env.compose-local'
-    compose_file = repo_root / 'docker' / 'compose' / (
+    repo_root = Path(__file__).resolve().parents[4]
+    env_file = repo_root / 'apps/studio/docker' / 'compose' / '.env.compose-local'
+    compose_file = repo_root / 'apps/studio/docker' / 'compose' / (
         'docker-compose.singlehost.yml')
-    preflight_file = repo_root / 'scripts' / 'compose-local-preflight.sh'
+    preflight_file = repo_root / 'development/tooling/scripts' / 'compose-local-preflight.sh'
 
     env_values = env_file.read_text(encoding='utf-8')
     compose_values = compose_file.read_text(encoding='utf-8')
@@ -256,9 +256,9 @@ def test_compose_local_defaults_to_prod_identity():
 
 @pytest.fixture
 def compose_values() -> str:
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[4]
     paths = sorted(
-        (repo_root / 'docker' / 'compose').glob('docker-compose*.yml'))
+        (repo_root / 'apps/studio/docker' / 'compose').glob('docker-compose*.yml'))
     assert paths, 'no docker-compose*.yml files found'
     return '\n'.join(path.read_text(encoding='utf-8') for path in paths)
 
@@ -273,8 +273,8 @@ def test_databricks_artifact_staging_has_no_deployment_configuration(
 
 
 def test_compose_local_preflight_generates_singlehost_pool_strategy(tmp_path):
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'scripts' / 'compose-local-preflight.sh'
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'development/tooling/scripts' / 'compose-local-preflight.sh'
     output_path = tmp_path / 'deploy_env_config.production-local.json'
     command = (f'COMPOSE_LOCAL_PREFLIGHT_SOURCE_ONLY=1 source "{script}"; '
                'generate_deploy_config '
@@ -290,8 +290,8 @@ def test_compose_local_preflight_generates_singlehost_pool_strategy(tmp_path):
 
 
 def test_compose_local_preflight_generates_nginx_without_idp_proxy(tmp_path):
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'scripts' / 'compose-local-preflight.sh'
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'development/tooling/scripts' / 'compose-local-preflight.sh'
     output_path = tmp_path / 'nginx.conf'
     command = (
         f'COMPOSE_LOCAL_PREFLIGHT_SOURCE_ONLY=1 source "{script}"; '
@@ -308,9 +308,9 @@ def test_compose_local_preflight_generates_nginx_without_idp_proxy(tmp_path):
 
 
 def test_compose_local_auto_defaults_use_provider_test_buckets():
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'scripts' / 'compose-local-preflight.sh'
-    env_file = repo_root / 'docker' / 'compose' / '.env.compose-local'
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'development/tooling/scripts' / 'compose-local-preflight.sh'
+    env_file = repo_root / 'apps/studio/docker' / 'compose' / '.env.compose-local'
     command = (f'COMPOSE_LOCAL_PREFLIGHT_SOURCE_ONLY=1 source "{script}"; '
                'cloud_root_is_writable() { return 0; }; '
                'printf "%s\n" '
@@ -348,8 +348,8 @@ def test_compose_local_auto_defaults_use_provider_test_buckets():
 
 
 def test_compose_local_auto_dataplane_falls_back_to_local_when_cloud_denied():
-    repo_root = Path(__file__).resolve().parents[2]
-    script = repo_root / 'scripts' / 'compose-local-preflight.sh'
+    repo_root = Path(__file__).resolve().parents[4]
+    script = repo_root / 'development/tooling/scripts' / 'compose-local-preflight.sh'
     command = (f'COMPOSE_LOCAL_PREFLIGHT_SOURCE_ONLY=1 source "{script}"; '
                'cloud_root_is_writable() { return 1; }; '
                'printf "%s\n" "$(resolve_auto_dataplane_root aws)"')

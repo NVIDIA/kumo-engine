@@ -4,13 +4,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build the kumo-data-science skill package for one host and check that it resolves.
 
-    python3 agent-skills/scripts/package_skill.py coco             # build into agent-skills/dist/
-    python3 agent-skills/scripts/package_skill.py generic          # Claude Code, Codex, other agents
-    python3 agent-skills/scripts/package_skill.py genie            # Databricks Genie Code
-    python3 agent-skills/scripts/package_skill.py genie --deploy   # + upload to your Genie skills folder
-    python3 agent-skills/scripts/package_skill.py coco --out DIR   # build somewhere else
-    python3 agent-skills/scripts/package_skill.py --check          # build every host in a temp dir
-    python3 agent-skills/scripts/package_skill.py --zip DIR        # one download zip per host
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py coco             # build into agent-skills/dist/
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py generic          # Claude Code, Codex, other agents
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py genie            # Databricks Genie Code
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py genie --deploy   # + upload to your Genie skills folder
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py coco --out DIR   # build somewhere else
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py --check          # build every host in a temp dir
+    python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py --zip DIR        # one download zip per host
 
 The source tree under `skills/` is not the layout that ships. A package holds one skill directory,
 `kumo-data-science/`, and every other source directory nests inside it, so the router reaches
@@ -221,7 +221,7 @@ def bundle(out: Path) -> None:
     """Build every host's package into `out/<host>/kumo-data-science/`, the layout the
     `kumo-engine` wheel ships under `kumo/engine/_skills/` for `kumo.engine.install_skills()`.
 
-    `packages/kumo-engine/setup.py` calls this on every wheel or sdist build from a checkout, so a
+    `packages/clients/kumo-engine/setup.py` calls this on every wheel or sdist build from a checkout, so a
     wheel always carries the skill built from its own commit; an editable install reads
     `agent-skills/` directly. A package with an unresolved reference fails the build instead of
     shipping.

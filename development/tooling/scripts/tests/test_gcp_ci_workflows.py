@@ -34,9 +34,9 @@ def evaluate(expression, repository, event, source_repository, target):
     ('push', ''), ('merge_group', ''), ('workflow_dispatch', ''),
 ])
 @pytest.mark.parametrize('target,gcp', [
-    ('test/io_utils/', True), ('test/connector/', True),
-    ('--splits 2 --group 1 test/rest/test_*.py', True),
-    ('test/data/', False),
+    ('apps/studio/test/io_utils/', True), ('apps/studio/test/connector/', True),
+    ('--splits 2 --group 1 apps/studio/test/rest/test_*.py', True),
+    ('apps/studio/test/data/', False),
 ])
 def test_general_auth_routing(repository, event, source, target, gcp):
     job = workflow('testing')['jobs']['pytest']

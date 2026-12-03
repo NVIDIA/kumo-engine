@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 DIRECTORY = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/snowflake_notebook'
+).parents[4] / 'packages/clients/kumo-engine/test/snowflake_notebook'
 
 
 @pytest.fixture

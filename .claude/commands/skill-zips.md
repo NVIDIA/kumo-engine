@@ -23,8 +23,9 @@ Argument: the version, e.g. `1.1.0`. The tag is `kumo-engine-v<version>`.
    git fetch https://github.com/NVIDIA/kumo-engine.git \
      +refs/tags/kumo-engine-v<version>:refs/tags/kumo-engine-v<version>
    git worktree add --detach <scratch>/tag kumo-engine-v<version>
-   python3 <scratch>/tag/agent-skills/scripts/package_skill.py --zip <scratch>/built
+   python3 <scratch>/tag/packages/clients/kumo-engine/agent-skills/scripts/package_skill.py --zip <scratch>/built
    ```
+   Tags cut before the repository layout move keep the script at `agent-skills/scripts/package_skill.py`.
    Fetch the tag from `NVIDIA/kumo-engine` itself, never from `origin`: a fork may lack the tag,
    or hold a different commit under the same name, and that commit's skill would then be
    attached to the NVIDIA release. The `+` overwrites any local tag of that name. The tag must

@@ -348,7 +348,7 @@ def main():
         '--verify-notebook', type=Path,
         help='Only inspect outputs of an existing graph notebook')
     args = parser.parse_args()
-    repository = Path(__file__).resolve().parents[4]
+    repository = Path(__file__).resolve().parents[5]
     commit = subprocess.check_output(
         ['git', 'rev-parse', '--verify', args.source_ref + '^{commit}'],
         cwd=repository, text=True).strip()
@@ -357,7 +357,7 @@ def main():
         hashlib.sha256(
             subprocess.check_output([
                 'git', 'show',
-                commit + ':packages/kumo-engine/kumo/engine/' + name
+                commit + ':packages/clients/kumo-engine/kumo/engine/' + name
             ], cwd=repository)).hexdigest()
         for name in MODULES
     }

@@ -56,10 +56,10 @@ if 'DEPLOY_ENV_CONFIG_FILE' not in os.environ:
     os.environ['DEPLOY_ENV_CONFIG_FILE'] = str(_default_deploy_config)
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config, _pool_subprocesses)
-# live in test/rest/integ/conftest.py; the diskgraph per-table refresh
+# live in apps/studio/test/rest/integ/conftest.py; the diskgraph per-table refresh
 # (TableRefreshWorkflow -> ingest_table_data_activity_v2) needs the pool
 # subprocesses to run. We pin storage_backend to s3 (mirroring the green
-# sibling test/rest/integ/test_snowflake_ingestion_diskgraph_e2e.py): the
+# sibling apps/studio/test/rest/integ/test_snowflake_ingestion_diskgraph_e2e.py): the
 # session-scoped worker reuses a single deploy_env, and the local->s3 flip
 # within one session trips a known harness deploy_env leak.
 pytestmark = [

@@ -1,6 +1,6 @@
 <!-- This README is also the PyPI project description: keep every link absolute. -->
 <p align="center">
-  <img height="180" src="https://raw.githubusercontent.com/NVIDIA/kumo-engine/main/ui/src/images/kumo_logo_green.svg" alt="Kumo" />
+  <img height="180" src="https://raw.githubusercontent.com/NVIDIA/kumo-engine/main/apps/studio/ui/src/images/kumo_logo_green.svg" alt="Kumo" />
 </p>
 
 # Kumo Engine
@@ -43,7 +43,7 @@ Kumo Engine defaults to CPU for training and model loading on native Windows; us
 
 On Windows, install the [latest Microsoft Visual C++ v14 x64 Redistributable](https://aka.ms/vc14/vc_redist.x64.exe) and [enable Win32 long paths](https://docs.python.org/3.14/using/windows.html#removing-the-max-path-limitation) for paths longer than 260 characters.
 
-Recommendation tasks use Faiss for retrieval. The base install includes GPU Faiss on Linux x86-64 and CPU Faiss on macOS and Windows. On Linux ARM64, install `pip install "kumo-engine[cpu]"` and choose `accelerator="cpu"` for CPU retrieval. For GPU Faiss on Linux ARM64, follow the [DGX Spark guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/dgx-spark.md), which also covers CUDA training on ARM64.
+Recommendation tasks use Faiss for retrieval. The base install includes GPU Faiss on Linux x86-64 and CPU Faiss on macOS and Windows. On Linux ARM64, install `pip install "kumo-engine[cpu]"` and choose `accelerator="cpu"` for CPU retrieval. For GPU Faiss on Linux ARM64, follow the [DGX Spark guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/clients/kumo-engine/dgx-spark.md), which also covers CUDA training on ARM64.
 
 On NVIDIA GPUs, the optional `torch-scatter` package speeds up some training workloads. Install the build for your PyTorch and CUDA versions as described in [PyG's installation guide](https://pytorch-geometric.readthedocs.io/en/latest/install/installation.html).
 
@@ -132,7 +132,7 @@ if explanations.availability["gradient"].available:
     print(explanations.gradient_scores().to_pandas())
 ```
 
-See the [training and batch prediction explanations guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/explainability.md) for plots, column cohorts, sampled graphs, and opt-in prediction explanations.
+See the [training and batch prediction explanations guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/clients/kumo-engine/explainability.md) for plots, column cohorts, sampled graphs, and opt-in prediction explanations.
 
 ### Train Your Own PyTorch Model (Experimental)
 
@@ -140,7 +140,7 @@ See the [training and batch prediction explanations guide](https://github.com/NV
 
 ### Run in Production
 
-For run tracking, model versioning, and drift monitoring with MLflow, Databricks, SageMaker, or Snowflake, see the [MLOps guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/mlops.md).
+For run tracking, model versioning, and drift monitoring with MLflow, Databricks, SageMaker, or Snowflake, see the [MLOps guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/clients/kumo-engine/docs/mlops.md).
 
 ## Documentation
 

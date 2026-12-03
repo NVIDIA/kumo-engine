@@ -408,7 +408,7 @@ def test_snowflake_array_type():
 @pytest.mark.snowflake
 @withSnowflakeCredentials
 # TODO(jinu) use snowflake dataset used in
-# test/rest/integ/test_data_variety/
+# apps/studio/test/rest/integ/test_data_variety/
 def test_snowflake_col_types_infer_and_cast():
 
     connector = SnowflakeConnector('snowflake', account='xva19026',

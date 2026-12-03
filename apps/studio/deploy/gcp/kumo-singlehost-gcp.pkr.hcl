@@ -331,7 +331,7 @@ build {
   # BAKE_GLOVE_LEVEL=none so they ship without GloVe; the host mount is the
   # single source of truth.
   #
-  # Reuses docker/install_glove_files (same script the image build uses) with
+  # Reuses apps/studio/docker/install_glove_files (same script the image build uses) with
   # GLOVE_DEST overridden to the host path and BAKE_GLOVE_LEVEL=all (singlehost
   # is air-gapped vis-à-vis cloud-side glove fallback).
   #

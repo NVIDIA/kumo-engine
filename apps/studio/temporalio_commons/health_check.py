@@ -4,17 +4,17 @@
 """
 Script to run health check of temporal worker. Usage example:
 
-python temporalio_commons/health_check.py --worker data-backend-worker
+python apps/studio/temporalio_commons/health_check.py --worker data-backend-worker
 
 By default, this will parse DeployEnvConfig using env variables. Alternatively
 the following args can be optionally specified to override DeployEnvConfig:
-python temporalio_commons/health_check.py \
+python apps/studio/temporalio_commons/health_check.py \
     --worker data-backend-worker \
     -d dev -i i-0c36d1f8c668db02 -c test
 
 By default, this health check will detect "stuck" activity executor that has
 been unresponsive for more than 2 minutes. This threshold can be specified as:
-python temporalio_commons/health_check.py \
+python apps/studio/temporalio_commons/health_check.py \
     --worker data-backend-worker \
     --unresponsive_seconds 60
 

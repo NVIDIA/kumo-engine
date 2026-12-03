@@ -7,7 +7,7 @@ Row 4 -- ``kaggle_iot23_flow_detailed_label_10gb`` -- is row 2's fixture with
 the target swapped: ``detailed_label`` (the attack family) instead of
 ``is_malicious``. Same S3 root, same stage, same two tables, same graph
 contract. So this script is deliberately a near-copy of
-``scripts/kaggle/iot23/build_iot23_tables.py``, and the differences are the
+``../iot23/build_iot23_tables.py``, and the differences are the
 interesting part.
 
 What is reused
@@ -170,7 +170,7 @@ def main() -> None:
     if not table_exists(session, RAW):
         raise SystemExit(
             f'{RAW} is missing. It is row 2\'s table and costs a full pass '
-            'over the stage to rebuild; see scripts/kaggle/iot23/.')
+            'over the stage to rebuild; see development/benchmarks/kaggle/iot23/.')
 
     if args.rebuild_labels or not table_exists(session, LABELS):
         # The only stage read this row needs. Two columns out of twenty-two, so

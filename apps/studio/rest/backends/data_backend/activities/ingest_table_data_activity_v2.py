@@ -292,7 +292,7 @@ def _ingest_table_data_activity_v2(
                 # (pass-through); strip any trailing terminator/comment so it
                 # embeds cleanly in the connector's subquery position
                 # (`FROM (<sql>)`) — mirroring the authoring boundary
-                # (rest/utils/connector.py), which sanitizes before every query
+                # (apps/studio/rest/utils/connector.py), which sanitizes before every query
                 # embedding, so a trailing ';' that passes validation/preview
                 # cannot break materialization. download() is unchanged.
                 connector_type = _connector_type_from_spec(connector_spec)

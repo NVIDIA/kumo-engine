@@ -60,11 +60,11 @@ spec:
         # mTLS, StateDB, and static GCP ADC Secrets). Without this,
         # pool daemon/activity pods crash at import (Auth0) and can't reach
         # self-hosted Temporal (no cert files). Read via os.environ in
-        # pool/service.py.
+        # apps/studio/pool/service.py.
         - name: POOL_WORKER_ENV_CONFIGMAP
           value: kumo-config
         - name: POOL_WORKER_TEMPORAL_CERT_SECRET
-          # Empty for mesh-protected plaintext Temporal; pool/worker_manager
+          # Empty for mesh-protected plaintext Temporal; apps/studio/pool/worker_manager
           # mounts the cert only when both secret and chart-owned cert dir are set.
           value: {{ ternary .Values.temporal.clientMtlsSecret "" (ne .Values.temporal.clientMtlsSecret "") | quote }}
         - name: POOL_WORKER_POD_LABELS_JSON

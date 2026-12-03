@@ -16,13 +16,13 @@ data:
   DISABLE_AUTH: {{ not .Values.auth.enabled | quote }}
   AUTH0_CREDENTIALS_SECRETS_NAME: "AUTH0_CREDENTIALS"
   # Disabled-auth sentinel. Works around an app bug: Auth0Credentials.available()
-  # (rest/config/authentication.py) only catches SecretAccessException, so the k8s_mount
+  # (apps/studio/rest/config/authentication.py) only catches SecretAccessException, so the k8s_mount
   # backend's SecretNotFoundException crashes startup even with DISABLE_AUTH=true — and
   # available() is evaluated before the disable_auth short-circuit. The secret provider
   # checks env vars before files, so this sentinel makes available() return False cleanly.
   AUTH0_CREDENTIALS: "disabled"
   {{- if .Values.auth.enabled }}
-  # Cookie auth (direct_connect) forbids wildcard CORS (kumo rest/settings.py
+  # Cookie auth (direct_connect) forbids wildcard CORS (kumo apps/studio/rest/settings.py
   # validate_cors_allowed_origins) — emit explicit browser origins.
   {{- $origins := .Values.auth.allowedReturnOrigins | default list }}
   {{- if .Values.exposure.host }}
@@ -96,7 +96,7 @@ data:
 
   # ── Worker/dataplane ────────────────────────────────────────────────────────
   USE_IN_CLUSTER_K8S: "true"
-  # Base for runtime GPU/CPU pool images (pool/images.py joins with
+  # Base for runtime GPU/CPU pool images (apps/studio/pool/images.py joins with
   # kumo-backend-{gpu,cpu}); same image.repoPath as templated images so an
   # air-gap/mirror override relocates the runtime daemon too.
   DEFAULT_REGISTRY: "{{ include "kumo.imageRepoBase" . }}/"

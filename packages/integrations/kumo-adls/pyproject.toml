@@ -49,4 +49,4 @@ where = ["src"]
 [tool.pytest.ini_options]
 addopts = "-q"
 testpaths = ["tests"]
-pythonpath = ["src", "../kumo-api", "../kumo-core/src", "../kumo-core/tests"]
+pythonpath = ["src", "../../contracts/kumo-api", "../../runtime/kumo-core/src", "../../runtime/kumo-core/tests"]

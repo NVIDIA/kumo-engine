@@ -25,7 +25,7 @@ You usually do **not** need to rebuild kumo-base. Rebuild only when:
 To rebuild:
 
 ```bash
-cd deploy/ami
+cd apps/studio/deploy/ami
 
 # Extract SSO creds for Packer (same logic packer-build.sh uses)
 eval "$(python3 -c "
@@ -59,7 +59,7 @@ workload or target instance type.
 git rev-parse HEAD
 
 # Trigger image builds (CPU backend, GPU backend, UI)
-python3 scripts/release/build_kumo_images.py <full-40-char-sha> --app kumo3 --attach
+python3 development/tooling/scripts/release/build_kumo_images.py <full-40-char-sha> --app kumo3 --attach
 ```
 
 Run this command from the repository root with authorization to dispatch the configured GitHub Actions image workflow. Takes ~30 min. The `--attach` flag waits for completion.
@@ -69,7 +69,7 @@ Run this command from the repository root with authorization to dispatch the con
 ## Step 2: Build AMI
 
 ```bash
-cd deploy/ami
+cd apps/studio/deploy/ami
 ./packer-build.sh <full-40-char-sha>
 ```
 
@@ -131,7 +131,7 @@ Custom diskgraph data directory:
 LOCAL_DISKGRAPH_DATA=/fast/ssd make compose-local
 ```
 
-See `docker/compose/README.md` for full details.
+See `apps/studio/docker/compose/README.md` for full details.
 
 ## Images Required
 
@@ -160,7 +160,7 @@ docker compose \
 
 `docker-compose.singlehost.yml` defines the core services. `docker-compose.singlehost.postgres.yml` adds bundled Postgres and the Postgres health dependencies. `docker-compose.singlehost.gpu.yml` adds the NVIDIA device reservation to the pool worker. Omitting the Postgres overlay is intended for external/BYO Postgres after firstboot has stored the StateDB DSN in mounted secrets. Omitting the GPU overlay starts all services but disables GPU access for train/predict activities.
 
-The boot, restart, and watchdog scripts in `deploy/shared/scripts/` already include all three files.
+The boot, restart, and watchdog scripts in `apps/studio/deploy/shared/scripts/` already include all three files.
 
 For BYO Postgres, provide these structured metadata keys at first boot:
 
@@ -218,7 +218,7 @@ Deploy config is rendered at first boot from template:
 - Template: `/opt/kumo/configs/deploy_env_config.template.json`
 - Rendered: `/etc/kumo/deploy_env_config.json`
 
-Deployment values come from EC2 user-data (simple `key: value` pairs). See `deploy/shared/scripts/kumo-firstboot.sh`.
+Deployment values come from EC2 user-data (simple `key: value` pairs). See `apps/studio/deploy/shared/scripts/kumo-firstboot.sh`.
 
 | Key | Default | Description |
 |-----|---------|-------------|

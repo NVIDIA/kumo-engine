@@ -87,7 +87,7 @@ fresh random negatives, so repeated requests for the same IDs can differ.
 Existing length-planned iteration retains its planner and cache behavior.
 
 Direct Cargo tests need the platform feature flags used by the wheel build.
-From `packages/diskgraph`, run on x86_64:
+From `packages/data/diskgraph`, run on x86_64:
 
 ```bash
 RUSTFLAGS="-C target-feature=+aes,+sse2" cargo test -p diskgraph-runtime

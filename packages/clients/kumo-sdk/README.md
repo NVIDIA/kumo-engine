@@ -136,10 +136,10 @@ or isolation from concurrent writers or readers.
 From a prepared repository environment, install the colocated API and SDK:
 
 ```bash
-uv pip install -e packages/kumo-api
-uv pip install -e packages/kumo-sdk
+uv pip install -e packages/contracts/kumo-api
+uv pip install -e packages/clients/kumo-sdk
 ```
 
 Package automation lives in `.github/workflows/kumo-sdk-*` at the repository
-root. See the [publication guide](../../scripts/release/README.md#service-sdk-publication)
+root. See the [publication guide](../../../development/tooling/scripts/release/README.md#service-sdk-publication)
 for release controls.

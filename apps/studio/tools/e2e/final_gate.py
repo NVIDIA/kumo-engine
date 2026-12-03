@@ -58,7 +58,7 @@ def _black_box_command() -> list[str]:
         command.extend(["-n", workers])
     elif _pytest_xdist_available():
         command.extend(["-n", "auto"])
-    command.append("test/rest/integ/black_box")
+    command.append("apps/studio/test/rest/integ/black_box")
     return command
 
 
@@ -164,15 +164,15 @@ def gate_steps() -> list[GateStep]:
                 sys.executable,
                 "-m",
                 "pytest",
-                "test/statedb",
-                "test/rest/public/test_public_api_persist_dir.py",
-                "test/rest/public/test_public_api_projects.py",
-                "test/rest/public/test_public_api_groups.py",
-                "test/rest/public/test_public_api_data_source.py",
-                "test/rest/public/test_public_api_graph.py",
-                "test/rest/public/test_public_gen_train_table_router.py",
-                "test/tools/sdk/test_demo_jobs_to_sdk.py",
-                "tools/tests/test_db_metadata_cutover.py",
+                "apps/studio/test/statedb",
+                "apps/studio/test/rest/public/test_public_api_persist_dir.py",
+                "apps/studio/test/rest/public/test_public_api_projects.py",
+                "apps/studio/test/rest/public/test_public_api_groups.py",
+                "apps/studio/test/rest/public/test_public_api_data_source.py",
+                "apps/studio/test/rest/public/test_public_api_graph.py",
+                "apps/studio/test/rest/public/test_public_gen_train_table_router.py",
+                "apps/studio/test/tools/sdk/test_demo_jobs_to_sdk.py",
+                "apps/studio/tools/tests/test_db_metadata_cutover.py",
             ],
             env={},
             note=("Represents the migrated Phase 1/StateDB unit coverage. "
@@ -186,8 +186,9 @@ def gate_steps() -> list[GateStep]:
             command=[
                 "bash",
                 "-c",
-                "paths='statedb rest/public tools test/statedb "
-                "test/rest/public test/tools'; "
+                "paths='apps/studio/statedb apps/studio/rest/public "
+                "apps/studio/tools apps/studio/test/statedb "
+                "apps/studio/test/rest/public apps/studio/test/tools'; "
                 "flake8 $paths && isort --check $paths",
             ],
             env={},
@@ -201,7 +202,7 @@ def gate_steps() -> list[GateStep]:
             name="UI Playwright local stack",
             command=[
                 "bash",
-                "scripts/run_playwright_local_stack.sh",
+                "development/tooling/scripts/run_playwright_local_stack.sh",
                 "--reuse-stack",
                 "--skip-build",
             ],

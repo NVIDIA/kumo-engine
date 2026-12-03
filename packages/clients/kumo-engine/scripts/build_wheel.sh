@@ -15,7 +15,7 @@
 # install and `SnowflakeConnector` raises ImportError until the extra is added.
 #
 # Versioning: the root VERSION file is the source of truth, shared with kumo-sdk,
-# the platform and the charts (scripts/stamp_version.py copies it into
+# the platform and the charts (development/tooling/scripts/stamp_version.py copies it into
 # kumo.engine._version, which the wheel's metadata reads). A plain run stamps `<version>+<short commit>`
 # (a local version, which PyPI rejects, so dev builds cannot be published by
 # accident); `--release` stamps exactly `<version>`. CI only passes --release
@@ -27,22 +27,10 @@
 # constraint for the resulting wheel. Linux uses manylinux_<MAX_GLIBC>,
 # backed by check_glibc_floor. macOS and Windows inherit DiskGraph's native tag.
 #
-# Bundled first-party and native components:
-#
-#     every            ${KUMO_REPO}/packages/* -- kumo-engine, kumo-core,
-#     packages/ dist   kumo-api, kumo-pql, kumo-snowflake, kumo-s3,
-#                      kumo-databricks, kumo-bigquery, kumo-gcs, ... every
-#                      directory with a pyproject.toml or setup.py, EXCEPT
-#                      kumo-sdk: it ships the hosted `kumoai_studio` SDK,
-#                      and this wheel is the local-only closure.
-#     kumo-pytorch     packages/experimental/kumo-pytorch -- `kumo.pytorch`,
-#                      the only bundled package from packages/experimental/
-#     diskgraph        packages/diskgraph -- native abi3 extension plus the
-#                      standalone `ingest` binary
-#
-# kumo-api, kumo-pql, kumo-core, kumo-pytorch and every provider are always
-# bundled.
-# kumo-glove-6b-50d stays a PyPI dependency of the `text` extra.
+# Bundled first-party components are explicitly listed in
+# packages/engine-bundle.txt. DiskGraph (packages/data/diskgraph) is built
+# separately as a native abi3 wheel. Workspace membership does not imply bundling.
+# kumo-glove-6b-50d stays a PyPI dependency of the text extra.
 #
 # Everything else (torch, torch-geometric, pytorch-frame, pytorch-lightning,
 # tensorboard, optuna, ...) stays a normal Requires-Dist that pip resolves
@@ -51,7 +39,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd -P)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd -P)"
 
 # --------------------------------------------------------------------------
 # Defaults. Every one of these is overridable by flag or environment.
@@ -144,9 +132,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-LOCAL_ROOT="${KUMO_REPO}/packages/kumo-engine"
+LOCAL_ROOT="${KUMO_REPO}/packages/clients/kumo-engine"
 : "${OUTPUT_DIR:=${LOCAL_ROOT}/dist}"
-DISKGRAPH_SOURCE="${KUMO_REPO}/packages/diskgraph"
+DISKGRAPH_SOURCE="${KUMO_REPO}/packages/data/diskgraph"
 
 log() { echo "[wheel] $*" >&2; }
 die() { echo "[wheel] ERROR: $*" >&2; exit 1; }
@@ -176,7 +164,7 @@ command -v "${PYTHON}" >/dev/null 2>&1 || die "no ${PYTHON} on PATH"
 
 [ -d "${KUMO_REPO}/packages" ] \
     || die "no kumo monorepo at ${KUMO_REPO} (pass --kumo-repo)"
-[ -d "${LOCAL_ROOT}" ] || die "${KUMO_REPO} has no packages/kumo-engine"
+[ -d "${LOCAL_ROOT}" ] || die "${KUMO_REPO} has no packages/clients/kumo-engine"
 FIRST_PARTY_LICENSE="${KUMO_REPO}/LICENSE"
 [ -f "${FIRST_PARTY_LICENSE}" ] \
     || die "no first-party license at ${FIRST_PARTY_LICENSE}"
@@ -223,7 +211,7 @@ WHEELS="${WORK}/wheels"
 mkdir -p "${WHEELS}"
 # Provenance, one `<wheel filename>\t<classification>\t<origin>` row per
 # component. The merge step turns it into kumo_bundle_manifest.json, and
-# scripts/gen_third_party.py checks the classifications.
+# development/tooling/scripts/gen_third_party.py checks the classifications.
 COMPONENTS="${WORK}/components.tsv"
 : > "${COMPONENTS}"
 
@@ -243,30 +231,25 @@ record() {
 }
 
 # --------------------------------------------------------------------------
-# 1) The first-party pure-Python distributions: every packages/* directory
-#    except kumo-sdk (the hosted `kumoai_studio` SDK, not part of the local
-#    closure) and the native DiskGraph build below. A new provider package
-#    ships the moment it lands under packages/, but merge_wheels.py refuses
-#    to build until kumo-engine declares an extra that reaches it.
+# 1) The explicitly listed first-party pure-Python distributions.
 # --------------------------------------------------------------------------
 KUMO_REPO_DIRTY=""
 if [ -n "$(git -C "${KUMO_REPO}" status --porcelain -- packages 2>/dev/null)" ]; then
     KUMO_REPO_DIRTY="+local changes"
 fi
-for pkg_dir in "${KUMO_REPO}"/packages/*/ \
-        "${KUMO_REPO}/packages/experimental/kumo-pytorch/"; do
-    pkg_name="$(basename "${pkg_dir}")"
-    # Of packages/experimental/, only kumo-pytorch (listed above) is released.
-    case "${pkg_name}" in kumo-sdk|diskgraph|experimental) continue ;; esac
-    [ -f "${pkg_dir}pyproject.toml" ] || [ -f "${pkg_dir}setup.py" ] || continue
+while IFS= read -r package_path || [ -n "$package_path" ]; do
+    case "$package_path" in ''|\#*) continue ;; esac
+    pkg_dir="${KUMO_REPO}/packages/${package_path}/"
+    pkg_name="$(basename "$package_path")"
+    [ -f "${pkg_dir}pyproject.toml" ] || die "missing bundled project: $package_path"
     dist_glob="${pkg_name//-/_}-*.whl"
     log "building ${pkg_name} from ${pkg_dir}"
     "${PYTHON}" -m pip wheel --no-deps -q -w "${WHEELS}" "${pkg_dir}"
     record "${dist_glob}" kumo-first-party \
         "${pkg_dir%/} @ ${KUMO_REPO_HEAD}${KUMO_REPO_DIRTY}"
-done
+done < "${KUMO_REPO}/packages/engine-bundle.txt"
 # --------------------------------------------------------------------------
-# 2) DiskGraph, from packages/diskgraph. The wheel is abi3, so one build
+# 2) DiskGraph, from packages/data/diskgraph. The wheel is abi3, so one build
 #    serves every CPython at or above its floor, and it is not linked against
 #    torch, so it is torch-version-independent.
 # --------------------------------------------------------------------------
@@ -364,7 +347,7 @@ fi
 # --------------------------------------------------------------------------
 # 3) Generate the legal payload and combined license expression.
 # --------------------------------------------------------------------------
-NOTICE_GENERATOR="${KUMO_REPO}/scripts/gen_third_party.py"
+NOTICE_GENERATOR="${KUMO_REPO}/development/tooling/scripts/gen_third_party.py"
 [ -f "${NOTICE_GENERATOR}" ] || die "no notice generator at ${NOTICE_GENERATOR}"
 NOTICE_ARTIFACT_ARGS=(
     --artifact diskgraph-extension

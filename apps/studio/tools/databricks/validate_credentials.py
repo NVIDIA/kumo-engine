@@ -4,7 +4,7 @@
 """Script to validate Databricks credential formats.
 
 Example usage:
-python tools/databricks/validate_credentials.py \
+python apps/studio/tools/databricks/validate_credentials.py \
     --client_id <client_id> \
     --client_secret <client_secret> \
     --cluster_id <cluster_id> \

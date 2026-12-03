@@ -9,10 +9,10 @@ from urllib.parse import parse_qs, urlparse
 
 from scripts import seed_playwright_local_stack as seed
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_FIXTURE_PATH = (_REPO_ROOT / 'test/rest/integ/test_cases' /
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_FIXTURE_PATH = (_REPO_ROOT / 'apps/studio/test/rest/integ/test_cases' /
                  'test_e2e_fixtures.json')
-_CONNECTOR_ARGS_PATH = (_REPO_ROOT / 'test/rest/integ/connector_args' /
+_CONNECTOR_ARGS_PATH = (_REPO_ROOT / 'apps/studio/test/rest/integ/connector_args' /
                         'test_e2e_connector_args.json')
 _PLAYWRIGHT_WORKFLOW_PATH = (_REPO_ROOT / '.github/workflows' /
                              'playwright_ui.yml')

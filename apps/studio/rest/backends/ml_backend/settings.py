@@ -14,7 +14,7 @@ _ONE_MILLION = 1000000
 # DEV/TEST training-config override (shrink epochs/experiments so dev & test
 # jobs finish fast), applied by MLBackendSettings.parse_from_env in non-prod
 # deploy modes. Mirrors TRAINING_CFG_FAST_DEV/TRAINING_CFG_CPU_TEST in
-# rest/backends/ml_backend/worker.py.
+# apps/studio/rest/backends/ml_backend/worker.py.
 _DEV_TRAINING_CFG_OVERRIDE = {
     'max_epochs': 5,
     'num_experiments': 2,
@@ -109,9 +109,9 @@ class MLBackendSettings:
 
         This lets an in-process MLJobBackend be constructed in the REST/public
         apps (which have no WorkerEnv). It deliberately MIRRORS the worker's
-        ``rest/backends/ml_backend/worker.py:generate_ml_backend_settings`` and
+        ``apps/studio/rest/backends/ml_backend/worker.py:generate_ml_backend_settings`` and
         must be kept in sync with it; the EnvVar names/types/defaults match
-        ``_ml_backend_env_variables`` in ``temporalio_commons/worker_main.py``.
+        ``_ml_backend_env_variables`` in ``apps/studio/temporalio_commons/worker_main.py``.
         (The worker keeps its own WorkerEnv-based builder so it still honors
         per-test ``env_var_test_override`` injection; unifying the two behind a
         shared assembler is a follow-up once integ-validated.)

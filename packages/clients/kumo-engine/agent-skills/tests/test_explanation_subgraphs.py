@@ -11,11 +11,11 @@ import ast
 import re
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-ARTIFACTS = (REPO / 'agent-skills' / 'skills' / 'kumo-model-explanations' / 'references' /
-             'artifacts.md')
-KUMOAPI = REPO / 'packages' / 'kumo-api' / 'kumoapi' / 'explain' / 'subgraph.py'
-CORE = REPO / 'packages' / 'kumo-core' / 'src' / 'kumo_core'
+REPO = Path(__file__).resolve().parents[5]
+ARTIFACTS = (Path(__file__).resolve().parents[1] / 'skills' / 'kumo-model-explanations' /
+             'references' / 'artifacts.md')
+KUMOAPI = REPO / 'packages/contracts/kumo-api/kumoapi/explain/subgraph.py'
+CORE = REPO / 'packages/runtime/kumo-core/src/kumo_core'
 SUBGRAPH_TYPES = ('Subgraph', 'SubgraphStore', 'SubgraphNode', 'AggregatedNodes',
                   'SubgraphFeatureStore', 'Feature')
 

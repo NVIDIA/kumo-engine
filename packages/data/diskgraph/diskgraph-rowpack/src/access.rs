@@ -610,7 +610,7 @@ pub fn parse_string_as_int64_array(s: &str) -> Result<Vec<i64>> {
 /// Split `s` on `delim` and drop empty tokens (leading, trailing, middle).
 /// Matches GraphEngine PySpark behavior:
 /// `pyspark.sql.functions.split(col, sep)` then `filter(elem != '')`
-/// (`kumo/data/data_processing_backend/pyspark_processing_backend.py:267`).
+/// (`apps/studio/kumo/data/data_processing_backend/pyspark_processing_backend.py:267`).
 /// Examples: `""` → `[]`, `"a,"` → `["a"]`, `"a,,b"` → `["a","b"]`,
 /// `",a,"` → `["a"]`.
 #[inline]

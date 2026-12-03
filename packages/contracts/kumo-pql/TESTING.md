@@ -1,6 +1,6 @@
 # TESTING.md — kumo-pql
 
-Run these commands from `packages/kumo-pql` after installing the in-tree API and
+Run these commands from `packages/contracts/kumo-pql` after installing the in-tree API and
 PQL package: `pip install -e ../kumo-api -e '.[test]'`.
 
 ## Framework
@@ -88,8 +88,8 @@ This fixture is the standard mock graph used across all test modules. Use it rat
 From the monorepo root, run hooks on the changed PQL paths, or on staged files:
 
 ```bash
-pre-commit run --files packages/kumo-pql/kumopql/parser/visitor.py  # example changed file
-pre-commit run  # staged files
+python dev pre-commit run --files packages/contracts/kumo-pql/kumopql/parser/visitor.py  # example changed file
+python dev pre-commit run  # staged files
 ```
 
 Avoid `--all-files` for a routine PQL change; it scans the whole monorepo.

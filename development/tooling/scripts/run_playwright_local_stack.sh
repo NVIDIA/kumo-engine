@@ -5,9 +5,9 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UI_DIR="$REPO_ROOT/ui"
-ENV_FILE="$REPO_ROOT/docker/compose/.env.compose-playwright-ci"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+UI_DIR="$REPO_ROOT/apps/studio/ui"
+ENV_FILE="$REPO_ROOT/apps/studio/docker/compose/.env.compose-playwright-ci"
 LOG_DIR="${PLAYWRIGHT_LOCAL_LOG_DIR:-/tmp/kumo-playwright/logs}"
 
 REUSE_STACK=0
@@ -23,7 +23,7 @@ TOTAL_TIMEOUT_SECONDS="${PLAYWRIGHT_LOCAL_STACK_TOTAL_TIMEOUT_SECONDS:-3600}"
 
 usage() {
     cat <<'USAGE'
-Usage: scripts/run_playwright_local_stack.sh [options]
+Usage: development/tooling/scripts/run_playwright_local_stack.sh [options]
 
 Options:
   --reuse-stack        Reuse the currently running compose stack.
@@ -162,7 +162,7 @@ mkdir -p \
     "$PLAYWRIGHT_DATAPLANE_ROOT/artifacts/$STACK" \
     "$PLAYWRIGHT_DATAPLANE_ROOT/$STACK/data-persist-dir/data_backend_cache" \
     "$PLAYWRIGHT_CSV_HOST_ROOT"
-cp -R "$REPO_ROOT/test/csv_data/." "$PLAYWRIGHT_CSV_HOST_ROOT/"
+cp -R "$REPO_ROOT/apps/studio/test/csv_data/." "$PLAYWRIGHT_CSV_HOST_ROOT/"
 chmod -R 777 "$PLAYWRIGHT_DATAPLANE_ROOT" 2>/dev/null || true
 
 if [[ "$REUSE_STACK" != "1" ]]; then
@@ -219,15 +219,15 @@ if [[ "$SKIP_SEED" != "1" ]]; then
     seed_copy_timeout="${PLAYWRIGHT_SEED_COPY_TIMEOUT_SECONDS:-60}"
     seed_copy_timeout="$(bounded_phase_timeout "$seed_copy_timeout" "Playwright local stack seed fixture copy")"
     timeout --kill-after=10s "${seed_copy_timeout}s" \
-        docker cp "$REPO_ROOT/test/rest/integ/test_cases/test_e2e_fixtures.json" "$rest_container:/tmp/playwright-e2e-fixtures.json"
+        docker cp "$REPO_ROOT/apps/studio/test/rest/integ/test_cases/test_e2e_fixtures.json" "$rest_container:/tmp/playwright-e2e-fixtures.json"
     seed_copy_timeout="${PLAYWRIGHT_SEED_COPY_TIMEOUT_SECONDS:-60}"
     seed_copy_timeout="$(bounded_phase_timeout "$seed_copy_timeout" "Playwright local stack seed connector copy")"
     timeout --kill-after=10s "${seed_copy_timeout}s" \
-        docker cp "$REPO_ROOT/test/rest/integ/connector_args/test_e2e_connector_args.json" "$rest_container:/tmp/playwright-e2e-connectors.json"
+        docker cp "$REPO_ROOT/apps/studio/test/rest/integ/connector_args/test_e2e_connector_args.json" "$rest_container:/tmp/playwright-e2e-connectors.json"
     seed_copy_timeout="${PLAYWRIGHT_SEED_COPY_TIMEOUT_SECONDS:-60}"
     seed_copy_timeout="$(bounded_phase_timeout "$seed_copy_timeout" "Playwright local stack seed script copy")"
     timeout --kill-after=10s "${seed_copy_timeout}s" \
-        docker cp "$REPO_ROOT/scripts/seed_playwright_local_stack.py" "$rest_container:/tmp/seed_playwright_local_stack.py"
+        docker cp "$REPO_ROOT/development/tooling/scripts/seed_playwright_local_stack.py" "$rest_container:/tmp/seed_playwright_local_stack.py"
 
     echo "==> Seeding local Playwright stack (timeout ${seed_exec_timeout}s)"
     set +e

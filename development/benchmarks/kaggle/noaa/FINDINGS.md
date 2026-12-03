@@ -1073,41 +1073,42 @@ package.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # One-time: the external stage, then one typed copy of all 2.9B observations
 # (250.8 s on KUMO_L).
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/probe_noaa_fixture.py
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/build_noaa_tables.py --raw-only
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/probe_noaa_fixture.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/build_noaa_tables.py --raw-only
 
 # What the three queries compile to; costs a second and needs no data.
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/probe_noaa_query.py --variants
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/probe_noaa_query.py --variants
 
 # Every matrix claim, and what the targets are worth without a model.
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/probe_noaa_stats.py --all
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/probe_noaa_target.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/probe_noaa_stats.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/probe_noaa_target.py --all
 
 # Build one tier and run one row on it, sampling free disk throughout.
 # Scales: tiny | smoke | small | part | half | full (parts per 10,000 of
 # station_id). Rows: 5 | 8 | 11. The tier tables are shared by all three rows,
 # so the second and third invocations skip the build.
-scripts/kaggle/noaa/run_noaa_tier.sh 5 tiny
-scripts/kaggle/noaa/run_noaa_tier.sh 8 tiny
-scripts/kaggle/noaa/run_noaa_tier.sh 5 smoke
+development/benchmarks/kaggle/noaa/run_noaa_tier.sh 5 tiny
+development/benchmarks/kaggle/noaa/run_noaa_tier.sh 8 tiny
+development/benchmarks/kaggle/noaa/run_noaa_tier.sh 5 smoke
 
 # Row 11's five variants (S9). Only the last completes end to end, and it is
 # not a forecast. Horizons 2, 3 and 4 fail in ~5 minutes; horizon 1 trains for
 # ~33 minutes and then fails in batch prediction.
-scripts/kaggle/noaa/run_noaa_tier.sh 11 tiny                       # FORECAST 4
+development/benchmarks/kaggle/noaa/run_noaa_tier.sh 11 tiny                       # FORECAST 4
 for n in 3 2 1; do
-    scripts/kaggle/noaa/run_noaa_tier.sh 11 tiny --forecast-length $n
+    development/benchmarks/kaggle/noaa/run_noaa_tier.sh 11 tiny --forecast-length $n
 done
-scripts/kaggle/noaa/run_noaa_tier.sh 11 tiny --forecast-length 0   # regression
+development/benchmarks/kaggle/noaa/run_noaa_tier.sh 11 tiny --forecast-length 0   # regression
 
 # Re-score a finished run without retraining. Batch predictions are durable, so
 # this is how every run in the Runs table was put under one metric definition
 # even though they were not all run with the same version of the script.
-"$KUMO_SDK_PYTHON" scripts/kaggle/noaa/run_noaa_local.py --row 8 --scale tiny \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/noaa/run_noaa_local.py --row 8 --scale tiny \
     --rescore /mnt/localssd/kumo-noaa/artifacts/predictions/<job>/predictions.parquet
 ```
 

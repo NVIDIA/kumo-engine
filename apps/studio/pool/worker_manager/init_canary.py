@@ -205,7 +205,7 @@ CANARY_ENABLED = os.environ.get(
 # runtime overflow to the eph tier.
 #
 # The controller runs under a NAMESPACED Role with no cluster-scoped ``nodes``
-# RBAC (by design - see helm/kumo-helm role-workload-manager), so it cannot
+# RBAC (by design - see apps/studio/helm/kumo-helm role-workload-manager), so it cannot
 # auto-detect whether an ephemeral node pool exists. Hence an explicit opt-OUT
 # rather than node-inventory autodetection: the eph canary runs UNLESS
 # POOL_INIT_EPHEMERAL_CANARY_ENABLED is falsey. The CACHE canary - the tier

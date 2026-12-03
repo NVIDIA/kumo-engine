@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# docker build -f examples/mlops/sagemaker/Dockerfile -t kumo-engine-sagemaker <wheel dir>
+# docker build -f packages/clients/kumo-engine/examples/mlops/sagemaker/Dockerfile -t kumo-engine-sagemaker <wheel dir>
 # <wheel dir> holds the kumo-engine, kumo-core, kumo-api, kumo-pql, kumo-s3 and
 # diskgraph wheels; --build-arg TORCH=cpu for CPU.
 FROM python:3.12-slim

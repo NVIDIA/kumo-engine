@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 DIRECTORY = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/databricks_notebook'
+).parents[4] / 'packages/clients/kumo-engine/test/databricks_notebook'
 
 
 class Provider:
@@ -363,7 +363,7 @@ def test_actual_graph_entrypoint_persists_before_attempt_upload(
 
 def test_manual_workflow_runs_one_sweep_before_notebooks():
     workflow = yaml.safe_load(
-        (DIRECTORY.parents[3] /
+        (DIRECTORY.parents[4] /
          '.github/workflows/kumo-engine-databricks-notebook.yml').read_text())
     found = []
     for job in workflow['jobs'].values():

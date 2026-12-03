@@ -12,8 +12,8 @@ from unittest.mock import Mock
 
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] /
-          'packages/kumo-engine/test/desktop_reload_qualification.py')
+SCRIPT = (Path(__file__).resolve().parents[4] /
+          'packages/clients/kumo-engine/test/desktop_reload_qualification.py')
 SPEC = importlib.util.spec_from_file_location('desktop_reload', SCRIPT)
 RELOAD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RELOAD)

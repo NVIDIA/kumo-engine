@@ -10,7 +10,7 @@ import process from "node:process";
 
 import { describe, expect, it } from "vitest";
 
-const repoRoot = resolve(import.meta.dirname, "../../..");
+const repoRoot = resolve(import.meta.dirname, "../../../../..");
 const skillScript = (name) =>
     resolve(repoRoot, ".agents/skills/build-ui/scripts", name);
 const workflowPath = resolve(repoRoot, ".github/workflows/build-ui-agent.yml");

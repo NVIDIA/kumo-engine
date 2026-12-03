@@ -84,7 +84,7 @@ storage.
 
 ## Runtime-created resources
 
-Review `pool/` as well as chart manifests. Pool workers require their configured
+Review `apps/studio/pool/` as well as chart manifests. Pool workers require their configured
 storage, identity, secret mounts, labels, and scheduling constraints.
 `global.podAnnotations` is not propagated to runtime pool pods; arrange required
 mesh/other admission behavior through operator-controlled mechanisms.

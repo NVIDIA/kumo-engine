@@ -3,13 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 r"""The Kumo platform's version providers for `kumo_core.version`.
 
-Both are registered by the root `setup.py` in the `kumo_core.version_providers`
+Both are registered by `apps/studio/setup.py` in the `kumo_core.version_providers`
 entry-point group, and must stay cheap to import:
 
 * `container-file`: platform images record the image version (a commit SHA or
   `nightly-<date>`) in `~/kumo_version.txt`.
 * `release-version`: the release version in the root `VERSION` file, stamped
-  into :data:`RELEASE_VERSION` by `scripts/stamp_version.py`, for an installed
+  into :data:`RELEASE_VERSION` by `development/tooling/scripts/stamp_version.py`, for an installed
   (non-editable) platform with no version file. Source checkouts defer, so they
   still report their git revision.
 """

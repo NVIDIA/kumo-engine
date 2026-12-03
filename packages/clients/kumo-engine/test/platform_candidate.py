@@ -11,10 +11,9 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-PRODUCT_PATHS = ('packages', 'VERSION', 'pyproject.toml', 'setup.py', 'tools',
-                 'scripts', 'uv.lock', '.cargo', 'LICENSE', 'THIRD-PARTY.txt',
-                 '3rdparty/notices', 'agent-skills/skills',
-                 'agent-skills/scripts/package_skill.py')
+PRODUCT_PATHS = ('packages', 'VERSION', 'pyproject.toml', 'apps/studio/setup.py',
+                 'apps/studio/tools', 'development/tooling/scripts', 'uv.lock', '.cargo',
+                 'LICENSE', 'THIRD-PARTY.txt', 'development/third-party/notices')
 EXCLUDED = ('test', 'tests', 'docs')
 
 
@@ -66,7 +65,7 @@ def artifact_outputs(candidate):
 
 
 def prepare(wheel, source, output, github_run=None):
-    repository = Path(__file__).resolve().parents[3]
+    repository = Path(__file__).resolve().parents[4]
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repository,
                                    text=True).strip()
     if (source != head or not re.fullmatch('[a-f0-9]{40}', source)
@@ -115,7 +114,7 @@ def main():
     parser.add_argument('--source-ref', default='HEAD')
     parser.add_argument('--github-output', type=Path)
     args = parser.parse_args()
-    repo = Path(__file__).resolve().parents[3]
+    repo = Path(__file__).resolve().parents[4]
     if args.wheel:
         if args.output is None or args.github_output:
             parser.error(

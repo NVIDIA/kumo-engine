@@ -88,7 +88,7 @@ describe("screenshot catalog", () => {
     const absoluteSourceFiles = collectSourceFiles(srcRoot);
     const sourceFiles = absoluteSourceFiles.map(
         (filePath) =>
-            `ui/src/${relative(srcRoot, filePath).replaceAll("\\", "/")}`
+            `apps/studio/ui/src/${relative(srcRoot, filePath).replaceAll("\\", "/")}`
     );
     const implementationSource = absoluteSourceFiles
         .filter((filePath) => !filePath.includes("/src/screenshot/"))

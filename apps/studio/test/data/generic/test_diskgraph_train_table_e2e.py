@@ -11,15 +11,15 @@ Temporal dev server required.
 
 Why this layer is new:
 
-- Existing ``test_diskgraph_*`` files in ``test/data/`` and ``test/engine/``
+- Existing ``test_diskgraph_*`` files in ``apps/studio/test/data/`` and ``apps/studio/test/engine/``
   mock the wheel — they do not exercise per-token observation or the
   array-output writer arm against real parquet.
-- ``test/rest/integ/test_diskgraph_e2e.py`` runs the real wheel, but only
+- ``apps/studio/test/rest/integ/test_diskgraph_e2e.py`` runs the real wheel, but only
   through the full Temporal-backed REST harness against a single hardcoded
   PQL (regression task, no multicategorical column). 5–15 min per run;
   assertions are coarse (training success + RMSE bounds), not per-entity
   TARGET tokens.
-- ``test/pquery/train_table_generator/test_nodepred_train_generator.py``
+- ``apps/studio/test/pquery/train_table_generator/test_nodepred_train_generator.py``
   covers generator behavior without exercising the DiskGraph wheel.
 
 This file establishes the missing unit-scale e2e layer: real wheel, small
@@ -53,7 +53,7 @@ Run with::
 
     source ~/work/kumo/venv/bin/activate
     cd ~/work/kumo
-    pytest test/data/generic/test_diskgraph_train_table_e2e.py -v
+    pytest apps/studio/test/data/generic/test_diskgraph_train_table_e2e.py -v
 """
 from __future__ import annotations
 

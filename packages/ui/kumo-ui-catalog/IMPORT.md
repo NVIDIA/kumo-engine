@@ -12,7 +12,7 @@ and local fallback styling remain unchanged.
 
 The package is an internal, private npm package in the public monorepo; it
 is not published separately. The UI keeps `@kumo-ai/kumo-ui-catalog` imports
-and resolves them with a relative file dependency. From `ui/`, run
+and resolves them with a relative file dependency. From `apps/studio/ui/`, run
 `npm run install:catalog`, then `npm ci` and `npm run build`. Catalog-only
 commands run from this directory after `npm ci --legacy-peer-deps`.
 

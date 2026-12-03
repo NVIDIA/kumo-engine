@@ -2,14 +2,15 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+export PYTHONPATH := $(CURDIR)/apps/studio:$(CURDIR)/development/tooling:$(CURDIR)/development/testing:$(PYTHONPATH)
 # Usage
 # -----
 # macOS defaults to port 12000; other platforms default to port 10000.
 # CGROUP_CONFIG=auto NUMS=2 make devserver      # Two equal fenced devservers
 # CGROUP_CONFIG='{"train-a":{"cpus":32,"memory_gib":200}}' make devserver
 # UNFENCED=1 NUMS=1 make devserver              # Explicit shared-host opt-out
-# DISABLE_AUTH=true is set in rest/devserver/.env by default
-# UI_CATALOG_DEV=1 make devserver               # Use default catalog path (packages/kumo-ui-catalog)
+# DISABLE_AUTH=true is set in apps/studio/rest/devserver/.env by default
+# UI_CATALOG_DEV=1 make devserver               # Use default catalog path (packages/ui/kumo-ui-catalog)
 # UI_CATALOG_DEV=1 UI_CATALOG_PATH=/path/to/catalog make devserver
 x ?= $()
 DEVSERVER_PLATFORM ?= $(shell uname -s)
@@ -33,12 +34,12 @@ devserver_kumo_home = $(or $(KUMO_HOME),$(DEVSERVER_KUMO_HOME),$(devserver_defau
 # An explicit deploy config is intentionally independent of CGROUP_CONFIG.
 # It is useful for a locally supplied connector/identity policy without
 # introducing another named devserver profile.
-devserver_config_file = $(or $(DEVSERVER_CONFIG_FILE),rest/devserver/configs/$(or $(variant),default).json)
+devserver_config_file = $(or $(DEVSERVER_CONFIG_FILE),apps/studio/rest/devserver/configs/$(or $(variant),default).json)
 
 # UI Catalog development mode
 # UI_CATALOG_DEV=1 enables catalog development with hot-reload
-# UI_CATALOG_PATH overrides the default path (packages/kumo-ui-catalog)
-DEFAULT_UI_CATALOG_PATH := $(abspath packages/kumo-ui-catalog)
+# UI_CATALOG_PATH overrides the default path (packages/ui/kumo-ui-catalog)
+DEFAULT_UI_CATALOG_PATH := $(abspath packages/ui/kumo-ui-catalog)
 catalog_path_arg ?= $()
 ifdef UI_CATALOG_DEV
   ifeq ($(UI_CATALOG_DEV),1)
@@ -56,11 +57,11 @@ endif
 # Clean NPM cache
 clean-npm-modules:
 	@if [ "$(CLEAN_MODULES)" = "1" ]; then \
-		sudo rm -rf ui/node_modules; \
+		sudo rm -rf apps/studio/ui/node_modules; \
 	fi
 
 install-venv:
-	./scripts/install_venv.sh
+	./development/tooling/scripts/install_venv.sh
 
 install-tools:
 	mise install
@@ -91,70 +92,68 @@ KUMO_CORE_MIGRATED_PATHS := \
 	test-kumo-core-consumers test-kumo-core-gpu
 
 test-kumo-core:
-	cd packages/kumo-core && $(KUMO_CORE_PYTHON) -m pytest --cov=kumo_core --cov-report=term-missing --cov-report=xml
+	cd packages/runtime/kumo-core && $(KUMO_CORE_PYTHON) -m pytest --cov=kumo_core --cov-report=term-missing --cov-report=xml
 
 check-kumo-core:
-	cd packages/kumo-core && uvx --from flake8==6.1.0 flake8 --config ../../setup.cfg --select F src tests
-	cd packages/kumo-core && uvx ty==0.0.23 check --python ../../.venv --extra-search-path ../kumo-api $(KUMO_CORE_MIGRATED_PATHS)
-	uvx pyroma==5.0.0 --min=9 packages/kumo-core
+	cd packages/runtime/kumo-core && uvx --from flake8==6.1.0 flake8 --config $(CURDIR)/development/config/setup.cfg --select F src tests
+	cd packages/runtime/kumo-core && uvx ty==0.0.23 check --python $(CURDIR)/.venv --extra-search-path $(CURDIR)/packages/contracts/kumo-api $(KUMO_CORE_MIGRATED_PATHS)
+	uvx pyroma==5.0.0 --min=9 packages/runtime/kumo-core
 
 test-kumo-core-artifact:
 	@set -eu; \
 	tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	uv build --quiet --wheel --sdist --out-dir "$$tmp/dist" packages/kumo-core; \
-	uv build --quiet --wheel --out-dir "$$tmp/dist" packages/kumo-api; \
+	uv build --quiet --wheel --sdist --out-dir "$$tmp/dist" packages/runtime/kumo-core; \
+	uv build --quiet --wheel --out-dir "$$tmp/dist" packages/contracts/kumo-api; \
 	test -n "$$(find "$$tmp/dist" -maxdepth 1 -name '*.tar.gz' -print -quit)"; \
 	uv pip install --quiet --target "$$tmp/site" --no-deps --force-reinstall "$$tmp"/dist/*.whl; \
 	cd "$$tmp"; \
-	MPLCONFIGDIR="$$tmp/matplotlib" PYTHONPATH="$$tmp/site" "$(KUMO_CORE_PYTHON)" "$(CURDIR)/tools/ci/kumo_core_artifact_smoke.py" --forbid-prefix "$(CURDIR)"
+	MPLCONFIGDIR="$$tmp/matplotlib" PYTHONPATH="$$tmp/site" "$(KUMO_CORE_PYTHON)" "$(CURDIR)/development/tooling/ci/kumo_core_artifact_smoke.py" --forbid-prefix "$(CURDIR)"
 
 test-kumo-core-consumers:
-	PYTHONPATH=packages/kumo-core/src $(KUMO_CORE_PYTHON) -m pytest \
-		test/automl/test_searcher.py \
-		test/config/test_encoder.py \
-		test/config/test_mixin.py \
-		test/data/generic/test_diskgraph_runtime_adapter.py \
-		test/engine/test_diskgraph_category_counts.py \
-		test/engine/test_diskgraph_task_dataset_spec.py \
-		test/explain \
-		test/rest/test_evaluation_statistics.py \
-		test/train/test_diskgraph_nested_trainer.py \
-		test/train/test_trainer.py \
-		test/pool/test_images.py \
-		test/pool/test_worker_main.py
+	PYTHONPATH=packages/runtime/kumo-core/src $(KUMO_CORE_PYTHON) -m pytest \
+		apps/studio/test/config/test_encoder.py \
+		apps/studio/test/config/test_mixin.py \
+		apps/studio/test/engine/test_diskgraph_category_counts.py \
+		apps/studio/test/engine/test_diskgraph_task_dataset_spec.py \
+		apps/studio/test/explain \
+		apps/studio/test/rest/test_evaluation_statistics.py \
+		apps/studio/test/train/test_diskgraph_nested_trainer.py \
+		apps/studio/test/train/test_trainer.py \
+		apps/studio/test/pool/test_images.py \
+		apps/studio/test/pool/test_worker_main.py
 
 test-kumo-core-gpu:
-	cd packages/kumo-core && $(KUMO_CORE_PYTHON) -m pytest -k cuda --cov=kumo_core --cov-report=term-missing --cov-report=xml
+	cd packages/runtime/kumo-core && $(KUMO_CORE_PYTHON) -m pytest -k cuda --cov=kumo_core --cov-report=term-missing --cov-report=xml
 
 # Updates Python packages required by Kumo to their latest versions and
 # reinstalls Kumo.
 update-packages:
-	./scripts/update_packages.sh
+	./development/tooling/scripts/update_packages.sh
 
-# Build and install DiskGraph from packages/diskgraph.
+# Build and install DiskGraph from packages/data/diskgraph.
 install-diskgraph:
-	./scripts/diskgraph install
+	./development/tooling/scripts/diskgraph install
 
 # SQL console for local SQLite DB
 sqlite:
-	./scripts/sqlite_sql_console.sh
+	./development/tooling/scripts/sqlite_sql_console.sh
 
 # Spin up a local Temporal cluster, no-op if it's already running.
 up-local-temporal:
-	./scripts/up_local_temporal_cli.sh
+	./development/tooling/scripts/up_local_temporal_cli.sh
 
 # Spin down a local Temporal cluster if it's already running.
 down-local-temporal:
 	tmux kill-session -t $${TEMPORAL_SESSION_NAME:-local_temporal} || true
 
-# Deploy config for each variant is in rest/devserver/configs/<variant>.json.
+# Deploy config for each variant is in apps/studio/rest/devserver/configs/<variant>.json.
 # Usage:
 #   make devserver                    # default = singlehost diskgraph
 #   make devserver variant=k8s        # Diskgraph pool + K8s (runs setup wizard)
 #   make devserver variant=local      # local Temporal (offline)
 #
-#   ls rest/devserver/configs/        # see all available variants
+#   ls apps/studio/rest/devserver/configs/        # see all available variants
 #
 # variant=k8s: devserver itself runs the setup wizard once it has
 # loaded .env + resolved deploy_env(), so the canonical tenant name
@@ -203,7 +202,7 @@ devserver-local-postgres: up-local-temporal up-local-postgres
 # attached devserver (interactive tmux) like the legacy path; pass DETACHED=1
 # to run it in the background instead.
 devserver-oidc: up-local-temporal clean-npm-modules
-	@bash rest/devserver/scripts/setup_oidc.sh
+	@bash apps/studio/rest/devserver/scripts/setup_oidc.sh
 	KUMO_HOME="$(devserver_kumo_home)" \
 	DEPLOY_STAGE=dev_local \
 	DEPLOY_ENV_CONFIG_FILE=/tmp/kumo-oidc-secrets/oidc.rendered.json \
@@ -214,27 +213,27 @@ devserver-oidc: up-local-temporal clean-npm-modules
 # Local Postgres for the venv devserver variants. This is a small
 # Docker-backed helper, not the full Docker devserver/compose-local stack.
 up-local-postgres:
-	./scripts/up_local_postgres.sh
+	./development/tooling/scripts/up_local_postgres.sh
 
 down-local-postgres:
-	./scripts/down_local_postgres.sh
+	./development/tooling/scripts/down_local_postgres.sh
 
-# Mirrors the env-file stacking that scripts/compose-local-preflight.sh
+# Mirrors the env-file stacking that development/tooling/scripts/compose-local-preflight.sh
 # performs so that targets which invoke $(_COMPOSE_LOCAL) directly — most
 # importantly compose-local-down and compose-local-logs — see the same
 # environment as the preflight-launched stack. Without this, local override
 # settings are silently ignored when bringing the stack down or tailing logs.
-_COMPOSE_LOCAL_BASE_ENV_FILE := $(or $(COMPOSE_LOCAL_BASE_ENV_FILE),docker/compose/.env.compose-local)
+_COMPOSE_LOCAL_BASE_ENV_FILE := $(or $(COMPOSE_LOCAL_BASE_ENV_FILE),apps/studio/docker/compose/.env.compose-local)
 _COMPOSE_LOCAL_EXTRA_ENV_FILES := $(foreach f,$(COMPOSE_LOCAL_EXTRA_ENV_FILES),--env-file $(f))
 _COMPOSE_LOCAL_ENV_FILES := --env-file $(_COMPOSE_LOCAL_BASE_ENV_FILE) \
-  $(if $(wildcard docker/compose/.env.compose-local.local),--env-file docker/compose/.env.compose-local.local,) \
+  $(if $(wildcard apps/studio/docker/compose/.env.compose-local.local),--env-file apps/studio/docker/compose/.env.compose-local.local,) \
   $(_COMPOSE_LOCAL_EXTRA_ENV_FILES)
 _COMPOSE_LOCAL_EXTRA_COMPOSE_FILES := $(foreach f,$(COMPOSE_LOCAL_EXTRA_COMPOSE_FILES),-f $(f))
-_COMPOSE_LOCAL_POSTGRES_MODE := $(shell scripts/lib/resolve-postgres-mode.sh docker/compose/.env.compose-local docker/compose/.env.compose-local.local $(COMPOSE_LOCAL_EXTRA_ENV_FILES))
+_COMPOSE_LOCAL_POSTGRES_MODE := $(shell development/tooling/scripts/lib/resolve-postgres-mode.sh apps/studio/docker/compose/.env.compose-local apps/studio/docker/compose/.env.compose-local.local $(COMPOSE_LOCAL_EXTRA_ENV_FILES))
 ifeq ($(_COMPOSE_LOCAL_POSTGRES_MODE),)
 $(error Failed to resolve KUMO_POSTGRES_MODE)
 endif
-_COMPOSE_LOCAL_POSTGRES_FILES := $(if $(filter external,$(_COMPOSE_LOCAL_POSTGRES_MODE)),,-f docker/compose/docker-compose.singlehost.postgres.yml)
+_COMPOSE_LOCAL_POSTGRES_FILES := $(if $(filter external,$(_COMPOSE_LOCAL_POSTGRES_MODE)),,-f apps/studio/docker/compose/docker-compose.singlehost.postgres.yml)
 
 _DOCKER_COMPOSE := $(or $(DOCKER_COMPOSE),$(shell \
 	if docker compose version >/dev/null 2>&1; then \
@@ -248,10 +247,10 @@ _DOCKER_COMPOSE := $(or $(DOCKER_COMPOSE),$(shell \
 	fi))
 
 _COMPOSE_LOCAL = $(_DOCKER_COMPOSE) \
-  -f docker/compose/docker-compose.singlehost.yml \
+  -f apps/studio/docker/compose/docker-compose.singlehost.yml \
   $(_COMPOSE_LOCAL_POSTGRES_FILES) \
   $(_COMPOSE_LOCAL_GPU_FILES) \
-  -f docker/compose/docker-compose.production-local.override.yml \
+  -f apps/studio/docker/compose/docker-compose.production-local.override.yml \
   $(_COMPOSE_LOCAL_EXTRA_COMPOSE_FILES) \
   $(_COMPOSE_LOCAL_ENV_FILES) \
   -p $${STACK:-$${COMPOSE_PROJECT_NAME:-kumo}}
@@ -259,7 +258,7 @@ _COMPOSE_LOCAL = $(_DOCKER_COMPOSE) \
 _COMPOSE_LOCAL_STACK_SUFFIX := $(or $(STACK),$(COMPOSE_PROJECT_NAME),kumo)
 _COMPOSE_LOCAL_BACKEND_HASH := .compose-local-backend-hash.$(_COMPOSE_LOCAL_STACK_SUFFIX)
 _COMPOSE_LOCAL_UI_HASH     := .compose-local-ui-hash.$(_COMPOSE_LOCAL_STACK_SUFFIX)
-_COMPOSE_LOCAL_IMAGE_TAG   := $(or $(KUMO_IMAGE_TAG),$(shell scripts/lib/resolve-image-tag.sh $(_COMPOSE_LOCAL_BASE_ENV_FILE) docker/compose/.env.compose-local.local))
+_COMPOSE_LOCAL_IMAGE_TAG   := $(or $(KUMO_IMAGE_TAG),$(shell development/tooling/scripts/lib/resolve-image-tag.sh $(_COMPOSE_LOCAL_BASE_ENV_FILE) apps/studio/docker/compose/.env.compose-local.local))
 _ECR_REGISTRY              := 926922431314.dkr.ecr.us-west-2.amazonaws.com
 # Tags that signal "build from local source"; anything else (commit hash,
 # nightly-<date>, ...) triggers an ECR pull.
@@ -278,39 +277,39 @@ _COMPOSE_LOCAL_BACKEND_VARIANT := $(shell \
 	else \
 		printf cpu; \
 	fi)
-_COMPOSE_LOCAL_GPU_FILES = $(if $(filter gpu,$(_COMPOSE_LOCAL_BACKEND_VARIANT)),-f docker/compose/docker-compose.singlehost.gpu.yml,)
+_COMPOSE_LOCAL_GPU_FILES = $(if $(filter gpu,$(_COMPOSE_LOCAL_BACKEND_VARIANT)),-f apps/studio/docker/compose/docker-compose.singlehost.gpu.yml,)
 
 # Paths whose contents are baked into the backend image. An explicit allowlist
-# (rather than "everything except ui/") so unrelated repo files — docs,
+# (rather than "everything except apps/studio/ui/") so unrelated repo files — docs,
 # scripts, agent config — don't force a backend rebuild.
 _COMPOSE_LOCAL_BACKEND_PATHS := \
-    kumo packages/kumo-api packages/kumo-core packages/kumo-snowflake \
-    packages/kumo-bigquery packages/kumo-databricks \
-    packages/kumo-s3 \
-    rest temporalio_commons pool statedb service_framework \
-    pyproject.toml setup.py setup.cfg bin \
-    docker/Dockerfile.kumo_backend_cpu docker/Dockerfile.kumo_backend_gpu \
-    docker/kumodeps_base \
-    docker/install_postgres_ca_bundles docker/postgres-ca-bundles \
-    docker/build_diskgraph_wheel scripts/diskgraph \
-    scripts/build_faiss_gpu_amd64_wheel.sh scripts/build_faiss_gpu_arm64_wheel.sh \
-    docker/diskgraph-source \
-    docker/install_glove_files \
-    docker/busyloop.sh
+    apps/studio/kumo packages/contracts/kumo-api packages/runtime/kumo-core packages/integrations/kumo-snowflake \
+    packages/integrations/kumo-bigquery packages/integrations/kumo-databricks \
+    packages/integrations/kumo-s3 \
+    apps/studio/rest apps/studio/temporalio_commons apps/studio/pool apps/studio/statedb apps/studio/service_framework \
+    pyproject.toml apps/studio/pyproject.toml apps/studio/setup.py apps/studio/bin \
+    apps/studio/docker/Dockerfile.kumo_backend_cpu apps/studio/docker/Dockerfile.kumo_backend_gpu \
+    apps/studio/docker/kumodeps_base \
+    apps/studio/docker/install_postgres_ca_bundles apps/studio/docker/postgres-ca-bundles \
+    apps/studio/docker/build_diskgraph_wheel development/tooling/scripts/diskgraph \
+    development/tooling/scripts/build_faiss_gpu_amd64_wheel.sh development/tooling/scripts/build_faiss_gpu_arm64_wheel.sh \
+    apps/studio/docker/diskgraph-source \
+    apps/studio/docker/install_glove_files \
+    apps/studio/docker/busyloop.sh
 
 # Paths whose contents are baked into the UI image, including the docker-side
 # entrypoint and nginx configuration.
 _COMPOSE_LOCAL_UI_PATHS := \
-    ui packages/kumo-ui-catalog \
-    docker/Dockerfile.ui docker/docker-entrypoint-ui.sh \
-    docker/nginx.ui.conf docker/busyloop.sh
+    apps/studio/ui packages/ui/kumo-ui-catalog \
+    apps/studio/docker/Dockerfile.ui apps/studio/docker/docker-entrypoint-ui.sh \
+    apps/studio/docker/nginx.ui.conf apps/studio/docker/busyloop.sh
 
 # Hash commands. Each emits a one-line shell pipeline computing a content
 # digest over the allowlist plus build-time dependency selections.
 _COMPOSE_LOCAL_BACKEND_HASH_CMD = { \
     git log --format=%H -1 -- $(_COMPOSE_LOCAL_BACKEND_PATHS) 2>/dev/null; \
     git status --porcelain -- $(_COMPOSE_LOCAL_BACKEND_PATHS) 2>/dev/null; \
-    ./scripts/diskgraph hash-source; \
+    development/tooling/scripts/diskgraph hash-source; \
 } | md5sum | cut -d' ' -f1
 
 _COMPOSE_LOCAL_UI_HASH_CMD = { \
@@ -319,14 +318,14 @@ _COMPOSE_LOCAL_UI_HASH_CMD = { \
 } | md5sum | cut -d' ' -f1
 
 compose-local-build-backend:
-	KUMO_BACKEND_VARIANT=cpu KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) $(MAKE) -f docker/Makefile build-backend-local
+	KUMO_BACKEND_VARIANT=cpu KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) $(MAKE) -f apps/studio/docker/Makefile build-backend-local
 	@if [ "$(_COMPOSE_LOCAL_BACKEND_VARIANT)" = "gpu" ]; then \
-	    KUMO_BACKEND_VARIANT=gpu KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) $(MAKE) -f docker/Makefile build-backend-local; \
+	    KUMO_BACKEND_VARIANT=gpu KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) $(MAKE) -f apps/studio/docker/Makefile build-backend-local; \
 	fi
 	@$(_COMPOSE_LOCAL_BACKEND_HASH_CMD) > $(_COMPOSE_LOCAL_BACKEND_HASH)
 
 compose-local-build-ui:
-	KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) UI_CATALOG_DEV="$(UI_CATALOG_DEV)" UI_CATALOG_PATH="$(UI_CATALOG_PATH)" $(MAKE) -f docker/Makefile build-ui-local
+	KUMO_IMAGE_TAG=$(_COMPOSE_LOCAL_IMAGE_TAG) UI_CATALOG_DEV="$(UI_CATALOG_DEV)" UI_CATALOG_PATH="$(UI_CATALOG_PATH)" $(MAKE) -f apps/studio/docker/Makefile build-ui-local
 	@$(_COMPOSE_LOCAL_UI_HASH_CMD) > $(_COMPOSE_LOCAL_UI_HASH)
 
 compose-local-build: compose-local-build-backend compose-local-build-ui
@@ -407,7 +406,7 @@ compose-local:
 	KUMO_IMAGE_TAG="$(_COMPOSE_LOCAL_IMAGE_TAG)" \
 	KUMO_BACKEND_VARIANT="$(_COMPOSE_LOCAL_BACKEND_VARIANT)" \
 	KUMO_POOL_WORKER_IMAGE="kumo/kumo-backend-$(_COMPOSE_LOCAL_BACKEND_VARIANT):$(_COMPOSE_LOCAL_IMAGE_TAG)" \
-	bash scripts/compose-local-preflight.sh
+	bash development/tooling/scripts/compose-local-preflight.sh
 
 compose-local-down:
 	$(_COMPOSE_LOCAL) down
@@ -433,17 +432,17 @@ BATCH_VALIDATION_LEGACY_PORT ?= 8001
 BATCH_VALIDATION_TTNG_PORT ?= 8888
 BATCH_VALIDATION_BUILD_UI ?= 1
 
-_BATCH_VALIDATION_COMPOSE_FILE := docker/compose/docker-compose.batch-validation.yml
-_BATCH_VALIDATION_ENV_FILE := docker/compose/env.batch-validation
+_BATCH_VALIDATION_COMPOSE_FILE := apps/studio/docker/compose/docker-compose.batch-validation.yml
+_BATCH_VALIDATION_ENV_FILE := apps/studio/docker/compose/env.batch-validation
 _BATCH_VALIDATION_EXTRA := \
   COMPOSE_LOCAL_EXTRA_COMPOSE_FILES=$(_BATCH_VALIDATION_COMPOSE_FILE) \
   COMPOSE_LOCAL_EXTRA_ENV_FILES=$(_BATCH_VALIDATION_ENV_FILE)
 _BATCH_VALIDATION_COMPOSE = $(_DOCKER_COMPOSE) \
-  -f docker/compose/docker-compose.singlehost.yml \
+  -f apps/studio/docker/compose/docker-compose.singlehost.yml \
   $(_COMPOSE_LOCAL_POSTGRES_FILES) \
-  -f docker/compose/docker-compose.production-local.override.yml \
+  -f apps/studio/docker/compose/docker-compose.production-local.override.yml \
   -f $(_BATCH_VALIDATION_COMPOSE_FILE) \
-  --env-file docker/compose/.env.compose-local \
+  --env-file apps/studio/docker/compose/.env.compose-local \
   --env-file $(_BATCH_VALIDATION_ENV_FILE)
 
 .PHONY: batch-validation-build batch-validation-build-ui \
@@ -516,7 +515,7 @@ batch-validation-up-legacy:
 	DISKGRAPH_DATA_ROOT=$(BATCH_VALIDATION_DISKGRAPH_DATA_ROOT) \
 	NGINX_PORT=$(BATCH_VALIDATION_LEGACY_PORT) \
 	$(_BATCH_VALIDATION_EXTRA) \
-	    bash scripts/compose-local-preflight.sh
+	    bash development/tooling/scripts/compose-local-preflight.sh
 
 batch-validation-up-ttng:
 	STACK=kumo-ttng \
@@ -532,7 +531,7 @@ batch-validation-up-ttng:
 	DISKGRAPH_DATA_ROOT=$(BATCH_VALIDATION_DISKGRAPH_DATA_ROOT) \
 	NGINX_PORT=$(BATCH_VALIDATION_TTNG_PORT) \
 	$(_BATCH_VALIDATION_EXTRA) \
-	    bash scripts/compose-local-preflight.sh
+	    bash development/tooling/scripts/compose-local-preflight.sh
 
 batch-validation-down: batch-validation-down-legacy batch-validation-down-ttng
 
@@ -595,25 +594,25 @@ batch-validation-logs-ttng:
 	$(_BATCH_VALIDATION_COMPOSE) -p kumo-ttng logs -f
 
 playwright-local-stack:
-	./scripts/run_playwright_local_stack.sh
+	./development/tooling/scripts/run_playwright_local_stack.sh
 
 playwright-local-stack-headed:
-	./scripts/run_playwright_local_stack.sh -- --headed
+	./development/tooling/scripts/run_playwright_local_stack.sh -- --headed
 
 playwright-local-stack-seed:
-	./scripts/run_playwright_local_stack.sh --skip-tests
+	./development/tooling/scripts/run_playwright_local_stack.sh --skip-tests
 
 playwright-local-stack-seed-existing:
-	./scripts/run_playwright_local_stack.sh --reuse-stack --skip-build --skip-tests
+	./development/tooling/scripts/run_playwright_local_stack.sh --reuse-stack --skip-build --skip-tests
 
 playwright-local-stack-down:
-	COMPOSE_LOCAL_BASE_ENV_FILE=docker/compose/.env.compose-playwright-ci STACK=playwright $(MAKE) compose-local-down
+	COMPOSE_LOCAL_BASE_ENV_FILE=apps/studio/docker/compose/.env.compose-playwright-ci STACK=playwright $(MAKE) compose-local-down
 
 # Delete all persistent data needed to run the REST API and UI. It is necessary
 # to delete this when a backwards-incompatible change is made to the DB schema.
 reset-devserver:
 	$(MAKE) CLEAN_MODULES=1 clean-npm-modules
-	python3 rest/scripts/reset_devserver.py
+	python3 apps/studio/rest/scripts/reset_devserver.py
 	@if minikube -p minikube status >/dev/null 2>&1; then \
 		minikube update-context && kubectl config current-context && kubectl -n devtest delete jobs --all; \
 	else \
@@ -622,7 +621,7 @@ reset-devserver:
 
 reset-devserver-local:
 	$(MAKE) CLEAN_MODULES=1 clean-npm-modules
-	python3 rest/scripts/reset_devserver.py --local
+	python3 apps/studio/rest/scripts/reset_devserver.py --local
 	@if minikube -p minikube status >/dev/null 2>&1; then \
 		minikube update-context && kubectl config current-context && kubectl -n devtest delete jobs --all; \
 	else \
@@ -630,18 +629,18 @@ reset-devserver-local:
 	fi
 
 telemetry:
-	./monitoring/monitoring.sh
+	./apps/studio/monitoring/monitoring.sh
 
 minikube-get-pods:
 	minikube update-context && kubectl config current-context && kubectl -n devtest get pods
 
 install-all-dependencies:
-	./scripts/install_all_dependencies.sh $(INSTALL_FLAGS)
+	./development/tooling/scripts/install_all_dependencies.sh $(INSTALL_FLAGS)
 
 generate-ui-client-code:
-	DEPLOY_STAGE=dev_local python3 rest/scripts/download_schema.py
-	cd ui && rm -rf src/gen/v0/
-	cd ui && rm -rf src/gen/v1/
-	cd ui && npx orval
-	cd ui && npm run inject-zod-schemas
-	cd ui && npm run lint-format-codegen
+	DEPLOY_STAGE=dev_local python3 apps/studio/rest/scripts/download_schema.py
+	cd apps/studio/ui && rm -rf src/gen/v0/
+	cd apps/studio/ui && rm -rf src/gen/v1/
+	cd apps/studio/ui && npx orval
+	cd apps/studio/ui && npm run inject-zod-schemas
+	cd apps/studio/ui && npm run lint-format-codegen

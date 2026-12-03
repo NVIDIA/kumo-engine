@@ -47,7 +47,7 @@ def read_candidate(path):
     descriptor = json.loads(path.read_text())
     sys.path.insert(0, str(HERE.parent))
     from platform_candidate import verify
-    verify(HERE.parents[3], descriptor)
+    verify(HERE.parents[4], descriptor)
     candidate = descriptor['candidate']
     if (not re.fullmatch(r'kumo_engine-[A-Za-z0-9_.+\-]+\.whl',
                          candidate.get('wheel_file', ''))
@@ -276,7 +276,7 @@ def submit_and_wait(client, config, spec, content, root, timeout,
 
 
 def committed_graph_sources():
-    repo = HERE.parents[3]
+    repo = HERE.parents[4]
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo,
                                      text=True).strip()
     paths = list(HERE.glob('*.py')) + list(HERE.glob('*.cjs')) + [
@@ -320,7 +320,7 @@ def execute(args, root):
     ]:
         assets[name], content = asset(client, config['volume'], name, expected,
                                       local)
-    repo = HERE.parents[3]
+    repo = HERE.parents[4]
     attempt = uuid.uuid4().hex[:12]
     path = config['workspace_dir'] + '/kumo-test-graph-' + attempt
     spec = dict(attempt=attempt, assets=assets, candidate=candidate,
@@ -336,7 +336,7 @@ def execute(args, root):
         modules = {}
         with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
             for name in MODULES:
-                relative = 'packages/kumo-engine/kumo/engine/' + name
+                relative = 'packages/clients/kumo-engine/kumo/engine/' + name
                 content = subprocess.check_output(
                     ['git', 'show', commit + ':' + relative], cwd=repo)
                 if content != archive.read('kumo/engine/' + name):

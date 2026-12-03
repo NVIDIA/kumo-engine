@@ -7,7 +7,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/build_faiss_gpu_arm64_wheel.sh [--python <python>] [--cuda <cu126|cu130>]
+Usage: development/tooling/scripts/build_faiss_gpu_arm64_wheel.sh [--python <python>] [--cuda <cu126|cu130>]
 
 Build a local faiss-gpu wheel for Linux ARM GPU development. Official
 faiss-gpu PyPI wheels are x86_64-only, so local ARM GPU setups need a compatible wheel in a
@@ -17,7 +17,7 @@ for GPUs other than the locally visible device.
 EOF
 }
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 PYTHON_BIN="${VENV_PYTHON:-${REPO_ROOT}/.venv/bin/python}"
 CUDA="${CUDA:-cu130}"
 FAISS_GPU_VERSION="${FAISS_GPU_VERSION:-1.14.3}"

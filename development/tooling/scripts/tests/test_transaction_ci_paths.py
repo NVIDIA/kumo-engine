@@ -49,8 +49,8 @@ def test_unrelated_diff_does_not_run_package(repository) -> None:
 @pytest.mark.parametrize("path", [
     "packages/experimental/kumo-transaction/new.py",
     ".github/workflows/transaction-blueprint.yml",
-    "scripts/check_license_headers.py",
-    "setup.cfg",
+    "development/tooling/scripts/check_license_headers.py",
+    "development/config/setup.cfg",
 ])
 def test_package_and_integration_policy_changes_run_checks(
         repository, path: str) -> None:
@@ -78,7 +78,7 @@ def test_missing_or_invalid_revisions_fail_instead_of_skipping(
 
 
 def test_required_status_is_not_hidden_by_event_path_filters() -> None:
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[4]
     path = root / ".github/workflows/transaction-blueprint.yml"
     workflow = yaml.safe_load(path.read_text())
     triggers = workflow.get("on", workflow.get(True))
@@ -98,4 +98,4 @@ def test_required_status_is_not_hidden_by_event_path_filters() -> None:
     command = shlex.split(wheel_step["run"].splitlines()[-1])
     checker = command[command.index("python") + 1]
     resolved = (root / wheel_step["working-directory"] / checker).resolve()
-    assert resolved == root / "scripts/check_python_license_metadata.py"
+    assert resolved == root / "development/tooling/scripts/check_python_license_metadata.py"

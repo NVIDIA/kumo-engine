@@ -6,7 +6,7 @@
 
 Usage:
     .venv/bin/python -m tools.statedb_pytest \
-        test/statedb/db/test_runtime.py::test_state_db_sqlite_write_and_read_tx
+        apps/studio/test/statedb/db/test_runtime.py::test_state_db_sqlite_write_and_read_tx
 
 Run this from the repo root, outside restricted sandboxes. The runner is for
 narrow StateDB slices only; it adds a pytest timeout so fixture/test hangs fail
@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 
 DEFAULT_SMOKE_TEST = (
-    "test/statedb/db/test_runtime.py::test_state_db_sqlite_write_and_read_tx"
+    "apps/studio/test/statedb/db/test_runtime.py::test_state_db_sqlite_write_and_read_tx"
 )
 
 
@@ -35,16 +35,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
             "Examples:\n"
             "  .venv/bin/python -m tools.statedb_pytest\n"
             "  .venv/bin/python -m tools.statedb_pytest "
-            "test/statedb/db/test_schema_bootstrap.py::"
+            "apps/studio/test/statedb/db/test_schema_bootstrap.py::"
             "test_bootstrap_sqlite_creates_schema_for_empty_target\n"
-            "  .venv/bin/python -m tools.statedb_pytest -- -k sqlite test/statedb\n"
+            "  .venv/bin/python -m tools.statedb_pytest -- -k sqlite apps/studio/test/statedb\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--include-parent-conftest",
         action="store_true",
-        help="load parent conftests such as test/conftest.py",
+        help="load parent conftests such as apps/studio/test/conftest.py",
     )
     parser.add_argument(
         "--timeout-seconds",
@@ -97,7 +97,7 @@ def _install_wall_timeout(seconds: int) -> None:
 def _pytest_args(args: argparse.Namespace) -> list[str]:
     pytest_args: list[str] = []
     if not args.include_parent_conftest:
-        pytest_args.append("--confcutdir=test/statedb")
+        pytest_args.append("--confcutdir=apps/studio/test/statedb")
     if args.timeout_seconds > 0:
         pytest_args.extend([
             f"--timeout={args.timeout_seconds}",

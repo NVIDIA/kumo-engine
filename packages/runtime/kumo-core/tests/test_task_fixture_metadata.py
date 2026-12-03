@@ -21,7 +21,7 @@ from kumoapi.typing import ColStatType, Stype
 @pytest.fixture
 def task_fixtures(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """Load the fixture module without unrelated service package initialization."""
-    path = Path(__file__).parents[3] / "kumo/testing/fixtures/task.py"
+    path = Path(__file__).resolve().parents[4] / 'apps/studio/kumo/testing/fixtures/task.py'
     spec = spec_from_file_location("service_task_fixture_metadata", path)
     assert spec is not None and spec.loader is not None
     module = module_from_spec(spec)

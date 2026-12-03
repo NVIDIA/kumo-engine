@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 # Phase 1b converted-owner smoke extracted from
-# test/rest/integ/test_diskgraph_public_api_e2e.py::
+# apps/studio/test/rest/integ/test_diskgraph_public_api_e2e.py::
 # test_diskgraph_decoupled_training_and_prediction. Keep this file raw
 # HTTP/JSON only; the original owner retains diskgraph filesystem/config
 # assertions that are not part of the black-box gate.

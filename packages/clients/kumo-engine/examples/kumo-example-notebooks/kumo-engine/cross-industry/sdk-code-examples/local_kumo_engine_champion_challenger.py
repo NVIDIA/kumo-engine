@@ -6,7 +6,7 @@ The champion must have excluded the comparison rows from training, tuning,
 and all refits. Reusing its saved split plan does not prove this exclusion;
 verify the champion training history before interpreting the Brier comparison.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_retail/generate.py --dataset fashion --output-dir ./example-data/fashion
 Pass ./example-data/fashion as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

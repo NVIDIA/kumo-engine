@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 DIRECTORY = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/snowflake_notebook'
+).parents[4] / 'packages/clients/kumo-engine/test/snowflake_notebook'
 
 
 @pytest.fixture
@@ -328,7 +328,7 @@ def test_customer_lifecycle_requires_its_declared_receipts_and_workload_identity
 def test_customer_payload_pins_committed_sources_and_dependency_inventory(
         modules, monkeypatch, tmp_path, dirty, package_environment):
     launch, prepare, _ = modules
-    repo = DIRECTORY.parents[3]
+    repo = DIRECTORY.parents[4]
     workload = DIRECTORY.parent / 'wheel_mlops_pytorch_snowflake.py'
     helper = DIRECTORY.parent / 'wheel_mlops_pytorch.py'
     descriptor = json.loads(

@@ -1,9 +1,9 @@
 # Installed-wheel platform qualification
 
-The [wheel workflow](../../.github/workflows/kumo-engine-wheel.yml) builds the
+The [wheel workflow](../../../.github/workflows/kumo-engine-wheel.yml) builds the
 candidate once and gates release attachment on the reusable
-[platform smoke](../../.github/workflows/kumo-engine-platform-smoke.yml) and
-[desktop reload](../../.github/workflows/kumo-engine-desktop-reload.yml) checks.
+[platform smoke](../../../.github/workflows/kumo-engine-platform-smoke.yml) and
+[desktop reload](../../../.github/workflows/kumo-engine-desktop-reload.yml) checks.
 For a rehearsal, select **Kumo Engine - Build and publish wheel**, **Run
 workflow**, and the candidate branch. Manual runs save artifacts without
 attaching or publishing a release.
@@ -33,5 +33,5 @@ and Visual C++ runtime prerequisites.
 Consumer jobs rebuild no native artifacts. WSL checks the Linux guest kernel;
 an ordinary Linux runner cannot substitute for WSL. The existing Linux CUDA
 and macOS build checks remain separate. See the
-[release guide](../../docs/development/releasing-kumo-engine.md) for the broader
+[release guide](../../../docs/development/releasing-kumo-engine.md) for the broader
 manual desktop matrix and publication approval procedure.

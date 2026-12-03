@@ -5,7 +5,7 @@
 from pathlib import Path
 
 _SDK_ROOT = Path(__file__).resolve().parents[1]
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = Path(__file__).resolve().parents[4]
 _WORKFLOW = _REPO_ROOT / ".github/workflows/kumo-sdk-test-integration.yml"
 _INTEGRATION_AUTH_FILES = (
     _WORKFLOW,

@@ -9,7 +9,7 @@ principal a write runs as is the one a read runs as.
 
 It is short for the same reason the reader is: the load itself belongs to
 :mod:`~kumo_databricks.write`, which the hosted platform runs as
-well -- ``rest/backends/ml_backend/artifact_export.py``'s
+well -- ``apps/studio/rest/backends/ml_backend/artifact_export.py``'s
 ``write_artifact_to_databricks`` reaches it through
 ``DatabricksConnector.write_artifacts_to_table``. What this module adds is the
 two things only a *local* caller knows: that the artifact is one frame in

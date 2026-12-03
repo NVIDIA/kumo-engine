@@ -41,7 +41,7 @@ def parse_query_string_v2(
         # parser's actionable diagnostic surfaces on validate/model_plan
         # instead of being masked as a generic "contact Kumo support" 500.
         # `from None` keeps the raw query out of the exception chain, matching
-        # the parser-input handling at rest/driver/pquery_logic.py:200-207.
+        # the parser-input handling at apps/studio/rest/driver/pquery_logic.py:200-207.
         raise ValidationException(
             title="Invalid predictive query",
             message=str(error),

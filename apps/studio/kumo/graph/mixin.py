@@ -22,7 +22,7 @@ T = TypeVar("T")
 def raise_post_materialization(func):
     r"""Decorator that blocks mutating methods after a `_HasData`-bearing
     object has been materialized. The exception message is part of the
-    public contract and is asserted by `test/graph/test_graph.py`; do not
+    public contract and is asserted by `apps/studio/test/graph/test_graph.py`; do not
     change the wording.
     """
     @functools.wraps(func)

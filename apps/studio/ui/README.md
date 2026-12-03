@@ -6,7 +6,7 @@ If you want to run the default configuration using docker (recommended), run
 the following from the root of the kumo repository.
 
 ```bash
-./scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label>
+./development/tooling/scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label>
 ```
 
 Args:
@@ -29,7 +29,7 @@ API port directly. Use `localhost` in the browser, especially for OIDC.
     sudo apt install nodejs
     ```
 
-2. From the monorepo's `ui/` directory, build the in-tree catalog and install
+2. From the monorepo's `apps/studio/ui/` directory, build the in-tree catalog and install
    the UI dependencies:
 
     ```bash
@@ -38,7 +38,7 @@ API port directly. Use `localhost` in the browser, especially for OIDC.
     ```
 
     `@kumo-ai/kumo-ui-catalog` is a local file dependency on
-    `packages/kumo-ui-catalog`. No separate checkout or GitHub credential is
+    `packages/ui/kumo-ui-catalog`. No separate checkout or GitHub credential is
     needed. Rebuild the catalog after changing it, or use hot reload below.
 
 ## Configuring the API origin
@@ -97,7 +97,7 @@ The page will reload when any change is made.
 
 ## Developing with Local UI Catalog
 
-The catalog lives in `packages/kumo-ui-catalog`. After installing dependencies
+The catalog lives in `packages/ui/kumo-ui-catalog`. After installing dependencies
 as above, hot reload can consume its source directly instead of its built output.
 
 ### Running with Local Catalog
@@ -142,10 +142,10 @@ UI_CATALOG_PATH=/path/to/catalog npm run local:catalog
 **Using Docker script directly:**
 
 ```bash
-./scripts/run_ui_devserver.sh <ui_port> <api_port> <label> [ui_catalog_path]
+./development/tooling/scripts/run_ui_devserver.sh <ui_port> <api_port> <label> [ui_catalog_path]
 
 # Example:
-./scripts/run_ui_devserver.sh 10000 10001 devserver packages/kumo-ui-catalog
+./development/tooling/scripts/run_ui_devserver.sh 10000 10001 devserver packages/ui/kumo-ui-catalog
 ```
 
 ## Build the app for production to the `build` folder.
@@ -201,7 +201,7 @@ The deployment CSP `script-src` carries no inline hash, so the shipped `index.ht
 ```
 git config --unset-all core.hooksPath
 pip install pre-commit
-pre-commit install
+python dev pre-commit install  # from the repository root
 ```
 
 3. On commit to branch, check if below line in present in pre-commit output
@@ -212,13 +212,13 @@ ui-lint-staged.......................Passed
 
 ## UI Testing
 
-Run `npm run test -- --run` for unit tests. See [UI commands](../docs/development/ui.md#commands) for the other focused checks.
+Run `npm run test -- --run` for unit tests. See [UI commands](../../../docs/development/ui.md#commands) for the other focused checks.
 
 ## Coding Guidelines
 
 Kumo UI coding guidelines : [Readme](docs/Coding_Guidelines.md)
 
-Shared conventions and recipes: [UI development](../docs/development/ui.md).
+Shared conventions and recipes: [UI development](../../../docs/development/ui.md).
 
 ## Agent Skills
 
@@ -275,7 +275,7 @@ Phase 9:  PR Creation        — rebase, push, release-notes label, gh pr create
 **Prerequisites (local):**
 - `gh` CLI authenticated
 - Dev server at `localhost:3000` (for visual testing)
-- Chrome DevTools MCP configured in `ui/.mcp.json` (optional)
+- Chrome DevTools MCP configured in `apps/studio/ui/.mcp.json` (optional)
 - Figma MCP (optional)
 
 #### GitHub Comment Trigger (Headless)
@@ -294,8 +294,8 @@ In headless mode:
 - `light` mode does not require screenshots
 - `standard` and `full` require workflow-owned screenshot capture in CI
 - Visual testing runs through the Playwright CI screenshot fallback when `CI_SCREENSHOT_SCRIPT` is configured
-- The agent writes `screenshot-plan.json`; the GitHub Actions workflow runs `ui/scripts/ci-screenshot.mjs`
-- The catalog is built from `packages/kumo-ui-catalog` in the same checkout
+- The agent writes `screenshot-plan.json`; the GitHub Actions workflow runs `apps/studio/ui/scripts/ci-screenshot.mjs`
+- The catalog is built from `packages/ui/kumo-ui-catalog` in the same checkout
 - Checkpoints are auto-approved unless hard blockers are detected
 - The PR is the human approval gate
 - Only users with write access can trigger
@@ -350,7 +350,7 @@ Use this skill when creating new components, pages, hooks, stores, or tests.
 
 ### `/review-ui` — Review PRs Against UI Standards
 
-Use this skill to review PRs that touch `ui/src/` files.
+Use this skill to review PRs that touch `apps/studio/ui/src/` files.
 
 ```bash
 /review-ui 12345              # Posts review comments to the PR on GitHub
@@ -374,15 +374,15 @@ Full rule list: `docs/development/ui-review.md`
 
 | File | Purpose |
 |------|---------|
-| `ui/CLAUDE.md` | Agent entry point; shared conventions live in `docs/development/ui.md` |
+| `apps/studio/ui/CLAUDE.md` | Agent entry point; shared conventions live in `docs/development/ui.md` |
 | `.agents/skills/build-ui/SKILL.md` | `/build-ui` skill definition (ticket-to-PR workflow) |
 | `.agents/skills/build-ui/references/headless-mode.md` | Headless mode behavior for GitHub comment trigger |
 | `.agents/skills/code-ui/SKILL.md` | `/code-ui` skill definition |
 | `.agents/skills/review-ui/SKILL.md` | `/review-ui` skill definition (30+ rules) |
 | `.agents/skills/code-ui/references/catalog-components.md` | Auto-generated catalog component reference |
 | `.github/workflows/build-ui-agent.yml` | GitHub Actions workflow for `/build-ui` comment trigger |
-| `packages/kumo-ui-catalog/CLAUDE.md` | Agent guide for the catalog package (patterns, stories, visual tests) |
-| `ui/docs/Coding_Guidelines.md` | Human-readable coding guidelines |
+| `packages/ui/kumo-ui-catalog/CLAUDE.md` | Agent guide for the catalog package (patterns, stories, visual tests) |
+| `apps/studio/ui/docs/Coding_Guidelines.md` | Human-readable coding guidelines |
 
 ### Keeping Docs Fresh
 
@@ -404,7 +404,7 @@ bash .agents/skills/code-ui/scripts/generate-catalog-docs.sh
 
 Docs - [orval](https://orval.dev/overview)
 
-Remove directory `v1` and `v0` from `ui/src/gen/` before running following command
+Remove directory `v1` and `v0` from `apps/studio/ui/src/gen/` before running following command
 
 ```
  sudo npx orval

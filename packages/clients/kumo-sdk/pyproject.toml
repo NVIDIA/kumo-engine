@@ -156,15 +156,6 @@ allowed-unresolved-imports = [
 include = ["test/**"]
 rules = { unresolved-import = "ignore", unresolved-attribute = "ignore" }
 
-# The Kaggle fixture builders and probes reach for two things no resolver can
-# see: `diskgraph`, a native extension not installed for the type-check job,
-# and a sibling row's build module pulled in through a runtime
-# `sys.path.insert`. Scoped to `unresolved-import` alone -- every other rule
-# is held over `scripts/**` exactly as it is over library code.
-[[tool.ty.overrides]]
-include = ["scripts/**"]
-rules = { unresolved-import = "ignore" }
-
 [[tool.ty.overrides]]
 include = ["examples/**"]
 rules = { unresolved-import = "ignore", unresolved-attribute = "ignore", unresolved-reference = "ignore", no-matching-overload = "ignore", unsupported-operator = "ignore", invalid-argument-type = "ignore" }

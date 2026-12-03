@@ -11,10 +11,10 @@ import ast
 import re
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
-SKILLS = REPO / 'agent-skills' / 'skills'
+REPO = Path(__file__).resolve().parents[5]
+SKILLS = Path(__file__).resolve().parents[1] / 'skills'
 SDK_REF = SKILLS / 'kumoai-reference' / 'references' / 'kumo_finetuning_sdk.md'
-OPTIONS = REPO / 'packages' / 'kumo-core' / 'src' / 'kumo_core' / 'prediction_options.py'
+OPTIONS = REPO / 'packages/runtime/kumo-core/src/kumo_core/prediction_options.py'
 
 # "must match/equal RANK TOP N", in either order, within one sentence or table row.
 COUPLED = re.compile(

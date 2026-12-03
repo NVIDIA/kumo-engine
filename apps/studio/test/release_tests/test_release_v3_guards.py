@@ -16,9 +16,9 @@ from test.release_tests.conftest import (
 
 import pytest
 
-START_KUMO3_RELEASE = (REPO_ROOT / "scripts" / "release" /
+START_KUMO3_RELEASE = (REPO_ROOT / "development/tooling/scripts" / "release" /
                        "start_kumo3_release.sh")
-KUMO3_HOTFIX_SCRIPT_REL = "scripts/release/make_kumo3_hotfix_release.sh"
+KUMO3_HOTFIX_SCRIPT_REL = "development/tooling/scripts/release/make_kumo3_hotfix_release.sh"
 V2_MAINTENANCE_REPO = "https://github.com/kumo-ai/kumo-v2-maintenance"
 
 
@@ -54,7 +54,7 @@ class HotfixRepo(SandboxRepo):
 def hotfix_repo(tmp_path):
     origin, root = init_sandbox_repo(tmp_path)
 
-    script_dir = root / "scripts" / "release"
+    script_dir = root / "development/tooling/scripts" / "release"
     script_dir.mkdir(parents=True)
     (root / KUMO3_HOTFIX_SCRIPT_REL).write_text(
         (REPO_ROOT / KUMO3_HOTFIX_SCRIPT_REL).read_text())

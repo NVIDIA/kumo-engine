@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check real fixture lifecycles in separate pytest processes."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -11,14 +12,14 @@ pytest_plugins = ['pytester']
 
 
 @pytest.mark.parametrize('setup, enabled', [
-    ('test', True),
-    ('test', False),
-    ('test/connector/local', True),
-    ('test/graph/local', True),
+    ('apps/studio/test', True),
+    ('apps/studio/test', False),
+    ('apps/studio/test/connector/local', True),
+    ('apps/studio/test/graph/local', True),
 ])
 @pytest.mark.parametrize('fail', [False, True])
 def test_cache_lifecycle(pytester, monkeypatch, setup, enabled, fail):
-    root = Path(__file__).resolve().parents[3]
+    root = Path(__file__).resolve().parents[5]
     conftest = root / setup / 'conftest.py'
     # Exercise ordinary discovery, without the public runner's plugin.
     source = conftest.read_text() if conftest.exists() else ''
@@ -39,6 +40,10 @@ def auto_setup_kumo_backend():
     return False
 '''
     pytester.makeconftest(source)
+    # The child imports `test` from the checkout, not site-packages.
+    studio = str(root / 'apps/studio')
+    path = os.pathsep.join(filter(None, [studio, os.environ.get('PYTHONPATH')]))
+    monkeypatch.setenv('PYTHONPATH', path)
     monkeypatch.setenv('HOME', str(pytester.path / 'home'))
     monkeypatch.setenv('KUMO_HOME', str(pytester.path / 'home/kumo'))
     pytester.makepyfile(f'''
@@ -59,7 +64,7 @@ def test_write():
     if {enabled!r}:
         assert persist.is_dir(), 'Fixture must prepare the cache directory'
     table = _build_pandas_table()
-    if {setup == 'test' and enabled!r}:
+    if {setup == 'apps/studio/test' and enabled!r}:
         stats = table.compute_col_stats(col_stat_types=[ColStatType.NA_FRACTION], approx=False)
         assert stats['name'][ColStatType.NA_FRACTION].value == 0.2
     else:
@@ -78,7 +83,7 @@ def test_next_starts_clean():
     assert (data.get_active_cache() is cache) is {not enabled!r}
 ''')
     result = pytester.runpytest_subprocess(
-        '-c', str(root / 'tests/public_setup/pytest.ini'),
+        '-c', str(root / 'development/testing/tests/public_setup/pytest.ini'),
         f'--confcutdir={pytester.path}', f'--rootdir={pytester.path}',
         '-p', 'no:cacheprovider', '-o', 'addopts=', '-q',
         str(pytester.path), timeout=120)

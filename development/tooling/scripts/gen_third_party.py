@@ -18,12 +18,14 @@ from email.parser import Parser
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INVENTORY = REPO_ROOT / "3rdparty" / "notices" / "inventory.json"
-DEFAULT_POLICY = REPO_ROOT / "3rdparty" / "notices" / "policy.json"
-DEFAULT_SOURCE_PROVENANCE = (REPO_ROOT / "3rdparty" / "notices" /
-                             "source-provenance.json")
-DISKGRAPH_ROOT = REPO_ROOT / "packages" / "diskgraph"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_INVENTORY = (REPO_ROOT / "development" / "third-party" / "notices" /
+                     "inventory.json")
+DEFAULT_POLICY = (REPO_ROOT / "development" / "third-party" / "notices" /
+                  "policy.json")
+DEFAULT_SOURCE_PROVENANCE = (REPO_ROOT / "development" / "third-party" /
+                             "notices" / "source-provenance.json")
+DISKGRAPH_ROOT = REPO_ROOT / "packages" / "data" / "diskgraph"
 DEFAULT_DISKGRAPH_MANIFEST = (DISKGRAPH_ROOT / "third_party" /
                               "artifact-manifest.json")
 DEFAULT_DISKGRAPH_PROVENANCE = (DISKGRAPH_ROOT / "third_party" /
@@ -31,9 +33,9 @@ DEFAULT_DISKGRAPH_PROVENANCE = (DISKGRAPH_ROOT / "third_party" /
 DEFAULT_NOTICE = REPO_ROOT / "THIRD-PARTY.txt"
 # Refresh the inventory and notice after DiskGraph dependency changes.
 DISKGRAPH_REFRESH_COMMANDS = (
-    "cargo fetch --locked --manifest-path packages/diskgraph/Cargo.toml && "
-    "python scripts/refresh_diskgraph_notice_inventory.py && "
-    "python scripts/gen_third_party.py --output THIRD-PARTY.txt")
+    "cargo fetch --locked --manifest-path packages/data/diskgraph/Cargo.toml && "
+    "python development/tooling/scripts/refresh_diskgraph_notice_inventory.py && "
+    "python development/tooling/scripts/gen_third_party.py --output THIRD-PARTY.txt")
 SCHEMA_VERSION = 1
 BAR = "=" * 78
 RULE = "-" * 78
@@ -546,7 +548,7 @@ def _matched_source_files(root: Path, pattern: str) -> list[Path]:
 
 def _source_provenance_errors(
         root: Path, inventory: dict[str, Any] | None = None) -> list[str]:
-    diskgraph_root = root / "packages" / "diskgraph"
+    diskgraph_root = root / "packages" / "data" / "diskgraph"
     path = diskgraph_root / "third_party" / "source-provenance.json"
     try:
         sources = _provenance_sources(path)
@@ -611,7 +613,7 @@ def _source_provenance_errors(
             license_path.relative_to(diskgraph_root.resolve())
         except (ValueError, OSError):
             errors.append(
-                f"{identity}: license_file escapes packages/diskgraph")
+                f"{identity}: license_file escapes packages/data/diskgraph")
             continue
         recorded_license_files.add(license_file)
         if not license_path.is_file():
@@ -663,7 +665,7 @@ def _source_provenance_errors(
 
 def _workspace_source_provenance_errors(
         root: Path, inventory: dict[str, Any] | None = None) -> list[str]:
-    path = root / "3rdparty" / "notices" / "source-provenance.json"
+    path = root / "development" / "third-party" / "notices" / "source-provenance.json"
     try:
         sources = _provenance_sources(path)
     except NoticeError as error:
@@ -762,8 +764,8 @@ def _workspace_source_provenance_errors(
 
 def _derived_source_policy_errors(root: Path) -> list[str]:
     """Require each derived header to have the legal text it declares."""
-    header_policy_path = root / "scripts" / "license_header_policy.json"
-    provenance_path = root / "3rdparty" / "notices" / "source-provenance.json"
+    header_policy_path = root / "development" / "tooling" / "scripts" / "license_header_policy.json"
+    provenance_path = root / "development" / "third-party" / "notices" / "source-provenance.json"
     try:
         header_policy = json.loads(header_policy_path.read_text("utf-8"))
         if header_policy.get("version") != 1:
@@ -892,7 +894,7 @@ def _valid_keyed_records(
 def _diskgraph_manifest_errors(inventory: dict[str, Any],
                                root: Path) -> list[str]:
     errors: list[str] = []
-    diskgraph_root = root / "packages" / "diskgraph"
+    diskgraph_root = root / "packages" / "data" / "diskgraph"
     manifest_path = diskgraph_root / "third_party" / "artifact-manifest.json"
     if not manifest_path.is_file():
         return [f"missing resolved DiskGraph manifest: {manifest_path}"]
@@ -1499,7 +1501,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         actual = args.check.read_bytes() if args.check.is_file() else b""
         if actual != generated:
-            command = ["scripts/gen_third_party.py"]
+            command = ["development/tooling/scripts/gen_third_party.py"]
             for artifact in args.artifact:
                 command.extend(("--artifact", artifact))
             command.extend(("--output", str(args.check)))

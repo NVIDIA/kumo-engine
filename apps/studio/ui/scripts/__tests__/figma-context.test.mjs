@@ -10,7 +10,7 @@ import process from "node:process";
 
 import { describe, expect, it } from "vitest";
 
-const repoRoot = resolve(import.meta.dirname, "../../..");
+const repoRoot = resolve(import.meta.dirname, "../../../../..");
 const scriptPath = resolve(
     repoRoot,
     ".agents/skills/build-ui/scripts/extract-figma-context.py"

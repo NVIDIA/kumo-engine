@@ -907,7 +907,7 @@ class TestStorageResolution:
         with patch('getpass.getuser', return_value='testuser'):
             cfg = DeployEnvConfig.parse_from_env()
 
-        repo_root = Path(__file__).resolve().parents[2]
+        repo_root = Path(__file__).resolve().parents[4]
         expected = str(repo_root / '.cache' / 'kumo')
         assert cfg.storage.data_plane_storage_root == expected
         assert cfg.storage.control_plane_storage_root == expected

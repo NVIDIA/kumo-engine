@@ -1,6 +1,6 @@
 # PQL import
 
-`packages/kumo-pql` was imported from `kumo-ai/kumo-pql` at the revision in
+`packages/contracts/kumo-pql` was imported from `kumo-ai/kumo-pql` at the revision in
 `source_revision.txt`. `commit-map` maps upstream commits to the filtered
 history under this directory; zero destinations are upstream CI-only commits
 excluded from the import. The mapped source tip is an ancestor of this branch.

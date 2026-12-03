@@ -20,8 +20,8 @@ To delete this bridge:
   - rm this file
   - revert diskgraph_train_table.py's `apply_legacy_bridge` call back to
     `return tt_parquet_path, manifest_path` directly
-  - remove fallback skip in kumo/task/task.py:551-562 (col-stats seeding)
-  - drop train_table_edges manifest field validation in kumo/diskgraph/
+  - remove fallback skip in apps/studio/kumo/task/task.py:551-562 (col-stats seeding)
+  - drop train_table_edges manifest field validation in apps/studio/kumo/diskgraph/
     diskgraph_native_tt_artifacts.py if no longer needed
 
 The bridge is gated by ``train_table_edges_config['enabled']`` and produces
@@ -195,7 +195,7 @@ def _inject_arange_weight_and_patch_checksum(src_parquet_path: str,
     from diskgraph import read_tt_parquet_batches
 
     # See _diskgraph_legacy_graphstore_bridge module docstring + the col-stats
-    # alias map in kumo/task/task.py: kumo's split logic, materializer, and
+    # alias map in apps/studio/kumo/task/task.py: kumo's split logic, materializer, and
     # training-time parquet read all key off logical names. End-state: kumo
     # adopts DG's multi-entity schema natively and this rename disappears.
     _DG_TO_KUMO_COL = {'ENTITY1': 'ENTITY', 'TARGET1': 'TARGET'}
@@ -404,7 +404,7 @@ def _export_train_table_edges_and_patch_manifest(
     # GraphStore expects: EdgeKey(<src>, <fkey>, <dst>, is_reverse=True).to_str()
     # which produces: {dst}__rev_{fkey}__{src} where dst here equals what
     # the producer wrote. We rename so that downstream code keying off
-    # EdgeKey strings (kumo/data/generic/edge_materialize.py:_resolve_edge_dst_dir
+    # EdgeKey strings (apps/studio/kumo/data/generic/edge_materialize.py:_resolve_edge_dst_dir
     # and graphstore_helper) finds the dirs by the canonical key.
     #
     # NOTE: since both diskgraph-produced and EdgeKey-produced names use

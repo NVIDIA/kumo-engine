@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Retrain a retained CustomerLTV model in a fresh Python process using current source data.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_retail/generate.py --dataset customerltv --output-dir ./example-data/customerltv
 Pass ./example-data/customerltv as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

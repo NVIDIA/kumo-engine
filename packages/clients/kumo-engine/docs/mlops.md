@@ -314,7 +314,7 @@ run.id, run.bundle_id, run.snapshot_id, run.scored_rows, run.skipped_rows
 
 **Two ways to score.** `Trainer.predict` under `kumo.MLOps` is the canonical path: it writes a prediction run and its provenance under the artifact root, which `score_drift` and `evaluate` read. The platform adapters, the MLflow pyfunc's `predict` on a DataFrame (below) and a warehouse's batch call, return scores but record no Kumo prediction run, so there is nothing for `score_drift` or `evaluate` to read. To monitor scores, produce them with `Trainer.predict`.
 
-**Scheduled jobs:** [`examples/mlops`](../../../examples/mlops/README.md) has a fit job and a score job with Databricks Jobs, SageMaker Pipelines and Snowflake Tasks wiring.
+**Scheduled jobs:** [`packages/clients/kumo-engine/examples/mlops`](../examples/mlops/README.md) has a fit job and a score job with Databricks Jobs, SageMaker Pipelines and Snowflake Tasks wiring.
 
 ### MLflow pyfunc
 
@@ -466,7 +466,7 @@ snowflake = SnowflakeTracking(SnowflakeConnector(warehouse="<wh>", database="ML"
                               experiment_name="USERS_CHURN")
 ```
 
-`load_model(uri, target=...)` and `log_model(..., target=...)` take the same targets. A `DatabricksConnector` without an identity uses a notebook, a job or a `~/.databrickscfg` profile with no environment variables to set. MLflow has no per-client credentials, so with explicit credentials each MLflow call kumo-engine makes sets `DATABRICKS_HOST` and a short-lived `DATABRICKS_TOKEN` (never the secret), or the SageMaker tracking URI and AWS session, and restores them afterwards: don't call MLflow or Databricks yourself on other threads during a fit. For your own MLflow calls as that identity, use `with tracking.client() as client:`, an `MlflowClient` for the tracker's server with the same state set for the block (`mlflow.search_runs` inside it reaches that server too). A `SnowflakeConnector` without `role=` uses the user's default role. `examples/mlops/smoke.py databricks|sagemaker|snowflake` is a manual live check per platform.
+`load_model(uri, target=...)` and `log_model(..., target=...)` take the same targets. A `DatabricksConnector` without an identity uses a notebook, a job or a `~/.databrickscfg` profile with no environment variables to set. MLflow has no per-client credentials, so with explicit credentials each MLflow call kumo-engine makes sets `DATABRICKS_HOST` and a short-lived `DATABRICKS_TOKEN` (never the secret), or the SageMaker tracking URI and AWS session, and restores them afterwards: don't call MLflow or Databricks yourself on other threads during a fit. For your own MLflow calls as that identity, use `with tracking.client() as client:`, an `MlflowClient` for the tracker's server with the same state set for the block (`mlflow.search_runs` inside it reaches that server too). A `SnowflakeConnector` without `role=` uses the user's default role. `packages/clients/kumo-engine/examples/mlops/smoke.py databricks|sagemaker|snowflake` is a manual live check per platform.
 
 ### SageMaker managed MLflow
 
@@ -627,7 +627,7 @@ table is diluted.
   | `run_batch` | `USAGE` on the compute pool and warehouse; `CREATE SERVICE` on the schema; ownership or `USAGE` on the model |
   | Model Monitor | `CREATE MODEL MONITOR` and `CREATE TABLE` on the schema |
 
-- Snowflake COPY and external tables read `_provenance.json` too: use `PATTERN='.*[.]parquet'`. [`examples/mlops/snowflake/run_batch_smoke.py`](../../../examples/mlops/snowflake/run_batch_smoke.py) scripts registration and a `run_batch` job.
+- Snowflake COPY and external tables read `_provenance.json` too: use `PATTERN='.*[.]parquet'`. [`packages/clients/kumo-engine/examples/mlops/snowflake/run_batch_smoke.py`](../examples/mlops/snowflake/run_batch_smoke.py) scripts registration and a `run_batch` job.
 
 ### Custom trackers
 

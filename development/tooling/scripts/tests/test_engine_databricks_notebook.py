@@ -14,8 +14,8 @@ from urllib.parse import quote
 import pytest
 import yaml
 
-ROOT = Path(__file__).resolve().parents[2]
-DIRECTORY = ROOT / 'packages/kumo-engine/test/databricks_notebook'
+ROOT = Path(__file__).resolve().parents[4]
+DIRECTORY = ROOT / 'packages/clients/kumo-engine/test/databricks_notebook'
 
 
 @pytest.fixture(autouse=True)

@@ -86,7 +86,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, re, sys
-          sys.path.insert(0, 'packages/kumo-engine/test/snowflake_notebook')
+          sys.path.insert(0, 'packages/clients/kumo-engine/test/snowflake_notebook')
           from check_environment import main
           if os.environ['PLATFORM'] not in ('all', 'databricks', 'sagemaker', 'snowflake') or os.environ['ACCELERATOR'] not in ('all', 'cpu', 'gpu'):
               raise SystemExit('Select known test platforms and accelerators')
@@ -144,16 +144,16 @@ jobs:
         run: |
           python - <<'PYTHON'
           import os, sys
-          sys.path.insert(0, 'packages/kumo-engine/test/snowflake_notebook')
+          sys.path.insert(0, 'packages/clients/kumo-engine/test/snowflake_notebook')
           from check_environment import main
           main(environment=os.environ['TEST_ENVIRONMENT'], sagemaker_byom_trial=True)
           PYTHON
       - name: Install SageMaker submission tools
         if: matrix.platform == 'sagemaker'
-        run: python -m pip --isolated install --require-hashes -r packages/kumo-engine/test/sagemaker_notebook/requirements.txt
+        run: python -m pip --isolated install --require-hashes -r packages/clients/kumo-engine/test/sagemaker_notebook/requirements.txt
       - name: Install Snowflake submission tools
         if: matrix.platform == 'snowflake'
-        run: python -m pip --isolated install --require-hashes -r packages/kumo-engine/test/snowflake_notebook/client-requirements.txt
+        run: python -m pip --isolated install --require-hashes -r packages/clients/kumo-engine/test/snowflake_notebook/client-requirements.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: engine-pr-wheel-${{ github.sha }}
@@ -174,7 +174,7 @@ jobs:
           KUMO_DATABRICKS_TEST_HOST: ${{ secrets.KUMO_DATABRICKS_TEST_HOST }}
           KUMO_DATABRICKS_TEST_PAT: ${{ secrets.KUMO_DATABRICKS_TEST_PAT }}
           KUMO_DATABRICKS_TEST_USER: ${{ secrets.KUMO_DATABRICKS_TEST_USER }}
-        run: python packages/kumo-engine/test/databricks_notebook/retention_ledger.py --execute --output-dir "$RUNNER_TEMP/byom-retention"
+        run: python packages/clients/kumo-engine/test/databricks_notebook/retention_ledger.py --execute --output-dir "$RUNNER_TEMP/byom-retention"
       - name: Expire old terminal Snowflake attempts
         if: matrix.platform == 'snowflake' && (matrix.accelerator == 'cpu' || inputs.accelerator == 'gpu')
         timeout-minutes: 7
@@ -182,7 +182,7 @@ jobs:
           SNOWFLAKE_TEST_CONFIG: ${{ secrets.SNOWFLAKE_TEST_CONFIG }}
           SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
           SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
-        run: python packages/kumo-engine/test/snowflake_notebook/retention.py --execute
+        run: python packages/clients/kumo-engine/test/snowflake_notebook/retention.py --execute
       - name: Execute the shared CPU/GPU customer-model test
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -197,7 +197,7 @@ jobs:
           SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
         run: |
           set -euo pipefail
-          python packages/kumo-engine/test/byom_platform_test.py --execute \
+          python packages/clients/kumo-engine/test/byom_platform_test.py --execute \
             --platform "$PLATFORM" --accelerator "$ACCELERATOR" \
             --wheel "$RUNNER_TEMP"/engine-wheel/*.whl \
             --cpu-cluster-id "$CPU_CLUSTER" --gpu-cluster-id "$GPU_CLUSTER" \
@@ -213,7 +213,7 @@ jobs:
         run: |
           attempt="$RUNNER_TEMP/byom-result/databricks-$ACCELERATOR/execution"
           if [[ -f "$attempt/resources.json" ]]; then
-            python packages/kumo-engine/test/databricks_notebook/cleanup.py --output-dir "$attempt"
+            python packages/clients/kumo-engine/test/databricks_notebook/cleanup.py --output-dir "$attempt"
           fi
       - name: Recover owned SageMaker attempt resources
         if: always() && matrix.platform == 'sagemaker'
@@ -221,7 +221,7 @@ jobs:
         env:
           ACCELERATOR: ${{ matrix.accelerator }}
         run: |
-          python packages/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir "$RUNNER_TEMP/byom-result/sagemaker-$ACCELERATOR/execution"
+          python packages/clients/kumo-engine/test/sagemaker_notebook/cleanup.py --output-dir "$RUNNER_TEMP/byom-result/sagemaker-$ACCELERATOR/execution"
       - name: Recover owned Snowflake notebook submissions
         if: always() && matrix.platform == 'snowflake'
         timeout-minutes: 5
@@ -230,7 +230,7 @@ jobs:
           SNOWFLAKE_TEST_CONFIG: ${{ secrets.SNOWFLAKE_TEST_CONFIG }}
           SNOWFLAKE_PRIVATE_KEY: ${{ secrets.SNOWFLAKE_PRIVATE_KEY }}
           SNOWFLAKE_PRIVATE_KEY_PASSPHRASE: ${{ secrets.SNOWFLAKE_PRIVATE_KEY_PASSPHRASE }}
-        run: python packages/kumo-engine/test/snowflake_notebook/recover.py --execute --output-dir "$RUNNER_TEMP/byom-result/snowflake-$ACCELERATOR/execution"
+        run: python packages/clients/kumo-engine/test/snowflake_notebook/recover.py --execute --output-dir "$RUNNER_TEMP/byom-result/snowflake-$ACCELERATOR/execution"
       - name: Retain public model/device results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

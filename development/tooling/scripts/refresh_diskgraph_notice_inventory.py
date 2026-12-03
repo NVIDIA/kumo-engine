@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Reconcile DiskGraph Rust components in the notice inventory.
 
-The resolved DiskGraph artifact manifest lives in packages/diskgraph. This
-tool makes the Rust components of ``3rdparty/notices/inventory.json`` match it:
+The resolved DiskGraph artifact manifest lives in packages/data/diskgraph. This
+tool makes the Rust components of ``development/third-party/notices/inventory.json`` match it:
 components that are still shipped keep their records, components that left
 both artifacts are removed, and new crate versions are derived from the legal
 files in Cargo's source cache. Run ``cargo fetch --locked`` for the DiskGraph

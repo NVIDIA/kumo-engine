@@ -41,7 +41,7 @@ def test_portable_dtype_and_stype_preserve_training_facing_behavior():
     assert Stype.sequence.supports_dtype(Dtype.floatlist)
     assert not Stype.sequence.supports_dtype(Dtype.stringlist)
     # `str` is the bare value now that `Stype` is kumoapi's. The old core copy
-    # rendered `"kumo.timestamp"`; only `kumo/data/cache/exact_stats.py` read
+    # rendered `"kumo.timestamp"`; only `apps/studio/kumo/data/cache/exact_stats.py` read
     # that prefix, and it strips an optional one either way.
     assert str(Stype.timestamp) == "timestamp"
     assert Dtype.floatlist.title_case() == "FloatList"

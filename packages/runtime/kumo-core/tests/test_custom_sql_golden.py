@@ -22,7 +22,7 @@ from kumo_core.sources import identity
 from kumo_core.sources.identity import sql_data_version
 from kumo_core.types.enums import ConnectorType
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 
 #: One representative query per shape that normalization has an opinion
 #: about. The commented projection must hash to the bare one.
@@ -102,20 +102,20 @@ def test_a_query_still_takes_the_version_it_always_took(key, monkeypatch):
 
 
 def _declared_pin() -> str:
-    text = (ROOT / 'packages' / 'kumo-core' / 'pyproject.toml').read_text()
+    text = (ROOT / 'packages/runtime/kumo-core' / 'pyproject.toml').read_text()
     found = re.findall(r'^\s*"sqlglot([^"]*)",\s*$', text, re.MULTILINE)
     assert len(found) == 1, f"expected one sqlglot dependency, got {found}"
     return found[0]
 
 
 def _build_pin() -> str:
-    text = (ROOT / 'setup.py').read_text()
+    text = (ROOT / 'apps/studio/setup.py').read_text()
     found = re.search(r'^\s*"sqlglot([^"]*)",\s*$', text, re.MULTILINE)
-    assert found is not None, 'sqlglot is not declared in setup.py'
+    assert found is not None, 'sqlglot is not declared in apps/studio/setup.py'
     return found.group(1)
 
 
-@pytest.mark.skipif(not (ROOT / 'setup.py').exists(),
+@pytest.mark.skipif(not (ROOT / 'apps/studio/setup.py').exists(),
                     reason='the monorepo resolve is not present in a wheel')
 def test_the_two_sqlglot_declarations_are_one_constant() -> None:
     assert _build_pin() == _declared_pin()

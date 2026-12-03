@@ -24,9 +24,9 @@ and the sidecar derivation). When ``None``, the legacy behavior is
 unchanged.
 
 These tests mirror the established patterns in
-``test/task/test_seed_train_table_col_stats_smoke.py`` (Task construction
+``apps/studio/test/task/test_seed_train_table_col_stats_smoke.py`` (Task construction
 over a ``PandasConnector``) and
-``test/engine/test_materialize_task_dataset.py`` (patching
+``apps/studio/test/engine/test_materialize_task_dataset.py`` (patching
 ``get_validated_artifact_bundle``).
 """
 import json
@@ -213,7 +213,7 @@ def test_seed_from_explicit_producer_manifest_populates_category_counts(
     # ``fsutil.exists`` guard passes; its contents are irrelevant because
     # ``get_validated_artifact_bundle`` is patched to return the parsed
     # bundle directly (the established pattern in
-    # test/engine/test_materialize_task_dataset.py).
+    # apps/studio/test/engine/test_materialize_task_dataset.py).
     manifest_path = str(tmp_path / 'train_tables' / 'tt-id' / 'manifest.json')
     import os
     os.makedirs(os.path.dirname(manifest_path), exist_ok=True)

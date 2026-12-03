@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'development/tooling/scripts'))
 import test_public as runner  # noqa: E402
 
 
@@ -111,7 +111,7 @@ class PublicRunnerTest(unittest.TestCase):
                     'artifacts.py', 'config.py', 'manifest.py',
                     'io/__init__.py', 'io/filesystem.py', 'io/json.py',
                 ) if profile == 'public' else ()
-                core_path = Path('packages/kumo-core/src/kumo_core')
+                core_path = Path('packages/runtime/kumo-core/src/kumo_core')
                 for module in artifact_modules:
                     target = context / core_path / module
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -130,7 +130,7 @@ class PublicRunnerTest(unittest.TestCase):
                         target.write_text('# workspace metadata fixture\n')
                 (context / 'Dockerfile').write_text('FROM scratch\nCOPY . /\n')
                 shutil.copyfile(
-                    runner.ROOT / 'tests' / profile / 'Dockerfile.dockerignore',
+                    runner.ROOT / 'development/testing/tests' / profile / 'Dockerfile.dockerignore',
                     context / 'Dockerfile.dockerignore')
                 subprocess.run([
                     'docker', 'buildx', 'build', '--output',
@@ -399,8 +399,8 @@ class PublicRunnerTest(unittest.TestCase):
                 # A successful Docker exit without results must not count as a pass.
                 self.assertFalse(row.get('passed'))
             if group == 'mixed-files':
-                self.assertIn('test/io_utils/fsutil/local', command)
-                self.assertIn('--ignore=test/io_utils/fsutil/local/live', command)
+                self.assertIn('apps/studio/test/io_utils/fsutil/local', command)
+                self.assertIn('--ignore=apps/studio/test/io_utils/fsutil/local/live', command)
 
 
 if __name__ == '__main__':

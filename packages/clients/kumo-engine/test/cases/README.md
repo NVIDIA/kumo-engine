@@ -11,7 +11,7 @@ Controls default to off and retain coordinates, splits, forecast history and pai
 
 Use the [standard Linux installation](https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/installation/linux-machine-deployment), Python 3.12 and an NVIDIA driver.
 Install the selected wheel with its S3 extra.
-On a deliberately prepared fresh test host, run `sudo packages/diskgraph/scripts/localssd-raid0-xfs-tui.sh -y`.
+On a deliberately prepared fresh test host, run `sudo packages/data/diskgraph/scripts/localssd-raid0-xfs-tui.sh -y`.
 This command wipes eligible nonboot NVMe disks and mounts the combined storage at `$DISKGRAPH_DATA_ROOT`, default `/mnt/localssd`.
 Do not run it on a host that holds retained data. Put case scratch under that mount.
 
@@ -22,7 +22,7 @@ Keep that source prefix fixed for reference and candidate runs through the bucke
 `--requirements` prints `scratch_gib` and `instance` as JSON without Engine imports. Run a case with the installed wheel and its full source commit:
 
 ```bash
-python packages/kumo-engine/test/cases/adtech_binary.py \
+python packages/clients/kumo-engine/test/cases/adtech_binary.py \
   --scale 100M --reference reference.json --output result.json \
   --source-sha FULL_PRODUCT_COMMIT_SHA --scratch /mnt/localssd
 ```
@@ -111,4 +111,4 @@ Templates use the prepared GPU runner above, Python 3.12 with venv, AWS CLI, cur
 Install the pinned, unconfigured Actions runner at `/opt/actions-runner`. Attach only disposable nonboot NVMe disks for bootstrap formatting.
 Bootstrap checks the actual type and free SSD, enables linger for shared memory and blocks worker access to instance metadata.
 Verify image, IAM, registration, deadline reports and cleanup before schedule activation. Full-campaign quality and runtime remain separate from launch qualification.
-CPU checks run without AWS in [OSS Readiness](../../../../.github/workflows/oss-readiness.yml).
+CPU checks run without AWS in [OSS Readiness](../../../../../.github/workflows/oss-readiness.yml).

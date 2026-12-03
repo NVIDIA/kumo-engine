@@ -33,10 +33,10 @@ dependencies and the matching core/API source available, run the unit tier:
 From the repository root, run the public tests without cloud credentials:
 
 ```sh
-python3 scripts/test_public.py --group bigquery
+python3 development/tooling/scripts/test_public.py --group bigquery
 ```
 
-See the [public test guide](../../docs/development/public-tests.md) for setup.
+See the [public test guide](../../../docs/development/public-tests.md) for setup.
 
 Both live modules skip before credential discovery unless
 `KUMO_BIGQUERY_LIVE=1`. Existing application default credentials (ADC) alone
@@ -64,4 +64,4 @@ resources; it does not provision the project, bucket or IAM permissions.
 
 The live table/view/query assertions and existing cleanup behavior are
 unchanged. Partial-setup and teardown cleanup gaps remain tracked in the
-[credentialed-suite inventory](../../docs/credentialed-test-inventory.md).
+[credentialed-suite inventory](../../../docs/credentialed-test-inventory.md).

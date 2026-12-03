@@ -6,14 +6,14 @@
 # Prepare the Direct Connect OIDC devserver variant.
 #
 # Prompts for the admin email (the bootstrap admin) and renders an untracked
-# deploy config from rest/devserver/configs/oidc.json into /tmp. The OIDC
+# deploy config from apps/studio/rest/devserver/configs/oidc.json into /tmp. The OIDC
 # client secret is NOT handled here: it is pulled from AWS Secrets Manager
 # (secret name "devserver-oidc-client-secret") at server startup, so no local
 # secret needs to be shared or seeded.
 set -euo pipefail
 
 WORK_DIR="/tmp/kumo-oidc-secrets"
-TEMPLATE="rest/devserver/configs/oidc.json"
+TEMPLATE="apps/studio/rest/devserver/configs/oidc.json"
 RENDERED="${WORK_DIR}/oidc.rendered.json"
 EMAIL_CACHE="${WORK_DIR}/admin-email"
 

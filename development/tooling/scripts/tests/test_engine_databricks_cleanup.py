@@ -8,8 +8,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-SOURCE = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/databricks_notebook/cleanup.py'
+SOURCE = Path(__file__).resolve().parents[4] / (
+    'packages/clients/kumo-engine/test/databricks_notebook/cleanup.py')
 spec = importlib.util.spec_from_file_location('attempt_cleanup', SOURCE)
 cleanup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cleanup)

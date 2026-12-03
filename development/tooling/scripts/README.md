@@ -12,25 +12,25 @@ Their scopes and request geometry differ; keep their measurements separate.
 
 ## Version stamping
 
-kumo-engine, kumo-sdk, the platform, the Studio images, and the Helm charts share one version, kept in the root [`VERSION`](../VERSION) file as a PEP 440 string such as `1.1.0.dev0` (also `1.1.0`, `1.1.0b1` and `1.1.0rc1`). After changing it, run:
+kumo-engine, kumo-sdk, the platform, the Studio images, and the Helm charts share one version, kept in the root [`VERSION`](../../../VERSION) file as a PEP 440 string such as `1.1.0.dev0` (also `1.1.0`, `1.1.0b1` and `1.1.0rc1`). After changing it, run:
 
 ```bash
-python3 scripts/stamp_version.py
+python3 development/tooling/scripts/stamp_version.py
 ```
 
-The [script](./stamp_version.py) writes the version into every site that carries it: `kumo.engine._version` (the kumo-engine wheel's version), `kumoai_studio/_version.py` (the kumo-sdk wheel's version), `common_utils/version_file.py` (the platform's release version) and the Helm charts, using the SemVer form (`1.1.0-dev.0`, `1.1.0-rc.1`) for Helm. CI runs `python3 scripts/stamp_version.py --check`, which fails when any site differs from `VERSION`.
+The [script](./stamp_version.py) writes the version into every site that carries it: `kumo.engine._version` (the kumo-engine wheel's version), `kumoai_studio/_version.py` (the kumo-sdk wheel's version), `apps/studio/common_utils/version_file.py` (the platform's release version) and the Helm charts, using the SemVer form (`1.1.0-dev.0`, `1.1.0-rc.1`) for Helm. CI runs `python3 development/tooling/scripts/stamp_version.py --check`, which fails when any site differs from `VERSION`.
 
-The kumo-sdk release workflows change the version through [`packages/kumo-sdk/scripts/set_version.py`](../packages/kumo-sdk/scripts/set_version.py), which writes `VERSION` and runs the stamp, so a release branch's `rc`/final versions and the next `.dev0` on master are shared by every artifact. See [releasing kumo-engine](../docs/development/releasing-kumo-engine.md).
+The kumo-sdk release workflows change the version through [`packages/clients/kumo-sdk/scripts/set_version.py`](../../../packages/clients/kumo-sdk/scripts/set_version.py), which writes `VERSION` and runs the stamp, so a release branch's `rc`/final versions and the next `.dev0` on master are shared by every artifact. See [releasing kumo-engine](../../../docs/development/releasing-kumo-engine.md).
 
 ## Python dead-code check
 
 Run the check from a checkout with the repository tools installed:
 
 ```bash
-./scripts/check_dead_code.sh
+./development/tooling/scripts/check_dead_code.sh
 ```
 
-The [wrapper](./check_dead_code.sh) runs Vulture 2.14 once against the current Python source tree. The [Vulture configuration](../pyproject.toml) sets a minimum confidence of 80% and excludes generated grammar, tests, examples, third-party code, the DiskGraph package, agent files, and local environments. The DiskGraph exclusion matches the other repository-wide Python linters. Imports are reported at 90%; unused arguments and unreachable code are reported at 100%. Most unused functions, classes, and local variables are below the current threshold.
+The [wrapper](./check_dead_code.sh) runs Vulture 2.14 once against the current Python source tree. The [Vulture configuration](../../../pyproject.toml) sets a minimum confidence of 80% and excludes generated grammar, tests, examples, third-party code, the DiskGraph package, agent files, and local environments. The DiskGraph exclusion matches the other repository-wide Python linters. Imports are reported at 90%; unused arguments and unreachable code are reported at 100%. Most unused functions, classes, and local variables are below the current threshold.
 
 Every finding in that configured scope fails the check, including findings in files a pull request did not edit. For example, deleting the last use of an import in one file can make an import in another, unchanged file unused. The whole tree is analyzed together so unchanged callers are also visible. There is no stored findings baseline and no `--diff` mode.
 
@@ -57,7 +57,7 @@ The wrapper exits with Vulture's status: 0 means no findings, 3 means dead-code 
 
 ```bash
 mise exec -- uvx --with vulture==2.14 --with pytest python -m pytest \
-    -q --confcutdir=test/scripts test/scripts/test_check_dead_code.py
+    -q --confcutdir=development/tooling/scripts/tests development/tooling/scripts/tests/test_check_dead_code.py
 ```
 
 The tests exercise cross-file usage, removal of the last caller in another file, configured exclusions, narrow exceptions, and wrapper exit behavior.

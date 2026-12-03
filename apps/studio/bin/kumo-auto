@@ -222,7 +222,7 @@ def parse_args():
         required=True,
         help=(
             "JSON file containing the JobConfig for the task, automl config "
-            "and env variables, the config is defined in kumo/train/utils.py"),
+            "and env variables, the config is defined in apps/studio/kumo/train/utils.py"),
     )
     add(
         '--debug',

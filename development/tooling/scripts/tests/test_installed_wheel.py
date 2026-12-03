@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] /
-          'packages/kumo-engine/scripts/verify_installed_wheel.py')
+SCRIPT = (Path(__file__).resolve().parents[4] /
+          'packages/clients/kumo-engine/scripts/verify_installed_wheel.py')
 HELPER = runpy.run_path(str(SCRIPT))
 
 

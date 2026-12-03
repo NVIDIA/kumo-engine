@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
-SOURCE = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/snowflake_notebook/launch.py'
+SOURCE = Path(__file__).resolve().parents[4] / (
+    'packages/clients/kumo-engine/test/snowflake_notebook/launch.py')
 spec = importlib.util.spec_from_file_location('cleanup_launch', SOURCE)
 launch = importlib.util.module_from_spec(spec)
 with patch.object(sys, 'path', [str(SOURCE.parent), *sys.path]):

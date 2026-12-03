@@ -9,8 +9,8 @@
 KUMO_SDK_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KUMO_WORKSPACE_ROOT="$(git -C "$KUMO_SDK_ROOT" rev-parse --show-toplevel)"
 
-if [[ -d "$KUMO_WORKSPACE_ROOT/packages/kumo-sdk" ]]; then
-    KUMO_SDK_ROOT="$KUMO_WORKSPACE_ROOT/packages/kumo-sdk"
+if [[ -d "$KUMO_WORKSPACE_ROOT/packages/clients/kumo-sdk" ]]; then
+    KUMO_SDK_ROOT="$KUMO_WORKSPACE_ROOT/packages/clients/kumo-sdk"
 fi
 
 if [[ -z "${KUMO_SDK_PYTHON:-}" ]]; then

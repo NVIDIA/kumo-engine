@@ -37,8 +37,8 @@ scan_diff() {
     if [[ "$line" =~ ^diff\ --git\ a/(.+)\ b/(.+)$ ]]; then
       current_file="${BASH_REMATCH[2]}"
       case "$current_file" in
-        packages/kumo-ui-catalog/src/components/*|packages/kumo-ui-catalog/src/stories/*|packages/kumo-ui-catalog/src/animations/*|packages/kumo-ui-catalog/src/hooks/*|packages/kumo-ui-catalog/src/lib/*|packages/kumo-ui-catalog/src/utils/*|packages/kumo-ui-catalog/src/types/*|packages/kumo-ui-catalog/src/icons/*|packages/kumo-ui-catalog/src/index.ts|packages/kumo-ui-catalog/src/colors.css)
-          catalog_file="${current_file#packages/kumo-ui-catalog/}" ;;
+        packages/ui/kumo-ui-catalog/src/components/*|packages/ui/kumo-ui-catalog/src/stories/*|packages/ui/kumo-ui-catalog/src/animations/*|packages/ui/kumo-ui-catalog/src/hooks/*|packages/ui/kumo-ui-catalog/src/lib/*|packages/ui/kumo-ui-catalog/src/utils/*|packages/ui/kumo-ui-catalog/src/types/*|packages/ui/kumo-ui-catalog/src/icons/*|packages/ui/kumo-ui-catalog/src/index.ts|packages/ui/kumo-ui-catalog/src/colors.css)
+          catalog_file="${current_file#packages/ui/kumo-ui-catalog/}" ;;
         *) current_file=""; catalog_file="" ;;
       esac
       continue

@@ -1,6 +1,6 @@
 # `kaggle_ethereum_address_scam_30gb` on the SDK's local backend
 
-Row 1 of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md), run end
+Row 1 of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md), run end
 to end in-process — Snowflake catalog reads, DiskGraph ingest, `kumo_core`
 AutoML, batch scoring — with no Kumo service, no Temporal, no Kubernetes.
 
@@ -241,19 +241,20 @@ over the external stage is otherwise an attractive way to skip materializing
 ```bash
 # One-time: external stage over the S3 fixture, via the PUBLIC_DATASET
 # storage integration (allowed location is the whole bucket).
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
-"$KUMO_SDK_PYTHON" scripts/kaggle/ethereum/probe_ethereum_fixture.py
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/ethereum/probe_ethereum_fixture.py
 
 # Materialize Snowflake tables. Scales: smoke | part | full.
-"$KUMO_SDK_PYTHON" scripts/kaggle/ethereum/build_ethereum_tables.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/ethereum/build_ethereum_tables.py \
     --scale full --holdout-pct 20 --warehouse KUMO_L
 
 # Run end to end on the instance-store NVMe.
-"$KUMO_SDK_PYTHON" scripts/kaggle/ethereum/run_ethereum_local.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/ethereum/run_ethereum_local.py \
     --scale full --no-publish-snapshots
 
 # Or chain both unattended, sampling free disk once a minute.
-scripts/kaggle/ethereum/run_full_when_ready.sh
+development/benchmarks/kaggle/ethereum/run_full_when_ready.sh
 ```
 
 Objects created in Snowflake (account `TLB22710`):

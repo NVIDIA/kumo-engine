@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def _load(name, relative):
@@ -23,8 +23,8 @@ def _load(name, relative):
     return module
 
 
-stamp = _load('stamp_version', 'scripts/stamp_version.py')
-set_version = _load('set_version', 'packages/kumo-sdk/scripts/set_version.py')
+stamp = _load('stamp_version', 'development/tooling/scripts/stamp_version.py')
+set_version = _load('set_version', 'packages/clients/kumo-sdk/scripts/set_version.py')
 
 VERSION = (REPO_ROOT / 'VERSION').read_text().strip()
 
@@ -32,15 +32,15 @@ VERSION = (REPO_ROOT / 'VERSION').read_text().strip()
 def test_repository_is_stamped_from_version():
     result = subprocess.run([
         sys.executable,
-        str(REPO_ROOT / 'scripts/stamp_version.py'), '--check'
+        str(REPO_ROOT / 'development/tooling/scripts/stamp_version.py'), '--check'
     ], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize(('path', 'quote'), [
-    ('packages/kumo-engine/kumo/engine/_version.py', '"'),
+    ('packages/clients/kumo-engine/kumo/engine/_version.py', '"'),
     ('packages/experimental/kumo-pytorch/src/kumo/pytorch/__about__.py', '"'),
-    ('packages/kumo-sdk/kumoai_studio/_version.py', "'"),
+    ('packages/clients/kumo-sdk/kumoai_studio/_version.py', "'"),
 ])
 def test_python_consumers_carry_the_version(path, quote):
     text = (REPO_ROOT / path).read_text()
@@ -48,24 +48,24 @@ def test_python_consumers_carry_the_version(path, quote):
 
 
 def test_platform_carries_the_version():
-    text = (REPO_ROOT / 'common_utils/version_file.py').read_text()
+    text = (REPO_ROOT / 'apps/studio/common_utils/version_file.py').read_text()
     assert f'RELEASE_VERSION = "{VERSION}"\n' in text
 
 
 def test_every_consumer_is_a_stamp_site():
     paths = {site.path for site in stamp.SITES}
     assert {
-        'packages/kumo-engine/kumo/engine/_version.py',
+        'packages/clients/kumo-engine/kumo/engine/_version.py',
         'packages/experimental/kumo-pytorch/src/kumo/pytorch/__about__.py',
-        'packages/kumo-sdk/kumoai_studio/_version.py',
-        'common_utils/version_file.py',
-        'helm/kumo-stack/Chart.yaml',
+        'packages/clients/kumo-sdk/kumoai_studio/_version.py',
+        'apps/studio/common_utils/version_file.py',
+        'apps/studio/helm/kumo-stack/Chart.yaml',
     } <= paths
 
 
 def test_sdk_release_workflows_can_still_read_line_one():
     # The release workflows do `exec(input())` on the first line only.
-    first = (REPO_ROOT / 'packages/kumo-sdk/kumoai_studio/_version.py'
+    first = (REPO_ROOT / 'packages/clients/kumo-sdk/kumoai_studio/_version.py'
              ).read_text().split('\n')[0]
     namespace = {}
     exec(first, namespace)
@@ -74,7 +74,7 @@ def test_sdk_release_workflows_can_still_read_line_one():
 
 def test_engine_wheel_version_is_read_from_the_stamped_module():
     project = tomllib.loads(
-        (REPO_ROOT / 'packages/kumo-engine/pyproject.toml').read_text())
+        (REPO_ROOT / 'packages/clients/kumo-engine/pyproject.toml').read_text())
     assert 'version' in project['project']['dynamic']
     assert project['tool']['setuptools']['dynamic']['version'] == {
         'attr': 'kumo.engine._version.__version__'
@@ -134,16 +134,16 @@ def test_set_version_accepts_exactly_what_the_stamper_accepts():
 @pytest.fixture
 def fake_repo(tmp_path, monkeypatch):
     """A repo whose stamp script only records that it ran."""
-    (tmp_path / 'scripts').mkdir()
-    stamp_script = tmp_path / 'scripts/stamp_version.py'
+    (tmp_path / 'development/tooling/scripts').mkdir(parents=True)
+    stamp_script = tmp_path / 'development/tooling/scripts/stamp_version.py'
     stamp_script.write_text(
         'import re\n'
         f'VERSION_PATTERN = re.compile({stamp.VERSION_PATTERN.pattern!r})\n'
         'if __name__ == "__main__":\n'
         '    from pathlib import Path\n'
-        '    root = Path(__file__).resolve().parent.parent\n'
+        '    root = Path(__file__).resolve().parents[3]\n'
         '    (root / "stamped").write_text((root / "VERSION").read_text())\n')
-    sdk = tmp_path / 'packages/kumo-sdk/kumoai_studio'
+    sdk = tmp_path / 'packages/clients/kumo-sdk/kumoai_studio'
     sdk.mkdir(parents=True)
     version_py = sdk / '_version.py'
     version_py.write_text("__version__ = '1.0.0.dev0'\n# header\n")

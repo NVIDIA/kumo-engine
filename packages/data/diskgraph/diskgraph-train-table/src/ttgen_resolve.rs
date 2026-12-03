@@ -24,7 +24,7 @@ use diskgraph_rowpack::{IngestedType, RowPackContext};
 // match the Python-side constants in
 // ``diskgraph-pybind/python/diskgraph/compiler.py`` (AUTOREGRESSION_OUTPUT_ALIAS
 // / YOY_OUTPUT_ALIAS) and the kumo-side canonical names in
-// ``kumo/utils/autoregression.py``. The Python compiler sets the alias in the
+// ``apps/studio/kumo/utils/autoregression.py``. The Python compiler sets the alias in the
 // op JSON; the resolver here looks the alias up to identify the autoregression
 // output columns. Renaming requires updating all three places together.
 pub const AUTOREGRESSION_OUTPUT_ALIAS: &str = "autoregression_labels";

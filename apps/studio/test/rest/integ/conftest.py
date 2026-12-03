@@ -112,7 +112,7 @@ def _build_public_api_app(
     state_services: StateServices,
 ):
     # Build a dedicated RestApiDriver to source the in-process metadata driver
-    # instances production uses (see rest/public/main.py); the public app's
+    # instances production uses (see apps/studio/rest/public/main.py); the public app's
     # startup_event configures each driver's StateServices. The in-process
     # MLJobBackend is shared by the driver and the public job routers.
     auth_settings = AuthenticationSettings(
@@ -241,7 +241,7 @@ def _diskgraph_deploy_config(tmp_path_factory, storage_backend, request,
 
     DEPLOY_ENV_CONFIG_FILE must be set by the calling test module
     (typically defaulted at module import time to
-    ``rest/devserver/configs/diskgraph-test.json``); CI sets it
+    ``apps/studio/rest/devserver/configs/diskgraph-test.json``); CI sets it
     explicitly via .github/workflows/testing.yml.
     """
     import json
@@ -484,7 +484,7 @@ def _pool_subprocesses(_diskgraph_deploy_config, request):
         worker_metrics_port = _free_tcp_ports(3)
 
     # Controller subprocess. Override POOL_METRICS_PORT (the var its
-    # Prometheus exporter actually reads, see ``pool/controller_main.py``)
+    # Prometheus exporter actually reads, see ``apps/studio/pool/controller_main.py``)
     # and WORKER_METRICS_PORT (Temporal SDK exporter) so repeated or parallel
     # local runs do not collide with stale subprocesses or other test sessions.
     # ``PYTHONUNBUFFERED=1`` is critical: without it Python block-buffers

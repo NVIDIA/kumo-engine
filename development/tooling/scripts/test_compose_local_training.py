@@ -73,11 +73,11 @@ def main():
     from rest.routers.fixture_utils import fixture_to_pquery_resources_v2
 
     _LOCAL_TO_S3 = {
-        "./test/csv_data/FINANCIAL":
+        "./apps/studio/test/csv_data/FINANCIAL":
         "s3://kumo-public-datasets/financial/csv_data",
-        "./test/csv_data/FINANCIAL_E2E":
+        "./apps/studio/test/csv_data/FINANCIAL_E2E":
         "s3://kumo-public-datasets/test-fixtures/FINANCIAL_E2E",
-        "./test/csv_data/COUPON_PURCHASE_PREDICTION":
+        "./apps/studio/test/csv_data/COUPON_PURCHASE_PREDICTION":
         "s3://kumo-public-datasets/test-fixtures/COUPON_PURCHASE_PREDICTION",
     }
 

@@ -13,7 +13,7 @@ the `USAGE` and `SELECT` a read-only analyst already holds.
 or `PredictionOutputConfig(snowflake_connector,
 output_paths={"predictions": "@ML.ARTIFACTS.KUMO/scores/"})`, and
 `Trainer.load_from_connector` reads a model back from one. For an MLOps
-artifact root on a stage, see `packages/kumo-engine/docs/mlops.md`. File names
+artifact root on a stage, see `packages/clients/kumo-engine/docs/mlops.md`. File names
 may use only `A-Z a-z 0-9 _ $ = + . , / -`.
 
 A file of up to 4 GiB is one staged object. A larger one is stored as numbered
@@ -49,21 +49,21 @@ version is a runnable custom model that scores in Snowpark Container Services
 (`ModelVersion.run_batch`); otherwise it carries the bundle and refuses to
 score. A bundle whose `kumo_bundle_id` is already a Kumo version of the model
 returns that version rather than logging a new one. See "Batch inference in
-Snowflake" in `packages/kumo-engine/docs/mlops.md`.
+Snowflake" in `packages/clients/kumo-engine/docs/mlops.md`.
 
 From the repository root, run the public tests without cloud credentials:
 
 ```sh
-python3 scripts/test_public.py --group snowflake
+python3 development/tooling/scripts/test_public.py --group snowflake
 ```
 
-See the [public test guide](../../docs/development/public-tests.md) for Docker
+See the [public test guide](../../../docs/development/public-tests.md) for Docker
 prerequisites, Python-only setup, and results. The
-[test matrix](../../docs/connector-test-matrix.md#reader-groups) lists coverage
+[test matrix](../../../docs/connector-test-matrix.md#reader-groups) lists coverage
 and limits. These tests use fake SQL and HTTP responses. Snowpark supports the
 backend tests.
 
-Run the complete non-live tier from `packages/kumo-snowflake` in a prepared
+Run the complete non-live tier from `packages/integrations/kumo-snowflake` in a prepared
 API/core environment with this package's runtime and `[test,sdk]` dependencies
 installed:
 
@@ -99,4 +99,4 @@ python -m pytest tests/live/test_live_conformance.py -q -rs
 
 This command needs API/core, provider runtime/test dependencies, and the matching
 `sources.conformance` test helper. Prepare the role, warehouse, table, and views
-listed in the [cloud test inventory](../../docs/credentialed-test-inventory.md#inputs-to-separate-from-assertions).
+listed in the [cloud test inventory](../../../docs/credentialed-test-inventory.md#inputs-to-separate-from-assertions).

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 SOURCE = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/platform_candidate.py'
+).parents[4] / 'packages/clients/kumo-engine/test/platform_candidate.py'
 spec = importlib.util.spec_from_file_location('platform_candidate', SOURCE)
 admission = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(admission)
@@ -24,8 +24,8 @@ def test_candidate_rejects_product_changes_but_allows_harness_edits(tmp_path):
     git('init', '-q')
     git('config', 'user.email', 'test@example.invalid')
     git('config', 'user.name', 'Test')
-    product = tmp_path / 'packages/kumo-engine/kumo/engine'
-    tests = tmp_path / 'packages/kumo-engine/test'
+    product = tmp_path / 'packages/clients/kumo-engine/kumo/engine'
+    tests = tmp_path / 'packages/clients/kumo-engine/test'
     product.mkdir(parents=True)
     tests.mkdir()
     (product / 'model.py').write_text('original')
@@ -77,9 +77,9 @@ def test_artifact_outputs_bind_build_and_safe_filename():
 
 
 @pytest.mark.parametrize('path', [
-    'LICENSE', 'THIRD-PARTY.txt', '3rdparty/notices/inventory.json',
-    'agent-skills/skills/engine/SKILL.md',
-    'agent-skills/scripts/package_skill.py'
+    'LICENSE', 'THIRD-PARTY.txt', 'development/third-party/notices/inventory.json',
+    'packages/clients/kumo-engine/agent-skills/skills/engine/SKILL.md',
+    'packages/clients/kumo-engine/agent-skills/scripts/package_skill.py'
 ])
 def test_candidate_rejects_changed_wheel_bundle_inputs(tmp_path, path):
     def git(*args):

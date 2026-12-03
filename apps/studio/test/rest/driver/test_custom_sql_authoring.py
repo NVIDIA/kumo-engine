@@ -892,7 +892,7 @@ def _entry(table_def: TableDefinition) -> TableDBEntryV2:
 
 def test_table_kind_wire_values_match_ui_enum():
     # Locks the on-the-wire strings to the UI ``TableKind`` enum
-    # (ui/src/types/tables.ts); a drift here silently misclassifies every table.
+    # (apps/studio/ui/src/types/tables.ts); a drift here silently misclassifies every table.
     assert TableKind.RAW.value == 'raw'
     assert TableKind.SQL.value == 'sql'
 

@@ -66,10 +66,10 @@ gh pr diff <number>
 
 PR diffs use monorepo-root paths. Filter to these paths:
 
-- `packages/kumo-ui-catalog/src/components/ui/`, `packages/kumo-ui-catalog/src/components/blocks/`
-- `packages/kumo-ui-catalog/src/stories/`, `packages/kumo-ui-catalog/src/icons/`, `packages/kumo-ui-catalog/src/animations/`
-- `packages/kumo-ui-catalog/src/hooks/`, `packages/kumo-ui-catalog/src/lib/`, `packages/kumo-ui-catalog/src/utils/`, `packages/kumo-ui-catalog/src/types/`
-- `packages/kumo-ui-catalog/src/index.ts`, `packages/kumo-ui-catalog/src/colors.css`
+- `packages/ui/kumo-ui-catalog/src/components/ui/`, `packages/ui/kumo-ui-catalog/src/components/blocks/`
+- `packages/ui/kumo-ui-catalog/src/stories/`, `packages/ui/kumo-ui-catalog/src/icons/`, `packages/ui/kumo-ui-catalog/src/animations/`
+- `packages/ui/kumo-ui-catalog/src/hooks/`, `packages/ui/kumo-ui-catalog/src/lib/`, `packages/ui/kumo-ui-catalog/src/utils/`, `packages/ui/kumo-ui-catalog/src/types/`
+- `packages/ui/kumo-ui-catalog/src/index.ts`, `packages/ui/kumo-ui-catalog/src/colors.css`
 
 Exclude: `dist/`, `node_modules/`, `*.lock`
 
@@ -83,15 +83,15 @@ If NO files match, reply:
 
 Always load:
 
-- Root `AGENTS.md` and `packages/kumo-ui-catalog/CLAUDE.md`
-- `packages/kumo-ui-catalog/.agents/skills/review-ui-catalog/references/patterns.md` — correct/incorrect code patterns
+- Root `AGENTS.md` and `packages/ui/kumo-ui-catalog/CLAUDE.md`
+- `packages/ui/kumo-ui-catalog/.agents/skills/review-ui-catalog/references/patterns.md` — correct/incorrect code patterns
 
 ## Step 2.5: Pre-scan (automated)
 
 Run the helper script to surface mechanical violations:
 
 ```bash
-bash packages/kumo-ui-catalog/.agents/skills/review-ui-catalog/scripts/diff-scan.sh <number>
+bash packages/ui/kumo-ui-catalog/.agents/skills/review-ui-catalog/scripts/diff-scan.sh <number>
 ```
 
 Output: TSV to stdout (`rule_id\tfile_path\tline_number\tmatched_text`), summary to stderr.
@@ -105,7 +105,7 @@ a failed scan as zero findings.
 
 ## Step 3: Review against rules (LLM)
 
-In the rules below, `src/` means `packages/kumo-ui-catalog/src/`; use the
+In the rules below, `src/` means `packages/ui/kumo-ui-catalog/src/`; use the
 full repository-relative path when reading diffs or posting line comments.
 
 Skip rules already covered by pre-scan hits — don't double-flag the same line.
@@ -193,7 +193,7 @@ gh api "repos/${REPO}/pulls/<number>/reviews" \
   "body": "**Catalog Review** — N [HIGH], M [MEDIUM] across F files",
   "comments": [
     {
-      "path": "packages/kumo-ui-catalog/src/components/ui/example.tsx",
+      "path": "packages/ui/kumo-ui-catalog/src/components/ui/example.tsx",
       "line": 42,
       "side": "RIGHT",
       "body": "[HIGH] **CVA Pattern**: Component defines variant styles without CVA. Use `cva()` with variants object."

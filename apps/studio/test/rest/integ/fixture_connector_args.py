@@ -52,7 +52,7 @@ def load_fixture_connectors(
         root = Path(raw_root)
         if fixture_root is not None and not root.is_absolute():
             try:
-                root = fixture_root / root.relative_to('test/csv_data')
+                root = fixture_root / root.relative_to('apps/studio/test/csv_data')
             except ValueError:
                 pass
         return str(root)

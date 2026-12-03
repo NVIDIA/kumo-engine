@@ -46,7 +46,7 @@ def stage(wheel, source, run, output, key_file=None, workload_wheels=None,
     extra_wheels = list(workload_wheels or [])
     launch.workload_tools().check_workload_wheels(wheel, extra_wheels)
     require()
-    repo = Path(__file__).resolve().parents[4]
+    repo = Path(__file__).resolve().parents[5]
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo,
                                    text=True).strip()
     if source != head or (run is not None and

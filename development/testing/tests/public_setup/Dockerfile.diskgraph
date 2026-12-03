@@ -10,10 +10,10 @@ RUN python3 -m venv /opt/build
 ENV PATH=/opt/build/bin:$PATH UV_NO_CONFIG=1 CARGO_BUILD_JOBS=2
 RUN pip install --no-cache-dir uv==0.11.14
 WORKDIR /src
-COPY packages/diskgraph/ packages/diskgraph/
+COPY packages/data/diskgraph/ packages/data/diskgraph/
 ARG RUSTFLAGS
 ENV RUSTFLAGS=${RUSTFLAGS}
-RUN uv build --wheel --out-dir /wheels packages/diskgraph
+RUN uv build --wheel --out-dir /wheels packages/data/diskgraph
 
 FROM scratch
 COPY --from=build /wheels/ /

@@ -5,7 +5,7 @@
 """Unit tests for generate_train_table_via_diskgraph.
 
 Run with:
-    pytest test/data/generic/test_diskgraph_generate_train_table.py -v
+    pytest apps/studio/test/data/generic/test_diskgraph_generate_train_table.py -v
 """
 
 import enum

@@ -177,7 +177,7 @@ kumoConfig:
     # objects; the bind/scheduling canary remains the authoritative validation.
     storageCapacityTracking: required  # required | advisory
   # Escape hatch: a partial config (snake_case, mirroring RawDeployConfig — kumo:
-  # service_framework/_raw_deploy_config.py) DEEP-MERGED over everything the chart assembles.
+  # apps/studio/service_framework/_raw_deploy_config.py) DEEP-MERGED over everything the chart assembles.
   # Override a baked default (e.g. {logging: {backend: cloudwatch}}) or add forward fields
   # (e.g. {data_compute: {pool_ssd_max_utilization: 0.9}}) without editing the chart.
   # If this overrides data_compute.k8s_pool.pool_diskgraph_node_types, the conformance
@@ -382,7 +382,7 @@ workloads:
     # enabled the chart routes TMPDIR to {kumoConfig.diskgraph.dataRoot}/tmp on it) and
     # under DiskGraph's local ingest root ({dataRoot}/local-ingest); staged bytes scale
     # with source parquet size x data_compute.ingest_space_multiplier. The authoritative
-    # default is defined by DiskgraphConfig in service_framework/_raw_deploy_config.py.
+    # default is defined by DiskgraphConfig in apps/studio/service_framework/_raw_deploy_config.py.
     # Without a backing volume those writes land on the container overlay, i.e. the
     # NODE's root disk (~20 GiB on stock EKS), and one large ingest gets the
     # tenant-shared worker evicted for ephemeral-storage mid-job; the UI masks that as

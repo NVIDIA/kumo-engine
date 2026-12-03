@@ -59,7 +59,7 @@ def create_app_builder() -> AppBuilder:
     # Public REST hosts product-metadata drivers in-process, backed by its own
     # StateDB (configured in AppBuilder.startup_event). The metadata driver
     # dependency graph is assembled via a single RestApiDriver, the same way as
-    # rest/app.py:build_from_env_vars, so
+    # apps/studio/rest/app.py:build_from_env_vars, so
     # connector/table/graph/pquery/data-snapshot/artifact
     # share the same wiring and scale limits.
     #

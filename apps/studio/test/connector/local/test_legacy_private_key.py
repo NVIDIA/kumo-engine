@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression guard for legacy-encrypted Snowflake key-pair private keys.
 
-kumo/connector/sql_connector.py loads customer-provided private keys with
+apps/studio/kumo/connector/sql_connector.py loads customer-provided private keys with
 the shared provider ``load_private_key`` primitive. The cryptography pin sat
 at 38.0.4 for years out of fear that newer releases (built against OpenSSL 3.2+,
 which gates legacy ciphers behind the "legacy" provider) would reject

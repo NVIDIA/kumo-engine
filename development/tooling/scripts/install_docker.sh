@@ -13,7 +13,7 @@ fi
 
 if [ "$(uname -s)" = "Linux" ]; then
     if [ "$EUID" -ne 0 ]; then
-        echo "Please run as root. 'sudo ./scripts/install_docker.sh'"
+        echo "Please run as root. 'sudo ./development/tooling/scripts/install_docker.sh'"
         exit 1
     fi
 

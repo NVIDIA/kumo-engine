@@ -1,6 +1,6 @@
 # `kaggle_iot23_flow_detailed_label_10gb` on the SDK's local backend
 
-Row 4 of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md), run end
+Row 4 of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md), run end
 to end in-process, the same way [row 1](../ethereum/FINDINGS.md),
 [row 2](../iot23/FINDINGS.md) and [row 3](../bccc/FINDINGS.md) were.
 
@@ -469,19 +469,20 @@ predictions alone.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # One-time, ~12 min: the two-column target table beside row 2's raw copy.
-"$KUMO_SDK_PYTHON" scripts/kaggle/iot23_detailed/build_iot23_dl_tables.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/iot23_detailed/build_iot23_dl_tables.py \
     --labels-only
 
 # Build one tier and run it, sampling free disk throughout.
 # Scales: smoke | small | part | half | full (parts per 10,000 of flow_id).
-scripts/kaggle/iot23_detailed/run_iot23_dl_tier.sh part 20
+development/benchmarks/kaggle/iot23_detailed/run_iot23_dl_tier.sh part 20
 
 # What the score actually measures (S4).
-"$KUMO_SDK_PYTHON" scripts/kaggle/iot23_detailed/probe_iot23_dl_leakage.py --raw
-"$KUMO_SDK_PYTHON" scripts/kaggle/iot23_detailed/probe_iot23_dl_leakage.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/iot23_detailed/probe_iot23_dl_leakage.py --raw
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/iot23_detailed/probe_iot23_dl_leakage.py \
     --scale part
 ```
 

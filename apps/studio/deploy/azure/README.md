@@ -31,7 +31,7 @@ unsupported suffixes fail closed.
 
 ## Build and deploy
 
-Run the commands below from `deploy/azure`. Copy
+Run the commands below from `apps/studio/deploy/azure`. Copy
 [`terraform/terraform.tfvars.example`](terraform/terraform.tfvars.example) to
 `terraform/terraform.tfvars` and complete its values, then run:
 

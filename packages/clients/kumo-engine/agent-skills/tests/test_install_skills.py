@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[5]
 
 
 def load(name: str, path: Path) -> types.ModuleType:
@@ -31,8 +31,9 @@ def load(name: str, path: Path) -> types.ModuleType:
     return module
 
 
-package_skill = load('package_skill', ROOT / 'agent-skills' / 'scripts' / 'package_skill.py')
-ENGINE = ROOT / 'packages' / 'kumo-engine' / 'kumo' / 'engine'
+package_skill = load('package_skill',
+                     ROOT / 'packages/clients/kumo-engine/agent-skills/scripts/package_skill.py')
+ENGINE = Path(__file__).resolve().parents[2] / 'kumo/engine'
 skills = load('kumo_engine_skills', ENGINE / 'skills.py')
 extras = load('kumo_engine_extras', ENGINE / 'connector' / '_extras.py')
 
@@ -69,7 +70,8 @@ def hosts(target: Path) -> list[str]:
 
 
 def test_the_packager_is_found_from_a_checkout() -> None:
-    assert skills._PACKAGER == ROOT / 'agent-skills' / 'scripts' / 'package_skill.py'
+    assert skills._PACKAGER == (
+        ROOT / 'packages/clients/kumo-engine/agent-skills/scripts/package_skill.py')
     assert {host for host, _ in skills.AGENTS.values()} == set(package_skill.HOSTS)
 
 
@@ -304,7 +306,7 @@ def test_only_a_wheel_or_sdist_build_bundles_the_skills(
         return spec_from_file_location(name, *args, **kwargs)
 
     monkeypatch.setattr(importlib.util, 'spec_from_file_location', no_bundling)
-    runpy.run_path(str(ROOT / 'packages' / 'kumo-engine' / 'setup.py'))
+    runpy.run_path(str(ROOT / 'packages/clients/kumo-engine/setup.py'))
     build_py, sdist = captured['cmdclass']['build_py'], captured['cmdclass']['sdist']
     calls: list = []
     monkeypatch.setitem(build_py.run.__globals__, '_bundle_skills', lambda: calls.append(1))

@@ -9,23 +9,23 @@ WORKDIR /src
 
 # Install dependencies before adding source; no package setup hooks or internal
 # installer are needed for this source-test profile.
-COPY --chown=65534:65534 tests/public/requirements*.txt tests/public/
+COPY --chown=65534:65534 development/testing/tests/public/requirements*.txt development/testing/tests/public/
 RUN python -I -m pip --isolated install --no-cache-dir \
     --index-url https://download.pytorch.org/whl/cpu 'torch==2.12.0+cpu'
 RUN python -I -m pip --isolated install --no-cache-dir \
-    --index-url https://pypi.org/simple -r tests/public/requirements-all.txt \
+    --index-url https://pypi.org/simple -r development/testing/tests/public/requirements-all.txt \
     && python -I -m pip check
 
 # Dockerfile.dockerignore limits the build context to the selected source/tests.
 COPY --chown=65534:65534 packages/ packages/
-COPY --chown=65534:65534 io_utils/ io_utils/
-COPY --chown=65534:65534 async_utils/ async_utils/
-COPY --chown=65534:65534 monitoring/ monitoring/
-COPY --chown=65534:65534 service_framework/ service_framework/
-COPY --chown=65534:65534 test/ test/
-COPY --chown=65534:65534 scripts/test_public.py scripts/test_public_connectors.py scripts/
-COPY --chown=65534:65534 tests/public/ tests/public/
+COPY --chown=65534:65534 apps/studio/io_utils/ apps/studio/io_utils/
+COPY --chown=65534:65534 apps/studio/async_utils/ apps/studio/async_utils/
+COPY --chown=65534:65534 apps/studio/monitoring/ apps/studio/monitoring/
+COPY --chown=65534:65534 apps/studio/service_framework/ apps/studio/service_framework/
+COPY --chown=65534:65534 apps/studio/test/ apps/studio/test/
+COPY --chown=65534:65534 development/tooling/scripts/test_public.py development/tooling/scripts/test_public_connectors.py development/tooling/scripts/
+COPY --chown=65534:65534 development/testing/tests/public/ development/testing/tests/public/
 
 USER 65534:65534
 ENV HOME=/tmp/public-connectors
-CMD ["python", "-I", "scripts/test_public_connectors.py", "--suite", "all"]
+CMD ["python", "-I", "development/tooling/scripts/test_public_connectors.py", "--suite", "all"]

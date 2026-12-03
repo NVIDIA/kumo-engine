@@ -169,5 +169,5 @@ def test_no_serializable_bare_arbitrary_type_fields() -> None:
     assert not offenders, (
         'pydantic-v2 models with bare arbitrary-type fields that serialize but '
         'fail strict re-validation (annotate with a PlainValidator, e.g. '
-        '`PandasTimestamp` from kumo/stats/utils.py):\n' +
+        '`PandasTimestamp` from apps/studio/kumo/stats/utils.py):\n' +
         '\n'.join(f'  {m}: {p} -> {t}' for m, p, t in offenders))

@@ -246,6 +246,7 @@ def test_the_published_copy_matches_the_source() -> None:
     """
     changes = publish_nvskills.stale()
     assert changes == [], (
-        'skills/ is out of date; run '
-        f'python3 agent-skills/scripts/publish_nvskills.py and commit the result: {changes}'
+        'skills/ is out of date; run python3 '
+        'packages/clients/kumo-engine/agent-skills/scripts/publish_nvskills.py '
+        f'and commit the result: {changes}'
     )

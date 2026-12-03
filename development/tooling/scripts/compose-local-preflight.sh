@@ -5,8 +5,8 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-COMPOSE_DIR="$REPO_ROOT/docker/compose"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+COMPOSE_DIR="$REPO_ROOT/apps/studio/docker/compose"
 CONFIG_DIR="$COMPOSE_DIR/config"
 REPO_LOCAL_CACHE_ROOT="$REPO_ROOT/.cache/kumo"
 COMPOSE_ENV_FILE="${COMPOSE_LOCAL_BASE_ENV_FILE:-$COMPOSE_DIR/.env.compose-local}"
@@ -595,7 +595,7 @@ setup_nvme() {
         return
     fi
     echo "==> NVMe device(s) detected — mounting to $mount_point" >&2
-    sudo bash "$REPO_ROOT/deploy/shared/scripts/mount-nvme.sh" >&2
+    sudo bash "$REPO_ROOT/apps/studio/deploy/shared/scripts/mount-nvme.sh" >&2
     if mountpoint -q "$mount_point" 2>/dev/null; then
         echo "$mount_point"
     else
@@ -629,7 +629,7 @@ generate_deploy_config() {
     local artifact_root="$2"
     local temporal_port="$3"
     local output_path="$4"
-    local template="$REPO_ROOT/deploy/shared/configs/deploy_env_config.template.json"
+    local template="$REPO_ROOT/apps/studio/deploy/shared/configs/deploy_env_config.template.json"
 
     DATAPLANE_ROOT="$dataplane" \
     ARTIFACT_ROOT="$artifact_root" \
@@ -715,7 +715,7 @@ prepare_glove_dir() {
     fi
 
     echo "==> Preparing GloVe: $glove_dir ($level)" >&2
-    GLOVE_DEST="$glove_dir" BAKE_GLOVE_LEVEL="$level" "$REPO_ROOT/docker/install_glove_files"
+    GLOVE_DEST="$glove_dir" BAKE_GLOVE_LEVEL="$level" "$REPO_ROOT/apps/studio/docker/install_glove_files"
 }
 
 main() {
@@ -741,7 +741,7 @@ main() {
     else
         backend_variant="cpu"
     fi
-    postgres_mode="$("$REPO_ROOT/scripts/lib/resolve-postgres-mode.sh" "$COMPOSE_ENV_FILE" "$COMPOSE_LOCAL_ENV_FILE" $COMPOSE_LOCAL_EXTRA_ENV_FILES)"
+    postgres_mode="$("$REPO_ROOT/development/tooling/scripts/lib/resolve-postgres-mode.sh" "$COMPOSE_ENV_FILE" "$COMPOSE_LOCAL_ENV_FILE" $COMPOSE_LOCAL_EXTRA_ENV_FILES)"
     case "$backend_variant" in
         cpu)
             compose_files=(
@@ -946,9 +946,9 @@ main() {
         STATE_DB_DSN_FILE="$KUMO_SECRETS_DIR/STATE_DB_DSN" \
         TEMPORAL_DB_DSN_FILE="$KUMO_SECRETS_DIR/TEMPORAL_DB_DSN" \
         TEMPORAL_VISIBILITY_DB_DSN_FILE="$KUMO_SECRETS_DIR/TEMPORAL_VISIBILITY_DB_DSN" \
-        "$PYTHON_BIN" "$REPO_ROOT/deploy/shared/scripts/write-postgres-secrets.py"
+        "$PYTHON_BIN" "$REPO_ROOT/apps/studio/deploy/shared/scripts/write-postgres-secrets.py"
         KUMO_POSTGRES_SECRETS_DIR="$KUMO_SECRETS_DIR" \
-        "$REPO_ROOT/deploy/shared/scripts/check-postgres-dsns.sh" \
+        "$REPO_ROOT/apps/studio/deploy/shared/scripts/check-postgres-dsns.sh" \
             "$KUMO_SECRETS_DIR/STATE_DB_DSN" \
             "$KUMO_SECRETS_DIR/TEMPORAL_DB_DSN" \
             "$KUMO_SECRETS_DIR/TEMPORAL_VISIBILITY_DB_DSN"
@@ -961,7 +961,7 @@ main() {
         STATE_DB_DSN_FILE="$KUMO_SECRETS_DIR/STATE_DB_DSN" \
         TEMPORAL_DB_DSN_FILE="$KUMO_SECRETS_DIR/TEMPORAL_DB_DSN" \
         TEMPORAL_VISIBILITY_DB_DSN_FILE="$KUMO_SECRETS_DIR/TEMPORAL_VISIBILITY_DB_DSN" \
-        "$PYTHON_BIN" "$REPO_ROOT/deploy/shared/scripts/write-postgres-secrets.py"
+        "$PYTHON_BIN" "$REPO_ROOT/apps/studio/deploy/shared/scripts/write-postgres-secrets.py"
     fi
     export_temporal_postgres_env
     for postgres_secret in STATE_DB_DSN TEMPORAL_DB_DSN TEMPORAL_VISIBILITY_DB_DSN; do

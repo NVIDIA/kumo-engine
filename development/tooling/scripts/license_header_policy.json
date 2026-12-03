@@ -58,14 +58,14 @@
       ".tfvars.example": ["hash"]
     },
     "path_styles": {
-      "helm/kumo-stack/renderer/templates/namespace-labels.txt": ["helm"],
-      "helm/kumo-stack/renderer/templates/runtime.txt": ["helm"]
+      "apps/studio/helm/kumo-stack/renderer/templates/namespace-labels.txt": ["helm"],
+      "apps/studio/helm/kumo-stack/renderer/templates/runtime.txt": ["helm"]
     },
     "include_shebang_files": true
   },
   "preamble_exceptions": [
     {
-      "path": "packages/kumo-sdk/kumoai_studio/_version.py",
+      "path": "packages/clients/kumo-sdk/kumoai_studio/_version.py",
       "line_pattern": "^__version__\\s*=\\s*(['\\\"]).+\\1$",
       "reason": "Release automation requires the version assignment on line 1."
     }
@@ -75,7 +75,7 @@
     {
       "name": "torchtext tokenizer and spaCy stop words",
       "paths": [
-        "kumo/utils/text.py"
+        "apps/studio/kumo/utils/text.py"
       ],
       "license_identifier": "Apache-2.0 AND BSD-3-Clause AND MIT",
       "required_copyright_lines": [
@@ -87,7 +87,7 @@
     {
       "name": "Fabric Toolbox execution-plan visualizer",
       "paths": [
-        "tools/pquery_tracing/visualize_pquery_plan.py"
+        "apps/studio/tools/pquery_tracing/visualize_pquery_plan.py"
       ],
       "license_identifier": "Apache-2.0 AND MIT",
       "required_copyright_lines": [
@@ -98,7 +98,7 @@
     {
       "name": "Temporal updatable timer sample",
       "paths": [
-        "rest/backends/common/updatable_timer_lib.py"
+        "apps/studio/rest/backends/common/updatable_timer_lib.py"
       ],
       "license_identifier": "Apache-2.0 AND MIT",
       "required_copyright_lines": [
@@ -109,7 +109,7 @@
     {
       "name": "scikit-learn ROC plotting example",
       "paths": [
-        "kumo/utils/visualization.py"
+        "apps/studio/kumo/utils/visualization.py"
       ],
       "license_identifier": "Apache-2.0 AND BSD-3-Clause",
       "required_copyright_lines": [
@@ -120,7 +120,7 @@
     {
       "name": "Starlette HTTPException",
       "paths": [
-        "packages/kumo-sdk/kumoai_studio/exceptions.py"
+        "packages/clients/kumo-sdk/kumoai_studio/exceptions.py"
       ],
       "license_identifier": "Apache-2.0 AND BSD-3-Clause",
       "required_copyright_lines": [
@@ -131,19 +131,19 @@
     {
       "name": "xyflow control icons",
       "paths": [
-        "packages/kumo-ui-catalog/src/components/blocks/visual-graph/hop-graph.tsx"
+        "packages/ui/kumo-ui-catalog/src/components/blocks/visual-graph/hop-graph.tsx"
       ],
       "license_identifier": "Apache-2.0 AND MIT",
       "required_copyright_lines": [
         "SPDX-FileCopyrightText: Copyright (c) 2019-2025 webkid GmbH"
       ],
-      "notice_file": "packages/kumo-ui-catalog/THIRD-PARTY.txt",
+      "notice_file": "packages/ui/kumo-ui-catalog/THIRD-PARTY.txt",
       "provenance": "https://github.com/xyflow/xyflow/tree/ede221a7ad9555763edc2321033d3c3e61261da2/packages/react/src/additional-components/Controls/Icons"
     },
     {
       "name": "pytorch-forecasting distribution metrics",
       "paths": [
-        "packages/kumo-core/src/kumo_core/evaluation/distribution.py"
+        "packages/runtime/kumo-core/src/kumo_core/evaluation/distribution.py"
       ],
       "license_identifier": "Apache-2.0 AND MIT",
       "required_copyright_lines": [
@@ -154,64 +154,64 @@
     {
       "name": "shadcn/ui",
       "paths": [
-        "packages/kumo-ui-catalog/src/components/theme-provider.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/accordion.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/alert.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/avatar.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/badge.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/breadcrumb.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/button.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/calendar.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/card.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/checkbox.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/collapsible.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/combobox.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/command.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/dialog.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/dropdown-menu.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/hover-card.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/input.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/label.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/pagination.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/popover.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/progress.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/radio-group.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/scroll-area.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/select.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/separator.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/sheet.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/sidebar.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/singleselect.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/skeleton.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/slider.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/sonner.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/switch.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/table.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/tabs.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/text-area.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/toggle-group.tsx",
-        "packages/kumo-ui-catalog/src/components/ui/tooltip.tsx",
-        "packages/kumo-ui-catalog/src/hooks/use-mobile.ts",
-        "packages/kumo-ui-catalog/src/kumo-ui-catalog.css",
-        "packages/kumo-ui-catalog/src/lib/utils.ts"
+        "packages/ui/kumo-ui-catalog/src/components/theme-provider.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/accordion.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/alert.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/avatar.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/breadcrumb.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/button.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/calendar.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/card.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/checkbox.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/collapsible.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/combobox.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/command.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/dialog.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/dropdown-menu.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/hover-card.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/input.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/label.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/pagination.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/popover.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/progress.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/radio-group.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/scroll-area.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/select.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/separator.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/sheet.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/sidebar.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/singleselect.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/skeleton.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/slider.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/sonner.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/switch.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/table.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/tabs.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/text-area.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/toggle-group.tsx",
+        "packages/ui/kumo-ui-catalog/src/components/ui/tooltip.tsx",
+        "packages/ui/kumo-ui-catalog/src/hooks/use-mobile.ts",
+        "packages/ui/kumo-ui-catalog/src/kumo-ui-catalog.css",
+        "packages/ui/kumo-ui-catalog/src/lib/utils.ts"
       ],
       "license_identifier": "Apache-2.0 AND MIT",
       "required_copyright_lines": [
         "SPDX-FileCopyrightText: Copyright (c) 2023 shadcn"
       ],
-      "notice_file": "packages/kumo-ui-catalog/THIRD-PARTY.txt",
+      "notice_file": "packages/ui/kumo-ui-catalog/THIRD-PARTY.txt",
       "provenance": "https://github.com/shadcn-ui/ui"
     }
   ],
   "exclusions": [
     {
-      "pattern": "helm/kumo-temporal/charts/temporal/**",
+      "pattern": "apps/studio/helm/kumo-temporal/charts/temporal/**",
       "kind": "vendored",
       "license": "MIT",
       "reason": "Vendored upstream Temporal Helm chart; preserve upstream files and license."
     },
     {
-      "pattern": "packages/diskgraph/diskgraph-ptrhash/**",
+      "pattern": "packages/data/diskgraph/diskgraph-ptrhash/**",
       "kind": "vendored",
       "license": "MIT",
       "reason": "Vendored upstream PtrHash sources; preserve the upstream files and license."

@@ -40,7 +40,7 @@ METRICS_PORT = EnvVar(
 # Bind address for the metrics server. Default ``::`` (IPv6/dual-stack) — the
 # k8s pods are IPv6, so the scrape target is the pod's IPv6 address; binding the
 # prometheus_client default 0.0.0.0 (IPv4-only) makes the scrape fail (up=0)
-# while in-pod localhost still works. Mirrors rest/main.py's METRICS_HOST.
+# while in-pod localhost still works. Mirrors apps/studio/rest/main.py's METRICS_HOST.
 METRICS_HOST = EnvVar(
     name='METRICS_HOST',
     type=str,

@@ -10,7 +10,7 @@ The original implementation of the predictive query code editor ([CodeMirror](ht
 
 ### Detailed Explanation
 1. Use `antlr4ts` to generate all the lexer and parser files based on the `PQLGrammar.g4` file.
-* Run `npm --prefix ui run compile-grammar-to-ts` from the repository root to generate files.
+* Run `npm --prefix apps/studio/ui run compile-grammar-to-ts` from the repository root to generate files.
 2. Define a language server.
 - Define the token types that the language server supports.
 - Tokenize the lexer's tokens: Create a mapping between the token types and the lexer’s types. Originally, the lexer’s tokens map to numbers, but by defining the token types with string, we can map them to a string instead.
@@ -37,7 +37,7 @@ For simplicity, I defined the fourth value as a default size of 4. Additionally,
 * Summary: Creating a parser adapter (and all other supporting files) enables us to parse the editor state and create a syntax tree based on the cursor position (step 2 of autocompletion).
 
 ### Grammar dependency
-As outlined in step one from the previous section, the code files (lexer, parser, listener, etc. stored in `ui/src/utils/PQLParsing/grammar`) are derived/generated from `PQLGrammar.g4`. Most likely, any significant changes to the `g4` file will also affect the code files. As a general rule of thumb, if the code files in the backend need to be regenerated, so will the files in the ui directory. Also, if any keywords are removed/added to PQL, the array of autocompletion keywords in `ui/src/utils/PQLParsing/snippetsAndKeywords.ts` needs to be updated accordingly.
+As outlined in step one from the previous section, the code files (lexer, parser, listener, etc. stored in `apps/studio/ui/src/utils/PQLParsing/grammar`) are derived/generated from `PQLGrammar.g4`. Most likely, any significant changes to the `g4` file will also affect the code files. As a general rule of thumb, if the code files in the backend need to be regenerated, so will the files in the ui directory. Also, if any keywords are removed/added to PQL, the array of autocompletion keywords in `apps/studio/ui/src/utils/PQLParsing/snippetsAndKeywords.ts` needs to be updated accordingly.
 
 ### Resources
 [Building autocomplete with ANTLR and CodeMirror](https://www.sumologic.com/blog/building-autocomplete-antlr-codemirror/)

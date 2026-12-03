@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-CHECKER = Path(__file__).resolve().parents[3] / 'scripts/docs/check_repository_docs.py'
+CHECKER = Path(__file__).resolve().parents[5] / 'development/tooling/scripts/docs/check_repository_docs.py'
 
 
 class RepositoryDocsTest(unittest.TestCase):
@@ -203,10 +203,10 @@ class RepositoryDocsTest(unittest.TestCase):
         self.assertIn('absent.md', self.check().stdout)
 
     def test_diskgraph_links_block_like_other_docs(self):
-        self.write('packages/diskgraph/docs/guide.md', '[Broken](missing.md)\n')
+        self.write('packages/data/diskgraph/docs/guide.md', '[Broken](missing.md)\n')
         result = self.check()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('packages/diskgraph/docs/guide.md', result.stdout)
+        self.assertIn('packages/data/diskgraph/docs/guide.md', result.stdout)
 
     def test_link_cannot_escape_repository(self):
         self.write('docs/guide.md', '# Guide\n## Usage\n[Outside](../../outside.md)\n')
@@ -281,7 +281,7 @@ class AgentDocsHookTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        source = CHECKER.parents[2] / '.agents/hooks/validate_agent_docs.py'
+        source = CHECKER.parents[4] / '.agents/hooks/validate_agent_docs.py'
         spec = importlib.util.spec_from_file_location('agent_docs_hook', source)
         self.hook = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.hook)

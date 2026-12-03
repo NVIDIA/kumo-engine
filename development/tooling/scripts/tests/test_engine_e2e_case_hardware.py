@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-ROOT = Path(__file__).resolve().parents[2]
-CASES = ROOT / "packages/kumo-engine/test/cases"
+ROOT = Path(__file__).resolve().parents[4]
+CASES = ROOT / "packages/clients/kumo-engine/test/cases"
 common = SimpleNamespace(**runpy.run_path(str(CASES / "common.py")))
 
 
@@ -116,7 +116,7 @@ def test_runner_registers_with_repository_scope(tmp_path, tier):
 
 @pytest.mark.parametrize("status", [0, 37])
 def test_formatter_download_retries_without_rerunning_it(tmp_path, status):
-    formatter = ROOT / "packages/diskgraph/scripts/localssd-raid0-xfs-tui.sh"
+    formatter = ROOT / "packages/data/diskgraph/scripts/localssd-raid0-xfs-tui.sh"
     functions = "\n".join(
         re.search(rf"^{name}\(\) \{{\n.*?^\}}", formatter.read_text(),
                   re.MULTILINE | re.DOTALL).group()
@@ -133,7 +133,7 @@ def test_formatter_download_retries_without_rerunning_it(tmp_path, status):
     command = runner.read_text().split("boot_check='local SSD setup'\n",
                                        1)[1].split("mountpoint -q", 1)[0]
     command = command.replace(
-        "https://raw.githubusercontent.com/$REPOSITORY/$SOURCE_SHA/packages/diskgraph/scripts/localssd-raid0-xfs-tui.sh",
+        "https://raw.githubusercontent.com/$REPOSITORY/$SOURCE_SHA/packages/data/diskgraph/scripts/localssd-raid0-xfs-tui.sh",
         fixture.as_uri()).replace("/run/engine-e2e-localssd.sh",
                                   str(tmp_path / "downloaded.sh"))
     log = tmp_path / "formatter.log"

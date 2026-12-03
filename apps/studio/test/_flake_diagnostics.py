@@ -4,7 +4,7 @@
 
 """On-failure diagnostics for flaky tests.
 
-Activated from test/conftest.py's pytest_runtest_makereport hook on
+Activated from apps/studio/test/conftest.py's pytest_runtest_makereport hook on
 any test failure (including pytest-timeout hits).
 
 What we capture:

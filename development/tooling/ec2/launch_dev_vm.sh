@@ -7,7 +7,7 @@
 # Launch an engineering EC2 dev VM from the approved AWS Launch Templates.
 #
 # Usage:
-#   ./tools/ec2/launch_dev_vm.sh
+#   ./development/tooling/ec2/launch_dev_vm.sh
 #
 # Prerequisites:
 #   - AWS CLI v2 is installed and authenticated with access to the target account.

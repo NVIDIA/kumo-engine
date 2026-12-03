@@ -4,7 +4,7 @@
 """Tests for the Grafana Cloud Loki URL helpers and the
 ``debug_info`` carrier on ``PlacementResult``.
 
-Covers ``pool/k8s_strategy.py`` helpers:
+Covers ``apps/studio/pool/k8s_strategy.py`` helpers:
 - ``_loki_selector``
 - ``_build_loki_explore_url`` (cluster allow-list + URL shape)
 """

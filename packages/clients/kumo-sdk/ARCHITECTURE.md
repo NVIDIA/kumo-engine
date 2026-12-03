@@ -14,7 +14,7 @@ The Kumo SDK (`kumoai_studio` package) provides a pythonic interface for definin
 
 Primary consumers are data scientists and ML engineers building predictive models on relational data.
 
-**Repository context:** [Kumo overview](../../README.md). The legacy
+**Repository context:** [Kumo overview](../../../README.md). The legacy
 standalone SDK site is being reviewed separately.
 
 ## Directory Structure
@@ -238,14 +238,14 @@ kumoai_studio/codegen/
 
 ## Integration Points
 
-| Dependency                 | Type            | Purpose                                       |
-| -------------------------- | --------------- | --------------------------------------------- |
-| `packages/kumo-api`        | In-tree package | Shared types and request/response dataclasses |
-| `rest/` and `kumo/pquery/` | In-tree service | Coordinate API and SDK changes in one Kumo PR |
-| Snowflake                  | Connector       | `SnowflakeConnector`, SPCS native app support |
-| AWS S3                     | Connector       | `S3Connector` for data lake access            |
-| BigQuery                   | Connector       | `BigQueryConnector` for GCP                   |
-| Databricks                 | Connector       | `DatabricksConnector`, Unity Catalog          |
+| Dependency                                         | Type            | Purpose                                       |
+| -------------------------------------------------- | --------------- | --------------------------------------------- |
+| `packages/contracts/kumo-api`                      | In-tree package | Shared types and request/response dataclasses |
+| `apps/studio/rest/` and `apps/studio/kumo/pquery/` | In-tree service | Coordinate API and SDK changes in one Kumo PR |
+| Snowflake                                          | Connector       | `SnowflakeConnector`, SPCS native app support |
+| AWS S3                                             | Connector       | `S3Connector` for data lake access            |
+| BigQuery                                           | Connector       | `BigQueryConnector` for GCP                   |
+| Databricks                                         | Connector       | `DatabricksConnector`, Unity Catalog          |
 
 ## Key Patterns
 

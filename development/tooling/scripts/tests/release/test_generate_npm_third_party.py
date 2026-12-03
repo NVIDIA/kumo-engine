@@ -9,8 +9,8 @@ import json
 import subprocess
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parents[3]
-SCRIPT = REPO_ROOT / "ui/scripts/generate-third-party-notice.mjs"
+REPO_ROOT = Path(__file__).parents[5]
+SCRIPT = REPO_ROOT / "apps/studio/ui/scripts/generate-third-party-notice.mjs"
 
 
 def test_notice_covers_installed_production_packages_and_fails_closed(
@@ -215,9 +215,9 @@ def test_notice_covers_installed_production_packages_and_fails_closed(
 
 
 def test_ui_image_generates_a_notice_for_catalog_only_dependencies() -> None:
-    ui_lock = json.loads((REPO_ROOT / "ui/package-lock.json").read_text())
+    ui_lock = json.loads((REPO_ROOT / "apps/studio/ui/package-lock.json").read_text())
     catalog_lock = json.loads(
-        (REPO_ROOT / "packages/kumo-ui-catalog/package-lock.json").read_text())
+        (REPO_ROOT / "packages/ui/kumo-ui-catalog/package-lock.json").read_text())
     assert "node_modules/@xyflow/react" not in ui_lock["packages"]
     assert "node_modules/@xyflow/react" in catalog_lock["packages"]
     for name in (
@@ -227,11 +227,11 @@ def test_ui_image_generates_a_notice_for_catalog_only_dependencies() -> None:
     ):
         assert f"node_modules/{name}" in catalog_lock["packages"]
 
-    dockerfile = (REPO_ROOT / "docker/Dockerfile.ui").read_text()
-    assert "--root /opt/packages/kumo-ui-catalog" in dockerfile
-    assert "--source-map /opt/app/stacktracer/source_map" in dockerfile
-    assert "--source-map /opt/packages/kumo-ui-catalog/dist/index.es.js.map" in dockerfile
-    assert "--root /opt/app" in dockerfile
-    assert "--css-root /opt/app/src" in dockerfile
-    assert "--css-root /opt/packages/kumo-ui-catalog/src" in dockerfile
+    dockerfile = (REPO_ROOT / "apps/studio/docker/Dockerfile.ui").read_text()
+    assert "--root /opt/packages/ui/kumo-ui-catalog" in dockerfile
+    assert "--source-map /opt/apps/studio/ui/stacktracer/source_map" in dockerfile
+    assert "--source-map /opt/packages/ui/kumo-ui-catalog/dist/index.es.js.map" in dockerfile
+    assert "--root /opt/apps/studio/ui" in dockerfile
+    assert "--css-root /opt/apps/studio/ui/src" in dockerfile
+    assert "--css-root /opt/packages/ui/kumo-ui-catalog/src" in dockerfile
     assert "--include-packages" not in dockerfile

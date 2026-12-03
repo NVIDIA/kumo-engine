@@ -276,7 +276,7 @@ def resolve_requirements(components):
         fail(
             f'{", ".join(unreachable)} are bundled but not required by '
             f'{ENGINE} or any of its extras, so their dependencies would '
-            f'be dropped. Add the extra to packages/kumo-engine/pyproject.toml.'
+            f'be dropped. Add the extra to packages/clients/kumo-engine/pyproject.toml.'
         )
 
     def dedupe(pairs, extra=None):

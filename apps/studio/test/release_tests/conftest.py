@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 # `gh` as the scripts expect to find it: new enough for the version gate,
 # authenticated, and echoing its argv so calls can be asserted on. Scripts that

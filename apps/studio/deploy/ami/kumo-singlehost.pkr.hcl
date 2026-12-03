@@ -313,7 +313,7 @@ build {
   # singlehost source of truth for the full offline artifact set. PySpark
   # JARs are still baked into the backend images (install_dep_jars).
   #
-  # Reuses docker/install_glove_files (same script the image build
+  # Reuses apps/studio/docker/install_glove_files (same script the image build
   # uses) with GLOVE_DEST overridden to the host path.
   provisioner "file" {
     source      = "../../docker/install_glove_files"

@@ -12,19 +12,19 @@
 # fixture is 315 feature columns wide, so the index is far larger per row than
 # either of the previous two.
 #
-#   scripts/kaggle/bccc/run_bccc_tier.sh <scale> [truth-sample-pct]
+#   development/benchmarks/kaggle/bccc/run_bccc_tier.sh <scale> [truth-sample-pct]
 set -u
 
 SCALE=${1:?usage: run_bccc_tier.sh <scale> [truth-sample-pct]}
 TRUTH_PCT=${2:-100}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/../../_env.sh"
+source "$SCRIPT_DIR/../../../../packages/clients/kumo-sdk/scripts/_env.sh"
 BUILD_LOG=/tmp/bccc_build_${SCALE}.log
 RUN_LOG=/tmp/bccc_run_${SCALE}.log
 DISK_LOG=/tmp/bccc_disk_${SCALE}.log
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/bccc/build_bccc_tables.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/build_bccc_tables.py" \
     --scale "$SCALE" > "$BUILD_LOG" 2>&1
 # The build prints a per-class table and then a TOTAL line; it exits non-zero
 # on a degenerate slice, which for a multiclass fixture means "some class did
@@ -46,7 +46,7 @@ fi
 ) > "$DISK_LOG" 2>&1 &
 SAMPLER=$!
 
-"$KUMO_SDK_PYTHON" -u scripts/kaggle/bccc/run_bccc_local.py \
+"$KUMO_SDK_PYTHON" -u "$SCRIPT_DIR/run_bccc_local.py" \
     --scale "$SCALE" --no-publish-snapshots \
     --truth-sample-pct "$TRUTH_PCT" > "$RUN_LOG" 2>&1
 STATUS=$?

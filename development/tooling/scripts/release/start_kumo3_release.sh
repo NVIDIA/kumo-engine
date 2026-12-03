@@ -12,13 +12,13 @@
 # Usage examples:
 #
 #    # Cut v3.0 interactively:
-#    ./scripts/release/start_kumo3_release.sh false v3.0
+#    ./development/tooling/scripts/release/start_kumo3_release.sh false v3.0
 #
 #    # Show exactly what would happen, changing nothing:
-#    ./scripts/release/start_kumo3_release.sh --dry-run false v3.0
+#    ./development/tooling/scripts/release/start_kumo3_release.sh --dry-run false v3.0
 #
 #    # Non-interactive, builds images automatically:
-#    ./scripts/release/start_kumo3_release.sh true v3.0
+#    ./development/tooling/scripts/release/start_kumo3_release.sh true v3.0
 #
 # Kumo 2 releases are no longer created from this repository. Emergency
 # v2.21 maintenance runs in kumo-ai/kumo-v2-maintenance.
@@ -33,7 +33,7 @@ fi
 
 if [[ $# -lt 2 || $# -gt 3 ]]; then
   echo
-  echo "Usage: ./scripts/release/start_kumo3_release.sh [--dry-run] <CI> <VERSION> [BASE_REF]"
+  echo "Usage: ./development/tooling/scripts/release/start_kumo3_release.sh [--dry-run] <CI> <VERSION> [BASE_REF]"
   echo
   echo "  --dry-run (optional): print every mutating command without running it"
   echo "  CI: 'true' to run non-interactively and build images automatically"
@@ -147,7 +147,7 @@ FLOATING_TAG=$VERSION
 
 # kumo3 builds exactly three images: kumo-ui, kumo-backend-cpu,
 # kumo-backend-gpu. `--app kumo3` supports no target other than saas.
-BUILD_CMD=(python3 scripts/release/build_kumo_images.py)
+BUILD_CMD=(python3 development/tooling/scripts/release/build_kumo_images.py)
 BUILD_ARGS=(--app kumo3 --target saas --publish_to_acr)
 
 # The same pair of builds is printed as copy-pasteable instructions from two
@@ -269,7 +269,7 @@ if git ls-remote --exit-code origin "refs/heads/${BRANCH}" > /dev/null 2>&1; the
   else
     echo "Release branch already exists at 'origin/${BRANCH}'." >&2
     echo "To ship a fix on it, backport instead of cutting a new release:" >&2
-    echo "  ./scripts/release/backport_pr.sh <PULL_REQUEST> ${BRANCH}" >&2
+    echo "  ./development/tooling/scripts/release/backport_pr.sh <PULL_REQUEST> ${BRANCH}" >&2
   fi
   exit 1
 fi

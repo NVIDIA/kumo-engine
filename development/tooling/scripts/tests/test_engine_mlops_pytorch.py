@@ -15,7 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] / 'packages/kumo-engine/test' /
+SCRIPT = (Path(__file__).resolve().parents[4] / 'packages/clients/kumo-engine/test' /
           'wheel_mlops_pytorch.py')
 
 

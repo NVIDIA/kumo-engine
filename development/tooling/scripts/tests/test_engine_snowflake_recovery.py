@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-DIRECTORY = ROOT / 'packages/kumo-engine/test/snowflake_notebook'
+ROOT = Path(__file__).resolve().parents[4]
+DIRECTORY = ROOT / 'packages/clients/kumo-engine/test/snowflake_notebook'
 
 
 @pytest.fixture

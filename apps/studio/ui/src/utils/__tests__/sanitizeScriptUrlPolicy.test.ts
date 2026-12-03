@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 /**
  * Regression tests for kumo-ai/kumo#30121: the Trusted-Types
  * "sanitizeScriptURL" policy bootstrap moved from an inline <script> in
- * ui/index.html into the bundled module utils/sanitizeScriptUrlPolicy so
+ * apps/studio/ui/index.html into the bundled module utils/sanitizeScriptUrlPolicy so
  * the delivery CSP script-src needs no inline hash. These tests pin the
  * ported behavior to the removed inline original: same policy name, a
  * single createScriptURL handler delegating to DOMPurify.sanitize with

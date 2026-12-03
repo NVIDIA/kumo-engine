@@ -548,7 +548,7 @@ def test_prepare_diskgraph_converter_config_preserves_timestamp_format():
 def test_prepare_diskgraph_converter_config_skips_unit_echo_ts_format():
     # kumo overloads TS_FORMAT: when it equals the column's timestamp_unit it is
     # a unit sentinel (numeric-epoch column), NOT a strftime format (see
-    # kumo/data/utils.py:248-252). DG's converter rejects a bare unit token as a
+    # apps/studio/kumo/data/utils.py:248-252). DG's converter rejects a bare unit token as a
     # chrono format, so a unit-echo TS_FORMAT must not be injected as
     # timestamp_format; the unit already rides timestamp_unit.
     graph_config = {

@@ -5,7 +5,7 @@
 /**
  * Trusted-Types "sanitizeScriptURL" policy bootstrap.
  *
- * This used to live as an inline <script> in ui/index.html, which forced
+ * This used to live as an inline <script> in apps/studio/ui/index.html, which forced
  * the delivery CSP to carry a script-src sha256 hash that broke whenever
  * the snippet changed (kumo-ai/kumo#30121). Bundling it keeps index.html
  * free of inline scripts, so script-src needs no inline hash/nonce.

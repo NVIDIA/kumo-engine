@@ -18,14 +18,14 @@
 #
 # Usage
 #
-#   ./scripts/install_venv.sh
+#   ./development/tooling/scripts/install_venv.sh
 #   source ./.venv/bin/activate
 #
 # For convenience, you can add the following alias to your .bashrc to make
 # reinstallation and activation easy (with the appropriate modifications).
 #
 #   alias kumo="cd $HOME/code/kumo; source ./.venv/bin/activate"
-#   alias reinstall_kumo="kumo; ./scripts/install_venv.sh; kumo"
+#   alias reinstall_kumo="kumo; ./development/tooling/scripts/install_venv.sh; kumo"
 #
 # Then, whenever you open a new terminal, just type "kumo" to enter the dev
 # environment.

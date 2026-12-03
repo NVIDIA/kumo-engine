@@ -1,5 +1,5 @@
 # Excluded from any docker build context that COPYs the kumo repo
-# (e.g. ./docker/kumo via the GH workflow's actions/checkout step).
+# (e.g. ./apps/studio/docker/kumo via the GH workflow's actions/checkout step).
 # Patterns are relative to the build context root.
 
 # Python virtualenvs (the big one — .venv was 9.6 GB on devapp)
@@ -10,23 +10,25 @@ venv/
 # Build / dist outputs
 db/
 dist/
-*.egg-info/
+**/*.egg-info/
 build/
+apps/studio/build/
 
 # Frontend (separate UI image)
-ui/
+apps/studio/ui/
 
 # Workspace members the backend images deliberately don't ship
 packages/experimental/
-packages/kumo-engine/
-tools/glove-6b-50d/
+packages/clients/kumo-engine/
+packages/models/glove-6b-50d/
 
 # Tests + fixtures (~70 MB, not needed at runtime)
-test/
-tests/
+apps/studio/test/
+development/tooling/scripts/tests/
+development/testing/tests/
 .pytest_cache/
 .coverage
-.test_durations
+development/config/.test_durations
 
 .pids
 
@@ -44,6 +46,7 @@ __pycache__/
 
 # Docs (READMEs etc. don't ship to runtime)
 docs/
+apps/studio/docs/
 
 # Pre-built local artifacts that shouldn't escape the dev tree
 .cache/

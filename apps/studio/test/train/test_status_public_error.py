@@ -140,7 +140,7 @@ class TestOOMErrorMessagePreservation:
     auto_trainer.run(). Regression test for #26704."""
     @staticmethod
     def _run_kumo_auto_handler(tmpdir, exception):
-        """Replicates the except-Exception handler from bin/kumo-auto
+        """Replicates the except-Exception handler from apps/studio/bin/kumo-auto
         (lines 229-275) so we can test it in isolation."""
         import traceback
 
@@ -267,7 +267,7 @@ class TestRetryLogic:
             assert "invalid configuration" in loaded_status.error_msg
 
 
-# Mirrors the entry-point wrapper in bin/kumo-auto and bin/kumo-pred. The
+# Mirrors the entry-point wrapper in apps/studio/bin/kumo-auto and kumo-pred. The
 # non-daemon thread models the diskgraph sampler's native thread, which joins
 # forever at interpreter shutdown on py3.14; os._exit forces a clean exit on
 # both the success and error paths.

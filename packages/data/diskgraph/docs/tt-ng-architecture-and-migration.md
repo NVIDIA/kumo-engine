@@ -126,7 +126,8 @@ with row count.
                │
                ▼
 ┌── kumo legacy GraphStore bridge ──────────────────────────┐
-│ kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py  │
+│ apps/studio/kumo/data/generic/                            │
+│   _diskgraph_legacy_graphstore_bridge.py                  │
 │   1. Inject arange column into tt.parquet                 │
 │   2. Rename ENTITY1→ENTITY, TARGET1→TARGET                │
 │   3. Refresh manifest train_table sha256                  │
@@ -593,10 +594,10 @@ Three structural properties make end-state migration easy:
 | `diskgraph-train-table/src/custom_tt_chunk_processor.rs` | ~750 | When kumo's Rust dataloader replaces the legacy custom-TT path (and a spec-driven custom-TT API supersedes it) |
 | `diskgraph-pybind/src/custom_tt_entry.rs` | ~180 | Deletes with the chunk processor |
 | `diskgraph-pybind/python/diskgraph/tt_artifacts.py` | ~180 | Deletes with the entry |
-| `kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` | ~400 | When kumo's Rust dataloader replaces legacy GraphStore (carries `normalize_legacy_parquet_for_rehydration` pre-bridge + `_inject_arange_weight_and_patch_checksum` combined post-bridge) |
+| `apps/studio/kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` | ~400 | When kumo's Rust dataloader replaces legacy GraphStore (carries `normalize_legacy_parquet_for_rehydration` pre-bridge + `_inject_arange_weight_and_patch_checksum` combined post-bridge) |
 | `kumo/engine/diskgraph_native_tt_artifact_rehydration.py` | ~250 | When kumo emits DG sidecars natively at TT-gen time |
-| `kumo/task/task.py:591` (`_PHYSICAL_TO_LOGICAL` alias map) | ~12 | Deletes with the bridge above |
-| `kumo/data/generic/diskgraph_batch_pred.py` (DG→kumo column rename) | ~15 | Deletes with the bridge above |
+| `apps/studio/kumo/task/task.py:591` (`_PHYSICAL_TO_LOGICAL` alias map) | ~12 | Deletes with the bridge above |
+| `apps/studio/kumo/data/generic/diskgraph_batch_pred.py` (DG→kumo column rename) | ~15 | Deletes with the bridge above |
 | `kumo-tests/kumotests/comparison/comparators.py` `_TRAIN_TABLE_COL_ALIASES` | ~25 | When graphengine retires (no more comparison) |
 
 Total transitional code: ~2700 LOC across 10 files. Each file has a
@@ -786,11 +787,11 @@ emitted-and-consumed in lock-step.
 
 1. **Kumo's Rust-native dataloader replaces legacy GraphStore + Python
    sampler + PyG.** The major migration; the rest follow.
-2. `git rm kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` +
+2. `git rm apps/studio/kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` +
    simplify `diskgraph_train_table.py` (one-line revert).
-3. `git rm test/data/generic/test_diskgraph_legacy_graphstore_bridge.py`.
-4. Revert `kumo/task/task.py` alias map (~12 lines).
-5. Revert `kumo/data/generic/diskgraph_batch_pred.py` rename (~15 lines).
+3. `git rm apps/studio/test/data/generic/test_diskgraph_legacy_graphstore_bridge.py`.
+4. Revert `apps/studio/kumo/task/task.py` alias map (~12 lines).
+5. Revert `apps/studio/kumo/data/generic/diskgraph_batch_pred.py` rename (~15 lines).
 6. `git rm diskgraph-train-table/src/bridge_pass.rs` + drop
    `arange_path` from `TTPassOutput` + drop `arange_sidecar` from
    `manifest.rs`.
@@ -894,7 +895,7 @@ Plus on the consumer side:
 
 | Layer | Count |
 |---|---|
-| kumo `pytest test/data -k diskgraph` | 35 (30 baseline + 5 bridge tests) |
+| kumo `pytest apps/studio/test/data -k diskgraph` | 35 (30 baseline + 5 bridge tests) |
 | kumo-tests comparison (graphengine vs diskgraph on amazon_10k) | 3/3 stages PASSED, 1/1 fixture PASSED |
 
 ## 14. Open follow-ups
@@ -919,7 +920,7 @@ DateOffset calendar-month support also ships via the
 - Module-level docstrings in each `diskgraph-train-table/src/*.rs`
   carry in-file context including concurrency model, schema, and
   deletion plan for transitional bridges.
-- Kumo-side bridge: `kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py`
+- Kumo-side bridge: `apps/studio/kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py`
   (header docstring documents what each step does and when each
   deletes).
 

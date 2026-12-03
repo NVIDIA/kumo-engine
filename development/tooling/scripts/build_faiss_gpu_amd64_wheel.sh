@@ -5,10 +5,10 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUTPUT_DIR="${FAISS_GPU_AMD64_OUTPUT_DIR:-$REPO_ROOT/3rdparty/kumo-wheels}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+OUTPUT_DIR="${FAISS_GPU_AMD64_OUTPUT_DIR:-$REPO_ROOT/development/third-party/kumo-wheels}"
 CONTAINER_CLI="${CONTAINER_CLI:-docker}"
-BUILDER_DIR="$REPO_ROOT/tools/faiss-gpu-amd64"
+BUILDER_DIR="$REPO_ROOT/development/tooling/faiss-gpu-amd64"
 # TODO: Key cached wheels by host architecture before sharing this output
 # directory between x86_64 and ARM64 builders; the current manylinux glob can
 # reuse a wheel produced for the other architecture.

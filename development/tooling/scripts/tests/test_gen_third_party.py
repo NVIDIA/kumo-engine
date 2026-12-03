@@ -255,10 +255,10 @@ class ThirdPartyNoticeTest(unittest.TestCase):
     def test_derived_source_policy_requires_provenance_or_notice(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "scripts").mkdir()
-            (root / "3rdparty" / "notices").mkdir(parents=True)
-            policy_path = root / "scripts" / "license_header_policy.json"
-            provenance_path = (root / "3rdparty" / "notices" /
+            (root / "development/tooling/scripts").mkdir(parents=True)
+            (root / "development/third-party" / "notices").mkdir(parents=True)
+            policy_path = root / "development/tooling/scripts" / "license_header_policy.json"
+            provenance_path = (root / "development/third-party" / "notices" /
                                "source-provenance.json")
             derived_source = {
                 "name":

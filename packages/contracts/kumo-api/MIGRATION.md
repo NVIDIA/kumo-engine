@@ -1,6 +1,6 @@
 # Kumo API monorepo migration
 
-The public `kumoapi` package now lives in `packages/kumo-api`. The standalone
+The public `kumoapi` package now lives in `packages/contracts/kumo-api`. The standalone
 repository's complete `master` ancestry was merged into Kumo without squashing,
 so the original commits remain reachable from this repository.
 
@@ -11,10 +11,10 @@ permissions have been validated.
 
 ## Development and CI
 
-- Install with `uv pip install -e packages/kumo-api` from the repository root.
+- Install with `uv pip install -e packages/contracts/kumo-api` from the repository root.
 - `kumo-api` is a uv workspace member, not an external Git pin.
 - Package automation is in `.github/workflows/kumo-api-*`. Pull-request and
-  push workflows filter on `packages/kumo-api/**` and their workflow files.
+  push workflows filter on `packages/contracts/kumo-api/**` and their workflow files.
 - Release branches are `kumo-api-vX.Y`; release tags are
   `kumo-api-vX.Y.Z` or `kumo-api-vX.Y.ZbN`. The namespace prevents collisions
   with Kumo platform release refs.

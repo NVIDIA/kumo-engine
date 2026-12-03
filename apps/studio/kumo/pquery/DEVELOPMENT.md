@@ -1,5 +1,5 @@
-Read [architecture](../../ARCHITECTURE.md), [testing](../../docs/development/testing.md),
-and [ML development](../../docs/development/ml.md).
+Read [architecture](../../../../ARCHITECTURE.md), [testing](../../../../docs/development/testing.md),
+and [ML development](../../../../docs/development/ml.md).
 
 # Developing query orchestration
 
@@ -17,11 +17,11 @@ This module owns:
 
 This module does **NOT** own:
 
-- **PQL parsing and semantic validation** — owned by `kumopql` in `packages/kumo-pql`
+- **PQL parsing and semantic validation** — owned by `kumopql` in `packages/contracts/kumo-pql`
 - **AST node definitions** — owned by `kumoapi` (`kumoapi.pquery.AST`)
-- **PQL compilation and physical plan execution** — owned by the in-tree `packages/diskgraph` compiler (`DiskGraphPlanCompiler`)
-- **DiskGraph ingest, index, and sampling** — engine source in `packages/diskgraph/`, service integration in `kumo/diskgraph/`
-- **ML training** — service adapters in `kumo/train/`, shared execution in `packages/kumo-core`
+- **PQL compilation and physical plan execution** — owned by the in-tree `packages/data/diskgraph` compiler (`DiskGraphPlanCompiler`)
+- **DiskGraph ingest, index, and sampling** — engine source in `packages/data/diskgraph/`, service integration in `apps/studio/kumo/diskgraph/`
+- **ML training** — service adapters in `apps/studio/kumo/train/`, shared execution in `packages/runtime/kumo-core`
 
 ## Ownership
 
@@ -45,8 +45,8 @@ Use the repository CODEOWNERS for domain review.
 
 | Consumer | How It Uses This Module |
 |----------|------------------------|
-| `kumo/train/` | Consumes training tables produced by `TrainingTableGeneratorV2` |
-| `rest/backends/ml_backend/` | Orchestrates table generation as a Temporal workflow stage |
+| `apps/studio/kumo/train/` | Consumes training tables produced by `TrainingTableGeneratorV2` |
+| `apps/studio/rest/backends/ml_backend/` | Orchestrates table generation as a Temporal workflow stage |
 
 ## Change Risk Classification
 
@@ -67,7 +67,7 @@ Use the repository CODEOWNERS for domain review.
 
 ### Changes requiring domain-owner review
 
-- **Changing the training/prediction table schema** (column names, types, presence) — consumed by `kumo/train/` and `packages/kumo-core`
+- **Changing the training/prediction table schema** (column names, types, presence) — consumed by `apps/studio/kumo/train/` and `packages/runtime/kumo-core`
 - **Modifying `QueryDialect` enum** in `parser.py` or credential injection logic in `predictive_query_validator.py`
 - **Removing or renaming public API** on `PredictiveQuery`, `PredictiveQueryV2`
 - **Changes to weight column handling** — affects sample weighting in downstream training
@@ -80,11 +80,11 @@ Live table generation requires a `diskgraph_index_path` and delegates PQL compil
 
 ### Compiler Ownership
 
-`DiskGraphPlanCompiler` consumes `ValidatedPredictiveQuery` directly. Compiler semantics and plan-node changes belong in `packages/diskgraph`; this module should only prepare and pass supported compiler inputs. This repository is the [source of truth](../../docs/development/generated-artifacts.md#diskgraph-source) for DiskGraph.
+`DiskGraphPlanCompiler` consumes `ValidatedPredictiveQuery` directly. Compiler semantics and plan-node changes belong in `packages/data/diskgraph`; this module should only prepare and pass supported compiler inputs. This repository is the [source of truth](../../../../docs/development/generated-artifacts.md#diskgraph-source) for DiskGraph.
 
 ### Generation validation
 
-`pquery_validators/` contains both pre-generation checks and post-generation table/statistics checks. Keep AST-level syntax and semantic checks in `packages/kumo-pql`; keep data-dependent generation checks with the appropriate pre/post validator.
+`pquery_validators/` contains both pre-generation checks and post-generation table/statistics checks. Keep AST-level syntax and semantic checks in `packages/contracts/kumo-pql`; keep data-dependent generation checks with the appropriate pre/post validator.
 
 ### Validate at the earliest applicable stage
 
@@ -109,17 +109,17 @@ Validations in `pquery_validators/` require access to the data (e.g. timestamps 
 
 ```bash
 # Run pquery unit tests
-.venv/bin/pytest test/pquery
+.venv/bin/pytest apps/studio/test/pquery
 
 # Run DiskGraph table-generation adapter tests
-.venv/bin/pytest test/data/generic
+.venv/bin/pytest apps/studio/test/data/generic
 
 # Lint
-.venv/bin/flake8 kumo/pquery
-.venv/bin/isort --check kumo/pquery
+.venv/bin/flake8 apps/studio/kumo/pquery
+.venv/bin/isort --check apps/studio/kumo/pquery
 
 # Type check
-.venv/bin/pyright -p pyrightconfig.json
+.venv/bin/pyright -p development/config/pyrightconfig.json
 ```
 
 ### Pull Request Hygiene
@@ -132,12 +132,12 @@ Each PR should contain a brief description of the implemented feature or fix, a 
 
 Before submitting a PR, verify:
 
-- [ ] `.venv/bin/pytest test/pquery` passes
-- [ ] `flake8` and `isort --check` pass on `kumo/pquery`
-- [ ] `pyright -p pyrightconfig.json` passes
+- [ ] `.venv/bin/pytest apps/studio/test/pquery` passes
+- [ ] `flake8` and `isort --check` pass on `apps/studio/kumo/pquery`
+- [ ] `pyright -p development/config/pyrightconfig.json` passes
 - [ ] New tests added for any new or modified behavior
 - [ ] If modifying DiskGraph adapter inputs: verified compatibility with the `diskgraph` APIs
-- [ ] If changing training/prediction table schema: coordinated with `kumo/train/` and `packages/kumo-core` teams
+- [ ] If changing training/prediction table schema: coordinated with `apps/studio/kumo/train/` and `packages/runtime/kumo-core` teams
 - [ ] If adding a feature flag in `AST/ast_node.py`: env var name and default documented
 - [ ] 80-character line limit respected
 - [ ] Any added validations and error reports happen at the earliest stage possible.
@@ -146,7 +146,7 @@ Before submitting a PR, verify:
 
 | In-tree module | Relevance |
 |---------------|-----------|
-| `kumo/data/generic/` | Owns DiskGraph train/pred table adapters |
+| `apps/studio/kumo/data/generic/` | Owns DiskGraph train/pred table adapters |
 | `kumopql` | Owns PQL parsing and semantic validation; AST-level checks go there |
-| `kumoapi` | Owns AST node definitions; coordinate type changes in `packages/kumo-api` with affected consumers in the same repository |
-| `kumo/train/` | Primary consumer of training tables produced here |
+| `kumoapi` | Owns AST node definitions; coordinate type changes in `packages/contracts/kumo-api` with affected consumers in the same repository |
+| `apps/studio/kumo/train/` | Primary consumer of training tables produced here |

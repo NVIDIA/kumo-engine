@@ -111,7 +111,7 @@ def generate_train_table_generic(
         # contiguous row position). The per-stage train/val/test masks come
         # from the DiskGraph-native split (stamped on ``table.data``); the
         # legacy whole-table ``Split.get_masks`` machinery is dead on TT-NG
-        # (see kumo/task/training_table.py::execute_split). The DG
+        # (see apps/studio/kumo/task/training_table.py::execute_split). The DG
         # short-circuit contract is enforced inside ``generate_table`` which
         # raises ``UnsupportedInDiskgraphError`` if ``diskgraph_index_path``
         # is missing — so by this point the short-circuit always holds.

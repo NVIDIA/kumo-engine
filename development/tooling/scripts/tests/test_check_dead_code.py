@@ -12,7 +12,7 @@ from typing import Iterator
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 @pytest.fixture
@@ -53,11 +53,11 @@ def test_config_excludes_tests_but_reports_source_imports(
     tests = project / 'test'
     tests.mkdir()
     (tests / 'test_fixture.py').write_text('import decimal\n')
-    benchmark = project / 'packages/diskgraph/docs/col-stats-bench'
+    benchmark = project / 'packages/data/diskgraph/docs/col-stats-bench'
     benchmark.mkdir(parents=True)
     (benchmark / 'generate.py').write_text(
         'def generate(total_devices):\n    pass\n')
-    (project / 'packages/diskgraph/source.py').write_text('import decimal\n')
+    (project / 'packages/data/diskgraph/source.py').write_text('import decimal\n')
     assert scan(project).returncode == 0
 
     (project / 'source.py').write_text('import decimal\n')
@@ -90,10 +90,10 @@ def test_documented_exceptions_do_not_hide_other_findings(
 
 @pytest.fixture
 def wrapper(project: Path) -> Path:
-    scripts = project / 'scripts'
-    scripts.mkdir()
+    scripts = project / 'development/tooling/scripts'
+    scripts.mkdir(parents=True)
     target = scripts / 'check_dead_code.sh'
-    shutil.copy(REPO_ROOT / 'scripts/check_dead_code.sh', target)
+    shutil.copy(REPO_ROOT / 'development/tooling/scripts/check_dead_code.sh', target)
     return target
 
 

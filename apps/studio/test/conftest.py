@@ -2,9 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Register fixtures defined under test/fixtures/ so they're discoverable
+# Register fixtures defined under apps/studio/test/fixtures/ so they're discoverable
 # session-wide without per-test imports. Currently exposes
-# ``dg_indexed_financial_graph`` (see test/fixtures/dg_indexed_graph.py).
+# ``dg_indexed_financial_graph`` (see apps/studio/test/fixtures/dg_indexed_graph.py).
 pytest_plugins = ["test.fixtures.dg_indexed_graph"]
 
 import asyncio  # noqa: E402
@@ -91,7 +91,7 @@ os.environ.setdefault('AWS_TEST_ROLE_ARN',
                       'arn:aws:iam::926922431314:role/unittest-iam-role')
 
 _TEMPORAL_LOCAL_STARTUP_TIMEOUT_SECONDS = 30
-_TEMPORAL_CLI_VERSION_FILE = (pathlib.Path(__file__).resolve().parents[1] /
+_TEMPORAL_CLI_VERSION_FILE = (pathlib.Path(__file__).resolve().parents[3] /
                               '.temporal-cli-version')
 
 # Production code resolves GloVe artifacts through deploy_env_config.json. Keep
@@ -435,7 +435,7 @@ def _create_graph(
         tables (list, optional): list of tables to be included in the graph.
             Must use fully-qualified names.
         root_dir (str, optional): the directory where the graph data will be
-            located. Example folder is :obj:`test/csv_data`.
+            located. Example folder is :obj:`apps/studio/test/csv_data`.
     """
     graph_name = f"{name}{'_TEMPORAL' if temporal else ''}"
 
@@ -1963,7 +1963,7 @@ def _install_dg_col_stats_fallback() -> Callable[[], None]:
     Table.compute_col_stats = _compute_col_stats_with_seed
 
     # ``Table.compute_exact_stats`` is a separate cache-read site in
-    # ``kumo/graph/table.py``. Tests that invoke ``Table.materialize``
+    # ``apps/studio/kumo/graph/table.py``. Tests that invoke ``Table.materialize``
     # reach this site before any ``compute_col_stats`` call seeds the
     # cache. Mirror the same seed-on-miss behavior so the autouse
     # fallback covers both cache-read entry points uniformly.

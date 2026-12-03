@@ -2,9 +2,9 @@
     {
         "key": "new_training_graph_table_view",
         "patterns": [
-            "^ui/src/components/Graphs/InformationPanel/GraphInformationPanel.tsx$",
-            "^ui/src/components/Graphs/InformationPanel/TableView.tsx$",
-            "^ui/src/components/Graphs/InformationPanel/TableGraphView.tsx$"
+            "^apps/studio/ui/src/components/Graphs/InformationPanel/GraphInformationPanel.tsx$",
+            "^apps/studio/ui/src/components/Graphs/InformationPanel/TableView.tsx$",
+            "^apps/studio/ui/src/components/Graphs/InformationPanel/TableGraphView.tsx$"
         ],
         "canonicalRoutes": ["/newjob/training/"],
         "visualCoverage": [
@@ -206,10 +206,10 @@
     {
         "key": "new_training",
         "patterns": [
-            "^ui/src/pages/NewJob/Training/",
-            "^ui/src/components/NewJob/Training/",
-            "^ui/src/components/PredictiveQueries/Training/ModelPlanner",
-            "^ui/src/components/PredictiveQueries/Write/ModelPlanner"
+            "^apps/studio/ui/src/pages/NewJob/Training/",
+            "^apps/studio/ui/src/components/NewJob/Training/",
+            "^apps/studio/ui/src/components/PredictiveQueries/Training/ModelPlanner",
+            "^apps/studio/ui/src/components/PredictiveQueries/Write/ModelPlanner"
         ],
         "canonicalRoutes": ["/newjob/training/"],
         "visualCoverage": [
@@ -271,8 +271,8 @@
     {
         "key": "new_prediction",
         "patterns": [
-            "^ui/src/pages/NewJob/Prediction/",
-            "^ui/src/components/NewJob/Prediction/"
+            "^apps/studio/ui/src/pages/NewJob/Prediction/",
+            "^apps/studio/ui/src/components/NewJob/Prediction/"
         ],
         "canonicalRoutes": ["/newjob/prediction/"],
         "visualCoverage": [
@@ -351,7 +351,7 @@
     },
     {
         "key": "new_connector",
-        "patterns": ["^ui/src/pages/Connectors/NewConnector/"],
+        "patterns": ["^apps/studio/ui/src/pages/Connectors/NewConnector/"],
         "canonicalRoutes": ["/connectors/new-connector"],
         "visualCoverage": [
             {
@@ -421,7 +421,7 @@
     },
     {
         "key": "new_table",
-        "patterns": ["^ui/src/components/Tables/Connect/"],
+        "patterns": ["^apps/studio/ui/src/components/Tables/Connect/"],
         "canonicalRoutes": ["/tables/new-table"],
         "visualCoverage": [
             {
@@ -468,10 +468,10 @@
     {
         "key": "new_graph",
         "patterns": [
-            "^ui/src/pages/Graphs/NewGraph/",
-            "^ui/src/components/Graphs/GraphConfigPanel/",
-            "^ui/src/components/Graphs/LinkSetup/",
-            "^ui/src/components/Graphs/NameInput/"
+            "^apps/studio/ui/src/pages/Graphs/NewGraph/",
+            "^apps/studio/ui/src/components/Graphs/GraphConfigPanel/",
+            "^apps/studio/ui/src/components/Graphs/LinkSetup/",
+            "^apps/studio/ui/src/components/Graphs/NameInput/"
         ],
         "canonicalRoutes": ["/graphs/new-graph"],
         "visualCoverage": [
@@ -518,7 +518,7 @@
     },
     {
         "key": "new_graph_select_tables",
-        "patterns": ["^ui/src/components/Graphs/SelectTables/"],
+        "patterns": ["^apps/studio/ui/src/components/Graphs/SelectTables/"],
         "canonicalRoutes": ["/graphs/new-graph"],
         "visualCoverage": [
             {
@@ -567,8 +567,8 @@
     {
         "key": "connectors_list",
         "patterns": [
-            "^ui/src/pages/Connectors/ConnectorsList/",
-            "^ui/src/components/Connectors/Overview/"
+            "^apps/studio/ui/src/pages/Connectors/ConnectorsList/",
+            "^apps/studio/ui/src/components/Connectors/Overview/"
         ],
         "canonicalRoutes": ["/connectors/"],
         "visualCoverage": [
@@ -630,7 +630,7 @@
     },
     {
         "key": "entity_lists",
-        "patterns": ["^ui/src/components/ListOverview/"],
+        "patterns": ["^apps/studio/ui/src/components/ListOverview/"],
         "canonicalRoutes": ["/connectors/", "/tables/", "/graphs/"],
         "visualCoverage": [
             {
@@ -695,8 +695,8 @@
     {
         "key": "tables_list",
         "patterns": [
-            "^ui/src/pages/Tables/TablesList/",
-            "^ui/src/components/Tables/Overview/"
+            "^apps/studio/ui/src/pages/Tables/TablesList/",
+            "^apps/studio/ui/src/components/Tables/Overview/"
         ],
         "canonicalRoutes": ["/tables/"],
         "visualCoverage": [
@@ -734,8 +734,8 @@
     {
         "key": "graphs_list",
         "patterns": [
-            "^ui/src/pages/Graphs/GraphsList/",
-            "^ui/src/components/Graphs/Overview/"
+            "^apps/studio/ui/src/pages/Graphs/GraphsList/",
+            "^apps/studio/ui/src/components/Graphs/Overview/"
         ],
         "canonicalRoutes": ["/graphs/"],
         "visualCoverage": [
@@ -775,8 +775,8 @@
     {
         "key": "models_list",
         "patterns": [
-            "^ui/src/pages/Jobs/JobsList\\.tsx$",
-            "^ui/src/pages/Jobs/__tests__/ModelList\\.test\\.tsx$"
+            "^apps/studio/ui/src/pages/Jobs/JobsList\\.tsx$",
+            "^apps/studio/ui/src/pages/Jobs/__tests__/ModelList\\.test\\.tsx$"
         ],
         "canonicalRoutes": ["/models/"],
         "visualCoverage": [
@@ -813,7 +813,7 @@
     },
     {
         "key": "jobs_lists",
-        "patterns": ["^ui/src/pages/Jobs/JobsList"],
+        "patterns": ["^apps/studio/ui/src/pages/Jobs/JobsList"],
         "canonicalRoutes": ["/models/", "/predictions/"],
         "visualCoverage": [
             {
@@ -861,8 +861,8 @@
     {
         "key": "model_details",
         "patterns": [
-            "^ui/src/components/Jobs/Training/TrainingJobOverview",
-            "^ui/src/components/Jobs/Training/TrainingJob.tsx"
+            "^apps/studio/ui/src/components/Jobs/Training/TrainingJobOverview",
+            "^apps/studio/ui/src/components/Jobs/Training/TrainingJob.tsx"
         ],
         "canonicalRoutes": ["/models/training/", "/models/"],
         "visualCoverage": [
@@ -905,8 +905,8 @@
     {
         "key": "predictions_list",
         "patterns": [
-            "^ui/src/pages/Jobs/JobsList\\.tsx$",
-            "^ui/src/pages/Jobs/__tests__/PredictionList\\.test\\.tsx$"
+            "^apps/studio/ui/src/pages/Jobs/JobsList\\.tsx$",
+            "^apps/studio/ui/src/pages/Jobs/__tests__/PredictionList\\.test\\.tsx$"
         ],
         "canonicalRoutes": ["/predictions/"],
         "visualCoverage": [
@@ -944,8 +944,8 @@
     {
         "key": "training_table_details",
         "patterns": [
-            "^ui/src/components/Jobs/TrainingTable/TrainingTableGeneration\\.tsx$",
-            "^ui/src/components/Jobs/TrainingTable/TrainingTableGenOverview\\.tsx$"
+            "^apps/studio/ui/src/components/Jobs/TrainingTable/TrainingTableGeneration\\.tsx$",
+            "^apps/studio/ui/src/components/Jobs/TrainingTable/TrainingTableGenOverview\\.tsx$"
         ],
         "canonicalRoutes": ["/models/trainingtable/"],
         "visualCoverage": [
@@ -983,8 +983,8 @@
     {
         "key": "prediction_details",
         "patterns": [
-            "^ui/src/components/Jobs/Prediction/PredictionJobOverview",
-            "^ui/src/components/Jobs/Prediction/PredictionJob.tsx"
+            "^apps/studio/ui/src/components/Jobs/Prediction/PredictionJobOverview",
+            "^apps/studio/ui/src/components/Jobs/Prediction/PredictionJob.tsx"
         ],
         "canonicalRoutes": ["/predictions/prediction/", "/predictions/"],
         "visualCoverage": [
@@ -1027,8 +1027,8 @@
     {
         "key": "prediction_table_details",
         "patterns": [
-            "^ui/src/components/Jobs/PredictionTable/PredictionTableGeneration\\.tsx$",
-            "^ui/src/components/Jobs/PredictionTable/PredictionTableGenOverview\\.tsx$"
+            "^apps/studio/ui/src/components/Jobs/PredictionTable/PredictionTableGeneration\\.tsx$",
+            "^apps/studio/ui/src/components/Jobs/PredictionTable/PredictionTableGenOverview\\.tsx$"
         ],
         "canonicalRoutes": ["/predictions/predictiontable/"],
         "visualCoverage": [
@@ -1066,7 +1066,7 @@
     {
         "key": "prediction_outputs",
         "patterns": [
-            "^ui/src/components/BatchPredictions/PredictionOutputsOverview/"
+            "^apps/studio/ui/src/components/BatchPredictions/PredictionOutputsOverview/"
         ],
         "canonicalRoutes": ["/predictions/prediction/", "/predictions/"],
         "visualCoverage": [
@@ -1120,7 +1120,7 @@
     },
     {
         "key": "project_settings",
-        "patterns": ["^ui/src/components/Project/ProjectSettings"],
+        "patterns": ["^apps/studio/ui/src/components/Project/ProjectSettings"],
         "canonicalRoutes": ["/project/settings/"],
         "visualCoverage": [
             {
@@ -1165,7 +1165,7 @@
     },
     {
         "key": "project_list",
-        "patterns": ["^ui/src/components/Project/ProjectList"],
+        "patterns": ["^apps/studio/ui/src/components/Project/ProjectList"],
         "canonicalRoutes": ["/connectors/"],
         "visualCoverage": [
             {
@@ -1221,7 +1221,7 @@
     },
     {
         "key": "new_project",
-        "patterns": ["^ui/src/components/Project/NewProject"],
+        "patterns": ["^apps/studio/ui/src/components/Project/NewProject"],
         "canonicalRoutes": ["/connectors/"],
         "visualCoverage": [
             {
@@ -1288,7 +1288,9 @@
     },
     {
         "key": "project_forms",
-        "patterns": ["^ui/src/components/Project/NameInput/ProjectNameInput"],
+        "patterns": [
+            "^apps/studio/ui/src/components/Project/NameInput/ProjectNameInput"
+        ],
         "canonicalRoutes": ["/project/settings/", "/connectors/"],
         "visualCoverage": [
             {

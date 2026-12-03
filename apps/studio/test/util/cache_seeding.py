@@ -136,7 +136,7 @@ def seed_col_stats_cache(
                 "BackendCacheManager unavailable: persist_dir is not set. "
                 "Either pass persist_dir=... explicitly, or ensure the "
                 "autouse `run_before_and_after_tests` fixture in "
-                "test/conftest.py has run.")
+                "apps/studio/test/conftest.py has run.")
 
     fingerprint = _build_fingerprint(
         connector_name=connector_name,
@@ -193,7 +193,7 @@ def seed_col_stats_cache(
     # ------------------------------------------------------------------
     # Table stats: NUM_ROWS is always safe; SOURCE_SIZE/MATERIALIZED_SIZE
     # require a real file on disk and are skipped here (the survivor
-    # call site at kumo/graph/table.py compute_table_stats falls back to
+    # call site at apps/studio/kumo/graph/table.py compute_table_stats falls back to
     # `compute_table_stats_native` for any missing entries).
     # ------------------------------------------------------------------
     table_stats: Dict[TableStatType, Stats] = {

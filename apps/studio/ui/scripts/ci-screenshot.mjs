@@ -272,7 +272,7 @@ async function installAuthBootstrap(context) {
     await context.addInitScript(
         ({ authKey, sentinel }) => {
             // Match the encoding used by storeToLocalStorage(key, value, encode=true)
-            // in ui/src/utils/storage.ts — JSON.stringify(base64Encode(value)).
+            // in apps/studio/ui/src/utils/storage.ts — JSON.stringify(base64Encode(value)).
             localStorage.setItem("accessToken", JSON.stringify(btoa(sentinel)));
             localStorage.setItem(authKey, JSON.stringify(true));
 

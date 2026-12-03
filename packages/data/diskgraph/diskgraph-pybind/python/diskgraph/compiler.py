@@ -44,7 +44,7 @@ LP_BP_LAYOUTS = {"hstack", "separate_lhs_rhs"}
 # forecasting plans. These are the contract between DG and kumo-pred —
 # kumo-pred expects to find these exact column names in the BP/TT parquet
 # output. The canonical strings are defined kumo-side in
-# ``kumo/utils/autoregression.py``; if either side renames, the
+# ``apps/studio/kumo/utils/autoregression.py``; if either side renames, the
 # integration tests on both sides fail together.
 AUTOREGRESSION_OUTPUT_ALIAS = "autoregression_labels"
 FUTURE_LABELS_OUTPUT_ALIAS = "future_labels"

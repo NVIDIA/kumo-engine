@@ -164,9 +164,9 @@ class RefreshDiskgraphNoticeInventoryTest(unittest.TestCase):
                                           lambda: metadata)
 
             root = Path(directory) / "repo"
-            third_party = root / "packages" / "diskgraph" / "third_party"
+            third_party = root / "packages" / "data" / "diskgraph" / "third_party"
             third_party.mkdir(parents=True)
-            (root / "packages" / "diskgraph" / "Cargo.lock").write_text("lock")
+            (root / "packages" / "data" / "diskgraph" / "Cargo.lock").write_text("lock")
             (third_party / "artifact-manifest.json").write_text(
                 json.dumps(manifest))
             self.assertEqual(notice._diskgraph_manifest_errors(refreshed, root),

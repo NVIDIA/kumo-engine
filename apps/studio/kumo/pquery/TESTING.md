@@ -1,47 +1,47 @@
-# TESTING.md — kumo/pquery
+# TESTING.md — apps/studio/kumo/pquery
 
-Testing guide for the `kumo/pquery` module.
+Testing guide for the `apps/studio/kumo/pquery` module.
 
 ## Framework
 
-Tests use **pytest** and live in `test/pquery/` (not under `kumo/pquery/`). DiskGraph table-generation adapter tests live in `test/data/generic/`.
+Tests use **pytest** and live in `apps/studio/test/pquery/` (not under `apps/studio/kumo/pquery/`). DiskGraph table-generation adapter tests live in `apps/studio/test/data/generic/`.
 
 ## Running Tests
 
 ### All pquery tests
 
 ```bash
-.venv/bin/pytest test/pquery
+.venv/bin/pytest apps/studio/test/pquery
 ```
 
 ### DiskGraph table-generation tests
 
 ```bash
-.venv/bin/pytest test/data/generic
+.venv/bin/pytest apps/studio/test/data/generic
 ```
 
 ### Single test file
 
 ```bash
-.venv/bin/pytest test/pquery/test_weight_spec.py
+.venv/bin/pytest apps/studio/test/pquery/test_weight_spec.py
 ```
 
 ### Single test by name
 
 ```bash
-.venv/bin/pytest test/pquery/test_weight_spec.py -k 'test_parse_weight_spec_column'
+.venv/bin/pytest apps/studio/test/pquery/test_weight_spec.py -k 'test_parse_weight_spec_column'
 ```
 
 ### With verbose output
 
 ```bash
-.venv/bin/pytest test/pquery --capture=no --color=yes -vv
+.venv/bin/pytest apps/studio/test/pquery --capture=no --color=yes -vv
 ```
 
 ## Test Structure
 
 ```
-test/pquery/
+apps/studio/test/pquery/
 ├── conftest.py                          # Shared fixtures
 ├── ast/                                 # AST node tests
 ├── filter_optimization/                 # Static filter transformer tests
@@ -62,20 +62,20 @@ test/pquery/
 
 The shared `conftest.py` provides query and graph fixtures for pquery tests.
 
-For new table-generation behavior, prefer DiskGraph-backed tests in `test/data/generic/` or focused generator tests under `test/pquery/train_table_generator/`. Do not add tests that depend on retired Python table-generation backends.
+For new table-generation behavior, prefer DiskGraph-backed tests in `apps/studio/test/data/generic/` or focused generator tests under `apps/studio/test/pquery/train_table_generator/`. Do not add tests that depend on retired Python table-generation backends.
 
 ## Linting and Type Checking
 
 ```bash
-.venv/bin/flake8 kumo/pquery && .venv/bin/isort --check kumo/pquery
-.venv/bin/pyright -p pyrightconfig.json
+.venv/bin/flake8 apps/studio/kumo/pquery && .venv/bin/isort --check apps/studio/kumo/pquery
+.venv/bin/pyright -p development/config/pyrightconfig.json
 ```
 
 ## When to Write Tests
 
 ### Always Write Tests For
 
-- **DiskGraph adapter input changes**: add focused adapter coverage in `test/data/generic/`
+- **DiskGraph adapter input changes**: add focused adapter coverage in `apps/studio/test/data/generic/`
 - **New generation validators**: add positive (valid input passes) and negative (invalid input raises) tests
 - **New `StatsManager` statistics**: add tests verifying the computed value
 - **Bug fixes**: every fix must include a regression test reproducing the original issue
@@ -83,7 +83,7 @@ For new table-generation behavior, prefer DiskGraph-backed tests in `test/data/g
 
 ### Test Patterns
 
-1. For compiler behavior, add tests in [the DiskGraph package](../../docs/development/generated-artifacts.md#diskgraph-source) and compatible adapter coverage here
+1. For compiler behavior, add tests in [the DiskGraph package](../../../../docs/development/generated-artifacts.md#diskgraph-source) and compatible adapter coverage here
 2. For generated parquet behavior, add a DiskGraph adapter or end-to-end test
 3. For validation changes, test both the happy path and the failure mode
 4. For schema changes, validate generated columns, row count, split behavior, and public error messages
@@ -92,7 +92,7 @@ For new table-generation behavior, prefer DiskGraph-backed tests in `test/data/g
 
 | Check | Command | Required |
 |-------|---------|----------|
-| All pquery tests pass | `.venv/bin/pytest test/pquery` | Yes |
-| DiskGraph table-generation tests pass | `.venv/bin/pytest test/data/generic` | When table-generation behavior changes |
+| All pquery tests pass | `.venv/bin/pytest apps/studio/test/pquery` | Yes |
+| DiskGraph table-generation tests pass | `.venv/bin/pytest apps/studio/test/data/generic` | When table-generation behavior changes |
 | Lint passes | `flake8` + `isort --check` | Yes |
-| Type check passes | `pyright -p pyrightconfig.json` | Yes |
+| Type check passes | `pyright -p development/config/pyrightconfig.json` | Yes |

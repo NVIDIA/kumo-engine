@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 SOURCE = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/platform_summary.py'
+).parents[4] / 'packages/clients/kumo-engine/test/platform_summary.py'
 spec = importlib.util.spec_from_file_location('platform_summary', SOURCE)
 summary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summary)

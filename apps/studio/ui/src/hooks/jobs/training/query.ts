@@ -92,7 +92,7 @@ export const useQueryMetaData = (queryId: string | null) => {
 };
 
 // Training-job ids are minted as `trainingjob-<hex>` (see
-// `TrainingJobID.is_valid_id` in `statedb/config/common.py`).
+// `TrainingJobID.is_valid_id` in `apps/studio/statedb/config/common.py`).
 const TRAINING_JOB_ID_PREFIX = "trainingjob-";
 
 export const useGetQueryWarnings = (

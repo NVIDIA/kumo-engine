@@ -10,9 +10,9 @@ import unittest
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[5]
 spec = importlib.util.spec_from_file_location(
-    'repository_docs', ROOT / 'scripts/docs/check_repository_docs.py')
+    'repository_docs', ROOT / 'development/tooling/scripts/docs/check_repository_docs.py')
 docs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(docs)
 
@@ -21,8 +21,8 @@ class BundleDocsTest(unittest.TestCase):
     def test_local_links_survive_bundle_assembly(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            helm = root / 'helm'
-            shutil.copytree(ROOT / 'helm', helm, symlinks=True)
+            helm = root / 'apps/studio/helm'
+            shutil.copytree(ROOT / 'apps/studio/helm', helm, symlinks=True)
             shutil.copy(ROOT / 'LICENSE', root / 'LICENSE')
             # The assembler only checks existence. This inert fixture supplies
             # no trust material; nothing is rendered, installed, or published.

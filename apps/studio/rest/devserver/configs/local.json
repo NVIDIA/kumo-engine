@@ -13,7 +13,7 @@
   },
   "secrets": {
     "backend": "k8s_mount",
-    "mount_path": "rest/devserver/secrets"
+    "mount_path": "apps/studio/rest/devserver/secrets"
   },
   "storage": {
     "data_plane_storage_root": "{kumo_home}",

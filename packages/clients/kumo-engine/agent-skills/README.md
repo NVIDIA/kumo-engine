@@ -39,12 +39,12 @@ The committed layout is not the layout that ships. In a package every directory 
 path. Build a host package with:
 
 ```bash
-python3 agent-skills/scripts/package_skill.py coco        # -> agent-skills/dist/coco/
-python3 agent-skills/scripts/package_skill.py generic     # -> agent-skills/dist/generic/skills/
-python3 agent-skills/scripts/package_skill.py genie       # -> agent-skills/dist/genie/skills/
-python3 agent-skills/scripts/package_skill.py genie --deploy   # + upload to your Genie Code skills folder
-python3 agent-skills/scripts/package_skill.py --check     # build every host, verify references
-python3 agent-skills/scripts/package_skill.py --zip DIR   # kumo-data-science-<host>.zip for every host
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py coco        # -> agent-skills/dist/coco/
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py generic     # -> agent-skills/dist/generic/skills/
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py genie       # -> agent-skills/dist/genie/skills/
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py genie --deploy   # + upload to your Genie Code skills folder
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py --check     # build every host, verify references
+python3 packages/clients/kumo-engine/agent-skills/scripts/package_skill.py --zip DIR   # kumo-data-science-<host>.zip for every host
 ```
 
 A package carries exactly one host, and the core reaches it only as `hosts/<host>/`; tests fail if
@@ -90,7 +90,7 @@ wheel, and `python -m kumo.engine.skills --check` lists the local installs and e
 stale. A Cortex Extension gets a new version only when the package changed, and the install waits
 for Snowflake's scan of it, which Cortex Code needs before it installs the version.
 
-`packages/kumo-engine/setup.py` calls `package_skill.bundle()` on every wheel or sdist build from
+`packages/clients/kumo-engine/setup.py` calls `package_skill.bundle()` on every wheel or sdist build from
 a checkout, writing all three packages to `kumo/engine/_skills/` (gitignored), which the wheel
 ships as package data. An editable install (`uv sync`, `pip install -e`) skips it and leaves
 `kumo/engine/_skills/` as it was: in a source checkout `install_skills` builds from `agent-skills/`
@@ -119,7 +119,7 @@ release's zips from its tag and compare them byte for byte.
 The build stamps the router's `SKILL-BUILD` marker with the source commit
 (`<commit date>-<short sha>`, `-dirty` for uncommitted edits); never edit it by hand. Every build
 fails if a markdown link or a backticked package path does not resolve inside the
-package. The `Agent Skills` CI workflow runs the same check on every change under `agent-skills/`.
+package. The `Agent Skills` CI workflow runs the same check on every change under `packages/clients/kumo-engine/agent-skills/`.
 
 The skills cite Kumo code by module path, as the agent sees it in a notebook
 (`kumo_core.train.trainer.Trainer.explain`), never by commit SHA. `tests/test_source_references.py`
@@ -162,7 +162,7 @@ Once `agent-skills/nvskills/` exists, the build fails unless every skill has bot
 Whatever is on `main` is what the catalog publishes. To change the skill:
 
 1. Edit `agent-skills/`, never `skills/`.
-2. Run `python3 agent-skills/scripts/publish_nvskills.py` and commit `skills/` with your change.
+2. Run `python3 packages/clients/kumo-engine/agent-skills/scripts/publish_nvskills.py` and commit `skills/` with your change.
    `tests/test_publish_nvskills.py` fails the PR if you forget. It ignores the `SKILL-BUILD`
    stamp, so a rebuild on an unrelated commit is not required.
 3. A maintainer comments `/nvskills-ci` on the PR. NVSkills CI runs the evals and pushes

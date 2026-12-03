@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-CHECKER = (Path(__file__).resolve().parents[2] /
-           "scripts/check_cargo_license_metadata.py")
+CHECKER = (Path(__file__).resolve().parents[4] /
+           "development/tooling/scripts/check_cargo_license_metadata.py")
 
 
 @unittest.skipUnless(shutil.which("cargo"), "Cargo is required")
@@ -21,8 +21,8 @@ class CargoLicenseMetadataTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        (self.root / "scripts").mkdir()
-        (self.root / "scripts/license_header_policy.json").write_text(
+        (self.root / "development/tooling/scripts").mkdir(parents=True)
+        (self.root / "development/tooling/scripts/license_header_policy.json").write_text(
             json.dumps({
                 "version": 1,
                 "license_identifier": "Apache-2.0",

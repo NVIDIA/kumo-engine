@@ -13,7 +13,7 @@ services:
       MINIO_ROOT_USER_FILE: /fixture/secrets/root-user
       MINIO_ROOT_PASSWORD_FILE: /fixture/secrets/root-password
     volumes:
-      - ../../docker/compose/config/minio-test:/fixture:ro
+      - ../../../../apps/studio/docker/compose/config/minio-test:/fixture:ro
       - ${PROOF_TLS_DIR:?}:/tls:ro
     networks:
       default:
@@ -38,7 +38,7 @@ services:
           mc admin policy attach fixture "$$name" --user "$$key"
         done
     volumes:
-      - ../../docker/compose/config/minio-test:/fixture:ro
+      - ../../../../apps/studio/docker/compose/config/minio-test:/fixture:ro
       - ${PROOF_TLS_DIR:?}/public.crt:/root/.mc/certs/CAs/public.crt:ro
 networks:
   default:

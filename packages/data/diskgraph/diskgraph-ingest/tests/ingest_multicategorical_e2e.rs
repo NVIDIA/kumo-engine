@@ -143,7 +143,7 @@ fn ingest_multicategorical_string_scalar_emits_three_multi_keys() -> Result<()> 
     // Expected: kids:2 (rows 0 and 2), outdoor:1, sale:1, audio:1, pro:1.
     // Row 3 is the empty string `""`; under GraphEngine-parity drop-empty
     // semantics it produces zero tokens (matches `pyspark.sql.functions.split`
-    // followed by `filter(elem != '')` in `kumo/data/data_processing_backend/
+    // followed by `filter(elem != '')` in `apps/studio/kumo/data/data_processing_backend/
     // pyspark_processing_backend.py:267`). Pre-#28478 this row contributed an
     // empty `""` token to category counts.
     let map: std::collections::HashMap<String, u64> = arr
@@ -830,7 +830,7 @@ fn convert_multicat_string_explicit_delimiter_respected() -> Result<()> {
 
 /// Drive each GraphEngine drop-empty edge case through ingest and verify the
 /// emitted category counts. Reference:
-/// `kumo/data/data_processing_backend/pyspark_processing_backend.py:267-279`.
+/// `apps/studio/kumo/data/data_processing_backend/pyspark_processing_backend.py:267-279`.
 #[test]
 fn ingest_multicat_delim_string_edge_rows_match_ge_drop_empty() -> Result<()> {
     let dir = tempdir()?;

@@ -1067,46 +1067,47 @@ run in this block.
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # One-time: the external stage, then one typed copy of all 745M trips and both
 # dimension tables (284.4 s on KUMO_L).
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/probe_nyc_fixture.py
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/probe_nyc_raw.py        # unit + part shape
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/build_nyc_tables.py --raw-only
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/probe_nyc_fixture.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/probe_nyc_raw.py        # unit + part shape
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/build_nyc_tables.py --raw-only
 
 # What the three queries compile to, and which zone edge each traverses under
 # both foreign-key orders. Costs a second and needs no data -- and it is what
 # establishes S2 and S3 before anything is built.
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/probe_nyc_query.py --fkey-order both
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/probe_nyc_query.py --fkey-order both
 
 # Every matrix claim, and what the three targets are worth with no model.
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/probe_nyc_stats.py --all
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/probe_nyc_target.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/probe_nyc_stats.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/probe_nyc_target.py --all
 
 # Build one tier and run one row on it, sampling free disk throughout.
 # Row 9 tiers are hash samples over the whole span and carry a 20% holdout;
 # rows 12 and 16 tiers are contiguous windows and carry none.
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 9  r9tiny
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 9  r9smoke
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 16 z30
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 16 z365
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 9  r9tiny
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 9  r9smoke
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 16 z30
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 16 z365
 
 # The leak contrast (S4): identical features, so the difference is AutoML noise.
-TAG=_leak scripts/kaggle/nyc_fhv/run_nyc_tier.sh 9 r9tiny --with-dropoff-time
+TAG=_leak development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 9 r9tiny --with-dropoff-time
 
 # Row 12's three shapes (S5). Only the last completes end to end, and it is not
 # a forecast -- and it predicts a constant.
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30                       # FORECAST 7
-TAG=_f1 scripts/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30 --forecast-length 1
-TAG=_f0 scripts/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30 --forecast-length 0
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30                       # FORECAST 7
+TAG=_f1 development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30 --forecast-length 1
+TAG=_f0 development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 12 z30 --forecast-length 0
 
 # Reproduce the row 16 rejection deliberately (S2): with the drop-off edge
 # declared last, the published query is "Nothing to predict".
-scripts/kaggle/nyc_fhv/run_nyc_tier.sh 16 z30 --anchor-edge DROPOFF_ZONE_ID
+development/benchmarks/kaggle/nyc_fhv/run_nyc_tier.sh 16 z30 --anchor-edge DROPOFF_ZONE_ID
 
 # Re-score a finished run without retraining. Batch predictions are durable.
-"$KUMO_SDK_PYTHON" scripts/kaggle/nyc_fhv/run_nyc_local.py --row 16 --scale z30 \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/nyc_fhv/run_nyc_local.py --row 16 --scale z30 \
     --rescore /mnt/localssd/kumo-nyc/artifacts/predictions/<job>/predictions.parquet
 ```
 

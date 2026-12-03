@@ -52,7 +52,7 @@ def test_scan_reports_private_password_manager_item() -> None:
     host = "start." + "1password.com"
     text = f'"https://{host}/open/i?a=example-account"\n"&v=example-vault"'
 
-    findings = scan_text("scripts/debug/example.py", text)
+    findings = scan_text("development/tooling/scripts/debug/example.py", text)
 
     assert [(f.line, f.category) for f in findings] == [
         (1, "private password-manager item")
@@ -78,8 +78,8 @@ def test_scan_skips_malformed_url_shaped_text() -> None:
 def test_strict_scan_reports_known_private_github_repository() -> None:
     url = "https://github.com/" + "kumo-ai/" + "kumo-ml.git"
 
-    assert scan_text("setup.py", url) == []
-    findings = scan_text("setup.py", url, strict=True)
+    assert scan_text("apps/studio/setup.py", url) == []
+    findings = scan_text("apps/studio/setup.py", url, strict=True)
     assert len(findings) == 1
     assert findings[0].category == "private Kumo GitHub repository"
 
@@ -96,7 +96,7 @@ def test_strict_scan_reports_mixed_case_github_references() -> None:
     https_url = "https://github.com/" + "Kumo-AI/Kumo-ML.GIT"
     scp_url = "git@GitHub.com:" + "Kumo-AI/Kumo-Grafana.GIT"
 
-    assert len(scan_text("setup.py", https_url, strict=True)) == 1
+    assert len(scan_text("apps/studio/setup.py", https_url, strict=True)) == 1
     assert len(scan_text("monitoring.sh", scp_url, strict=True)) == 1
 
 
@@ -104,7 +104,7 @@ def test_strict_scan_reports_github_hosts_with_trailing_dot() -> None:
     https_url = "https://github.com./" + "kumo-ai/kumo-ml.git"
     scp_url = "git@github.com.:" + "kumo-ai/kumo-grafana.git"
 
-    assert len(scan_text("setup.py", https_url, strict=True)) == 1
+    assert len(scan_text("apps/studio/setup.py", https_url, strict=True)) == 1
     assert len(scan_text("monitoring.sh", scp_url, strict=True)) == 1
 
 
@@ -153,7 +153,7 @@ def test_repository_scan_skips_the_mirrored_diskgraph_tree(tmp_path) -> None:
     _git(tmp_path, "commit", "-m", "base")
     base = _git(tmp_path, "rev-parse", "HEAD")
 
-    mirrored = tmp_path / "packages" / "diskgraph" / "README.md"
+    mirrored = tmp_path / "packages" / "data" / "diskgraph" / "README.md"
     mirrored.parent.mkdir(parents=True)
     mirrored.write_text("https://www." + "notion.so/page")
     _git(tmp_path, "add", ".")
@@ -264,9 +264,9 @@ def test_scan_ignores_placeholder_and_public_identifiers(text) -> None:
 
 @pytest.mark.parametrize("path", [
     ".github/workflows/deploy.yml",
-    "docker/Dockerfile.kumo_backend_cpu",
-    "test/connector/test_snowflake_connector.py",
-    "service_framework/deploy_env.py",
+    "apps/studio/docker/Dockerfile.kumo_backend_cpu",
+    "apps/studio/test/connector/test_snowflake_connector.py",
+    "apps/studio/service_framework/deploy_env.py",
 ])
 def test_identifier_rules_skip_exempt_paths(path) -> None:
     text = "arn:aws:iam::" + "210987654321:role/deploy"
@@ -277,7 +277,7 @@ def test_identifier_rules_skip_exempt_paths(path) -> None:
 
 @pytest.mark.parametrize("story", ["Alert", "CopyToClipboard", "OutputCard"])
 def test_ui_examples_reject_private_identifiers(story) -> None:
-    path = ("packages/kumo-ui-catalog/src/stories/components/ui/"
+    path = ("packages/ui/kumo-ui-catalog/src/stories/components/ui/"
             f"{story}.stories.tsx")
     findings = scan_text(path, "/home/" + "someone/project/error.py")
 

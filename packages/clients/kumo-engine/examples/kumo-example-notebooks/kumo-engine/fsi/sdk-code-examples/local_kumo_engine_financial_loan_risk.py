@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Classify loan status from the eight-table synthetic Financial relational dataset.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_other/generate.py --dataset financial --output-dir ./example-data/financial
 Pass ./example-data/financial as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

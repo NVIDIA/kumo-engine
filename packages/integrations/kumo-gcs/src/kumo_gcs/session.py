@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 GCSSession = Union['GcsFileSystem', Any]
 
 #: What an impersonated GCS token is minted for. The platform scopes a GCS
-#: identity the same way -- ``_GOOGLE_GCS_SCOPE`` in ``rest/config/identity``
+#: identity the same way -- ``_GOOGLE_GCS_SCOPE`` in ``apps/studio/rest/config/identity``
 #: -- so a local write and a platform write reach the bucket as the same
 #: principal with the same grants.
 _GCS_SCOPE = 'https://www.googleapis.com/auth/devstorage.read_write'

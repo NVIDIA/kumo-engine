@@ -51,7 +51,7 @@ class CompositeFileConnector(FileConnector):
         - check if table is a parquet file.
         - check if table is a csv file.
 
-    Note that there's warning in rest/backends/data_backend/data_backend.py
+    Note that there's warning in apps/studio/rest/backends/data_backend/data_backend.py
     for duplicate table names.
 
     Args:

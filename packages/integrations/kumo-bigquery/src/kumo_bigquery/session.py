@@ -32,7 +32,7 @@ from kumoapi.data_source import (
 from kumoapi.plugin import SourceConnector
 
 #: What an impersonated token is minted for. The platform uses the same scope
-#: for BigQuery (``rest/config/identity.py``'s ``_google_scope``), so a local
+#: for BigQuery (``apps/studio/rest/config/identity.py``'s ``_google_scope``), so a local
 #: read and a platform read reach the same APIs as the same principal.
 _CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 

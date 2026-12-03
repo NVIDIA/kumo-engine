@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 def test_legacy_cli_delegates_training_flow_to_shared_callable():
-    cli = Path(__file__).parents[3] / "bin" / "kumo-auto"
+    cli = Path(__file__).resolve().parents[4] / 'apps/studio/bin/kumo-auto'
     source = cli.read_text(encoding="utf-8")
 
     assert "run_callable_training(" in source
@@ -22,8 +22,8 @@ def test_value_type_import_does_not_load_platform_runtime():
     # coexist with the SDK's `kumo.engine` portion in the same venv;
     # callers get value types directly from kumo_core.types /
     # kumoapi.typing instead of a `kumo.TaskType`-style root re-export.
-    repository = Path(__file__).parents[3]
-    core_source = repository / "packages" / "kumo-core" / "src"
+    repository = Path(__file__).resolve().parents[4]
+    core_source = repository / 'packages/runtime/kumo-core' / "src"
     script = """
 import importlib.abc
 import sys

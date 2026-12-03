@@ -1,7 +1,7 @@
-diff --git a/ui/src/components/Foo.tsx b/ui/src/components/Foo.tsx
+diff --git a/apps/studio/ui/src/components/Foo.tsx b/apps/studio/ui/src/components/Foo.tsx
 index abc1234..def5678 100644
---- a/ui/src/components/Foo.tsx
-+++ b/ui/src/components/Foo.tsx
+--- a/apps/studio/ui/src/components/Foo.tsx
++++ b/apps/studio/ui/src/components/Foo.tsx
 @@ -1,4 +1,18 @@
  import React from 'react';
 +console.log('debug this');
@@ -21,10 +21,10 @@ index abc1234..def5678 100644
  const Foo = () => {
    return <div />;
  };
-diff --git a/ui/src/components/__tests__/Foo.test.tsx b/ui/src/components/__tests__/Foo.test.tsx
+diff --git a/apps/studio/ui/src/components/__tests__/Foo.test.tsx b/apps/studio/ui/src/components/__tests__/Foo.test.tsx
 index abc1234..def5678 100644
---- a/ui/src/components/__tests__/Foo.test.tsx
-+++ b/ui/src/components/__tests__/Foo.test.tsx
+--- a/apps/studio/ui/src/components/__tests__/Foo.test.tsx
++++ b/apps/studio/ui/src/components/__tests__/Foo.test.tsx
 @@ -1,1 +1,6 @@
 +console.log('in test, should NOT flag');
 +const qc = new QueryClient();
@@ -32,53 +32,53 @@ index abc1234..def5678 100644
 +vi.mock("axios", () => ({}));
 +vi.mock("react-router", () => ({}));
  test('foo', () => {});
-diff --git a/ui/src/utils/storage.ts b/ui/src/utils/storage.ts
+diff --git a/apps/studio/ui/src/utils/storage.ts b/apps/studio/ui/src/utils/storage.ts
 index abc1234..def5678 100644
---- a/ui/src/utils/storage.ts
-+++ b/ui/src/utils/storage.ts
+--- a/apps/studio/ui/src/utils/storage.ts
++++ b/apps/studio/ui/src/utils/storage.ts
 @@ -1,1 +1,2 @@
 +export const get = () => localStorage.getItem('key');
  // rest of storage utils
-diff --git a/ui/src/services/axios_client.ts b/ui/src/services/axios_client.ts
+diff --git a/apps/studio/ui/src/services/axios_client.ts b/apps/studio/ui/src/services/axios_client.ts
 index abc1234..def5678 100644
---- a/ui/src/services/axios_client.ts
-+++ b/ui/src/services/axios_client.ts
+--- a/apps/studio/ui/src/services/axios_client.ts
++++ b/apps/studio/ui/src/services/axios_client.ts
 @@ -1,1 +1,3 @@
 +import axios from 'axios';
 +const base = process.env.REACT_APP_BASE_URL;
  // rest of axios client
-diff --git a/ui/src/services/orval_axios_client.ts b/ui/src/services/orval_axios_client.ts
+diff --git a/apps/studio/ui/src/services/orval_axios_client.ts b/apps/studio/ui/src/services/orval_axios_client.ts
 index abc1234..def5678 100644
---- a/ui/src/services/orval_axios_client.ts
-+++ b/ui/src/services/orval_axios_client.ts
+--- a/apps/studio/ui/src/services/orval_axios_client.ts
++++ b/apps/studio/ui/src/services/orval_axios_client.ts
 @@ -1,1 +1,2 @@
 +import axios from 'axios';
  // rest of orval client
-diff --git a/ui/src/utils/errorHandler.ts b/ui/src/utils/errorHandler.ts
+diff --git a/apps/studio/ui/src/utils/errorHandler.ts b/apps/studio/ui/src/utils/errorHandler.ts
 index abc1234..def5678 100644
---- a/ui/src/utils/errorHandler.ts
-+++ b/ui/src/utils/errorHandler.ts
+--- a/apps/studio/ui/src/utils/errorHandler.ts
++++ b/apps/studio/ui/src/utils/errorHandler.ts
 @@ -1,1 +1,2 @@
 +  console.log('error handler internal logging');
  // rest of error handler
-diff --git a/ui/src/hooks/tables/sourceTables.ts b/ui/src/hooks/tables/sourceTables.ts
+diff --git a/apps/studio/ui/src/hooks/tables/sourceTables.ts b/apps/studio/ui/src/hooks/tables/sourceTables.ts
 index abc1234..def5678 100644
---- a/ui/src/hooks/tables/sourceTables.ts
-+++ b/ui/src/hooks/tables/sourceTables.ts
+--- a/apps/studio/ui/src/hooks/tables/sourceTables.ts
++++ b/apps/studio/ui/src/hooks/tables/sourceTables.ts
 @@ -1,1 +1,2 @@
 +import axios from 'axios';
  // file upload with progress
-diff --git a/ui/src/gen/v1/types.ts b/ui/src/gen/v1/types.ts
+diff --git a/apps/studio/ui/src/gen/v1/types.ts b/apps/studio/ui/src/gen/v1/types.ts
 index abc1234..def5678 100644
---- a/ui/src/gen/v1/types.ts
-+++ b/ui/src/gen/v1/types.ts
+--- a/apps/studio/ui/src/gen/v1/types.ts
++++ b/apps/studio/ui/src/gen/v1/types.ts
 @@ -1,1 +1,2 @@
 +console.log('in gen, should NOT flag');
  export type Foo = string;
-diff --git a/ui/src/utils/PQLParsing/parser.ts b/ui/src/utils/PQLParsing/parser.ts
+diff --git a/apps/studio/ui/src/utils/PQLParsing/parser.ts b/apps/studio/ui/src/utils/PQLParsing/parser.ts
 index abc1234..def5678 100644
---- a/ui/src/utils/PQLParsing/parser.ts
-+++ b/ui/src/utils/PQLParsing/parser.ts
+--- a/apps/studio/ui/src/utils/PQLParsing/parser.ts
++++ b/apps/studio/ui/src/utils/PQLParsing/parser.ts
 @@ -1,1 +1,2 @@
 +console.log('in PQLParsing, should NOT flag');
  // parser code
@@ -89,10 +89,10 @@ index abc1234..def5678 100644
 @@ -1,1 +1,2 @@
 +print('not ui code, should NOT flag')
  # backend code
-diff --git a/ui/src/components/Styled.tsx b/ui/src/components/Styled.tsx
+diff --git a/apps/studio/ui/src/components/Styled.tsx b/apps/studio/ui/src/components/Styled.tsx
 index abc1234..def5678 100644
---- a/ui/src/components/Styled.tsx
-+++ b/ui/src/components/Styled.tsx
+--- a/apps/studio/ui/src/components/Styled.tsx
++++ b/apps/studio/ui/src/components/Styled.tsx
 @@ -1,1 +1,6 @@
 +<div className="text-slate-500 border-gray-300" />;
 +<span className="w-[12px] h-[44px]" />;
@@ -100,10 +100,10 @@ index abc1234..def5678 100644
 +<div className="h-[50vh] w-[var(--x)]" />;
 +<div className="text-slate-800" />; // review-ui-ignore: design-token
  const Styled = () => null;
-diff --git a/ui/src/components/__tests__/Styled.test.tsx b/ui/src/components/__tests__/Styled.test.tsx
+diff --git a/apps/studio/ui/src/components/__tests__/Styled.test.tsx b/apps/studio/ui/src/components/__tests__/Styled.test.tsx
 index abc1234..def5678 100644
---- a/ui/src/components/__tests__/Styled.test.tsx
-+++ b/ui/src/components/__tests__/Styled.test.tsx
+--- a/apps/studio/ui/src/components/__tests__/Styled.test.tsx
++++ b/apps/studio/ui/src/components/__tests__/Styled.test.tsx
 @@ -1,1 +1,2 @@
 +expect(el).toHaveClass("text-slate-500", "w-[12px]");
  test('styled', () => {});

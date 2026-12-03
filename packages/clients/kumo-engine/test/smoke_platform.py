@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Explicit smoke: pytest -q -s packages/kumo-engine/test/smoke_platform.py.
+"""Explicit smoke: pytest -q -s packages/clients/kumo-engine/test/smoke_platform.py.
 
 Run only against an installed wheel outside the source checkout.
 CPU training uses the public Trainer accelerator option.

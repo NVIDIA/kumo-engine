@@ -10,7 +10,7 @@ TEMPORAL_LOCAL_VERSION=v1.19.0
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 
-if DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost python temporalio_commons/wait_server_ready.py -t 1; then
+if DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost python apps/studio/temporalio_commons/wait_server_ready.py -t 1; then
     echo "temporal server is already running"
 else
     if [ ! -f /usr/bin/docker-compose ]; then

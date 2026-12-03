@@ -376,7 +376,7 @@ class DataBackendActivities:
         Emits the ``"Duplicate primary keys"`` /
         ``"Missing or invalid primary keys"`` /
         ``"Large number invalid entries"`` warnings that the UI and
-        ``test/rest/integ/test_schema.py`` rely on.
+        ``apps/studio/test/rest/integ/test_schema.py`` rely on.
         """
         cache = data_backend_cache()
         fingerprint = table_args.fingerprint()

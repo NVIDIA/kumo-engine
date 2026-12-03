@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared ``graph_key`` -> ``GraphIDv2`` normalization.
 
-Lives in ``statedb/config/`` so both data_backend and ml_backend
+Lives in ``apps/studio/statedb/config/`` so both data_backend and ml_backend
 workflows can import it without creating a cross-backend dependency
 edge.
 """

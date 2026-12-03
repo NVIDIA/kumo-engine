@@ -7,7 +7,7 @@ set -Eeuo pipefail
 
 STACK_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HELM_ROOT=$(cd "${STACK_ROOT}/.." && pwd)
-REPO_ROOT=$(cd "${HELM_ROOT}/.." && pwd)
+REPO_ROOT=$(cd "${HELM_ROOT}/../../.." && pwd)
 OUTPUT_DIR="${1:-${PWD}/dist}"
 BUNDLE_ROOT="${OUTPUT_DIR}/kumo-stack"
 

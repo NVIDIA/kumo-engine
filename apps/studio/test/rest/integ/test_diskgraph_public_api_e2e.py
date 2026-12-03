@@ -5,7 +5,7 @@
 """Diskgraph end-to-end test via public /v1 REST API (SDK path).
 
 Mirrors the exact SDK call sequence (kumo-sdk) through the public REST router
-(rest/public/app.py). All pipeline stages go through /v1 endpoints — no /v0
+(apps/studio/rest/public/app.py). All pipeline stages go through /v1 endpoints — no /v0
 fallbacks.
 
 The SDK flow is:
@@ -33,7 +33,7 @@ Prerequisites:
     - diskgraph Python package installed
 
 Usage:
-    python -m pytest test/rest/integ/test_diskgraph_public_api_e2e.py \\
+    python -m pytest apps/studio/test/rest/integ/test_diskgraph_public_api_e2e.py \\
       -xvs --timeout=3600
 """
 import copy
@@ -89,7 +89,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 # Default DEPLOY_ENV_CONFIG_FILE at module import time so the
-# ``deploy_env_config`` fixture (created by test/rest/conftest.py via
+# ``deploy_env_config`` fixture (created by apps/studio/test/rest/conftest.py via
 # ``DeployEnvConfig.for_test``) reads the diskgraph-test config rather
 # than the default in-memory test config. Same pattern as
 # test_diskgraph_e2e.py — must happen before any fixture imports
@@ -102,7 +102,7 @@ if 'DEPLOY_ENV_CONFIG_FILE' not in os.environ:
 FIXTURE_PATH = Path(__file__).parent / "test_cases" / "test_e2e_fixtures.json"
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config, _pool_subprocesses)
-# live in ``test/rest/integ/conftest.py`` and are activated for every test in
+# live in ``apps/studio/test/rest/integ/conftest.py`` and are activated for every test in
 # this module via ``pytestmark`` below. The pool subprocesses are required
 # even though this file exercises the public API surface — workflow dispatch
 # routes through ``SnapshotActivities`` on the pool task queues, so the
@@ -621,7 +621,7 @@ def _check_train_table_parquet_via_url(
     # slot-0 ``ENTITY1`` (and ``TARGET1``) columns. It does NOT materialize a
     # physical ``arange`` row-index column (that legacy signature is gone; the
     # row-index is the contiguous row position, synthesized by the split-mask
-    # consumers -- see kumo/task/split.py).
+    # consumers -- see apps/studio/kumo/task/split.py).
     assert 'ENTITY1' in schema_names, (
         f"Missing 'ENTITY1' column (columns: {schema_names}) — "
         f"diskgraph path was likely not used")

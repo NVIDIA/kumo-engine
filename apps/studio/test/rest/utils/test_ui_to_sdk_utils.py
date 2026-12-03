@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for rest/utils/ui_to_sdk_utils.py."""
+"""Tests for apps/studio/rest/utils/ui_to_sdk_utils.py."""
 import ast
 import dataclasses
 import sys

@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)"
 
 CONTAINER="${KUMO_LOCAL_POSTGRES_CONTAINER:-kumo-local-postgres}"
 IMAGE="${KUMO_LOCAL_POSTGRES_IMAGE:-postgres:16-alpine}"
@@ -127,14 +127,14 @@ write_secrets() {
     POSTGRES_USER="$USER_NAME" \
     POSTGRES_PASSWORD="$PASSWORD" \
     KUMO_STATE_DB_NAME="$STATE_DB_NAME" \
-        "$PYTHON_BIN" "$REPO_ROOT/deploy/shared/scripts/write-postgres-secrets.py"
+        "$PYTHON_BIN" "$REPO_ROOT/apps/studio/deploy/shared/scripts/write-postgres-secrets.py"
     chmod 600 "$SECRETS_DIR/STATE_DB_DSN"
 }
 
 validate_grants() {
     KUMO_POSTGRES_DOCKER_NETWORK="$CHECK_NETWORK" \
     KUMO_POSTGRES_PYTHON_BIN="$PYTHON_BIN" \
-        "$REPO_ROOT/deploy/shared/scripts/check-postgres-dsns.sh" \
+        "$REPO_ROOT/apps/studio/deploy/shared/scripts/check-postgres-dsns.sh" \
         "$SECRETS_DIR/STATE_DB_DSN"
 }
 

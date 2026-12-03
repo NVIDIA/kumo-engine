@@ -33,7 +33,7 @@ developer workflow below.
 ### Prerequisites
 
 - Docker Engine with Docker Compose v2
-- A Kumo checkout containing `deploy/shared`; the bootstrap container mounts
+- A Kumo checkout containing `apps/studio/deploy/shared`; the bootstrap container mounts
   that directory through `KUMO_BOOTSTRAP_DIR`
 - Access to compatible `kumo-ui`, `kumo-backend-cpu`, and (for GPU mode)
   `kumo-backend-gpu` images in your chosen registry
@@ -42,7 +42,7 @@ developer workflow below.
 - Recommended capacity: 32 vCPU, 128 GB RAM, and at least 100 GB free disk
 - For GPU mode: an NVIDIA GPU, host driver, and NVIDIA Container Toolkit
 
-Run these commands from `docker/compose`:
+Run these commands from `apps/studio/docker/compose`:
 
 ```bash
 cp env.internal-testing.example .env
@@ -122,12 +122,12 @@ Use this to test diskgraph and pipeline changes locally in a
 production-topology stack. Skips the 1-3 hour AMI build cycle.
 
 Run the following `make` commands from the repository root. The Makefile for
-this workflow is not inside `docker/compose`.
+this workflow is not inside `apps/studio/docker/compose`.
 
 **Prerequisites:**
 - Docker Engine with Compose
 - A prepared backend dependency/image environment. The current backend build
-  tooling still requires a GitHub-token build secret; [public dependency setup](../../docs/development/setup.md#setup-prerequisites-and-side-effects)
+  tooling still requires a GitHub-token build secret; [public dependency setup](../../../../docs/development/setup.md#setup-prerequisites-and-side-effects)
   remains unfinished. The UI uses the in-tree catalog.
 
 ```bash
@@ -145,7 +145,7 @@ hash, so it is not a content hash of every uncommitted file; run
 changes are not detected. Other tags use the Makefile’s configured ECR pull
 path and require authorized registry access.
 
-By default the backend image stages `packages/diskgraph`, builds a wheel
+By default the backend image stages `packages/data/diskgraph`, builds a wheel
 in a throwaway builder stage, and installs only that wheel in the runtime
 image. The package bundles the native `ingest` binary used at runtime.
 
@@ -227,7 +227,7 @@ make compose-local
 - Storage setup reuses an existing `/mnt/localssd` mount or Azure resource
   disk. Otherwise it can format the first recognized instance-store NVMe
   device as XFS; it does not create RAID0. Review
-  `deploy/shared/scripts/mount-nvme.sh` before running on a host with existing
+  `apps/studio/deploy/shared/scripts/mount-nvme.sh` before running on a host with existing
   scratch data. When no usable scratch mount is found, preflight can fall back
   to repo-local storage.
 - API, bootstrap, controller, and workflow services use the CPU backend image.
@@ -287,7 +287,7 @@ train and predict activities. Omitting it starts all services normally but the
 pool worker runs without a GPU device, so training will fall back to CPU or
 fail.
 
-The boot, restart, and watchdog scripts in `deploy/shared/scripts/` select the
+The boot, restart, and watchdog scripts in `apps/studio/deploy/shared/scripts/` select the
 base and GPU files, adding the Postgres overlay in bundled mode. The health
 script inspects running containers; it does not assemble a Compose command.
 

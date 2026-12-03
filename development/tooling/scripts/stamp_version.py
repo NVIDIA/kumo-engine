@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 _NUMBER = r'(?:0|[1-9][0-9]*)'
 VERSION_PATTERN = re.compile(
     rf'(?P<release>{_NUMBER}\.{_NUMBER}\.{_NUMBER})'
@@ -57,31 +57,31 @@ PYTHON_VERSION = re.compile(
 
 SITES = (
     # kumo-engine's wheel metadata reads this (setuptools `attr`).
-    Site('packages/kumo-engine/kumo/engine/_version.py', '__version__',
+    Site('packages/clients/kumo-engine/kumo/engine/_version.py', '__version__',
          PYTHON_VERSION, semver=False),
     # kumo.pytorch ships inside the kumo-engine wheel.
     Site('packages/experimental/kumo-pytorch/src/kumo/pytorch/__about__.py',
          '__version__', PYTHON_VERSION, semver=False),
     # kumo-sdk's wheel metadata reads this; its release workflow rewrites it
-    # through packages/kumo-sdk/scripts/set_version.py, which sets VERSION.
-    Site('packages/kumo-sdk/kumoai_studio/_version.py', '__version__',
+    # through packages/clients/kumo-sdk/scripts/set_version.py, which sets VERSION.
+    Site('packages/clients/kumo-sdk/kumoai_studio/_version.py', '__version__',
          PYTHON_VERSION, semver=False),
     # The platform's version provider (`kumo_core.version_providers`).
     Site(
-        'common_utils/version_file.py',
+        'apps/studio/common_utils/version_file.py',
         'RELEASE_VERSION',
         re.compile(r'^RELEASE_VERSION = "(?P<value>[^"]*)"$', re.MULTILINE),
         semver=False,
     ),
-    *(Site(f'helm/{chart}/Chart.yaml', field, pattern, semver=True)
+    *(Site(f'apps/studio/helm/{chart}/Chart.yaml', field, pattern, semver=True)
       for chart in RELEASE_CHARTS
       for field, pattern in (('version', YAML_VERSION),
                              ('appVersion', YAML_APP_VERSION))),
-    Site('helm/kumo-temporal/Chart.yaml', 'version', YAML_VERSION, semver=True),
-    Site('helm/kumo-helm/conformance/contract.yaml', 'version', YAML_VERSION,
+    Site('apps/studio/helm/kumo-temporal/Chart.yaml', 'version', YAML_VERSION, semver=True),
+    Site('apps/studio/helm/kumo-helm/conformance/contract.yaml', 'version', YAML_VERSION,
          semver=True),
     Site(
-        'helm/kumo-stack/renderer/values.yaml',
+        'apps/studio/helm/kumo-stack/renderer/values.yaml',
         'images.kumo.tag',
         re.compile(
             r'^images:\n  kumo:\n(?:    (?!tag:).*\n)*    tag: '
@@ -145,7 +145,7 @@ def main() -> None:
         print(line)
     if args.check and stale:
         raise SystemExit('Versions differ from VERSION; run '
-                         'scripts/stamp_version.py to update them.')
+                         'development/tooling/scripts/stamp_version.py to update them.')
 
 
 if __name__ == '__main__':

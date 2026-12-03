@@ -5,14 +5,14 @@
 extends: default
 
 ignore: |
-  helm/kumo-edge/templates/
-  helm/kumo-helm/
-  helm/kumo-platform-aks/templates/
-  helm/kumo-platform-aro/templates/
-  helm/kumo-platform-eks/templates/
-  helm/kumo-stack/renderer/templates/
-  helm/kumo-temporal/charts/temporal/
-  helm/kumo-temporal/templates/
+  apps/studio/helm/kumo-edge/templates/
+  apps/studio/helm/kumo-helm/
+  apps/studio/helm/kumo-platform-aks/templates/
+  apps/studio/helm/kumo-platform-aro/templates/
+  apps/studio/helm/kumo-platform-eks/templates/
+  apps/studio/helm/kumo-stack/renderer/templates/
+  apps/studio/helm/kumo-temporal/charts/temporal/
+  apps/studio/helm/kumo-temporal/templates/
 
 rules:
   line-length: disable

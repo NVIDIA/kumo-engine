@@ -11,7 +11,7 @@ from test.rest.integ.black_box.project_upload_helpers import upload_project_csv
 from fastapi.testclient import TestClient
 
 # Converted from the empty-table validation branch in
-# test/rest/integ/test_schema.py::test_table_refresh_validation. The
+# apps/studio/test/rest/integ/test_schema.py::test_table_refresh_validation. The
 # successful table refresh path remains lower-level because it waits on
 # Temporal/data-backend workflow results.
 _SMALL_SYNTHETIC_DIR = (Path(__file__).resolve().parents[3] / "csv_data" /

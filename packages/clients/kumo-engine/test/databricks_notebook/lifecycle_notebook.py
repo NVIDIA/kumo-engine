@@ -217,7 +217,7 @@ def denied_storage(client, config):
 
 
 def execute(args, root):
-    repo = HERE.parents[3]
+    repo = HERE.parents[4]
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo,
                                      text=True).strip()
     paths = [

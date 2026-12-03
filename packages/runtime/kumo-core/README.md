@@ -93,7 +93,7 @@ Run commands from the repository worktree after installing the normal Kumo devel
 
 On a CUDA-capable development machine, `make test-kumo-core-gpu` selects the retained device-parametrized package cases. The focused, non-required Kumo Core GPU workflow runs on manual dispatch and, for trusted in-repository PRs, when the existing `ml-algorithms` component label triggers a workflow event or a labeled PR is subsequently updated; bot-applied labels may require that subsequent update because `GITHUB_TOKEN` events do not launch workflows. The retired Triton workflow is not part of this package.
 
-Kumo is not yet a uv workspace. These commands operate on `packages/kumo-core` explicitly and do not rely on workspace discovery.
+Kumo is not yet a uv workspace. These commands operate on `packages/runtime/kumo-core` explicitly and do not rely on workspace discovery.
 
 ## Source identities
 

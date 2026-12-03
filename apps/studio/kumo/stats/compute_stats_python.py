@@ -591,7 +591,7 @@ def compute_supplemental_col_stats_from_series(
     """Compute the canonical DG-supplemental :class:`Stats` set for a Series.
 
     Shared entry point so the test seed helper
-    (``test/util/cache_seeding.py::seed_col_stats_cache``) and the
+    (``apps/studio/test/util/cache_seeding.py::seed_col_stats_cache``) and the
     production seed entry point
     (:meth:`kumo.task.task.Task.seed_train_table_col_stats_from_dataframe`)
     emit identical payloads to DG ingest's supplemental pass.

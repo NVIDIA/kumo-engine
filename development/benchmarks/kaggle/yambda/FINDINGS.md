@@ -1,6 +1,6 @@
 # `kaggle_yambda_*_100gb` on the SDK's local backend
 
-Rows **6, 7, 10, 13 and 15** of [`kaggle-fixture-matrix.md`](../../../kaggle-fixture-matrix.md)
+Rows **6, 7, 10, 13 and 15** of [`kaggle-fixture-matrix.md`](../../../../packages/clients/kumo-sdk/kaggle-fixture-matrix.md)
 — one fixture, one graph contract, five task families — run the same way rows
 1–5, 8, 9, 11, 12, 14 and 16 were. This block closes the matrix.
 
@@ -650,40 +650,41 @@ held-out items unreachable in the graph: 0  (0.00% of truth)  OK
 ## Reproducing
 
 ```bash
-source scripts/_env.sh  # resolves the monorepo SDK and root .venv
+source packages/clients/kumo-sdk/scripts/_env.sh  # resolves the monorepo SDK and root .venv
+cd "$KUMO_WORKSPACE_ROOT"
 
 # STEP ZERO: does the fixture exist?
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/probe_yambda_fixture.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/probe_yambda_fixture.py
 
 # What all five rows compile to, under both fkey orders and with/without the
 # time column. One second, no data -- establishes §2 and §3.
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/probe_yambda_query.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/probe_yambda_query.py \
     --fkey-order both --no-time-column --variants
 
 # event_time's unit, the vocabulary, the null structure, the part layout.
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/probe_yambda_raw.py
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/probe_yambda_raw.py
 
 # Read four of the 96 parts into Snowflake. ~440 s, once.
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/build_yambda_tables.py --raw-only
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/build_yambda_tables.py --raw-only
 
 # Every no-model instrument -- this is what decides the block (§4).
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/probe_yambda_stats.py --all
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/probe_yambda_stats.py --all
 
 # Build one tier and run one row. Scales: y_tiny | y_smoke | y_small | y_part | y_pool.
-scripts/kaggle/yambda/run_yambda_tier.sh 10 y_tiny     # regression
-scripts/kaggle/yambda/run_yambda_tier.sh 7  y_tiny     # multilabel ranking
-scripts/kaggle/yambda/run_yambda_tier.sh 15 y_tiny     # temporal LP
-scripts/kaggle/yambda/run_yambda_tier.sh 13 y_tiny     # static LP
-TAG=_repair scripts/kaggle/yambda/run_yambda_tier.sh 6 y_tiny --repair
+development/benchmarks/kaggle/yambda/run_yambda_tier.sh 10 y_tiny     # regression
+development/benchmarks/kaggle/yambda/run_yambda_tier.sh 7  y_tiny     # multilabel ranking
+development/benchmarks/kaggle/yambda/run_yambda_tier.sh 15 y_tiny     # temporal LP
+development/benchmarks/kaggle/yambda/run_yambda_tier.sh 13 y_tiny     # static LP
+TAG=_repair development/benchmarks/kaggle/yambda/run_yambda_tier.sh 6 y_tiny --repair
 
 # The two deliberate rejections (§2), both before ingest.
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/run_yambda_local.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/run_yambda_local.py \
     --row 6 --scale y_tiny --no-publish-snapshots
-"$KUMO_SDK_PYTHON" scripts/kaggle/yambda/run_yambda_local.py \
+"$KUMO_SDK_PYTHON" development/benchmarks/kaggle/yambda/run_yambda_local.py \
     --row 13 --scale y_tiny --time-column --no-publish-snapshots
 
 # The noise floor (§8): a byte-identical repeat.
-TAG=_b scripts/kaggle/yambda/run_yambda_tier.sh 15 y_tiny
+TAG=_b development/benchmarks/kaggle/yambda/run_yambda_tier.sh 15 y_tiny
 ```
 
 Recovery, if a run is interrupted or OOM-killed during ingest (no

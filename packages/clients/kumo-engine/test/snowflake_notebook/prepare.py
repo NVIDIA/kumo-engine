@@ -64,7 +64,7 @@ def prepare(output, candidate_path, workload=None, workload_helpers=None,
         }
         if names & reserved:
             raise ValueError('Workload source collides with a notebook helper')
-        repo = Path(__file__).resolve().parents[4]
+        repo = Path(__file__).resolve().parents[5]
         for path in custom_sources:
             relative = path.resolve().relative_to(repo).as_posix()
             committed = subprocess.check_output(

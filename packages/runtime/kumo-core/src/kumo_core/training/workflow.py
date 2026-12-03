@@ -498,7 +498,7 @@ def _resolved_task_options(
     survives -- `AutoTrainer` leaves a non-sentinel entry alone. The plan's
     own list is read only under the legacy list form of ``num_neighbors``,
     which `from_default` no longer produces. That is the platform's
-    behaviour too (`bin/kumo-auto` overrides the same way), which is the
+    behaviour too (`apps/studio/bin/kumo-auto` overrides the same way), which is the
     point: the option is a request for inference, not a fanout.
     """
     table_options = request.training_table_generation_plan

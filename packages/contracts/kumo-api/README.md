@@ -9,6 +9,6 @@ The package is bundled into the `kumo-engine` release wheel.
 From the repository root:
 
 ```bash
-uv pip install -e 'packages/kumo-api[test]'
-uv run --no-project pytest packages/kumo-api/test
+uv pip install -e 'packages/contracts/kumo-api[test]'
+uv run --no-project pytest packages/contracts/kumo-api/test
 ```

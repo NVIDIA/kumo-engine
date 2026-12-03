@@ -33,7 +33,7 @@ from statedb.config.common import ConnectorID, ProjectID
 
 def _local_fixture() -> FixtureDefinition:
     fixture = load_json(
-        'test/rest/integ/test_cases/test_e2e_fixtures.json',
+        'apps/studio/test/rest/integ/test_cases/test_e2e_fixtures.json',
         FixtureDefinition,
     )
     fixture.queries = fixture.queries[:1]

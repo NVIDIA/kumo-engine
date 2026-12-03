@@ -9,7 +9,7 @@ from pathlib import Path
 from kumo.engine import datasets
 
 README = Path(__file__).parents[1] / 'README.md'
-REPOSITORY_README = Path(__file__).parents[3] / 'README.md'
+REPOSITORY_README = Path(__file__).parents[4] / 'README.md'
 
 
 def _quickstart_code(readme: Path = README) -> str:

@@ -567,7 +567,7 @@ def test_service_failure_wraps_as_training_data_materialization_error() -> None:
 
 def test_job_config_updated_with_bundle_dir(tmp_path) -> None:
     """On success, the helper records the DG-native bundle_dir on the
-    on-disk JobConfig at ``job_config_path``. ``bin/kumo-auto`` reads
+    on-disk JobConfig at ``job_config_path``. ``apps/studio/bin/kumo-auto`` reads
     that field to dispatch to ``DiskgraphNestedTrainer`` instead of
     the legacy ``AutoTrainer`` path."""
     task_obj, ji, ttp, dgp = _default_inputs()

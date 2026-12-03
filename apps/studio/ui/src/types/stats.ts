@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Inferred from kumo/data/utils.py:get_target_distribution, must be kept
+// Inferred from apps/studio/kumo/data/utils.py:get_target_distribution, must be kept
 
 import { ColumnDef } from "@kumo-ai/kumo-ui-catalog";
 
@@ -18,7 +18,7 @@ export type ClassificationTargetDistribution = {
     };
 };
 
-// Inferred from kumo/data/utils.py:get_target_distribution, must be kept
+// Inferred from apps/studio/kumo/data/utils.py:get_target_distribution, must be kept
 // in sync
 export type RegressionTargetDistribution = {
     target_mean: number;

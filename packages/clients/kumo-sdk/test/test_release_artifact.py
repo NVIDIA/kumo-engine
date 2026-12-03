@@ -10,7 +10,7 @@ import pytest
 from scripts.release_artifact import validate_wheel
 
 ROOT = Path(__file__).parents[1]
-REPO_ROOT = Path(__file__).parents[3]
+REPO_ROOT = Path(__file__).parents[4]
 
 
 def _wheel(tmp_path: Path, *, version: str = '3.0.0b1',
@@ -61,8 +61,8 @@ def test_release_retains_one_validated_artifact():
     assert 'retention-days: 14' in release
     assert 'expected-version: ${{ github.ref_name }}' in release
     assert 'name: ${{ inputs.artifact-name }}' in upload
-    assert 'path: ./packages/kumo-sdk/release-artifact' in upload
-    assert 'path: ./packages/kumo-sdk/dist/*.whl' in build
+    assert 'path: ./packages/clients/kumo-sdk/release-artifact' in upload
+    assert 'path: ./packages/clients/kumo-sdk/dist/*.whl' in build
     assert 'Expected exactly one wheel' in validator
 
 

@@ -15,22 +15,22 @@ import sys
 from pathlib import Path
 
 SUITES = {
-    'core': ('packages/kumo-core/tests/sources/unit', 'tests/public'),
-    'csv': ('packages/kumo-core/tests/sources/csv',),
-    'parquet': ('packages/kumo-core/tests/sources/parquet',),
-    's3': ('packages/kumo-s3/tests',),
-    'gcs': ('packages/kumo-gcs/tests',),
-    'adls': ('test/io_utils/fsutil/adls', 'packages/kumo-adls/tests'),
-    'databricks': ('packages/kumo-databricks/tests',),
-    'snowflake': ('packages/kumo-snowflake/tests',),
-    'bigquery': ('packages/kumo-bigquery/tests',),
+    'core': ('packages/runtime/kumo-core/tests/sources/unit', 'development/testing/tests/public'),
+    'csv': ('packages/runtime/kumo-core/tests/sources/csv',),
+    'parquet': ('packages/runtime/kumo-core/tests/sources/parquet',),
+    's3': ('packages/integrations/kumo-s3/tests',),
+    'gcs': ('packages/integrations/kumo-gcs/tests',),
+    'adls': ('apps/studio/test/io_utils/fsutil/adls', 'packages/integrations/kumo-adls/tests'),
+    'databricks': ('packages/integrations/kumo-databricks/tests',),
+    'snowflake': ('packages/integrations/kumo-snowflake/tests',),
+    'bigquery': ('packages/integrations/kumo-bigquery/tests',),
 }
 
 
 def select_test_file(parser, test_file, directories, excluded):
     if test_file is None:
         return None
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     path = (root / test_file).resolve()
     if path.is_file() and path.suffix == '.py':
         for directory in directories:
@@ -56,7 +56,7 @@ def main() -> int:
         parser.error('--junitxml requires a single suite')
     test_file = select_test_file(
         parser, args.test_file, SUITES.get(args.suite, ()), ('live', 'native'))
-    root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[3]
     # Do not inherit provider credentials, PYTHONPATH, PYTEST_ADDOPTS, or
     # PYTEST_PLUGINS from a developer's hosted environment.
     environment = {
@@ -89,7 +89,7 @@ sys.exit(pytest.main(sys.argv[1:], plugins=[pytest_socket, CollectionSocketGuard
         '-c',
         bootstrap,
         '-c',
-        str(root / 'tests/public/pytest.ini'),
+        str(root / 'development/testing/tests/public/pytest.ini'),
         '--disable-socket',
         '-o',
         'cache_dir=/tmp/pytest_cache',

@@ -7,7 +7,7 @@ The documented comparison covers two, three and four hops.
 ## Contents and dependencies
 
 `scripts/` in the downloadable folder contains the sampling harness, evaluation seed preparation, and the shared commerce graph/ingest runner.
-In the repository, the sampling scripts are beside this README; the graph and ingest runner are in `benchmark/commerce/`.
+In the repository, the sampling scripts are beside this README; the graph and ingest runner are in `development/benchmarks/commerce/`.
 The download preserves these scripts without requiring a repository checkout.
 `reference-results.json` records the measured configuration and rates, including the external DuckDB comparison.
 The runnable scripts execute Kumo only.

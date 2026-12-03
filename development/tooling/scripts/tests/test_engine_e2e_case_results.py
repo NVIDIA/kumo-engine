@@ -10,8 +10,8 @@ from types import SimpleNamespace as NS
 import pandas as pd
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-common = NS(**runpy.run_path(str(ROOT / "packages/kumo-engine/test/cases/common.py")))
+ROOT = Path(__file__).resolve().parents[4]
+common = NS(**runpy.run_path(str(ROOT / "packages/clients/kumo-engine/test/cases/common.py")))
 
 
 def compare(requested, frames, keys, horizons=()):

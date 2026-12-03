@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """DiskGraph identity for the Kumo diskgraph layer.
 
-Defined here (not in `kumo/diskgraph/__init__.py`) so that `kumo/diskgraph/`
+Defined here (not in `apps/studio/kumo/diskgraph/__init__.py`) so that `apps/studio/kumo/diskgraph/`
 submodules can import these without creating a circular dependency on
-`kumo/diskgraph/__init__.py`.
+`apps/studio/kumo/diskgraph/__init__.py`.
 
 Everything here is pure data — no pybind, no workflow orchestration.
 """
@@ -21,7 +21,7 @@ from io_utils import kumo_dataclass
 # DiskgraphHandle
 # ---------------------------------------------------------------------------
 #
-# Defined here (not in kumo/diskgraph/service.py) to avoid a circular
+# Defined here (not in apps/studio/kumo/diskgraph/service.py) to avoid a circular
 # import: other kumo.diskgraph submodules need :class:`DiskgraphHandle`
 # without pulling in the service module's heavier deps. The service module
 # re-exports it so the public API is unchanged: callers still do

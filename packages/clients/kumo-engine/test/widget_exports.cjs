@@ -12,9 +12,9 @@
 // with cohorts and subgraphs at KUMO_BATCH_EXPLANATIONS, a Python environment that
 // imports this checkout (PYTHON, default python3), and Playwright with its
 // browsers, from NODE_PATH or the locked package next to this file:
-//   npm ci --prefix packages/kumo-engine/test/snowflake_notebook/browser
-//   node packages/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install chromium firefox webkit
-//   KUMO_EXPLAINABILITY_RUNS=<runs> node packages/kumo-engine/test/widget_exports.cjs
+//   npm ci --prefix packages/clients/kumo-engine/test/snowflake_notebook/browser
+//   node packages/clients/kumo-engine/test/snowflake_notebook/browser/node_modules/playwright/cli.js install chromium firefox webkit
+//   KUMO_EXPLAINABILITY_RUNS=<runs> node packages/clients/kumo-engine/test/widget_exports.cjs
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const fs = require('node:fs/promises'), os = require('node:os'), path = require('node:path');

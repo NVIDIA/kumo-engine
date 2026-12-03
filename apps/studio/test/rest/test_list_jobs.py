@@ -27,7 +27,7 @@ from statedb.config.job_tag import TAG_KEY_ARCHIVED, TAG_VALUE_ARCHIVED
 _PROJECT_ID = ProjectID.generate()
 
 
-# Override the heavy test/rest/conftest.py autouse fixtures (which spin up the
+# Override the heavy apps/studio/test/rest/conftest.py autouse fixtures (which spin up the
 # full REST app/driver) with no-ops; these tests only exercise job list helpers.
 @pytest.fixture(scope="session", autouse=True)
 def setup_rest_test_session() -> None:

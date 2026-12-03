@@ -51,7 +51,7 @@ def _mock_deploy_env_with_diskgraph(data_root, local_ingest_root=None):
 def test_get_diskgraph_index_path_root_resolution(monkeypatch, data_root):
     # get_diskgraph_index_path_for_job normalizes graph_key via
     # _graph_key_to_v2 so the consumer-side path matches the writer-side
-    # path that pool/activities.py:_ensure_snapshot_local writes via
+    # path that apps/studio/pool/activities.py:_ensure_snapshot_local writes via
     # GraphIDv2.canonicalize. A bare display name like "g" gets mapped
     # to "NA-<md5(g)>".
     from statedb.config._graph_key_norm import _graph_key_to_v2

@@ -24,7 +24,7 @@ Prerequisites:
     - diskgraph Python package installed (provides pybind ingest)
 
 Usage:
-    python -m pytest test/rest/integ/test_diskgraph_custom_tt_e2e.py \\
+    python -m pytest apps/studio/test/rest/integ/test_diskgraph_custom_tt_e2e.py \\
         -xvs --timeout=1800
 """
 import logging
@@ -82,7 +82,7 @@ if 'DEPLOY_ENV_CONFIG_FILE' not in os.environ:
 FIXTURE_PATH = Path(__file__).parent / "test_cases" / "test_e2e_fixtures.json"
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config, _pool_subprocesses)
-# live in test/rest/integ/conftest.py.
+# live in apps/studio/test/rest/integ/conftest.py.
 pytestmark = pytest.mark.usefixtures("_pool_subprocesses")
 
 PQL_TEST_CASE = "saas_temporal_regression_base"

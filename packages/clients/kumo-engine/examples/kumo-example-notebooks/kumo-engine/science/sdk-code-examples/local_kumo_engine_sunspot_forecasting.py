@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Forecast monthly sunspot counts from the synthetic SILSO series.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_other/generate.py --dataset sunspots --output-dir ./example-data/sunspots
 Pass ./example-data/sunspots as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

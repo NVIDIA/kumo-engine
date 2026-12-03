@@ -882,7 +882,7 @@ class BigQueryConnector(SQLConnector):
         # credentials.
         #
         # NOTE: These fields should match the ones in BigQueryCredentials
-        # dataclass in rest/config/credentials.py.
+        # dataclass in apps/studio/rest/config/credentials.py.
         required_fields = {
             "private_key_id",
             "private_key",

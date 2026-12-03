@@ -1472,7 +1472,7 @@ async def test_parent_finally_finalizes_on_pre_enqueue_failure(
 def _build_ml_backend_activities(ml_backend: MLJobBackend):
     """Construct an ``MLBackendActivities`` bound to the test ML backend.
 
-    Mirrors ``rest/backends/ml_backend/worker.py`` wiring but over the
+    Mirrors ``apps/studio/rest/backends/ml_backend/worker.py`` wiring but over the
     in-process StateDB the ``ml_backend`` fixture already opened. Slack
     notification is replaced with a no-op so the finalize tests stay hermetic
     and exercise only the terminalization logic.

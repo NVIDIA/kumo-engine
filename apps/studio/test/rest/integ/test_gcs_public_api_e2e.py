@@ -45,7 +45,7 @@ from rest.config.table_v2 import Column, TableDefinition
 from statedb.config.common import GraphSnapshotID, JobStatus, TableName
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config, _pool_subprocesses)
-# live in ``test/rest/integ/conftest.py``. Without ``_pool_subprocesses`` the
+# live in ``apps/studio/test/rest/integ/conftest.py``. Without ``_pool_subprocesses`` the
 # pool controller / worker subprocesses never spawn, so ``place_snapshot_activity``
 # (routed via ``DiskgraphIngestWorkflow`` -> ``pool.wf_coordinator``) hangs on a
 # no-worker AutoRPC queue and the workflow times out.

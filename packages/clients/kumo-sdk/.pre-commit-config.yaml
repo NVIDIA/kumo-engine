@@ -24,7 +24,7 @@ repos:
     hooks:
       - id: pyroma
         name: Check packaging
-        args: [--min=10, packages/kumo-sdk]
+        args: [--min=10, packages/clients/kumo-sdk]
         language_version: python3.11
   - repo: https://github.com/adrienverge/yamllint.git
     rev: v1.38.0
@@ -52,6 +52,7 @@ repos:
     rev: 7.3.0
     hooks:
       - id: flake8
+        args: [--toml-config=packages/clients/kumo-sdk/pyproject.toml]
         name: Check PEP8
         additional_dependencies: [Flake8-pyproject]
   - repo: https://github.com/astral-sh/ruff-pre-commit

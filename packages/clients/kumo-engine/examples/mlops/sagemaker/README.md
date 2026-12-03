@@ -18,7 +18,7 @@
 `--fit-instance-type` and `--score-instance-type` size the two steps.
 `--model-name`, `--table-prefix` and `--on-error` go to both. With `--alias
 candidate`, the pipeline scores the candidate and leaves `champion` to you
-([Promote a model](../../../packages/kumo-engine/docs/mlops.md#promote-a-model)).
+([Promote a model](../../../docs/mlops.md#promote-a-model)).
 `Predict` writes no predictions table; its runs are under `<artifact
 root>/predictions/`. On a shared tracking server, pass your own `--name` and
 `--model-name`.
@@ -33,17 +33,17 @@ root>/predictions/`. On a shared tracking server, pass your own `--name` and
    1.0.0 release, which predates the MLOps API, would otherwise win). Add `--build-arg TORCH=cpu` for a CPU
    image. The images are about 8 GB (GPU) and 3.5 GB (CPU).
    ```bash
-   docker build -f examples/mlops/sagemaker/Dockerfile -t kumo-engine-sagemaker <wheel dir>
+   docker build -f packages/clients/kumo-engine/examples/mlops/sagemaker/Dockerfile -t kumo-engine-sagemaker <wheel dir>
    aws ecr create-repository --repository-name kumo-engine-sagemaker
    aws ecr get-login-password | docker login --username AWS \
      --password-stdin <account>.dkr.ecr.<region>.amazonaws.com
    docker tag kumo-engine-sagemaker <account>.dkr.ecr.<region>.amazonaws.com/kumo-engine-sagemaker:<tag>
    docker push <account>.dkr.ecr.<region>.amazonaws.com/kumo-engine-sagemaker:<tag>
    ```
-2. Upload the code channel: `aws s3 sync examples/mlops s3://<bucket>/kumo/code/`.
+2. Upload the code channel: `aws s3 sync packages/clients/kumo-engine/examples/mlops s3://<bucket>/kumo/code/`.
 3. With the SageMaker Python SDK v3 (`pip install sagemaker`, Python 3.10 or later):
    ```bash
-   python examples/mlops/sagemaker/pipeline.py --role <role-arn> \
+   python packages/clients/kumo-engine/examples/mlops/sagemaker/pipeline.py --role <role-arn> \
      --image <account>.dkr.ecr.<region>.amazonaws.com/<image>:<tag> \
      --code s3://<bucket>/kumo/code/ --data-root s3://<bucket>/kumo/data/ \
      --artifact-root s3://<bucket>/kumo/artifacts/ \

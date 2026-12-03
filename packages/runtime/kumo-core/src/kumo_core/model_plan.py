@@ -2255,7 +2255,7 @@ class ModelArchitecturePlan(api.ModelArchitecturePlan, PlanMixin):
 
         if task_type.is_link_pred:
             # `CONTEXT` and `PAIRWISE` modules are only supported for temporal
-            # link prediction (see asserts in `kumo/train/trainer.py`):
+            # link prediction (see asserts in `apps/studio/kumo/train/trainer.py`):
             if (task_type == TaskType.STATIC_LINK_PREDICTION
                     and self.module in (LinkPredOutputType.CONTEXT,
                                         LinkPredOutputType.PAIRWISE)):

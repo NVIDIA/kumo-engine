@@ -9,7 +9,7 @@ and provides a module-level session cache keyed by an auth-scope identity
 :func:`get_or_build_session`.
 
 Used by :meth:`SnowflakeConnector.aggregate` for one-round-trip SQL
-pushdown of pre-ingest col-stats, and by ``kumo/testing/snowflake.py``
+pushdown of pre-ingest col-stats, and by ``apps/studio/kumo/testing/snowflake.py``
 for test-fixture setup.
 """
 from typing import Any, Dict, NamedTuple, Optional

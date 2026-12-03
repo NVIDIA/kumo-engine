@@ -699,7 +699,7 @@ def public_api_client(
     # Keep both halves of this explicitly auth-disabled test fixture aligned.
     monkeypatch.setenv('DISABLE_AUTH', 'true')
     # Build a dedicated RestApiDriver to source the in-process metadata driver
-    # instances production uses (see rest/public/main.py); the public app's
+    # instances production uses (see apps/studio/rest/public/main.py); the public app's
     # startup_event wires each driver to this process's StateDB. The public app
     # gets its OWN in-process MLJobBackend (bound + closed by its lifecycle);
     # the shared ml_backend fixture stays the driver's + test harness's.

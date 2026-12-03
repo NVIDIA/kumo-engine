@@ -18,17 +18,17 @@ from pathlib import Path
 
 from test_public_connectors import SUITES, select_test_file
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 
 GROUPS = {
     **SUITES,
-    'hosted-sdk': ('packages/kumo-sdk/test/connector/local',),
-    'local-sdk': ('packages/kumo-engine/test/connector',),
-    'mixed-files': ('test/connector/local', 'test/io_utils/fsutil/local'),
-    'pandas': ('test/graph/local',),
-    'minio': ('test/io_utils/fsutil/minio',),
-    'shared-sql': ('packages/kumo-core/tests/sources/sql',
-                   'packages/kumo-snowflake/tests/native'),
+    'hosted-sdk': ('packages/clients/kumo-sdk/test/connector/local',),
+    'local-sdk': ('packages/clients/kumo-engine/test/connector',),
+    'mixed-files': ('apps/studio/test/connector/local', 'apps/studio/test/io_utils/fsutil/local'),
+    'pandas': ('apps/studio/test/graph/local',),
+    'minio': ('apps/studio/test/io_utils/fsutil/minio',),
+    'shared-sql': ('packages/runtime/kumo-core/tests/sources/sql',
+                   'packages/integrations/kumo-snowflake/tests/native'),
 }
 
 
@@ -118,7 +118,7 @@ def run_group(group, image, reports, compose, tls, run_id,
             if group in SUITES:
                 command += [
                     '--read-only', image, 'python', '-I',
-                    'scripts/test_public_connectors.py', '--suite', group,
+                    'development/tooling/scripts/test_public_connectors.py', '--suite', group,
                     '--junitxml', f'/reports/{group}.xml'
                 ]
             else:
@@ -133,13 +133,13 @@ def run_group(group, image, reports, compose, tls, run_id,
             if group in ('hosted-sdk', 'local-sdk'):
                 package = 'kumo-sdk' if group == 'hosted-sdk' else 'kumo-engine'
                 command += [
-                    '-c', f'packages/{package}/pyproject.toml',
-                    f'--confcutdir=packages/{package}'
+                    '-c', f'packages/clients/{package}/pyproject.toml',
+                    f'--confcutdir=packages/clients/{package}'
                 ]
             elif group not in SUITES:
                 # Load this group's fixtures without unrelated hosted/model setup.
-                config = ('packages/kumo-core/pyproject.toml' if group
-                          == 'shared-sql' else 'tests/public_setup/pytest.ini')
+                config = ('packages/runtime/kumo-core/pyproject.toml' if group
+                          == 'shared-sql' else 'development/testing/tests/public_setup/pytest.ini')
                 command += ['-c', config, f'--confcutdir={GROUPS[group][0]}']
             if group not in SUITES:
                 command += [f'--ignore={path}/live' for path in GROUPS[group]]
@@ -199,12 +199,12 @@ def build_wheel(destination):
     """Build the native prerequisite from this checkout, using public tools."""
     settings = dict(
         line.split('=', 1) for line in subprocess.check_output(
-            ['./scripts/diskgraph', 'wheel-env'], text=True).splitlines())
+            ['./development/tooling/scripts/diskgraph', 'wheel-env'], text=True).splitlines())
     with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
         output = Path(directory) / 'wheel'
         command = [
             'docker', 'buildx', 'build', '--file',
-            'tests/public_setup/Dockerfile.diskgraph', '--output',
+            'development/testing/tests/public_setup/Dockerfile.diskgraph', '--output',
             f'type=local,dest={output}'
         ]
         for key, value in settings.items():
@@ -217,8 +217,8 @@ def build_wheel(destination):
 
 
 def build_image(profile, image, wheel):
-    dockerfile = ('tests/public/Dockerfile' if profile == 'connectors' else
-                  'tests/public_setup/Dockerfile')
+    dockerfile = ('development/testing/tests/public/Dockerfile' if profile == 'connectors' else
+                  'development/testing/tests/public_setup/Dockerfile')
     command = ['docker', 'build', '--file', dockerfile, '--tag', image]
     if profile != 'connectors':
         command += ['--target', profile]
@@ -308,7 +308,7 @@ def main():
     run_id = f'public-tests-{uuid.uuid4().hex[:12]}'
     compose = [
         'docker', 'compose', '-p', run_id, '-f',
-        'tests/public_setup/compose.yml'
+        'development/testing/tests/public_setup/compose.yml'
     ]
     results = {
         'revision':

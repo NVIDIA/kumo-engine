@@ -9,7 +9,7 @@ the wall clock, so a workflow that imports one stamps a different value on
 replay than it did on the original execution.
 
 Nothing else catches this. The worker runs ``UnsandboxedWorkflowRunner``
-(``temporalio_commons/worker_registry.py``), so the sandbox that would reject a
+(``apps/studio/temporalio_commons/worker_registry.py``), so the sandbox that would reject a
 wall-clock call in workflow code is not in the loop.
 """
 import ast

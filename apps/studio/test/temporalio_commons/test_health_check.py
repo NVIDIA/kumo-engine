@@ -274,7 +274,7 @@ async def test_healthcheck_block_event_loop(temporal_config: DeployEnvConfig):
         # block the asyncio event loop in the current process.
         cmd = ('sleep 2; echo "starting health check"; '
                f'{shlex.quote(sys.executable)} '
-               'temporalio_commons/health_check.py --timeout 2')
+               'apps/studio/temporalio_commons/health_check.py --timeout 2')
         subproc_env = os.environ.copy()
         subproc_env['WORKERS'] = 'test-worker'
 

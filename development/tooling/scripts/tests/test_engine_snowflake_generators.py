@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 DIRECTORY = Path(__file__).resolve(
-).parents[2] / 'packages/kumo-engine/test/snowflake_notebook'
+).parents[4] / 'packages/clients/kumo-engine/test/snowflake_notebook'
 
 
 def test_dependency_inventory_is_reproducible_from_wheel_metadata(

@@ -109,7 +109,7 @@ kumo-engine = "kumo.engine.integrations._snowflake_model:log_model_args"
 Homepage="https://github.com/NVIDIA/kumo-engine"
 Documentation="https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview"
 "Release notes"="https://docs.nvidia.com/sdgm/kumo-engine/resources/release-notes"
-Source="https://github.com/NVIDIA/kumo-engine/tree/main/packages/kumo-engine"
+Source="https://github.com/NVIDIA/kumo-engine/tree/main/packages/clients/kumo-engine"
 Issues="https://github.com/NVIDIA/kumo-engine/issues"
 
 [tool.uv.sources]
@@ -145,7 +145,7 @@ namespaces=true
 "kumo.engine" = ["_skills/**/*"]
 
 # The version is the root VERSION file, stamped into this module by
-# scripts/stamp_version.py (shared with kumo-sdk, the platform and the charts).
+# development/tooling/scripts/stamp_version.py (shared with kumo-sdk, the platform and the charts).
 [tool.setuptools.dynamic]
 version = {attr = "kumo.engine._version.__version__"}
 

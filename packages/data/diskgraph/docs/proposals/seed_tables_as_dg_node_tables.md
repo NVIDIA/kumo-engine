@@ -246,12 +246,12 @@ The sequence groups by task type. Each task-type phase ships both **training** a
 
 | Component | File | LOC | Status |
 |---|---|---|---|
-| Adapter (dict → HeteroData) | `kumo/data/generic/diskgraph_runtime_adapter.py` | +497 | ✅ Consumes our exact `task.{...}` contract. `train_table_name` parameter is the namespace knob. |
-| Lightning datamodule | `kumo/train/datamodule/diskgraph_lightning_data.py` | +236 | ⚠️ Imports `make_task_batch_iterator` (old name) — needs rename. |
-| DG trainer subclass | `kumo/train/diskgraph_trainer.py` | +413 | ✅ |
-| Nested trainer subclass | `kumo/train/diskgraph_nested_trainer.py` | +310 | ✅ |
+| Adapter (dict → HeteroData) | `apps/studio/kumo/data/generic/diskgraph_runtime_adapter.py` | +497 | ✅ Consumes our exact `task.{...}` contract. `train_table_name` parameter is the namespace knob. |
+| Lightning datamodule | `apps/studio/kumo/train/datamodule/diskgraph_lightning_data.py` | +236 | ⚠️ Imports `make_task_batch_iterator` (old name) — needs rename. |
+| DG trainer subclass | `apps/studio/kumo/train/diskgraph_trainer.py` | +413 | ✅ |
+| Nested trainer subclass | `apps/studio/kumo/train/diskgraph_nested_trainer.py` | +310 | ✅ |
 | Manifest writer | `kumo/engine/diskgraph/_flat_manifest_writer.py` | +133 | ✅ Owns the iterator-compatible manifest shape; translates from `execute_tt_plan`'s output during materialize. |
-| Autotrainer dispatch hook | `kumo/automl/auto_trainer.py` | +109 | ✅ Routes via `JobConfig.diskgraph_task_dataset_bundle_dir`. |
+| Autotrainer dispatch hook | `apps/studio/kumo/automl/auto_trainer.py` | +109 | ✅ Routes via `JobConfig.diskgraph_task_dataset_bundle_dir`. |
 | Materialize-activity tt-ng branch | `materialize_training_task.py` | +24 | ✅ Gates on `use_tt_ng()`. |
 | Unit tests | 6 files | +2371 | ✅ Adapter, lightning data, trainers, manifest writer, dispatch, materialize. |
 
@@ -438,22 +438,22 @@ Two sub-steps with separate go/no-go gates. Phase 8 cannot start until Phases 5 
 **Targets (all safely deletable because all task types have a DG-native path):**
 
 Training-side:
-- `kumo/train/datamodule/two_stage_node_lightning_data.py:196-250` — `_build_fkey_seeds`.
-- `kumo/train/datamodule/two_stage_node_lightning_data.py:323-342, 434-447` — `_build_fact_feats` / 3-tuple plumbing.
-- `kumo/train/two_stage_node_gnn_module.py:257` — `_attach_train_table`.
+- `apps/studio/kumo/train/datamodule/two_stage_node_lightning_data.py:196-250` — `_build_fkey_seeds`.
+- `apps/studio/kumo/train/datamodule/two_stage_node_lightning_data.py:323-342, 434-447` — `_build_fact_feats` / 3-tuple plumbing.
+- `apps/studio/kumo/train/two_stage_node_gnn_module.py:257` — `_attach_train_table`.
 - `kumo/engine/diskgraph_sampler.py:1159-1177, 1224-1226, 1337-1345` — CSC convention adapter (no edge type goes through CSC anymore).
-- `kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` — full deletion.
-- `kumo/data/generic/diskgraph_train_table.py` — DataFrame-from-tt.parquet path.
+- `apps/studio/kumo/data/generic/_diskgraph_legacy_graphstore_bridge.py` — full deletion.
+- `apps/studio/kumo/data/generic/diskgraph_train_table.py` — DataFrame-from-tt.parquet path.
 - `_fkey_fetcher` second-NeighborSampler instantiation (`two_stage_node_lightning_data.py:130-133`).
 - Forecasting-specific legacy paths in `forecasting_lightning_data.py`.
 
 Prediction-side (replaced by the per-phase `pred_tables/<job_id>/` ingest in Phases 4, 7, 9):
-- `kumo/data/generic/prediction_artifacts.py:174-243` — `build_prediction_table_edges_artifact`.
+- `apps/studio/kumo/data/generic/prediction_artifacts.py:174-243` — `build_prediction_table_edges_artifact`.
 - `kumo/engine/diskgraph/prediction_artifacts.py` — `generate_diskgraph_prediction_artifacts` bundle JSON writer.
 - `kumo-diskgraph/diskgraph-pybind/src/tt_executor.rs:3692-3820` — `_persist_prediction_artifact_bundle_native`.
 - `_materialize_train_table_edges_from_manifest_bundle` (pred variant in `materialize_prediction_task.py`).
 - `materialize_prediction_task.py:88-151, 632-654` — `_diskgraph_partition_table` (DG's internal sharding replaces it).
-- `kumo/data/generic/diskgraph_batch_pred.py` — LP partition logic; replaced by sampler iterating the pred seed table directly.
+- `apps/studio/kumo/data/generic/diskgraph_batch_pred.py` — LP partition logic; replaced by sampler iterating the pred seed table directly.
 - Sidecar artifacts: `fkey_cols.parquet`, `mask.parquet`, reverse-edge dirs (the in-memory `fkey` tensor concept the TT-NG migration explicitly kills).
 
 DG-side Pass A col_stats redundancy (full deletion plan in `docs/tt-ng-architecture-and-migration.md` §11 step 8):

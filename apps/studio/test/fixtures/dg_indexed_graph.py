@@ -12,7 +12,7 @@ hand-built ingest config, mirroring the hand-rolled ingest helper in the
 train-table e2e test.
 
 The kumo.Graph object is built via ``ParquetConnector`` +
-``add_from_config('test/parquet_data/FINANCIAL/metadata.json')`` so the
+``add_from_config('apps/studio/test/parquet_data/FINANCIAL/metadata.json')`` so the
 in-memory schema matches the DG index produced by ``rust_ingest`` (same
 metadata.json drives both).
 
@@ -207,7 +207,7 @@ def _build_diskgraph_ingest_config(
             #      time column as its sort key, e.g.
             #      ``reverse.time = {table: ORDERS, column: TIMESTAMP}``.
             #      This matches the hand-rolled e2e config in
-            #      ``test/data/generic/test_diskgraph_train_table_e2e.py::
+            #      ``apps/studio/test/data/generic/test_diskgraph_train_table_e2e.py::
             #      _ingest_index_handrolled`` (orders.user_id -> users with
             #      reverse.time {table: orders, column: ts}).
             #
@@ -360,7 +360,7 @@ def dg_indexed_financial_graph(tmp_path_factory) -> Tuple[Graph, str]:
     per test session. Returns ``(graph, index_path)``.
 
     Calls ``from diskgraph import ingest as rust_ingest`` directly with a
-    config built from ``test/parquet_data/FINANCIAL/metadata.json`` and
+    config built from ``apps/studio/test/parquet_data/FINANCIAL/metadata.json`` and
     the graph table specs. Bypasses :class:`DiskgraphService.ingest`
     because that code path requires a full data_persist_dir/ingest layout
     from ``Connector.export_table`` + dataplane mirroring + deploy_env DG
@@ -405,7 +405,7 @@ def dg_indexed_financial_graph(tmp_path_factory) -> Tuple[Graph, str]:
 # ---------------------------------------------------------------------------
 #
 # Why a second fixture: ~16 tests in
-# ``test/pquery/train_table_generator/test_nodepred_train_generator.py`` build
+# ``apps/studio/test/pquery/train_table_generator/test_nodepred_train_generator.py`` build
 # a BESPOKE SYNTHETIC node-pred graph (entity table + target/time table) -- NOT
 # the FINANCIAL graph -- and drive ``generate_train_table()`` /
 # ``Task.materialize()``, which now require a DG index. The FINANCIAL fixture
@@ -432,7 +432,7 @@ def _synthetic_node_pred_tables() -> Dict[str, "object"]:
     """Return the {table_name: DataFrame} for the STATIC separate-entity/target
     synthetic node-pred graph (USER_ID 0..3, with STATUS/STATUS_BOOL/PAYMENTS
     values). NOTE: USERS is kept static (no DATE anchor) -- this diverges from
-    ``static_node_pred_test_graph(mode='separate')`` in ``test/conftest.py``,
+    ``static_node_pred_test_graph(mode='separate')`` in ``apps/studio/test/conftest.py``,
     which gives USERS a temporal anchor; only STATIC assertions are preserved.
     """
     import pandas as pd
@@ -636,7 +636,7 @@ def _temporal_synthetic_node_pred_tables(
     graph: a USERS entity table + an ORDERS temporal fact table.
 
     The ORDERS column values (ORDER_ID / USER_ID / ORDER_SCORE / TIMESTAMP)
-    reproduce ``_temporal_graph_fixed`` (test/conftest.py) at its small default
+    reproduce ``_temporal_graph_fixed`` (apps/studio/test/conftest.py) at its small default
     sizing (num_users=5, num_stores=3, num_edges=15) so a parked test rewired
     onto this fixture keeps the same Kumo-owned ENTITY/TARGET sequence. The
     STORES table and STORE_ID fkey are dropped (unused by the
@@ -928,7 +928,7 @@ def dg_indexed_temporal_synthetic_node_pred_graph_factory(tmp_path_factory):
 # ---------------------------------------------------------------------------
 #
 # Why a variant of the temporal synthetic fixture: a family of split-validation
-# tests (test/task/test_split.py::test_irregular_date_offset_split and friends)
+# tests (apps/studio/test/task/test_split.py::test_irregular_date_offset_split and friends)
 # assert the Kumo-owned INSUFFICIENT-TIMEFRAMES contract for a DateOffsetSplit
 # whose val window matches the target aggregation window (so the pre-generation
 # `validate_date_offset_split` "Split size is too small" guard is NOT tripped),
@@ -1068,7 +1068,7 @@ def _temporal_link_pred_tables(
 
     The ORDERS column values (ORDER_ID / USER_ID / STORE_ID / ORDER_VALUE_3 /
     ORDER_SCORE / TIMESTAMP) reproduce ``_temporal_graph_fixed``
-    (test/conftest.py) at its small default sizing (num_users=5, num_stores=3,
+    (apps/studio/test/conftest.py) at its small default sizing (num_users=5, num_stores=3,
     num_edges=15) so a parked LP test rewired onto this fixture keeps the same
     Kumo-owned ENTITY/TARGET sequence. 15 edges over 5 users x 3 stores means
     every user touches all 3 stores, so RANK-TOP-3 targets + DateOffset windows
@@ -1357,7 +1357,7 @@ def _temporal_node_pred_orders_tables(
     add_na_timestamps: bool = False,
 ) -> Dict[str, "object"]:
     """Return ``{table_name: DataFrame}`` for the TEMPORAL node-pred ORDERS
-    graph -- a faithful re-build of ``_temporal_graph_fixed`` (test/conftest.py)
+    graph -- a faithful re-build of ``_temporal_graph_fixed`` (apps/studio/test/conftest.py)
     at the requested sizing, carrying the full ORDERS column set.
 
     Every ORDERS column reproduces ``_temporal_graph_fixed``'s exact value
@@ -3423,7 +3423,7 @@ def materialize_bp_dg(
     triage tracker (HELPER-INFRA 2.H).
 
     Output layout (TT-NG one-gen predict, from
-    ``kumo/data/generic/diskgraph_batch_pred.py``): the bp producer requires a
+    ``apps/studio/kumo/data/generic/diskgraph_batch_pred.py``): the bp producer requires a
     ``job_id`` (it names the KEPT predict staging bundle that
     ``materialize_prediction_task`` later ingests) and gens the predict SEEDS
     into ``<index>/train_tables/.<pred_<job_id>>.staging/tt.parquet`` — it does
@@ -3831,7 +3831,7 @@ def test_dg_indexed_node_pred_bank_graph_fixture(
 # ``PREDICT LIST_DISTINCT(TRANS.PRODUCT_ID_FK) RANK TOP 2 FOR EACH
 # USERS.USER_ID``) builds a BESPOKE bipartite purchase graph -- USERS entity x
 # PRODUCTS RHS joined by a TRANS fact/edge table -- via the legacy conftest
-# helper ``lp_test_graph`` (test/conftest.py). That helper has no DG index, so
+# helper ``lp_test_graph`` (apps/studio/test/conftest.py). That helper has no DG index, so
 # the parked static-LP tests are blocked. This fixture reproduces that graph
 # shape DG-natively, following the universal build pattern of every fixture in
 # this file (parquet per table -> metadata.json-shaped dict ->
@@ -3874,7 +3874,7 @@ def _static_link_pred_tables(
 ) -> Dict[str, "object"]:
     """Return ``{table_name: DataFrame}`` for the STATIC link-pred graph.
 
-    Reproduces the legacy ``lp_test_graph`` (test/conftest.py) bipartite
+    Reproduces the legacy ``lp_test_graph`` (apps/studio/test/conftest.py) bipartite
     USERS x PRODUCTS purchase graph at its canonical dense sizing: each of
     ``num_entities`` users buys each of the 2 products 15 times (30 trans per
     user). PRODUCTS is the RHS / ranked target table; TRANS is the two-fkey
@@ -4340,7 +4340,7 @@ def test_dg_indexed_static_link_pred_graph_fixture(
 # Those need the JOINT shape: a single USERS table carrying both the entity
 # pkey and the target columns, with NO time_col (static). This is the DG-native
 # rebuild of ``static_node_pred_test_graph(mode='static')`` in
-# ``test/conftest.py`` -- identical USER_ID 0..3 rows / column values, only the
+# ``apps/studio/test/conftest.py`` -- identical USER_ID 0..3 rows / column values, only the
 # producer changes (DG-native instead of the retired legacy generic path).
 #
 # Logical graph (single joint entity/target table):
@@ -4352,7 +4352,7 @@ def test_dg_indexed_static_link_pred_graph_fixture(
 def _static_node_pred_joint_tables() -> Dict[str, "object"]:
     """Return ``{table_name: DataFrame}`` for the JOINT static node-pred graph.
 
-    Reproduces ``static_node_pred_test_graph(mode='static')`` (test/conftest.py)
+    Reproduces ``static_node_pred_test_graph(mode='static')`` (apps/studio/test/conftest.py)
     verbatim: a single USERS table, USER_ID 0..3, STATUS ``['A','B',NA,'B']``,
     target mirroring STATUS, PAYMENTS ``[10,20,40,80]``, STATUS_BOOL, and a
     comma-joined MULTI_STATUS multicategorical column. No DATE / time_col (the
@@ -4511,7 +4511,7 @@ def test_dg_indexed_static_node_pred_graph_fixture(
 # ---------------------------------------------------------------------------
 #
 # DG-native rebuild of ``static_node_pred_invalid_test_graph(mode='duplicate',
-# user_has_pkey=False, ...)`` (test/pquery/conftest.py). The TARGET table
+# user_has_pkey=False, ...)`` (apps/studio/test/pquery/conftest.py). The TARGET table
 # (USERS_TARGET) carries DUPLICATE primary keys (each USER_ID appears twice),
 # optionally with NA pkeys or empty-string targets. These graphs exercise the
 # producer's de-duplication + NA/empty entity-key dropping for

@@ -23,7 +23,7 @@ def get_diskgraph_index_path_for_job(job_input) -> str:
     Works with both ``TrainingJobInput`` and ``BatchPredictionJobInput``.
     ``graph_key`` is normalized to its ``GraphIDv2`` form so the reader-side
     path matches the writer-side path produced by
-    ``pool/activities.py:_ensure_snapshot_local``.
+    ``apps/studio/pool/activities.py:_ensure_snapshot_local``.
     """
     if job_input.graph_data_compute_input is None:
         raise RuntimeError("DISKGRAPH mode requires graph_data_compute_input")

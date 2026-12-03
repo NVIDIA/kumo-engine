@@ -5,6 +5,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -68,8 +69,12 @@ with patch.object(io_utils.secrets, 'get_secrets',
     assert result == 0
     assert load.call_count == {expected_calls}
 '''
+    # The child imports `test.conftest` from the checkout, not site-packages.
+    studio = str(Path(__file__).resolve().parents[3])
+    path = os.pathsep.join(filter(None, [studio, os.environ.get('PYTHONPATH')]))
+    environment = {**os.environ, 'PYTHONPATH': path}
     result = subprocess.run([sys.executable, '-c', script], capture_output=True,
-                            text=True, timeout=120)
+                            text=True, timeout=120, env=environment)
     assert result.returncode == 0, result.stdout + result.stderr
     expected = {
         'collect': '4 tests collected',

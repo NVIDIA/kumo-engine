@@ -1,6 +1,6 @@
 # Fsutil Guidance
 
-Applies to `io_utils/fsutil/**/*.py`, with naming guidance specifically for `io_utils/fsutil/impl_*.py`.
+Applies to `apps/studio/io_utils/fsutil/**/*.py`, with naming guidance specifically for `apps/studio/io_utils/fsutil/impl_*.py`.
 
 ## Fsutil File Roles and Refactor Direction
 
@@ -73,7 +73,7 @@ def some_api_backend_b(uri: BackendBURI):
 
 ## Import Placement
 
-- You should not add lazy function-local imports in `io_utils/fsutil` by default.
+- You should not add lazy function-local imports in `apps/studio/io_utils/fsutil` by default.
 - You should prefer top-level imports so dependencies are explicit, code paths are clearer, and import behavior is consistent.
 - If an import must remain local due to unavoidable environment/bootstrap constraints, you should keep it narrowly scoped and add a brief why-comment.
 - You should not use local imports as a style preference or to hide optional behavior.
@@ -99,7 +99,7 @@ def run_operation(...):
 
 ## Impl Module Naming
 
-- In `io_utils/fsutil/impl_*.py`, you should avoid underscore-prefixed module-level implementation function names when there is no special reason.
+- In `apps/studio/io_utils/fsutil/impl_*.py`, you should avoid underscore-prefixed module-level implementation function names when there is no special reason.
 - You should keep names simple and readable because module scoping already namespaces these functions.
 - You should prefer plain descriptive names and let registration decorators establish API mapping.
 - You should use a leading underscore only when the symbol is truly private helper logic and not a primary implementation entrypoint.

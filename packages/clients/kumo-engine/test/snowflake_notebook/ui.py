@@ -225,8 +225,8 @@ def run(source=None, output=None, execute=False, credential_file=None,
                 for folder in (Path(__file__).parent /
                                'browser/node_modules/playwright',
                                Path.cwd() / 'ui/node_modules/playwright',
-                               Path(__file__).resolve().parents[4] /
-                               'ui/node_modules/playwright'):
+                               Path(__file__).resolve().parents[5] /
+                               'apps/studio/ui/node_modules/playwright'):
                     if folder.exists():
                         module = str(folder)
                         break

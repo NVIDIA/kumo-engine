@@ -13,7 +13,7 @@ the first, is the thing this exists to remove.
 
 Row contents are validated by DiskGraph during ingestion. Both backends call
 this module for schema checks. The hosted validation activity
-(``rest/backends/data_backend/activities/custom_train_table.py``) runs it on
+(``apps/studio/rest/backends/data_backend/activities/custom_train_table.py``) runs it on
 the parquet a connector produced; the in-process one
 (:mod:`kumo.engine.pquery._custom_source`) runs it on the parquet a caller
 named. A table the cloud refuses is refused locally, in the same words.

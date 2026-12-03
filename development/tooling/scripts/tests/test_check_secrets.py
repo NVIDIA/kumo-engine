@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CHECK_SECRETS = REPO_ROOT / "scripts" / "check_secrets.sh"
+REPO_ROOT = Path(__file__).resolve().parents[4]
+CHECK_SECRETS = (REPO_ROOT / "development" / "tooling" / "scripts" /
+                 "check_secrets.sh")
 
 
 def _run_check(tmp_path: Path, *arguments:

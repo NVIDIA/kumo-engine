@@ -8,7 +8,7 @@ set -eo pipefail
 UNAME_S=$(uname -s)
 UNAME_M=$(uname -m)
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 DEFAULT_PYTHON_BIN=""
 if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
     DEFAULT_PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
@@ -35,7 +35,7 @@ TEMPORAL_ADDRESS="${TEMPORAL_ADDRESS:-127.0.0.1:${TEMPORAL_PORT}}"
 TEMPORAL_DB_FILENAME="${TEMPORAL_DB_FILENAME:-}"
 TEMPORAL_READY_TIMEOUT="${TEMPORAL_READY_TIMEOUT:-120}"
 
-if DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost TEMPORAL_ADDRESS="$TEMPORAL_ADDRESS" TEMPORAL_NAMESPACE="$TEMPORAL_NAMESPACE" "$PYTHON_BIN" temporalio_commons/wait_server_ready.py -t 1; then
+if DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost TEMPORAL_ADDRESS="$TEMPORAL_ADDRESS" TEMPORAL_NAMESPACE="$TEMPORAL_NAMESPACE" "$PYTHON_BIN" apps/studio/temporalio_commons/wait_server_ready.py -t 1; then
     echo "temporal server is already running at ${TEMPORAL_ADDRESS}"
 else
     temporal_bin=temporal
@@ -87,7 +87,7 @@ else
         "$temporal_command_string; status=\$?; echo TEMPORAL_SERVER_EXIT_STATUS=\$status; sleep 300; exit \$status" \
         ENTER
     echo "Local Temporal Cluster is up and running in '${TEMPORAL_SESSION_NAME}' tmux session at service port=${TEMPORAL_PORT}; web UI port=${TEMPORAL_UI_PORT}"
-    if ! DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost TEMPORAL_ADDRESS="$TEMPORAL_ADDRESS" TEMPORAL_NAMESPACE="$TEMPORAL_NAMESPACE" "$PYTHON_BIN" temporalio_commons/wait_server_ready.py -t "$TEMPORAL_READY_TIMEOUT"; then
+    if ! DEPLOY_STAGE=dev TEMPORAL_SERVER=localhost TEMPORAL_ADDRESS="$TEMPORAL_ADDRESS" TEMPORAL_NAMESPACE="$TEMPORAL_NAMESPACE" "$PYTHON_BIN" apps/studio/temporalio_commons/wait_server_ready.py -t "$TEMPORAL_READY_TIMEOUT"; then
         echo "Temporal did not become ready. Last '${TEMPORAL_SESSION_NAME}' pane output:" >&2
         tmux capture-pane -p -S -200 -t "$TEMPORAL_SESSION_NAME" >&2 || true
         exit 1

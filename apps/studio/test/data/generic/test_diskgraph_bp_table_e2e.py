@@ -13,7 +13,7 @@ Temporal infrastructure required.
 
 Why this layer is needed:
 
-- ``test/rest/integ/test_diskgraph_e2e.py`` runs BP through the real wheel
+- ``apps/studio/test/rest/integ/test_diskgraph_e2e.py`` runs BP through the real wheel
   but is Temporal-backed REST (5–15 min/run) tied to one hardcoded regression
   PQL with no multicategorical or LP-writer-arm coverage.
 - BP-specific compile kwargs (``is_prediction=True``,
@@ -49,7 +49,7 @@ Run with::
 
     source ~/work/kumo/venv/bin/activate
     cd ~/work/kumo
-    pytest test/data/generic/test_diskgraph_bp_table_e2e.py -v
+    pytest apps/studio/test/data/generic/test_diskgraph_bp_table_e2e.py -v
 """
 from __future__ import annotations
 

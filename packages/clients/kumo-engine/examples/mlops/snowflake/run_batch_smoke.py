@@ -5,7 +5,7 @@
 
 run_batch writes scores only: no Kumo prediction run for evaluate or
 score_drift. See "Batch inference in Snowflake" in
-packages/kumo-engine/docs/mlops.md.
+packages/clients/kumo-engine/docs/mlops.md.
 
     python run_batch_smoke.py --connection-name <connections.toml entry> \\
         --warehouse WH --database ML --schema MODELS \\

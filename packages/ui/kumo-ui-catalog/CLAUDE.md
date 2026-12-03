@@ -258,7 +258,7 @@ UI_CATALOG_DEV=1 make devserver
 ```
 
 For the current in-tree dependency and application commands, follow the
-[repository UI guide](../../docs/development/ui.md#commands).
+[repository UI guide](../../../docs/development/ui.md#commands).
 
 ## Formatting & Linting
 

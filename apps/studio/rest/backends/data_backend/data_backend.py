@@ -1411,7 +1411,7 @@ class DataBackend:
         # BP output lives at a remote URI, so stage it to local SSD first.
         # fsutil is the dataplane-agnostic layer (it covers every backend;
         # the Rust object_store path would only handle s3/gs/az), mirroring
-        # kumo/diskgraph/prediction_artifacts.py.
+        # apps/studio/kumo/diskgraph/prediction_artifacts.py.
         staging_dir: Optional[str] = None
         assert parquet_source is not None
         if fsutil.is_local(parquet_source):
@@ -1462,7 +1462,7 @@ class DataBackend:
 
         # Also write to the per-job directory for the fast reader path
         # (``try_load_col_stats_from_per_job_dir`` at
-        # ``rest/driver/table_logic.py:2385``). When present, the
+        # ``apps/studio/rest/driver/table_logic.py:2385``). When present, the
         # /v1/batch_prediction_jobs/{id}/prediction_stats endpoint picks
         # this up directly and skips the backend-cache fallback
         # round-trip. Reader is hardcoded to

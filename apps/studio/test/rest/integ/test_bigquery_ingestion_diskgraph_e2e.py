@@ -60,7 +60,7 @@ Prerequisites:
 
 Usage:
     python -m pytest \\
-        test/rest/integ/test_bigquery_ingestion_diskgraph_e2e.py \\
+        apps/studio/test/rest/integ/test_bigquery_ingestion_diskgraph_e2e.py \\
         -xvs --timeout=900
 """
 import logging
@@ -132,7 +132,7 @@ _TABLE_TRANS = "TRANS"
 _TABLE_DOES_NOT_EXIST = "does_not_exist"
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config,
-# _pool_subprocesses) live in test/rest/integ/conftest.py; the
+# _pool_subprocesses) live in apps/studio/test/rest/integ/conftest.py; the
 # diskgraph workflow needs the pool subprocesses to run. The ingestion-only
 # assertions are scoped to local storage; pinning avoids a second skipped S3
 # parametrization and keeps the CI job from spawning an unused pool.

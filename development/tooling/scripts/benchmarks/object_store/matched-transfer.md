@@ -69,11 +69,11 @@ the complete local table separately; do not overlap hashing, tests, fixture
 preparation or another transfer workload with timing.
 
 ```bash
-export PYTHONPATH=packages/kumo-adls/src:packages/kumo-core/src:packages/kumo-api
-python scripts/benchmarks/object_store/compare_streams.py \
+export PYTHONPATH=packages/integrations/kumo-adls/src:packages/runtime/kumo-core/src:packages/contracts/kumo-api
+python development/tooling/scripts/benchmarks/object_store/compare_streams.py \
   --source /data/table --output /data/transfer-scratch \
   --results /data/protocol-check --check-protocol
-python scripts/benchmarks/object_store/compare_streams.py \
+python development/tooling/scripts/benchmarks/object_store/compare_streams.py \
   --source /data/table --output /data/transfer-scratch \
   --results /data/matched-transfers --workers 4 32 --latencies-ms 0 10 --trials 3
 ```

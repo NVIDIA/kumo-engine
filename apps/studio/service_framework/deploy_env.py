@@ -144,7 +144,7 @@ DEFAULT_CACHE_RELATIVE_DIR = osp.join('.cache', 'kumo')
 def _source_repo_root() -> Optional[str]:
     for parent in Path(__file__).resolve().parents:
         if (parent / 'pyproject.toml').exists() and (
-                parent / 'service_framework').is_dir():
+                parent / 'apps/studio/service_framework').is_dir():
             return str(parent)
     return None
 

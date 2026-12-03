@@ -72,7 +72,7 @@ Two log lines per stall **episode**, not per check interval:
 
 When asked to debug a worker freeze:
 
-1. Read supplied logs, or use [check-logs](../.agents/skills/check-logs/SKILL.md)
+1. Read supplied logs, or use [check-logs](../../../.agents/skills/check-logs/SKILL.md)
    for the selected deployment and time range. Filter for
    `event-loop watchdog: STALL DETECTED`. A match confirms a detected event-loop
    stall; use its deduped summary to investigate the blocking call.
@@ -97,6 +97,6 @@ They're complementary — use `@measure_blocking_code` for known-suspect code pa
 
 ## Source
 
-- Module: `async_utils/event_loop_watchdog.py`
-- Tests: `test/async_utils/test_event_loop_watchdog.py`
-- Wired into: `temporalio_commons/worker_main.py`, `pool/worker_main.py`, `pool/controller_main.py`, `rest/app.py` (`startup_event`), `rest/public/app.py` (`startup_event`).
+- Module: `apps/studio/async_utils/event_loop_watchdog.py`
+- Tests: `apps/studio/test/async_utils/test_event_loop_watchdog.py`
+- Wired into: `apps/studio/temporalio_commons/worker_main.py`, `apps/studio/pool/worker_main.py`, `apps/studio/pool/controller_main.py`, `apps/studio/rest/app.py` (`startup_event`), `apps/studio/rest/public/app.py` (`startup_event`).

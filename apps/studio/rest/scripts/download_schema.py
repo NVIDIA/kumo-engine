@@ -4,7 +4,7 @@
 """
 This script generates and saves the OpenAPI schema for the FastAPI app.
 
-Output Location: ui/src/gen/spec/openapi.json
+Output Location: apps/studio/ui/src/gen/spec/openapi.json
 
 Usage:
 Run this module from the repository root:
@@ -32,8 +32,8 @@ if os.environ.get("REST_CORS_ALLOWED_ORIGINS", "*").strip() == "*":
 from rest.main import app_builder
 
 # Configuration
-SPEC_PATH = 'ui/src/gen/spec'
-UI_DIR = os.path.join(os.path.dirname(__file__), '../..', SPEC_PATH)
+SPEC_PATH = 'apps/studio/ui/src/gen/spec'
+UI_DIR = os.path.join(os.path.dirname(__file__), '../../../..', SPEC_PATH)
 FILE_NAME = 'openapi.json'
 
 app = app_builder.app
@@ -66,7 +66,7 @@ def fix_response_status_keys(openapi_schema: Dict[str, Any]) -> None:
 def normalize_nullable_keyword(obj: Any) -> None:
     # OpenAPI 3.0 'nullable: true' is not a valid keyword in OpenAPI 3.1
     # (JSON Schema 2020-12). App code (e.g. nullable_response() in
-    # rest/utils/routers.py) injects it into response schemas, so re-express it
+    # apps/studio/rest/utils/routers.py) injects it into response schemas, so re-express it
     # in 3.1 form: append {"type": "null"} to an existing anyOf/oneOf, or wrap
     # the schema in an anyOf with null.
     if isinstance(obj, list):

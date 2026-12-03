@@ -18,32 +18,51 @@ import pytest
 
 from io_utils.fsutil.api import read_text, write_text
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = REPO_ROOT / 'packages/kumo-engine/scripts'
+REPO_ROOT = Path(__file__).resolve().parents[4]
+SCRIPTS = REPO_ROOT / 'packages/clients/kumo-engine/scripts'
 SCRIPT = SCRIPTS / 'build_wheel.sh'
 MERGE = SCRIPTS / 'merge_wheels.py'
+PACKAGE_PATHS = {
+    path.parent.name: path.parent.relative_to(REPO_ROOT)
+    for path in REPO_ROOT.glob('packages/*/*/pyproject.toml')
+}
+BUNDLE = [
+    line for line in
+    (REPO_ROOT / 'packages/engine-bundle.txt').read_text().splitlines()
+    if line and not line.startswith('#')
+]
+
+
+def prepare_bundle(repo, components=None):
+    bundle = [
+        line for line in BUNDLE
+        if components is None or Path(line).name in components
+    ]
+    (repo / 'packages').mkdir(parents=True)
+    (repo / 'packages/engine-bundle.txt').write_text('\n'.join(bundle) + '\n')
 
 
 @pytest.mark.parametrize('legacy_selection', ['', 'kumo-databricks'])
 def test_wheel_builds_all_first_party_packages_from_monorepo(
         tmp_path, legacy_selection):
     repo = tmp_path / 'repo'
+    prepare_bundle(repo)
     for name in [
             'kumo-api', 'kumo-core', 'kumo-pql', 'kumo-engine', 'kumo-sdk',
             'kumo-databricks', 'kumo-snowflake', 'kumo-s3', 'kumo-gcs',
-            'kumo-bigquery', 'kumo-adls', 'diskgraph'
+            'kumo-bigquery', 'kumo-adls', 'diskgraph', 'kumo-settings'
     ]:
-        package = repo / 'packages' / name
+        package = repo / PACKAGE_PATHS[name]
         package.mkdir(parents=True)
         (package / 'pyproject.toml').touch()
-    # kumo-pytorch is the only bundled experimental package, even if
-    # packages/experimental/ itself had a pyproject.toml.
+    # Only listed packages are built: kumo-pytorch is in engine-bundle.txt,
+    # an unlisted experimental package and the grouping directory are not.
     for name in ['kumo-pytorch', 'unreleased']:
         experimental = repo / 'packages/experimental' / name
         experimental.mkdir(parents=True)
         (experimental / 'pyproject.toml').touch()
     (repo / 'packages/experimental/pyproject.toml').touch()
-    diskgraph = repo / 'packages/diskgraph'
+    diskgraph = repo / 'packages/data/diskgraph'
     (diskgraph / 'diskgraph-pybind').mkdir()
     (diskgraph / 'diskgraph-pybind/Cargo.toml').touch()
     (repo / 'LICENSE').touch()
@@ -81,14 +100,9 @@ wheel_dir = Path(args[args.index('-w') + 1])
     assert result.returncode == 73, result.stderr
     recorded = [json.loads(line) for line in calls.read_text().splitlines()]
     sources = [call[-1] for call in recorded]
-    expected = ['kumo-api', 'kumo-core', 'kumo-engine', 'kumo-pql']
-    expected += [
-        'kumo-adls', 'kumo-bigquery', 'kumo-databricks', 'kumo-gcs', 'kumo-s3',
-        'kumo-snowflake'
-    ]
     assert [Path(source) for source in sources] == [
-        repo / 'packages' / name for name in sorted(expected)
-    ] + [repo / 'packages/experimental/kumo-pytorch', repo / 'packages/diskgraph']
+        repo / 'packages' / path for path in BUNDLE
+    ] + [repo / 'packages/data/diskgraph']
 
 
 def test_removed_component_selection_flag_is_rejected(tmp_path):
@@ -287,14 +301,14 @@ def test_engine_faiss_platform_selection_survives_merge(
     setup_kwargs = {}
     monkeypatch.setattr(setuptools, 'setup',
                         lambda **kwargs: setup_kwargs.update(kwargs))
-    runpy.run_path(str(REPO_ROOT / 'packages/kumo-engine/setup.py'))
+    runpy.run_path(str(REPO_ROOT / 'packages/clients/kumo-engine/setup.py'))
     engine = COMPONENTS['kumo-engine']
     provider_requirements = [
         requirement for requirement in engine['requires']
         if 'extra ==' in requirement
     ]
     project = tomllib.loads(read_text(str(
-        REPO_ROOT / 'packages/kumo-engine/pyproject.toml')))['project']
+        REPO_ROOT / 'packages/clients/kumo-engine/pyproject.toml')))['project']
     assert not {'faiss-cpu', 'faiss-gpu', 'gpu'} & set(
         project['optional-dependencies'])
     for name in ('cpu',):
@@ -437,7 +451,7 @@ def test_glove_stays_a_pypi_dependency_of_the_text_extra(tmp_path):
 
 def test_plots_extra_survives_merge(tmp_path, monkeypatch):
     project = tomllib.loads(read_text(str(
-        REPO_ROOT / 'packages/kumo-engine/pyproject.toml')))['project']
+        REPO_ROOT / 'packages/clients/kumo-engine/pyproject.toml')))['project']
     requirements = project['optional-dependencies']['plots']
     assert requirements == ['matplotlib>=3.10.0']
     engine = COMPONENTS['kumo-engine']
@@ -468,7 +482,7 @@ def test_pytorch_extra_relies_on_the_bundled_diskgraph(tmp_path, monkeypatch):
     def project(path):
         return tomllib.loads(read_text(str(REPO_ROOT / path)))['project']
 
-    extra = project('packages/kumo-engine/pyproject.toml')[
+    extra = project('packages/clients/kumo-engine/pyproject.toml')[
         'optional-dependencies']['pytorch']
     requires = project(
         'packages/experimental/kumo-pytorch/pyproject.toml')['dependencies']
@@ -477,7 +491,7 @@ def test_pytorch_extra_relies_on_the_bundled_diskgraph(tmp_path, monkeypatch):
     diskgraph = next(Requirement(r) for r in requires
                      if Requirement(r).name == 'diskgraph')
     assert diskgraph.specifier.contains(
-        project('packages/diskgraph/pyproject.toml')['version'])
+        project('packages/data/diskgraph/pyproject.toml')['version'])
     engine = COMPONENTS['kumo-engine']
     monkeypatch.setitem(COMPONENTS, 'kumo-engine', {
         **engine,
@@ -719,17 +733,18 @@ def test_wheel_uses_torch_fallbacks_without_native_extensions(
     else:
         native_tag = 'cp311-abi3-win_amd64'
     repo = tmp_path / 'repo'
+    prepare_bundle(repo, set(CORE_COMPONENTS))
     for name in CORE_COMPONENTS:
-        package = repo / 'packages' / name
+        package = repo / PACKAGE_PATHS[name]
         package.mkdir(parents=True)
         (package / 'pyproject.toml').touch()
     (repo / 'VERSION').write_text('2.5.0\n')
-    (repo / 'packages/diskgraph/diskgraph-pybind').mkdir()
-    (repo / 'packages/diskgraph/diskgraph-pybind/Cargo.toml').touch()
+    (repo / 'packages/data/diskgraph/diskgraph-pybind').mkdir()
+    (repo / 'packages/data/diskgraph/diskgraph-pybind/Cargo.toml').touch()
     (repo / 'LICENSE').write_text('Apache-2.0\n')
     (repo / 'THIRD-PARTY.txt').touch()
-    generator = repo / 'scripts/gen_third_party.py'
-    generator.parent.mkdir()
+    generator = repo / 'development/tooling/scripts/gen_third_party.py'
+    generator.parent.mkdir(parents=True)
     notice_suffix = '-windows' if host_os.startswith('MINGW') else ''
     write_text(
         str(generator),

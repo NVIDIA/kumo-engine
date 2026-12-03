@@ -6,14 +6,14 @@
 # Run the Agent development server in docker.
 #
 # Usage:
-#   bash ./scripts/run_agent_devserver.sh <ui_port_number> <api_port_number> <label>
+#   bash ./development/tooling/scripts/run_agent_devserver.sh <ui_port_number> <api_port_number> <label>
 
 # This script needs to be run from the root of the Kumo repository.
 
 set -xe
 
 if [ "$#" -ne 1 ]; then
-    echo "Usage: ./scripts/run_agent_devserver.sh <port_number>"
+    echo "Usage: ./development/tooling/scripts/run_agent_devserver.sh <port_number>"
     false
 fi
 

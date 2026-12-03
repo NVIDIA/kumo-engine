@@ -12,7 +12,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-SCRIPT = (Path(__file__).resolve().parents[2] / 'packages/kumo-engine/test' /
+SCRIPT = (Path(__file__).resolve().parents[4] / 'packages/clients/kumo-engine/test' /
           'wheel_mlops_pytorch.py')
 SPEC = importlib.util.spec_from_file_location('customer_tracking', SCRIPT)
 workload = importlib.util.module_from_spec(SPEC)

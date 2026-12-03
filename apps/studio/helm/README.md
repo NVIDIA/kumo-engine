@@ -23,8 +23,8 @@ remain useful; their results do not extend support to operating that platform.
 ## Application chart versus bundle
 
 The source directories distinguish two artifacts that currently both declare
-`name: kumo-helm` in `Chart.yaml`. `helm/kumo-helm` is the application chart.
-`helm/kumo-stack` is the source for an editable bundle containing charts,
+`name: kumo-helm` in `Chart.yaml`. `apps/studio/helm/kumo-helm` is the application chart.
+`apps/studio/helm/kumo-stack` is the source for an editable bundle containing charts,
 configuration, documentation, and an installer; it declares `type: library`.
 Inspect the contents and source before following a download/install recipe.
 This documentation change does not rename artifacts or change publication.

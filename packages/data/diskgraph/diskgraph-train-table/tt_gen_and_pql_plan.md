@@ -197,7 +197,7 @@ When a target FK value doesn't resolve to a valid node (orphaned FK), the fkey_c
 
 ### Invocation
 
-**File**: `kumo/data/generic/diskgraph_train_table.py`
+**File**: `apps/studio/kumo/data/generic/diskgraph_train_table.py`
 
 `generate_train_table_via_diskgraph()`:
 1. Creates `DiskGraphPlanCompiler`, compiles PQL to plan JSON

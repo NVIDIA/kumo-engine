@@ -339,7 +339,7 @@ def test_genie_sql_quotes_identifiers_and_names_the_staging_volume() -> None:
 
 
 def max_links_to_predict() -> int:
-    source = (package_skill.SKILLS.parents[1] / 'packages' / 'kumo-core' / 'src' / 'kumo_core'
+    source = (package_skill.SKILLS.parents[4] / 'packages/runtime/kumo-core' / 'src' / 'kumo_core'
               / 'prediction_options.py')
     for node in ast.parse(source.read_text()).body:
         if isinstance(node, ast.Assign) and any(
@@ -557,7 +557,7 @@ def test_workspace_requires_https() -> None:
 
 def test_text_io_names_its_encoding() -> None:
     """The skill holds non-ASCII text; Windows' default (cp1252) cannot decode it."""
-    sources = [SCRIPT, SCRIPT.parents[2] / 'packages' / 'kumo-engine' / 'kumo' / 'engine' / 'skills.py']
+    sources = [SCRIPT, SCRIPT.parents[2] / 'kumo' / 'engine' / 'skills.py']
     unnamed = [
         f'{src.name}:{node.lineno}' for src in sources
         for node in ast.walk(ast.parse(src.read_text(encoding='utf-8')))

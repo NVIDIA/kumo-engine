@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Refresh the copy of the skills that the NVIDIA skills catalog publishes.
 
-    python3 agent-skills/scripts/publish_nvskills.py           # rewrite skills/
-    python3 agent-skills/scripts/publish_nvskills.py --check   # exit 1 if that copy is out of date
+    python3 packages/clients/kumo-engine/agent-skills/scripts/publish_nvskills.py           # rewrite skills/
+    python3 packages/clients/kumo-engine/agent-skills/scripts/publish_nvskills.py --check   # exit 1 if that copy is out of date
 
 The NVIDIA/skills catalog (github.com/NVIDIA/skills) pulls skills from each product repo
 every hour. It reads them from `components.d/<slug>.yml` in the catalog, which names one
@@ -67,7 +67,7 @@ spec.loader.exec_module(package_skill)
 
 HOST = 'generic'
 ROUTER = package_skill.ROUTER
-REPO = package_skill.ROOT.parent
+REPO = package_skill.ROOT.parents[3]
 PUBLISHED = REPO / 'skills'
 CATALOG_FILES = package_skill.ROOT / 'nvskills'
 # Written by NVSkills CI into the pull request; never generated or deleted here.

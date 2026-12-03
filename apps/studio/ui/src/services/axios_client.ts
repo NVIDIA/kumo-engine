@@ -83,7 +83,7 @@ const axiosClient: AxiosInstance = axios.create({
  *
  * Keeps cookie credentials enabled for Direct Connect session auth. When
  * auth is disabled there is no session cookie to send, and the backend
- * refuses credentialed CORS (rest/app.py sets allow_credentials only when
+ * refuses credentialed CORS (apps/studio/rest/app.py sets allow_credentials only when
  * auth is enabled), so credentialed cross-origin requests would be blocked
  * by the browser.
  */

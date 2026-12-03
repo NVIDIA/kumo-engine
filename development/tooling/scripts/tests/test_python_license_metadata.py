@@ -10,7 +10,7 @@ import pytest
 
 from scripts import check_python_license_metadata
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 
 
 def write_wheel(
@@ -79,9 +79,9 @@ def test_tfm_keeps_its_own_license_and_wheel_payload(tmp_path: Path) -> None:
 
 def test_repository_expression_tracks_notice_inventory() -> None:
     inventory = check_python_license_metadata.load_json(
-        REPOSITORY_ROOT / "3rdparty/notices/inventory.json")
+        REPOSITORY_ROOT / "development/third-party/notices/inventory.json")
     policy = check_python_license_metadata.load_json(
-        REPOSITORY_ROOT / "3rdparty/notices/policy.json")
+        REPOSITORY_ROOT / "development/third-party/notices/policy.json")
     inventory = copy.deepcopy(inventory)
     spec = next(spec for spec in check_python_license_metadata.DISTRIBUTIONS
                 if "kumo-bundled-source" in spec.notice_artifacts)

@@ -13,7 +13,7 @@ PREFLIGHT_HELPERS=${KUMO_PREFLIGHT_HELPERS:-/opt/kumo/scripts/cloud-storage-pref
 if [ ! -f "$PREFLIGHT_HELPERS" ]; then
     PREFLIGHT_HELPERS="$(dirname "$0")/cloud-storage-preflight.sh"
 fi
-# shellcheck source=deploy/shared/scripts/cloud-storage-preflight.sh disable=SC1091
+# shellcheck source=apps/studio/deploy/shared/scripts/cloud-storage-preflight.sh disable=SC1091
 source "$PREFLIGHT_HELPERS"
 
 CLOUD_PROVIDER=$(detect_cloud_provider)
@@ -331,7 +331,7 @@ fi
 PUBLIC_URL="${PUBLIC_URL%/}"
 
 # Firstboot is installed under /var/lib/cloud/scripts, so the module is not a
-# sibling on the running instance; fall back to the staged deploy/shared tree.
+# sibling on the running instance; fall back to the staged apps/studio/deploy/shared tree.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BOOTSTRAP_MODULE="$SCRIPT_DIR/kumo-bootstrap.py"
 [ -f "$BOOTSTRAP_MODULE" ] || BOOTSTRAP_MODULE="/opt/kumo/deploy-shared/scripts/kumo-bootstrap.py"

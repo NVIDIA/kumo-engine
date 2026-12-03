@@ -53,14 +53,14 @@ def _reset_singleton(
 
 
 # This test uses a "record-or-replay" approach. After making changes to
-# rest/settings.py, this test would fail if you don't re-generate the test
+# apps/studio/rest/settings.py, this test would fail if you don't re-generate the test
 # cases. To do that, run this test in "TEST_RECORD_MODE":
-# `TEST_RECORD_MODE=1 pytest test/rest/test_settings.py`
-# This will generate updated JSON setting files under test/rest/test_data/
+# `TEST_RECORD_MODE=1 pytest apps/studio/test/rest/test_settings.py`
+# This will generate updated JSON setting files under apps/studio/test/rest/test_data/
 # folder. Please review the changed JSON files, make sure the changes are
 # expected, then add them to the PR.
 #
-# Note that the JSON files under test/rest/test_data/ are just test cases.
+# Note that the JSON files under apps/studio/test/rest/test_data/ are just test cases.
 # Changes in the schema (KumoRestSettings) does not have to be backward
 # compatible.
 def _record_or_verify(rest_settings: settings.KumoRestSettings, file_name: str):

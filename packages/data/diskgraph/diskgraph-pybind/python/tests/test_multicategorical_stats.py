@@ -133,7 +133,7 @@ def test_multicat_string_scalar_keys_present(multicat_stats):
     # Empty-string row produces zero tokens under GraphEngine-parity drop-empty
     # semantics (matches `pyspark.sql.functions.split` followed by
     # `filter(elem != '')` in
-    # `kumo/data/data_processing_backend/pyspark_processing_backend.py:267`).
+    # `apps/studio/kumo/data/data_processing_backend/pyspark_processing_backend.py:267`).
     # Pre-#28478 this row contributed an empty `""` token to category counts.
     assert m.get("") is None
     # Approx num-unique key is present.

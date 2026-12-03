@@ -22,7 +22,7 @@ kumo repository:
 
 .. code-block:: bash
 
-   python3 rest/devserver/main.py <config_name>
+   python3 apps/studio/rest/devserver/main.py <config_name>
 
 If you want to add a new configuration, you can directly edit main.py.
 
@@ -34,5 +34,5 @@ an additional --random port flag to the command as follows:
 
 .. code-block:: bash
 
-   python3 rest/devserver/main.py <config_name> --random_port
+   python3 apps/studio/rest/devserver/main.py <config_name> --random_port
 """

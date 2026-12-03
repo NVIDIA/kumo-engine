@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-DIRECTORY = Path(__file__).resolve().parents[2]
-SOURCE = DIRECTORY / 'packages/kumo-engine/test/sagemaker_notebook/candidate.py'
+DIRECTORY = Path(__file__).resolve().parents[4]
+SOURCE = DIRECTORY / 'packages/clients/kumo-engine/test/sagemaker_notebook/candidate.py'
 SPEC = importlib.util.spec_from_file_location('sagemaker_candidate', SOURCE)
 candidate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(candidate)

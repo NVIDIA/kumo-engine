@@ -11,8 +11,8 @@ import pandas as pd
 import pytest
 import yaml
 
-RUNNER = (Path(__file__).resolve().parents[2] /
-          'packages/kumo-engine/test/wheel_gpu_smoke.py')
+RUNNER = (Path(__file__).resolve().parents[4] /
+          'packages/clients/kumo-engine/test/wheel_gpu_smoke.py')
 
 
 def runner():
@@ -167,7 +167,7 @@ def test_custom_reload_tolerance_stays_enforced_and_rejects_invalid_bounds():
 
 
 def test_rtx_callers_supply_a_tolerance_enforced_at_its_boundary():
-    root = RUNNER.parents[3]
+    root = RUNNER.parents[4]
     workflow = yaml.safe_load(
         (root / '.github/workflows/kumo-engine-pr.yml').read_text())
     action = yaml.safe_load(

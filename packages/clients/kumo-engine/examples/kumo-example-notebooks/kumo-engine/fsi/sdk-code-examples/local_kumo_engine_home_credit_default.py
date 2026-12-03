@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Predict Home Credit default risk from seven synthetic competition tables.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_other/generate.py --dataset home_credit --output-dir ./example-data/home_credit
 Pass ./example-data/home_credit as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

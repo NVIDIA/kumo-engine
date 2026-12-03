@@ -5,10 +5,10 @@
 """Export persisted demo jobs as flat, replayable Kumo SDK scripts.
 
 Examples:
-    tools/sdk/demo_jobs_to_sdk.py --project-id project_... --dry-run
-    tools/sdk/demo_jobs_to_sdk.py --project-id project_... --job-id trainingjob-...
-    tools/sdk/demo_jobs_to_sdk.py --project-id project_... --customer demo
-    tools/sdk/demo_jobs_to_sdk.py --project-id project_... --state-db-root /tmp/db --dry-run
+    apps/studio/tools/sdk/demo_jobs_to_sdk.py --project-id project_... --dry-run
+    apps/studio/tools/sdk/demo_jobs_to_sdk.py --project-id project_... --job-id trainingjob-...
+    apps/studio/tools/sdk/demo_jobs_to_sdk.py --project-id project_... --customer demo
+    apps/studio/tools/sdk/demo_jobs_to_sdk.py --project-id project_... --state-db-root /tmp/db --dry-run
 """
 
 from __future__ import annotations

@@ -45,8 +45,8 @@ dependencies = [
   "scikit-learn>=1.6.1",
   # Custom SQL Table identity and gates (kumo_core/custom_sql.py). One minor,
   # because this parse feeds a digest that lands in `graph_id`. Must stay
-  # byte-identical to `SQLGLOT_VERSION` in `setup.py`; enforced by
-  # `packages/kumo-core/tests/test_custom_sql_golden.py`.
+  # byte-identical to `SQLGLOT_VERSION` in `apps/studio/setup.py`; enforced by
+  # `packages/runtime/kumo-core/tests/test_custom_sql_golden.py`.
   "sqlglot==30.17.*",
   "torch>=2.7.0,<3",
   "pytorch-lightning==2.6.6",
@@ -114,6 +114,7 @@ filterwarnings = [
   "ignore:.*pkg_resources.*:DeprecationWarning",
   "ignore:No (positive|negative) samples in targets:UserWarning",
   "error::FutureWarning",
+  "ignore:`isinstance\\(treespec, LeafSpec\\)` is deprecated:FutureWarning",
 ]
 
 [tool.coverage.run]

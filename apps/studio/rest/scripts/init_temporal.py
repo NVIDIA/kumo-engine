@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # This script is used by "make devserver" in order to initialize temporal.
-# See rest/devserver/main.py for more info.
+# See apps/studio/rest/devserver/main.py for more info.
 #
 # Confirm that we are able to connect to temporal cloud. This requires
 # downloading the proper TLS certificate from KMS.

@@ -718,7 +718,7 @@ def test_declared_scalar_multicategorical_trusts_explicit_delimiter():
 
 # Tests below cover the tier-2 fallback for when the ``table_is_finalized=True``
 # branch of ``Table.compute_col_stats`` hits a DG cache miss. The autouse
-# ``_install_dg_col_stats_fallback`` hook in ``test/conftest.py`` would mask
+# ``_install_dg_col_stats_fallback`` hook in ``apps/studio/test/conftest.py`` would mask
 # this by seeding the cache, so we temporarily unwrap
 # ``Table.compute_col_stats`` for the duration of each test.
 
@@ -900,7 +900,7 @@ def _build_pandas_table_with_time_col() -> Table:
 
 def test_compute_col_stats_min_max_approx_no_cache(monkeypatch):
     # Mirrors the `_get_target_time_range` call shape in
-    # kumo/pquery/generator_utils.py: approx MIN/MAX on the time column with an
+    # apps/studio/kumo/pquery/generator_utils.py: approx MIN/MAX on the time column with an
     # empty DG cache. The tier-2 fallback must serve this without raising
     # UnsupportedInDiskgraphError (which would break pquery validation).
     from kumo_core.types import ColStatType

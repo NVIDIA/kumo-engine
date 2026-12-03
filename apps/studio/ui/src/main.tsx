@@ -56,7 +56,7 @@ if (process.env.NODE_ENV === "production" && !inDebugMode()) {
 }
 
 /**
- *  React DOM gets the root element from `ui/index.html`
+ *  React DOM gets the root element from `apps/studio/ui/index.html`
  *  and renders the react UI.
  *
  */

@@ -15,7 +15,7 @@ dev:
       - PYTHONPATH=/opt/app:/home/kumouser/.local/lib/python3.10/site-packages
     sync:
       - ../../rest:/opt/app/rest
-      - ../..:/opt/app/src
+      - ../../../..:/opt/app/src
     forward:
       - 5678:5678
     persistentVolume:

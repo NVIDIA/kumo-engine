@@ -160,7 +160,7 @@ def _get_dataset(
         path: str,
         **kwargs) -> Generator[pyarrow.dataset.Dataset]:  # type: ignore
     # PyArrow doesn't recognize s3a:// (Spark/Hadoop scheme); convert to s3://.
-    # Mirrors kumo/data/generic/edge_materialize.py:159,169,563. Without this,
+    # Mirrors apps/studio/kumo/data/generic/edge_materialize.py:159,169,563. Without this,
     # `pyarrow.dataset.dataset` raises "Expected an S3 object path... got a URI"
     # which gets swallowed by `_is_empty_helper`'s broad except, mis-reporting
     # tables as empty.

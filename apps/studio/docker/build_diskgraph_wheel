@@ -5,7 +5,7 @@
 
 set -euo pipefail
 #
-# Build the internal DiskGraph wheel from source staged from packages/diskgraph.
+# Build the internal DiskGraph wheel from source staged from packages/data/diskgraph.
 # Runtime stages install the result without carrying Rust or Cargo.
 
 OUT_DIR="${1:-/tmp/diskgraph-wheel}"

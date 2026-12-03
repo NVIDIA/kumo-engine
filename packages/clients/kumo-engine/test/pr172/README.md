@@ -22,5 +22,5 @@ It uses native static-link splitting for smoke coverage.
 
 A fixture update requires a new object key and an updated manifest hash.
 Keep previous objects and frozen reports unchanged. The
-[Engine PR guide](../../../../docs/development/engine-pr-ci.md) describes
+[Engine PR guide](../../../../../docs/development/engine-pr-ci.md) describes
 the GPU checks and local feedback.

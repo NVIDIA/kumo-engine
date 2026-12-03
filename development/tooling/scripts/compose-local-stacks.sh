@@ -18,16 +18,16 @@
 #   status - show running containers for all stacks
 #
 # Examples:
-#   ./scripts/compose-local-stacks.sh up 4
-#   ./scripts/compose-local-stacks.sh --no-auth up 4
-#   ./scripts/compose-local-stacks.sh down 4
+#   ./development/tooling/scripts/compose-local-stacks.sh up 4
+#   ./development/tooling/scripts/compose-local-stacks.sh --no-auth up 4
+#   ./development/tooling/scripts/compose-local-stacks.sh down 4
 #
 # Pass extra env vars before the script as usual:
-#   LOCAL_DISKGRAPH_DATA=/fast/ssd ./scripts/compose-local-stacks.sh up 4
+#   LOCAL_DISKGRAPH_DATA=/fast/ssd ./development/tooling/scripts/compose-local-stacks.sh up 4
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 usage() {
     sed -n '/^# Usage/,/^[^#]/p' "$0" | grep '^#' | sed 's/^# \?//'

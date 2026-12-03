@@ -10,11 +10,11 @@ Build locally:
 
 ```bash
 docker build -t faiss-cu130-builder \
-  -f tools/faiss-gpu-amd64/build.Dockerfile tools/faiss-gpu-amd64/
-mkdir -p tools/faiss-gpu-amd64/dist
+  -f development/tooling/faiss-gpu-amd64/build.Dockerfile development/tooling/faiss-gpu-amd64/
+mkdir -p development/tooling/faiss-gpu-amd64/dist
 docker run --rm \
-  -v "$PWD/tools/faiss-gpu-amd64:/workspace/pkg:ro" \
-  -v "$PWD/tools/faiss-gpu-amd64/dist:/out" \
+  -v "$PWD/development/tooling/faiss-gpu-amd64:/workspace/pkg:ro" \
+  -v "$PWD/development/tooling/faiss-gpu-amd64/dist:/out" \
   faiss-cu130-builder /workspace/pkg/build_wheel.sh
 ```
 

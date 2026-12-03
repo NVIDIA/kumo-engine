@@ -4,7 +4,7 @@
 """Shared DG-native seed helpers for the REST integ suite.
 
 These factor the working setup flow out of
-``test/rest/integ/test_diskgraph_e2e.py::_setup_and_train`` so that the other
+``apps/studio/test/rest/integ/test_diskgraph_e2e.py::_setup_and_train`` so that the other
 rest/integ e2e tests can drive the SAME real, DiskGraph-backed pipeline:
 connector create -> v2 predictive-query register -> (graph refresh via the
 training-table flow OR a standalone training job).

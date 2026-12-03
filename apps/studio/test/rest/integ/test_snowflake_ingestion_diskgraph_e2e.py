@@ -68,7 +68,7 @@ Prerequisites:
 
 Usage:
     python -m pytest \\
-        test/rest/integ/test_snowflake_ingestion_diskgraph_e2e.py \\
+        apps/studio/test/rest/integ/test_snowflake_ingestion_diskgraph_e2e.py \\
         -xvs --timeout=1800 --runsnowflake
 """
 import dataclasses
@@ -154,7 +154,7 @@ _I64_MAX = 9_223_372_036_854_775_807
 _WIDE_INTEGER = 123_456_789_012_345_678_901_234_567_890
 
 # Pool fixtures (storage_backend, _diskgraph_deploy_config,
-# _pool_subprocesses) live in test/rest/integ/conftest.py; the
+# _pool_subprocesses) live in apps/studio/test/rest/integ/conftest.py; the
 # diskgraph workflow needs the pool subprocesses to run.
 # Snowflake streams into Kumo persistence before copying to the local
 # dataplane, so we pin storage_backend to s3 to match the existing
@@ -184,7 +184,7 @@ def test_cleanup_options():
 # ----------------------------------------------------------------------------
 #
 # Column types mirror the existing training-e2e fixture
-# (``test/rest/integ/test_cases/test_snowflake_e2e_fixtures.json``).
+# (``apps/studio/test/rest/integ/test_cases/test_snowflake_e2e_fixtures.json``).
 # Snowflake schema is static, so we hard-code the columns rather
 # than discovering them at runtime.
 

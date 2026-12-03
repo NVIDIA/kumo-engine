@@ -4,7 +4,7 @@
 """Script to validate Databricks connectivity and UC volume permissions.
 
 Example usage:
-python tools/databricks/validate_access.py \
+python apps/studio/tools/databricks/validate_access.py \
     --uc_volume_path \
     "dbfs:/Volumes/<catalog_name>/<schema_name>/<volume_name>/<path>" \
     --expected_runtime "14.3"

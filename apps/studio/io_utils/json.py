@@ -159,7 +159,7 @@ def to_json(pydantic_obj: Any, insecure=False) -> str:
     The `insecure` flag should only be used by trusted internal code where the
     output of the JSON is not accessible to any users and `SecretStr`s are
     hidden in some other fashion.
-        - Only used by rest/routers/fixtures.py which encrypts credentials
+        - Only used by apps/studio/rest/routers/fixtures.py which encrypts credentials
     """
     pydantic_obj = escape_dataclass(pydantic_obj)
     return json.dumps(

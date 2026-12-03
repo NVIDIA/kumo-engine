@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[3] / '.agents/skills/code-ui/scripts/generate-catalog-docs.sh'
+SCRIPT = Path(__file__).resolve().parents[5] / '.agents/skills/code-ui/scripts/generate-catalog-docs.sh'
 
 
 class CatalogDocsTest(unittest.TestCase):
@@ -17,7 +17,7 @@ class CatalogDocsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         subprocess.run(['git', 'init', '-q', str(self.root)], check=True)
-        self.catalog = self.root / 'packages/kumo-ui-catalog'
+        self.catalog = self.root / 'packages/ui/kumo-ui-catalog'
         (self.catalog / 'src').mkdir(parents=True)
         (self.catalog / 'package.json').write_text('{"version": "1.0.0"}\n')
         (self.catalog / 'src/index.ts').write_text('export { Button } from "./components/ui/button";\n')
@@ -79,8 +79,8 @@ class CatalogDocsTest(unittest.TestCase):
 
 
 class CatalogDiffScanTest(unittest.TestCase):
-    SCRIPT = Path(__file__).resolve().parents[3] / (
-        'packages/kumo-ui-catalog/.agents/skills/review-ui-catalog/scripts/diff-scan.sh')
+    SCRIPT = Path(__file__).resolve().parents[5] / (
+        'packages/ui/kumo-ui-catalog/.agents/skills/review-ui-catalog/scripts/diff-scan.sh')
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -104,27 +104,27 @@ cat "$DIFF_FIXTURE"
                               capture_output=True, text=True, env=env)
 
     def test_scans_monorepo_catalog_path_without_other_packages(self):
-        self.fixture.write_text('''diff --git a/packages/kumo-ui-catalog/src/components/ui/badge.tsx b/packages/kumo-ui-catalog/src/components/ui/badge.tsx
---- a/packages/kumo-ui-catalog/src/components/ui/badge.tsx
-+++ b/packages/kumo-ui-catalog/src/components/ui/badge.tsx
+        self.fixture.write_text('''diff --git a/packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx b/packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx
+--- a/packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx
++++ b/packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx
 @@ -1,0 +1,1 @@
 +<div style={{ color: "red" }} />
-diff --git a/ui/src/components/other.tsx b/ui/src/components/other.tsx
---- a/ui/src/components/other.tsx
-+++ b/ui/src/components/other.tsx
+diff --git a/apps/studio/ui/src/components/other.tsx b/apps/studio/ui/src/components/other.tsx
+--- a/apps/studio/ui/src/components/other.tsx
++++ b/apps/studio/ui/src/components/other.tsx
 @@ -1,0 +1,1 @@
 +<div style={{ color: "blue" }} />
 ''')
         result = self.run_scan()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('inline-styles\tpackages/kumo-ui-catalog/src/components/ui/badge.tsx\t1',
+        self.assertIn('inline-styles\tpackages/ui/kumo-ui-catalog/src/components/ui/badge.tsx\t1',
                       result.stdout)
-        self.assertNotIn('ui/src/components/other.tsx', result.stdout)
+        self.assertNotIn('apps/studio/ui/src/components/other.tsx', result.stdout)
 
     def test_renames_use_destination_for_filtering_and_reporting(self):
-        outside = 'ui/src/components/badge.tsx'
-        inside = 'packages/kumo-ui-catalog/src/components/ui/badge.tsx'
-        renamed = 'packages/kumo-ui-catalog/src/components/ui/renamed-badge.tsx'
+        outside = 'apps/studio/ui/src/components/badge.tsx'
+        inside = 'packages/ui/kumo-ui-catalog/src/components/ui/badge.tsx'
+        renamed = 'packages/ui/kumo-ui-catalog/src/components/ui/renamed-badge.tsx'
         for old, new, expected in ((outside, inside, True),
                                    (inside, renamed, True),
                                    (inside, outside, False)):

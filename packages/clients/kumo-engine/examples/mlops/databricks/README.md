@@ -13,7 +13,7 @@ as `parameters`.
   `<catalog>.<schema>.<model_name>` (default `users_churn`) and moves the
   `alias` variable's alias (default `candidate`) to it; move `champion` to it
   once it is better (see
-  [Promote a model](../../../packages/kumo-engine/docs/mlops.md#promote-a-model)).
+  [Promote a model](../../../docs/mlops.md#promote-a-model)).
   Set `alias` to `champion` to serve every fit without a gate.
 - **`kumo_score`** runs `score_job.py` daily at 03:00 UTC (created paused).
   It loads the version `score_alias` (default `champion`) points at in
@@ -44,7 +44,7 @@ as `parameters`.
 3. Adjust the `dev` target (workspace `root_path`, under your user folder by
    default) or add your own, then
    `databricks bundle validate` and `databricks bundle deploy -t <target>`. The bundle syncs this
-   whole `examples/mlops` directory (`sync.paths: [..]`).
+   whole `packages/clients/kumo-engine/examples/mlops` directory (`sync.paths: [..]`).
 
 ## Privileges for the run-as principal
 

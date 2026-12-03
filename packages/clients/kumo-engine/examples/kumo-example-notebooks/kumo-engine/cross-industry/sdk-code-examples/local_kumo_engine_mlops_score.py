@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Score current source data with the exact trusted bundle produced by the fit job.
 Synthetic data setup, starting in the NVIDIA/kumo-engine checkout:
-  cd examples/kumo-example-notebooks
+  cd packages/clients/kumo-engine/examples/kumo-example-notebooks
   python synthetic-data/engine_other/generate.py --dataset mlops --output-dir ./example-data/mlops
 Pass ./example-data/mlops as --source-root where applicable.
 The generator writes local files only. Point FileConnector at that directory.

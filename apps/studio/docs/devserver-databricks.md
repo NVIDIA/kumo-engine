@@ -16,7 +16,7 @@ explicit OAuth credentials.
 
 ## Deployment settings are separate from connector configuration
 
-Setting `DATABRICKS_HOST` in `rest/devserver/.env` enables the
+Setting `DATABRICKS_HOST` in `apps/studio/rest/devserver/.env` enables the
 `IS_DATABRICKS_DEPLOY` UI/deployment flag. It does not create or configure a
 connector. `DATABRICKS_CLUSTER_ID` and `DATABRICKS_WAREHOUSE_ID` environment
 variables likewise do not populate persisted connector settings in the current
@@ -24,4 +24,4 @@ implementation. Removing `DATABRICKS_HOST` clears the deployment flag after a re
 does not remove existing connectors.
 
 For the in-process Python SDK, use the separate
-[Databricks provider workflow](../packages/kumo-databricks/README.md#local-workflow).
+[Databricks provider workflow](../../../packages/integrations/kumo-databricks/README.md#local-workflow).

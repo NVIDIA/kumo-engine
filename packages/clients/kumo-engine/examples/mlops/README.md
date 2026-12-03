@@ -48,14 +48,14 @@ schedule. Both take their settings as command-line flags.
 
 For the two-version lifecycle, fresh-process recovery, monitoring and failure
 checks against a finished wheel, see
-[local MLOps validation](../../docs/development/mlops-validation.md).
+[local MLOps validation](../../../../../docs/development/mlops-validation.md).
 For notebook execution, retained lifecycle UI checks and graph rendering, see
-[Snowflake platform checks](../../docs/development/snowflake-notebook-actions.md).
+[Snowflake platform checks](../../../../../docs/development/snowflake-notebook-actions.md).
 
 With `users.parquet`, `items.parquet` and `orders.parquet` in a directory:
 
 ```bash
-cd examples/mlops
+cd packages/clients/kumo-engine/examples/mlops
 python fit_job.py --source <data dir> --artifact-root <artifact dir>
 python score_job.py --source <data dir> --artifact-root <artifact dir> \
   --model-path models/<bundle id>

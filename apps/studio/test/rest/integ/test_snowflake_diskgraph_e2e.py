@@ -18,7 +18,7 @@ Prerequisites:
     - Snowflake credentials available (via AWS Secrets Manager or env vars)
 
 Usage:
-    python -m pytest test/rest/integ/test_snowflake_diskgraph_e2e.py -xvs \\
+    python -m pytest apps/studio/test/rest/integ/test_snowflake_diskgraph_e2e.py -xvs \\
         --timeout=1800 -m snowflake
 """
 import logging

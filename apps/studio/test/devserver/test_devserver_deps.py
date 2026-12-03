@@ -7,7 +7,7 @@
 Specifically: which devserver config variants should require the AWS EKS
 ``kubectl`` context dependency (``_needs_eks_context``) and which should
 not. The list is asserted explicitly against every JSON config under
-``rest/devserver/configs/`` so accidentally flipping a variant (e.g. by
+``apps/studio/rest/devserver/configs/`` so accidentally flipping a variant (e.g. by
 changing the default ``DiskgraphConfig.pool_strategy``) shows up as a
 test failure rather than as a silent runtime regression on operator
 machines without ``kubectl``.
@@ -66,8 +66,8 @@ from statedb.db.identities import AMBIENT_S3_IDENTITY_ID
 from statedb.db.repositories import JsonRepository
 from statedb.rest.identity import IdentityGroupEntry
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-CONFIGS_DIR = REPO_ROOT / 'rest' / 'devserver' / 'configs'
+REPO_ROOT = Path(__file__).resolve().parents[4]
+CONFIGS_DIR = REPO_ROOT / 'apps/studio/rest' / 'devserver' / 'configs'
 
 # Explicit per-variant expectation. Keep this table in sync with the
 # JSON configs — adding a new config without updating the table will
@@ -114,7 +114,7 @@ def _all_config_files() -> list[Path]:
 def test_importing_devserver_main_does_not_apply_tracked_env() -> None:
     tracked_names = {
         line.split('=', 1)[0]
-        for line in (REPO_ROOT / 'rest' / 'devserver' /
+        for line in (REPO_ROOT / 'apps/studio/rest' / 'devserver' /
                      '.env').read_text(encoding='utf-8').splitlines()
         if line and not line.startswith('#') and '=' in line
     }
@@ -128,7 +128,7 @@ def test_importing_devserver_main_does_not_apply_tracked_env() -> None:
 
     subprocess.run(
         [sys.executable, '-c', check],
-        cwd=REPO_ROOT,
+        cwd=REPO_ROOT / 'apps/studio',
         env=env,
         check=True,
         capture_output=True,
@@ -140,7 +140,7 @@ def test_ui_panel_passes_selected_browser_and_internal_api_ports() -> None:
     panel = ui_panel(12000, 12001, 'devserver_id=12000',
                      'kumo-ui-node-modules-devserver-train-a-deadbeef')
 
-    assert panel.command == ('./scripts/run_ui_devserver.sh '
+    assert panel.command == ('./development/tooling/scripts/run_ui_devserver.sh '
                              "12000 12001 devserver_id=12000 '' "
                              'kumo-ui-node-modules-devserver-train-a-deadbeef')
     assert panel.ssh_ports == [12000]
@@ -149,7 +149,7 @@ def test_ui_panel_passes_selected_browser_and_internal_api_ports() -> None:
 
 def test_ui_devserver_script_has_valid_shell_syntax() -> None:
     """Keep embedded Docker bootstrap snippets parseable by the outer shell."""
-    subprocess.run(['bash', '-n', 'scripts/run_ui_devserver.sh'], cwd=REPO_ROOT,
+    subprocess.run(['bash', '-n', 'development/tooling/scripts/run_ui_devserver.sh'], cwd=REPO_ROOT,
                    check=True)
 
 

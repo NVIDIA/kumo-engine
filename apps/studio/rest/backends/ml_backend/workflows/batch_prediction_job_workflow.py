@@ -241,7 +241,7 @@ class BatchPredictionJobWorkflow:
                 log=JobEventLogEntry.provisioning_resources()))
         self._launch_start_time = workflow.now()
         self._launch_finish_time = None
-        # Canonical snapshot id — see TrainingJobWorkflow / pool/
+        # Canonical snapshot id — see TrainingJobWorkflow / apps/studio/pool/
         # snapshot_id.py for the rationale. By the time the BP job
         # workflow runs, the parent has populated graph_version_info
         # via graph refresh.

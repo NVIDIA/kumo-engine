@@ -1,6 +1,6 @@
 # AGENTS.md — kumo-pql
 
-Prescriptive guide for changes to the in-tree `packages/kumo-pql` package.
+Prescriptive guide for changes to the in-tree `packages/contracts/kumo-pql` package.
 Paths and commands below are relative to that package unless stated otherwise.
 
 ## Scope
@@ -14,10 +14,10 @@ This package owns:
 
 Other in-tree components own:
 
-- **AST node definitions** — `packages/kumo-api` (`kumoapi.pquery.AST`)
-- **PQL execution/runtime** — `kumo/pquery/` and `packages/kumo-core/src/kumo_core/pquery.py`
-- **SDK-level PQL interfaces** — `packages/kumo-sdk` (`kumoai_studio.pquery`)
-  and `packages/kumo-engine` (`kumo.engine.pquery`)
+- **AST node definitions** — `packages/contracts/kumo-api` (`kumoapi.pquery.AST`)
+- **PQL execution/runtime** — `apps/studio/kumo/pquery/` and `packages/runtime/kumo-core/src/kumo_core/pquery.py`
+- **SDK-level PQL interfaces** — `packages/clients/kumo-sdk` (`kumoai_studio.pquery`)
+  and `packages/clients/kumo-engine` (`kumo.engine.pquery`)
 
 ## Ownership
 
@@ -63,7 +63,7 @@ changes also need review from the in-tree consumers they affect.
 ### Needs Approval (Cross-Team Coordination)
 
 - **Adding new PQL keywords or syntax** — requires grammar change + downstream consumer updates in `kumo` and `kumo-core`
-- **Breaking the AST output format** — requires coordinated changes in `packages/kumo-api` (AST definitions), `kumo`, and `packages/kumo-core`
+- **Breaking the AST output format** — requires coordinated changes in `packages/contracts/kumo-api` (AST definitions), `kumo`, and `packages/runtime/kumo-core`
 - **Bumping `antlr4-python3-runtime` version** — requires regeneration and compatibility testing
 
 ## Key Rules
@@ -79,7 +79,7 @@ changes also need review from the in-tree consumers they affect.
 - Requires ANTLR 4.9.3 (must match the pinned runtime version)
 - After regeneration, update `PQLVisitor` in `parser/visitor.py` if new grammar rules were added
 - Any changes to the grammar need to be accompanied with updated autocomplete in the UI. See `kumopql/grammar/README.md` here and
-  `../../ui/src/utils/PQLParsing/README.md` in this same checkout.
+  `../../../apps/studio/ui/src/utils/PQLParsing/README.md` in this same checkout.
 
 ### Validator Ordering
 
@@ -107,7 +107,7 @@ Each step may enrich the AST with inferred data that subsequent steps depend on.
 
 ### AST Nodes
 
-AST node types (`Column`, `Filter`, `Condition`, `LogicalOperation`, `Aggregation`, `Constant`, `Join`, `ArrayDtype`, `DateOffsetRange`, `LocationInterval`, `ASTNode`) are defined in `kumoapi.pquery.AST`. To modify AST node definitions, coordinate changes in `packages/kumo-api` with PQL and its callers.
+AST node types (`Column`, `Filter`, `Condition`, `LogicalOperation`, `Aggregation`, `Constant`, `Join`, `ArrayDtype`, `DateOffsetRange`, `LocationInterval`, `ASTNode`) are defined in `kumoapi.pquery.AST`. To modify AST node definitions, coordinate changes in `packages/contracts/kumo-api` with PQL and its callers.
 
 ## Development Workflow
 
@@ -126,7 +126,7 @@ pytest test/ --capture=no --color=yes -vv
 ### Linting and Type Checking
 
 ```bash
-pre-commit run --files $(git ls-files "*.py")
+python dev pre-commit run --files $(git ls-files "packages/contracts/kumo-pql/*.py")  # from the repository root
 mypy kumopql/                 # Strict type checking (excludes grammar/)
 ```
 
@@ -173,8 +173,8 @@ Before submitting a PR, verify:
 
 | In-tree path | Relevance |
 | --- | --- |
-| `packages/kumo-api` | AST node definitions (`kumoapi.pquery.AST`) |
-| `kumo/pquery` and `rest/driver` | Service parser and validator consumers |
-| `packages/kumo-core` | Local parsing, validation, and execution plan |
-| `packages/kumo-sdk` | Service SDK PQL interface (`kumoai_studio.PredictiveQuery`) |
-| `packages/kumo-engine` | Local PQL interface (`kumo.engine.PredictiveQuery`) |
+| `packages/contracts/kumo-api` | AST node definitions (`kumoapi.pquery.AST`) |
+| `apps/studio/kumo/pquery` and `apps/studio/rest/driver` | Service parser and validator consumers |
+| `packages/runtime/kumo-core` | Local parsing, validation, and execution plan |
+| `packages/clients/kumo-sdk` | Service SDK PQL interface (`kumoai_studio.PredictiveQuery`) |
+| `packages/clients/kumo-engine` | Local PQL interface (`kumo.engine.PredictiveQuery`) |

@@ -153,7 +153,7 @@ describe("checkBuildDir", () => {
     });
 });
 
-describe("shipped ui/index.html", () => {
+describe("shipped apps/studio/ui/index.html", () => {
     it("needs no CSP inline script allowance (kumo-ai/kumo#30121)", () => {
         const html = fs.readFileSync(path.join(uiDir, "index.html"), "utf8");
 

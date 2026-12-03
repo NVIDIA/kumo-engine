@@ -21,7 +21,7 @@ from test.release_tests.conftest import (
 
 import pytest
 
-SCRIPT_REL = "scripts/release/make_kumo3_hotfix_release.sh"
+SCRIPT_REL = "development/tooling/scripts/release/make_kumo3_hotfix_release.sh"
 
 # Two different things reach `python3`: preflight's import check, which only
 # has to succeed, and the image builds, which are the point of the test and so
@@ -43,7 +43,7 @@ class Kumo3HotfixRepo(SandboxRepo):
 def hotfix_repo(tmp_path):
     origin, root = init_sandbox_repo(tmp_path)
 
-    (root / "scripts" / "release").mkdir(parents=True)
+    (root / "development/tooling/scripts" / "release").mkdir(parents=True)
     (root / SCRIPT_REL).write_text((REPO_ROOT / SCRIPT_REL).read_text())
 
     (root / "README.md").write_text("seed\n")
@@ -73,7 +73,7 @@ def test_cuts_a_kumo3_hotfix(hotfix_repo):
     # Both builds, for the new patch tag and for the floating minor tag that
     # keeps 'v3.0' pointing at the newest v3.0.x images.
     for tag in ("v3.0.1", "v3.0"):
-        assert (f"python3 scripts/release/build_kumo_images.py {tag} "
+        assert (f"python3 development/tooling/scripts/release/build_kumo_images.py {tag} "
                 "--app kumo3 --target saas --publish_to_acr") in proc.stdout
     # check_updated_release_branches.sh greps for exactly this line and awks
     # the fourth field out of it; without it the hotfix is never recorded.

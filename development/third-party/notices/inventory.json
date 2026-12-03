@@ -15419,10 +15419,10 @@
       "declared_expression": "MIT",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/pytorch-forecasting-LICENSE",
+          "path": "development/third-party/notices/pytorch-forecasting-LICENSE",
           "sha256": "e75d3121f6503346fba50d12b5f1937550d520a70bdeaf8f341e86f4b60c6799",
           "source": "workspace-vendored-source"
         }
@@ -15430,7 +15430,7 @@
       "id": "source:pytorch-forecasting@4039c0da8d3a6ffa687968ec7aea985f047d8658",
       "license_expression": "MIT",
       "name": "pytorch-forecasting",
-      "note": "selected metric implementation adapted in packages/kumo-core/src/kumo_core/evaluation/distribution.py; upstream MIT notice retained",
+      "note": "selected metric implementation adapted in packages/runtime/kumo-core/src/kumo_core/evaluation/distribution.py; upstream MIT notice retained",
       "origin": "https://github.com/sktime/pytorch-forecasting/blob/4039c0da8d3a6ffa687968ec7aea985f047d8658/pytorch_forecasting/metrics/base_metrics.py",
       "version": "4039c0da8d3a6ffa687968ec7aea985f047d8658",
       "review_reference": "kumo-ml commit db39a9134f264f1a985a7ca6a12319ef334cb0a5"
@@ -15445,10 +15445,10 @@
       "declared_expression": "BSD-3-Clause",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/starlette-LICENSE.md",
+          "path": "development/third-party/notices/starlette-LICENSE.md",
           "sha256": "dcb95677a02240243187e964f941847d19b17821cf99e5afae684fab328c19bf",
           "source": "workspace-vendored-source"
         }
@@ -15456,7 +15456,7 @@
       "id": "source:starlette@b5126b2063dbd6fa46d3e60b4a7117c99dcdbe6e",
       "license_expression": "BSD-3-Clause",
       "name": "Starlette HTTPException",
-      "note": "HTTPException implementation adapted in packages/kumo-sdk/kumoai_studio/exceptions.py",
+      "note": "HTTPException implementation adapted in packages/clients/kumo-sdk/kumoai_studio/exceptions.py",
       "origin": "https://github.com/Kludex/starlette/blob/b5126b2063dbd6fa46d3e60b4a7117c99dcdbe6e/starlette/exceptions.py",
       "version": "b5126b2063dbd6fa46d3e60b4a7117c99dcdbe6e",
       "review_reference": "Kumo PR #31220"
@@ -15471,10 +15471,10 @@
       "declared_expression": "MIT",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/spacy-LICENSE",
+          "path": "development/third-party/notices/spacy-LICENSE",
           "sha256": "586aced4f8c91113c99b6f85b77ff98df805ed8626f3b1be563ce0422396c9b0",
           "source": "workspace-vendored-source"
         }
@@ -15496,10 +15496,10 @@
       "declared_expression": "BSD-3-Clause",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/torchtext-LICENSE",
+          "path": "development/third-party/notices/torchtext-LICENSE",
           "sha256": "075d46aff85a556d49d42f6599cd62d052d4e2b0d578978bde45db334c9dd82c",
           "source": "workspace-vendored-source"
         }
@@ -15522,10 +15522,10 @@
       "declared_expression": "MIT",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/fabric-toolbox-LICENSE",
+          "path": "development/third-party/notices/fabric-toolbox-LICENSE",
           "sha256": "26f777ee3b7197fe17fea862788edfbb354564c1a0728e8752ef7fe0d8aa71c6",
           "source": "workspace-vendored-source"
         }
@@ -15547,10 +15547,10 @@
       "declared_expression": "BSD-3-Clause",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/scikit-learn-LICENSE",
+          "path": "development/third-party/notices/scikit-learn-LICENSE",
           "sha256": "bc2e5553b31344779335ddadac8de6f9d12da6f4ce46e22a8e2820951a1d5458",
           "source": "workspace-vendored-source"
         }
@@ -15558,7 +15558,7 @@
       "id": "source:scikit-learn@02b41de8fca096d92aea6a5336fce372b842c5c7",
       "license_expression": "BSD-3-Clause",
       "name": "scikit-learn ROC plotting example",
-      "note": "plotting helpers adapted in kumo/utils/visualization.py",
+      "note": "plotting helpers adapted in apps/studio/kumo/utils/visualization.py",
       "origin": "https://github.com/scikit-learn/scikit-learn/blob/02b41de8fca096d92aea6a5336fce372b842c5c7/examples/model_selection/plot_roc.py",
       "version": "02b41de8fca096d92aea6a5336fce372b842c5c7",
       "review_reference": "Kumo PR #31220"
@@ -15573,10 +15573,10 @@
       "declared_expression": "MIT",
       "ecosystem": "source",
       "elected_licenses": [],
-      "expression_source": "3rdparty/notices/source-provenance.json: license_expression",
+      "expression_source": "development/third-party/notices/source-provenance.json: license_expression",
       "files": [
         {
-          "path": "3rdparty/notices/temporal-samples-python-LICENSE",
+          "path": "development/third-party/notices/temporal-samples-python-LICENSE",
           "sha256": "0f5cb3d661db54a649f2ab1aa205c151c11709ff2429a9e7415b49fb95266789",
           "source": "workspace-vendored-source"
         }
@@ -15584,7 +15584,7 @@
       "id": "source:temporal-samples-python@7577bd6f52652cb82ad9818074931a794d568a39",
       "license_expression": "MIT",
       "name": "Temporal updatable timer sample",
-      "note": "workflow timer implementation adapted in rest/backends/common/updatable_timer_lib.py",
+      "note": "workflow timer implementation adapted in apps/studio/rest/backends/common/updatable_timer_lib.py",
       "origin": "https://github.com/temporalio/samples-python/blob/7577bd6f52652cb82ad9818074931a794d568a39/updatable_timer/updatable_timer_lib.py",
       "version": "7577bd6f52652cb82ad9818074931a794d568a39",
       "review_reference": "Kumo PR #31220"

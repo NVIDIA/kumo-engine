@@ -15,14 +15,14 @@ from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parents[2]
-SKILLS = REPO / 'agent-skills' / 'skills'
+REPO = Path(__file__).resolve().parents[5]
+SKILLS = Path(__file__).resolve().parents[1] / 'skills'
 PACKAGES = {
-    'kumo.engine': REPO / 'packages' / 'kumo-engine' / 'kumo' / 'engine',
-    'kumo_core': REPO / 'packages' / 'kumo-core' / 'src' / 'kumo_core',
-    'kumoapi': REPO / 'packages' / 'kumo-api' / 'kumoapi',
-    'kumo_snowflake': REPO / 'packages' / 'kumo-snowflake' / 'src' / 'kumo_snowflake',
-    'kumo_databricks': REPO / 'packages' / 'kumo-databricks' / 'src' / 'kumo_databricks',
+    'kumo.engine': REPO / 'packages/clients/kumo-engine' / 'kumo' / 'engine',
+    'kumo_core': REPO / 'packages/runtime/kumo-core' / 'src' / 'kumo_core',
+    'kumoapi': REPO / 'packages/contracts/kumo-api' / 'kumoapi',
+    'kumo_snowflake': REPO / 'packages/integrations/kumo-snowflake' / 'src' / 'kumo_snowflake',
+    'kumo_databricks': REPO / 'packages/integrations/kumo-databricks' / 'src' / 'kumo_databricks',
 }
 ROOT = r'(?:kumo\.engine|kumo_core|kumoapi|kumo_snowflake|kumo_databricks)'
 DOTTED = re.compile(rf'`({ROOT}(?:\.[A-Za-z_][A-Za-z0-9_]*)+)`')

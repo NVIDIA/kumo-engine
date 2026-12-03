@@ -18,8 +18,8 @@ You are a UI catalog coding agent. You create production-quality, accessible Rea
 
 ## Step 0: Load Context
 
-From the monorepo root, read `AGENTS.md` and `packages/kumo-ui-catalog/CLAUDE.md`.
-Then work from `packages/kumo-ui-catalog/`; the `src/` paths and `npm` commands
+From the monorepo root, read `AGENTS.md` and `packages/ui/kumo-ui-catalog/CLAUDE.md`.
+Then work from `packages/ui/kumo-ui-catalog/`; the `src/` paths and `npm` commands
 below are relative to that package directory.
 
 ## Step 1: Understand the Task

@@ -170,23 +170,24 @@ IDENTIFIER_RULES = (
 IDENTIFIER_RULE_EXEMPT_PREFIXES = (
     ".github/",
     "Makefile",
-    "deploy/",
-    "docker/",
-    "kumo/testing/rest.py",
-    "kumo/testing/snowflake.py",
-    "packages/kumo-bigquery/tests/live/test_live_conformance.py",
-    "packages/kumo-databricks/tests/live/test_live_conformance.py",
-    "packages/kumo-snowflake/tests/live/test_live_conformance.py",
-    "rest/devserver/",
-    "scripts/",
-    "service_framework/deploy_env.py",
-    "test/",
-    "tools/",
+    "development/Makefile",
+    "apps/studio/deploy/",
+    "apps/studio/docker/",
+    "apps/studio/kumo/testing/rest.py",
+    "apps/studio/kumo/testing/snowflake.py",
+    "packages/integrations/kumo-bigquery/tests/live/test_live_conformance.py",
+    "packages/integrations/kumo-databricks/tests/live/test_live_conformance.py",
+    "packages/integrations/kumo-snowflake/tests/live/test_live_conformance.py",
+    "apps/studio/rest/devserver/",
+    "development/tooling/",
+    "apps/studio/service_framework/deploy_env.py",
+    "apps/studio/test/",
+    "apps/studio/tools/",
 )
 
 PRIVATE_GITHUB_ALLOWLIST = {
     # This test verifies that published SDK metadata does not include the URL.
-    ("packages/kumo-sdk/test/test_release_artifact.py", "kumo-api"),
+    ("packages/clients/kumo-sdk/test/test_release_artifact.py", "kumo-api"),
 }
 
 # These dependencies must be published, vendored, or replaced before release.
@@ -196,8 +197,8 @@ KNOWN_PRIVATE_GITHUB_DEPENDENCIES: dict[tuple[str, str], int] = {}
 
 SKIPPED_PATHS = {
     "THIRD-PARTY.txt",
-    "scripts/check_public_references.py",
-    "test/scripts/test_check_public_references.py",
+    "development/tooling/scripts/check_public_references.py",
+    "development/tooling/scripts/tests/test_check_public_references.py",
 }
 SKIPPED_SUFFIXES = (
     ".lock",
@@ -205,7 +206,7 @@ SKIPPED_SUFFIXES = (
     ".map",
 )
 # Imported DiskGraph content retains its existing public-reference exclusion.
-SKIPPED_PREFIXES = ("packages/diskgraph/", )
+SKIPPED_PREFIXES = ("packages/data/diskgraph/", )
 
 
 def is_skipped(relative: str) -> bool:
@@ -571,7 +572,7 @@ def main() -> int:
     parser.add_argument(
         "--root",
         type=Path,
-        default=Path(__file__).resolve().parents[1],
+        default=Path(__file__).resolve().parents[3],
         help="repository root to scan",
     )
     parser.add_argument(

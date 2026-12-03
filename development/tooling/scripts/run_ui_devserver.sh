@@ -6,18 +6,18 @@
 # Run the UI development server in docker.
 #
 # Usage:
-#   bash ./scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label> [ui_catalog_path] [node_modules_volume]
+#   bash ./development/tooling/scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label> [ui_catalog_path] [node_modules_volume]
 #
 # Examples:
-#   bash ./scripts/run_ui_devserver.sh 10000 10001 devserver
-#   bash ./scripts/run_ui_devserver.sh 10000 10001 devserver packages/kumo-ui-catalog
+#   bash ./development/tooling/scripts/run_ui_devserver.sh 10000 10001 devserver
+#   bash ./development/tooling/scripts/run_ui_devserver.sh 10000 10001 devserver packages/ui/kumo-ui-catalog
 
 # This script needs to be run from the root of the Kumo repository.
 
 set -xe
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 5 ]; then
-    echo "Usage: ./scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label> [ui_catalog_path] [node_modules_volume]"
+    echo "Usage: ./development/tooling/scripts/run_ui_devserver.sh <ui_port_number> <api_port_number> <label> [ui_catalog_path] [node_modules_volume]"
     false
 fi
 
@@ -26,7 +26,7 @@ API_PORT_NUMBER=$2
 LABEL=$3
 UI_CATALOG_PATH="${4:-}"
 UI_NODE_MODULES_VOLUME="${5:-}"
-UI_CATALOG_HOST_PATH="$(cd -- "${UI_CATALOG_PATH:-packages/kumo-ui-catalog}" && pwd)"
+UI_CATALOG_HOST_PATH="$(cd -- "${UI_CATALOG_PATH:-packages/ui/kumo-ui-catalog}" && pwd)"
 UI_NODE_MODULES_MOUNT=()
 
 if [ -n "$UI_NODE_MODULES_VOLUME" ]; then
@@ -38,10 +38,10 @@ if [ -n "$UI_NODE_MODULES_VOLUME" ]; then
   UI_NODE_MODULES_MOUNT=(-v "$UI_NODE_MODULES_VOLUME:/src/node_modules")
 fi
 
-UI_LOCK_HASH="$(cat ui/package-lock.json "$UI_CATALOG_HOST_PATH/package-lock.json" | sha256sum | awk '{print $1}')"
+UI_LOCK_HASH="$(cat apps/studio/ui/package-lock.json "$UI_CATALOG_HOST_PATH/package-lock.json" | sha256sum | awk '{print $1}')"
 
 if [ "$(uname -s)" = "Darwin" ] && [ "${KUMO_UI_DEVSERVER_DOCKER:-0}" != "1" ]; then
-  pushd ui
+  pushd apps/studio/ui
   npm --prefix "$UI_CATALOG_HOST_PATH" ci --legacy-peer-deps
   npm --prefix "$UI_CATALOG_HOST_PATH" run build
   npm ci
@@ -71,8 +71,8 @@ IMAGE=node:22
 eval $(minikube docker-env -u)
 
 docker run \
-  -v "$(pwd)/ui:/src" -w /src \
-  -v "$UI_CATALOG_HOST_PATH:/packages/kumo-ui-catalog" \
+  -v "$(pwd)/apps/studio/ui:/src" -w /src \
+  -v "$UI_CATALOG_HOST_PATH:/packages/ui/kumo-ui-catalog" \
   "${UI_NODE_MODULES_MOUNT[@]}" \
   -ti --rm \
   -l $LABEL \
@@ -81,7 +81,7 @@ docker run \
   npm run install:catalog
   if [ -f node_modules/.kumo-package-lock-sha256 ] \
       && [ "$(cat node_modules/.kumo-package-lock-sha256)" = "$KUMO_UI_LOCK_HASH" ]; then
-    echo "Reusing node_modules matching ui/package-lock.json"
+    echo "Reusing node_modules matching apps/studio/ui/package-lock.json"
     exit 0
   fi
 
@@ -91,13 +91,13 @@ UI_CATALOG_ENV=""
 NPM_SCRIPT="start"
 
 if [ -n "$UI_CATALOG_PATH" ]; then
-    UI_CATALOG_ENV="-e UI_CATALOG_PATH=/packages/kumo-ui-catalog"
+    UI_CATALOG_ENV="-e UI_CATALOG_PATH=/packages/ui/kumo-ui-catalog"
     NPM_SCRIPT="start:catalog"
 fi
 
 docker run \
-  -v "$(pwd)/ui:/src" -w /src \
-  -v "$UI_CATALOG_HOST_PATH:/packages/kumo-ui-catalog" \
+  -v "$(pwd)/apps/studio/ui:/src" -w /src \
+  -v "$UI_CATALOG_HOST_PATH:/packages/ui/kumo-ui-catalog" \
   "${UI_NODE_MODULES_MOUNT[@]}" \
   -ti --rm \
   -l $LABEL \

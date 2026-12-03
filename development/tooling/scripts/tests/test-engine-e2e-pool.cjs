@@ -7,7 +7,7 @@ const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 const test = require('node:test');
 const {runInNewContext} = require('node:vm');
-const {plan, start, cleanup, capacity, report, registration} = require('../../.github/scripts/engine-e2e-pool.cjs');
+const {plan, start, cleanup, capacity, report, registration} = require('../../../../.github/scripts/engine-e2e-pool.cjs');
 const templates = Object.fromEntries(['g7e.8xlarge', 'g7e.24xlarge'].map(instance =>
   [instance, {template: 'lt-123', version: '2', subnets: ['subnet-1', 'subnet-2']}]));
 const requirement = name => ({scratch_gib: 100, instance: name.replace(/-control$/, '') === 'fraud_binary' ? 'g7e.24xlarge' : 'g7e.8xlarge'});
@@ -148,9 +148,9 @@ for (const [name, tier, event, newest, allowed] of [
   if (allowed === null) f.run.head_branch = 'other';
   const env = {...f.io.env, TIER: tier, SCALES: JSON.stringify([tier === 'nightly' ? '100M' : '25B']),
     ENGINE_E2E_TEMPLATES_JSON: JSON.stringify(templates), ENGINE_E2E_ENABLED: 'true', ENGINE_E2E_SCHEDULER_ENABLED: 'true', GITHUB_OUTPUT: 'fixture-output'};
-  const execution = runInNewContext(readFileSync(join(__dirname, '../../.github/scripts/engine-e2e-pool.cjs'), 'utf8') + '\nmain();', {
+  const execution = runInNewContext(readFileSync(join(__dirname, '../../../../.github/scripts/engine-e2e-pool.cjs'), 'utf8') + '\nmain();', {
     module: {exports: {}}, process: {env, argv: ['node', 'controller', 'start']}, Buffer,
-    __dirname: join(__dirname, '../../.github/scripts'),
+    __dirname: join(__dirname, '../../../../.github/scripts'),
     require: name => name === 'node:fs' ? {readFileSync, appendFileSync: (path, value) => outputs.push(value)} :
       name === 'node:child_process' ? {execFileSync: (file, args) => {
         if (file === 'python') return JSON.stringify(requirement(args[0].split('/').at(-1).slice(0, -3)));
@@ -325,7 +325,7 @@ test('repository runner administration uses its credential while workflow reads 
     ['repos/NVIDIA/kumo-engine/actions/runners/registration-token', 'POST', 'runner-admin'],
     ['repos/NVIDIA/kumo-engine/actions/runs/41', 'GET', 'workflow-token']
   ];
-  runInNewContext(readFileSync(join(__dirname, '../../.github/scripts/engine-e2e-pool.cjs'), 'utf8') + `
+  runInNewContext(readFileSync(join(__dirname, '../../../../.github/scripts/engine-e2e-pool.cjs'), 'utf8') + `
     for (const [path, method] of requests) io.api(path, method);`, {
     requests, module: {exports: {}}, process: {env}, require: name => name === 'node:child_process' ? {
       execFileSync: (file, args, options) => { calls.push([args[1], options.env.GH_TOKEN]); return '{}'; }
@@ -344,7 +344,7 @@ test('broker preserves authentication and S3 failure boundaries: ' + mode, async
     '/repos/NVIDIA/kumo-engine/actions/runs/41/attempts/2/jobs': {jobs: f.jobs},
     '/repos/NVIDIA/kumo-engine/actions/workflows/engine-e2e-lifecycle.yml/dispatches': null
   };
-  runInNewContext(readFileSync(join(__dirname, '../../.github/scripts/engine-e2e-capacity.cjs'), 'utf8'), {
+  runInNewContext(readFileSync(join(__dirname, '../../../../.github/scripts/engine-e2e-capacity.cjs'), 'utf8'), {
     exports: handler, Buffer, process: {env: {...f.io.env, RUNNER_SECRET: 'registration-secret'}},
     require: name => name.endsWith('engine-e2e-pool.cjs') ? {registration, capacity} :
       name === '@aws-sdk/client-secrets-manager' ? {

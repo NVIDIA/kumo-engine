@@ -43,12 +43,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root",
                         type=Path,
-                        default=Path(__file__).resolve().parents[1])
+                        default=Path(__file__).resolve().parents[3])
     parser.add_argument("--manifest-path", type=Path, required=True)
     args = parser.parse_args()
     root = args.root.resolve()
     try:
-        policy = load_policy(root / "scripts/license_header_policy.json")
+        policy = load_policy(root / "development/tooling/scripts/license_header_policy.json")
         result = subprocess.run(
             [
                 "cargo", "metadata", "--locked", "--offline", "--format-version",

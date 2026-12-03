@@ -22,7 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 # Phase 1b converted-owner coverage extracted from
-# test/rest/integ/test_e2e_public_api.py::test_invalid_job_request and
+# apps/studio/test/rest/integ/test_e2e_public_api.py::test_invalid_job_request and
 # ::test_cancelled_generate_train_table_job_request_rejected, the
 # generated-train-table frozen-pquery assertion from
 # ::test_freeze_pquery_at_job_launch, and the generated-train-table

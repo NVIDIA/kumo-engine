@@ -11,12 +11,12 @@ names = [
 ]
 
 for name in names:
-    df = pd.read_csv(f"./test/csv_data/FINANCIAL/{name}.csv", sep=';')
+    df = pd.read_csv(f"./apps/studio/test/csv_data/FINANCIAL/{name}.csv", sep=';')
     print(df)
     if name == 'TRANS':
         df['DATE'] = pd.to_datetime(df['DATE']).astype('datetime64[us]')
         df['AMOUNT'] = df['AMOUNT'].astype('float32')
-    df.to_parquet(f"./test/parquet_data/FINANCIAL/{name}.parquet")
+    df.to_parquet(f"./apps/studio/test/parquet_data/FINANCIAL/{name}.parquet")
 ```
 
 **SYNTHETIC**

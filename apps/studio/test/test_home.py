@@ -44,7 +44,7 @@ def test_default_home_dir_is_repo_local(tmp_path, monkeypatch):
     monkeypatch.delenv(ENV_KUMO_HOME, raising=False)
     monkeypatch.chdir(tmp_path)
 
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(__file__).resolve().parents[3]
     assert get_default_home_dir() == str(repo_root / ".cache" / "kumo")
 
 

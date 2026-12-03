@@ -8,7 +8,7 @@ RUN python -m pip install --no-cache-dir uv==0.12.23
 WORKDIR /src
 # Frozen exports need metadata, not application source or tests.
 COPY pyproject.toml uv.lock ./
-COPY packages/kumo-sdk/pyproject.toml packages/kumo-sdk/
+COPY packages/clients/kumo-sdk/pyproject.toml packages/clients/kumo-sdk/
 RUN uv export --frozen --no-dev --no-emit-workspace --no-hashes \
     --package kumoai-studio --extra test --output-file /tmp/requirements.txt \
     && uv pip install --system --no-deps -r /tmp/requirements.txt
@@ -16,7 +16,7 @@ ENV HOME=/tmp/public-setup AWS_EC2_METADATA_DISABLED=true PYTHONDONTWRITEBYTECOD
 
 FROM dependencies AS sdk
 COPY --chown=65534:65534 . .
-RUN uv pip install --system --no-deps ./packages/kumo-api ./packages/kumo-sdk \
+RUN uv pip install --system --no-deps ./packages/contracts/kumo-api ./packages/clients/kumo-sdk \
     && uv pip check
 USER 65534:65534
 
@@ -32,12 +32,12 @@ RUN uv export --frozen --no-dev --no-emit-workspace --no-hashes \
     && uv pip install --system --no-deps --torch-backend cpu \
     -r /tmp/requirements.txt /wheels/diskgraph-*.whl
 COPY --chown=65534:65534 . .
-RUN uv pip install --system --no-deps ./packages/kumo-api ./packages/kumo-sdk \
-    ./packages/kumo-pql ./packages/kumo-core ./packages/kumo-engine \
-    ./packages/kumo-s3 ./packages/kumo-gcs ./packages/kumo-adls ./packages/kumo-snowflake \
-    ./packages/kumo-databricks ./packages/kumo-bigquery ./packages/kumo-settings '.[full,test]' \
+RUN uv pip install --system --no-deps ./packages/contracts/kumo-api ./packages/clients/kumo-sdk \
+    ./packages/contracts/kumo-pql ./packages/runtime/kumo-core ./packages/clients/kumo-engine \
+    ./packages/integrations/kumo-s3 ./packages/integrations/kumo-gcs ./packages/integrations/kumo-adls ./packages/integrations/kumo-snowflake \
+    ./packages/integrations/kumo-databricks ./packages/integrations/kumo-bigquery ./packages/contracts/kumo-settings './apps/studio[full,test]' \
     && uv pip check
-ENV PYTHONPATH=/src DEPLOY_STAGE=test KUMO_TESTING=True \
+ENV PYTHONPATH=/src/apps/studio:/src/development/tooling:/src/development/testing DEPLOY_STAGE=test KUMO_TESTING=True \
     KUMO_HOME=/tmp/public-setup/kumo \
     MAX_DATA_BACKEND_WORKER_PROCESSES=1 AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 RUN --network=none python -I - <<'PY'

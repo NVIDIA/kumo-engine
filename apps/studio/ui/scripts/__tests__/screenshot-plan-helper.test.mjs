@@ -9,7 +9,7 @@ import { resolve } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-const repoRoot = resolve(import.meta.dirname, "../../..");
+const repoRoot = resolve(import.meta.dirname, "../../../../..");
 const helperPath = resolve(
     repoRoot,
     ".agents/skills/build-ui/scripts/ensure-screenshot-plan.py"
@@ -51,92 +51,92 @@ describe("ensure-screenshot-plan.py", () => {
     it.each([
         [
             "new_prediction",
-            "ui/src/pages/NewJob/Prediction/Prediction.tsx",
+            "apps/studio/ui/src/pages/NewJob/Prediction/Prediction.tsx",
             "new-prediction-config-layout"
         ],
         [
             "new_connector",
-            "ui/src/pages/Connectors/NewConnector/NewConnector.tsx",
+            "apps/studio/ui/src/pages/Connectors/NewConnector/NewConnector.tsx",
             "new-connector-page"
         ],
         [
             "new_table",
-            "ui/src/components/Tables/Connect/ConnectTables.tsx",
+            "apps/studio/ui/src/components/Tables/Connect/ConnectTables.tsx",
             "new-table-page"
         ],
         [
             "new_graph",
-            "ui/src/pages/Graphs/NewGraph/NewGraph.tsx",
+            "apps/studio/ui/src/pages/Graphs/NewGraph/NewGraph.tsx",
             "new-graph-page"
         ],
         [
             "new_graph_select_tables",
-            "ui/src/components/Graphs/SelectTables/GraphSelectTables.tsx",
+            "apps/studio/ui/src/components/Graphs/SelectTables/GraphSelectTables.tsx",
             "new-graph-select-tables-panel"
         ],
         [
             "entity_lists",
-            "ui/src/components/ListOverview/ListOverview.tsx",
+            "apps/studio/ui/src/components/ListOverview/ListOverview.tsx",
             "shared-list-overview-connectors-page"
         ],
         [
             "models_list",
-            "ui/src/pages/Jobs/__tests__/ModelList.test.tsx",
+            "apps/studio/ui/src/pages/Jobs/__tests__/ModelList.test.tsx",
             "models-list-page"
         ],
         [
             "jobs_lists",
-            "ui/src/pages/Jobs/JobsList.tsx",
+            "apps/studio/ui/src/pages/Jobs/JobsList.tsx",
             "shared-jobs-list-models-page"
         ],
         [
             "model_details",
-            "ui/src/components/Jobs/Training/TrainingJobOverview.tsx",
+            "apps/studio/ui/src/components/Jobs/Training/TrainingJobOverview.tsx",
             "model-detail-page"
         ],
         [
             "predictions_list",
-            "ui/src/pages/Jobs/__tests__/PredictionList.test.tsx",
+            "apps/studio/ui/src/pages/Jobs/__tests__/PredictionList.test.tsx",
             "predictions-list-page"
         ],
         [
             "training_table_details",
-            "ui/src/components/Jobs/TrainingTable/TrainingTableGeneration.tsx",
+            "apps/studio/ui/src/components/Jobs/TrainingTable/TrainingTableGeneration.tsx",
             "training-table-detail-page"
         ],
         [
             "prediction_details",
-            "ui/src/components/Jobs/Prediction/PredictionJobOverview.tsx",
+            "apps/studio/ui/src/components/Jobs/Prediction/PredictionJobOverview.tsx",
             "prediction-detail-page"
         ],
         [
             "prediction_table_details",
-            "ui/src/components/Jobs/PredictionTable/PredictionTableGeneration.tsx",
+            "apps/studio/ui/src/components/Jobs/PredictionTable/PredictionTableGeneration.tsx",
             "prediction-table-detail-page"
         ],
         [
             "prediction_outputs",
-            "ui/src/components/BatchPredictions/PredictionOutputsOverview/PredictionOutputsOverview.tsx",
+            "apps/studio/ui/src/components/BatchPredictions/PredictionOutputsOverview/PredictionOutputsOverview.tsx",
             "prediction-outputs-panel"
         ],
         [
             "project_settings",
-            "ui/src/components/Project/ProjectSettings.tsx",
+            "apps/studio/ui/src/components/Project/ProjectSettings.tsx",
             "project-settings-page"
         ],
         [
             "project_list",
-            "ui/src/components/Project/ProjectList.tsx",
+            "apps/studio/ui/src/components/Project/ProjectList.tsx",
             "project-switcher-dialog"
         ],
         [
             "new_project",
-            "ui/src/components/Project/NewProject.tsx",
+            "apps/studio/ui/src/components/Project/NewProject.tsx",
             "new-project-dialog"
         ],
         [
             "project_forms",
-            "ui/src/components/Project/NameInput/ProjectNameInput.tsx",
+            "apps/studio/ui/src/components/Project/NameInput/ProjectNameInput.tsx",
             "shared-project-form-settings-page"
         ]
     ])(
@@ -159,7 +159,7 @@ describe("ensure-screenshot-plan.py", () => {
     it("rewrites weak New Training plans to the catalog recipe", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/NewJob/Training/Settings/TrainingSetting.tsx"
+                "apps/studio/ui/src/components/NewJob/Training/Settings/TrainingSetting.tsx"
             ],
             existingPlan: {
                 scenarios: [
@@ -211,7 +211,7 @@ describe("ensure-screenshot-plan.py", () => {
     it("selects the graph table-view recipe for graph information panel changes", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/Graphs/InformationPanel/TableView.tsx"
+                "apps/studio/ui/src/components/Graphs/InformationPanel/TableView.tsx"
             ]
         });
 
@@ -242,7 +242,9 @@ describe("ensure-screenshot-plan.py", () => {
 
     it("uses route-map ownership when catalog patterns are not specific enough", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/components/Graphs/SelectTables/Widget.tsx"]
+            changedFiles: [
+                "apps/studio/ui/src/components/Graphs/SelectTables/Widget.tsx"
+            ]
         });
 
         expect(output).toContain("new_graph_select_tables");
@@ -269,7 +271,9 @@ describe("ensure-screenshot-plan.py", () => {
 
     it("captures all page variants for shared entity list changes", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/components/ListOverview/ListOverview.tsx"]
+            changedFiles: [
+                "apps/studio/ui/src/components/ListOverview/ListOverview.tsx"
+            ]
         });
 
         expect(output).toContain("entity_lists");
@@ -291,7 +295,7 @@ describe("ensure-screenshot-plan.py", () => {
 
     it("captures both models and predictions for shared jobs list changes", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/pages/Jobs/JobsList.tsx"]
+            changedFiles: ["apps/studio/ui/src/pages/Jobs/JobsList.tsx"]
         });
 
         expect(output).toContain("jobs_lists");
@@ -322,8 +326,8 @@ describe("ensure-screenshot-plan.py", () => {
     it("merges independent matched recipes for broad multi-surface changes", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/pages/Connectors/NewConnector/NewConnector.tsx",
-                "ui/src/components/Project/ProjectSettings.tsx"
+                "apps/studio/ui/src/pages/Connectors/NewConnector/NewConnector.tsx",
+                "apps/studio/ui/src/components/Project/ProjectSettings.tsx"
             ]
         });
 
@@ -356,9 +360,9 @@ describe("ensure-screenshot-plan.py", () => {
     it("preserves compatible agent-authored scenarios as primary evidence in broad multi-surface changes", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/pages/NewJob/Prediction/Prediction.tsx",
-                "ui/src/pages/NewJob/Training/Training.tsx",
-                "ui/src/components/Project/ProjectSettings.tsx"
+                "apps/studio/ui/src/pages/NewJob/Prediction/Prediction.tsx",
+                "apps/studio/ui/src/pages/NewJob/Training/Training.tsx",
+                "apps/studio/ui/src/components/Project/ProjectSettings.tsx"
             ],
             existingPlan: {
                 scenarios: [
@@ -524,8 +528,8 @@ describe("ensure-screenshot-plan.py", () => {
     it("does not preserve weak primary scenarios that miss required surface coverage", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/pages/NewJob/Prediction/Prediction.tsx",
-                "ui/src/components/Project/ProjectSettings.tsx"
+                "apps/studio/ui/src/pages/NewJob/Prediction/Prediction.tsx",
+                "apps/studio/ui/src/components/Project/ProjectSettings.tsx"
             ],
             existingPlan: {
                 scenarios: [
@@ -576,8 +580,8 @@ describe("ensure-screenshot-plan.py", () => {
     it("preserves focused catalog-equivalent plans as primary evidence", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/pages/NewJob/Prediction/Prediction.tsx",
-                "ui/src/components/Project/ProjectSettings.tsx"
+                "apps/studio/ui/src/pages/NewJob/Prediction/Prediction.tsx",
+                "apps/studio/ui/src/components/Project/ProjectSettings.tsx"
             ],
             existingPlan: {
                 scenarios: [
@@ -658,12 +662,12 @@ spec.loader.exec_module(module)
 surfaces = [
     {
         "key": "alpha",
-        "matched_files": ["ui/src/pages/Shared.tsx"],
+        "matched_files": ["apps/studio/ui/src/pages/Shared.tsx"],
         "canonical_routes": {"/shared/"},
     },
     {
         "key": "beta",
-        "matched_files": ["ui/src/pages/Shared.tsx"],
+        "matched_files": ["apps/studio/ui/src/pages/Shared.tsx"],
         "canonical_routes": {"/shared/"},
     },
 ]
@@ -678,7 +682,7 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
     it("captures both consumers for shared project form changes", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/Project/NameInput/ProjectNameInput.tsx"
+                "apps/studio/ui/src/components/Project/NameInput/ProjectNameInput.tsx"
             ]
         });
 
@@ -707,7 +711,9 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
 
     it("does not let table list changes keep table creation plans", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/pages/Tables/TablesList/TablesList.tsx"],
+            changedFiles: [
+                "apps/studio/ui/src/pages/Tables/TablesList/TablesList.tsx"
+            ],
             existingPlan: {
                 scenarios: [
                     {
@@ -738,7 +744,7 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
     it("does not let graph overview changes keep graph creation plans", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/Graphs/Overview/GraphOverview.tsx"
+                "apps/studio/ui/src/components/Graphs/Overview/GraphOverview.tsx"
             ],
             existingPlan: {
                 scenarios: [
@@ -769,7 +775,9 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
 
     it("rewrites unrelated existing plans for project settings changes", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/components/Project/ProjectSettings.tsx"],
+            changedFiles: [
+                "apps/studio/ui/src/components/Project/ProjectSettings.tsx"
+            ],
             existingPlan: {
                 scenarios: [
                     {
@@ -801,7 +809,7 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
     it("does not use list screenshots for job detail component changes", () => {
         const { output, plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/Jobs/Training/TrainingJobOverview.tsx"
+                "apps/studio/ui/src/components/Jobs/Training/TrainingJobOverview.tsx"
             ]
         });
 
@@ -826,8 +834,8 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
     it("uses table detail screenshots for table generation component changes", () => {
         const { plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/Jobs/TrainingTable/TrainingTableGenOverview.tsx",
-                "ui/src/components/Jobs/PredictionTable/PredictionTableGenOverview.tsx"
+                "apps/studio/ui/src/components/Jobs/TrainingTable/TrainingTableGenOverview.tsx",
+                "apps/studio/ui/src/components/Jobs/PredictionTable/PredictionTableGenOverview.tsx"
             ]
         });
 
@@ -849,7 +857,7 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
     it("uses the prediction output panel recipe instead of the predictions list for output changes", () => {
         const { plan, report } = runHelper({
             changedFiles: [
-                "ui/src/components/BatchPredictions/PredictionOutputsOverview/PredictionOutputsOverview.tsx"
+                "apps/studio/ui/src/components/BatchPredictions/PredictionOutputsOverview/PredictionOutputsOverview.tsx"
             ]
         });
 
@@ -871,7 +879,9 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
 
     it("applies explicit screenshot override flags to select a catalog recipe", () => {
         const { output, plan, report } = runHelper({
-            changedFiles: ["ui/src/components/Uncataloged/Widget.tsx"],
+            changedFiles: [
+                "apps/studio/ui/src/components/Uncataloged/Widget.tsx"
+            ],
             screenshotOverride: {
                 route: "/newjob/training/",
                 coverageIds: ["new_training_task_type_visible"],
@@ -905,7 +915,7 @@ assert [surface["key"] for surface in pruned] == ["alpha"], pruned
 
         writeFileSync(
             changedFilesPath,
-            "ui/src/components/Uncataloged/Widget.tsx\n"
+            "apps/studio/ui/src/components/Uncataloged/Widget.tsx\n"
         );
 
         const output = execFileSync("python3", [

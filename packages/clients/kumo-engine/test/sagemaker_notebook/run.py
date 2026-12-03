@@ -27,7 +27,7 @@ from evidence import (
 )
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[3]
+REPO = HERE.parents[4]
 SHARED = HERE.parent / 'snowflake_notebook'
 from wheel_mlops_workload import (  # noqa: E402
     check_workload_wheels,

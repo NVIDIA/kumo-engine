@@ -6,7 +6,7 @@
 set -eo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 setup_platform() {
   if [[ -n "${KUMO_SETUP_PLATFORM:-}" ]]; then
@@ -65,7 +65,7 @@ EOF
     return 1
   fi
 
-  brew bundle --file "${REPO_ROOT}/Brewfile"
+  brew bundle --file "${REPO_ROOT}/development/config/Brewfile"
 }
 
 ensure_docker_linux() {
