@@ -139,6 +139,13 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
+**When you cannot run a probe yourself, ask for its counts once.** If the user's next reply
+carries no counts (a go-ahead, a confirmation), do not ask again: their confirmation at the gate
+stands, the key stays tagged `[inferred, unverified]`, and the notebook runs the same probe as a
+read-only check cell before `graph.snapshot()`, printing the three counts and stopping with the
+table, column and counts when `N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. Then write the
+notebook.
+
 When a key repeats, test whether it is unique together with an **id-like** column that the table
 shares with the tables linking to it — a tenant, organisation, account or region id; never a
 time, amount or other measure, which can make any key look unique:
