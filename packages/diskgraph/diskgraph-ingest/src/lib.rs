@@ -11586,12 +11586,14 @@ impl IngestContext {
                             let mut reverse_count = 0u64;
                             let mut null_timestamp_drops = 0u64;
                             let forward_path = root.join(temp_edge_path(&forward_name, shard));
-                            let mut row_idx = 0u64;
+                            let mut next_row = 0u64;
                             {
                                 let edge_scratch = scratch;
                                 edge_scratch.key_buf.clear();
                                 let key_buf = &mut edge_scratch.key_buf;
                                 let result = read_temp_rows(&forward_path, |row| {
+                                    let row_idx = next_row;
+                                    next_row = next_row.saturating_add(1);
                                     pending = pending.saturating_add(1);
                                     if pending >= PROGRESS_ROW_BATCH {
                                         if let Some(cb) = &progress {
@@ -11625,7 +11627,6 @@ impl IngestContext {
                                             &context,
                                             sample_key(&src_key),
                                         );
-                                        row_idx = row_idx.saturating_add(1);
                                         return Ok(());
                                     }
                                     let src_shard =
@@ -11710,7 +11711,6 @@ impl IngestContext {
                                     )?;
                                     forward_count = forward_count.saturating_add(1);
                                     reverse_count = reverse_count.saturating_add(1);
-                                    row_idx = row_idx.saturating_add(1);
                                     Ok(())
                                 });
                                 result?;
