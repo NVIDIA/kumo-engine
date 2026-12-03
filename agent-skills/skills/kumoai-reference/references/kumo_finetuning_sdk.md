@@ -888,6 +888,8 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
       (`troubleshooting_signals.md` §2).
 - [ ] Every link's match rate and zero-padded match count probed before `graph.snapshot()`; the
       notebook stops when fewer than half its rows match (`troubleshooting_signals.md` §2).
+- [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
+      notebook stops when it repeats (`troubleshooting_signals.md` §1).
 - [ ] `graph.snapshot()` before generating any table, inside the §7 data-warning stop, with
       `DATA_LOSS_ACCEPTED = False` in the config cell.
 - [ ] **`trainer.fit(training_table, snapshot=snapshot)`** — `snapshot=` present.
