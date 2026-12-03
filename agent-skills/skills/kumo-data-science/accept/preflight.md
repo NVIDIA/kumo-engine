@@ -179,7 +179,9 @@ exclusion the user can overturn at the gate, rather than asking the user for col
 **An interval that ends before it starts.** When a row carries both ends of one interval — its
 time column and a later timestamp that closes the same interval (a delivery, resolution, end or
 expiry time), decided by semantic role — count the rows whose end precedes their start, whether
-or not the end column stays a feature. Kumo accepts such rows without a check.
+or not the end column stays a feature. Excluding the end column (as future information, say)
+does not skip the count: the rows are still in the source, and the user still decides. Kumo
+accepts such rows without a check.
 
 ```sql
 SELECT COUNT(*) AS N, SUM(CASE WHEN <END> < <START> THEN 1 ELSE 0 END) AS N_END_BEFORE_START
