@@ -772,9 +772,8 @@ def test_repeated_predict_calls_get_distinct_ingest_targets(
         assert model_dir.parent.name == task_dataset.job_id
 
 
-def test_repeated_fit_calls_reuse_ingest_with_distinct_task_targets(snapshot, tmp_path,
-                                                        staged_seed_dir,
-                                                        monkeypatch) -> None:
+def test_repeated_fit_calls_reuse_ingest_with_distinct_task_targets(
+        snapshot, tmp_path, staged_seed_dir, monkeypatch) -> None:
     r"""Fits share an immutable extension and own their task-dataset coordinates."""
     from kumo_core.model_plan import ModelPlan as CoreModelPlan
     from kumo_core.model_plan import TrainingTableGenerationPlan

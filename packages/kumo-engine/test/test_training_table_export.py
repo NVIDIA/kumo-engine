@@ -4,10 +4,10 @@
 
 import json
 import os
-from pathlib import Path
 from collections import Counter
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 

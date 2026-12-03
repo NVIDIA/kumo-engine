@@ -10,7 +10,16 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Self, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Self,
+    Tuple,
+)
 from uuid import uuid4
 
 from kumo_core.artifacts import PROVENANCE_FILE
@@ -80,8 +89,9 @@ class TrainingTable:
             OSError: Snapshot metadata cannot be read.
             RuntimeError: Native ingestion fails.
         """
-        from kumo.engine.pquery._ingestion import index_build_id
         from kumo_core.training.table import ingest_train_table
+
+        from kumo.engine.pquery._ingestion import index_build_id
 
         build = index_build_id(snapshot.index_path)
         ingested = ingest_train_table(

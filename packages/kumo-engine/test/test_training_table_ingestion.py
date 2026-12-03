@@ -10,11 +10,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
+from kumo_core.model_plan import TrainingTableGenerationPlan
+
+import kumo.engine as kumo
 from kumo.engine.pquery import _ingestion
 from kumo.engine.pquery.training_table import TrainingTable
-from kumo_core.model_plan import TrainingTableGenerationPlan
 
 PreparationInputs = tuple[kumo.GraphSnapshot, TrainingTable, Mock]
 
