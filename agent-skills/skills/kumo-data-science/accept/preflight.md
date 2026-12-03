@@ -225,6 +225,20 @@ check before training (`hosts/<host>/runtime.md`), and shown on the link line as
 measured yet` until then. When it is measured, every link's share goes to the user; a low one means
 the link, or the parent table, is wrong.
 
+**Two links from one table to the same table** — both ends of a connection, a follow, a referral,
+a transfer — are a decision for the user, not two ordinary links. Kumo accepts both, but a query
+that aggregates across that table to the shared parent fails query validation with
+`Ambiguous link between tables` (the foreign key is not unique). Report the pair in the proposal,
+under `Not found`, and ask which the user wants:
+1. **One direction** — keep one link: the graph gets a single `Edge` for the column they name, and
+   the other column is left out of the table's columns.
+2. **Both, directed** — keep both links; fine as long as no query aggregates across that table to
+   the shared parent.
+3. **Undirected** — the user writes each row twice upstream, the second copy with the two columns
+   swapped, and the graph keeps one link.
+
+Propose, never apply: the notebook does not copy, swap or drop rows.
+
 ## 7. Seeds and table mode
 
 - **Seeds** are the tables behind `prediction_entity` and `prediction_target` (for link
