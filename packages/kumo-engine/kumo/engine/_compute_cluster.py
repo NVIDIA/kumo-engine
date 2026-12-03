@@ -15,7 +15,6 @@ from typing import Any
 
 from kumo.engine._artifact_publishers import (
     ingest_table,
-    load_artifact,
     observe_publication,
     publish_rows,
     repository,
@@ -83,10 +82,10 @@ class _Replica:
     def prepare(self, handle: ArtifactHandle, local: str | None = None) -> None:
         if local is not None:
             self.originals[handle] = Path(local)
-        load_artifact(self.repo, handle, self.originals.get(handle))
+        self.repo.load(handle, self.originals.get(handle))
 
     def load(self, handle: ArtifactHandle) -> Any:
-        return load_artifact(self.repo, handle, self.originals.get(handle))
+        return self.repo.load(handle, self.originals.get(handle))
 
 
 class _Producer:
@@ -218,7 +217,7 @@ class _Producer:
         local_snapshot = _ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
-            table = load_artifact(repository(self.settings), rows)
+            table = repository(self.settings).load(rows)
         with observe_publication(self._notify):
             artifact = ingest_table(table, local_snapshot, self.settings, tt_id)
         return self._finish(artifact, targets)

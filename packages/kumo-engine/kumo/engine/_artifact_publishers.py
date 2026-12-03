@@ -4,31 +4,24 @@
 """Existing snapshot exports and cluster-only ingested training-table replicas."""
 
 import json
-import os
-import shutil
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from filelock import FileLock
 from kumo.engine._artifact_repository import (
     ArtifactEvent,
     ArtifactHandle,
     ArtifactRepository,
     EventAction,
     Observer,
-    _digest,
-    _relative,
 )
-from kumo.engine._manifest import TrainingTableManifest
 from kumo.engine._mlops import MLOps
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
-from kumo_core.io.json import from_json_dict, to_json_dict
-from kumo_core.model_plan import TrainingTableGenerationPlan
-from kumo_core.training.export import INGEST_SPEC, read_spec
+from kumo_core.io.json import to_json_dict
+from kumo_core.training.export import read_spec
 
 _OBSERVER: ContextVar[Observer | None] = ContextVar("artifact_observer", default=None)
 
@@ -92,7 +85,7 @@ def cached_table(
     handle = repo.lookup("training_table", key)
     if handle is None:
         return None
-    table = load_artifact(repo, handle)
+    table = repo.load(handle)
     assert isinstance(table, TrainingTable)
     return table
 
@@ -167,7 +160,7 @@ def ingest_table(
             raise ValueError(
                 "Fit ingestion identity belongs to different rows or snapshot."
             )
-        loaded = load_artifact(repo, previous)
+        loaded = repo.load(previous)
         assert isinstance(loaded, TrainingTable)
         return loaded
     ingested = ingest_train_table(
@@ -207,165 +200,3 @@ def _build_id(index: Path) -> str:
     if not isinstance(build, str) or not build:
         raise ValueError("An ingested table needs the exact snapshot build identity.")
     return build
-
-
-def _install_extension(
-    repo: ArtifactRepository,
-    handle: ArtifactHandle,
-    snapshot: GraphSnapshot,
-    local: Path | None = None,
-) -> Path:
-    """Install verified native files with node-local paths without copying payloads."""
-    manifest = repo.manifest(handle)
-    target = (
-        snapshot.index_path
-        / "train_tables"
-        / f"replica-{handle.key}-{handle.generation}"
-    )
-    if local == target:
-        # Installed manifests have local bindings, unlike the published bytes.
-        local = None
-    native_manifest = target / "diskgraph_manifest.json"
-    if (
-        local is None
-        and native_manifest.is_file()
-        and _digest(native_manifest)
-        == manifest["files"][native_manifest.name]["sha256"]
-    ):
-        local = target
-    source = repo.materialize(handle) if local is None else local
-    if local is not None:
-        repo._verify(local, manifest)
-    native = json.loads((source / "diskgraph_manifest.json").read_text())
-    native["tt_id"] = target.name
-    native["graph_index_path"] = str(snapshot.index_path)
-    native["tt_extension_path"] = str(target)
-    native["diskgraph_manifest_path"] = str(target / "diskgraph_manifest.json")
-    task = native["task_dataset"]
-    task["graph_index_path"] = str(snapshot.index_path)
-    task["tt_extension_path"] = str(target)
-    for stage in task["stages"].values():
-        stage["index_path"] = str(target)
-    spec = manifest["metadata"]["ingest_spec"]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(f"{target}.lock"):
-        if target.is_dir():
-            repo._verify(
-                target,
-                {
-                    "files": {
-                        name: entry
-                        for name, entry in manifest["files"].items()
-                        if name != "diskgraph_manifest.json"
-                    }
-                },
-            )
-            if json.loads((target / "diskgraph_manifest.json").read_text()) != native:
-                raise ValueError("Conflicting ingested training-table binding.")
-            if json.loads((target / INGEST_SPEC).read_text()) != spec:
-                raise ValueError("Conflicting restored training-table export metadata.")
-            return target
-        staging = target.with_name(f".{target.name}-{handle.generation}.loading")
-        if staging.exists():
-            shutil.rmtree(staging)
-        shutil.copytree(source, staging, copy_function=os.link)
-        # Break the hard link before rewriting the node-local path bindings.
-        (staging / "diskgraph_manifest.json").unlink()
-        (staging / "diskgraph_manifest.json").write_text(json.dumps(native))
-        (staging / INGEST_SPEC).unlink(missing_ok=True)
-        (staging / INGEST_SPEC).write_text(json.dumps(spec))
-        os.replace(staging, target)
-    return target
-
-
-def load_artifact(
-    repo: ArtifactRepository, handle: ArtifactHandle, local: Path | None = None
-) -> GraphSnapshot | TrainingTable:
-    """Restore an existing snapshot export or a graph-bound ingested extension.
-
-    Args:
-        repo: Authenticated storage repository.
-        handle: Credential-free pinned generation reference.
-        local: Producer snapshot directory, avoiding its download.
-
-    Returns:
-        A node-local GraphSnapshot or an already ingested TrainingTable.
-
-    Raises:
-        ValueError: Files, generation, or snapshot binding do not match.
-        OSError: A required file cannot be restored.
-    """
-    manifest = repo.manifest(handle)
-    if handle.kind == "snapshot":
-        from kumo.engine import _snapshot_io as snapshots
-        from kumo.engine.graph import _store
-
-        if local is None:
-            _, root = snapshots._location(repo.connector, handle.path)
-            build = snapshots.exported_build_id(
-                repo.connector, handle.path, f"{root}/{handle.generation}"
-            )
-            existing = _store().existing_build(build) if build is not None else None
-            if existing is not None:
-                local = Path(existing.index_path)
-        if local is not None:
-            if not snapshots.holds_export(local, manifest):
-                raise ValueError("Local snapshot does not match the pinned export.")
-            directory = local
-        else:
-            directory = repo.materialize(handle)
-        snapshot = GraphSnapshot(
-            manifest["snapshot_id"],
-            directory,
-            manifest["graph_config"],
-            _version=manifest["data_version"],
-            _artifact_handle=handle,
-        )
-        provenance = snapshot.manifest
-        return replace(
-            snapshot,
-            record_sources=None if provenance is None else provenance.record_sources,
-        )
-    metadata = manifest["metadata"]
-    if handle.kind == "training_table":
-        directory = repo.materialize(handle) if local is None else local
-        if local is not None:
-            repo._verify(local, manifest)
-        return TrainingTable(
-            query=metadata["query"],
-            staging_dir=directory,
-            train_table_path=directory / _relative(metadata["train_table_path"]),
-            manifest_path=directory / _relative(metadata["manifest_path"]),
-            required_stages=tuple(metadata["required_stages"]),
-            generation_plan=from_json_dict(
-                metadata["generation_plan"], TrainingTableGenerationPlan
-            ),
-            id=metadata["id"],
-            _artifact_handle=handle,
-        )
-    snapshot = load_artifact(repo, ArtifactHandle(**metadata["snapshot"]))
-    assert isinstance(snapshot, GraphSnapshot)
-    if _build_id(snapshot.index_path) != metadata["index_build_id"]:
-        raise ValueError(
-            "Ingested training table belongs to a different snapshot build."
-        )
-    directory = _install_extension(repo, handle, snapshot, local)
-    table = TrainingTable(
-        query=metadata["query"],
-        staging_dir=directory,
-        train_table_path=directory / "tt.parquet",
-        manifest_path=directory / "manifest.json",
-        required_stages=tuple(metadata["required_stages"]),
-        generation_plan=from_json_dict(
-            metadata["generation_plan"], TrainingTableGenerationPlan
-        ),
-        id=metadata["id"],
-        _artifact_handle=handle,
-        _ingested_path=directory,
-        _stored_manifest=(
-            None
-            if metadata.get("provenance") is None
-            else TrainingTableManifest.from_dict(metadata["provenance"])
-        ),
-    )
-    return table

@@ -910,7 +910,7 @@ class Graph:
                          record_sources: bool) -> Optional[GraphSnapshot]:
         from kumoapi.source_table import CustomSQLSourceTable
 
-        from kumo.engine._artifact_publishers import load_artifact, repository
+        from kumo.engine._artifact_publishers import repository
 
         versions = {}
         reusable = True
@@ -937,7 +937,7 @@ class Graph:
         version = fingerprint(*parts)
         repo = repository(settings)
         handle = repo.lookup('snapshot', _snapshot_id(self.id, version))
-        return None if handle is None else load_artifact(repo, handle)
+        return None if handle is None else repo.load(handle)
 
     def _snapshot_no_lock(
             self, graph_key: str, persist_dir: Path,

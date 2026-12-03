@@ -12,7 +12,6 @@ import kumo.engine as kumo
 import pytest
 from kumo.engine._artifact_publishers import (
     ingest_table,
-    load_artifact,
     observe_publication,
     publish_rows,
     repository,
@@ -84,7 +83,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         )
         cached = query.generate_training_table(snapshot, mlops=settings)
         assert cached.artifact_handle == rows_handle
-        cached = load_artifact(repo, handle)
+        cached = repo.load(handle)
         from kumo.engine._compute_cluster import _Replica
 
         producer_replica = object.__new__(_Replica)
@@ -116,8 +115,8 @@ def test_restore_ingested_table_without_generation_or_ingest(
         Mock(side_effect=AssertionError("worker generated rows")),
     )
     with scoped_scratch_dir(replica_root):
-        restored = load_artifact(repo, handle)
-        local_snapshot = load_artifact(repo, snapshot.artifact_handle)
+        restored = repo.load(handle)
+        local_snapshot = repo.load(snapshot.artifact_handle)
         assert local_snapshot.index_path != producer_index
         assert restored.staging_dir.parent == local_snapshot.index_path / "train_tables"
         native = json.loads(
@@ -156,7 +155,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
             )
             is not None
         )
-        assert load_artifact(repo, handle).staging_dir == restored.staging_dir
+        assert repo.load(handle).staging_dir == restored.staging_dir
 
 
 def test_snapshot_handle_rejects_a_replaced_generation(
@@ -172,7 +171,7 @@ def test_snapshot_handle_rejects_a_replaced_generation(
         manifest["generation"] = "f" * 32
         marker.write_text(json.dumps(manifest))
         with pytest.raises(ValueError, match="pinned snapshot generation"):
-            load_artifact(repository(settings), handle)
+            repository(settings).load(handle)
 
 
 @pytest.mark.parametrize("damage", [False, True])
@@ -203,7 +202,7 @@ def test_snapshot_replica_reconciles_existing_export_files(
         snapshot = graph.snapshot(mlops=settings)
     assert streamed
     with scoped_scratch_dir(replica_root):
-        restored = load_artifact(repo, snapshot.artifact_handle)
+        restored = repo.load(snapshot.artifact_handle)
         assert isinstance(restored, kumo.GraphSnapshot)
         assert restored.id == snapshot.id
         assert restored.record_sources is True
