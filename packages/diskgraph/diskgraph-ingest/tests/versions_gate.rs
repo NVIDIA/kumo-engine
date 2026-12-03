@@ -272,7 +272,7 @@ fn user_nodes(index: &Path) -> Result<HashMap<i64, (u64, usize, u64)>> {
             let row = view.node_data()?.expect("users store rows");
             match decoder.decode_column_value(row, 0, &mut scratch)? {
                 ValueRef::Int64(id) => nodes.insert(id, (node, shard, node - min)),
-                other => panic!("unexpected id {other:?}"),
+                _ => panic!("the users id column is not Int64"),
             };
         }
     }
