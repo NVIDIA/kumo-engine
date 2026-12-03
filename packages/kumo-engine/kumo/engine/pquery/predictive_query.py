@@ -254,9 +254,9 @@ class PredictiveQuery:
         """
         from kumo.engine._compute_cluster import compute_cluster
 
-        cluster = compute_cluster(mlops)
+        cluster = compute_cluster()
         if cluster is not None:
-            return cluster.table(self, snapshot, plan)
+            return cluster.table(self, snapshot, plan, mlops)
         self._require_matching_snapshot(snapshot)
         for name in ('train_table_path_override', 'task_path_override'):
             if plan is not None and getattr(plan, name) is not None:

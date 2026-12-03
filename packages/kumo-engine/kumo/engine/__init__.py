@@ -32,7 +32,7 @@ from kumo.engine._artifact_repository import ArtifactHandle
 from kumo.engine._compute_cluster import (
     ComputeClusterConfig,
     ComputeClusterHandle,
-    get_compute_cluster_handle,
+    compute_cluster,
     shutdown_compute_cluster,
 )
 from kumo.engine._manifest import (
@@ -95,7 +95,7 @@ __all__ = [
     "ArtifactHandle",
     "ComputeClusterConfig",
     "ComputeClusterHandle",
-    "get_compute_cluster_handle",
+    "compute_cluster",
     "shutdown_compute_cluster",
     "install_skills",
     "EvaluationResult",

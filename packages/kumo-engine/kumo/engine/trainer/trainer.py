@@ -1383,9 +1383,9 @@ class Trainer:
                 bundle_task_type(warm_start_artifacts),
             )
         _validate_model_plan(model_plan, workflow, train_table)
-        from kumo.engine._compute_cluster import ingestion_cluster
+        from kumo.engine._compute_cluster import compute_cluster
 
-        cluster = ingestion_cluster()
+        cluster = compute_cluster()
         sampling_table = train_table
         if cluster is not None and train_table._ingested_path is None:
             sampling_table = cluster.ingest(train_table, snapshot, f'tt-{run_id}')

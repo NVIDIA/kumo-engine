@@ -354,7 +354,14 @@ class ComputeCluster:
             with self._lock:
                 del self._inflight[key]
 
-    def snapshot(self, graph: Any, precision: str, record_sources: bool) -> Any:
+    def snapshot(
+        self,
+        graph: Any,
+        precision: str,
+        record_sources: bool,
+        mlops: MLOps | None = None,
+    ) -> Any:
+        _validate_generation_mlops(mlops)
         self._recover()
         return self._coalesce(
             ("snapshot", graph.id, precision, record_sources),
@@ -365,7 +372,10 @@ class ComputeCluster:
             ),
         )
 
-    def table(self, query: Any, snapshot: Any, plan: Any) -> Any:
+    def table(
+        self, query: Any, snapshot: Any, plan: Any, mlops: MLOps | None = None
+    ) -> Any:
+        _validate_generation_mlops(mlops)
         self._recover()
         handle = snapshot._artifact_handle
         if not isinstance(handle, ArtifactHandle):
@@ -430,33 +440,20 @@ def configure_cluster(config: ComputeClusterConfig) -> None:
         _CURRENT = ComputeCluster(config)
 
 
-def compute_cluster(mlops: Any = None) -> ComputeCluster | None:
-    """Select cluster routing and reject overlapping MLOps scopes."""
-    if _CURRENT is not None and resolve(mlops) is not None:
+def _validate_generation_mlops(mlops: MLOps | None) -> None:
+    if resolve(mlops) is not None:
         raise ValueError(
             "Cluster preparation cannot use mlops= or a kumo.mlops context."
         )
-    return _CURRENT
 
 
-def ingestion_cluster() -> ComputeCluster | None:
-    """Select fit routing independently of model tracking and MLOps scopes.
+def compute_cluster() -> ComputeCluster | None:
+    """Return the configured compute cluster for the current process.
 
     Returns:
-        The configured cluster, or None for local fit-time ingestion.
+        The cluster, or None when cluster execution is not configured.
     """
     return _CURRENT
-
-
-def get_compute_cluster_handle() -> ComputeClusterHandle:
-    """Return the serializable runtime loader.
-
-    Raises:
-        RuntimeError: No compute cluster is configured.
-    """
-    if _CURRENT is None:
-        raise RuntimeError("No compute cluster configured.")
-    return _CURRENT.handle
 
 
 def shutdown_compute_cluster() -> None:

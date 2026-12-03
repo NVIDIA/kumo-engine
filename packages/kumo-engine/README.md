@@ -145,7 +145,8 @@ resolved on each worker. Trackers and registries stay outside preparation.
 Use `mlops=` and `kumo.mlops` for model training as usual; cluster-routed
 preparation rejects both.
 
-For subsequent Ray tasks, pass `kumo.get_compute_cluster_handle()` and
+After configuration, `cluster = kumo.compute_cluster()` returns the active
+cluster. For subsequent Ray tasks, pass `cluster.handle` and
 `snapshot.artifact_handle` or `table.artifact_handle`. Inside a task,
 `runtime.load(handle)` returns the artifact on that node, including nodes
 that joined after publication. Call `kumo.shutdown_compute_cluster()` to stop

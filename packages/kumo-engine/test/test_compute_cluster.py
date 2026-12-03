@@ -35,24 +35,33 @@ def test_singleton_equal_configuration_and_shutdown(
     cluster_module.configure_cluster(config)
     cluster_module.configure_cluster(config)
     assert constructor.call_count == 1
+    assert kumo.compute_cluster() is runtime
     other = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path / "other")))
     with pytest.raises(ValueError, match="differently"):
         cluster_module.configure_cluster(other)
     kumo.shutdown_compute_cluster()
     runtime.shutdown.assert_called_once()
-    assert cluster_module._CURRENT is None
+    assert kumo.compute_cluster() is None
 
 
+@pytest.mark.parametrize("operation", ["snapshot", "table"])
 def test_mlops_context_is_rejected_only_for_cluster_preparation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
 ) -> None:
-    """Both explicit and ambient MLOps conflict with configured preparation."""
-    monkeypatch.setattr(cluster_module, "_CURRENT", Mock())
+    """Generation owns MLOps checks; cluster lookup remains valid during fits."""
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    monkeypatch.setattr(cluster_module, "_CURRENT", runtime)
     settings = kumo.MLOps(str(tmp_path))
+    method = getattr(runtime, operation)
+    arguments = (
+        (Mock(), "seconds", True) if operation == "snapshot" else (Mock(), Mock(), None)
+    )
     with pytest.raises(ValueError, match="cannot use"):
-        cluster_module.compute_cluster(settings)
-    with kumo.mlops(settings), pytest.raises(ValueError, match="cannot use"):
-        cluster_module.compute_cluster()
+        method(*arguments, mlops=settings)
+    with kumo.mlops(settings):
+        assert kumo.compute_cluster() is runtime
+        with pytest.raises(ValueError, match="cannot use"):
+            method(*arguments)
 
 
 def test_matching_concurrent_calls_share_one_generation() -> None:
@@ -198,7 +207,9 @@ def test_multinode_native_preparation(
         assert repeated.artifact_handle == table.artifact_handle
         assert repeated.required_stages == table.required_stages
         assert repeated.generation_plan == table.generation_plan
-        runtime = kumo.get_compute_cluster_handle()
+        cluster = kumo.compute_cluster()
+        assert cluster is not None
+        runtime = cluster.handle
         captured = {}
 
         def capture_fit_ingestion(self, workflow, sampling_table, run_dir, plan):
@@ -211,12 +222,15 @@ def test_multinode_native_preparation(
             fit_patch.setattr(
                 kumo.Trainer, "_materialize_training", capture_fit_ingestion
             )
-            with pytest.raises(RuntimeError, match="fit-remote-ingestion-verified"):
+            with (
+                kumo.mlops(kumo.MLOps(str(tmp_path / "models"), store=())),
+                pytest.raises(RuntimeError, match="fit-remote-ingestion-verified"),
+            ):
                 kumo.Trainer(model_plan=ModelPlan(), accelerator="cpu").fit(
                     table, snapshot=snapshot
                 )
         assert captured["table"].id == table.id
-        ingested = cluster_module._CURRENT.ingest(table, snapshot, "tt-smoke-fit")
+        ingested = cluster.ingest(table, snapshot, "tt-smoke-fit")
         assert ingested.artifact_handle.kind == "ingested_training_table"
         assert ingested._ingested_path.is_dir()
         before = {node["NodeID"] for node in ray.nodes() if node["Alive"]}
@@ -258,7 +272,7 @@ def test_multinode_native_preparation(
             query.generate_training_table(snapshot).artifact_handle
             == table.artifact_handle
         )
-        recovered = cluster_module._CURRENT.ingest(table, snapshot, "tt-recovered-fit")
+        recovered = cluster.ingest(table, snapshot, "tt-recovered-fit")
         assert recovered._ingested_path.is_dir()
 
     finally:

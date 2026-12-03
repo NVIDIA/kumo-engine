@@ -840,13 +840,13 @@ class Graph:
         """
         from kumo.engine._compute_cluster import compute_cluster
 
-        cluster = compute_cluster(mlops)
+        cluster = compute_cluster()
         if cluster is not None:
             if callbacks:
                 raise ValueError(
                     'Cluster snapshot progress uses storage notifications; '
                     'callbacks are not supported.')
-            return cluster.snapshot(self, timestamp_precision, record_sources)
+            return cluster.snapshot(self, timestamp_precision, record_sources, mlops)
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(timestamp_precision, record_sources,
                                           mlops, callbacks)
