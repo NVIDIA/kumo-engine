@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+
+use anyhow::{Context, Result};
+use diskgraph_core::metadata::DatasetMetadata;
+
+use super::reasons;
+use crate::graph_config::{GraphConfig, TableSpec};
+
+pub(super) type ColumnRoles = HashMap<String, (&'static str, &'static str)>;
+
+pub(super) fn column_roles(
+    config: &GraphConfig,
+    metadata: &DatasetMetadata,
+    table: &TableSpec,
+) -> Result<ColumnRoles> {
+    let sort_keys = sort_key_columns(config, metadata, table)?;
+    let fkeys = table.fkeys.iter().map(|f| &f.src_column);
+    let mut roles = HashMap::new();
+    let mut add = |columns: Vec<&String>, role: (&'static str, &'static str)| {
+        for column in columns {
+            roles.entry(column.clone()).or_insert(role);
+        }
+    };
+    add(
+        table.primary_key.iter().collect(),
+        (reasons::PRIMARY_KEY, "the primary key"),
+    );
+    add(fkeys.collect(), (reasons::FOREIGN_KEY, "a foreign key"));
+    add(
+        table.create_time.iter().collect(),
+        (reasons::CREATE_TIME, "the create time"),
+    );
+    add(
+        table.end_time.iter().collect(),
+        (reasons::END_TIME, "the end time"),
+    );
+    add(
+        sort_keys.iter().collect(),
+        (reasons::EDGE_SORT_KEY, "an edge sort key"),
+    );
+    Ok(roles)
+}
+
+fn sort_key_columns(
+    config: &GraphConfig,
+    metadata: &DatasetMetadata,
+    table: &TableSpec,
+) -> Result<Vec<String>> {
+    let mut columns = Vec::new();
+    let mut exprs = Vec::new();
+    for spec in &config.tables {
+        let fkey_directions = spec.fkeys.iter().flat_map(|f| [&f.forward, &f.reverse]);
+        let edge_directions = spec
+            .edge_table
+            .iter()
+            .flat_map(|e| [&e.forward, &e.reverse]);
+        for direction in fkey_directions.chain(edge_directions).flatten() {
+            let times = direction.time.iter().filter(|t| t.table == table.name);
+            columns.extend(times.map(|t| t.column.clone()));
+            let weights = direction.weight.iter().filter(|w| w.table == table.name);
+            exprs.extend(weights.map(|w| w.expr.clone()));
+        }
+    }
+    for sort_key in metadata
+        .edge_relations
+        .iter()
+        .filter_map(|r| r.dest_sort_key.as_ref())
+    {
+        let times = sort_key.timestamp.iter().filter(|t| t.table == table.name);
+        columns.extend(times.map(|t| t.column.clone()));
+        let weights = sort_key.weight.iter().filter(|w| w.table == table.name);
+        exprs.extend(weights.map(|w| w.expr.clone()));
+    }
+    for expr in exprs {
+        let runtime = crate::compile_weight_expr(&expr, table)
+            .with_context(|| format!("weight expression {expr:?} of table {}", table.name))?;
+        columns.extend(
+            runtime
+                .vars
+                .iter()
+                .map(|var| table.columns[var.idx].name.clone()),
+        );
+    }
+    Ok(columns)
+}

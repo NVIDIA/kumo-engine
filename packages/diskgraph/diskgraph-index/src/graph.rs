@@ -12,6 +12,7 @@ use crate::layout::{
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
 use crate::streaming::EdgeShardInput;
+use crate::versions::{IndexVersions, ShardVersions, TableVersions};
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::{
     DatasetMetadata, EdgeRelationMetadata, NodeDataCompression, NodeShardMetadata,
@@ -1068,6 +1069,7 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
+        let index_versions = IndexVersions::load(root, &metadata)?;
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
                 if !only.contains(&node_type.name) {
@@ -1134,6 +1136,9 @@ impl GraphIndexReader {
                 node_data_decoder,
                 node_type.primary_key_map.clone(),
                 pk_map,
+                index_versions
+                    .as_ref()
+                    .and_then(|versions| versions.table(&node_type.name)),
             )?;
             tables.insert(node_type.name.clone(), Arc::new(table));
         }
@@ -1480,6 +1485,7 @@ pub struct TableReader {
     pk_map: Option<PkHashTable>,
     create_time_col: Option<String>,
     end_time_col: Option<String>,
+    versions: Option<Arc<TableVersions>>,
 }
 
 impl TableReader {
@@ -1493,6 +1499,7 @@ impl TableReader {
         node_data_decoder: Option<diskgraph_rowpack::RowPackDecoder>,
         primary_key_map: Option<PrimaryKeyMap>,
         pk_map: Option<PkHashTable>,
+        versions: Option<Arc<TableVersions>>,
     ) -> Result<Self> {
         let mut shard_offsets = Vec::with_capacity(node_type.shards.len());
         let mut offset = 0u64;
@@ -1516,6 +1523,7 @@ impl TableReader {
             pk_map,
             create_time_col: node_type.create_time_col.clone(),
             end_time_col: node_type.end_time_col.clone(),
+            versions,
         })
     }
 
@@ -1581,6 +1589,49 @@ impl TableReader {
         self.shard_ranges
             .get(index)
             .map(|r| (r.min_id, r.max_id))
+    }
+
+    pub fn has_versions(&self) -> bool {
+        self.versions.is_some()
+    }
+
+    pub fn changed_columns(&self) -> &[String] {
+        match &self.versions {
+            Some(versions) => versions.changed_columns(),
+            None => &[],
+        }
+    }
+
+    pub fn shard_versions(&self, index: usize) -> Option<Arc<ShardVersions>> {
+        self.versions.as_ref()?.shard(index).cloned()
+    }
+
+    fn node_versions(&self, node_id: u64) -> Result<Option<(&ShardVersions, u64)>> {
+        let (shard_idx, local_idx) = self
+            .shard_for_node(node_id)
+            .ok_or_else(|| anyhow!("node id {node_id} not in shard ranges"))?;
+        let shard = self
+            .versions
+            .as_ref()
+            .and_then(|versions| versions.shard(shard_idx));
+        Ok(shard.map(|shard| (shard.as_ref(), local_idx)))
+    }
+
+    pub fn version_at(&self, node_id: u64, tau: i64) -> Result<u32> {
+        match self.node_versions(node_id)? {
+            Some((shard, local_idx)) => shard.version_at(local_idx, tau),
+            None => Ok(0),
+        }
+    }
+
+    pub fn node_data_at(&self, node_id: u64, tau: i64) -> Result<Option<&[u8]>> {
+        if let Some((shard, local_idx)) = self.node_versions(node_id)? {
+            let version = shard.version_at(local_idx, tau)?;
+            if version > 0 {
+                return shard.row(local_idx, version).map(Some);
+            }
+        }
+        Ok(self.edges_for_node(node_id)?.node_data()?)
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {
