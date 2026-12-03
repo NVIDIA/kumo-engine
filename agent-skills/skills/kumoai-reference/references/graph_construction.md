@@ -204,6 +204,17 @@ correction is declared with `with_column`.
   target aggregates is declared `numerical` whenever its name matches — the request already says
   it is a quantity — including a float column, which the rule exempts today but would not after
   a change of physical type; say so at the gate.
+- **A code stored as a number is typed `numerical`.** An integer column is typed `numerical`
+  when its name contains `num` or `number` as a prefix, a suffix or an underscore-separated word
+  (`store_number`), or when it has more than 4,000 distinct sampled values or more than 5% of the
+  sampled rows are distinct. A postal code, a store or branch number, a SKU or an area code then
+  reads as a magnitude — neighbouring codes look "close", and a larger code looks "more" — and a
+  code held as a number has already lost any leading zeros, which no type declaration restores.
+  Kumo reports nothing. For every selected integer column whose name or role reads as a code,
+  report `Kumo: numerical (integer, many distinct values)` — or `(named *_number)` — and ask the
+  user: keep it `numerical`, declare it `categorical` (up to 4,000 distinct values; above that,
+  `ID`), or store it upstream as text with its zeros. Do not change the type without that answer.
+  (An integer named `*_code` is typed `ID` by name instead.)
 
 Source: shipped package (`kumo_core.stype_inference`, `kumo.engine.table`)
 
