@@ -139,12 +139,12 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
-**When you cannot run a probe yourself, ask for its counts once.** If the user's next reply
-carries no counts (a go-ahead, a confirmation), do not ask again: their confirmation at the gate
-stands, the key stays tagged `[inferred, unverified]`, and the notebook runs the same probe as a
-read-only check cell before `graph.snapshot()`, printing the three counts and stopping with the
-table, column and counts when `N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. Then write the
-notebook.
+**When you cannot run a probe yourself, the notebook runs it; never ask the user to.** Do not
+send the user a probe query or ask for its counts, and do not hold the proposal for them. Tag the
+key `[inferred, unverified]`, say in the proposal that the notebook probes it, and go on through
+the gates. The notebook runs the same probe as a read-only check cell before `graph.snapshot()`,
+printing the three counts and stopping with the table, column and counts when
+`N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. A count the user volunteers replaces the check.
 
 ## 4. Time column per table
 
