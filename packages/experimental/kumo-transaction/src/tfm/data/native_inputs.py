@@ -44,6 +44,7 @@ from tfm.training.distributed import distributed_info, launcher_topology
 Mode = Literal["history", "sequence", "graph", "hybrid", "flat"]
 _MAX_NATIVE_THREADS = 8
 _HISTORY_GROUP_SIZE = 8
+_SEQUENCE_TRAIN_GROUP_SIZE = 32
 
 
 class NativeInputs(AbstractContextManager["NativeInputs"]):
@@ -648,6 +649,11 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                     and isinstance(history.layout.fields, self.api.Padded)
                     and not spec.targets
                 )
+        group_size = (
+            _SEQUENCE_TRAIN_GROUP_SIZE
+            if mode == "sequence" and split == "train"
+            else _HISTORY_GROUP_SIZE
+        )
         return self.resources.enter_context(
             NativeBatches(
                 task,
@@ -656,7 +662,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                 batch_size=batch_size or self.batch_size,
                 seed=seed,
                 shuffle=shuffle,
-                retrieval_group_size=_HISTORY_GROUP_SIZE if optimize_history else 1,
+                retrieval_group_size=group_size if optimize_history else 1,
                 direct_adapter=optimize_history,
                 post_adapt=post_adapt,
             )

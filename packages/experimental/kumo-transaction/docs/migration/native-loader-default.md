@@ -86,8 +86,9 @@ the model. It closes on completion, early stopping or error, before index
 resources are released.
 
 The built-in single-rank loader retrieves compatible padded histories for up
-to eight logical minibatches together, then delivers each minibatch in its
-original order. The Transaction adapter builds its event layout directly from
+to 32 logical minibatches on the sequence training split and up to eight
+elsewhere. It delivers each minibatch in its original order.
+The Transaction adapter builds its event layout directly from
 fitted encodings. Hybrid batches also read ahead while the adapter runs.
 Graph-only, multi-rank and unsupported history layouts use ordinary
 per-minibatch delivery.

@@ -147,9 +147,10 @@ def test_source_native_cli_bypasses_object_histories_and_python_tokenizers(
         if "history" not in inputs:
             assert "retrieval_group_size" not in kwargs and "model_adapter" not in kwargs
             continue
-        assert kwargs["retrieval_group_size"] == 8
         adapter = kwargs["model_adapter"]
         assert type(adapter) is NativeTensorAdapter
+        expected_group_size = 32 if adapter.mode == "sequence" and kwargs["split"] == "train" else 8
+        assert kwargs["retrieval_group_size"] == expected_group_size
         assert worker.startswith(
             "tfm-native-read" if adapter.mode == "hybrid" else "tfm-native-batch"
         )
