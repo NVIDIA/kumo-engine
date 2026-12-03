@@ -1,4 +1,4 @@
-pip==25.3
+pip==26.2
 ipykernel>=6,<7
 pypdf==6.21.4
 anywidget>=0.9,<1
