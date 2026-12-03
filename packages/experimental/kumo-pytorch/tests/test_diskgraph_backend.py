@@ -1506,7 +1506,9 @@ def test_weighted_graph_sample_draws_by_weight_before_the_anchor(tmp_path: Path,
         schema = api.DataSchema(
             tables=(
                 api.TableSpec(
-                    "users", "user_id", {"user_id": api.DType("int64")},
+                    "users",
+                    "user_id",
+                    {"user_id": api.DType("int64")},
                     time_column=api.NON_TEMPORAL,
                 ),
                 api.TableSpec(
@@ -1524,7 +1526,11 @@ def test_weighted_graph_sample_draws_by_weight_before_the_anchor(tmp_path: Path,
             ),
             relations=(
                 api.RelationSpec(
-                    "user_events", "users", "user_id", "events", "user_id",
+                    "user_events",
+                    "users",
+                    "user_id",
+                    "events",
+                    "user_id",
                     weight=relation_weight,
                 ),
             ),
