@@ -5,6 +5,7 @@
 mod audit;
 mod fold;
 mod gate;
+mod precheck;
 mod roles;
 mod spec;
 
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::errors::VersionsGateError;
 pub use fold::build_versions;
 pub use gate::{read_and_gate, CellChange, GatedHistory};
+pub use precheck::precheck_history;
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
 
 pub mod reasons {

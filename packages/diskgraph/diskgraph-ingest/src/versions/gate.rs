@@ -112,11 +112,10 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     Ok(GatedHistory { report, changes })
 }
 
-fn check_table<'a>(
+pub(super) fn check_config<'a>(
     name: &str,
     history: &'a TableHistory,
     config: &'a GraphConfig,
-    ingest: &IngestReport,
 ) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
     let TableHistory::AuditLog(audit) = history else {
         return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
@@ -143,6 +142,16 @@ fn check_table<'a>(
         let detail = format!("primary key {} is {:?}", pk.name, pk.ingested_dtype);
         return Err((reasons::FLOAT_PK, detail));
     }
+    Ok((table, pk_idx, audit))
+}
+
+fn check_table<'a>(
+    name: &str,
+    history: &'a TableHistory,
+    config: &'a GraphConfig,
+    ingest: &IngestReport,
+) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
+    let checked = check_config(name, history, config)?;
     let stats = &ingest.stats;
     if let Some(rows) = stats
         .oversized_rows_counts
@@ -162,7 +171,7 @@ fn check_table<'a>(
         let detail = format!("ingest_stats.json counts {duplicates} duplicate primary keys");
         return Err((reasons::DUPLICATE_PKS, detail));
     }
-    Ok((table, pk_idx, audit))
+    Ok(checked)
 }
 
 fn stored_table(
@@ -198,7 +207,7 @@ fn stored_table(
     Ok(reader)
 }
 
-fn table_sample(table: &str, detail: String) -> RefusalSample {
+pub(super) fn table_sample(table: &str, detail: String) -> RefusalSample {
     RefusalSample {
         table: table.to_string(),
         column: None,

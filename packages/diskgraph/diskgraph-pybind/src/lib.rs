@@ -122,6 +122,10 @@ pub(crate) fn map_anyhow_err(err: anyhow::Error) -> PyErr {
     if let Some(e) = err.downcast_ref::<diskgraph_ingest::errors::KeyParseError>() {
         return DiskgraphDataError::new_err(e.to_string());
     }
+    if let Some(e) = err.downcast_ref::<diskgraph_ingest::versions::VersionsGateError>() {
+        let report = serde_json::to_string(&e.0).unwrap_or_default();
+        return DiskgraphDataError::new_err(format!("{e}\n{report}"));
+    }
     if let Some(e) = err.downcast_ref::<diskgraph_ingest::PublicIngestError>() {
         return DiskgraphSourceValidationError::new_err(e.to_string());
     }
@@ -1652,6 +1656,43 @@ pub fn ingest(
         .map_err(|e| DiskgraphSystemError::new_err(format!("Failed to serialize stats: {e}")))
 }
 
+fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::HistorySpec> {
+    diskgraph_ingest::versions::HistorySpec::from_json(history_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid history JSON: {e:#}")))
+}
+
+#[pyfunction]
+fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
+    parse_history(history_json)?;
+    let index_dir = std::path::Path::new(index_dir);
+    let report = py
+        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, history_json))
+        .map_err(map_anyhow_err)?;
+    serde_json::to_string(&report).map_err(map_py_err)
+}
+
+#[pyfunction]
+fn ingest_with_history(
+    py: Python<'_>,
+    config_json: &str,
+    history_json: &str,
+    output_dir: &str,
+) -> PyResult<String> {
+    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
+    config.normalize_multicat_pseudo_list();
+    config
+        .validate()
+        .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
+    diskgraph_ingest::versions::precheck_history(&config, &parse_history(history_json)?)
+        .map_err(map_anyhow_err)?;
+    let stats: String = wrap_pyfunction!(ingest, py)?
+        .call1((config_json, output_dir))?
+        .extract()?;
+    let versions = build_versions(py, output_dir, history_json)?;
+    Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
+}
+
 #[pyfunction]
 fn new_index_build_id() -> String {
     diskgraph_core::metadata::new_index_build_id()
@@ -2023,6 +2064,8 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(export_tt_artifacts, m)?)?;
     m.add_function(wrap_pyfunction!(convert_kumo_config, m)?)?;
     m.add_function(wrap_pyfunction!(ingest, m)?)?;
+    m.add_function(wrap_pyfunction!(build_versions, m)?)?;
+    m.add_function(wrap_pyfunction!(ingest_with_history, m)?)?;
     m.add_function(wrap_pyfunction!(new_index_build_id, m)?)?;
     m.add_class::<ExportConfig>()?;
     m.add_class::<FkeyConfig>()?;
@@ -2088,4 +2131,37 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     token_stream::register(m)?;
     custom_tt_contract::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_anyhow_err, DiskgraphDataError};
+    use diskgraph_ingest::versions::{reasons, RefusalSample, VersionsGateError, VersionsReport};
+    use pyo3::Python;
+
+    #[test]
+    fn a_versions_refusal_in_anyhow_context_keeps_its_class_and_report() {
+        let mut report = VersionsReport::new(String::new());
+        let sample = RefusalSample {
+            table: "accounts".into(),
+            column: None,
+            key: None,
+            changed_at: None,
+            detail: "the config has no table accounts".into(),
+        };
+        report.refuse(reasons::UNKNOWN_TABLE, sample);
+        let error = anyhow::Error::from(VersionsGateError(report.clone())).context("Ingest failed");
+        Python::initialize();
+        Python::attach(|py| {
+            let error = map_anyhow_err(error);
+            assert!(error.is_instance_of::<DiskgraphDataError>(py));
+            let message = error.value(py).to_string();
+            let (first, rest) = message.split_once('\n').unwrap();
+            assert_eq!(first, VersionsGateError(report.clone()).to_string());
+            assert_eq!(
+                serde_json::from_str::<VersionsReport>(rest).unwrap(),
+                report
+            );
+        });
+    }
 }
