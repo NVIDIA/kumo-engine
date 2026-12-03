@@ -14,6 +14,9 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from kumo_core.encoder_selection import _EncoderStat, select_target_encoder
 from kumoapi.encoder import EncoderType
 from kumoapi.typing import ColStatType, Stype
@@ -147,6 +150,30 @@ class DiskgraphTaskManifest:
             result.setdefault(str(name), {})[column["column_name"]] = (
                 column["stats"])
         return result
+
+    @property
+    def target_dtype(self) -> pa.DataType | None:
+        """Read the physical target type from a published seed part's schema.
+
+        Returns:
+            The Arrow target type, or None for a table without target labels.
+
+        Raises:
+            ValueError: If no seed stage is available.
+            OSError: If the published seed part cannot be read.
+        """
+        runtime = _load_manifest_json(self.runtime_manifest_path)
+        target = runtime["table"]["columns"].get("primary_target")
+        if target is None:
+            return None
+        for stage in runtime["stages"].values():
+            root = stage["index_path"]
+            if not os.path.isabs(root):
+                root = os.path.join(runtime["graph"]["index_path"], root)
+            part = os.path.join(root, stage["table_name"], "part-00000.parquet")
+            schema = pq.read_schema(part)
+            return schema.field(target).type if target in schema.names else None
+        raise ValueError("Task dataset has no seed stage to resolve the target dtype")
 
     @property
     def train_table_name(self) -> str:

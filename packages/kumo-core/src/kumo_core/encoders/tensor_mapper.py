@@ -513,7 +513,11 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
             expanded[occupied] = index
             index = expanded
 
-        if strict and has_values and self._is_string_dtype is None:
+        if (
+            strict
+            and (has_values or not is_string_dtype)
+            and self._is_string_dtype is None
+        ):
             self._is_string_dtype = is_string_dtype
         return MultiNestedTensor(
             num_rows=len(array),

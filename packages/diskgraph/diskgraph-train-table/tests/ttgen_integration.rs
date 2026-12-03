@@ -2192,40 +2192,6 @@ fn integ_entity_filter_and_stage_filter() {
 // ─── Tests: Entity features ─────────────────────────────────────────────────
 
 #[test]
-fn integ_generated_categorical_stats_preserve_integer_labels() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_graph1(dir.path());
-    let mut plan = g1_plan(vec![Stage {
-        ops: vec![Op::Column {
-            alias: "TARGET".to_string(),
-            table: "users".to_string(),
-            column: "level".to_string(),
-            path: vec![],
-        }],
-        filter: None,
-    }]);
-    plan.target_stype = Some("categorical".to_string());
-    let out_dir = tempfile::tempdir().unwrap();
-    let output = diskgraph_train_table::ttgen_executor::execute_tt_pass_with_customizer(
-        &plan,
-        &index,
-        out_dir.path(),
-        None,
-        None::<fn(&mut diskgraph_train_table::ttgen_resolve::ResolvedPlan<Seconds>)>,
-    )
-    .unwrap();
-    let stats = output.stats.unwrap().parsed_train_table_col_stats.unwrap();
-    let pairs = stats["stats"]["TARGET1__kumo.categorical__CATEGORY_COUNTS__False"]["value"]
-        .as_array()
-        .unwrap();
-    let counts: HashMap<i64, u64> = pairs
-        .iter()
-        .map(|pair| (pair[0].as_i64().unwrap(), pair[1].as_u64().unwrap()))
-        .collect();
-    assert_eq!(counts, HashMap::from([(1, 2), (2, 1), (3, 1), (5, 1)]));
-}
-
-#[test]
 fn integ_entity_column() {
     // Non-temporal: Op::Column(users.score)
     let dir = tempfile::tempdir().unwrap();

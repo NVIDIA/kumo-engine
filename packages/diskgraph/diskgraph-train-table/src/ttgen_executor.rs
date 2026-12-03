@@ -1049,7 +1049,7 @@ where
         target_category_counts,
         target_stype_str.as_str(),
         entity_category_counts,
-    )?;
+    );
 
     // ── Fused pass-B by mode → per-stage seed parts ──────────────────────
     //
@@ -1739,8 +1739,13 @@ fn execute_chunk<U: UnitSystem, D: SplitDecider<U> + Clone>(
         }
     );
 
+    // Propagate the resolved target dtype into the stats accumulator so
+    // bool-target CATEGORY_COUNTS emits JSON booleans (matches the
+    // BooleanArray downcast in tt_executor.rs:compute_train_table_col_stats_payload
+    // for the rehydration path; without this the ttgen path silently
+    // emits lowercase "true"/"false" strings).
     let mut stats: ChunkStats<U> = ChunkStats {
-        target_dtype: Some(plan.primary_target_dtype().clone()),
+        target_is_bool_dtype: matches!(plan.primary_target_dtype(), DataType::Boolean),
         ..ChunkStats::default()
     };
     if target_is_numerical {
