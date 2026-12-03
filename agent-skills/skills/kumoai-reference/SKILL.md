@@ -97,6 +97,11 @@ Before returning code:
   samples*) before `graph.snapshot()`, read-only, through the host's own SQL session
   (`kumoai-reference/references/kumo_finetuning_sdk.md` §3.3), never the Kumo connector, and
   prints each table, the number kept and the count. It reports; it never filters or aggregates.
+- For every interval the graph gate named but preflight did not count, including one whose end column was excluded as a feature
+  (`kumo-data-science/accept/preflight.md` §5), the notebook counts the rows that end before they
+  start, read-only, before `graph.snapshot()` — through the host's own SQL session
+  (`kumoai-reference/references/kumo_finetuning_sdk.md` §3.3), never the Kumo connector — and
+  prints the table, both columns and the count. It reports; it never filters.
 - Confirm that the output table in the generated code matches the output location from the original request.
 - In every read-only check cell, quote each table and column name exactly as preflight listed
   it (`"orders"`, `"delivered_date"`): Snowflake upper-cases an unquoted name, and a lower-case
