@@ -51,9 +51,18 @@ fn build_index(root: &Path, num_shards: usize) -> PathBuf {
     write_parquet(
         &users,
         vec![
-            ("user_id", Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef),
-            ("active", Arc::new(BooleanArray::from(vec![false, true, true]))),
-            ("tier", Arc::new(StringArray::from(vec!["bronze", "bronze", "silver"]))),
+            (
+                "user_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef,
+            ),
+            (
+                "active",
+                Arc::new(BooleanArray::from(vec![false, true, true])),
+            ),
+            (
+                "tier",
+                Arc::new(StringArray::from(vec!["bronze", "bronze", "silver"])),
+            ),
             ("score", Arc::new(Float64Array::from(vec![5.0; 3]))),
             ("cap", Arc::new(Float64Array::from(vec![10.0; 3]))),
             ("seen", Arc::new(Int64Array::from(vec![0; 3]))),
@@ -63,19 +72,37 @@ fn build_index(root: &Path, num_shards: usize) -> PathBuf {
     write_parquet(
         &products,
         vec![
-            ("product_id", Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef),
-            ("category", Arc::new(StringArray::from(vec!["shoes", "hats"]))),
+            (
+                "product_id",
+                Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef,
+            ),
+            (
+                "category",
+                Arc::new(StringArray::from(vec!["shoes", "hats"])),
+            ),
         ],
     );
     write_parquet(
         &orders,
         vec![
-            ("order_id", Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef),
-            ("user_id", Arc::new(Int64Array::from(vec![0, 1, 2, 0, 1, 2]))),
-            ("product_id", Arc::new(Int64Array::from(vec![0, 0, 1, 0, 0, 1]))),
+            (
+                "order_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+            (
+                "user_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2, 0, 1, 2])),
+            ),
+            (
+                "product_id",
+                Arc::new(Int64Array::from(vec![0, 0, 1, 0, 0, 1])),
+            ),
             ("amount", Arc::new(Float64Array::from(vec![1.0; 6]))),
             ("status", Arc::new(StringArray::from(vec!["open"; 6]))),
-            ("ts", Arc::new(Int64Array::from(vec![1200, 1200, 1200, 2200, 2200, 2200]))),
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1200, 1200, 1200, 2200, 2200, 2200])),
+            ),
         ],
     );
     let columns = |specs: &[(&str, &str)]| -> Json {
@@ -84,7 +111,8 @@ fn build_index(root: &Path, num_shards: usize) -> PathBuf {
             .map(|(name, dtype)| json!({"name": name, "ingested_dtype": dtype}))
             .collect()
     };
-    let order_time = json!({"table": "orders", "column": "ts", "bitwidth": 16, "anchor_time": 0, "unit": "s"});
+    let order_time =
+        json!({"table": "orders", "column": "ts", "bitwidth": 16, "anchor_time": 0, "unit": "s"});
     let config = json!({
         "dataset_name": "ttgen_versions",
         "num_shards": num_shards,
@@ -137,7 +165,12 @@ fn open_index(index: &Path) -> GraphIndexReader {
 
 fn base_values(table: &TableReader, node: u64) -> Json {
     let decoder = table.node_data_decoder().unwrap();
-    let base = table.edges_for_node(node).unwrap().node_data().unwrap().unwrap();
+    let base = table
+        .edges_for_node(node)
+        .unwrap()
+        .node_data()
+        .unwrap()
+        .unwrap();
     decoder.decode_json(decoder.row_or_null(base)).unwrap()
 }
 
@@ -152,7 +185,9 @@ fn edited_row(table: &TableReader, node: u64, column: &str, value: &ValueRef) ->
             _ if spec.name == column => value.clone(),
             (Json::Bool(flag), _) => ValueRef::Bool(*flag),
             (Json::String(text), _) => ValueRef::String(text),
-            (Json::Number(number), IngestedType::Int64) => ValueRef::Int64(number.as_i64().unwrap()),
+            (Json::Number(number), IngestedType::Int64) => {
+                ValueRef::Int64(number.as_i64().unwrap())
+            }
             (Json::Number(number), _) => ValueRef::Float64(number.as_f64().unwrap()),
             _ => ValueRef::Null,
         })
@@ -160,7 +195,9 @@ fn edited_row(table: &TableReader, node: u64, column: &str, value: &ValueRef) ->
     let mut row = Vec::new();
     let mut scratch = RowPackScratch::new(decoder.context());
     let encoder = RowPackEncoder::new(decoder.context().clone()).unwrap();
-    encoder.encode_row_into(&values, &mut row, &mut scratch).unwrap();
+    encoder
+        .encode_row_into(&values, &mut row, &mut scratch)
+        .unwrap();
     row
 }
 
@@ -172,7 +209,9 @@ fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
         let mut shards: Vec<ShardVersionsInput> = (0..table.shard_count())
             .map(|shard| ShardVersionsInput {
                 shard,
-                nodes: table.shard_id_range(shard).map_or(0, |(first, last)| last + 1 - first),
+                nodes: table
+                    .shard_id_range(shard)
+                    .map_or(0, |(first, last)| last + 1 - first),
                 entries: Vec::new(),
             })
             .collect();
@@ -213,8 +252,11 @@ fn user_changes() -> Vec<Change<'static>> {
     ]
 }
 
-fn write_user_history(index: &Path) {
-    write_sidecar(index, &[("users", USER_COLUMNS, &user_changes())]);
+fn history_index() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_sidecar(&index, &[("users", USER_COLUMNS, &user_changes())]);
+    (dir, index)
 }
 
 fn execute(plan: &Json, index: &Path, column: &str) -> TTGenResult<Vec<String>> {
@@ -225,8 +267,16 @@ fn execute(plan: &Json, index: &Path, column: &str) -> TTGenResult<Vec<String>> 
     for part in ordered_tt_dataset_parts(&output.tt_parquet_path)? {
         for batch in ParquetRecordBatchReaderBuilder::try_new(fs::File::open(part)?)?.build()? {
             let batch = batch.unwrap();
-            let entity = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-            let time = batch.column(1).as_any().downcast_ref::<TimestampNanosecondArray>().unwrap();
+            let entity = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let time = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
             let value = batch.column_by_name(column).unwrap();
             for row in 0..batch.num_rows() {
                 let shown = array_value_to_string(value, row).unwrap();
@@ -239,13 +289,6 @@ fn execute(plan: &Json, index: &Path, column: &str) -> TTGenResult<Vec<String>> 
         .into_iter()
         .map(|(entity, time, value)| format!("{entity}@{time}={value}"))
         .collect())
-}
-
-fn refusal(plan: &Json, index: &Path) -> String {
-    let plan: DiskGraphTTPlan<Seconds> = serde_json::from_value(plan.clone()).unwrap();
-    let out = tempfile::tempdir().unwrap();
-    let error = execute_tt_pass(&plan, index, out.path()).err();
-    error.map(|error| error.to_string()).unwrap_or_default()
 }
 
 fn orders_edge() -> Json {
@@ -304,7 +347,11 @@ fn order_plan(stages: Json) -> Json {
 }
 
 fn active_filter() -> Json {
-    compare(json!({"column": "active"}), "eq", json!({"constant": {"bool": true}}))
+    compare(
+        json!({"column": "active"}),
+        "eq",
+        json!({"constant": {"bool": true}}),
+    )
 }
 
 fn split_plan() -> Json {
@@ -362,34 +409,44 @@ fn entity_filter_reads_value_at_anchor() {
     plan["entity"]["filter"] = active_filter();
     let before = ["1@1000=1", "1@2000=1", "2@1000=1", "2@2000=1"];
     assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), before);
-    write_user_history(&index);
+    write_sidecar(&index, &[("users", USER_COLUMNS, &user_changes())]);
     let after = ["0@2000=1", "1@1000=1", "1@2000=1", "2@1000=1", "2@2000=1"];
     assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), after);
 }
 
 #[test]
 fn split_value_reads_value_at_anchor() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_index(dir.path(), 1);
-    write_user_history(&index);
+    let (_dir, index) = history_index();
     let rows = [
-        "0@1000=bronze", "0@1600=bronze", "0@2000=bronze", "1@1000=bronze", "1@1600=gold",
-        "1@2000=platinum", "2@1000=silver", "2@1600=silver", "2@2000=silver",
+        "0@1000=bronze",
+        "0@1600=bronze",
+        "0@2000=bronze",
+        "1@1000=bronze",
+        "1@1600=gold",
+        "1@2000=platinum",
+        "2@1000=silver",
+        "2@1600=silver",
+        "2@2000=silver",
     ];
     assert_eq!(execute(&split_plan(), &index, "users.tier").unwrap(), rows);
 }
 
 #[test]
 fn entity_column_operands_read_seed_at_anchor_and_label_at_window_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_index(dir.path(), 1);
-    write_user_history(&index);
+    let (_dir, index) = history_index();
     let mut plan = base_plan();
-    plan["entity"]["filter"] =
-        compare(json!({"column": "score"}), "gt", json!({"entity_column": "cap"}));
+    plan["entity"]["filter"] = compare(
+        json!({"column": "score"}),
+        "gt",
+        json!({"entity_column": "cap"}),
+    );
     assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), ["2@2000=1"]);
 
-    let under_cap = compare(json!({"column": "amount"}), "lt", json!({"entity_column": "cap"}));
+    let under_cap = compare(
+        json!({"column": "amount"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
     let mut plan = plan_with(json!([count_orders(under_cap)]));
     plan["temporal"]["timestamps"] = json!([900, 1000, 2000]);
     let rows = [
@@ -401,29 +458,36 @@ fn entity_column_operands_read_seed_at_anchor_and_label_at_window_end() {
 
 #[test]
 fn lag_include_bit_per_anchor() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_index(dir.path(), 1);
-    write_user_history(&index);
+    let (_dir, index) = history_index();
     let mut plan = base_plan();
     plan["entity"]["filter"] = active_filter();
-    plan["temporal"] = json!({"timestamps": [1000, 1500, 2000], "forecast_length": 1, "lag_timesteps": 1});
+    plan["temporal"] =
+        json!({"timestamps": [1000, 1500, 2000], "forecast_length": 1, "lag_timesteps": 1});
     let rows = [
-        "0@1000=false", "0@1500=true", "0@2000=true", "1@1000=true", "1@1500=true",
-        "1@2000=true", "2@1000=true", "2@1500=true", "2@2000=true",
+        "0@1000=false",
+        "0@1500=true",
+        "0@2000=true",
+        "1@1000=true",
+        "1@1500=true",
+        "1@2000=true",
+        "2@1000=true",
+        "2@1500=true",
+        "2@2000=true",
     ];
     assert_eq!(execute(&plan, &index, "ENTITY_INCLUDE_BIT").unwrap(), rows);
 }
 
 #[test]
 fn non_temporal_plan_reads_at_emitted_timestamp() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_index(dir.path(), 1);
-    write_user_history(&index);
+    let (_dir, index) = history_index();
     let mut plan = plan_with(json!([column("tier", "users", "tier")]));
     plan["temporal"] = Json::Null;
     plan["entity"]["filter"] = active_filter();
     plan["target_stype"] = json!("categorical");
-    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), ["1@0=bronze", "2@0=silver"]);
+    assert_eq!(
+        execute(&plan, &index, "TARGET1").unwrap(),
+        ["1@0=bronze", "2@0=silver"]
+    );
     plan["entity"]["default_time_value"] = json!(2000);
     let at_2000 = ["0@2000=bronze", "1@2000=platinum", "2@2000=silver"];
     assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), at_2000);
@@ -431,13 +495,20 @@ fn non_temporal_plan_reads_at_emitted_timestamp() {
 
 #[test]
 fn entity_column_label_reads_latest_label_window_end() {
-    let dir = tempfile::tempdir().unwrap();
-    let index = build_index(dir.path(), 1);
-    write_user_history(&index);
+    let (_dir, index) = history_index();
     let rows = [
-        "0@899=false", "0@900=false", "0@1000=false", "0@2000=false", "1@899=false",
-        "1@900=true", "1@1000=true", "1@2000=false", "2@899=false", "2@900=false",
-        "2@1000=false", "2@2000=false",
+        "0@899=false",
+        "0@900=false",
+        "0@1000=false",
+        "0@2000=false",
+        "1@899=false",
+        "1@900=true",
+        "1@1000=true",
+        "1@2000=false",
+        "2@899=false",
+        "2@900=false",
+        "2@1000=false",
+        "2@2000=false",
     ];
     assert_eq!(execute(&label_plan(), &index, "TARGET1").unwrap(), rows);
 }
@@ -451,12 +522,19 @@ fn versioned_rows_on_a_later_shard() {
         let users = reader.table("users").unwrap();
         let node = users.node_count() - 1;
         let (shard, local) = users.shard_for_node(node).unwrap();
-        assert!(shard > 0 && local < node, "node {node} is local {local} of shard {shard}");
+        assert!(
+            shard > 0 && local < node,
+            "node {node} is local {local} of shard {shard}"
+        );
         (node, base_values(&users, node)["user_id"].as_i64().unwrap())
     };
     let plans = [
         (split_plan(), "users.tier", vec!["1600=gold", "2000=gold"]),
-        (label_plan(), "TARGET1", vec!["900=true", "1000=true", "2000=true"]),
+        (
+            label_plan(),
+            "TARGET1",
+            vec!["900=true", "1000=true", "2000=true"],
+        ),
     ];
     let before: Vec<_> = plans
         .iter()
@@ -466,7 +544,10 @@ fn versioned_rows_on_a_later_shard() {
     write_sidecar(&index, &[("users", &["tier"], &[change])]);
     for ((plan, column, changed), before) in plans.iter().zip(before) {
         let after = execute(plan, &index, column).unwrap();
-        let rows: Vec<_> = after.into_iter().filter(|row| !before.contains(row)).collect();
+        let rows: Vec<_> = after
+            .into_iter()
+            .filter(|row| !before.contains(row))
+            .collect();
         let expected: Vec<_> = changed.iter().map(|row| format!("{user}@{row}")).collect();
         assert_eq!(rows, expected);
     }
@@ -476,14 +557,24 @@ fn versioned_rows_on_a_later_shard() {
 fn unchanged_columns_and_counted_columns_stay_readable() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_index(dir.path(), 1);
-    let positive = compare(json!({"column": "amount"}), "gt", json!({"constant": {"float": 0.0}}));
+    let positive = compare(
+        json!({"column": "amount"}),
+        "gt",
+        json!({"constant": {"float": 0.0}}),
+    );
     let two_hops = json!({"aggregate": {
         "alias": "n", "path": [orders_edge(), products_edge()], "func": "count", "window": [0, 500],
     }});
     let plans = [
         base_plan(),
         plan_with(json!([count_orders(positive)])),
-        plan_with(json!([aggregate("cnt", "count", Some("status"), 500, Json::Null)])),
+        plan_with(json!([aggregate(
+            "cnt",
+            "count",
+            Some("status"),
+            500,
+            Json::Null
+        )])),
         plan_with(json!([two_hops])),
     ];
     let before: Vec<_> = plans
@@ -523,10 +614,18 @@ fn reads_of_changed_columns_are_refused() {
             ("products", &["category"], &[]),
         ],
     );
-    let open = compare(json!({"column": "status"}), "eq", json!({"constant": {"str": "open"}}));
+    let open = compare(
+        json!({"column": "status"}),
+        "eq",
+        json!({"constant": {"str": "open"}}),
+    );
     let shoes = compare(category(), "eq", json!({"constant": {"str": "shoes"}}));
     let same_product = compare(json!({"column": "order_id"}), "eq", category());
-    let under_cap = compare(json!({"column": "order_id"}), "lt", json!({"entity_column": "cap"}));
+    let under_cap = compare(
+        json!({"column": "order_id"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
     let user_id = column("uid", "users", "user_id");
     let sum = aggregate("s", "sum", Some("amount"), 500, Json::Null);
     let mut time_col = base_plan();
@@ -558,7 +657,13 @@ fn reads_of_changed_columns_are_refused() {
         "alias": "c", "path": [orders_edge(), products_edge()], "func": "count_distinct",
         "target_col": "category", "window": [0, 500],
     }}]));
-    let items = aggregate("items", "list_distinct", Some("product_id"), 500, Json::Null);
+    let items = aggregate(
+        "items",
+        "list_distinct",
+        Some("product_id"),
+        500,
+        Json::Null,
+    );
     let mut link = plan_with(json!([items]));
     link["prediction_type"] = json!({"link": {"include_frequency": false}});
     link["split"] = json!({"kind": "CustomLinkSplit", "split_column": "orders.status"});
@@ -572,36 +677,83 @@ fn reads_of_changed_columns_are_refused() {
     let cases = [
         (time_col, "users", "seen", "the entity time columns"),
         (valid_to, "users", "seen", "the entity time columns"),
-        (tier_op, "users", "tier", "an entity column op outside the label"),
+        (
+            tier_op,
+            "users",
+            "tier",
+            "an entity column op outside the label",
+        ),
         (cap_operand, "users", "cap", "a row filter"),
         (stage_cap, "users", "cap", "a stage filter"),
-        (plan_with(json!([count_orders(shoes)])), "products", "category", "a row filter"),
-        (plan_with(json!([count_orders(same_product)])), "products", "category", "a row filter"),
+        (
+            plan_with(json!([count_orders(shoes)])),
+            "products",
+            "category",
+            "a row filter",
+        ),
+        (
+            plan_with(json!([count_orders(same_product)])),
+            "products",
+            "category",
+            "a row filter",
+        ),
         (entity_remote, "products", "category", "the entity filter"),
         (stage_remote, "products", "category", "a stage filter"),
-        (parent, "products", "category", "a column op on a related table"),
-        (plan_with(json!([count_orders(open.clone())])), "orders", "status", "a row filter"),
+        (
+            parent,
+            "products",
+            "category",
+            "a column op on a related table",
+        ),
+        (
+            plan_with(json!([count_orders(open.clone())])),
+            "orders",
+            "status",
+            "a row filter",
+        ),
         (has_edges, "orders", "status", "a row filter"),
         (plan_with(json!([sum])), "orders", "amount", "an aggregate"),
         (two_hops, "products", "category", "an aggregate"),
         (link, "orders", "status", "an aggregate"),
-        (plan_with(json!([lags, count_orders(Json::Null)])), "orders", "amount", "an aggregate"),
-        (plan_with(json!([future, count_orders(Json::Null)])), "orders", "amount", "an aggregate"),
+        (
+            plan_with(json!([lags, count_orders(Json::Null)])),
+            "orders",
+            "amount",
+            "an aggregate",
+        ),
+        (
+            plan_with(json!([future, count_orders(Json::Null)])),
+            "orders",
+            "amount",
+            "an aggregate",
+        ),
     ];
     let mut errors: Vec<(String, String)> = cases
         .iter()
         .map(|(plan, table, column, site)| {
-            (refusal(plan, &index), format!("column '{column}' of table '{table}' in {site}"))
+            let error = execute(plan, &index, "TARGET1")
+                .err()
+                .map(|error| error.to_string());
+            (
+                error.unwrap_or_default(),
+                format!("column '{column}' of table '{table}' in {site}"),
+            )
         })
         .collect();
     let reader = open_index(&index);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
     let filter: RowFilter = serde_json::from_value(open.clone()).unwrap();
     let catalog = rhs_catalog(&reader, "orders", Some(&filter), &pool).err();
     let fact = pseudo_time(&reader, "status").err();
     let frame = batch_aggregate::execute(&reader, "users", &[0], &[3000], &frame_query("status"));
     let other_paths = [
-        (catalog.map(|error| error.to_string()), "the RHS catalog filter"),
+        (
+            catalog.map(|error| error.to_string()),
+            "the RHS catalog filter",
+        ),
         (fact.map(|error| error.to_string()), "the fact pseudo time"),
         (frame.err(), "a temporal row query"),
     ];

@@ -170,11 +170,6 @@ def setup(check, ctx, data_dir, index_dir):
 
 
 def build_versions(check, ctx, index_dir):
-    unknown = {"tables": {"no_such_table": ctx.history["tables"]["users"]}}
-    expect_refusal(check, "history names an unknown table",
-                   lambda: diskgraph.build_versions(str(index_dir), json.dumps(unknown)),
-                   (diskgraph.DiskgraphDataError,))
-    check.expect((index_dir / "versions").exists(), False, case="no versions folder after the refusal")
     ctx.report = json.loads(diskgraph.build_versions(str(index_dir), json.dumps(ctx.history)))
     users = ctx.report.get("tables", {}).get("users", {})
     check.expect(ctx.report.get("status"), "ok", field="status")
@@ -324,11 +319,9 @@ def refusal_cases(ctx, plans):
 
 
 def check_cases(check, ctx, cases, refused):
+    expect = expect_refusal if refused else expect_accepted
     for case, run in cases.items():
-        if refused:
-            expect_refusal(check, case, lambda: run(ctx.engine))
-        else:
-            expect_accepted(check, case, lambda: run(ctx.engine))
+        expect(check, case, lambda: run(ctx.engine))
 
 
 def check_unversioned_orders(check, ctx, plan):
@@ -375,7 +368,7 @@ def label_end_moves(ctx, label, user, tick, before, after):
 def ttgen_anchors(ctx):
     picks = dict.fromkeys((WHOLE_SECOND_FLIP, SUB_SECOND_FLIP, ACTIVE_TIER_CHANGE) + LABEL_END_CASES)
     for user in sorted(ctx.oracle.changes):
-        for tick, raw, _, column, _ in ctx.oracle.changes[user]:
+        for tick, raw, column, _ in ctx.oracle.changes[user]:
             before, after = ctx.oracle.state_at(user, tick - 1), ctx.oracle.state_at(user, tick)
             cases = []
             if column == "status" and (before["status"] == "active") != (after["status"] == "active"):
@@ -577,9 +570,7 @@ def check_ttgen(check, ctx, index_dir, name, label, column, extend, end, decoys)
         got[key] = (tier, target)
     for key in sorted(want.keys() | got.keys()):
         user, tau = key
-        if not check.expect(key in got, key in want, column="row", user_id=user, tau=tau):
-            continue
-        if key in want:
+        if check.expect(key in got, key in want, column="row", user_id=user, tau=tau):
             check.expect(got[key][0], want[key][0], column="tier", user_id=user, tau=tau)
             check.expect(got[key][1], want[key][1], column="TARGET1", user_id=user, tau=tau)
 

@@ -6,11 +6,11 @@ use anyhow::Result;
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
 use diskgraph_index::versions::{
-    write_versions, IndexVersions, ShardVersions, ShardVersionsInput, TableVersionsInput,
+    write_versions, ShardVersions, ShardVersionsInput, TableVersions, TableVersionsInput,
     VersionEntry, VersionsManifest,
 };
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -39,11 +39,10 @@ fn metadata(build: Option<&str>, clock: &str, shard_nodes: &[u64]) -> DatasetMet
 }
 
 fn entry(local: u64, times: &[i64], rows: &[&[u8]]) -> VersionEntry {
-    let rows = rows.iter().map(|row| row.to_vec()).collect();
     VersionEntry {
         local,
         times: times.to_vec(),
-        rows,
+        rows: rows.iter().map(|row| row.to_vec()).collect(),
     }
 }
 
@@ -56,9 +55,8 @@ fn shard(shard: usize, nodes: u64, entries: Vec<VersionEntry>) -> ShardVersionsI
 }
 
 fn users(shards: Vec<ShardVersionsInput>) -> BTreeMap<String, TableVersionsInput> {
-    let changed_columns = vec!["name".to_string()];
     let table = TableVersionsInput {
-        changed_columns,
+        changed_columns: vec!["name".to_string()],
         shards,
     };
     BTreeMap::from([("Users".to_string(), table)])
@@ -76,8 +74,8 @@ fn write(dir: &Path, tables: &BTreeMap<String, TableVersionsInput>) -> Result<Ve
     write_versions(dir, BUILD, TimeUnit::Seconds, spec, tables)
 }
 
-fn load(dir: &Path, build: Option<&str>, clock: &str) -> Result<Option<IndexVersions>> {
-    IndexVersions::load(dir, &metadata(build, clock, &[10, 8]))
+fn load(dir: &Path, build: Option<&str>, clock: &str) -> Result<HashMap<String, TableVersions>> {
+    TableVersions::load_all(dir, &metadata(build, clock, &[10, 8]))
 }
 
 fn dir_names(dir: &Path) -> Vec<String> {
@@ -92,7 +90,7 @@ fn dir_names(dir: &Path) -> Vec<String> {
 #[test]
 fn round_trip_version_lookup() {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = write(dir.path(), &two_shards()).unwrap();
+    write(dir.path(), &two_shards()).unwrap();
     let versions_dir = dir.path().join("versions");
     let manifest_json: serde_json::Value =
         serde_json::from_slice(&fs::read(versions_dir.join("manifest.json")).unwrap()).unwrap();
@@ -124,9 +122,8 @@ fn round_trip_version_lookup() {
         entry_bytes
     );
 
-    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap().unwrap();
-    assert_eq!(versions.manifest(), &manifest);
-    let table = versions.table("Users").unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let table = &versions["Users"];
     assert_eq!(table.changed_columns(), ["name"]);
     let second = table.shard(1).unwrap();
     for (tau, want) in [(99, 0), (100, 1), (199, 1), (200, 2), (i64::MAX, 2)] {
@@ -156,8 +153,8 @@ fn rank_crosses_word_boundaries() {
         .collect();
     write(dir.path(), &users(vec![shard(0, 131, entries)])).unwrap();
     let metadata = metadata(Some(BUILD), "seconds", &[131]);
-    let versions = IndexVersions::load(dir.path(), &metadata).unwrap().unwrap();
-    let table = versions.table("Users").unwrap();
+    let versions = TableVersions::load_all(dir.path(), &metadata).unwrap();
+    let table = &versions["Users"];
     let shard = table.shard(0).unwrap();
     for local in versioned {
         let time = 1000 + local as i64;
@@ -180,29 +177,26 @@ fn rank_crosses_word_boundaries() {
 }
 
 #[test]
-fn load_absent_is_none() {
+fn load_absent_is_empty() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_none());
+    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_empty());
     fs::create_dir(dir.path().join("versions")).unwrap();
-    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_none());
+    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_empty());
 }
 
 #[test]
-fn load_rejects_other_build_id() {
+fn load_rejects_other_format_build_id_or_clock() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &two_shards()).unwrap();
-    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_some());
     let error = load(dir.path(), Some("build-b"), "seconds").err().unwrap();
     assert!(format!("{error:#}").contains("build-b"), "{error:#}");
     assert!(load(dir.path(), None, "seconds").is_err());
-}
-
-#[test]
-fn load_rejects_other_clock() {
-    let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &two_shards()).unwrap();
-    assert!(load(dir.path(), Some(BUILD), "seconds").unwrap().is_some());
     assert!(load(dir.path(), Some(BUILD), "milliseconds").is_err());
+    let manifest_path = dir.path().join("versions/manifest.json");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    let newer = text.replace("\"format_version\": 1", "\"format_version\": 2");
+    fs::write(&manifest_path, newer).unwrap();
+    assert!(load(dir.path(), Some(BUILD), "seconds").is_err());
 }
 
 #[test]
@@ -210,13 +204,9 @@ fn open_rejects_bad_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = write(dir.path(), &two_shards()).unwrap();
     let other_nodes = metadata(Some(BUILD), "seconds", &[10, 9]);
-    assert!(IndexVersions::load(dir.path(), &other_nodes).is_err());
+    assert!(TableVersions::load_all(dir.path(), &other_nodes).is_err());
     let meta = manifest.tables["Users"].shards[1];
-    let shard_dir = dir
-        .path()
-        .join("versions")
-        .join("users")
-        .join("shard-00001");
+    let shard_dir = dir.path().join("versions/users/shard-00001");
     assert!(ShardVersions::open(&shard_dir, &meta).is_ok());
 
     let bits_path = shard_dir.join("has_versions.bin");
@@ -226,22 +216,31 @@ fn open_rejects_bad_sizes() {
     fs::write(&bits_path, [0b0001_1000]).unwrap();
     assert!(ShardVersions::open(&shard_dir, &meta).is_err());
     fs::write(&bits_path, &bits).unwrap();
+    let mut overcount = meta;
+    overcount.versioned_nodes = 2;
+    assert!(ShardVersions::open(&shard_dir, &overcount).is_err());
 
     let offsets_path = shard_dir.join("offsets.bin");
     let offsets = fs::read(&offsets_path).unwrap();
     let short_end = [0u64.to_le_bytes(), 32u64.to_le_bytes()].concat();
     fs::write(&offsets_path, short_end).unwrap();
     assert!(ShardVersions::open(&shard_dir, &meta).is_err());
+    fs::write(&offsets_path, [&offsets[..], &offsets[8..]].concat()).unwrap();
+    assert!(ShardVersions::open(&shard_dir, &meta).is_err());
     fs::write(&offsets_path, &offsets).unwrap();
 
     let entries_path = shard_dir.join("versions.bin");
-    let mut entries = fs::read(&entries_path).unwrap();
-    entries[4..12].copy_from_slice(&200i64.to_le_bytes());
-    entries[12..20].copy_from_slice(&100i64.to_le_bytes());
-    fs::write(&entries_path, &entries).unwrap();
-    let shard = ShardVersions::open(&shard_dir, &meta).unwrap();
-    assert!(shard.version_at(3, 150).is_err());
-    assert!(shard.row(3, 1).is_err());
+    let entries = fs::read(&entries_path).unwrap();
+    let three = 3u32.to_le_bytes();
+    let swapped = [200i64.to_le_bytes(), 100i64.to_le_bytes()].concat();
+    for (at, bytes) in [(0, &three[..]), (20, &three[..]), (4, &swapped[..])] {
+        let mut bad = entries.clone();
+        bad[at..at + bytes.len()].copy_from_slice(bytes);
+        fs::write(&entries_path, bad).unwrap();
+        let shard = ShardVersions::open(&shard_dir, &meta).unwrap();
+        assert!(shard.version_at(3, 150).is_err(), "byte {at}");
+        assert!(shard.row(3, 1).is_err(), "byte {at}");
+    }
 }
 
 #[test]
@@ -250,11 +249,7 @@ fn open_rejects_bad_offsets() {
     let entries = vec![entry(3, &[100], &[A]), entry(5, &[200], &[B])];
     let manifest = write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
     let meta = manifest.tables["Users"].shards[0];
-    let shard_dir = dir
-        .path()
-        .join("versions")
-        .join("users")
-        .join("shard-00001");
+    let shard_dir = dir.path().join("versions/users/shard-00001");
     assert!(ShardVersions::open(&shard_dir, &meta).is_ok());
     let len = fs::metadata(shard_dir.join("versions.bin")).unwrap().len();
     let second = 4 + 12 + A.len() as u64;
@@ -273,11 +268,10 @@ fn writer_replaces_existing_dir() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &two_shards()).unwrap();
     let entries = vec![entry(3, &[100], &[B]), entry(5, &[300], &[C])];
-    let manifest = write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
+    write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
 
-    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap().unwrap();
-    assert_eq!(versions.manifest(), &manifest);
-    let table = versions.table("Users").unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let table = &versions["Users"];
     assert!(table.shard(0).is_none());
     let second = table.shard(1).unwrap();
     assert_eq!(second.version_at(3, 250).unwrap(), 1);
@@ -291,7 +285,7 @@ fn writer_replaces_existing_dir() {
 #[test]
 fn writer_rejects_bad_input() {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = write(dir.path(), &two_shards()).unwrap();
+    write(dir.path(), &two_shards()).unwrap();
     let bad_inputs = [
         ("local at nodes", vec![entry(8, &[1], &[A])]),
         (
@@ -316,7 +310,7 @@ fn writer_rejects_bad_input() {
     let repeated = users(vec![shard(1, 8, vec![]), shard(1, 8, vec![])]);
     assert!(write(dir.path(), &repeated).is_err());
 
-    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap().unwrap();
-    assert_eq!(versions.manifest(), &manifest);
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    assert_eq!(versions["Users"].shard(0).unwrap().row(3, 1).unwrap(), C);
     assert_eq!(dir_names(dir.path()), ["versions"]);
 }

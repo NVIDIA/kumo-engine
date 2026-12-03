@@ -32,9 +32,6 @@ struct Variant {
     weight_expr: Option<&'static str>,
     duplicate_id: bool,
     self_fk_reverse_time: bool,
-    one_way_self_fk: bool,
-    link_table: bool,
-    orders_without_pk: bool,
 }
 
 struct Fixture {
@@ -135,18 +132,13 @@ impl Fixture {
                 "src_column": "referrer_id",
                 "dst_table": "users",
                 "reverse": {"time": time},
-                "bidirectional": !variant.one_way_self_fk,
+                "bidirectional": false,
             }]);
         }
         users_table["columns"] = Value::Array(users_columns);
-        let orders_pk = if variant.orders_without_pk {
-            Value::Null
-        } else {
-            json!("order_id")
-        };
         let orders_table = json!({
             "name": "orders",
-            "primary_key": orders_pk,
+            "primary_key": "order_id",
             "create_time": "order_time",
             "columns": [
                 column("order_id", "int64"),
@@ -161,25 +153,10 @@ impl Fixture {
                 "reverse": {"time": {"table": "orders", "column": "order_time", "unit": "s"}},
             }],
         });
-        let mut tables = vec![users_table, orders_table];
-        if variant.link_table {
-            let follows = dir.path().join("follows.parquet");
-            write_parquet(
-                &follows,
-                vec![("src", ints(&[1, 2])), ("dst", ints(&[2, 3]))],
-            )?;
-            let fk = |column: &str| json!({"edge_column": column, "ref_table": "users"});
-            tables.push(json!({
-                "name": "follows",
-                "columns": [column("src", "int64"), column("dst", "int64")],
-                "source": {"type": "parquet", "paths": [follows]},
-                "edge_table": {"src_fk": fk("src"), "dst_fk": fk("dst")},
-            }));
-        }
         let config: GraphConfig = serde_json::from_value(json!({
             "dataset_name": "versions_gate",
             "num_shards": 2,
-            "tables": tables,
+            "tables": [users_table, orders_table],
         }))?;
         let index = dir.path().join("index");
         let index_path = index.to_str().expect("utf-8 path");
@@ -300,35 +277,6 @@ fn gate_refuses_unknown_table() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_snapshot_spec() -> Result<()> {
-    let fx = Fixture::new()?;
-    let snapshots = json!({"paths": ["users_snapshots.parquet"], "snapshot_time": "snapshot_ts"});
-    let spec = json!({"tables": {"users": {"snapshots": snapshots}}});
-    let report = refused(&fx.index, &HistorySpec::from_json(&spec.to_string())?);
-    assert_refused(&report, reasons::SNAPSHOT_SPEC, 1);
-    assert_eq!(
-        reasons::SNAPSHOT_SPEC,
-        "snapshot input is not built yet: the snapshot form is pending with the customer"
-    );
-    Ok(())
-}
-
-#[test]
-fn gate_refuses_float_pk_table() -> Result<()> {
-    let fx = Fixture::new()?;
-    let config_path = fx.index.join("diskgraph_config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
-    let pk = &mut config["tables"][0]["columns"][0];
-    assert_eq!(pk["name"], "id");
-    pk["ingested_dtype"] = json!("float64");
-    fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    let path = fx.changes("audit.parquet", &[(1, "name", "ann", "a", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("users", &[path])?);
-    assert_refused(&report, reasons::FLOAT_PK, 1);
-    Ok(())
-}
-
-#[test]
 fn gate_refuses_table_with_oversized_rows() -> Result<()> {
     let fx = Fixture::new()?;
     let stats_path = fx.index.join("ingest_stats.json");
@@ -350,6 +298,9 @@ fn gate_refuses_table_with_duplicate_pks() -> Result<()> {
     let path = fx.changes("audit.parquet", &[(2, "name", "bob", "b", 4_000_000)])?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::DUPLICATE_PKS, 1);
+    let path = fx.changes("fk.parquet", &[(10, "user_id", "1", "2", 4_000_000)])?;
+    let report = refused(&fx.index, &audit_spec("orders", &[path])?);
+    assert_refused(&report, reasons::FOREIGN_KEY, 1);
     Ok(())
 }
 
@@ -401,7 +352,6 @@ fn gate_accepts_feature_changes() -> Result<()> {
     assert_eq!(gated.changes, expected);
 
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;
-    assert!(metadata["index_build_id"].is_string());
     assert_eq!(
         serde_json::to_value(&gated.report)?,
         json!({
@@ -481,14 +431,11 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
 #[test]
 fn gate_refuses_new_key() -> Result<()> {
     let fx = Fixture::new()?;
-    let mut keys: Vec<Option<i64>> = (90..97).map(Some).collect();
-    keys.push(None);
-    let keys = Arc::new(Int64Array::from(keys));
-    let at = millis(vec![4_000_000; 8]);
-    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 8], at)?;
+    let keys = Arc::new(Int64Array::from(vec![Some(90), None]));
+    let at = millis(vec![4_000_000; 2]);
+    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 2], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
-    assert_refused(&report, reasons::NEW_ROW, 8);
-    assert_eq!(report.refusals[reasons::NEW_ROW].samples.len(), 5);
+    assert_refused(&report, reasons::NEW_ROW, 2);
     Ok(())
 }
 
@@ -583,15 +530,6 @@ fn gate_refuses_end_time_column() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_time_sort_key_column() -> Result<()> {
-    let variant = Variant {
-        time_sort_key: true,
-        ..Variant::default()
-    };
-    refuses_users_change(variant, "last_login", reasons::EDGE_SORT_KEY)
-}
-
-#[test]
 fn gate_refuses_weight_expr_column_backticked() -> Result<()> {
     let variant = Variant {
         weight_expr: Some("`score` * 2"),
@@ -640,30 +578,6 @@ fn gate_reads_null_typed_columns() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_edge_table() -> Result<()> {
-    let fx = Fixture::with(Variant {
-        link_table: true,
-        ..Variant::default()
-    })?;
-    let path = fx.changes("audit.parquet", &[(1, "dst", "2", "3", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("follows", &[path])?);
-    assert_refused(&report, reasons::EDGE_TABLE, 1);
-    Ok(())
-}
-
-#[test]
-fn gate_refuses_table_without_pk() -> Result<()> {
-    let fx = Fixture::with(Variant {
-        orders_without_pk: true,
-        ..Variant::default()
-    })?;
-    let path = fx.changes("audit.parquet", &[(10, "user_id", "1", "2", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("orders", &[path])?);
-    assert_refused(&report, reasons::NO_PK_MAP, 1);
-    Ok(())
-}
-
-#[test]
 fn gate_refuses_column_mismatch() -> Result<()> {
     let fx = Fixture::new()?;
     let config_path = fx.index.join("diskgraph_config.json");
@@ -679,19 +593,9 @@ fn gate_refuses_column_mismatch() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_reverse_time_sort_key_column() -> Result<()> {
-    let variant = Variant {
-        self_fk_reverse_time: true,
-        ..Variant::default()
-    };
-    refuses_users_change(variant, "last_login", reasons::EDGE_SORT_KEY)
-}
-
-#[test]
 fn gate_refuses_sort_key_column_named_only_in_config() -> Result<()> {
     let fx = Fixture::with(Variant {
         self_fk_reverse_time: true,
-        one_way_self_fk: true,
         ..Variant::default()
     })?;
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;

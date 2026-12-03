@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Result};
-use arrow_array::types::Float64Type;
+use arrow_array::types::{Decimal256Type, DecimalType, Float64Type};
 use arrow_array::{ArrayRef, ListArray, StringArray, TimestampNanosecondArray};
 use arrow_buffer::i256;
 use chrono::{DateTime, SecondsFormat};
@@ -24,9 +24,7 @@ use half::f16;
 
 use super::audit::cell_text;
 use super::spec::HistorySpec;
-use super::{
-    read_and_gate, reasons, CellChange, GatedHistory, RefusalSample, VersionsReport, VersionsStatus,
-};
+use super::{read_and_gate, reasons, CellChange, GatedHistory, RefusalSample, VersionsReport};
 use crate::consts::MAX_NODE_DATA_LEN;
 use crate::errors::VersionsGateError;
 use crate::graph_config::{read_persisted_config, GraphConfig, TableSpec};
@@ -34,21 +32,16 @@ use crate::index_metadata::INDEX_METADATA_FILENAME;
 
 type NodesByShard<'a> = BTreeMap<usize, Vec<&'a [CellChange]>>;
 
-pub fn build_versions(index_dir: &Path, history_json: &str) -> Result<VersionsReport> {
-    let spec = HistorySpec::from_json(history_json)?;
+pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
     let GatedHistory {
         mut report,
         changes,
-    } = read_and_gate(index_dir, &spec)?;
+    } = read_and_gate(index_dir, spec)?;
     let config = read_persisted_config(index_dir)?;
     let mut nodes: BTreeMap<&str, NodesByShard> = BTreeMap::new();
-    let mut rest = changes.as_slice();
-    while let Some(first) = rest.first() {
-        let same = |c: &&CellChange| c.table == first.table && c.node_id == first.node_id;
-        let (node, tail) = rest.split_at(rest.iter().take_while(same).count());
-        let shards = nodes.entry(&first.table).or_default();
-        shards.entry(first.shard).or_default().push(node);
-        rest = tail;
+    for node in changes.chunk_by(|a, b| a.table == b.table && a.node_id == b.node_id) {
+        let shards = nodes.entry(&node[0].table).or_default();
+        shards.entry(node[0].shard).or_default().push(node);
     }
     let names: HashSet<String> = nodes.keys().map(|name| name.to_string()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
@@ -59,11 +52,8 @@ pub fn build_versions(index_dir: &Path, history_json: &str) -> Result<VersionsRe
         let table = fold_table(&index, &config, name, shards, &mut report)?;
         tables.insert(name.to_string(), table);
     }
-    drop(index);
-    if report.status == VersionsStatus::Refused {
-        return Err(VersionsGateError(report).into());
-    }
-    let history_spec = serde_json::to_value(&spec)?;
+    ensure!(report.refusals.is_empty(), VersionsGateError(report));
+    let history_spec = serde_json::to_value(spec)?;
     let build_id = &report.base_index_build_id;
     write_versions(index_dir, build_id, clock, history_spec, &tables)?;
     Ok(report)
@@ -88,19 +78,19 @@ fn fold_table(
     let mut changed_columns = BTreeSet::new();
     let mut inputs = Vec::with_capacity(shards.len());
     for (shard, nodes) in shards {
-        let columns = nodes.iter().flat_map(|node| node.iter());
-        changed_columns.extend(columns.map(|change| change.column.clone()));
+        changed_columns.extend(nodes.iter().copied().flatten().map(|c| c.column.as_str()));
         let (min_id, max_id) = reader
             .shard_id_range(shard)
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
+        let entries = nodes.iter().map(|node| fold.node(node, report));
         inputs.push(ShardVersionsInput {
             shard,
             nodes: max_id - min_id + 1,
-            entries: fold.shard(&nodes, report)?,
+            entries: entries.collect::<Result<_>>()?,
         });
     }
     Ok(TableVersionsInput {
-        changed_columns: changed_columns.into_iter().collect(),
+        changed_columns: changed_columns.into_iter().map(String::from).collect(),
         shards: inputs,
     })
 }
@@ -111,6 +101,7 @@ struct TableFold<'a> {
     encoder: RowPackEncoder,
     access: RowAccess<'static>,
     pk_idx: Option<usize>,
+    columns: Vec<usize>,
     key_bufs: Vec<Vec<u8>>,
     tags: Vec<u8>,
     bools: Vec<u8>,
@@ -136,6 +127,7 @@ impl<'a> TableFold<'a> {
             encoder: RowPackEncoder::new(decoder.context().clone())?,
             access: RowAccess::new(hints, RowAccessStats::new(None)).with_clock(decoder.clock()),
             pk_idx,
+            columns: (0..decoder.context().columns.len()).collect(),
             key_bufs,
             tags: Vec::new(),
             bools: Vec::new(),
@@ -145,38 +137,17 @@ impl<'a> TableFold<'a> {
         })
     }
 
-    fn shard(
-        &mut self,
-        nodes: &[&[CellChange]],
-        report: &mut VersionsReport,
-    ) -> Result<Vec<VersionEntry>> {
-        let columns: Vec<usize> = (0..self.decoder.context().columns.len()).collect();
-        let mut entries = Vec::with_capacity(nodes.len());
-        for &node in nodes {
-            let first = &node[0];
-            match self.reader.edges_for_node(first.node_id)?.node_data()? {
-                Some(base) if !base.is_empty() => {
-                    let state = self.decoder.decode_batch_to_arrow(&[base], &columns)?;
-                    entries.push(self.node(node, state.columns().to_vec(), base, report)?);
-                }
-                _ => {
-                    let detail = format!("node {} stores no row", first.node_id);
-                    report.refuse(reasons::EMPTY_BASE_ROW, sample(first, None, detail));
-                }
-            }
-        }
-        Ok(entries)
-    }
-
     fn node(
         &mut self,
         changes: &[CellChange],
-        mut state: Vec<ArrayRef>,
-        base: &[u8],
         report: &mut VersionsReport,
     ) -> Result<VersionEntry> {
         let first = &changes[0];
         let (table, node_id) = (&first.table, first.node_id);
+        let base = self.reader.edges_for_node(node_id)?.node_data()?;
+        let base = base.ok_or_else(|| anyhow!("table {table} node {node_id} stores no row"))?;
+        let batch = self.decoder.decode_batch_to_arrow(&[base], &self.columns)?;
+        let mut state = batch.columns().to_vec();
         let mut current = self
             .encode(&state, None)
             .map_err(|detail| anyhow!("table {table} node {node_id}: base row: {detail}"))?;
@@ -185,7 +156,7 @@ impl<'a> TableFold<'a> {
             "table {table} node {node_id}: the base row does not encode back to its stored bytes"
         );
         let key = self.pk_idx.and_then(|idx| cell_text(&state[idx], 0));
-        let refuse = |report: &mut VersionsReport, reason, change, detail| {
+        let mut refuse = |reason, change, detail| {
             report.refuse(reason, sample(change, key.clone(), detail));
         };
         let mut entry = VersionEntry {
@@ -196,38 +167,33 @@ impl<'a> TableFold<'a> {
         for (i, change) in changes.iter().enumerate() {
             let column = change.column_index;
             let before = self.old_row(&mut state, column, change.old_value.as_deref(), &current);
-            state[column] = text(change.new_value.as_deref());
+            let new = change.new_value.as_deref();
+            let native = match self.decoder.context().columns[column].logical_type {
+                IngestedType::Float64Array => new.and_then(float64_list),
+                _ => None,
+            };
+            state[column] = native.unwrap_or_else(|| text(new));
             match before {
-                Err(detail) => refuse(
-                    report,
-                    reasons::UNPARSABLE,
-                    change,
-                    format!("old_value: {detail}"),
-                ),
+                Err(detail) => refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}")),
                 Ok(row) if row != current => {
                     let value = crate::truncate_sample(&self.value(&current, column));
                     let detail =
                         format!("old_value differs from the value before the change, {value}");
-                    refuse(report, reasons::OLD_VALUE_MISMATCH, change, detail);
+                    refuse(reasons::OLD_VALUE_MISMATCH, change, detail);
                 }
                 Ok(_) => {}
             }
             match self.encode(&state, Some(column)) {
                 Ok(row) => current = row,
                 Err(detail) => {
-                    refuse(
-                        report,
-                        reasons::UNPARSABLE,
-                        change,
-                        format!("new_value: {detail}"),
-                    );
+                    refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"));
                     break;
                 }
             }
             if changes.get(i + 1).map(|next| next.tick) != Some(change.tick) {
                 if current.len() > MAX_NODE_DATA_LEN {
                     let detail = format!("the row has {} bytes", current.len());
-                    refuse(report, reasons::ROW_TOO_LONG, change, detail);
+                    refuse(reasons::ROW_TOO_LONG, change, detail);
                 }
                 entry.times.push(change.tick);
                 entry.rows.push(current.clone());
@@ -304,15 +270,10 @@ impl<'a> TableFold<'a> {
         let access = &self.access;
         let context = &self.decoder.context().columns[column];
         let precision = match context.encoding {
-            ColumnEncoding::Decimal { precision, .. } => precision,
+            ColumnEncoding::Decimal { precision, .. } => precision as u8,
             _ => 0,
         };
-        let digits = |value: i256| {
-            let digits = value
-                .checked_abs()
-                .map(|v| v.checked_ilog10().map_or(0, |log| log + 1));
-            digits.is_some_and(|digits| digits <= precision)
-        };
+        let in_precision = |v: i256| Decimal256Type::is_valid_decimal_precision(v, precision);
         let fits = match context.logical_type {
             IngestedType::Int8 => access
                 .get_int32(column)
@@ -328,10 +289,10 @@ impl<'a> TableFold<'a> {
                 .map(|v| v.map(|v| u16::try_from(v).is_ok())),
             IngestedType::Decimal128 => access
                 .get_decimal128(column)
-                .map(|v| v.map(|v| digits(i256::from_i128(v)))),
+                .map(|v| v.map(|v| in_precision(i256::from_i128(v)))),
             IngestedType::Decimal256 => access
                 .get_decimal256(column)
-                .map(|v| v.map(|v| digits(i256::from_le_bytes(v)))),
+                .map(|v| v.map(|v| in_precision(i256::from_le_bytes(v)))),
             _ => Ok(None),
         };
         !matches!(fits, Ok(Some(false)))

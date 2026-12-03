@@ -203,7 +203,7 @@ pub fn node_row(table: &TableReader, node_id: u64) -> Option<&[u8]> {
     table.edges_for_node(node_id).ok()?.node_data().ok()?
 }
 
-pub struct VersionedRow<'a> {
+pub(crate) struct VersionedRow<'a> {
     base: Option<&'a [u8]>,
     shard: Arc<ShardVersions>,
     local: u64,

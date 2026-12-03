@@ -53,7 +53,6 @@ pub(super) struct AuditTable<'a> {
 
 impl<'a> AuditTable<'a> {
     pub(super) fn new(
-        name: &'a str,
         table: &'a TableSpec,
         pk_idx: usize,
         reader: &'a TableReader,
@@ -63,7 +62,7 @@ impl<'a> AuditTable<'a> {
         let mut hints = vec![RowAccessHints::default(); 5];
         hints[0] = crate::build_row_access_hints(table).swap_remove(pk_idx);
         Ok(Self {
-            name,
+            name: &table.name,
             table,
             pk_idx,
             reader,

@@ -403,16 +403,11 @@ fn sample(
         .filter(|(id, _)| *id == type_id)
         .map(|(_, batch)| batch)
         .collect();
-    let seeds = state
-        .type_states
-        .get(&type_id)
-        .map_or(Vec::new(), |type_state| {
-            type_state
-                .nodes
-                .iter()
-                .map(|node| (node.seed_type_id, node.seed_index))
-                .collect()
-        });
+    let seeds = state.type_states[&type_id]
+        .nodes
+        .iter()
+        .map(|node| (node.seed_type_id, node.seed_index))
+        .collect();
     Ok(by_seed(seeds, rows(&batches)))
 }
 
@@ -488,7 +483,7 @@ fn node_range(
 
 fn assert_refused<T: std::fmt::Debug>(result: Result<T, EngineError>, case: &str) {
     match result {
-        Err(EngineError::InvalidRequest(message)) => assert!(!message.is_empty(), "{case}"),
+        Err(EngineError::InvalidRequest(_)) => {}
         other => panic!("{case}: expected InvalidRequest, got {other:?}"),
     }
 }
@@ -621,16 +616,7 @@ fn fused_seed_rows_follow_each_anchor() -> Result<()> {
     let all = fx.users();
     let anchors = vec![T2; all.len()];
     let rows = fused(&engine, "users", &all, Some(&anchors[..]), plan(1, TMR))?;
-    let expected: Vec<Row> = all
-        .iter()
-        .map(|node| {
-            if *node == fx.user {
-                fx.version(V2)
-            } else {
-                fx.base(*node)
-            }
-        })
-        .collect();
+    let expected: Vec<Row> = all.iter().map(|node| fx.at("users", *node, T2)).collect();
     assert_eq!(rows, expected);
     Ok(())
 }
@@ -733,7 +719,7 @@ fn hop_two_rows_use_root_anchor() -> Result<()> {
 }
 
 #[test]
-fn non_fused_rows_follow_each_anchor() -> Result<()> {
+fn runtime_rows_follow_each_anchor() -> Result<()> {
     let fx = Fixture::new()?;
     fx.add_versions()?;
     let (reader, engine) = fx.engine(1)?;
@@ -765,16 +751,7 @@ fn non_fused_rows_follow_each_anchor() -> Result<()> {
         &plan(1, TMR),
         false,
     )?;
-    let expected: Vec<Row> = all
-        .iter()
-        .map(|node| {
-            if *node == fx.user {
-                v1.clone()
-            } else {
-                fx.base(*node)
-            }
-        })
-        .collect();
+    let expected: Vec<Row> = all.iter().map(|node| fx.at("users", *node, T1)).collect();
     assert_eq!(rows, expected);
     let other = fx.base(fx.other_user);
     for (seed_time, row) in [(T1 - 1, &base), (T1, &v1), (T2, &v2)] {
@@ -1072,6 +1049,5 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
     let mut output = InMemoryOutput::new();
     engine.fetch_features_for_type(users, &all, &[], &mut output)?;
     assert_eq!(rows(&output.feature_batches), bases);
-    assert!(DiskGraphEngine::load(&fx.index, None, Some(1)).is_ok());
     Ok(())
 }

@@ -1663,10 +1663,10 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
 
 #[pyfunction]
 fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
-    parse_history(history_json)?;
+    let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let report = py
-        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, history_json))
+        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, &spec))
         .map_err(map_anyhow_err)?;
     serde_json::to_string(&report).map_err(map_py_err)
 }

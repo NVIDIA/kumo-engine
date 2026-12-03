@@ -128,7 +128,6 @@ pub struct ResolvedPlan<U: UnitSystem> {
     pub custom_target_temporal_create_col_idx: Option<usize>,
     pub custom_target_temporal_end_col_idx: Option<usize>,
     pub label_aliases: Vec<usize>,
-    pub label_windows: Vec<ResolvedWindow<U>>,
 }
 
 #[derive(Clone)]
@@ -288,7 +287,6 @@ pub struct ResolvedEdge {
 /// `Calendar` is used for months/years which require calendar-aware arithmetic
 /// to match Kumo's `pd.DateOffset` behavior (e.g., 3 months from Jul 1 = Oct 1,
 /// not Sep 29).
-#[derive(Clone)]
 pub enum ResolvedWindow<U: UnitSystem> {
     Fixed {
         offset_lo: Option<Dur<U>>,
@@ -721,7 +719,6 @@ pub fn resolve_plan<U: UnitSystem>(
         custom_target_temporal_create_col_idx,
         custom_target_temporal_end_col_idx,
         label_aliases: Vec::new(),
-        label_windows: Vec::new(),
     };
     resolved.timestamps = resolved
         .timestamps
@@ -730,17 +727,6 @@ pub fn resolve_plan<U: UnitSystem>(
         .filter(|&ts| resolved.fits_clock(ts))
         .collect();
     resolved.label_aliases = label_aliases(&resolved.stages, &resolved.target_alias_indices);
-    resolved.label_windows = resolved
-        .stages
-        .iter()
-        .flat_map(|stage| &stage.ops)
-        .filter(|op| resolved.label_aliases.contains(&op.alias_idx()))
-        .filter_map(|op| match op {
-            ResolvedOp::Aggregate(aggregate) => aggregate.window.clone(),
-            ResolvedOp::HasEdges(has_edges) => has_edges.window.clone(),
-            _ => None,
-        })
-        .collect();
     refuse_versioned_reads(&resolved)?;
     Ok(resolved)
 }
@@ -796,11 +782,16 @@ pub(crate) fn refuse_changed_columns(
 }
 
 fn refuse_changed_remote(path: &[ResolvedEdge], col_idx: usize, site: &str) -> TTGenResult<()> {
-    path.last()
-        .map_or(Ok(()), |edge| refuse_changed_columns(&edge.dst_table, &[col_idx], site))
+    path.last().map_or(Ok(()), |edge| {
+        refuse_changed_columns(&edge.dst_table, &[col_idx], site)
+    })
 }
 
-fn refuse_changed_entity_column(entity: EntityColumns, index: usize, site: &str) -> TTGenResult<()> {
+fn refuse_changed_entity_column(
+    entity: EntityColumns,
+    index: usize,
+    site: &str,
+) -> TTGenResult<()> {
     match entity.and_then(|(table, columns)| Some((table, columns.get(index)?.1))) {
         Some((table, col_idx)) => refuse_changed_columns(table, &[col_idx], site),
         None => Ok(()),
@@ -841,7 +832,10 @@ pub(crate) fn refuse_changed_filter(
     }
 }
 
-fn refuse_changed_stage_filter(filter: &ResolvedStageFilter, entity: EntityColumns) -> TTGenResult<()> {
+fn refuse_changed_stage_filter(
+    filter: &ResolvedStageFilter,
+    entity: EntityColumns,
+) -> TTGenResult<()> {
     let site = "a stage filter";
     match filter {
         ResolvedStageFilter::Compare {
@@ -888,11 +882,9 @@ pub(crate) fn refuse_changed_op<U: UnitSystem>(
             };
             return refuse_changed_columns(&column.table, &[column.col_idx], site);
         }
-        ResolvedOp::Autoregression(sequence) => {
-            return refuse_changed_op(&sequence.target_op, entity, &[])
-        }
-        ResolvedOp::FutureLabels(sequence) => {
-            return refuse_changed_op(&sequence.target_op, entity, &[])
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. })
+        | ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            return refuse_changed_op(target_op, entity, &[])
         }
         ResolvedOp::Compare(_) | ResolvedOp::LogicalOp(_) => return Ok(()),
     };
@@ -907,8 +899,11 @@ pub(crate) fn refuse_changed_op<U: UnitSystem>(
 
 fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<()> {
     let entity = plan.entity_table.as_ref();
-    let times: Vec<usize> =
-        plan.entity_time_col_idx.into_iter().chain(plan.entity_valid_to_col_idx).collect();
+    let times: Vec<usize> = plan
+        .entity_time_col_idx
+        .into_iter()
+        .chain(plan.entity_valid_to_col_idx)
+        .collect();
     refuse_changed_columns(entity, &times, "the entity time columns")?;
     if let Some(filter) = &plan.entity_filter {
         refuse_changed_filter(filter, None, None, "the entity filter")?;
@@ -934,9 +929,15 @@ impl<U: UnitSystem> ResolvedPlan<U> {
     }
 
     pub fn label_end(&self, tau: Abs<U>) -> Abs<U> {
-        self.label_windows
+        self.stages
             .iter()
-            .filter_map(|window| window.bounds(tau))
+            .flat_map(|stage| &stage.ops)
+            .filter(|op| self.label_aliases.contains(&op.alias_idx()))
+            .filter_map(|op| match op {
+                ResolvedOp::Aggregate(aggregate) => aggregate.window.as_ref()?.bounds(tau),
+                ResolvedOp::HasEdges(has_edges) => has_edges.window.as_ref()?.bounds(tau),
+                _ => None,
+            })
             .map(|(_, end)| end)
             .max()
             .unwrap_or(tau)

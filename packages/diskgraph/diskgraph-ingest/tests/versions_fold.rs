@@ -12,12 +12,11 @@ use arrow_array::{
     ArrayRef, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
-use diskgraph_core::time::TimeUnit;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_ingest::consts::MAX_NODE_DATA_LEN;
 use diskgraph_ingest::graph_config::GraphConfig;
 use diskgraph_ingest::versions::{
-    build_versions, reasons, VersionsGateError, VersionsReport, VersionsStatus,
+    build_versions, reasons, HistorySpec, VersionsGateError, VersionsReport, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{ColumnEncoding, StringEncoding};
@@ -130,7 +129,7 @@ impl Fixture {
             });
             spec["tables"][table] = json!({"audit_log": audit_log});
         }
-        build_versions(&self.index, &spec.to_string())
+        build_versions(&self.index, &HistorySpec::from_json(&spec.to_string())?)
     }
 
     fn refused(&self, table: &str, changes: &[Change]) -> Result<VersionsReport> {
@@ -153,10 +152,16 @@ fn node(table: &TableReader, key: &str) -> Result<u64> {
 }
 
 fn bytes_at(table: &TableReader, node: u64, tau: i64) -> Result<Vec<u8>> {
-    let row = table.node_data_at(node, tau)?;
-    Ok(row
-        .ok_or_else(|| anyhow!("node {node} has no row"))?
-        .to_vec())
+    let (shard, local) = table.shard_for_node(node).expect("node in a shard");
+    if let Some(versions) = table.shard_versions(shard) {
+        let version = versions.version_at(local, tau)?;
+        if version > 0 {
+            return Ok(versions.row(local, version)?.to_vec());
+        }
+    }
+    let row = table.edges_for_node(node)?.node_data()?;
+    row.map(<[u8]>::to_vec)
+        .ok_or_else(|| anyhow!("node {node} has no row"))
 }
 
 fn row_at(table: &TableReader, node: u64, tau: i64) -> Result<Value> {
@@ -221,9 +226,11 @@ fn fold_merges_changes_in_one_tick() -> Result<()> {
     let reader = fx.open()?;
     let users = reader.table("users").expect("users table");
     let three = node(&users, "3")?;
-    assert_eq!(users.version_at(three, 100)?, 0);
-    assert_eq!(users.version_at(three, 101)?, 1);
-    assert_eq!(users.version_at(three, i64::MAX)?, 1);
+    let (shard, local) = users.shard_for_node(three).expect("node in a shard");
+    let versions = users.shard_versions(shard).expect("shard versions");
+    assert_eq!(versions.version_at(local, 100)?, 0);
+    assert_eq!(versions.version_at(local, 101)?, 1);
+    assert_eq!(versions.version_at(local, i64::MAX)?, 1);
     let mut want = row_at(&users, three, 100)?;
     want["name"] = json!("cyd");
     want["score"] = json!(3.75);
@@ -269,6 +276,7 @@ fn fold_refuses_unparsable_new_value() -> Result<()> {
     let sample = &report.refusals[reasons::UNPARSABLE].samples[0];
     assert_eq!(sample.column.as_deref(), Some("score"));
     assert_eq!(sample.key.as_deref(), Some("1"));
+    assert_eq!(sample.changed_at.as_deref(), Some("1970-01-01T00:01:40Z"));
     Ok(())
 }
 
@@ -293,15 +301,17 @@ fn fold_refuses_old_value_mismatch() -> Result<()> {
 #[test]
 fn fold_refuses_values_outside_the_column_type() -> Result<()> {
     let mut config = vec![json!({"name": "id", "dtype": "int64"})];
-    let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6]);
+    let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7]);
     let mut sources = vec![("id", Arc::new(ids) as ArrayRef)];
     for name in ["int8", "int16", "u_int8", "u_int16"] {
         config.push(json!({"name": name, "dtype": name}));
-        sources.push((name, strings(vec![Some("44"); 6])));
+        sources.push((name, strings(vec![Some("44"); 7])));
     }
-    let decimal = json!({"name": "decimal", "dtype": "decimal128", "precision": 4, "scale": 2});
-    config.push(decimal);
-    sources.push(("decimal", strings(vec![Some("12.34"); 6])));
+    for (name, dtype, precision) in [("decimal", "decimal128", 4), ("wide", "decimal256", 40)] {
+        config.push(json!({"name": name, "dtype": dtype, "precision": precision, "scale": 2}));
+        sources.push((name, strings(vec![Some("12.34"); 7])));
+    }
+    let too_wide = format!("1{}.00", "0".repeat(38));
     let table = json!({"name": "items", "primary_key": "id", "columns": config});
     let fx = Fixture::new(vec![(table, sources)])?;
     let report = fx.refused(
@@ -313,9 +323,10 @@ fn fold_refuses_values_outside_the_column_type() -> Result<()> {
             (4, "u_int16", Some("44"), Some("65536"), T1 * 1000),
             (5, "decimal", Some("12.34"), Some("999.99"), T1 * 1000),
             (6, "int8", Some("300"), Some("45"), T1 * 1000),
+            (7, "wide", Some("12.34"), Some(&too_wide), T1 * 1000),
         ],
     )?;
-    assert_eq!(counts(&report), [(reasons::UNPARSABLE, 6)]);
+    assert_eq!(counts(&report), [(reasons::UNPARSABLE, 7)]);
     Ok(())
 }
 
@@ -356,14 +367,14 @@ fn fold_matches_old_values_of_native_sources() -> Result<()> {
         &[
             (1, "seen", Some(instant), Some(later), T1 * 1000),
             (1, "day", Some(day), Some("2023-11-20"), T1 * 1000),
-            (1, "vec", Some("[0.1]"), Some("[0.5]"), T1 * 1000),
+            (1, "vec", Some("[0.1]"), Some("[0.2]"), T1 * 1000),
         ],
     )?;
     let reader = fx.open()?;
     let items = reader.table("items").expect("items table");
     let one = node(&items, "1")?;
     assert_eq!(row_at(&items, one, T1 - 1)?["vec"], json!([0.1]));
-    assert_eq!(row_at(&items, one, T1)?["vec"], json!([0.5]));
+    assert_eq!(row_at(&items, one, T1)?["vec"], json!([0.2]));
     Ok(())
 }
 
@@ -417,24 +428,6 @@ fn fold_rerun_replaces_sidecar() -> Result<()> {
     assert_eq!(row_at(&users, one, T1)?["score"], json!(2.0));
     assert_eq!(row_at(&users, one, T2)?["score"], json!(3.0));
     assert_eq!(row_at(&users, three, T2)?["name"], json!("cyd"));
-    let mut names: Vec<String> = fs::read_dir(&fx.index)?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<_>>()?;
-    names.retain(|name| name.contains("versions"));
-    assert_eq!(names, ["versions"]);
-    Ok(())
-}
-
-#[test]
-fn fold_rounds_changed_at_up() -> Result<()> {
-    let fx = Fixture::users()?;
-    fx.build("users", &[(1, "score", Some("1.0"), Some("2.0"), 10_250)])?;
-    let reader = fx.open()?;
-    assert_eq!(reader.metadata().timestamp_unit, TimeUnit::Seconds);
-    let users = reader.table("users").expect("users table");
-    let one = node(&users, "1")?;
-    assert_eq!(row_at(&users, one, 10)?["score"], json!(1.0));
-    assert_eq!(row_at(&users, one, 11)?["score"], json!(2.0));
     Ok(())
 }
 

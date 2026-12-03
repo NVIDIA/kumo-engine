@@ -23,15 +23,11 @@ class Oracle:
 
     def state_at(self, user_id, tau):
         state = dict(self.base[user_id])
-        for tick, _raw, _order, column, new in self.changes.get(user_id, []):
+        for tick, _raw, column, new in self.changes.get(user_id, []):
             if tick > tau:
                 break
             state[column] = new
         return state
-
-
-def _parse(column, text):
-    return float(text) if column == "score" else text
 
 
 def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, seed=7, num_shards=4):
@@ -39,26 +35,24 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
 
-    user_ids = np.arange(n_users, dtype=np.int64)
     signup = START + rng.integers(0, 180 * DAY, n_users)
     tiers = rng.choice(TIERS, n_users)
     scores = np.round(rng.uniform(0, 100, n_users), 2)
-    statuses = np.array(["active"] * n_users)
     pq.write_table(pa.table({
-        "user_id": pa.array(user_ids),
+        "user_id": np.arange(n_users, dtype=np.int64),
         "signup_ts": pa.array(signup * 1_000_000, type=pa.timestamp("us")),
-        "tier": pa.array(tiers),
-        "score": pa.array(scores),
-        "status": pa.array(statuses),
+        "tier": tiers,
+        "score": scores,
+        "status": ["active"] * n_users,
     }), out / "users.parquet")
 
     order_users = rng.integers(0, n_users, n_orders)
     order_time = signup[order_users] + rng.integers(DAY, 300 * DAY, n_orders)
     pq.write_table(pa.table({
-        "order_id": pa.array(np.arange(n_orders, dtype=np.int64)),
-        "user_id": pa.array(order_users.astype(np.int64)),
+        "order_id": np.arange(n_orders, dtype=np.int64),
+        "user_id": order_users,
         "order_time": pa.array(order_time * 1_000_000, type=pa.timestamp("us")),
-        "amount": pa.array(np.round(rng.uniform(1, 500, n_orders), 2)),
+        "amount": np.round(rng.uniform(1, 500, n_orders), 2),
     }), out / "orders.parquet")
 
     base = {
@@ -67,7 +61,6 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
     }
     rows = {"user_id": [], "column_name": [], "old_value": [], "new_value": [], "changed_at": []}
     changes = {}
-    order = 0
     for u in rng.choice(n_users, int(n_users * changed_share), replace=False):
         u = int(u)
         current = dict(base[u])
@@ -82,30 +75,21 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
                 if column == "tier":
                     new = str(rng.choice([t for t in TIERS if t != current["tier"]]))
                 elif column == "score":
-                    new = f"{round(float(rng.uniform(0, 100)), 2)}"
+                    new = round(float(rng.uniform(0, 100)), 2)
                 else:
                     new = str(rng.choice([s for s in STATUSES if s != current["status"]]))
-                old = f"{current[column]}" if column != "score" else repr(current[column])
                 rows["user_id"].append(u)
                 rows["column_name"].append(column)
-                rows["old_value"].append(old)
-                rows["new_value"].append(new)
+                rows["old_value"].append(str(current[column]))
+                rows["new_value"].append(str(new))
                 rows["changed_at"].append(changed_at)
                 tick = math.ceil(changed_at / 1_000_000)
-                changes.setdefault(u, []).append((tick, changed_at, order, column, _parse(column, new)))
-                current[column] = _parse(column, new)
-                order += 1
-    perm = rng.permutation(len(rows["user_id"]))
-    table = pa.table({
-        "user_id": pa.array(np.array(rows["user_id"], dtype=np.int64)[perm]),
-        "column_name": pa.array(np.array(rows["column_name"])[perm]),
-        "old_value": pa.array(np.array(rows["old_value"])[perm]),
-        "new_value": pa.array(np.array(rows["new_value"])[perm]),
-        "changed_at": pa.array(np.array(rows["changed_at"], dtype=np.int64)[perm], type=pa.timestamp("us")),
-    })
-    pq.write_table(table, out / "users_audit.parquet")
+                changes.setdefault(u, []).append((tick, changed_at, column, new))
+                current[column] = new
+    audit = pa.table({**rows, "changed_at": pa.array(rows["changed_at"], type=pa.timestamp("us"))})
+    pq.write_table(audit.take(rng.permutation(audit.num_rows)), out / "users_audit.parquet")
     for u in changes:
-        changes[u].sort(key=lambda c: (c[0], c[1], c[2]))
+        changes[u].sort(key=lambda c: c[:2])
 
     config = {
         "dataset_name": "versioned_e2e",
