@@ -93,6 +93,11 @@ Before returning code:
 - If the active host adapter restricts a semantic type, confirm the generated code includes the
   adapter's runtime type guard before `graph.snapshot()`.
 - Confirm that the output table in the generated code matches the output location from the original request.
+- In every read-only check cell, quote each table and column name exactly as preflight listed
+  it (`"orders"`, `"delivered_date"`): Snowflake upper-cases an unquoted name, and a lower-case
+  table then "does not exist or not authorized". When a check cell fails, fix the cell and keep
+  it; never remove a check to get the notebook through. Its printed result is what the report
+  leads with.
 - Check against known error patterns in `kumoai-reference/references/troubleshooting_signals.md`.
 
 ---
