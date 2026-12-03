@@ -46,6 +46,7 @@ from kumo.pytorch.contract.sample import (
     SampleRequest,
     SampleSpec,
     TargetValue,
+    TimeDecay,
     TimeWindow,
 )
 from kumo.pytorch.contract.schema import (
@@ -108,6 +109,7 @@ __all__ = [
     "SampleRequest",
     "SampleSpec",
     "TargetValue",
+    "TimeDecay",
     "TimeWindow",
     "NON_TEMPORAL",
     "DataSchema",

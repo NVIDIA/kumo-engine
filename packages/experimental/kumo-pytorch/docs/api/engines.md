@@ -298,6 +298,8 @@ class DiskGraphEngine(
     random_seed: int | None = 0,
     num_shards: int = 1,
     encoder_cutoffs: Sequence[str | int | datetime | date | None] = (),
+    weight_dtype: Literal['float32', 'float16', 'uint32', 'uint16', 'byte'] = 'float32',
+    weight_index: bool = True,
 )
 ```
 
@@ -342,6 +344,8 @@ describe the engine's storage; they are not constructor selectors.
 - `num_threads`: native sampling threads.
 - `random_seed`: native uniform-neighbor sampling seed; defaults to zero. `None` uses fresh randomness. A fixed seed repeats selections for the same index and sampling plan across epochs. This is independent of the seed used by `Task.batches` for anchor shuffling. Rebuilding an index can change selections because native sampling uses physical node IDs.
 - `num_shards`: index shards.
+- `weight_dtype`: how `RelationSpec.weight` values are stored. `"float16"`, `"uint16"` and `"byte"` shrink each edge but round its weight.
+- `weight_index`: build DiskGraph's weight index for rows with at least 2,048 edges, which makes undecayed weighted draws fast on large rows at 28-36 bytes per indexed edge. `False` scans those rows instead.
 - `encoder_cutoffs`: `encoder_cutoff` values whose column statistics an ingest computes.
 
 #### `DiskGraphEngine.from_snapshot`

@@ -592,7 +592,7 @@ class _Reads:
                         self.column(route.table, clock, "time column")
                     time = (
                         (clock, None, 0)
-                        if clock is not None and traversal.strategy == "recent"
+                        if clock is not None and traversal.strategy in {"recent", "weighted"}
                         else None
                     )
                     if traversal.strategy == "recent" and clock is not None:
@@ -609,8 +609,9 @@ class _Reads:
                         read = _Read(
                             route,
                             origin,
-                            f"{origin} samples {traversal.fanout} uniformly from every "
-                            "matching row",
+                            f"{origin} samples {traversal.fanout} "
+                            + ("by weight" if traversal.strategy == "weighted" else "uniformly")
+                            + " from every matching row",
                             "uniform sample",
                             time,
                         )

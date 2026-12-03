@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1477,3 +1478,173 @@ def test_diskgraph_reads_parquet_anchor_tables_with_external_labels(tmp_path: Pa
             assert got[0].targets["is_fraud"]["values"].tolist() == [1.0, 0.0]
             test_batch = next(iter(from_table.batches(split="test", output_format=output_format)))
             assert test_batch.targets["is_fraud"]["values"].tolist() == [1.0]
+
+
+@pytest.mark.parametrize("weight", ["amount", "flag * 99999 + 1"])
+def test_weighted_graph_sample_draws_by_weight_before_the_anchor(tmp_path: Path, weight) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    users = tmp_path / "users.parquet"
+    events = tmp_path / "events.parquet"
+    pq.write_table(pa.table({"user_id": [1]}), users)
+    # 3,000 events reach the native weight index; the 10 newest are heavy but in the future.
+    heavy = set(range(10)) | set(range(2990, 3000))
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": list(range(3000)),
+                "user_id": [1] * 3000,
+                "occurred_at": [datetime(2024, 1, 1) + timedelta(minutes=i) for i in range(3000)],
+                "amount": [1e5 if i in heavy else 1.0 for i in range(3000)],
+                "flag": [int(i in heavy) for i in range(3000)],
+            }
+        ),
+        events,
+    )
+
+    def contract(relation_weight):
+        schema = api.DataSchema(
+            tables=(
+                api.TableSpec(
+                    "users", "user_id", {"user_id": api.DType("int64")},
+                    time_column=api.NON_TEMPORAL,
+                ),
+                api.TableSpec(
+                    "events",
+                    "event_id",
+                    {
+                        "event_id": api.DType("int64"),
+                        "user_id": api.DType("int64"),
+                        "occurred_at": api.DType("timestamp", unit="s", timezone="UTC"),
+                        "amount": api.DType("float64"),
+                        "flag": api.DType("int64"),
+                    },
+                    time_column="occurred_at",
+                ),
+            ),
+            relations=(
+                api.RelationSpec(
+                    "user_events", "users", "user_id", "events", "user_id",
+                    weight=relation_weight,
+                ),
+            ),
+        )
+        return api.DataLoaderSpec(
+            schema,
+            api.SampleSpec(
+                entity=api.EntitySpec("users", entity_type="user"),
+                neighborhoods={
+                    "history": api.NeighborhoodSpec(
+                        (
+                            api.GraphLayer(
+                                (api.GraphSample("user_events", 10, strategy="weighted"),)
+                            ),
+                        )
+                    )
+                },
+            ),
+            api.BatchSpec(
+                inputs={"graph": api.Input(api.NeighborhoodSource("history"), api.Graph(), None)},
+                batching=api.Batching(max_samples=1),
+            ),
+        )
+
+    dataset = api.Dataset({"users": api.Parquet(str(users)), "events": api.Parquet(str(events))})
+    engine = api.DiskGraphEngine(num_threads=1)
+    unweighted = contract(None)
+    assert any(issue.path.endswith(".strategy") for issue in api.check(unweighted, dataset, engine))
+    # An undeclared weight keeps existing contract fingerprints.
+    assert '"weight"' not in unweighted.to_json()
+    request = api.SampleRequest("one", 1, datetime(2024, 1, 2))
+    with api.prepare(contract(weight), dataset, engine) as plan:
+        graph = next(plan.materialize((request,)).request_batches((request,))).inputs["graph"]
+    assert sorted(graph["nodes"]["events"]["ids"].tolist()) == list(range(10))
+    assert list(engine.index.rglob("weighted.bin"))
+    with pytest.raises(Exception, match="missing"):
+        with api.prepare(contract("missing * 2"), dataset, api.DiskGraphEngine(num_threads=1)):
+            pass
+
+
+@pytest.mark.parametrize(
+    "decay, weight, options",
+    [
+        # Half-life one minute: a row 30 minutes old has 2**-30 of the newest row's chance.
+        (api.TimeDecay(60), None, {}),
+        # Linear weight reaches zero at ten minutes; older rows can never be drawn.
+        (api.TimeDecay(300, "linear"), None, {}),
+        # Decay multiplies the stored weight, here kept as unindexed float16.
+        (api.TimeDecay(60), "amount", {"weight_dtype": "float16", "weight_index": False}),
+    ],
+)
+def test_weighted_decay_and_weight_storage(tmp_path: Path, decay, weight, options) -> None:
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    users, events = tmp_path / "users.parquet", tmp_path / "events.parquet"
+    pq.write_table(pa.table({"user_id": [1]}), users)
+    pq.write_table(
+        pa.table(
+            {
+                "event_id": list(range(3000)),
+                "user_id": [1] * 3000,
+                "occurred_at": [datetime(2024, 1, 1) + timedelta(minutes=i) for i in range(3000)],
+                "amount": [1.0] * 3000,
+            }
+        ),
+        events,
+    )
+    schema = api.DataSchema(
+        tables=(
+            api.TableSpec(
+                "users", "user_id", {"user_id": api.DType("int64")}, time_column=api.NON_TEMPORAL
+            ),
+            api.TableSpec(
+                "events",
+                "event_id",
+                {
+                    "event_id": api.DType("int64"),
+                    "user_id": api.DType("int64"),
+                    "occurred_at": api.DType("timestamp", unit="s", timezone="UTC"),
+                    "amount": api.DType("float64"),
+                },
+                time_column="occurred_at",
+            ),
+        ),
+        relations=(
+            api.RelationSpec("user_events", "users", "user_id", "events", "user_id", weight=weight),
+        ),
+    )
+    sample = api.GraphSample("user_events", 10, strategy="weighted", decay=decay)
+    contract = api.DataLoaderSpec(
+        schema,
+        api.SampleSpec(
+            entity=api.EntitySpec("users", entity_type="user"),
+            neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((sample,)),))},
+        ),
+        api.BatchSpec(
+            inputs={"graph": api.Input(api.NeighborhoodSource("history"), api.Graph(), None)},
+            batching=api.Batching(max_samples=1),
+        ),
+    )
+    dataset = api.Dataset({"users": api.Parquet(str(users)), "events": api.Parquet(str(events))})
+    engine = api.DiskGraphEngine(num_threads=1, **options)
+    assert not api.check(contract, dataset, engine)
+    # Anchor at event 1,500: rows after it stay hidden; ages count back from it.
+    request = api.SampleRequest("one", 1, datetime(2024, 1, 2, 1))
+    with api.prepare(contract, dataset, engine) as plan:
+        graph = next(plan.materialize((request,)).request_batches((request,))).inputs["graph"]
+    picked = graph["nodes"]["events"]["ids"].tolist()
+    assert len(set(picked)) == 10
+    assert all(1500 - 30 <= event <= 1500 for event in picked)
+    if decay.shape == "linear":
+        assert all(event > 1500 - 10 for event in picked)
+    if options:
+        config = json.loads((engine.index / "diskgraph_config.json").read_text())
+        [events_table] = [table for table in config["tables"] if table["name"] == "events"]
+        [stored] = [fk["reverse"]["weight"] for fk in events_table["fkeys"]]
+        assert stored["dtype"] == "float16" and stored["sampling_index"] is False
+        assert not list(engine.index.rglob("weighted.bin"))
+    # Samples without decay keep their contract fingerprints.
+    plain = replace(sample, strategy="recent", decay=None)
+    neighborhoods = {"history": api.NeighborhoodSpec((api.GraphLayer((plain,)),))}
+    undecayed = replace(contract, sample=replace(contract.sample, neighborhoods=neighborhoods))
+    assert '"decay"' not in undecayed.to_json()
