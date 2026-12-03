@@ -993,6 +993,207 @@ fn validate_empty_column_name() {
     assert_err_contains(meta, "table User has empty column name");
 }
 
+fn sort_key_config(owner: &str, patch: &serde_json::Value) -> GraphConfig {
+    let source = serde_json::json!({"type": "parquet", "paths": ["t.parquet"]});
+    let columns = |names: &[&str]| -> serde_json::Value {
+        names
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "ingested_dtype": "int64"}))
+            .collect()
+    };
+    let edge = serde_json::json!({
+        "src_fk": {"edge_column": "user_id", "ref_table": "User"},
+        "dst_fk": {"edge_column": "device_id", "ref_table": "Device"}
+    });
+    let mut config = serde_json::json!({"dataset_name": "sort_keys", "tables": [
+        {"name": "User", "primary_key": "id", "columns": columns(&["id", "manager_id"]),
+         "fkeys": [{"src_column": "manager_id", "dst_table": "User"}], "source": source},
+        {"name": "Device", "primary_key": "id", "columns": columns(&["id"]), "source": source},
+        {"name": "Order", "columns": columns(&["user_id"]),
+         "fkeys": [{"src_column": "user_id", "dst_table": "User"}], "source": source},
+        {"name": "Owns", "columns": columns(&["user_id", "device_id"]), "edge_table": edge,
+         "source": source},
+        {"name": "Uses", "columns": columns(&["user_id", "device_id"]), "edge_table": edge,
+         "source": source}
+    ]});
+    let table = config["tables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|table| table["name"] == owner)
+        .unwrap();
+    let relation = if table["edge_table"].is_object() {
+        &mut table["edge_table"]
+    } else {
+        &mut table["fkeys"][0]
+    };
+    for (key, value) in patch.as_object().unwrap() {
+        relation[key] = value.clone();
+    }
+    serde_json::from_value(config).unwrap()
+}
+
+fn time(table: &str) -> serde_json::Value {
+    serde_json::json!({"table": table, "column": "at", "unit": "s"})
+}
+
+fn weight(table: &str) -> serde_json::Value {
+    serde_json::json!({"table": table, "expr": "w", "dtype": "float32"})
+}
+
+fn check_sort_key_cases(cases: Vec<(&str, serde_json::Value, Vec<&str>)>) {
+    let failures: Vec<String> = cases
+        .into_iter()
+        .filter_map(|(owner, patch, expected)| {
+            let actual: Vec<String> = match sort_key_config(owner, &patch).validate() {
+                Ok(()) => Vec::new(),
+                Err(error) => error.to_string().lines().map(String::from).collect(),
+            };
+            (actual != expected)
+                .then(|| format!("{owner} {patch}: expected {expected:?}, got {actual:?}"))
+        })
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
+fn validate_fkey_sort_key_tables() {
+    check_sort_key_cases(vec![
+        ("Order", serde_json::json!({"forward": {"time": time("User")}}), vec![]),
+        ("Order", serde_json::json!({"reverse": {"time": time("Order")}}), vec![]),
+        ("Order", serde_json::json!({"forward": {"weight": weight("User")}}), vec![]),
+        ("Order", serde_json::json!({"reverse": {"weight": weight("Order")}}), vec![]),
+        ("User", serde_json::json!({"forward": {"time": time("User")}}), vec![]),
+        ("User", serde_json::json!({"reverse": {"time": time("User")}}), vec![]),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("Order")}}),
+            vec!["table Order fkey user_id forward time sort key names table Order, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"reverse": {"time": time("User")}}),
+            vec!["table Order fkey user_id reverse time sort key names table User, but for the reverse edge, ingest reads this value at the destination node in table Order. Name table Order."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"weight": weight("Order")}}),
+            vec!["table Order fkey user_id forward weight sort key names table Order, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"reverse": {"weight": weight("User")}}),
+            vec!["table Order fkey user_id reverse weight sort key names table User, but for the reverse edge, ingest reads this value at the destination node in table Order. Name table Order."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("Device")}}),
+            vec!["table Order fkey user_id forward time sort key names table Device, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("Missing")}}),
+            vec!["table Order fkey user_id forward time sort key names table Missing, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("user")}}),
+            vec!["table Order fkey user_id forward time sort key names table user, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"reverse": {"time": time("Owns")}}),
+            vec!["table Order fkey user_id reverse time sort key names table Owns, but for the reverse edge, ingest reads this value at the destination node in table Order. Name table Order."],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("Order"), "weight": weight("Device")}}),
+            vec![
+                "table Order fkey user_id forward time sort key names table Order, but for the forward edge, ingest reads this value at the destination node in table User. Name table User.",
+                "table Order fkey user_id forward weight sort key names table Device, but for the forward edge, ingest reads this value at the destination node in table User. Name table User.",
+            ],
+        ),
+        (
+            "Order",
+            serde_json::json!({"forward": {"time": time("User"), "weight": weight("Order")}}),
+            vec!["table Order fkey user_id forward weight sort key names table Order, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+    ]);
+}
+
+#[test]
+fn validate_edge_table_sort_key_tables() {
+    check_sort_key_cases(vec![
+        ("Owns", serde_json::json!({"forward": {"time": time("Owns")}}), vec![]),
+        ("Owns", serde_json::json!({"forward": {"time": time("Device")}}), vec![]),
+        ("Owns", serde_json::json!({"reverse": {"time": time("Owns")}}), vec![]),
+        ("Owns", serde_json::json!({"reverse": {"time": time("User")}}), vec![]),
+        ("Owns", serde_json::json!({"forward": {"weight": weight("Device")}}), vec![]),
+        ("Owns", serde_json::json!({"reverse": {"weight": weight("Owns")}}), vec![]),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"time": time("User")}}),
+            vec!["edge table Owns fkey device_id forward time sort key names table User, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"reverse": {"time": time("Device")}}),
+            vec!["edge table Owns fkey user_id reverse time sort key names table Device, but for the reverse edge, ingest reads this value at the edge row in table Owns or at the destination node in table User. Name table Owns or User."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"time": time("Uses")}}),
+            vec!["edge table Owns fkey device_id forward time sort key names table Uses, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"reverse": {"time": time("Order")}}),
+            vec!["edge table Owns fkey user_id reverse time sort key names table Order, but for the reverse edge, ingest reads this value at the edge row in table Owns or at the destination node in table User. Name table Owns or User."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"time": time("Missing")}}),
+            vec!["edge table Owns fkey device_id forward time sort key names table Missing, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"time": time("device")}}),
+            vec!["edge table Owns fkey device_id forward time sort key names table device, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"weight": weight("User")}}),
+            vec!["edge table Owns fkey device_id forward weight sort key names table User, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"reverse": {"weight": weight("Device")}}),
+            vec!["edge table Owns fkey user_id reverse weight sort key names table Device, but for the reverse edge, ingest reads this value at the edge row in table Owns or at the destination node in table User. Name table Owns or User."],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": {"time": time("Owns"), "weight": weight("User")}}),
+            vec!["edge table Owns fkey device_id forward weight sort key names table User, but for the forward edge, ingest reads this value at the edge row in table Owns or at the destination node in table Device. Name table Owns or Device."],
+        ),
+    ]);
+}
+
+#[test]
+fn validate_one_way_fkey_skips_reverse_sort_key() {
+    check_sort_key_cases(vec![
+        (
+            "Order",
+            serde_json::json!({"bidirectional": false, "reverse": {"time": time("User")}}),
+            vec![],
+        ),
+        (
+            "Order",
+            serde_json::json!({"bidirectional": false, "forward": {"time": time("Order")}}),
+            vec!["table Order fkey user_id forward time sort key names table Order, but for the forward edge, ingest reads this value at the destination node in table User. Name table User."],
+        ),
+    ]);
+}
+
 // ============================================================================
 // Tests for new schema types: DataSource, TimeSpec, WeightSpec, DirectionSpec,
 // FKeySpec

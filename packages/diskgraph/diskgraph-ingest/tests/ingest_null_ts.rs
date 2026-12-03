@@ -95,7 +95,7 @@ fn test_null_timestamp_metrics_and_filtering() -> Result<()> {
                     {
                         "src_column": "target_id",
                         "dst_table": "TableWithPK",
-                        "forward": {"time": {"table": "TableNoPK", "column": "ts", "unit": "s"}}
+                        "reverse": {"time": {"table": "TableNoPK", "column": "ts", "unit": "s"}}
                     }
                 ]
             }

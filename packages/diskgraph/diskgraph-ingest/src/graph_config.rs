@@ -606,6 +606,14 @@ pub struct DirectionSpec {
     pub weight: Option<WeightSpec>,
 }
 
+fn sort_key_tables(spec: Option<&DirectionSpec>) -> impl Iterator<Item = (&'static str, &str)> {
+    spec.into_iter().flat_map(|spec| {
+        let time = spec.time.as_ref().map(|t| ("time", t.table.as_str()));
+        let weight = spec.weight.as_ref().map(|w| ("weight", w.table.as_str()));
+        time.into_iter().chain(weight)
+    })
+}
+
 /// Foreign key specification defining a 1:N relationship.
 /// Defines an edge from this table to another table's primary key.
 ///
@@ -1191,6 +1199,22 @@ impl GraphConfig {
         // Validate embedded fkeys on regular tables
         for table in &self.tables {
             for fkey in &table.fkeys {
+                let reverse = fkey.reverse.as_ref().filter(|_| fkey.bidirectional);
+                for (direction, spec, allowed) in [
+                    ("forward", fkey.forward.as_ref(), fkey.dst_table.as_str()),
+                    ("reverse", reverse, table.name.as_str()),
+                ] {
+                    for (kind, named) in sort_key_tables(spec) {
+                        if named != allowed {
+                            errors.push(format!(
+                                "table {} fkey {} {direction} {kind} sort key names table {named}, \
+                                 but for the {direction} edge, ingest reads this value at the \
+                                 destination node in table {allowed}. Name table {allowed}.",
+                                table.name, fkey.src_column
+                            ));
+                        }
+                    }
+                }
                 let ref_table = match table_map.get(fkey.dst_table.as_str()) {
                     Some(t) => *t,
                     None => {
@@ -1239,6 +1263,25 @@ impl GraphConfig {
         // Validate edge tables
         for table in &self.tables {
             if let Some(edge) = &table.edge_table {
+                for (direction, spec, fk) in [
+                    ("forward", edge.forward.as_ref(), &edge.dst_fk),
+                    ("reverse", edge.reverse.as_ref(), &edge.src_fk),
+                ] {
+                    for (kind, named) in sort_key_tables(spec) {
+                        if named != table.name && named != fk.ref_table {
+                            errors.push(format!(
+                                "edge table {edge_table} fkey {} {direction} {kind} sort key \
+                                 names table {named}, but for the {direction} edge, ingest \
+                                 reads this value at the edge row in table {edge_table} or at \
+                                 the destination node in table {node_table}. Name table \
+                                 {edge_table} or {node_table}.",
+                                fk.edge_column,
+                                edge_table = table.name,
+                                node_table = fk.ref_table
+                            ));
+                        }
+                    }
+                }
                 for fk in [&edge.src_fk, &edge.dst_fk] {
                     let ref_table = match table_map.get(fk.ref_table.as_str()) {
                         Some(t) => *t,
