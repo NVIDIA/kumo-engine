@@ -19,6 +19,7 @@ def main():
         'format-check': [sys.executable, '-m', 'isort', '--settings-path', str(CONFIG / 'setup.cfg'), '--check-only'],
         'types': [sys.executable, '-m', 'pyright', '-p', str(CONFIG / 'pyrightconfig.json')],
         'pre-commit': [sys.executable, '-m', 'pre_commit'],
+        'layout-check': [sys.executable, 'development/tooling/check_layout.py'],
     }
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         print('Usage: ./dev {' + ','.join(commands) + '} [arguments...]')
