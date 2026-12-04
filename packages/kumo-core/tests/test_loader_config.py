@@ -43,3 +43,10 @@ def test_missing_linux_shared_memory_preserves_workers(monkeypatch):
 
     monkeypatch.setattr(config.os, 'statvfs', unavailable, raising=False)
     assert config.shm_safe_num_workers(8) == 8
+
+
+def test_packed_batch_ipc_defaults_and_override() -> None:
+    """Local packed transport is enabled with an explicit compatibility switch."""
+    assert config.LoaderKwargs(num_workers=0).packed_batch_ipc is True
+    configured = config.LoaderKwargs(num_workers=2, packed_batch_ipc=False)
+    assert configured.packed_batch_ipc is False

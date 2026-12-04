@@ -1031,6 +1031,7 @@ class DiskgraphNestedTrainer(Trainer):
             runtime_worker_id=getattr(self, '_runtime_worker_id', 0),
             num_workers=self.loader_kwargs.num_workers,
             pin_memory=self.loader_kwargs.pin_memory,
+            packed_batch_ipc=self.loader_kwargs.packed_batch_ipc,
             persistent_workers=self.loader_kwargs.persistent_workers,
             prefetch_factor=self.loader_kwargs.prefetch_factor,
             task_type=self.task.task_type.value,
