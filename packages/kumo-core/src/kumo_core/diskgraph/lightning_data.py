@@ -34,6 +34,8 @@ from diskgraph.sampling_plan import SamplingPlan
 from torch._utils import ExceptionWrapper
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from kumo_core.diskgraph.hetero_batch import unpack_hetero_batch
+from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.diskgraph.runtime_adapter import (
     MapperBank,
     engine_int64_to_ns,
@@ -442,7 +444,7 @@ class _WorkerPoolIterator(Iterator[Any]):
         if iterator is None:
             raise StopIteration
         try:
-            batch = next(iterator)
+            batch = unpack_hetero_batch(next(iterator).batch)
         except StopIteration:
             self.close('stop-iteration')
             raise
@@ -2553,6 +2555,8 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         # Pin fork: py3.14's default (forkserver) pickles the dataset and crashes
         # re-initializing CUDA in a worker; fork inherits via COW and never pickles.
         if loader_num_workers > 0:
+            loader_kwargs["collate_fn"] = _PackedCollate(
+                loader_kwargs["collate_fn"])
             # multiprocessing_context is only valid with worker processes
             # (PyTorch errors if set when num_workers == 0).
             loader_kwargs['multiprocessing_context'] = 'fork'
@@ -2708,17 +2712,9 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return max_steps
 
     def _to_hetero_train(self, batch: RuntimeBatch) -> Any:
-        r"""Collate for the TRAIN loader, which does not need ``.pkey``.
+        """Omit unused key metadata during training.
 
-        Building it is not free: the primary key arrives as an Arrow column
-        and becomes a numpy *object* array via ``to_pylist()``, one Python
-        object per row per namespace, on every batch. Nothing on the
-        training path reads it -- ``pkey`` is consumed only by
-        ``evaluation_step``, ``predict_step`` and the XAI subgraph
-        collector, all of which run on the val/test/predict loaders that
-        keep it. A custom module that did read it during training would
-        raise :class:`AttributeError`, which is the right failure: loud,
-        immediate, and not a silent change in what the model sees.
+        Validation, test and prediction retain Arrow keys for output consumers.
         """
         return self._to_hetero(batch, attach_pkeys=False)
 

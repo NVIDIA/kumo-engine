@@ -72,6 +72,52 @@ Scores retain the input dtype, exclusions are applied on MPS, and query
 gradients are computed with PyTorch. This retrieval path does not establish
 support for the full training pipeline on MPS.
 
+## Heterogeneous batch representation
+
+`kumo_core.diskgraph.hetero_batch` separates graph metadata from tensor storage.
+`describe_hetero_batch(data)` returns metadata and the original CPU tensors,
+without copying tensor values. A remote transport can carry these separately
+and rebuild containers with `restore_hetero_batch()`.
+
+For local IPC, `pack_hetero_batch()` copies tensors directly into one flat CPU
+buffer per dtype. `unpack_hetero_batch()` restores views without copying values:
+
+```python
+from kumo_core.diskgraph.hetero_batch import pack_hetero_batch, unpack_hetero_batch
+
+packed = pack_hetero_batch(data)
+restored = unpack_hetero_batch(packed)
+```
+
+An optional `allocate=requirements_to_buffers` callback receives ordered
+`BufferRequirement(dtype, elements)` records and returns flat CPU tensors in
+that order. It must supply writable tensors and may use shared-memory or oversized
+allocations. This module
+does not own a pool or release leases; the allocator's caller must prevent
+storage reuse while a consumer still reads it. Default allocations are ordinary
+CPU tensors. Local IPC should supply shared allocations to avoid an additional
+move into shared memory.
+
+Schema version 2 identifies logical tensors separately from physical buffer
+indices and element offsets. It preserves repeated tensor references, Arrow
+primary keys, global/node/edge attributes, TensorFrame targets and extra fields,
+and ragged, sequence and tokenized features. Distinct tensor views sharing an
+original allocation become independent contiguous slices. Sparse, quantized,
+non-CPU and gradient-requiring tensors are rejected.
+
+Metadata dictionaries and lists are snapshotted. Arrow and NumPy metadata
+buffers retain their original owners and must remain read-only during delivery.
+This contract is not the version-1 format from the remote-sampling prototype.
+Local subprocess Diskgraph loaders always use this transport for training,
+validation, test and prediction. Workers sample and encode first, then copy into
+shared dtype buffers. The main process reconstructs `HeteroData` before model
+execution. With `pin_memory=True`, PyTorch pins each dtype buffer once before
+reconstruction. Zero-worker and explanation loaders keep their direct path.
+Device transfer behavior is unchanged.
+
+Remote transport integration, buffer pooling and direct encoder writes into
+destination buffers are separate changes.
+
 ## Development and validation
 
 The legacy in-memory feature stores and graph-store abstractions are retired.
