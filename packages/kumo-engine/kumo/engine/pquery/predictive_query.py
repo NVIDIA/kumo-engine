@@ -46,7 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from kumo_core.model_plan import ModelPlan as CoreModelPlan
 from kumo_core.model_plan import ModelPlanValueError
@@ -257,6 +257,15 @@ class PredictiveQuery:
         cluster = compute_cluster()
         if cluster is not None:
             return cluster.table(self, snapshot, plan, mlops)
+        return self._generate_training_table(snapshot, plan, mlops)
+
+    def _generate_training_table(
+        self, snapshot: GraphSnapshot,
+        plan: Optional[TrainingTableGenerationPlan], mlops: Optional[Any],
+        reuse: Optional[Callable[[TrainingTable, Optional[int]],
+                                 Optional[TrainingTable]]] = None,
+    ) -> TrainingTable:
+        """Generate rows, optionally reusing a producer-owned cache after planning."""
         self._require_matching_snapshot(snapshot)
         for name in ('train_table_path_override', 'task_path_override'):
             if plan is not None and getattr(plan, name) is not None:
@@ -316,18 +325,15 @@ class PredictiveQuery:
                                     or {})),
             )
 
-        from kumo.engine._artifact_publishers import cached_table
-        from kumo.engine._mlops import resolve
-        from kumo.engine.pquery.training_table import _RANDOM_SPLITS
+        if reuse is not None:
+            from kumo.engine.pquery.training_table import _RANDOM_SPLITS
 
-        seed = ((task_plan.train_table.split_config or {}).get('rnd_seed') or 0
-                if task_plan.train_table.split_family in _RANDOM_SPLITS else None)
-        descriptor = TrainingTable(self.query, run_dir, run_dir, run_dir,
-                                   task_plan.task_dataset.required_stages,
-                                   generation_plan)
-        settings = resolve(mlops)
-        if settings is not None and settings.wants('training_table'):
-            cached = cached_table(settings, descriptor, snapshot, seed)
+            seed = ((task_plan.train_table.split_config or {}).get('rnd_seed') or 0
+                    if task_plan.train_table.split_family in _RANDOM_SPLITS else None)
+            descriptor = TrainingTable(self.query, run_dir, run_dir, run_dir,
+                                       task_plan.task_dataset.required_stages,
+                                       generation_plan)
+            cached = reuse(descriptor, seed)
             if cached is not None:
                 return cached
         generated = generate_train_table(task_plan.train_table)

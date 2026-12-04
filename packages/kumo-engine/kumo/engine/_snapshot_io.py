@@ -15,10 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from kumo_core.artifacts import PROVENANCE_FILE
 from pyarrow.fs import FileSystem
+
+if TYPE_CHECKING:
+    from kumo.engine._artifact_repository import Observer
 
 _FORMAT = 1
 _MANIFEST = 'kumo_snapshot.json'
@@ -204,12 +207,14 @@ def export_location(snapshot: Any, path: str) -> str:
     return f"{path.rstrip('/')}/{graph_key}/{data_version[:16]}"
 
 
-def store(snapshot: Any, settings: Any) -> Any:
+def store(snapshot: Any, settings: Any,
+          observer: Optional['Observer'] = None) -> Any:
     """Store a snapshot using its existing export format.
 
     Args:
         snapshot: Complete local snapshot to persist.
         settings: MLOps artifact root and publication settings.
+        observer: Optional callback for completed publication events.
 
     Returns:
         Reference pinned to the published snapshot generation.
@@ -233,7 +238,7 @@ def store(snapshot: Any, settings: Any) -> Any:
             marker = None
         if not (isinstance(marker, dict) and marker.get('format') == _FORMAT
                 and marker.get('snapshot_id') == snapshot.id):
-            export(snapshot, connector, path)
+            export(snapshot, connector, path, observer)
         from kumo.engine._artifact_publishers import repository
 
         return repository(settings).lookup('snapshot', snapshot.id)
@@ -242,13 +247,15 @@ def store(snapshot: Any, settings: Any) -> Any:
                            f"artifact root: {error}") from error
 
 
-def export(snapshot: Any, connector: Any, path: str) -> str:
+def export(snapshot: Any, connector: Any, path: str,
+           observer: Optional['Observer'] = None) -> str:
     """Export a snapshot and notify any active cluster replicas as files finish.
 
     Args:
         snapshot: Complete local native snapshot.
         connector: Destination storage connector.
         path: Parent directory for graph/version exports.
+        observer: Optional callback for completed publication events.
 
     Returns:
         Snapshot export location within the destination connector.
@@ -274,11 +281,11 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
     generation = uuid.uuid4().hex
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
-    from kumo.engine._artifact_publishers import publication_event
-    from kumo.engine._artifact_repository import ArtifactHandle
+    from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
 
     handle = ArtifactHandle('snapshot', snapshot.id, generation, location)
-    publication_event('start', handle)
+    if observer is not None:
+        observer(ArtifactEvent('start', handle))
 
     def upload(client: FileSystem, name: str, stop: threading.Event) -> None:
         size = sizes[name]
@@ -291,7 +298,8 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
                     raise OSError(f'{source / name} changed while it was '
                                   'exported')
                 writer.write(chunk)
-        publication_event('file', handle, name, size)
+        if observer is not None:
+            observer(ArtifactEvent('file', handle, name, size))
 
     try:
         names = sorted(sizes, key=lambda name: -sizes[name])
@@ -316,14 +324,16 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
             'crc32': crc32,
         }
         _commit(filesystem, root, generation, json.dumps(marker).encode())
-        publication_event('commit', handle)
+        if observer is not None:
+            observer(ArtifactEvent('commit', handle))
         try:
             (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
         except OSError:
             pass
         return location
     except BaseException:
-        publication_event('abort', handle)
+        if observer is not None:
+            observer(ArtifactEvent('abort', handle))
         raise
 
 

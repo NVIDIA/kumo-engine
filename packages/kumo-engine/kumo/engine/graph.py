@@ -73,7 +73,7 @@ from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
 
-from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._artifact_repository import ArtifactHandle, Observer
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -853,7 +853,8 @@ class Graph:
 
     def _snapshot_in_root(
             self, timestamp_precision: TimestampPrecision, record_sources: bool,
-            mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]]
+            mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+            observer: Optional[Observer] = None,
             ) -> GraphSnapshot:
         validate_timestamp_precision(timestamp_precision)
         self.validate()
@@ -901,7 +902,7 @@ class Graph:
             from kumo.engine._snapshot_io import store
 
             try:
-                snapshot = replace(snapshot, _artifact_handle=store(snapshot, settings))
+                snapshot = replace(snapshot, _artifact_handle=store(snapshot, settings, observer))
             except Exception as error:
                 raise_on_error(settings, error, 'Graph.snapshot')
         return snapshot

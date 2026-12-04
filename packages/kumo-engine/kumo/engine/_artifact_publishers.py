@@ -4,17 +4,12 @@
 """Existing snapshot exports and cluster-only ingested training-table replicas."""
 
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from kumo.engine._artifact_repository import (
-    ArtifactEvent,
     ArtifactHandle,
     ArtifactRepository,
-    EventAction,
     Observer,
 )
 from kumo.engine._mlops import MLOps
@@ -23,71 +18,10 @@ from kumo.engine.pquery.training_table import TrainingTable
 from kumo_core.io.json import to_json_dict
 from kumo_core.training.export import read_spec
 
-_OBSERVER: ContextVar[Observer | None] = ContextVar("artifact_observer", default=None)
-
-
-@contextmanager
-def observe_publication(observer: Observer) -> Iterator[None]:
-    """Scope storage notifications to the current producer operation."""
-    token = _OBSERVER.set(observer)
-    try:
-        yield
-    finally:
-        _OBSERVER.reset(token)
-
-
-def publication_event(
-    action: EventAction, handle: ArtifactHandle, name: str = "", size: int = 0
-) -> None:
-    """Notify cluster replicas after an existing snapshot export closes a file.
-
-    Args:
-        action: Start, completed file, commit, or abort notification.
-        handle: Pinned export generation.
-        name: Relative native file name for a file notification.
-        size: Completed payload size in bytes.
-    """
-    observer = _OBSERVER.get()
-    if observer is not None:
-        observer(ArtifactEvent(action, handle, name, size))
-
 
 def repository(settings: MLOps, observer: Observer | None = None) -> ArtifactRepository:
-    """Create a storage-only repository from MLOps artifact settings."""
-    return ArtifactRepository(
-        settings.root.connector, settings.root.path, observer or _OBSERVER.get()
-    )
-
-
-def cached_table(
-    settings: MLOps, table: TrainingTable, snapshot: GraphSnapshot, seed: int | None
-) -> TrainingTable | None:
-    """Find published generated rows during cluster preparation.
-
-    Args:
-        settings: Shared artifact root.
-        table: Resolved query and generation settings.
-        snapshot: Exact snapshot build used for generation.
-        seed: Resolved random split seed, if any.
-
-    Returns:
-        Generated row table, or None outside cluster preparation or on a cache miss.
-
-    Raises:
-        ValueError: A committed extension or snapshot binding is invalid.
-    """
-    if _OBSERVER.get() is None:
-        return None
-    from kumo.engine.pquery.training_table import _table_id
-
-    repo = repository(settings)
-    key = _table_id(table, snapshot, seed, None, custom=False)
-    handle = repo.lookup("training_table", key)
-    if handle is None:
-        return None
-    table = repo.load(handle)
-    assert isinstance(table, TrainingTable)
-    return table
+    """Create a repository with an optional explicit publication callback."""
+    return ArtifactRepository(settings.root.connector, settings.root.path, observer)
 
 
 def publish_rows(table: TrainingTable, settings: MLOps) -> ArtifactHandle:
@@ -128,7 +62,11 @@ def publish_rows(table: TrainingTable, settings: MLOps) -> ArtifactHandle:
 
 
 def ingest_table(
-    table: TrainingTable, snapshot: GraphSnapshot, settings: MLOps, tt_id: str
+    table: TrainingTable,
+    snapshot: GraphSnapshot,
+    settings: MLOps,
+    tt_id: str,
+    observer: Observer | None = None,
 ) -> TrainingTable:
     """Ingest on the producer during fit and publish the native sampling extension.
 
@@ -137,6 +75,7 @@ def ingest_table(
         snapshot: Published graph selected by the fit.
         settings: Shared artifact root.
         tt_id: Per-fit native extension identity, stable across transfer retries.
+        observer: Optional callback for completed publication events.
 
     Returns:
         Table carrying the published native extension reference and producer path.
@@ -150,7 +89,7 @@ def ingest_table(
 
     if table.artifact_handle is None or snapshot.artifact_handle is None:
         raise ValueError("Remote ingestion needs published rows and snapshot.")
-    repo = repository(settings)
+    repo = repository(settings, observer)
     previous = repo.lookup("ingested_training_table", tt_id)
     if previous is not None:
         metadata = repo.manifest(previous)["metadata"]

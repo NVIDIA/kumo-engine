@@ -12,7 +12,6 @@ import kumo.engine as kumo
 import pytest
 from kumo.engine._artifact_publishers import (
     ingest_table,
-    observe_publication,
     publish_rows,
     repository,
 )
@@ -40,8 +39,8 @@ def test_restore_ingested_table_without_generation_or_ingest(
             repo.receive(event)
         received.append(event)
 
-    with scoped_scratch_dir(producer_root), observe_publication(receive):
-        snapshot = graph.snapshot(mlops=settings)
+    with scoped_scratch_dir(producer_root):
+        snapshot = graph._snapshot_in_root("seconds", True, settings, (), receive)
         loaded_snapshot = kumo.GraphSnapshot.load_from_connector(
             settings, id=snapshot.id
         )
@@ -62,7 +61,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         rows_handle = publish_rows(table, settings)
         table = replace(table, _artifact_handle=rows_handle)
         assert ingest.call_count == 0
-        prepared = ingest_table(table, snapshot, settings, "tt-fit-example")
+        prepared = ingest_table(table, snapshot, settings, "tt-fit-example", receive)
         handle = prepared.artifact_handle
         assert handle.kind == "ingested_training_table"
         extension = prepared._ingested_path
@@ -81,8 +80,22 @@ def test_restore_ingested_table_without_generation_or_ingest(
             "kumo.engine.pquery.predictive_query.generate_train_table",
             Mock(side_effect=AssertionError("cache hit regenerated rows")),
         )
-        cached = query.generate_training_table(snapshot, mlops=settings)
-        assert cached.artifact_handle == rows_handle
+        # Ordinary local generation never opts into the producer's row cache.
+        with pytest.raises(AssertionError, match="cache hit regenerated rows"):
+            query.generate_training_table(snapshot, mlops=settings)
+        from kumo.engine import _compute_cluster as cluster_module
+
+        producer = object.__new__(cluster_module._Producer)
+        producer.settings = settings
+        producer.rows = {}
+        replica = Mock()
+        replica.load.remote.return_value = snapshot
+        producer.replica_for = Mock(return_value=replica)
+        ray = Mock()
+        ray.get.side_effect = lambda value: value
+        with monkeypatch.context() as patch:
+            patch.setattr(cluster_module, "_ray", lambda: ray)
+            assert producer.table(query, snapshot.artifact_handle, None) == rows_handle
         cached = repo.load(handle)
         from kumo.engine._compute_cluster import _Replica
 
@@ -198,8 +211,8 @@ def test_snapshot_replica_reconciles_existing_export_files(
                 file.write_bytes(b"x" * event.size)
         streamed.append(event)
 
-    with scoped_scratch_dir(tmp_path / "producer"), observe_publication(receive):
-        snapshot = graph.snapshot(mlops=settings)
+    with scoped_scratch_dir(tmp_path / "producer"):
+        snapshot = graph._snapshot_in_root("seconds", True, settings, (), receive)
     assert streamed
     with scoped_scratch_dir(replica_root):
         restored = repo.load(snapshot.artifact_handle)

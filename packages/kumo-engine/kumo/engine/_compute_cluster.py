@@ -15,14 +15,14 @@ from typing import Any
 
 from kumo.engine._artifact_publishers import (
     ingest_table,
-    observe_publication,
     publish_rows,
     repository,
 )
 from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
 from kumo.engine._mlops import MLOps, resolve
-from kumo.engine._scratch import get_scratch_dir
+from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
+from kumo.engine.pquery.training_table import TrainingTable, _table_id
 
 logger = logging.getLogger(__name__)
 
@@ -191,19 +191,29 @@ class _Producer:
     ) -> ArtifactHandle:
         self.pending.clear()
         targets = dict(self.register())
-        with observe_publication(self._notify):
-            artifact = graph.snapshot(
-                precision, record_sources=record_sources, mlops=self.settings
+        with scoped_scratch_dir(get_scratch_dir().resolve()):
+            artifact = graph._snapshot_in_root(
+                precision, record_sources, self.settings, (), self._notify
             )
         return self._finish(artifact, targets)
 
     def table(self, query: Any, snapshot: ArtifactHandle, plan: Any) -> ArtifactHandle:
         replica = self.replica_for(_ray().get_runtime_context().get_node_id())
         local_snapshot = _ray().get(replica.load.remote(snapshot))
-        with observe_publication(self._notify):
-            artifact = query.generate_training_table(
-                local_snapshot, plan, mlops=self.settings
-            )
+
+        def reuse(table: TrainingTable, seed: int | None) -> TrainingTable | None:
+            key = _table_id(table, local_snapshot, seed, None, custom=False)
+            repo = repository(self.settings)
+            handle = repo.lookup("training_table", key)
+            if handle is None:
+                return None
+            loaded = repo.load(handle)
+            assert isinstance(loaded, TrainingTable)
+            return loaded
+
+        artifact = query._generate_training_table(
+            local_snapshot, plan, self.settings, reuse
+        )
         handle = publish_rows(artifact, self.settings)
         self.rows[handle] = replace(artifact, _artifact_handle=handle)
         return handle
@@ -218,8 +228,9 @@ class _Producer:
         table = self.rows.get(rows)
         if table is None:
             table = repository(self.settings).load(rows)
-        with observe_publication(self._notify):
-            artifact = ingest_table(table, local_snapshot, self.settings, tt_id)
+        artifact = ingest_table(
+            table, local_snapshot, self.settings, tt_id, self._notify
+        )
         return self._finish(artifact, targets)
 
     def shutdown(self) -> None:
