@@ -2598,15 +2598,7 @@ def _train_result_json_path(log_dir: str) -> str:
 
 
 def save_encoders(root_dir: str, encoders: EncodersConfig) -> None:
-    """Write fitted encoder metadata using schema version 2.
-
-    Args:
-        root_dir: Destination directory for encoders.json.
-        encoders: Fitted configurations, including the persisted target dtype.
-
-    Raises:
-        OSError: If the encoder metadata cannot be written.
-    """
+    """Save fitted encoders and their target dtype as metadata version 2."""
     encoders.schema_version = 2
     save_json(encoders, osp.join(root_dir, 'encoders.json'))
 

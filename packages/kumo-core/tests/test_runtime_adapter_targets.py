@@ -10,14 +10,10 @@ import pytest
 import torch
 from kumo_core.diskgraph.runtime_adapter import NormalizedTask, _attach_seed_table
 from kumo_core.encoders.target.base import TargetEncoder
-from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
-from kumo_core.encoders.target.multicategorical import MultiCategoricalTargetEncoder
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
-from kumo_core.encoders.tensor_mapper import (
-    CategoricalTensorMapper,
-    MultiCategoricalTensorMapper,
-)
+from kumoapi.encoder import Index, MultiCategorical
 from kumoapi.task import TaskType
+from kumoapi.typing import ColStatType
 from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 
@@ -30,24 +26,47 @@ from torch_geometric.data import HeteroData
         (None, pa.array([1.0, 2.0]), NumericalTargetEncoder(10, 2)),
         (
             "multiclass_classification",
-            pa.array(["known", "unknown", None]),
-            CategoricalTargetEncoder(
+            pa.array(["known", "other", "known"]),
+            TargetEncoder.from_encoder(
                 TaskType.MULTICLASS_CLASSIFICATION,
-                CategoricalTensorMapper([["known", 10]]),
+                Index(
+                    _stats={ColStatType.CATEGORY_COUNTS: [["known", 10], ["other", 5]]}
+                ),
+                target_dtype=pa.string(),
             ),
         ),
         (
             "multilabel_classification",
-            pa.array([["known", None], [], None, ["unknown"]]),
-            MultiCategoricalTargetEncoder(
-                MultiCategoricalTensorMapper([["known", 10]], sep="|")
+            pa.array(["known;other", "", None, "other"]),
+            TargetEncoder.from_encoder(
+                TaskType.MULTILABEL_CLASSIFICATION,
+                MultiCategorical(
+                    _stats={
+                        ColStatType.MULTI_CATEGORY_COUNTS: [
+                            ["known", 10],
+                            ["other", 5],
+                        ],
+                        ColStatType.MULTI_CATEGORIES_SEPARATOR: ";",
+                    }
+                ),
+                target_dtype=pa.string(),
             ),
         ),
         (
             "multilabel_ranking",
             pa.array(["known;other", "", None]),
-            MultiCategoricalTargetEncoder(
-                MultiCategoricalTensorMapper([["known", 10], ["other", 5]], sep=";")
+            TargetEncoder.from_encoder(
+                TaskType.MULTILABEL_RANKING,
+                MultiCategorical(
+                    _stats={
+                        ColStatType.MULTI_CATEGORY_COUNTS: [
+                            ["known", 10],
+                            ["other", 5],
+                        ],
+                        ColStatType.MULTI_CATEGORIES_SEPARATOR: ";",
+                    }
+                ),
+                target_dtype=pa.string(),
             ),
         ),
     ],

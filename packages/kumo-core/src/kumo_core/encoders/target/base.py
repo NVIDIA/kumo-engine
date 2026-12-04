@@ -64,20 +64,7 @@ class TargetEncoder(Module, Generic[T], ABC):
         *,
         target_dtype: pa.DataType | None = None,
     ) -> "TargetEncoder":
-        """Build a target encoder using the physical target dtype for its vocabulary.
-
-        Args:
-            task_type: Prediction task selecting the target transformation.
-            encoder: Fitted encoder configuration, including cached statistics.
-            target_dtype: Physical Arrow target type, when a labeled table is present.
-
-        Returns:
-            A target encoder with a dtype-compatible vocabulary and strict lookup.
-
-        Raises:
-            ValueError: If the encoder is unsupported or category values cannot be
-                converted losslessly to the physical target type.
-        """
+        """Build a strict target mapper; reject labels incompatible with target_dtype."""
         from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
         from kumo_core.encoders.target.multicategorical import (
             MultiCategoricalTargetEncoder,
@@ -112,11 +99,7 @@ class TargetEncoder(Module, Generic[T], ABC):
                 strict=True,
             )
             if target_dtype is not None:
-                mapper._is_string_dtype = not (
-                    pa.types.is_list(target_dtype)
-                    or pa.types.is_large_list(target_dtype)
-                    or pa.types.is_fixed_size_list(target_dtype)
-                )
+                mapper._is_string_dtype = True
             return MultiCategoricalTargetEncoder(mapper)
 
         elif isinstance(encoder, Numerical):
@@ -146,14 +129,6 @@ def _typed_target_counts(
     """Cast vocabulary labels once, retaining their counts and original ordering."""
     if target_dtype is None:
         return category_counts
-    if pa.types.is_dictionary(target_dtype):
-        target_dtype = target_dtype.value_type
-    if (
-        pa.types.is_list(target_dtype)
-        or pa.types.is_large_list(target_dtype)
-        or pa.types.is_fixed_size_list(target_dtype)
-    ):
-        target_dtype = target_dtype.value_type
     try:
         values = [pair[0] for pair in category_counts]
         native_integers = pa.types.is_integer(target_dtype) and all(

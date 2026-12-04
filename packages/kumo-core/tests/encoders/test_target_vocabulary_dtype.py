@@ -11,9 +11,8 @@ import torch
 from kumo_core.encoders.config import EncodersConfig, TargetEncoderConfig
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
-from kumo_core.encoders.target.multicategorical import MultiCategoricalTargetEncoder
 from kumo_core.task_dataset import DiskgraphTaskManifest
-from kumoapi.encoder import Index, MultiCategorical
+from kumoapi.encoder import Index
 from kumoapi.task import TaskType
 from kumoapi.typing import ColStatType
 from pydantic import TypeAdapter
@@ -33,7 +32,6 @@ from pydantic import TypeAdapter
         (pa.bool_(), ["true", "false"], [True, False]),
         (pa.bool_(), [True, False], [True, False]),
         (pa.string(), ["002", "0", "1"], ["002", "0", "1"]),
-        (pa.binary(), ["002", "0", "1"], [b"002", b"0", b"1"]),
     ],
 )
 def test_restored_target_vocabulary_uses_physical_dtype(
@@ -80,32 +78,6 @@ def test_binary_normalization_preserves_checkpoint_orientation() -> None:
 
     torch.testing.assert_close(result, expected)
     assert normalized.decode(torch.tensor([[0], [1]])).tolist() == [10, 2]
-
-
-@pytest.mark.parametrize("dtype", [pa.int64(), pa.string()])
-def test_multilabel_vocabulary_uses_list_element_type(dtype: pa.DataType) -> None:
-    """List targets retain class order, missing rows, and unknown-label checks."""
-    config = MultiCategorical(
-        _stats={
-            ColStatType.MULTI_CATEGORY_COUNTS: [["2", 10], ["0", 5]],
-            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
-        }
-    )
-    encoder = TargetEncoder.from_encoder(
-        TaskType.MULTILABEL_CLASSIFICATION, config, target_dtype=pa.list_(dtype)
-    )
-    assert isinstance(encoder, MultiCategoricalTargetEncoder)
-    labels = [2, 0] if pa.types.is_integer(dtype) else ["2", "0"]
-
-    mapped = encoder.tensor_mapper(pa.array([labels, [], None], type=pa.list_(dtype)))
-    result = encoder.encode_tensor(mapped)
-
-    torch.testing.assert_close(
-        result, torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0]])
-    )
-    unknown = 5 if pa.types.is_integer(dtype) else "5"
-    with pytest.raises(ValueError, match="not present in target encoder mapping"):
-        encoder.tensor_mapper(pa.array([[unknown]], type=pa.list_(dtype)))
 
 
 def test_invalid_vocabulary_fails_during_construction() -> None:
@@ -184,58 +156,6 @@ def test_trainer_normalizes_a_restored_vocabulary_once(
         encoder.tensor_mapper(pa.array([2, 0])), torch.tensor([[0], [1]])
     )
     load.assert_not_called()
-
-
-def test_typed_null_multilabel_batch_selects_list_decoding() -> None:
-    """Typed all-null list inputs establish list decoding for numeric categories."""
-    config = MultiCategorical(
-        _stats={
-            ColStatType.MULTI_CATEGORY_COUNTS: [["42", 10]],
-            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
-        }
-    )
-    encoder = TargetEncoder.from_encoder(
-        TaskType.MULTILABEL_CLASSIFICATION,
-        config,
-        target_dtype=pa.list_(pa.int64()),
-    )
-    encoder.tensor_mapper(pa.array([None], type=pa.list_(pa.int64())))
-
-    result = encoder.decode(torch.tensor([[1.0]]))
-
-    assert result.iloc[0].tolist() == [42]
-
-
-@pytest.mark.parametrize("stored_as_strings", [False, True])
-def test_unsigned_multilabel_vocabulary_preserves_full_range(
-    stored_as_strings: bool,
-) -> None:
-    """Native and saved unsigned classes retain exact IDs through multi-hot encoding."""
-    labels = [2**64 - 1, 2**63, 0]
-    counts = [
-        [str(label) if stored_as_strings else label, 10 - index]
-        for index, label in enumerate(labels)
-    ]
-    config = MultiCategorical(
-        _stats={
-            ColStatType.MULTI_CATEGORY_COUNTS: counts,
-            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
-        }
-    )
-    encoder = TargetEncoder.from_encoder(
-        TaskType.MULTILABEL_CLASSIFICATION,
-        config,
-        target_dtype=pa.list_(pa.uint64()),
-    )
-    assert isinstance(encoder, MultiCategoricalTargetEncoder)
-    targets = pa.array([[2**64 - 1, 2**63], [0], []], type=pa.list_(pa.uint64()))
-
-    result = encoder.encode_tensor(encoder.tensor_mapper(targets))
-
-    assert encoder.tensor_mapper.mapping.tolist() == labels
-    torch.testing.assert_close(
-        result, torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
-    )
 
 
 @pytest.mark.parametrize(

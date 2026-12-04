@@ -53,6 +53,7 @@ from kumo_core.train.shallow_rhs_link_gnn_module import MAX_RHS_SAMPLE_SIZE
 from kumo_core.train.trainer import Trainer, load_encoders, save_encoders
 from kumo_core.training.config import LinkPredModuleKwargs, LinkPredModuleType
 from kumo_core.types import TaskType
+from kumoapi.encoder import Index, MultiCategorical
 from kumoapi.model_plan import (
     DistanceMeasureType,
     GraphTransformerModelPlan,
@@ -1080,7 +1081,8 @@ class AutoTrainer:
             apply_encoder_overrides(self.task, encoders, overrides)
 
         target = encoders.target
-        if (target is not None and target.target_dtype is None
+        if (target is not None and isinstance(target.encoder, (Index, MultiCategorical))
+                and target.target_dtype is None
                 and self.diskgraph_task_dataset_bundle_dir is not None):
             manifest = DiskgraphTaskManifest.load(osp.join(
                 self.diskgraph_task_dataset_bundle_dir, 'manifest.json'))

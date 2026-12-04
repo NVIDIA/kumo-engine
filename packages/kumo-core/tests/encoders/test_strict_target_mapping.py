@@ -144,3 +144,16 @@ def test_strict_integer_multilabel_preserves_precision_with_null_children() -> N
 
     torch.testing.assert_close(result.values, torch.tensor([0, 1]))
     torch.testing.assert_close(result.offset, torch.tensor([0, 1, 1, 2]))
+
+
+def test_unknown_target_error_deduplicates_labels() -> None:
+    """Repeated invalid rows report each sampled label once."""
+    encoder = TargetEncoder.from_encoder(
+        TaskType.MULTICLASS_CLASSIFICATION,
+        Index(_stats={ColStatType.CATEGORY_COUNTS: [["known", 10]]}),
+    )
+
+    with pytest.raises(ValueError) as error:
+        encoder.tensor_mapper(pa.array(["unknown", "unknown", "other"]))
+
+    assert str(error.value).endswith("['unknown', 'other']")

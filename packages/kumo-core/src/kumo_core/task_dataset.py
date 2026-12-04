@@ -153,15 +153,7 @@ class DiskgraphTaskManifest:
 
     @property
     def target_dtype(self) -> pa.DataType | None:
-        """Read the physical target type from a published seed part's schema.
-
-        Returns:
-            The Arrow target type, or None for a table without target labels.
-
-        Raises:
-            ValueError: If no seed stage is available.
-            OSError: If the published seed part cannot be read.
-        """
+        """Read the seed target type, raising if its schema cannot be loaded."""
         runtime = _load_manifest_json(self.runtime_manifest_path)
         target = runtime["table"]["columns"].get("primary_target")
         if target is None:

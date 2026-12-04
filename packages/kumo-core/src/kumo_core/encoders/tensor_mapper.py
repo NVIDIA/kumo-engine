@@ -274,7 +274,7 @@ def _validate_target_indices(indices: Tensor, values: pa.Array) -> None:
     invalid = indices < 0
     if bool(invalid.any()):
         positions = invalid.nonzero().view(-1)[:5].tolist()
-        labels = [values[position].as_py() for position in positions]
+        labels = list(dict.fromkeys(values[position].as_py() for position in positions))
         raise ValueError(
             f"Target labels not present in target encoder mapping: {labels}"
         )
@@ -315,20 +315,9 @@ class CategoricalTensorMapper(TensorMapper[Tensor]):
         *,
         device: torch.device | None = None,
     ) -> Tensor:
-        """Map Arrow categories to vocabulary indices.
-
-        Args:
-            array: Categorical values to look up.
-            device: Destination device for the mapped indices.
-
-        Returns:
-            A column tensor of vocabulary IDs, with -1 for unknowns in permissive mode.
-
-        Raises:
-            ValueError: If strict mode encounters an unknown or null label.
-        """
+        """Map categories to IDs; strict mode raises on unknown or null labels."""
         if array.null_count == len(array):  # Avoid errors due to poor typing.
-            if len(array) > 0 and getattr(self, "strict", False):
+            if len(array) > 0 and self.strict:
                 raise ValueError("Categorical targets must not contain null labels")
             return torch.full(
                 (len(array), 1), fill_value=-1, dtype=torch.long, device=device
@@ -349,12 +338,12 @@ class CategoricalTensorMapper(TensorMapper[Tensor]):
             if null_mask is not None:
                 codes[null_mask] = -1
             index = torch.from_numpy(codes).to(torch.long)
-            if getattr(self, "strict", False):
+            if self.strict:
                 _validate_target_indices(index, array)
             return index.to(device).view(-1, 1)
 
         index = self.mapper.map(array.to_numpy(zero_copy_only=False))
-        if getattr(self, "strict", False):
+        if self.strict:
             _validate_target_indices(index, array)
         return index.to(device).view(-1, 1)
 
@@ -432,23 +421,11 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
         *,
         device: torch.device | None = None,
     ) -> MultiNestedTensor:
-        """Map Arrow categories to IDs, preserving empty and missing rows.
-
-        Args:
-            array: Scalar or list-valued categorical rows.
-            device: Destination device for the mapped indices and offsets.
-
-        Returns:
-            Nested vocabulary IDs. Strict mode omits null and empty labels;
-            permissive mode retains its -1 placeholders.
-
-        Raises:
-            ValueError: If strict mode encounters an unknown non-null label.
-        """
+        """Map rows to IDs, omitting missing labels and rejecting unknowns if strict."""
         is_list = isinstance(
             array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)
         )
-        strict = getattr(self, "strict", False)
+        strict = self.strict
         is_string_dtype = not is_list
         has_values = array.null_count < len(array)
         if not strict and len(array) > 0 and self._is_string_dtype is None:

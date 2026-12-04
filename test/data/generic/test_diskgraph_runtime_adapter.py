@@ -31,6 +31,7 @@ from kumo_core.diskgraph.runtime_adapter import (
     engine_int64_to_ns,
     runtime_batch_to_hetero,
 )
+from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
 from kumo_core.encoders.target.multicategorical import (
     MultiCategoricalTargetEncoder,
@@ -44,7 +45,9 @@ from kumo_core.encoders.tensor_mapper import (
     TensorMapper,
 )
 from kumo_core.train.autoregression import FUTURE_LABELS_COL
+from kumoapi.encoder import Index, MultiCategorical
 from kumoapi.task import TaskType as ApiTaskType
+from kumoapi.typing import ColStatType
 from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 
@@ -252,15 +255,16 @@ def test_multiclass_target_record_batch_uses_target_encoder_mapping() -> None:
     )
 
 
-def test_multiclass_target_record_batch_keeps_numeric_strings_unmapped() -> None:
+def test_multiclass_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
-        [pa.array(["1", "2", "1"], type=pa.string())],
+        [pa.array([1, 2, 1], type=pa.int64())],
         names=["TARGET1"],
     )
-    target_encoder = CategoricalTargetEncoder(
+    target_encoder = TargetEncoder.from_encoder(
         ApiTaskType.MULTICLASS_CLASSIFICATION,
-        CategoricalTensorMapper([[2, 10], [1, 5]]),
+        Index(_stats={ColStatType.CATEGORY_COUNTS: [["2", 10], ["1", 5]]}),
+        target_dtype=pa.int64(),
     )
 
     hetero, _, _ = runtime_batch_to_hetero(
@@ -272,7 +276,7 @@ def test_multiclass_target_record_batch_keeps_numeric_strings_unmapped() -> None
 
     assert torch.equal(
         hetero["train_table"].y,
-        torch.tensor([[-1], [-1], [-1]], dtype=torch.long),
+        torch.tensor([[1], [0], [1]], dtype=torch.long),
     )
 
 
@@ -302,14 +306,20 @@ def test_multilabel_target_record_batch_builds_multi_nested_tensor() -> None:
     )
 
 
-def test_multilabel_target_record_batch_keeps_numeric_strings_unmapped() -> None:
+def test_multilabel_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
         [pa.array(["1|2", "", "2"], type=pa.string())],
         names=["TARGET1"],
     )
-    target_encoder = MultiCategoricalTargetEncoder(
-        MultiCategoricalTensorMapper([[2, 10], [1, 5]], sep="|"))
+    target_encoder = TargetEncoder.from_encoder(
+        ApiTaskType.MULTILABEL_CLASSIFICATION,
+        MultiCategorical(_stats={
+            ColStatType.MULTI_CATEGORY_COUNTS: [[2, 10], [1, 5]],
+            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
+        }),
+        target_dtype=pa.string(),
+    )
 
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
@@ -320,7 +330,7 @@ def test_multilabel_target_record_batch_keeps_numeric_strings_unmapped() -> None
 
     y = hetero["train_table"].y
     assert isinstance(y, MultiNestedTensor)
-    assert torch.equal(y.values, torch.tensor([-1, -1, -1]))
+    assert torch.equal(y.values, torch.tensor([1, 0, 0]))
     assert torch.equal(y.offset, torch.tensor([0, 2, 2, 3]))
 
 
@@ -351,14 +361,20 @@ def test_multilabel_ranking_target_record_batch_builds_multi_nested_tensor(
     )
 
 
-def test_multilabel_ranking_target_record_batch_keeps_numeric_strings_unmapped() -> None:
+def test_multilabel_ranking_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
         [pa.array(["1|2", "", "2"], type=pa.string())],
         names=["TARGET1"],
     )
-    target_encoder = MultiCategoricalTargetEncoder(
-        MultiCategoricalTensorMapper([[2, 10], [1, 5]], sep="|"))
+    target_encoder = TargetEncoder.from_encoder(
+        ApiTaskType.MULTILABEL_RANKING,
+        MultiCategorical(_stats={
+            ColStatType.MULTI_CATEGORY_COUNTS: [[2, 10], [1, 5]],
+            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
+        }),
+        target_dtype=pa.string(),
+    )
 
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
@@ -369,7 +385,7 @@ def test_multilabel_ranking_target_record_batch_keeps_numeric_strings_unmapped()
 
     y = hetero["train_table"].y
     assert isinstance(y, MultiNestedTensor)
-    assert torch.equal(y.values, torch.tensor([-1, -1, -1]))
+    assert torch.equal(y.values, torch.tensor([1, 0, 0]))
     assert torch.equal(y.offset, torch.tensor([0, 2, 2, 3]))
 
 
