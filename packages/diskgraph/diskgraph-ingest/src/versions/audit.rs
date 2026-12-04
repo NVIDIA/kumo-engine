@@ -240,7 +240,7 @@ impl<'a> AuditTable<'a> {
     }
 }
 
-fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
+pub(super) fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
     let times = access.array(1).ok()?;
     if times.is_null(row) {
         return None;
@@ -282,16 +282,16 @@ fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
     Some(i128::from(value) * nanos)
 }
 
-fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
+pub(super) fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     let tick = i128::from(clock.tick_nanos());
     i64::try_from(nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0)).ok()
 }
 
-fn is_null(array: &ArrayRef, row: usize) -> bool {
+pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
     array.is_null(row) || array.data_type() == &DataType::Null
 }
 
-fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
+pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
     if is_null(array, row) {
         return Ok(None);
     }

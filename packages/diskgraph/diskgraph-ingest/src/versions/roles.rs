@@ -17,7 +17,19 @@ pub(super) fn column_roles(
     metadata: &DatasetMetadata,
     table: &TableSpec,
 ) -> Result<ColumnRoles> {
-    let sort_keys = sort_key_columns(config, metadata, table)?;
+    let sort_keys = sort_key_columns(config, Some(metadata), table)?;
+    build_column_roles(table, &sort_keys)
+}
+
+pub(super) fn config_column_roles(
+    config: &GraphConfig,
+    table: &TableSpec,
+) -> Result<ColumnRoles> {
+    let sort_keys = sort_key_columns(config, None, table)?;
+    build_column_roles(table, &sort_keys)
+}
+
+fn build_column_roles(table: &TableSpec, sort_keys: &[String]) -> Result<ColumnRoles> {
     let fkeys = table.fkeys.iter().map(|f| &f.src_column);
     let mut roles = HashMap::new();
     let mut add = |columns: Vec<&String>, role: (&'static str, &'static str)| {
@@ -47,7 +59,7 @@ pub(super) fn column_roles(
 
 fn sort_key_columns(
     config: &GraphConfig,
-    metadata: &DatasetMetadata,
+    metadata: Option<&DatasetMetadata>,
     table: &TableSpec,
 ) -> Result<Vec<String>> {
     let mut columns = Vec::new();
@@ -65,15 +77,17 @@ fn sort_key_columns(
             exprs.extend(weights.map(|w| w.expr.clone()));
         }
     }
-    for sort_key in metadata
-        .edge_relations
-        .iter()
-        .filter_map(|r| r.dest_sort_key.as_ref())
-    {
-        let times = sort_key.timestamp.iter().filter(|t| t.table == table.name);
-        columns.extend(times.map(|t| t.column.clone()));
-        let weights = sort_key.weight.iter().filter(|w| w.table == table.name);
-        exprs.extend(weights.map(|w| w.expr.clone()));
+    if let Some(metadata) = metadata {
+        for sort_key in metadata
+            .edge_relations
+            .iter()
+            .filter_map(|r| r.dest_sort_key.as_ref())
+        {
+            let times = sort_key.timestamp.iter().filter(|t| t.table == table.name);
+            columns.extend(times.map(|t| t.column.clone()));
+            let weights = sort_key.weight.iter().filter(|w| w.table == table.name);
+            exprs.extend(weights.map(|w| w.expr.clone()));
+        }
     }
     for expr in exprs {
         let runtime = crate::compile_weight_expr(&expr, table)
