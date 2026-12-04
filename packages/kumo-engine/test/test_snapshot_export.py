@@ -25,6 +25,7 @@ from kumoapi.typing import Stype
 from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
 
 import kumo.engine as kumo
+from kumo.engine._artifact_repository import ArtifactRepository
 import kumo.engine._snapshot_io as snapshot_io
 from kumo.engine import GraphSnapshot, SnapshotOutputConfig
 from kumo.engine._scratch import get_scratch_dir
@@ -404,7 +405,7 @@ def test_an_unreadable_marker_is_corrupt_on_load_and_reexported_by_a_store(
         tmp_path, scratch, graph):
     snapshot = graph.snapshot()
     settings = kumo.MLOps(artifact_root=str(tmp_path / 'root'))
-    snapshot_io.store(snapshot, settings)
+    ArtifactRepository(settings).publish_snapshot(snapshot)
     location = snapshot_io.export_location(snapshot, 'snapshots')
     marker = tmp_path / 'root' / location / 'kumo_snapshot.json'
     marker.write_bytes(b'{"generation": "a"}34567}')
@@ -412,7 +413,7 @@ def test_an_unreadable_marker_is_corrupt_on_load_and_reexported_by_a_store(
     with pytest.raises(ValueError, match='corrupt.*unreadable'):
         _load(connector, location)
 
-    snapshot_io.store(snapshot, settings)
+    ArtifactRepository(settings).publish_snapshot(snapshot)
     assert _load(connector, location).id == snapshot.id
 
 

@@ -10,12 +10,8 @@ from unittest.mock import Mock
 
 import kumo.engine as kumo
 import pytest
-from kumo.engine._artifact_publishers import (
-    ingest_table,
-    publish_rows,
-    repository,
-)
-from kumo.engine._artifact_repository import ArtifactEvent
+from kumo.engine._artifact_publishers import ingest_table
+from kumo.engine._artifact_repository import ArtifactEvent, ArtifactRepository
 from kumo.engine._scratch import scoped_scratch_dir
 from kumoapi.model_plan import ModelPlan
 
@@ -29,7 +25,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
     from kumo_core.training.workflow import TrainingWorkflowRequest
 
     settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
-    repo = repository(settings)
+    repo = ArtifactRepository(settings)
     producer_root = tmp_path / "producer"
     replica_root = tmp_path / "replica"
     received = []
@@ -58,7 +54,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         before = {p.name: p.read_bytes() for p in rows.iterdir() if p.is_file()}
         assert "_SUCCESS" in before
         assert table.artifact_handle is None
-        rows_handle = publish_rows(table, settings)
+        rows_handle = repo.publish_tt_rows(table)
         table = replace(table, _artifact_handle=rows_handle)
         assert ingest.call_count == 0
         prepared = ingest_table(table, snapshot, settings, "tt-fit-example", receive)
@@ -184,7 +180,7 @@ def test_snapshot_handle_rejects_a_replaced_generation(
         manifest["generation"] = "f" * 32
         marker.write_text(json.dumps(manifest))
         with pytest.raises(ValueError, match="pinned snapshot generation"):
-            repository(settings).load(handle)
+            ArtifactRepository(settings).load(handle)
 
 
 @pytest.mark.parametrize("damage", [False, True])
@@ -193,7 +189,7 @@ def test_snapshot_replica_reconciles_existing_export_files(
 ) -> None:
     """Existing manifests recover missed events and damaged partial snapshot files."""
     settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
-    repo = repository(settings)
+    repo = ArtifactRepository(settings)
     replica_root = tmp_path / "replica"
     streamed = []
 

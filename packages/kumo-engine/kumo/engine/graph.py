@@ -73,7 +73,7 @@ from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
 
-from kumo.engine._artifact_repository import ArtifactHandle, Observer
+from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository, Observer
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -899,10 +899,11 @@ class Graph:
                                               timed=settings is not None)
         if settings is not None and settings.wants('snapshot'):
             from kumo.engine._mlops import raise_on_error
-            from kumo.engine._snapshot_io import store
 
             try:
-                snapshot = replace(snapshot, _artifact_handle=store(snapshot, settings, observer))
+                repo = ArtifactRepository(settings, observer)
+                snapshot = replace(
+                    snapshot, _artifact_handle=repo.publish_snapshot(snapshot))
             except Exception as error:
                 raise_on_error(settings, error, 'Graph.snapshot')
         return snapshot
@@ -910,8 +911,6 @@ class Graph:
     def _cached_snapshot(self, settings: Any, timestamp_precision: TimestampPrecision,
                          record_sources: bool) -> Optional[GraphSnapshot]:
         from kumoapi.source_table import CustomSQLSourceTable
-
-        from kumo.engine._artifact_publishers import repository
 
         versions = {}
         reusable = True
@@ -936,7 +935,7 @@ class Graph:
         if not record_sources:
             parts.append(b'redacted')
         version = fingerprint(*parts)
-        repo = repository(settings)
+        repo = ArtifactRepository(settings)
         handle = repo.lookup('snapshot', _snapshot_id(self.id, version))
         return None if handle is None else repo.load(handle)
 

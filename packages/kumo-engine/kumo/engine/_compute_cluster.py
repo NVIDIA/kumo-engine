@@ -13,12 +13,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from kumo.engine._artifact_publishers import (
-    ingest_table,
-    publish_rows,
-    repository,
+from kumo.engine._artifact_publishers import ingest_table
+from kumo.engine._artifact_repository import (
+    ArtifactEvent,
+    ArtifactHandle,
+    ArtifactRepository,
 )
-from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
 from kumo.engine._mlops import MLOps, resolve
 from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
@@ -70,7 +70,7 @@ class _Replica:
             on_error="raise",
         )
         object.__setattr__(settings, "root", replace(settings.root, _uri=uri))
-        self.repo = repository(settings)
+        self.repo = ArtifactRepository(settings)
         self.originals: dict[ArtifactHandle, Path] = {}
 
     def ready(self) -> bool:
@@ -203,7 +203,7 @@ class _Producer:
 
         def reuse(table: TrainingTable, seed: int | None) -> TrainingTable | None:
             key = _table_id(table, local_snapshot, seed, None, custom=False)
-            repo = repository(self.settings)
+            repo = ArtifactRepository(self.settings)
             handle = repo.lookup("training_table", key)
             if handle is None:
                 return None
@@ -214,7 +214,7 @@ class _Producer:
         artifact = query._generate_training_table(
             local_snapshot, plan, self.settings, reuse
         )
-        handle = publish_rows(artifact, self.settings)
+        handle = ArtifactRepository(self.settings).publish_tt_rows(artifact)
         self.rows[handle] = replace(artifact, _artifact_handle=handle)
         return handle
 
@@ -227,7 +227,7 @@ class _Producer:
         local_snapshot = _ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
-            table = repository(self.settings).load(rows)
+            table = ArtifactRepository(self.settings).load(rows)
         artifact = ingest_table(
             table, local_snapshot, self.settings, tt_id, self._notify
         )
@@ -418,7 +418,7 @@ class ComputeCluster:
             raise TypeError("Remote fit ingestion needs a cluster-published snapshot.")
         rows = table.artifact_handle
         if rows is None:
-            rows = publish_rows(table, self.config.mlops)
+            rows = ArtifactRepository(self.config.mlops).publish_tt_rows(table)
         if rows.kind != "training_table":
             raise TypeError("Remote fit ingestion expects generated rows.")
         return self._coalesce(

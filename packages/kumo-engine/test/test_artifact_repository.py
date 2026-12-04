@@ -12,6 +12,7 @@ from kumo.engine._artifact_repository import (
     ArtifactEvent,
     ArtifactRepository,
 )
+from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo.engine.connector import FileConnector
 
@@ -27,7 +28,7 @@ def repository_pair(tmp_path: Path) -> tuple[ArtifactRepository, Path, Path]:
     (source / "a.bin").write_bytes(b"first completed file")
     (source / "nested").mkdir()
     (source / "nested/b.bin").write_bytes(b"last completed file")
-    return ArtifactRepository(connector, ""), source, storage
+    return ArtifactRepository(MLOps((connector, ""))), source, storage
 
 
 def test_replication_starts_before_publication_finishes(
@@ -35,7 +36,7 @@ def test_replication_starts_before_publication_finishes(
 ) -> None:
     """An earlier file reaches staging before the later upload or commit."""
     repo, source, storage = repository_pair
-    replica = ArtifactRepository(repo.connector, "")
+    replica = ArtifactRepository(repo.settings)
     events = []
 
     def observe(event: ArtifactEvent) -> None:
@@ -53,7 +54,7 @@ def test_replication_starts_before_publication_finishes(
 
     repo.observer = observe
     with scoped_scratch_dir(tmp_path / "replica"):
-        handle = repo.publish(
+        handle = repo._publish_native(
             "ingested_training_table", "tt-example", source, {"rows": "native"}
         )
         local = replica.materialize(handle)
@@ -70,7 +71,7 @@ def test_reuse_has_no_uploads_or_notifications(
 ) -> None:
     """A valid hit keeps the generation and provenance untouched."""
     repo, source, _ = repository_pair
-    first = repo.publish(
+    first = repo._publish_native(
         "ingested_training_table", "tt-example", source, {"value": "original"}
     )
     monkeypatch.setattr(
@@ -78,7 +79,7 @@ def test_reuse_has_no_uploads_or_notifications(
         Mock(side_effect=AssertionError("cache hit uploaded a payload")),
     )
     repo.observer = Mock(side_effect=AssertionError("cache hit emitted an event"))
-    second = repo.publish(
+    second = repo._publish_native(
         "ingested_training_table", "tt-example", source, {"value": "replacement"}
     )
     assert first == second
@@ -90,7 +91,7 @@ def test_duplicate_and_missing_events_reconcile(
 ) -> None:
     """Final inventory recovers missed notifications and ignores duplicates."""
     repo, source, _ = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     with scoped_scratch_dir(tmp_path / "replica"):
         event = ArtifactEvent(
             "file", handle, "a.bin", (source / "a.bin").stat().st_size
@@ -118,13 +119,15 @@ def test_abort_fences_late_events_and_retry_recovers(
     repo.observer = fail
     with scoped_scratch_dir(tmp_path / "replica"):
         with pytest.raises(OSError, match="unavailable"):
-            repo.publish("ingested_training_table", "tt-example", source, {})
+            repo._publish_native("ingested_training_table", "tt-example", source, {})
         assert repo.lookup("ingested_training_table", "tt-example") is None
         aborted = events[-1].handle
         repo.receive(ArtifactEvent("file", aborted, "late.bin", 1))
         assert not (repo._cache(aborted).with_suffix(".staging") / "late.bin").exists()
         repo.observer = None
-        retried = repo.publish("ingested_training_table", "tt-example", source, {})
+        retried = repo._publish_native(
+            "ingested_training_table", "tt-example", source, {}
+        )
         assert retried.generation != aborted.generation
         assert repo.materialize(retried).is_dir()
 
@@ -134,10 +137,10 @@ def test_corrupt_committed_payload_is_reported(
 ) -> None:
     """A corrupt publication is never silently overwritten."""
     repo, source, storage = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     (storage / handle.path / handle.generation / "files/a.bin").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="Corrupt committed"):
-        repo.publish("ingested_training_table", "tt-example", source, {})
+        repo._publish_native("ingested_training_table", "tt-example", source, {})
     with scoped_scratch_dir(tmp_path / "replica"):
         with pytest.raises(ValueError, match="Truncated|Corrupt"):
             repo.materialize(handle)
@@ -149,7 +152,7 @@ def test_incompatible_commit_is_reported(
 ) -> None:
     """Build incompatibility fails reuse before reading payloads."""
     repo, source, storage = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     inventory = storage / handle.path / handle.generation / "inventory.json"
     manifest = json.loads(inventory.read_text())
     manifest["compatibility"]["diskgraph"] = "incompatible"
@@ -164,7 +167,7 @@ def test_event_paths_are_confined(
 ) -> None:
     """Untrusted event paths cannot escape the node-local generation cache."""
     repo, source, _ = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     with (
         scoped_scratch_dir(tmp_path / "replica"),
         pytest.raises(ValueError, match="relative path"),
@@ -209,7 +212,9 @@ def test_later_upload_blocks_while_earlier_file_replicates(
     monkeypatch.setattr(storage, "_open_output", blocked)
     repo.observer = observe
     with scoped_scratch_dir(tmp_path / "replica"):
-        handle = repo.publish("ingested_training_table", "tt-example", source, {})
+        handle = repo._publish_native(
+            "ingested_training_table", "tt-example", source, {}
+        )
         assert repo.materialize(handle).is_dir()
     assert downloaded.is_set() and later_closed.is_set()
 
@@ -219,7 +224,7 @@ def test_interrupted_staging_is_repaired(
 ) -> None:
     """Same-size partial staging is fetched again before exposure."""
     repo, source, _ = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     with scoped_scratch_dir(tmp_path / "replica"):
         staging = repo._cache(handle).with_suffix(".staging")
         staging.mkdir(parents=True)
@@ -234,7 +239,7 @@ def test_malformed_committed_reference_is_reported(
 ) -> None:
     """Present but malformed references cannot be treated as cache misses."""
     repo, source, storage = repository_pair
-    handle = repo.publish("ingested_training_table", "tt-example", source, {})
+    handle = repo._publish_native("ingested_training_table", "tt-example", source, {})
     marker = storage / handle.path / "kumo_artifact.json"
     marker.write_text(json.dumps(reference))
     with pytest.raises(ValueError, match="Corrupt native artifact reference"):

@@ -20,7 +20,7 @@ from kumoapi.model_plan import \
 from kumoapi.train import TrainingTableSpec
 
 from kumo.engine import _provenance as provenance
-from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository
 from kumo.engine._manifest import (
     SourceTableEntry,
     TrainingTableManifest,
@@ -189,22 +189,7 @@ class TrainingTable:
             shutil.rmtree(local, ignore_errors=True)
 
     def _store(self, settings: Any) -> None:
-        from pyarrow.fs import FileType
-
-        from kumo.engine.connector import file_store
-
-        path = settings.root.location(f'training_tables/{self.id}/')
-        try:
-            settings.locate(self.staging_dir / PROVENANCE_FILE,
-                            TrainingTableManifest, f'training_tables/{self.id}')
-            filesystem, root = file_store(settings.root.connector, path)
-            if filesystem.get_file_info(
-                    f'{root}/_SUCCESS').type is not FileType.File:
-                self._upload(filesystem, f'{root}/')
-        except Exception as error:
-            raise RuntimeError(
-                f"Could not store training table {self.id} under the "
-                f"artifact root: {error}") from error
+        ArtifactRepository(settings).publish_tt_rows(self)
 
     def _upload(self, filesystem: Any, path: str) -> None:
         import tempfile

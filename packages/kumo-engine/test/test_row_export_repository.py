@@ -13,7 +13,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
-from kumo.engine._artifact_publishers import publish_rows, repository
+from kumo.engine._artifact_repository import ArtifactRepository
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.training.export import export_train_table
@@ -66,7 +66,7 @@ def test_existing_row_export_restores_without_upload_or_ingestion(
         Mock(side_effect=AssertionError("rows uploaded twice")),
     )
     monkeypatch.setattr(
-        "kumo.engine._artifact_repository.ArtifactRepository.publish",
+        "kumo.engine._artifact_repository.ArtifactRepository._publish_native",
         Mock(side_effect=AssertionError("extra cluster row publication")),
     )
     monkeypatch.setattr(
@@ -77,9 +77,9 @@ def test_existing_row_export_restores_without_upload_or_ingestion(
         "kumo.engine.pquery.predictive_query.generate_train_table",
         Mock(side_effect=AssertionError("loading rows reran query")),
     )
-    handle = publish_rows(table, settings)
+    handle = ArtifactRepository(settings).publish_tt_rows(table)
     assert handle.path.endswith(f"training_tables/{table.id}")
-    repo = repository(settings)
+    repo = ArtifactRepository(settings)
     with scoped_scratch_dir(tmp_path / "driver"), kumo.mlops(settings):
         restored = repo.load(handle)
         actual = ds.dataset(
@@ -123,7 +123,7 @@ def test_row_export_handle_rejects_replaced_or_incomplete_rows(
             query="PREDICT COUNT(events.*, 0, 7, days) > 0 FOR EACH users.ID",
         )
         table = query.generate_training_table(snapshot, mlops=settings)
-        handle = publish_rows(table, settings)
+        handle = ArtifactRepository(settings).publish_tt_rows(table)
         root = tmp_path / "storage/training_tables" / table.id
         if change == "marker":
             (root / "_KUMO_EXPORT").write_text("f" * 64)
@@ -136,4 +136,4 @@ def test_row_export_handle_rejects_replaced_or_incomplete_rows(
         else:
             (root / "_SUCCESS").rename(root / "incomplete-success")
         with pytest.raises(ValueError, match="pinned training-table|incomplete"):
-            repository(settings).load(handle)
+            ArtifactRepository(settings).load(handle)

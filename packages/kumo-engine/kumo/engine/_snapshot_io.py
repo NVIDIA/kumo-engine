@@ -207,46 +207,6 @@ def export_location(snapshot: Any, path: str) -> str:
     return f"{path.rstrip('/')}/{graph_key}/{data_version[:16]}"
 
 
-def store(snapshot: Any, settings: Any,
-          observer: Optional['Observer'] = None) -> Any:
-    """Store a snapshot using its existing export format.
-
-    Args:
-        snapshot: Complete local snapshot to persist.
-        settings: MLOps artifact root and publication settings.
-        observer: Optional callback for completed publication events.
-
-    Returns:
-        Reference pinned to the published snapshot generation.
-
-    Raises:
-        RuntimeError: Snapshot export or manifest loading fails.
-    """
-    from kumo.engine._manifest import SnapshotManifest
-    from kumo.engine._mlops import snapshot_path
-
-    try:
-        settings.locate(Path(snapshot.index_path) / PROVENANCE_FILE,
-                        SnapshotManifest, snapshot_path(snapshot))
-        connector = settings.root.connector
-        path = settings.root.location('snapshots')
-        filesystem, root = _location(connector,
-                                     export_location(snapshot, path))
-        try:
-            marker = _read_json(filesystem, f'{root}/{_MANIFEST}')
-        except ValueError:
-            marker = None
-        if not (isinstance(marker, dict) and marker.get('format') == _FORMAT
-                and marker.get('snapshot_id') == snapshot.id):
-            export(snapshot, connector, path, observer)
-        from kumo.engine._artifact_publishers import repository
-
-        return repository(settings).lookup('snapshot', snapshot.id)
-    except Exception as error:
-        raise RuntimeError(f"Could not store snapshot {snapshot.id} under the "
-                           f"artifact root: {error}") from error
-
-
 def export(snapshot: Any, connector: Any, path: str,
            observer: Optional['Observer'] = None) -> str:
     """Export a snapshot and notify any active cluster replicas as files finish.

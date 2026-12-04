@@ -1,50 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Existing snapshot exports and cluster-only ingested training-table replicas."""
+"""Fit-time native ingestion orchestration for the remote producer."""
 
-import json
 from dataclasses import asdict, replace
 from pathlib import Path
 
 from kumo.engine._artifact_repository import (
-    ArtifactHandle,
     ArtifactRepository,
     Observer,
 )
 from kumo.engine._mlops import MLOps
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
-from kumo_core.io.json import to_json_dict
-from kumo_core.training.export import read_spec
-
-
-def repository(settings: MLOps, observer: Observer | None = None) -> ArtifactRepository:
-    """Create a repository with an optional explicit publication callback."""
-    return ArtifactRepository(settings.root.connector, settings.root.path, observer)
-
-
-def publish_rows(table: TrainingTable, settings: MLOps) -> ArtifactHandle:
-    """Reuse the MLOps row export for driver loading and producer recovery.
-
-    Args:
-        table: Generated table retaining its local row bundle.
-        settings: Shared artifact root.
-
-    Returns:
-        Pinned generated-row reference. No native ingestion is performed.
-
-    Raises:
-        ValueError: The table has no stable identity.
-        OSError: Publication fails.
-    """
-    if table.id is None:
-        raise ValueError("Cluster ingestion needs a generated training-table identity.")
-    table._store(settings)
-    handle = repository(settings).lookup("training_table", table.id)
-    if handle is None:
-        raise ValueError("Training-table row export is incomplete.")
-    return handle
 
 
 def ingest_table(
@@ -75,7 +43,7 @@ def ingest_table(
 
     if table.artifact_handle is None or snapshot.artifact_handle is None:
         raise ValueError("Remote ingestion needs published rows and snapshot.")
-    repo = repository(settings, observer)
+    repo = ArtifactRepository(settings, observer)
     previous = repo.lookup("ingested_training_table", tt_id)
     if previous is not None:
         metadata = repo.manifest(previous)["metadata"]
@@ -93,35 +61,7 @@ def ingest_table(
         index_path=str(snapshot.index_path),
         tt_id=tt_id,
     )
-    extension = Path(ingested.extension_path)
-    spec = read_spec(str(table.staging_dir))
-    native = json.loads((extension / "diskgraph_manifest.json").read_text())
-    for stage in spec["split_stages"]:
-        stage["parts"] = native["task_dataset"]["stages"][stage["key"]]["parts"]
-    provenance = table.manifest
-    handle = repo.publish(
-        "ingested_training_table",
-        tt_id,
-        extension,
-        {
-            "id": table.id,
-            "query": table.query,
-            "required_stages": table.required_stages,
-            "generation_plan": to_json_dict(table.generation_plan),
-            "snapshot": asdict(snapshot.artifact_handle),
-            "rows": asdict(table.artifact_handle),
-            "index_build_id": _build_id(snapshot.index_path),
-            "provenance": None if provenance is None else provenance.to_dict(),
-            "ingest_spec": spec,
-        },
+    table = replace(table, _ingested_path=Path(ingested.extension_path))
+    return replace(
+        table, _artifact_handle=repo.publish_tt_ingested(table, snapshot, tt_id)
     )
-    return replace(table, _ingested_path=extension, _artifact_handle=handle)
-
-
-def _build_id(index: Path) -> str:
-    build = json.loads((index / "index_metadata.json").read_text()).get(
-        "index_build_id"
-    )
-    if not isinstance(build, str) or not build:
-        raise ValueError("An ingested table needs the exact snapshot build identity.")
-    return build

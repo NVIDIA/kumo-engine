@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from filelock import FileLock
+from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import get_scratch_dir
 from kumo.engine._snapshot_io import (
     _CHUNK,
@@ -29,7 +30,6 @@ from kumo.engine._snapshot_io import (
     _transfer,
     _write,
 )
-from kumo.engine.connector.base import Connector
 from pyarrow.fs import FileSystem, FileType
 
 if TYPE_CHECKING:
@@ -129,16 +129,14 @@ class ArtifactRepository:
     """Publish artifacts and restore validated, node-local snapshots and tables.
 
     Args:
-        connector: Storage connector; its sessions stay local to this process.
-        root: Directory within the connector for artifacts.
+        settings: MLOps storage root and provenance settings.
         observer: Optional synchronous observer; it may apply backpressure.
     """
 
-    def __init__(
-        self, connector: Connector, root: str, observer: Observer | None = None
-    ) -> None:
-        self.connector = connector
-        self.root = root.rstrip("/")
+    def __init__(self, settings: MLOps, observer: Observer | None = None) -> None:
+        self.settings = settings
+        self.connector = settings.root.connector
+        self.root = settings.root.path.rstrip("/")
         self.observer = observer
         self._rows: dict[tuple[Path, ArtifactHandle], TrainingTable] = {}
 
@@ -270,24 +268,145 @@ class ArtifactRepository:
         ).encode()
         return hashlib.sha256(marker + payload + signature).hexdigest()[:32], provenance
 
-    def publish(
-        self, kind: ArtifactKind, key: str, source: Path, metadata: dict[str, Any]
-    ) -> ArtifactHandle:
-        """Upload missing artifacts, writing completion and reference last.
+    def publish_snapshot(self, snapshot: GraphSnapshot) -> ArtifactHandle:
+        """Publish a snapshot using the existing export format and completion marker.
 
         Args:
-            kind: Ingested table; snapshots and rows use their existing exporters.
-            key: Stable artifact identity.
-            source: Complete native directory, kept immutable during upload.
-            metadata: Credential-free reconstruction metadata.
+            snapshot: Complete local snapshot to publish.
 
         Returns:
-            Handle of the existing or newly committed generation.
+            Handle pinned to the committed snapshot generation.
 
         Raises:
-            ValueError: Existing committed payloads are corrupt or incompatible.
-            OSError: A transfer fails.
+            RuntimeError: Snapshot export or completion metadata cannot be published.
         """
+        from kumo.engine._manifest import SnapshotManifest
+        from kumo.engine._mlops import snapshot_path
+        from kumo.engine._snapshot_io import _FORMAT, _MANIFEST, export, export_location
+        from kumo_core.artifacts import PROVENANCE_FILE
+
+        try:
+            self.settings.locate(
+                snapshot.index_path / PROVENANCE_FILE,
+                SnapshotManifest,
+                snapshot_path(snapshot),
+            )
+            path = self.settings.root.location("snapshots")
+            filesystem, root = _location(
+                self.connector, export_location(snapshot, path)
+            )
+            try:
+                marker = _read_json(filesystem, f"{root}/{_MANIFEST}")
+            except ValueError:
+                marker = None
+            if not (
+                isinstance(marker, dict)
+                and marker.get("format") == _FORMAT
+                and marker.get("snapshot_id") == snapshot.id
+            ):
+                export(snapshot, self.connector, path, self.observer)
+            handle = self.lookup("snapshot", snapshot.id)
+            if handle is None:
+                raise ValueError("Snapshot export is incomplete.")
+            return handle
+        except Exception as error:
+            raise RuntimeError(
+                f"Could not store snapshot {snapshot.id} under the "
+                f"artifact root: {error}"
+            ) from error
+
+    def publish_tt_rows(self, table: TrainingTable) -> ArtifactHandle:
+        """Publish labeled rows once through the existing MLOps export format.
+
+        Args:
+            table: Generated table with a stable identity and staged rows.
+
+        Returns:
+            Pinned row-export handle. No replication notifications are emitted.
+
+        Raises:
+            ValueError: The table has no stable identity.
+            RuntimeError: The export or its completion metadata cannot be published.
+        """
+        from kumo.engine._manifest import TrainingTableManifest
+        from kumo_core.artifacts import PROVENANCE_FILE
+
+        if table.id is None:
+            raise ValueError("Row publication needs a training-table identity.")
+        path = self.settings.root.location(f"training_tables/{table.id}/")
+        try:
+            self.settings.locate(
+                table.staging_dir / PROVENANCE_FILE,
+                TrainingTableManifest,
+                f"training_tables/{table.id}",
+            )
+            filesystem, root = _location(self.connector, path)
+            if filesystem.get_file_info(f"{root}/_SUCCESS").type is not FileType.File:
+                table._upload(filesystem, f"{root}/")
+            handle = self.lookup("training_table", table.id)
+            if handle is None:
+                raise ValueError("Training-table row export is incomplete.")
+            return handle
+        except Exception as error:
+            raise RuntimeError(
+                f"Could not store training table {table.id} under the "
+                f"artifact root: {error}"
+            ) from error
+
+    def publish_tt_ingested(
+        self, table: TrainingTable, snapshot: GraphSnapshot, tt_id: str
+    ) -> ArtifactHandle:
+        """Publish an existing native extension with its graph and row bindings.
+
+        Args:
+            table: Ingested table retaining its published row handle.
+            snapshot: Published snapshot used for native ingestion.
+            tt_id: Per-fit native extension identity.
+
+        Returns:
+            Pinned native-extension handle after publication completes.
+
+        Raises:
+            ValueError: Rows, snapshot, native extension or build identity is missing.
+            OSError: Native files or metadata cannot be read or published.
+        """
+        from kumo_core.io.json import to_json_dict
+        from kumo_core.training.export import read_spec
+
+        if (
+            table._ingested_path is None
+            or table.artifact_handle is None
+            or table.artifact_handle.kind != "training_table"
+            or snapshot.artifact_handle is None
+        ):
+            raise ValueError("Native publication needs ingested rows and a snapshot.")
+        extension = table._ingested_path
+        spec = read_spec(str(table.staging_dir))
+        native = json.loads((extension / "diskgraph_manifest.json").read_text())
+        for stage in spec["split_stages"]:
+            stage["parts"] = native["task_dataset"]["stages"][stage["key"]]["parts"]
+        provenance = table.manifest
+        return self._publish_native(
+            "ingested_training_table",
+            tt_id,
+            extension,
+            {
+                "id": table.id,
+                "query": table.query,
+                "required_stages": table.required_stages,
+                "generation_plan": to_json_dict(table.generation_plan),
+                "snapshot": asdict(snapshot.artifact_handle),
+                "rows": asdict(table.artifact_handle),
+                "index_build_id": _build_id(snapshot.index_path),
+                "provenance": None if provenance is None else provenance.to_dict(),
+                "ingest_spec": spec,
+            },
+        )
+
+    def _publish_native(
+        self, kind: ArtifactKind, key: str, source: Path, metadata: dict[str, Any]
+    ) -> ArtifactHandle:
+        """Publish complete native payloads with completion and reference last."""
         if kind != "ingested_training_table":
             raise ValueError("Snapshots and rows must use their existing exporters.")
         identity = hashlib.sha256(self._path(kind, key).encode()).hexdigest()
@@ -424,14 +543,7 @@ class ArtifactRepository:
         metadata = manifest["metadata"]
         snapshot = self.load(ArtifactHandle(**metadata["snapshot"]))
         assert isinstance(snapshot, GraphSnapshot)
-        build = json.loads(
-            (snapshot.index_path / "index_metadata.json").read_text()
-        ).get("index_build_id")
-        if (
-            not isinstance(build, str)
-            or not build
-            or build != metadata["index_build_id"]
-        ):
+        if _build_id(snapshot.index_path) != metadata["index_build_id"]:
             raise ValueError(
                 "Ingested training table belongs to a different snapshot build."
             )
@@ -771,3 +883,12 @@ class ArtifactRepository:
                 or _digest(path) != entry["sha256"]
             ):
                 raise ValueError(f"Corrupt committed artifact file: {name}")
+
+
+def _build_id(index: Path) -> str:
+    build = json.loads((index / "index_metadata.json").read_text()).get(
+        "index_build_id"
+    )
+    if not isinstance(build, str) or not build:
+        raise ValueError("An ingested table needs the exact snapshot build identity.")
+    return build
