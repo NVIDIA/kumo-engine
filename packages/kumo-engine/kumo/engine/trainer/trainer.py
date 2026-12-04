@@ -74,6 +74,7 @@ from kumoapi.typing import check_prediction_precision
 from typing_extensions import Self
 
 from kumo.engine import _deps as dependency
+from kumo.engine._artifact_repository import ArtifactHandle
 from kumo.engine._data_summaries import (
     snapshot_summaries,
     split_summaries,
@@ -1403,7 +1404,9 @@ class Trainer:
             scoring_defaults.binary_classification_threshold)
         training_result, fit_mode, holdout_counts = self._train(
             materialized, workflow, train_table, run_dir, run_id,
-            warm_start_artifacts, threshold, events)
+            warm_start_artifacts, threshold, events,
+            sampling_handle=sampling_table.artifact_handle
+            if cluster is not None else None)
         _collect_garbage('fit')
         return self._finish_fit(
             training_result,
@@ -1485,7 +1488,8 @@ class Trainer:
         self, materialized: Any, workflow: TrainingWorkflowRequest,
         train_table: TrainingTable, run_dir: Path, run_id: str,
         warm_start_artifacts: Optional[Mapping[str, str]],
-        threshold: Optional[float], events: EventEmitter
+        threshold: float | None, events: EventEmitter,
+        sampling_handle: ArtifactHandle | None = None,
     ) -> Tuple[TrainingResult, Optional[str], Optional[Dict[str, Any]]]:
         from kumo_core.training.orchestration import (
             CallableTrainingOptions,
@@ -1494,6 +1498,7 @@ class Trainer:
         )
         from kumo_core.types import TaskType
 
+        from kumo.engine._compute_cluster import compute_cluster
         from kumo.engine.trainer._runtime import local_training_bindings
 
         training_input = ResolvedTrainingInput(
@@ -1506,12 +1511,20 @@ class Trainer:
         edges = target_edges(train_table.staging_dir)
         unbinned = (TaskType(workflow.query.task_type).has_numerical_target
                     and len(edges) < 2)
+        bindings = local_training_bindings(
+            training_input, run_name=run_id,
+            embedding_models=self._embedding_models,
+            accelerator=self._accelerator, instrumentation=events)
+        cluster = compute_cluster()
+        if cluster is not None:
+            from kumo.engine._sampling import sampling_context
+            from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
+
+            bindings.runtime.diskgraph_runtime = LocalDiskgraphTrainingRuntime(
+                functools.partial(sampling_context, cluster, sampling_handle))
         result = run_callable_training(
             training_input,
-            bindings=local_training_bindings(
-                training_input, run_name=run_id,
-                embedding_models=self._embedding_models,
-                accelerator=self._accelerator, instrumentation=events),
+            bindings=bindings,
             options=CallableTrainingOptions(
                 binary_classification_threshold=threshold,
                 target_edges=edges),

@@ -30,10 +30,11 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ComputeClusterConfig:
-    """Configure preparation on an already initialized multi-node Ray cluster.
+    """Configure preparation and sampling on an initialized multi-node Ray cluster.
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
+        sampling_threads: CPUs and native threads reserved by each sampler actor.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -41,8 +42,11 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
+    sampling_threads: int = 1
 
     def __post_init__(self) -> None:
+        if type(self.sampling_threads) is not int or self.sampling_threads < 1:
+            raise ValueError("sampling_threads must be a positive integer.")
         if not isinstance(self.mlops, MLOps):
             raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
         if not {"snapshot", "training_table"} <= self.mlops.kinds:
@@ -148,6 +152,10 @@ class _Producer:
         for node in live:
             self.replica_for(node)
         return self.replicas
+
+    def node_id(self) -> str:
+        """Return the ID of the node whose CPU reservation belongs to preparation."""
+        return str(_ray().get_runtime_context().get_node_id())
 
     def _notify(self, event: ArtifactEvent) -> None:
         ray = _ray()

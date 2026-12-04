@@ -126,6 +126,7 @@ def _encode_native_runtime(batch: RuntimeBatch) -> HeteroData:
         MapperBank,
         runtime_batch_to_hetero,
     )
+    from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 
     names = set(batch.raw_features) | set(batch.graphs["main"].node_ids) | {"users"}
     mappers: MapperBank = {name: {} for name in names}
@@ -138,6 +139,7 @@ def _encode_native_runtime(batch: RuntimeBatch) -> HeteroData:
         seed_node_type="users",
         mapper_bank=mappers,
         feature_schema=schema,
+        target_encoder=NumericalTargetEncoder(offset=0, scale=1),
         attach_pkeys=False,
     )[0]
 

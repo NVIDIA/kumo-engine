@@ -114,8 +114,10 @@ local paths and primary-key support. With a remote backend attached, these
 DataModule loaders also use zero subprocesses to avoid forking an initialized Ray
 client. Their graph artifacts must still be
 available on the trainer. Remote explanation capture is rejected explicitly.
-This integration changes the core DataModule, not the public SDK initialization
-or cluster provisioning API.
+The SDK's `ComputeCluster` now supplies this lifecycle automatically to
+`Trainer.fit()` and refits, using published native extensions and node-local
+runtime manifests. See [SDK Ray setup](../../kumo-engine/README.md#prepare-artifacts-on-ray).
+Cluster provisioning and Ray initialization remain caller-owned.
 
 After the launcher places immutable artifacts and calls `ray.init(...)`, wiring is:
 

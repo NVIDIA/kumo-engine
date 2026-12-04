@@ -1,0 +1,265 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""SDK sampling placement, artifact rebinding, and fit lifecycle regression tests."""
+
+import json
+import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import cast
+from unittest.mock import Mock
+
+import kumo.engine as kumo
+import pytest
+from diskgraph.runtime_batch import RuntimeBatch
+from kumo.engine import _sampling
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import ComputeCluster
+from kumo.engine._scratch import get_scratch_dir
+from kumo_core.diskgraph.lightning_data import DiskgraphTaskBatchIterable
+from kumo_core.diskgraph.ray_sampling import SamplerActor
+from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
+from torch_geometric.data import HeteroData
+
+
+def test_runtime_sampling_context_owns_fit_and_failure() -> None:
+    """A runtime context encloses model work and unwinds when the fit fails."""
+    events = []
+
+    @contextmanager
+    def sampling(module: object) -> Iterator[None]:
+        events.append(("start", module))
+        try:
+            yield
+        finally:
+            events.append(("stop", module))
+
+    module = Mock()
+    runtime = LocalDiskgraphTrainingRuntime(sampling)
+    assert runtime.uses_remote_sampling
+    assert not LocalDiskgraphTrainingRuntime().uses_remote_sampling
+    with pytest.raises(RuntimeError, match="fit failed"), runtime.sampling(module):
+        events.append(("fit", module))
+        raise RuntimeError("fit failed")
+    assert events == [(event, module) for event in ("start", "fit", "stop")]
+    with LocalDiskgraphTrainingRuntime().sampling(module):
+        assert module.sampling_backend is not None
+
+
+def test_node_local_manifest_rebinds_only_path_prefixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Different node paths preserve seed metadata, bucket paths, and features."""
+    extension = tmp_path / "local" / "train_tables" / "restored"
+    extension.mkdir(parents=True)
+    graph = str(tmp_path / "local")
+    (extension / "diskgraph_manifest.json").write_text(
+        json.dumps({"graph_index_path": graph})
+    )
+    monkeypatch.setattr(_sampling, "get_scratch_dir", lambda: tmp_path)
+    runtime = {
+        "graph": {"index_path": "/driver/graph"},
+        "stages": {
+            "train": {
+                "index_path": "/driver/graph/train_tables/task",
+                "table_name": "seeds",
+                "row_count": 3,
+                "sample_weight_index": {
+                    "path": "/driver/graph/train_tables/task/weights.bin"
+                },
+            }
+        },
+        "feature": "/driver/graphical",
+    }
+    path = _sampling._local_manifest(json.dumps(runtime), extension)
+    local = json.loads(path.read_text())
+    assert local["graph"]["index_path"] == graph
+    assert local["feature"] == "/driver/graphical"
+    stage = local["stages"]["train"]
+    assert stage["index_path"] == str(extension)
+    assert stage["sample_weight_index"]["path"] == str(extension / "weights.bin")
+    assert stage["table_name"] == "seeds" and stage["row_count"] == 3
+    stages = runtime["stages"]
+    assert isinstance(stages, dict)
+    stages["val"] = {"index_path": "/other"}
+    with pytest.raises(ValueError, match="one fit-selected"):
+        _sampling._local_manifest(json.dumps(runtime), extension)
+
+
+def test_cluster_sampler_restores_before_opening_native_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Actors construct native samplers only after verified node-local restoration."""
+    extension = tmp_path / "train_tables" / "task"
+    extension.mkdir(parents=True)
+    (extension / "diskgraph_manifest.json").write_text(
+        json.dumps({"graph_index_path": str(tmp_path)})
+    )
+    (tmp_path / "index_metadata.json").write_text("{}")
+    manifest = json.dumps(
+        {
+            "graph": {"index_path": "/driver/graph"},
+            "stages": {"train": {"index_path": "/driver/graph/train_tables/task"}},
+        }
+    )
+    handle = Mock()
+    handle.load.return_value = Mock(spec=kumo.TrainingTable, _ingested_path=extension)
+    constructor = Mock()
+    monkeypatch.setattr(_sampling, "_SamplerReplica", constructor)
+    monkeypatch.setattr(_sampling, "get_scratch_dir", lambda: tmp_path)
+    spec = _sampling._SamplingSpec(
+        manifest,
+        Mock(),
+        _sampling.ArtifactIdentity("snapshot", "task", "mapping"),
+        42,
+        1,
+    )
+    table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
+    actor = _sampling._ClusterSampler(handle, table, spec)
+    handle.load.assert_called_once_with(table)
+    config = constructor.call_args.args[0]
+    config.verify()
+    assert config.artifacts.mapping_digest == "mapping"
+    actor.ready()
+    request = Mock()
+    assert actor.sample(request) is constructor.return_value.sample.return_value
+    actor.drain()
+    constructor.return_value.ready.assert_called_once()
+    constructor.return_value.drain.assert_called_once()
+    handle.load.return_value = Mock(spec=kumo.TrainingTable, _ingested_path=None)
+    with pytest.raises(TypeError, match="ingested training table"):
+        _sampling._ClusterSampler(handle, table, spec)
+
+
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+def test_sampling_context_placement_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    """Exclude the driver and reserved producer CPU; clean up every exit path."""
+    graph = tmp_path / "graph"
+    graph.mkdir()
+    (graph / "index_metadata.json").write_text("{}")
+    manifest = tmp_path / "runtime.json"
+    manifest.write_text(json.dumps({"graph": {"index_path": str(graph)}}))
+    module = Mock(sampling_backend=None, base_seed=42, num_workers=4)
+    module.task_manifest.runtime_manifest_path = str(manifest)
+    cluster = Mock(spec=ComputeCluster)
+    cluster.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
+    cluster.handle = Mock()
+    cluster.producer = Mock()
+    cluster.producer.node_id.remote.return_value = "b" * 56
+    ray = Mock()
+    ray.get_runtime_context.return_value.get_node_id.return_value = "a" * 56
+    ray.nodes.return_value = [
+        {"NodeID": node, "Alive": True, "Resources": {"CPU": cpus}}
+        for node, cpus in (("a" * 56, 8), ("b" * 56, 1), ("c" * 56, 2))
+    ]
+    ray.cloudpickle.dumps.return_value = b"fitted state"
+    actor = ray.remote.return_value.options.return_value.remote.return_value
+
+    def get(value: object, **kwargs: object) -> object:
+        if isinstance(value, list) and failure == "startup":
+            raise RuntimeError("startup failed")
+        return value
+
+    ray.get.side_effect = get
+    monkeypatch.setattr(_sampling, "_ray", lambda: ray)
+    table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
+
+    def run() -> None:
+        with _sampling.sampling_context(cluster, table, module):
+            assert module.sampling_backend.replicas == (actor,)
+            assert module.num_workers == 0
+            if failure == "drain":
+                module.shutdown_dataloader_workers.side_effect = RuntimeError(
+                    "drain failed"
+                )
+            if failure == "fit":
+                raise RuntimeError("fit failed")
+
+    if failure is None:
+        run()
+    else:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            run()
+    assert module.sampling_backend is None
+    ray.kill.assert_called_once_with(actor, no_restart=True)
+    placement = ray.remote.return_value.options.call_args.kwargs
+    assert placement["scheduling_strategy"].node_id == "c" * 56
+    assert placement["num_cpus"] == 1
+    ray.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize("threads", [0, -1, True, 1.5])
+def test_sampling_threads_validation(tmp_path: Path, threads: object) -> None:
+    """Reject CPU reservations that cannot describe a native sampler."""
+    with pytest.raises(ValueError, match="positive integer"):
+        kumo.ComputeClusterConfig(
+            kumo.MLOps(str(tmp_path)), sampling_threads=cast(int, threads)
+        )
+
+
+@pytest.mark.skipif(
+    os.environ.get("KUMO_RAY_INTEGRATION") != "1", reason="opt-in local Ray fit"
+)
+def test_public_fit_uses_remote_sampling(
+    unpublished_rows_and_feature_graph: tuple[
+        kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
+    ],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Train through the public SDK while forbidding driver-side training sampling."""
+    import ray
+    from kumoapi.model_plan import ModelPlan
+    from ray.cluster_utils import Cluster
+
+    _, rows, graph = unpublished_rows_and_feature_graph
+    previous_scratch = get_scratch_dir()
+    topology = Cluster()
+    topology.add_node(num_cpus=0, include_dashboard=False)
+    topology.add_node(num_cpus=2)
+    topology.add_node(num_cpus=1)
+    ray.init(address=topology.address, log_to_driver=False)
+    original_iter = DiskgraphTaskBatchIterable.__iter__
+    remote_epochs: list[tuple[SamplerActor, ...]] = []
+
+    def remote_only(
+        self: DiskgraphTaskBatchIterable,
+    ) -> Iterator[RuntimeBatch | HeteroData]:
+        if "train" in self.stages:
+            assert self.sampling_backend is not None
+            remote_epochs.append(self.sampling_backend.replicas)
+        return original_iter(self)
+
+    monkeypatch.setattr(DiskgraphTaskBatchIterable, "__iter__", remote_only)
+    try:
+        kumo.configure(
+            scratch_dir=tmp_path / "scratch",
+            compute_cluster=kumo.ComputeClusterConfig(
+                kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
+            ),
+        )
+        snapshot = graph.snapshot()
+        plan = ModelPlan()
+        plan.training_job.disable_explain = True
+        plan.training_job.num_experiments = 1
+        plan.training_job.refit_trainval = True
+        plan.training_job.refit_full = True
+        plan.optimization.max_epochs = 2
+        plan.optimization.max_steps_per_epoch = 3
+        trainer = kumo.Trainer(model_plan=plan, accelerator="cpu")
+        trainer.fit(rows, snapshot=snapshot)
+        assert len(set(remote_epochs)) == 3
+        assert trainer.result is not None and trainer.result.metrics
+        for actors in remote_epochs:
+            for actor in actors:
+                with pytest.raises(ray.exceptions.RayActorError):
+                    ray.get(actor.ready.remote(), timeout=30)
+    finally:
+        kumo.shutdown_compute_cluster()
+        ray.shutdown()
+        topology.shutdown()
+        kumo.configure(scratch_dir=previous_scratch)
