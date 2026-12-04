@@ -108,8 +108,16 @@ non-CPU and gradient-requiring tensors are rejected.
 Metadata dictionaries and lists are snapshotted. Arrow and NumPy metadata
 buffers retain their original owners and must remain read-only during delivery.
 This contract is not the version-1 format from the remote-sampling prototype.
-Loader defaults, remote transport integration, buffer pooling and direct
-encoder writes into destination buffers are separate changes.
+Local subprocess Diskgraph loaders enable this transport by default for training,
+validation, test and prediction. Workers sample and encode first, then copy into
+shared dtype buffers. The main process reconstructs `HeteroData` before model
+execution. With `pin_memory=True`, PyTorch pins each dtype buffer once before
+reconstruction. Zero-worker and explanation loaders keep their direct path.
+Set `LoaderKwargs(packed_batch_ipc=False)` (or the same DataModule argument) to
+use the original object transport. Device transfer behavior is unchanged.
+
+Remote transport integration, buffer pooling and direct encoder writes into
+destination buffers are separate changes.
 
 ## Development and validation
 
