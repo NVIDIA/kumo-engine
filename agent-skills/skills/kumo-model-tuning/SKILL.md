@@ -14,7 +14,7 @@ Read [plan configuration](references/plans.md). To change an existing plan, star
 the plan the user supplies, or `trainer.model_plan` of the fitted or loaded trainer — since a fresh
 suggestion resets every setting the user did not mention; if it is not available, ask for it.
 For a new plan, begin with `pq.suggest_model_plan`. Apply only the requested changes and present
-the resolved plan and workload. Preserve target, class
+the plan with its suggested values (some resolve only during training) and the workload. Preserve target, class
 selection, threshold, ranking K, forecast horizon, population, splits and tuning metric unless
 the user requests a change. A smoke test is an explicitly limited functional check, not a
 production quality choice. Do not silently reduce epochs or turn off refits.
@@ -23,3 +23,7 @@ Use [training diagnostics](../kumo-training-diagnostics/SKILL.md) for metrics, s
 and curves. Compare validation evidence under the same protocol; hold test results for final
 evaluation. Explain hypotheses and tradeoffs without promising improvement. This skill does
 not supply custom executable metrics, autonomous target selection or deployment.
+
+Link the Model Plan Guide when the user asks where model plans are documented (end of
+[plan configuration](references/plans.md)). When it may be fetched is set in
+[`kumoai-reference/SKILL.md`](../kumoai-reference/SKILL.md) (*User documentation*).

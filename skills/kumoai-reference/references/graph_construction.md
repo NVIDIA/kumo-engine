@@ -2,8 +2,9 @@
 
 Reference for translating a confirmed relational schema into Kumo Predict SDK objects.
 
-Grounded **only** in the shipped Kumo package source. The published Kumo documentation is
-stale for this version of the local SDK — do not cite it, fetch it, or reconcile against it.
+Grounded **only** in the shipped Kumo package source. Kumo documentation other than the two Kumo Engine pages named in `kumoai-reference/SKILL.md` is
+not a source, and the legacy Kumo documentation is stale for this version of the local SDK — do
+not cite it, fetch it, or reconcile against it.
 Where a claim is not verified against the shipped package it is flagged. Do not invent signatures.
 
 Import convention: `import kumo.engine as kumo`.

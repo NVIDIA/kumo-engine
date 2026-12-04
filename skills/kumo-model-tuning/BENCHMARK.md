@@ -10,7 +10,7 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `kumo-model-tuning`
 - Validation status: `passed`
-- Evaluation date: 2026-11-19
+- Evaluation date: 2026-12-01
 - Evaluator version: `1.6.10`
 - Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 5 evaluation tasks (4 positive, 1 negative)
@@ -19,6 +19,9 @@ Recommended for publication based on the completed evaluation evidence in this r
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
+- Tier 3 run ID: `20261201_004611_837_10bd86fb36e9`
+- Source digest: `sha256:d233420da66c34225647af2716ff09f54e895693d050dc26b54f0428d6378f8f` (skill-evaluator-source-tree/2)
+- To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
 
@@ -28,11 +31,11 @@ SkillSpector provider, model, analyzer revision, and determinism evidence retain
 
 | Skill | Provider | Adapter | Analyzer | Model | Revision | Determinism |
 | --- | --- | --- | --- | --- | --- | --- |
-| kumo-model-tuning | nv_inference | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| kumo-model-tuning | nv_inference | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| kumo-model-tuning | nv_inference | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| kumo-model-tuning | nv_inference | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
-| kumo-model-tuning | nv_inference | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| kumo-model-tuning | not recorded | openai | mcp_tool_poisoning | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| kumo-model-tuning | not recorded | openai | semantic_developer_intent | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| kumo-model-tuning | not recorded | openai | semantic_quality_policy | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| kumo-model-tuning | not recorded | openai | semantic_security_discovery | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
+| kumo-model-tuning | not recorded | openai | meta_analyzer | `aws/anthropic/bedrock-claude-opus-5-5` | `2.13.5` | nondeterministic / provider_defaults |
 
 - Controls for `kumo-model-tuning`: temperature=not set (source=provider_default, forwarded=no); seed=not set (source=unset, forwarded=no); reasoning_effort=not set (source=provider_default, forwarded=no)
 
@@ -50,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 99.7% — baseline ran, but no comparable score was available; uplift unavailable | 93.9% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 97.3% — baseline ran, but no comparable score was available; uplift unavailable | 93.4% — baseline ran, but no comparable score was available; uplift unavailable |
 | Security | 100.0% → 100.0% (±0.0 points) | 100.0% → 100.0% (±0.0 points) |
-| Correctness | 68.0% → 100.0% (+32.0 points) | 60.0% → 96.0% (+36.0 points) |
-| Discoverability | 100.0% — baseline ran, but no comparable score was available; uplift unavailable | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 54.2% → 100.0% (+45.8 points) | 51.7% → 92.5% (+40.8 points) |
-| Efficiency | 98.7% — baseline ran, but no comparable score was available; uplift unavailable | 87.5% — baseline ran, but no comparable score was available; uplift unavailable |
+| Correctness | 68.0% → 100.0% (+32.0 points) | 56.0% → 100.0% (+44.0 points) |
+| Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable | 93.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 48.3% → 100.0% (+51.7 points) | 51.7% → 85.8% (+34.1 points) |
+| Efficiency | 91.2% — baseline ran, but no comparable score was available; uplift unavailable | 87.3% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -70,9 +73,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 97.9% → 97.4% (-0.5 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 98.1% → 95.0% (-3.1 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 91.2% → 91.6% (+0.4 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 91.3% → 91.2% (-0.1 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -80,19 +83,19 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 732,189 | 869,250 | -137,061 | -15.77% | skill 5/5; base 5/5 |
-| claude-code | ktune-01 | 108,983 | 71,489 | +37,494 | +52.45% | skill 1/1; base 1/1 |
-| claude-code | ktune-02 | 148,053 | 179,038 | -30,985 | -17.31% | skill 1/1; base 1/1 |
-| claude-code | ktune-03 | 148,030 | 179,219 | -31,189 | -17.40% | skill 1/1; base 1/1 |
-| claude-code | ktune-04 | 109,082 | 107,470 | +1,612 | +1.50% | skill 1/1; base 1/1 |
-| claude-code | ktune-05 | 218,041 | 332,034 | -113,993 | -34.33% | skill 1/1; base 1/1 |
-| codex | All cases | 283,923 | 229,476 | +54,447 | +23.73% | skill 5/5; base 5/5 |
-| codex | ktune-01 | 45,824 | 53,340 | -7,516 | -14.09% | skill 1/1; base 1/1 |
-| codex | ktune-02 | 56,730 | 41,513 | +15,217 | +36.66% | skill 1/1; base 1/1 |
-| codex | ktune-03 | 71,446 | 54,363 | +17,083 | +31.42% | skill 1/1; base 1/1 |
-| codex | ktune-04 | 45,995 | 35,446 | +10,549 | +29.76% | skill 1/1; base 1/1 |
-| codex | ktune-05 | 63,928 | 44,814 | +19,114 | +42.65% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,016,112 | 1,098,726 | -82,614 | -7.52% | skill 10/10; base 10/10 |
+| claude-code | All cases | 883,149 | 794,970 | +88,179 | +11.09% | skill 5/5; base 5/5 |
+| claude-code | ktune-01 | 113,310 | 72,295 | +41,015 | +56.73% | skill 1/1; base 1/1 |
+| claude-code | ktune-02 | 154,792 | 141,694 | +13,098 | +9.24% | skill 1/1; base 1/1 |
+| claude-code | ktune-03 | 242,883 | 141,824 | +101,059 | +71.26% | skill 1/1; base 1/1 |
+| claude-code | ktune-04 | 113,272 | 107,318 | +5,954 | +5.55% | skill 1/1; base 1/1 |
+| claude-code | ktune-05 | 258,892 | 331,839 | -72,947 | -21.98% | skill 1/1; base 1/1 |
+| codex | All cases | 281,732 | 228,846 | +52,886 | +23.11% | skill 5/5; base 5/5 |
+| codex | ktune-01 | 48,176 | 53,410 | -5,234 | -9.80% | skill 1/1; base 1/1 |
+| codex | ktune-02 | 61,565 | 40,780 | +20,785 | +50.97% | skill 1/1; base 1/1 |
+| codex | ktune-03 | 78,569 | 54,617 | +23,952 | +43.85% | skill 1/1; base 1/1 |
+| codex | ktune-04 | 48,040 | 35,240 | +12,800 | +36.32% | skill 1/1; base 1/1 |
+| codex | ktune-05 | 45,382 | 44,799 | +583 | +1.30% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 1,164,881 | 1,023,816 | +141,065 | +13.78% | skill 10/10; base 10/10 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -100,7 +103,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 11 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 12 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
 
@@ -111,10 +114,10 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 - **MEDIUM** QUALITY/quality_correctness: SKILL_SPEC recommended field missing: 'metadata.author' (`skills/kumo-model-tuning/SKILL.md`)
 - **MEDIUM** QUALITY/quality_correctness: SKILL_SPEC recommended field missing: 'metadata.tags' (`skills/kumo-model-tuning/SKILL.md`)
+- **MEDIUM** QUALITY/quality_efficiency: Deeply nested references in plans.md (`skills/kumo-model-tuning/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Instructions' (`skills/kumo-model-tuning/SKILL.md`)
 - **MEDIUM** SCHEMA/body_recommended_section: Missing recommended section: '## Examples' (`skills/kumo-model-tuning/SKILL.md`)
-- **MEDIUM** SCHEMA/author_missing: Author not specified in metadata (`skills/kumo-model-tuning/SKILL.md`)
-- 6 additional finding(s) are available in the full evaluation artifacts.
+- 7 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 
