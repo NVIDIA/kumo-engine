@@ -115,6 +115,8 @@ def test_runner_registers_with_repository_scope(tmp_path, tier):
 
 
 @pytest.mark.parametrize("status", [0, 37])
+@pytest.mark.skipif(sys.platform != "linux",
+                    reason="Runner formatter requires util-linux script and Bash 4+")
 def test_formatter_download_retries_without_rerunning_it(tmp_path, status):
     formatter = ROOT / "packages/diskgraph/scripts/localssd-raid0-xfs-tui.sh"
     functions = "\n".join(

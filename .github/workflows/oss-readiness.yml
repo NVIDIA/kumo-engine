@@ -22,13 +22,12 @@ jobs:
   repository-checks:
     runs-on: ubuntu-24.04
     steps:
-      # A blob-less clone without persisted credentials cannot fetch file
-      # contents later, so check out the commit the scans read (the PR head,
-      # not the merge commit) to download its file contents up front.
+      # Test the same revision as the workflow, including tests added on main
+      # after the PR branched.
       - name: Check out repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
           filter: blob:none
           fetch-depth: 0
@@ -58,6 +57,17 @@ jobs:
 
       - name: Test the Engine runner pool without AWS
         run: node --test test/scripts/test-engine-e2e-pool.cjs
+
+      # Scans read the PR head. Materialize its blobs before credentials are
+      # removed so the partial clone never needs an unauthenticated lazy fetch.
+      - name: Check out PR head for scans
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          filter: blob:none
+          fetch-depth: 0
 
       # Pull requests check only the files they change. Pushes to main check
       # the whole tree, so a recorded public-reference count that is no longer
