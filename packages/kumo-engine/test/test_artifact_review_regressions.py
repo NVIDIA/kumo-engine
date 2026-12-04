@@ -63,21 +63,27 @@ def test_snapshot_publication_repairs_missing_remote_file(
 
 
 @pytest.mark.parametrize("cached", [False, True])
-def test_snapshot_load_repairs_same_size_corruption(
+def test_snapshot_load_rejects_same_size_corruption(
     exported: tuple[kumo.MLOps, kumo.GraphSnapshot], cached: bool
 ) -> None:
-    """Neither an export sidecar nor a materialized cache bypasses CRC verification."""
+    """Corrupt snapshots fail verification without repair or replacement."""
     settings, snapshot = exported
     repo = ArtifactRepository(settings)
     handle = snapshot.artifact_handle
     directory = repo.materialize(handle) if cached else snapshot.index_path
     file = _binary_payload(directory)
-    relative = file.relative_to(directory)
-    original = _corrupt(file)
+    _corrupt(file)
+    damaged = file.read_bytes()
     if not cached:
         assert snapshots.holds_export(directory, repo.manifest(handle))
-    restored = repo.load(handle, local=directory)
-    assert (restored.index_path / relative).read_bytes() == original
+
+    with pytest.raises(ValueError, match="CRC|checksum|Corrupt|corrupt"):
+        repo.load(handle, local=directory)
+    if cached:
+        with pytest.raises(ValueError, match="CRC|checksum|Corrupt|corrupt"):
+            repo.materialize(handle)
+
+    assert file.read_bytes() == damaged
 
 
 def test_public_loader_pins_manifest_restored_after_generation_rotation(

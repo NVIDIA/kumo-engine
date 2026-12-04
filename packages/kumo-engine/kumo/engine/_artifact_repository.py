@@ -527,10 +527,7 @@ class ArtifactRepository:
                 if existing is not None:
                     local = Path(existing.index_path)
             if local is not None:
-                try:
-                    snapshots._verify(handle.path, local, manifest)
-                except (ValueError, FileNotFoundError):
-                    local = None
+                snapshots._verify(handle.path, local, manifest)
             directory = self.materialize(handle) if local is None else local
             snapshot = GraphSnapshot(
                 manifest["snapshot_id"],
@@ -888,14 +885,8 @@ class ArtifactRepository:
         cache.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(f"{cache}.lock"):
             if cache.is_dir():
-                try:
-                    snapshots._verify(handle.path, cache, manifest)
-                except ValueError as error:
-                    logger.warning(
-                        "Repairing damaged snapshot cache %s: %s", cache, error
-                    )
-                else:
-                    return cache
+                snapshots._verify(handle.path, cache, manifest)
+                return cache
             _, root = _location(self.connector, handle.path)
             index_manifest, files, provenance = snapshots._index_files(
                 handle.path, f"{root}/{handle.generation}", manifest, self.connector
@@ -907,31 +898,14 @@ class ArtifactRepository:
                 write_diskgraph_success_marker(
                     str(staging), DiskgraphIngestResult.for_index(cache)
                 )
-                try:
-                    snapshots._verify(handle.path, staging, manifest)
-                except ValueError:
-                    # Size-only streaming events may have left a damaged partial file.
-                    for name, _ in files:
-                        (staging / name).unlink()
-                    self._download_files(handle, dict(files), staging)
-                    snapshots._verify(handle.path, staging, manifest)
+                snapshots._verify(handle.path, staging, manifest)
                 snapshots._check_readable(staging, manifest)
                 if provenance is not None:
                     (staging / PROVENANCE_FILE).write_bytes(provenance)
                 (staging / snapshots._EXPORT_IDENTITY).write_text(
                     snapshots.export_identity(manifest)
                 )
-                damaged = cache.with_suffix(f".damaged-{uuid4().hex}")
-                if cache.exists():
-                    os.replace(cache, damaged)
-                try:
-                    os.replace(staging, cache)
-                except OSError:
-                    if damaged.exists():
-                        os.replace(damaged, cache)
-                    raise
-                if damaged.exists():
-                    shutil.rmtree(damaged)
+                os.replace(staging, cache)
         return cache
 
     @staticmethod
