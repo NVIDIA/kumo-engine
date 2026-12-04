@@ -60,6 +60,9 @@ def test_graph_recipe_complete_and_reusable(
         for side in ("train", "test", "future_validation")
     }
     ssl = {row["id"] for row in anchors if row["split"].startswith("future_train_")}
+    assert groups["train"] and groups["test"]
+    if mode == "future_subgraph":
+        assert ssl and groups["future_validation"]
     assert groups["train"].isdisjoint(groups["test"])
     assert ssl.isdisjoint(groups["future_validation"])
     original = dict(np.load(out / "embeddings.npz"))

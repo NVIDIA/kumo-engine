@@ -469,11 +469,13 @@ def history_contract(
     profile_events, profile_encoded = {}, []
     for name, path in source.profile_paths.items():
         current = root
+        empty = False
         for role_name in path:
             relation = relations.get(role_name)
             if relation is None or current not in {relation.parent, relation.child}:
                 raise SchemaError(f"profile_paths.{name}.{role_name}: disconnected relationship")
             current = relation.child if current == relation.parent else relation.parent
+            empty |= pq.ParquetFile(source.files[current]).metadata.num_rows == 0
         table = tables[current]
         if table.role != "input" or table.event_time is None:
             raise SchemaError(f"profile_paths.{name}: dated input facts are required")
@@ -481,7 +483,7 @@ def history_contract(
             raise UnsupportedCombinationError(
                 f"profile_paths.{name}: independent event and availability clocks are unsupported"
             )
-        if pq.ParquetFile(source.files[current]).metadata.num_rows == 0:
+        if empty:
             continue
         event_name = f"__profile_{name}"
         fields = {"__age": api.EventTimeDelta(unit="seconds")}

@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from tfm.config import RelationalTaskConfig
-from tfm.contracts.errors import SchemaError
+from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.graph import utc_us
 from tfm.contracts.table_source import TableSource
 from tfm.data.native_source import NativeSourceFiles, source_entity_id, source_key_values
@@ -24,6 +24,10 @@ from tfm.data.relational import timestamp
 
 
 def _time(value: Any, path: str) -> datetime:
+    if getattr(value, "nanosecond", 0):
+        raise UnsupportedCombinationError(
+            f"{path}: native anchors require whole-second UTC timestamps"
+        )
     return timestamp(value, path)
 
 
@@ -43,13 +47,20 @@ def task_anchors(source: NativeSourceFiles, task: RelationalTaskConfig, output: 
     are checked independently of the feature cutoff. SQLite validates uniqueness
     and performs replay joins with bounded Python memory.
     """
+    try:
+        return _task_anchors(source, task, output)
+    finally:
+        source.connection.execute("DROP TABLE IF EXISTS temp.task_labels")
+
+
+def _task_anchors(source: NativeSourceFiles, task: RelationalTaskConfig, output: Path) -> Path:
     tables = {table.name: table for table in source.original.tables}
     if task.root not in tables or tables[task.root].role != "input":
         raise SchemaError(f"Root path {task.root}: declare an input table")
     root = tables[task.root]
     db = source.connection
     db.execute(
-        "CREATE TABLE task_labels (root INTEGER, cutoff INTEGER, split TEXT, target REAL, available INTEGER, fitting INTEGER, PRIMARY KEY(root,cutoff,split))"
+        "CREATE TEMP TABLE task_labels (root INTEGER, cutoff INTEGER, split TEXT, target REAL, available INTEGER, fitting INTEGER, PRIMARY KEY(root,cutoff,split))"
     )
     labels = task.labels
     if labels is not None:

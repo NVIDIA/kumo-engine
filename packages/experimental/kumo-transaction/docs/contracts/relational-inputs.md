@@ -261,8 +261,12 @@ weights or encodings.
 
 Continuous native iterators own shuffling by seed and epoch. Temporal stages
 keep separate iterator tails so shared graphs never combine different cutoffs.
-A CPU producer adapts delivered tensors into owned batches and prefetches one
-batch, closing before source/index teardown even after an error or early stop.
+A CPU producer adapts delivered tensors into owned batches and prefetches up to eight CPU minibatches for grouped direct sequence training
+(one for other paths), closing before source/index teardown even after an error or early stop.
 Model batching does not reconstruct events or tokenize Python histories.
 FutureSubgraph target vectors and optional Python reference-baseline features
 are separate from this historical model-input path.
+
+Prediction batches bind the anchors used to build histories through
+`history_anchors`; these must exactly match requested sample identities,
+cutoffs and observation starts before sealing.

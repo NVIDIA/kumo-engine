@@ -14,6 +14,23 @@ use pyo3::types::{PyDict, PyList};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+/// Skip rejected short logical batches without mistaking them for end of input.
+fn collect_history_batches<E>(
+    max_batches: usize,
+    minimum_samples: usize,
+    mut next: impl FnMut() -> Result<Option<Vec<u64>>, E>,
+) -> Result<Vec<Vec<u64>>, E> {
+    let mut batches = Vec::new();
+    while batches.len() < max_batches {
+        match next()? {
+            Some(ids) if ids.len() >= minimum_samples => batches.push(ids),
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    Ok(batches)
+}
+
 fn py_record_batch_list<'py>(
     py: Python<'py>,
     batches: &[RecordBatch],
@@ -1246,14 +1263,7 @@ impl RuntimeBatchIterator {
             return Err(length_error("max_batches must be positive"));
         }
         let next = py.detach(|| {
-            let mut batches = Vec::new();
-            for _ in 0..max_batches {
-                match self.next_logical_ids()? {
-                    Some(ids) if ids.len() >= minimum_samples => batches.push(ids),
-                    Some(_) => break,
-                    None => break,
-                }
-            }
+            let batches = collect_history_batches(max_batches, minimum_samples, || self.next_logical_ids())?;
             if batches.is_empty() { return Ok(None); }
             let sizes = batches.iter().map(Vec::len).collect::<Vec<_>>();
             let (group, graphs) = self.inner.sample_history_group(&batches)
@@ -1316,6 +1326,15 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_groups_skip_short_buckets_before_and_between_full_batches() {
+        let mut source = vec![vec![0], vec![1, 2], vec![3], vec![4, 5], vec![6, 7]].into_iter();
+        let mut next = || Ok::<_, ()>(source.next());
+        assert_eq!(super::collect_history_batches(2, 2, &mut next).unwrap(), vec![vec![1, 2], vec![4, 5]]);
+        assert_eq!(super::collect_history_batches(2, 2, &mut next).unwrap(), vec![vec![6, 7]]);
+        assert!(super::collect_history_batches(2, 2, &mut next).unwrap().is_empty());
+    }
+
     use super::map_runtime_err;
     use crate::{
         DiskgraphConfigError, DiskgraphDataError, DiskgraphSystemError,

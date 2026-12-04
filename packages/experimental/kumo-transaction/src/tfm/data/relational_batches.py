@@ -93,14 +93,18 @@ def anchor_chunks(
     """Preserve order while respecting label-cutoff and shared-graph clocks."""
     if size < 1:
         raise ValueError("batch_size must be positive")
+
+    def instant(value):
+        return None if value is None else utc_us(value)
+
     chunk: list[RelationalAnchor] = []
     for item in items:
         if chunk and (
             len(chunk) == size
-            or item.label_cutoff != chunk[0].label_cutoff
+            or instant(item.label_cutoff) != instant(chunk[0].label_cutoff)
             or shared
-            and (item.anchor.cutoff, item.anchor.observation_start)
-            != (chunk[0].anchor.cutoff, chunk[0].anchor.observation_start)
+            and (utc_us(item.anchor.cutoff), instant(item.anchor.observation_start))
+            != (utc_us(chunk[0].anchor.cutoff), instant(chunk[0].anchor.observation_start))
         ):
             yield tuple(chunk)
             chunk = []
@@ -292,7 +296,11 @@ class RelationalBatches:
                     )
                 )
             elif labels is None:
-                result.append(SequencePredictionBatch(history, anchors, target_level="entity"))
+                result.append(
+                    SequencePredictionBatch(
+                        history, anchors, history_anchors=anchors, target_level="entity"
+                    )
+                )
             else:
                 assert available is not None and cutoff is not None
                 result.append(

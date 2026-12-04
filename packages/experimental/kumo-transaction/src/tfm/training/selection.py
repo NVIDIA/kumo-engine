@@ -44,8 +44,9 @@ def validation_loss(
     training = model.training
     model.eval()
     total, count = 0.0, 0
-    source = iter(batches)
+    source = None
     try:
+        source = iter(batches)
         for original in source:
             if (
                 isinstance(original, (GraphTrainingBatch, GraphHistoryBatch, GraphSupervisedBatch))
@@ -71,9 +72,11 @@ def validation_loss(
             total += float(output.loss) * weight
             count += weight
     finally:
-        if isinstance(source, Closable):
-            source.close()
-        model.train(training)
+        try:
+            if isinstance(source, Closable):
+                source.close()
+        finally:
+            model.train(training)
     if not count:
         raise ValueError("Validation split has no valid target entries")
     return total / count

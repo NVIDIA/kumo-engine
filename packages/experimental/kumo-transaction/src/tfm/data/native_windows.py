@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -57,7 +58,7 @@ def flat_window_source(source: TableSource, config: RecipeConfig, directory: Pat
     lower = utc_us(cutoff - parse_duration(config.data.observation_window))
     with (
         TemporaryDirectory(prefix="groups-", dir=directory) as temporary,
-        sqlite3.connect(Path(temporary) / "groups.sqlite") as db,
+        closing(sqlite3.connect(Path(temporary) / "groups.sqlite")) as db,
     ):
         db.execute(
             "CREATE TABLE events(id TEXT PRIMARY KEY,owner TEXT,at INTEGER,eligible INTEGER,payload TEXT,group_id TEXT)"
@@ -115,6 +116,10 @@ def flat_window_source(source: TableSource, config: RecipeConfig, directory: Pat
         roots = directory / "users.parquet"
         with pq.ParquetWriter(roots, users.schema_arrow) as writer:
             for block in users.iter_batches(batch_size=4096):
+                if any(str(value).startswith(PREFIX) for value in block.column("id").to_pylist()):
+                    raise SchemaError(
+                        f"Source owner uses reserved pretraining group prefix {PREFIX!r}"
+                    )
                 writer.write_table(pa.Table.from_batches([block]))
             cursor = db.execute("SELECT DISTINCT group_id FROM events ORDER BY group_id")
             while groups := cursor.fetchmany(4096):

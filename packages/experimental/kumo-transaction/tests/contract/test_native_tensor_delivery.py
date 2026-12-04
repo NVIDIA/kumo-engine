@@ -137,7 +137,7 @@ def test_source_tables_deliver_owned_tensor_views_with_train_only_encoding(tmp_p
             (batch,) = list(batches)
         if mode != "history":
             batch.assert_validated()
-        history = batch if mode == "history" else getattr(batch, "history", None)
+        history = None if mode == "graph" else batch if mode == "history" else batch.history
         if history is not None:
             assert history.event_mask.sum() == 3  # inclusive lower and upper bounds
             assert history.numeric_features.tolist() == [[pytest.approx(4 / 3), 3.0, 3.0, 0.0, 0.0]]
@@ -1302,6 +1302,8 @@ def test_union_projection_cache_keeps_full_and_filtered_rows_separate(tmp_path, 
 )
 def test_direct_native_event_layout_matches_default(tmp_path, mode, repeats, vary_width):
     """One fitted encoder serves either layout; final model values stay identical."""
+    pytest.importorskip("diskgraph")
+    pytest.importorskip("kumo.pytorch.api")
     from collections.abc import Mapping
     from dataclasses import fields, is_dataclass
 
@@ -1353,3 +1355,39 @@ def test_direct_native_event_layout_matches_default(tmp_path, mode, repeats, var
                 actual.append(adapter(batch))
             equal(expected, actual)
         assert task.fitted_state.to_dict() == before
+
+
+def test_optional_profile_path_with_empty_intermediate_has_no_event_spec(tmp_path):
+    pytest.importorskip("diskgraph")
+    pytest.importorskip("kumo.pytorch.api")
+    source = source_files(tmp_path)
+    empty = tmp_path / "empty.parquet"
+    pq.write_table(
+        pa.table({"id": pa.array([], type=pa.string()), "owner": pa.array([], type=pa.string())}),
+        empty,
+    )
+    events = pq.read_table(source.files["events"]).append_column(
+        "optional_owner", pa.nulls(4, type=pa.string())
+    )
+    pq.write_table(events, source.files["events"])
+    source = replace(
+        source,
+        tables=(*source.tables, RelationalTable("optional", ("id",), immutable=True)),
+        relationships=(
+            *source.relationships,
+            RelationalForeignKey("optional", "users", "optional", ("owner",)),
+            RelationalForeignKey("optional_events", "optional", "events", ("optional_owner",)),
+        ),
+        files={**source.files, "optional": empty},
+        profile_paths={"optional": ("optional", "optional_events")},
+    )
+    with NativeSourceFiles(source, tmp_path / "normalized") as normalized:
+        contract = history_contract(
+            normalized.source,
+            root="users",
+            paths={"activity": ("activity",)},
+            max_events=4,
+            batch_size=1,
+            equivalent_clocks=frozenset({"events"}),
+        )
+        assert not any(name.startswith("__profile_") for name in contract.sample.events)

@@ -115,9 +115,13 @@ def test_sequence_mode_never_builds_or_transfers_a_graph(monkeypatch, tmp_path):
         raise AssertionError("sequence mode must not construct a graph")
 
     monkeypatch.setattr(RelationalBatches, "graph_sampler", forbidden)
+    config = yaml.safe_load(Path("recipes/relational_inputs/config.smoke.yaml").read_text())
+    config["data"]["loader"] = "python"
+    path = tmp_path / "python.yaml"
+    path.write_text(yaml.safe_dump(config))
     run_command(
         "smoke",
-        config_path=Path("recipes/relational_inputs/config.smoke.yaml"),
+        config_path=path,
         run_dir=tmp_path,
         device="cpu",
     )

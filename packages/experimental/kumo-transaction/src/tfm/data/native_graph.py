@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
+from glob import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
@@ -214,7 +215,7 @@ class NativeGraphSampler(GraphSampler):
             )
             dataset = api.Dataset(
                 {
-                    name: api.Parquet(str(self.native_root / f"{name}.parquet"))
+                    name: api.Parquet(escape(str(self.native_root / f"{name}.parquet")))
                     for name in self.tables
                     if name in active
                 }
@@ -257,27 +258,29 @@ class NativeGraphSampler(GraphSampler):
         ids = tuple(self.codes[root_type][a.entity_id] for a in anchors)
         path = self.native_root / f"anchors-{self.native_calls}.parquet"
         self.native_calls += 1
-        pq.write_table(
-            pa.table(
-                {
-                    "sample_id": [a.sample_id for a in anchors],
-                    "owner": pa.array(ids, type=pa.int64()),
-                    "at": pa.array([a.cutoff for a in anchors], type=pa.timestamp("s", tz="UTC")),
-                    "cutoff_us": pa.array([utc_us(a.cutoff) for a in anchors], type=pa.int64()),
-                    "split": ["train"] * len(anchors),
-                }
-            ),
-            path,
-        )
-        binding = self.api.AnchorTable(
-            self.api.Parquet(str(path)),
-            entity_id="owner",
-            as_of_time="at",
-            sample_id="sample_id",
-            split="split",
-            metadata=("cutoff_us",),
-        )
         try:
+            pq.write_table(
+                pa.table(
+                    {
+                        "sample_id": [a.sample_id for a in anchors],
+                        "owner": pa.array(ids, type=pa.int64()),
+                        "at": pa.array(
+                            [a.cutoff for a in anchors], type=pa.timestamp("s", tz="UTC")
+                        ),
+                        "cutoff_us": pa.array([utc_us(a.cutoff) for a in anchors], type=pa.int64()),
+                        "split": ["train"] * len(anchors),
+                    }
+                ),
+                path,
+            )
+            binding = self.api.AnchorTable(
+                self.api.Parquet(escape(str(path))),
+                entity_id="owner",
+                as_of_time="at",
+                sample_id="sample_id",
+                split="split",
+                metadata=("cutoff_us",),
+            )
             with self.native_plan.materialize(binding, fit_split="train") as task:
                 batches = iter(
                     task.batches(

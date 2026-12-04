@@ -5,8 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
+from pathlib import Path
 from typing import Any
 
 from torch import nn
@@ -27,9 +31,24 @@ def hetero_gnn(**kwargs: Any) -> nn.Module:
     return module.HeteroGNN(**kwargs)
 
 
+@lru_cache(maxsize=1)
 def engine_version() -> str:
-    """Installed distribution identity for checkpoint/benchmark provenance."""
+    """Version and installed Engine source digest for exact checkpoint reuse."""
     try:
-        return "kumo-core:" + version("kumo-core")
+        identity = "kumo-core:" + version("kumo-core")
     except PackageNotFoundError:
-        return version("kumo-engine")
+        identity = "kumo-engine:" + version("kumo-engine")
+    spec = find_spec("kumo_core")
+    if spec is None or spec.submodule_search_locations is None:
+        raise ExtraUnavailableError("Cannot identify installed Kumo Engine sources")
+    digest = hashlib.sha256()
+    found = False
+    for location in sorted(spec.submodule_search_locations):
+        root = Path(location)
+        for path in sorted(root.rglob("*.py")):
+            found = True
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(path.read_bytes())
+    if not found:
+        raise ExtraUnavailableError("Cannot fingerprint installed Kumo Engine sources")
+    return identity + ":sha256:" + digest.hexdigest()

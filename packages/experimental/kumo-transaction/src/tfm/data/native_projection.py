@@ -151,7 +151,13 @@ def history_projection(
         if (
             purpose != "history"
             and len(entries) == 1
+            and len(entries[0][1]) == 1
+            and roles[entries[0][1][0]].child == current
             and not any(not tables[t].immutable for t in entries[0][2][:-1])
+            and not normalized.connection.execute(
+                "SELECT 1 FROM links l JOIN identities n ON n.table_name=? AND n.code=l.child WHERE l.role=? AND l.available_us>n.event_us LIMIT 1",
+                (current, entries[0][1][-1]),
+            ).fetchone()
         ):
             output_paths[entries[0][0]] = entries[0][1]
             continue

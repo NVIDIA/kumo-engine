@@ -288,7 +288,7 @@ def source_files(tmp_path, *, root_ids=(0, 1), amount=(2.0, 3.0, float("nan"), 5
 
 
 def test_bulk_foreign_key_join_never_calls_per_row_lookup(tmp_path, monkeypatch):
-    source = source_files(tmp_path)
+    source = source_files(tmp_path, root_ids=(3, 2))
 
     def forbidden(*args):
         raise AssertionError("Per-row FK lookup")

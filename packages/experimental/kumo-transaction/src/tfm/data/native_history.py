@@ -361,27 +361,37 @@ def build_sequences_at_label_cutoffs(
             observation_window=observation_window,
             causal=causal,
         )
+    if not rows:
+        return []
     owners = {event.entity_id for event in events}
     for row in rows:
         if row.entity_id not in owners:
             # Preserve the shared validator's missing-owner error, independently
             # of owners with history outside the requested observation window.
             validate_events(())
-    histories = _histories(events, [(r.entity_id, r.timestamp) for r in rows])
-    out = []
-    for row, history in zip(rows, histories, strict=True):
-        if not history:
-            continue
-        selected = reference.build_entity_sequences(
-            history,
-            row.timestamp,
-            max_events=max_events,
-            observation_window=observation_window,
-            causal=causal,
-        )
-        if selected:
-            out.append((selected[0], row))
-    return out
+    selected_rows: dict[int, TransactionSequence] = {}
+    seen: set[int] = set()
+    with NativeHistories(events) as source:
+        task = source.bind([(r.entity_id, r.timestamp) for r in rows], ["rows"] * len(rows))
+        for batch in task.batches(
+            split="rows", batch_size=128, shuffle=False, output_format="model"
+        ):
+            for i, history in source.decode(batch).items():
+                if i in seen:
+                    raise ValueError("Native loader repeated an anchor")
+                seen.add(i)
+                selected = reference.build_entity_sequences(
+                    history,
+                    rows[i].timestamp,
+                    max_events=max_events,
+                    observation_window=observation_window,
+                    causal=causal,
+                )
+                if selected:
+                    selected_rows[i] = selected[0]
+    if seen != set(range(len(rows))):
+        raise ValueError("Native loader dropped an anchor")
+    return [(selected_rows[i], row) for i, row in enumerate(rows) if i in selected_rows]
 
 
 class NativeSequenceBatches(Sequence[Any]):

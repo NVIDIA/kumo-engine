@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shutil
 import sqlite3
 import time
@@ -51,6 +53,8 @@ def _key(values: tuple[Any, ...], path: str) -> str:
     encoded = []
     for value in values:
         if isinstance(value, datetime):
+            if getattr(value, "nanosecond", 0):
+                raise SchemaError(f"{path}: sub-microsecond timestamp keys are unsupported")
             value = {"__tfm_datetime__": ensure_utc(value).isoformat()}
         elif isinstance(value, date):
             value = {"__tfm_date__": value.isoformat()}
@@ -71,7 +75,10 @@ def source_key_values(encoded: str) -> tuple[Any, ...]:
             if set(value) == {"__tfm_date__"}:
                 value = date.fromisoformat(value["__tfm_date__"])
             elif set(value) == {"__tfm_datetime__"}:
-                value = ensure_utc(datetime.fromisoformat(value["__tfm_datetime__"]))
+                raw = value["__tfm_datetime__"]
+                if re.search(r"\.\d{6}\d*[1-9]", raw):
+                    raise SchemaError("Sub-microsecond timestamp keys are unsupported")
+                value = ensure_utc(datetime.fromisoformat(raw))
             else:
                 raise SchemaError("Invalid persisted source identity scalar")
         values.append(value)
@@ -100,6 +107,15 @@ def _clocks(batch: pa.RecordBatch, column: str, path: str) -> pa.Array:
         raise SchemaError(f"{path}: clocks must be non-null UTC timestamps")
     if values.type.tz not in {"UTC", "+00:00"}:
         raise SchemaError(f"{path}: clock timezone must be UTC")
+    units = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
+    raw = pc.cast(values, pa.int64())
+    scale = units[values.type.unit]
+    # Integer quotient/multiply avoids float rounding for nanosecond epochs.
+    aligned = pc.equal(raw, pc.multiply(pc.divide(raw, scale), scale))
+    if not pc.all(aligned).as_py():
+        raise UnsupportedCombinationError(
+            f"{path}: native retrieval requires whole-second clocks; select data.loader: python"
+        )
     micros = pc.cast(pc.cast(values, pa.timestamp("us", tz="UTC")), pa.int64())
     # The pinned native temporal API uses integer-second windows. Reject rather
     # than round away ordering/availability at subsecond boundaries.
@@ -167,6 +183,9 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             raise UnsupportedCombinationError(
                 "relationships.ownership_versions: native source traversal cannot preserve event-time versioned ownership; select data.loader: python"
             )
+        source = replace(
+            source, files={name: path.resolve(strict=True) for name, path in source.files.items()}
+        )
         self.original, self.directory, self.block_size = source, directory, block_size
         self.graph_only = graph_only
         directory.mkdir(parents=True, exist_ok=True)
@@ -174,40 +193,40 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
         if database.exists():
             raise ValueError(f"Native source directory already has a key registry: {directory}")
         self.connection = sqlite3.connect(database)
-        # Keep registry/index pages hot without a cache proportional to source size.
-        self.connection.execute("PRAGMA cache_size = -65536")
-        self.connection.execute(
-            "CREATE TABLE identities (table_name TEXT, source_key TEXT, code INTEGER, "
-            "available_us INTEGER, event_us INTEGER, canonical_key TEXT, PRIMARY KEY(table_name,source_key), UNIQUE(table_name,code))"
-        )
-        self.connection.execute(
-            "CREATE TABLE fanouts (role TEXT, parent INTEGER, degree INTEGER, PRIMARY KEY(role,parent))"
-        )
-        self.connection.execute(
-            "CREATE TABLE links (role TEXT,parent INTEGER,child INTEGER,available_us INTEGER,PRIMARY KEY(role,child))"
-        )
-        self.connection.execute(
-            "CREATE TABLE numbers (table_name TEXT,code INTEGER,field TEXT,value REAL,PRIMARY KEY(table_name,code,field))"
-        )
-        self.connection.execute(
-            "CREATE TABLE event_labels(table_name TEXT,code INTEGER,value REAL,available_us INTEGER,PRIMARY KEY(table_name,code))"
-        )
-        self.connection.execute(
-            "CREATE TEMP TABLE source_fk_batch(position INTEGER PRIMARY KEY,source_key TEXT)"
-        )
-        self.preparation_seconds: dict[str, float] = {}
-        self._number_fields: set[tuple[str, str]] = set()
-        self._number_offsets: dict[tuple[str, str], int] = {}
-        self._row_identity_tables: set[str] = set()
-        self._direct_clocks: set[str] = set()
-        self._metadata_registry: set[str] = set()
-        self.direct_tables: set[str] = set()
-        self.canonical_graph_order = False
-        self.same_clocks: dict[str, bool] = {}
-        self.counts: dict[str, int] = {}
-        self.source_identity: dict[str, str] = {}
-        self._source_stats: dict[str, tuple[int, ...]] = {}
         try:
+            # Keep registry/index pages hot without a cache proportional to source size.
+            self.connection.execute("PRAGMA cache_size = -65536")
+            self.connection.execute(
+                "CREATE TABLE identities (table_name TEXT, source_key TEXT, code INTEGER, "
+                "available_us INTEGER, event_us INTEGER, canonical_key TEXT, PRIMARY KEY(table_name,source_key), UNIQUE(table_name,code))"
+            )
+            self.connection.execute(
+                "CREATE TABLE fanouts (role TEXT, parent INTEGER, degree INTEGER, PRIMARY KEY(role,parent))"
+            )
+            self.connection.execute(
+                "CREATE TABLE links (role TEXT,parent INTEGER,child INTEGER,available_us INTEGER,PRIMARY KEY(role,child))"
+            )
+            self.connection.execute(
+                "CREATE TABLE numbers (table_name TEXT,code INTEGER,field TEXT,value REAL,PRIMARY KEY(table_name,code,field))"
+            )
+            self.connection.execute(
+                "CREATE TABLE event_labels(table_name TEXT,code INTEGER,value REAL,available_us INTEGER,PRIMARY KEY(table_name,code))"
+            )
+            self.connection.execute(
+                "CREATE TEMP TABLE source_fk_batch(position INTEGER PRIMARY KEY,source_key TEXT)"
+            )
+            self.preparation_seconds: dict[str, float] = {}
+            self._number_fields: set[tuple[str, str]] = set()
+            self._number_offsets: dict[tuple[str, str], int] = {}
+            self._row_identity_tables: set[str] = set()
+            self._direct_clocks: set[str] = set()
+            self._metadata_registry: set[str] = set()
+            self.direct_tables: set[str] = set()
+            self.canonical_graph_order = False
+            self.same_clocks: dict[str, bool] = {}
+            self.counts: dict[str, int] = {}
+            self.source_identity: dict[str, str] = {}
+            self._source_stats: dict[str, tuple[int, ...]] = {}
             started = time.perf_counter()
             self._index_keys()
             indexed = time.perf_counter()
@@ -229,9 +248,23 @@ class NativeSourceFiles(AbstractContextManager["NativeSourceFiles"]):
             raise
 
     def _blocks(self, name: str, columns: list[str] | None = None) -> Iterator[pa.RecordBatch]:
-        yield from pq.ParquetFile(self.original.files[name]).iter_batches(
-            batch_size=self.block_size, columns=columns
-        )
+        with self.original.files[name].open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            actual = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            if actual != self._source_stats[name]:
+                raise SchemaError(f"{name}: source snapshot changed during normalization")
+            yield from pq.ParquetFile(stream).iter_batches(
+                batch_size=self.block_size, columns=columns
+            )
+            info = os.fstat(stream.fileno())
+            if (
+                info.st_dev,
+                info.st_ino,
+                info.st_size,
+                info.st_mtime_ns,
+                info.st_ctime_ns,
+            ) != actual:
+                raise SchemaError(f"{name}: source snapshot changed during normalization")
 
     @staticmethod
     def _snapshot_stat(path: Path) -> tuple[int, ...]:

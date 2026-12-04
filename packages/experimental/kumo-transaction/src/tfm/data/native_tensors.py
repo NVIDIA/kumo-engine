@@ -188,7 +188,7 @@ class NativeTensorAdapter:
         target_level: Literal["entity", "sequence"] = "entity",
         history_limit: int | None = None,
     ) -> None:
-        if max_tokens < 1:
+        if max_tokens < (2 if mode == "flat" else 1):
             raise ValueError("Native history needs a positive per-event token cap")
         self.source, self.root, self.mode = source, root, mode
         self.depth, self.max_tokens, self.require_labels = depth, max_tokens, require_labels
@@ -618,7 +618,9 @@ class NativeTensorAdapter:
             return replace(history, fraud_labels=target)
         if self.mode == "sequence":
             if target is None:
-                return SequencePredictionBatch(history, anchors, target_level=self.target_level)
+                return SequencePredictionBatch(
+                    history, anchors, history_anchors=anchors, target_level=self.target_level
+                )
             assert available is not None and cutoff is not None
             return SequenceSupervisedBatch(
                 history, anchors, target, available, cutoff, target_level=self.target_level

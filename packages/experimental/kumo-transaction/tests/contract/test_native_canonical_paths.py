@@ -129,8 +129,12 @@ def test_native_recent_ties_select_canonical_keys_before_ten_neighbor_fanout(
         for _ in range(2):
             with inputs.batches("train", mode="graph", sharing=sharing, shuffle=False) as batches:
                 (actual,) = list(batches)
+            requested = tuple(
+                GraphAnchor(sid, "one", START + timedelta(days=3)) for sid in ("first", "repeat")
+            )
+            assert actual.anchors == requested
             expected = reference.sample(
-                tuple(replace(a, entity_id=key_token(("one",))) for a in actual.anchors),
+                tuple(replace(a, entity_id=key_token(("one",))) for a in requested),
                 "owners",
                 sharing=sharing,
             )

@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 import zipfile
@@ -137,13 +139,67 @@ def cargo_cache_key(source: Path, revision: str, channel: str) -> str:
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
+def verify_checkout_diskgraph(uv: str) -> None:
+    """Cold-build the checked-out packaging independently of the pinned runtime wheels.
+
+    Do not repair this manifest: this build must detect broken PR packaging.
+    The temporary Cargo target prevents a stale native artifact from passing.
+    """
+    checkout = ROOT.parents[2]
+    with tempfile.TemporaryDirectory(prefix="tfm-checkout-diskgraph-") as tmp:
+        directory = Path(tmp)
+        archive = subprocess.check_output(
+            ["git", "archive", "--format=tar", "HEAD", "packages/diskgraph"], cwd=checkout
+        )
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            source.extractall(directory, filter="data")
+        package = directory / "packages/diskgraph"
+        channel = tomllib.loads((package / "rust-toolchain.toml").read_text())["toolchain"][
+            "channel"
+        ]
+        env = {
+            **os.environ,
+            "CARGO_BUILD_JOBS": cargo_jobs(),
+            "CARGO_TARGET_DIR": str(directory / "target"),
+            "RUSTUP_TOOLCHAIN": channel,
+        }
+        subprocess.run(
+            ["rustup", "toolchain", "install", channel, "--profile", "minimal"], env=env, check=True
+        )
+        output = directory / "wheels"
+        subprocess.run(
+            [
+                uv,
+                "build",
+                "--wheel",
+                "--build-constraint",
+                str(BUILD_CONSTRAINTS),
+                "--python",
+                sys.executable,
+                "--out-dir",
+                str(output),
+                str(package),
+            ],
+            cwd=directory,
+            env=env,
+            check=True,
+        )
+        wheels = list(output.glob("diskgraph-*.whl"))
+        if len(wheels) != 1:
+            raise ValueError("Checkout packaging must produce exactly one DiskGraph wheel")
+        verify_diskgraph_wheel(wheels[0])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("native-wheels"))
     parser.add_argument("--cache", type=Path, default=Path(".cache/kumo-native-wheels"))
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--cargo-cache", type=Path, default=Path(".cache/kumo-native-cargo"))
+    parser.add_argument("--verify-checkout-diskgraph", action="store_true")
     args = parser.parse_args()
+    if args.verify_checkout_diskgraph:
+        verify_checkout_diskgraph(args.uv)
     url, revision = source_identity()
     identity = {
         "git": url,

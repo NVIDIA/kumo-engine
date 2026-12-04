@@ -151,7 +151,7 @@ class _ScalarBook(AbstractContextManager["_ScalarBook"]):
         self.db.commit()
 
     def profile_row(self, row: Mapping[str, Any], selected: set[str] | None) -> None:
-        owner = str(row["user_id"])
+        owner = _owner(row["user_id"])
         if selected is not None and owner not in selected:
             return
         attrs = dict(row.get("attributes") or ())
@@ -411,6 +411,12 @@ def synthetic_tables(config: DataConfig, *, seed: int, fixture_dir: Path) -> Tab
         return book.tables(config)
 
 
+def _owner(value: Any) -> str:
+    if value is None:
+        raise SchemaError("Pragmatiq event owner must not be null")
+    return str(value)
+
+
 def _sample_book_users(root: Path, *, cap: int, seed: int, stratify: bool) -> list[str]:
     """Read bounded key/label columns; retain unique owners, not all label rows."""
     from random import Random
@@ -426,7 +432,7 @@ def _sample_book_users(root: Path, *, cap: int, seed: int, stratify: bool) -> li
         .to_batches()
     ):
         for owner in block.column(0).to_pylist():
-            population.setdefault(str(owner), None)
+            population.setdefault(_owner(owner), None)
     positives: dict[str, None] = {}
     labels = root / "labels/fraud.parquet"
     if stratify and labels.exists():
@@ -481,7 +487,7 @@ def pragmatiq_tables(config: DataConfig, *, seed: int, fixture_dir: Path) -> Tab
         fraud = root / "labels/fraud.parquet"
         if config.load_labels and fraud.exists():
             for row in _rows(fraud):
-                owner = str(row["user_id"])
+                owner = _owner(row["user_id"])
                 if selected is None or owner in selected:
                     value = float(row["label"])
                     if value not in (0, 1):
@@ -491,12 +497,12 @@ def pragmatiq_tables(config: DataConfig, *, seed: int, fixture_dir: Path) -> Tab
                         (owner, _stamp(row["ts"]), value),
                     )
         for index, row in enumerate(_rows(root / "events.parquet")):
-            owner = str(row["user_id"])
+            owner = _owner(row["user_id"])
             if selected is not None and owner not in selected:
                 continue
             source = str(row["source"])
             if source not in SOURCES:
-                continue
+                raise SchemaError(f"Unknown Pragmatiq event source {source!r}")
             fields = _map_to_dict(row["fields"])
             _safe(fields)
             numeric = {
@@ -504,7 +510,11 @@ def pragmatiq_tables(config: DataConfig, *, seed: int, fixture_dir: Path) -> Tab
                 for key, value in fields.items()
                 if key in NUMERIC_KEYS or key == config.amount_field
             }
-            texts = {key: value for key, value in fields.items() if key in TEXT_KEYS}
+            texts = {
+                key: value
+                for key, value in fields.items()
+                if key in TEXT_KEYS and key not in numeric
+            }
             cats = {
                 key: value
                 for key, value in fields.items()
@@ -623,7 +633,29 @@ def tabformer_tables(config: DataConfig, *, seed: int, fixture_dir: Path) -> Tab
 
     def rows(path: Path, columns: tuple[str, ...] | None = None) -> Iterator[dict[str, Any]]:
         if path.suffix == ".csv":
-            with csv.open_csv(path) as reader:
+            with csv.open_csv(
+                path,
+                convert_options=csv.ConvertOptions(
+                    column_types={
+                        "Zip": pa.float64(),
+                        **{
+                            name: pa.string()
+                            for name in (
+                                "User",
+                                "Time",
+                                "Amount",
+                                "Merchant State",
+                                "Is Fraud?",
+                                "Merchant Name",
+                                "Merchant City",
+                                "Use Chip",
+                                "Errors?",
+                            )
+                        },
+                        **{name: pa.int64() for name in ("Year", "Month", "Day", "Card", "MCC")},
+                    }
+                ),
+            ) as reader:
                 if missing := required - set(reader.schema.names):
                     raise SchemaError(f"TabFormer source is missing columns: {sorted(missing)}")
                 for block in reader:

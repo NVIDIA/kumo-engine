@@ -26,45 +26,49 @@ def prepared(tmp_path, *, fanout=1):
     assert task is not None
     source = source_files(config.data, seed=config.seed, fixture_dir=tmp_path / "source")
     normalized = NativeSourceFiles(source, tmp_path / "normalized", block_size=2)
-    path = task_anchors(normalized, task, tmp_path / "anchors.parquet")
-    normalized.connection.execute(
-        "CREATE TABLE anchors (sample_id TEXT PRIMARY KEY,root INTEGER,cutoff INTEGER,split TEXT)"
-    )
-    anchors = []
-    for row in pq.read_table(path).to_pylist():
-        code = normalized.code(task.root, (row["id"],))
+    try:
+        path = task_anchors(normalized, task, tmp_path / "anchors.parquet")
         normalized.connection.execute(
-            "INSERT INTO anchors VALUES (?,?,?,?)",
-            (row["sample_id"], code, utc_us(row["cutoff"]) // 1_000_000, row["split"]),
+            "CREATE TABLE anchors (sample_id TEXT PRIMARY KEY,root INTEGER,cutoff INTEGER,split TEXT)"
         )
-        anchors.append((row["split"], GraphAnchor(row["sample_id"], row["id"], row["cutoff"])))
-    normalized.connection.commit()
-    cache = NativeFutureTargets(
-        normalized,
-        root=task.root,
-        depth=2,
-        fanout=fanout,
-        horizon_us=2 * 86400_000_000,
-        partition_end_us=utc_us(datetime(2024, 1, 21, tzinfo=UTC)),
-        observed_through_us=utc_us(datetime(2024, 1, 31, tzinfo=UTC)),
-    )
-    cache.prepare()
-    return config, normalized, cache, anchors
+        anchors = []
+        for row in pq.read_table(path).to_pylist():
+            code = normalized.code(task.root, (row["id"],))
+            normalized.connection.execute(
+                "INSERT INTO anchors VALUES (?,?,?,?)",
+                (row["sample_id"], code, utc_us(row["cutoff"]) // 1_000_000, row["split"]),
+            )
+            anchors.append((row["split"], GraphAnchor(row["sample_id"], row["id"], row["cutoff"])))
+        normalized.connection.commit()
+        cache = NativeFutureTargets(
+            normalized,
+            root=task.root,
+            depth=2,
+            fanout=fanout,
+            horizon_us=2 * 86400_000_000,
+            partition_end_us=utc_us(datetime(2024, 1, 21, tzinfo=UTC)),
+            observed_through_us=utc_us(datetime(2024, 1, 31, tzinfo=UTC)),
+        )
+        cache.prepare()
+        return config, normalized, cache, anchors
+    except BaseException:
+        normalized.close()
+        raise
 
 
 def test_native_future_targets_and_streamed_transform_match_reference(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError(
+            "Future labels must not sample historical model inputs at a future cutoff"
+        )
+
+    monkeypatch.setattr(GraphSampler, "sample", forbidden)
     config, normalized, cache, anchors = prepared(tmp_path)
     try:
         assert config.data.relational is not None
         source = RelationalSource(declaration(config.data), config.data.relational)
         sampler = GraphSampler(source.graph(), depth=6, fanout=1)
 
-        def forbidden(*args, **kwargs):
-            raise AssertionError(
-                "Future labels must not sample historical model inputs at a future cutoff"
-            )
-
-        monkeypatch.setattr(GraphSampler, "sample", forbidden)
         train_reference = None
         for split in ("train", "validation"):
             selected = tuple(anchor for name, anchor in anchors if name == split)
@@ -157,8 +161,9 @@ def test_future_reader_escapes_source_directory_uri(tmp_path):
 
 
 @pytest.mark.parametrize("partition_seconds", [24, 30])
+@pytest.mark.parametrize("link_seconds", [15, 21])
 def test_late_terminal_observation_delays_target_instead_of_erasing_event(
-    tmp_path, partition_seconds
+    tmp_path, partition_seconds, link_seconds
 ):
     from datetime import timedelta
 
@@ -196,6 +201,10 @@ def test_late_terminal_observation_delays_target_instead_of_erasing_event(
         {n: tmp_path / f"{n}.parquet" for n in ("users", "events")},
     )
     with NativeSourceFiles(source, tmp_path / "normalized") as normalized:
+        # Exercise target membership with independent, explicit relationship clocks.
+        normalized.connection.execute(
+            "UPDATE links SET available_us=?", (utc_us(start) + link_seconds * 1_000_000,)
+        )
         normalized.connection.execute(
             "CREATE TABLE anchors (sample_id TEXT,root INTEGER,cutoff INTEGER,split TEXT)"
         )
@@ -212,13 +221,15 @@ def test_late_terminal_observation_delays_target_instead_of_erasing_event(
             partition_end_us=utc_us(start) + partition_seconds * 1_000_000,
         )
         try:
-            if partition_seconds == 24:
+            if partition_seconds == 24 and link_seconds == 15:
                 with pytest.raises(ValueError, match="declared partition"):
                     cache.prepare(("train",))
             else:
                 cache.prepare(("train",))
                 target = cache.raw((GraphAnchor("one", "one", start + timedelta(seconds=10)),))
-                assert target.values[0, 0] == 1
-                assert target.available_us.tolist() == [utc_us(start) + 25_000_000]
+                assert target.values[0, 0] == (1 if link_seconds == 15 else 0)
+                assert target.available_us.tolist() == [
+                    utc_us(start) + (25 if link_seconds == 15 else 20) * 1_000_000
+                ]
         finally:
             cache.close()

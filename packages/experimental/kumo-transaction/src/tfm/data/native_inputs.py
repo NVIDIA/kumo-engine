@@ -272,6 +272,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                         or offset is None
                         or offset.total_seconds() != 0
                         or cutoff.microsecond
+                        or getattr(cutoff, "nanosecond", 0)
                     ):
                         raise UnsupportedCombinationError(
                             "anchors.cutoff: native anchors require whole-second UTC timestamps"

@@ -184,3 +184,49 @@ def test_cache_rejects_hashed_but_nonexecutable_or_misplaced_ingest(tmp_path):
             json.dumps({"identity": identity, "wheels": wheels})
         )
         assert valid_cache(tmp_path, identity) is None
+
+
+def test_checkout_packaging_is_built_without_pinned_manifest_repair(tmp_path, monkeypatch):
+    import io
+    import tarfile
+
+    from scripts import build_kumo_loader_wheels as builder
+
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(builder, "ROOT", checkout / "packages/experimental/kumo-transaction")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as archive:
+        for name, content in {
+            "packages/diskgraph/pyproject.toml": b"# checked-out packaging, not the pin\n",
+            "packages/diskgraph/rust-toolchain.toml": b'[toolchain]\nchannel="test-nightly"\n',
+        }.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    calls = []
+
+    def archive(command, **kwargs):
+        assert command[:4] == ["git", "archive", "--format=tar", "HEAD"]
+        assert kwargs["cwd"] == checkout
+        return raw.getvalue()
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[0] != "test-uv":
+            return
+        package = Path(command[-1])
+        assert "checked-out packaging" in (package / "pyproject.toml").read_text()
+        assert not Path(kwargs["env"]["CARGO_TARGET_DIR"]).exists()
+        output = Path(command[command.index("--out-dir") + 1])
+        output.mkdir()
+        write_wheel(output / "diskgraph-1-py3-none-any.whl", "diskgraph")
+
+    monkeypatch.setattr(builder.subprocess, "check_output", archive)
+    monkeypatch.setattr(builder.subprocess, "run", run)
+    monkeypatch.setattr(
+        builder,
+        "prepare_diskgraph_packaging",
+        lambda *_: pytest.fail("Do not repair checked-out packaging"),
+    )
+    builder.verify_checkout_diskgraph("test-uv")
+    assert len(calls) == 2

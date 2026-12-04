@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import math
+import warnings
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -47,6 +49,7 @@ def financial_source(
     schema = original.schema_arrow
     for column in aliases.values():
         schema = schema.append(pa.field(column, pa.string()))
+    dropped: Counter[str] = Counter()
     with pq.ParquetWriter(output, schema) as writer:
         for block in original.iter_batches(batch_size=4096):
             selected, encoded = [], {column: [] for column in aliases.values()}
@@ -57,6 +60,7 @@ def financial_source(
                     if row[column] is not None
                 }
                 if cats.get("source", "transaction") != "transaction":
+                    dropped[cats["source"]] += 1
                     continue
                 # Existing flat transaction aliases are scalar feature rules,
                 # independent of fitting, model construction and labels.
@@ -77,6 +81,9 @@ def financial_source(
                     if row[column] is not None and math.isfinite(float(row[column]))
                     else 0.0
                     for key, column in events.numeric.items()
+                    if key != "user"
+                    or row[column] is not None
+                    and math.isfinite(float(row[column]))
                 }
                 for old, new in _FLAT_NUMERIC_ALIASES.items():
                     if old in numeric and new not in numeric:
@@ -99,6 +106,12 @@ def financial_source(
             for column, values in encoded.items():
                 table = table.append_column(column, pa.array(values, type=pa.string()))
             writer.write_table(table)
+    if dropped:
+        warnings.warn(
+            f"Flat transaction projection dropped non-transaction events: {dict(sorted(dropped.items()))}",
+            UserWarning,
+            stacklevel=2,
+        )
     projected = replace(
         events, categorical={**events.categorical, **{alias: alias for alias in aliases.values()}}
     )

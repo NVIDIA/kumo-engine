@@ -95,7 +95,11 @@ def graph_anchors(source: NativeSourceFiles, config: RecipeConfig, path: Path) -
                     raise SchemaError(
                         f"Probe root {owner!r} has no history at the prediction cutoff"
                     )
-                if len(retained) > data.sequence_length and retained[-1][0] == retained[-2][0]:
+                if (
+                    data.load_labels
+                    and len(retained) > data.sequence_length
+                    and retained[-1][0] == retained[-2][0]
+                ):
                     raise UnsupportedCombinationError(
                         f"history_paths.events: truncated label boundary for owner {owner!r} has tied event clocks; native secondary event ordering is unsupported"
                     )
@@ -247,7 +251,11 @@ def sequence_anchors(source: NativeSourceFiles, config: RecipeConfig, path: Path
                 ).fetchall()
                 if not retained:
                     continue
-                if len(retained) > data.sequence_length and retained[-1][0] == retained[-2][0]:
+                if (
+                    data.load_labels
+                    and len(retained) > data.sequence_length
+                    and retained[-1][0] == retained[-2][0]
+                ):
                     raise UnsupportedCombinationError(
                         "history_paths.events: truncated sequence label boundary has tied event clocks; stable native secondary ordering is unsupported"
                     )
@@ -262,8 +270,15 @@ def sequence_anchors(source: NativeSourceFiles, config: RecipeConfig, path: Path
                         # Coverage is independent of truncation: app-only final
                         # histories are valid when earlier labels are known.
                         covered = db.execute(
-                            """SELECT 1 FROM links l JOIN identities i ON i.table_name='events' AND i.code=l.child JOIN event_labels e ON e.table_name='events' AND e.code=i.code WHERE l.role='events' AND l.parent=? AND i.event_us<=? AND e.available_us<=? LIMIT 1""",
-                            (code, now, now),
+                            f"""SELECT 1 FROM links l JOIN identities i ON i.table_name='events' AND i.code=l.child JOIN event_partitions p ON p.code=i.code JOIN event_labels e ON e.table_name='events' AND e.code=i.code WHERE l.role='events' AND l.parent=? AND i.event_us{upper}? AND i.event_us>=? AND i.available_us<=? AND e.available_us<=? {partitions} LIMIT 1""",
+                            (
+                                code,
+                                now,
+                                now - int(window.total_seconds()) * 1_000_000,
+                                now,
+                                now,
+                                *(parts if precomputed else ()),
+                            ),
                         ).fetchone()
                         if covered is None:
                             raise SchemaError(
@@ -368,9 +383,14 @@ def _event_anchors(
             JOIN identities i ON i.table_name='events' AND i.code=e.code
             JOIN links l ON l.role='events' AND l.child=i.code
             JOIN identities u ON u.table_name='users' AND u.code=l.parent
+            JOIN event_partitions p ON p.code=i.code
             WHERE e.table_name='events' AND i.event_us>? AND i.event_us<=? AND e.available_us<=?
             ORDER BY u.source_key,i.event_us,i.source_key
         """
+        if config.data.split_protocol == "precomputed" and side == "train":
+            query = query.replace(
+                "ORDER BY u.source_key", "AND p.partition='train' ORDER BY u.source_key"
+            )
         cursor = db.execute(
             query,
             (

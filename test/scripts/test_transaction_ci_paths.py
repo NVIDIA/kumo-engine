@@ -52,6 +52,8 @@ def test_unrelated_diff_does_not_run_package(repository) -> None:
     ".github/workflows/transaction-blueprint.yml",
     "scripts/check_license_headers.py",
     "setup.cfg",
+    "packages/diskgraph/pyproject.toml",
+    "packages/diskgraph/diskgraph-pybind/diskgraph_build_backend.py",
 ])
 def test_package_and_integration_policy_changes_run_checks(
         repository, path: str) -> None:

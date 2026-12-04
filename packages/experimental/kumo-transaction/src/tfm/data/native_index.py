@@ -33,6 +33,8 @@ def _clock_anchor(table: dict[str, Any], column: str) -> int:
             i for i in range(file.metadata.num_columns) if file.schema.column(i).path == column
         )
         for group in range(file.num_row_groups):
+            if file.metadata.row_group(group).num_rows == 0:
+                continue
             statistics = file.metadata.row_group(group).column(index).statistics
             if statistics is not None and statistics.has_min_max:
                 bounds.extend(

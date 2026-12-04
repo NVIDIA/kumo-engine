@@ -867,6 +867,12 @@ class RecipeConfig(StrictConfig):
 
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
+        if self.data.loader not in {"python", "kumo_pytorch"} and (
+            self.data.token_cache is not None or self.data.fraud_labels == "spliced_identity_theft"
+        ):
+            raise ValueError(
+                "Custom source loaders do not support token caches or object fraud-splice preparation; select data.loader: python"
+            )
         if self.data.relational is not None:
             return self._relational_rules()
         if self.recipe_family == "graph":
@@ -957,6 +963,14 @@ class RecipeConfig(StrictConfig):
             raise ValueError(
                 "Relational tasks require profile_event_decoder in sequence or gnn_encoder/gnn_sequence in graph"
             )
+        if kind == "gnn_sequence":
+            from tfm.api.graph import graph_architecture
+
+            if (
+                graph_architecture(self.model.composition.granularity.encoder_type).layout
+                != "graph"
+            ):
+                raise ValueError("Graph-history encoder_type must select a graph architecture")
         if kind in {"gnn_sequence", "profile_event_decoder"}:
             decoder = self.model.composition.granularity.decoder
             if decoder.hidden_size < 1 or decoder.num_heads < 1:

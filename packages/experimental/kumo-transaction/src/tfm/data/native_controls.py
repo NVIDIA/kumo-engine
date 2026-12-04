@@ -44,6 +44,11 @@ def last_event_control(batch: Any) -> Any:
 
     return replace(
         batch,
+        prof_key_ids=torch.zeros_like(batch.prof_key_ids),
+        prof_value_ids=torch.zeros_like(batch.prof_value_ids),
+        prof_positions=torch.zeros_like(batch.prof_positions),
+        prof_mask=torch.zeros_like(batch.prof_mask),
+        prof_time_log=torch.zeros_like(batch.prof_time_log),
         key_ids=event(batch.key_ids),
         value_ids=event(batch.value_ids),
         positions=event(batch.positions),

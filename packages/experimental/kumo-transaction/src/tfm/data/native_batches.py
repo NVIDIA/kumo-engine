@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from inspect import GEN_CLOSED, getgeneratorstate
+from threading import get_ident
 from typing import Any, Protocol, cast
 
 import torch
@@ -25,6 +27,23 @@ class NativeTask(Protocol):
     def count(self, split: str | tuple[str, ...]) -> int: ...
 
     def batches(self, **kwargs: Any) -> Iterator[Any]: ...
+
+
+class _ConsumerIterator[BatchT](Iterator[BatchT]):
+    """Keep generator execution and shutdown on the thread that reserved it."""
+
+    def __init__(self, source: Generator[BatchT, None, None], owner: int) -> None:
+        self.source, self.owner = source, owner
+
+    def __next__(self) -> BatchT:
+        if get_ident() != self.owner:
+            raise RuntimeError("Native batch iteration must run on the consumer thread")
+        return next(self.source)
+
+    def close(self) -> None:
+        if get_ident() != self.owner:
+            raise RuntimeError("Native batch close must run on the consumer thread")
+        self.source.close()
 
 
 class NativeBatches[BatchT: TrainableBatch]:
@@ -71,16 +90,22 @@ class NativeBatches[BatchT: TrainableBatch]:
         self.split, self.batch_size = split, batch_size
         self.seed, self.shuffle = seed, shuffle
         self.rank, self.world_size = rank, world_size
-        count = task.count(split)
-        self.owned_samples = max(0, (count - rank + world_size - 1) // world_size)
-        # Native distributed iteration pads every rank to the same length.
-        self.samples = (count + world_size - 1) // world_size
+        splits = (split,) if isinstance(split, str) else split
+        counts = [task.count(part) for part in splits]
+        self.owned_samples = sum(
+            max(0, (count - rank + world_size - 1) // world_size) for count in counts
+        )
+        self._split_samples = tuple((count + world_size - 1) // world_size for count in counts)
+        self.samples = sum(self._split_samples)
+        self._consumer_thread: int | None = None
         self.epoch = 0
         self._active: Generator[BatchT, None, None] | None = None
         self._closed = False
 
     def __len__(self) -> int:
-        return (self.samples + self.batch_size - 1) // self.batch_size
+        return sum(
+            (count + self.batch_size - 1) // self.batch_size for count in self._split_samples
+        )
 
     def __enter__(self) -> NativeBatches[BatchT]:
         if self._closed:
@@ -111,14 +136,19 @@ class NativeBatches[BatchT: TrainableBatch]:
     def __iter__(self) -> Iterator[BatchT]:
         if self._closed:
             raise ValueError("Native batch source is closed")
+        if self._active is not None and getgeneratorstate(self._active) == GEN_CLOSED:
+            self._active = None
         if self._active is not None:
             raise ValueError("Native batch source already has an active iterator")
+        self._consumer_thread = get_ident()
         epoch = self.epoch if self.shuffle else 0
         self.epoch += 1
         self._active = self._iterate(epoch)
-        return self._active
+        return _ConsumerIterator(self._active, self._consumer_thread)
 
     def _iterate(self, epoch: int) -> Generator[BatchT, None, None]:
+        if self._consumer_thread != get_ident():
+            raise RuntimeError("Native batch iteration and close must run on the consumer thread")
         source: Iterator[Any] | None = None
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-batch")
         reader = worker
@@ -228,7 +258,11 @@ class NativeBatches[BatchT: TrainableBatch]:
 
     def close(self) -> None:
         """Stop lookahead and release its tensors before task/index teardown."""
-        self._closed = True
-        active, self._active = self._active, None
+        active = self._active
         if active is not None:
+            if self._consumer_thread != get_ident():
+                raise RuntimeError("Native batch close must run on the consumer thread")
+            # Keep ownership until shutdown has acknowledged all producers.
             active.close()
+            self._active = None
+        self._closed = True

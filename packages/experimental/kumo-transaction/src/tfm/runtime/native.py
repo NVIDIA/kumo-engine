@@ -81,6 +81,8 @@ def _recorded_predictions(
     model: nn.Module,
     batches: BatchSource[Any],
     device: torch.device,
+    *,
+    collect_graph_raw: bool = False,
 ) -> tuple[
     tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
     tuple[str, ...],
@@ -105,7 +107,7 @@ def _recorded_predictions(
                     if isinstance(batch, GraphBatch)
                     else None
                 )
-                if graph is not None:
+                if collect_graph_raw and graph is not None:
                     graph.assert_validated()
                     for i in range(graph.batch_size):
                         row = []
@@ -121,7 +123,12 @@ def _recorded_predictions(
                 source.close()
 
     values = _predictions(model, delivered(), device, binary_required=False)
-    return values, tuple(entities), tuple(samples), np.asarray(graph_rows, dtype=np.float32)
+    return (
+        values,
+        tuple(entities),
+        tuple(samples),
+        np.asarray(graph_rows, dtype=np.float32) if collect_graph_raw else values[3],
+    )
 
 
 def run_command(
@@ -163,9 +170,7 @@ def run_command(
         if future:
             ssl_train, ssl_validation, fit_split = SSL_TRAIN, SSL_VALIDATION, SSL_TRAIN[0]
     assert task is not None
-    observation_seconds = (
-        None if legacy else int(parse_duration(config.data.observation_window).total_seconds())
-    )
+    observation_seconds = int(parse_duration(config.data.observation_window).total_seconds())
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise UnsupportedCombinationError(
             "Native recipe streams currently require single-process eager training"
@@ -680,10 +685,10 @@ def run_command(
                 raise ValueError("Native checkpoint encoder_source differs from requested encoder")
             models.load_state_dict(payload["state_dict"])
             metadata = payload["metadata"]
-            write_json(out / "model.manifest.json", metadata)
         else:
             metadata = {**expected, **source_provenance(), "stages": stages}
             save_checkpoint(models, out / "model.pt", metadata=metadata)
+        write_json(out / "model.manifest.json", metadata)
         if graph_stage is not None:
             save_encoder_state(
                 _encoder(graph_stage), out / "encoder.pt", metadata={"schema": encoder_schema}
@@ -735,7 +740,10 @@ def run_command(
                 hop_trim=gran.trim,
             )
             values, entity_ids, sample_ids, graph_features[split] = _recorded_predictions(
-                model, stream, resolved_device
+                model,
+                stream,
+                resolved_device,
+                collect_graph_raw=legacy and mode == "hybrid" and command != "infer",
             )
             if command == "infer":
                 labels = np.asarray(

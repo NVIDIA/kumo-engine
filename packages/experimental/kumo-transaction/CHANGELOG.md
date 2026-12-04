@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Tighten native recipe validation for prediction-history anchors, temporal
+  windows, partitioned labels, nullable owners and CSV schemas. Preserve bounded
+  forecast histories, exact source snapshots, iterator ownership and cleanup.
+  Fix grouped short-batch continuation and per-split epoch lengths; document
+  Python checkpoint upgrades and bind encoder reuse to Engine source identity.
+
 - Insert validated observation/event clocks with source identities, eliminating
   later per-row clock updates. Reuse Arrow FK bounds checks for verified dense
   parents during hybrid/sequence normalization while retaining non-dense and

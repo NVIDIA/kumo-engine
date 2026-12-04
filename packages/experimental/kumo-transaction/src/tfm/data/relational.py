@@ -375,7 +375,16 @@ class RelationalSource:
                             versions + (() if version is None else (version,)),
                         )
                     )
-            current = following
+            merged = {}
+            for child, observed, versions in following:
+                state = (child, versions)
+                if state not in merged or (
+                    observed is None or merged[state] is not None and observed < merged[state]
+                ):
+                    merged[state] = observed
+            current = [
+                (child, observed, versions) for (child, versions), observed in merged.items()
+            ]
         return current
 
     def resolve_history(self, anchor: GraphAnchor) -> tuple[ResolvedHistoryEvent, ...]:

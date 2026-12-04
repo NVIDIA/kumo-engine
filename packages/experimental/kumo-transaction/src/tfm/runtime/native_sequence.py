@@ -425,6 +425,7 @@ def run_command(
                             view="full",
                         ),
                         resolved_device,
+                        precision=config.evaluation.inference_precision,
                     )
                     for side in ("train", "test")
                 )
@@ -441,6 +442,7 @@ def run_command(
                             decorate=last_event_control,
                         ),
                         resolved_device,
+                        precision=config.evaluation.inference_precision,
                     )
                     for side in ("train", "test")
                 )
@@ -549,10 +551,18 @@ def run_command(
                     device=baselines.device,
                     k=config.evaluation.precision_at_k,
                     prefix="" if name == "fraud" else name,
-                    train_embeddings=left["vectors"],
-                    eval_embeddings=right["vectors"],
+                    train_embeddings=left["vectors"]
+                    if config.fraud_task.use_tfm_embeddings
+                    else None,
+                    eval_embeddings=right["vectors"]
+                    if config.fraud_task.use_tfm_embeddings
+                    else None,
                 )
-                if name == "history_window" and "single_event" in tasks:
+                if (
+                    name == "history_window"
+                    and "single_event" in tasks
+                    and config.fraud_task.use_tfm_embeddings
+                ):
                     kwargs["embedding_views"] = {
                         "single_event": (
                             tasks["single_event"][0]["vectors"],

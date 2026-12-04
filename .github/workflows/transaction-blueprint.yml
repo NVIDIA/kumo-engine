@@ -83,7 +83,11 @@ jobs:
           exec uvx --from uv==0.13.7 uv "$@"
           SH
           chmod +x "$RUNNER_TEMP/transaction-upstream-uv"
-          python scripts/build_kumo_loader_wheels.py --uv "$RUNNER_TEMP/transaction-upstream-uv"
+          if [ "${{ steps.paths.outputs.cold_native_build }}" = "true" ]; then
+            python scripts/build_kumo_loader_wheels.py --uv "$RUNNER_TEMP/transaction-upstream-uv" --verify-checkout-diskgraph
+          else
+            python scripts/build_kumo_loader_wheels.py --uv "$RUNNER_TEMP/transaction-upstream-uv"
+          fi
       - name: Install locked package dependencies
         if: steps.paths.outputs.changed == 'true'
         working-directory: packages/experimental/kumo-transaction

@@ -228,6 +228,9 @@ def test_native_and_reference_graph_model_outputs_and_gradients():
         expected = model(GraphSampler(graph, depth=2, fanout=20).sample(anchors, "users"))
         expected.square().sum().backward()
         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        assert set(gradients) == {
+            name for name, parameter in model.named_parameters() if parameter.grad is not None
+        }
         for name, parameter in model.named_parameters():
             if parameter.grad is not None:
                 torch.testing.assert_close(gradients[name], parameter.grad, atol=1e-6, rtol=1e-5)

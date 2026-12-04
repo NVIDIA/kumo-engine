@@ -345,3 +345,20 @@ probes for both supervised and historical sequence controls, with sample/label
 alignment checked before scoring. Python relational downstream checkpoint reuse
 uses the bundled encoder weights and validated saved provenance; the original
 encoder export is needed for fresh downstream training, not subsequent reuse.
+
+### Existing Python graph checkpoints
+
+This integration versions loader provenance and configuration identity even when
+`data.loader: python` is selected. Python graph checkpoints produced before this
+change do not contain the required `input_loader` split metadata and have a
+different configuration hash. They are deliberately rejected on reuse. Keep the
+original code/environment to evaluate an old run, or retrain into a new run
+directory. Selecting Python does not migrate an older checkpoint.
+
+Engine encoder exports now bind a digest of installed Engine Python sources as
+well as the distribution version. Old exports without that build identity must
+be regenerated; a matching development version alone is insufficient.
+
+Unlabeled history prediction batches carry both requested anchors and the source
+history anchors. Constructors reject differences in cutoff or observation start
+as well as sample and entity identity; custom batch builders must supply both.

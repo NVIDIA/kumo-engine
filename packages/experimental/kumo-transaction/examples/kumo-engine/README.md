@@ -71,7 +71,8 @@ without constructing a Python event corpus. Native encoders fit selected train
 anchors and deliver encoded feature tensors directly.
 
 [NativeBatches](../../src/tfm/data/native_batches.py) owns a continuous native
-iterator per epoch and temporal stage, plus one adapted CPU lookahead batch.
+iterator per epoch and temporal stage, plus up to eight adapted CPU lookahead minibatches for grouped direct sequence
+training (one on other paths).
 Native seed/epoch ordering replaces indexed minibatch retrieval. The
 [tensor adapter](../../src/tfm/data/native_tensors.py) copies delivered features,
 clocks and masks into owned model tensors; it performs no event lookup or Python

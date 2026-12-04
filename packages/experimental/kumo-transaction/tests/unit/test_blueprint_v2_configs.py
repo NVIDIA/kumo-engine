@@ -257,5 +257,6 @@ def test_a_time_feature_the_tokenizer_does_not_emit_is_refused_at_setup(tmp_path
     from tfm.runtime.pipeline import setup_run
 
     config = _with_time_features({"hour": 24, "minute": 60})
+    config.data.loader = "python"
     with pytest.raises(IncompatibleCompositionError, match=r"\['minute'\], which this tokenizer"):
         setup_run(config=config, run_dir=tmp_path / "run", device="cpu")

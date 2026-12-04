@@ -521,12 +521,24 @@ class SequencePredictionBatch(ValidatedBatch):
 
     history: KeyValueTimeBatch
     anchors: tuple[GraphAnchor, ...]
+    history_anchors: tuple[GraphAnchor, ...]
     target_level: Literal["sequence", "entity"] = "sequence"
 
     def __post_init__(self) -> None:
         require_cpu(self)
         if self.target_level not in {"sequence", "entity"}:
             raise ValueError("Binary target_level must explicitly name sequence or entity")
+
+        def identity(anchor: GraphAnchor) -> tuple[str, str, int, int | None]:
+            return (
+                anchor.sample_id,
+                anchor.entity_id,
+                utc_us(anchor.cutoff),
+                None if anchor.observation_start is None else utc_us(anchor.observation_start),
+            )
+
+        if tuple(map(identity, self.anchors)) != tuple(map(identity, self.history_anchors)):
+            raise ValueError("Prediction history anchors/cutoffs differ from requested anchors")
         if not self.anchors or len({a.sample_id for a in self.anchors}) != len(self.anchors):
             raise ValueError("History predictions need unique, nonempty anchors")
         if (
