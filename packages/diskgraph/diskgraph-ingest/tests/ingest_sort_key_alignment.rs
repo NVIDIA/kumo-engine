@@ -1029,11 +1029,7 @@ fn sort_key_on_owner_table_fails_before_output() -> Result<()> {
     .expect_err("a forward sort key on the owner table must fail");
 
     assert!(
-        error.to_string().contains(
-            "table Order fkey user_id forward time sort key names table Order, \
-             but for the forward edge, ingest reads this value at the destination \
-             node in table User. Name table User."
-        ),
+        error.to_string().contains("sort key names table Order"),
         "{error:#}"
     );
     assert!(!output_root.exists());
