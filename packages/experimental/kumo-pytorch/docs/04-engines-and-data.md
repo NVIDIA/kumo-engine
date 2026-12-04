@@ -241,10 +241,11 @@ the original source tables.
 
 Closing a plan or task keeps `indexes/<index_build_id>/` and
 `cache/<index_build_id>/`. Close tasks explicitly or use context managers for
-prompt cleanup. Closing a plan closes its live tasks before releasing the engine
-binding. Unclosed tasks also release their native readers and remove their task
-and scratch directories on collection or normal Python exit; empty parent
-directories can remain. There is no automatic garbage collection
+prompt cleanup. Closing a task releases the temporary sort storage for
+partly consumed length-bucketed passes. Closing a plan closes its live
+tasks before releasing the engine binding. Unclosed tasks also release their
+native readers and remove their task and scratch directories on collection or
+normal Python exit; empty parent directories can remain. There is no automatic garbage collection
 for unused bases, caches or abandoned builds, so repeated runs accumulate disk
 usage.
 
@@ -318,6 +319,15 @@ This selects native model iteration for eligible contracts. Benchmarks of
 that iterator should verify the execution route because some contracts
 fall back to reconstructing requests.
 
+When the token budget uses an event history whose length DiskGraph can compute
+from metadata, DiskGraph plans one pass across the selected splits. A batch can
+span Parquet read boundaries and include anchors from several splits. DiskGraph
+samples graph neighborhoods for the completed batch. Length bucketing sorts
+the selected pass in a temporary mapped file under task scratch and preserves
+input order for ties. Selections whose split tables have different Arrow
+schemas, and inputs whose lengths require Python encoding, use request-based
+batching with a temporary SQLite sort when bucketing is enabled.
+
 Use Python `SampleRequest` objects for tests, debugging, or small sets of
 requests supplied at runtime. Pass them to `task.request_batches(requests)`
 even if they were used to fit the task. This method can use DiskGraph sampling
@@ -330,6 +340,11 @@ omitting the old `chunk_batches` option because it had no effect on requests.
 If you relied on `batches(split=...)` after materializing Python requests,
 pass your selected requests explicitly or bind the population as an `AnchorTable`.
 Start a fresh iterator when migrating a paused request-backed split pass.
+
+A batch checkpoint records how many batches were consumed. The revised
+token-budget scheduler can group different anchors into each batch, so affected
+passes reject checkpoints from the older schedule. Restart the pass, or finish
+it with the version that saved it.
 
 This example shows how to bind a Parquet anchor table and select its splits:
 

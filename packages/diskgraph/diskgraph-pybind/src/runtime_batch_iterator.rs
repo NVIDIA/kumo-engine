@@ -442,7 +442,7 @@ impl RuntimeLengthCache {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct LengthColumn {
     column: String,
@@ -457,7 +457,7 @@ struct LengthColumn {
     #[serde(default)]
     missing_only: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct FlattenLengths {
     maximum: usize,
@@ -470,7 +470,7 @@ struct FlattenLengths {
     #[serde(default)]
     next_token: bool,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct LengthContract {
     query: String,
@@ -540,11 +540,10 @@ fn length_error(message: impl Into<String>) -> PyErr {
 }
 
 impl LengthPlanning {
-    fn enqueue(
+    fn measure(
         &mut self,
         batch: &SamplingBatch,
         history: &RuntimeHistory,
-        final_pool: bool,
     ) -> PyResult<()> {
         let ids = &batch.task.tt_stage_node_ids;
         let cache = self
@@ -722,6 +721,17 @@ impl LengthPlanning {
             }
             self.computed += missing.len();
         }
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        batch: &SamplingBatch,
+        history: &RuntimeHistory,
+        final_pool: bool,
+    ) -> PyResult<()> {
+        self.measure(batch, history)?;
+        let ids = &batch.task.tt_stage_node_ids;
         let cache = self
             .cache
             .lock()
@@ -733,52 +743,14 @@ impl LengthPlanning {
             let field = usize::from(!self.contract.history_only);
             ordered.sort_by_key(|&id| cache.get(id as usize).expect("planned length")[field]);
         }
-        let (mut current, mut sum, mut maximum, mut history_sum) =
-            (Vec::new(), 0usize, 0usize, 0usize);
+        let mut current = Vec::new();
+        let mut costs = BatchCosts::default();
         for id in ordered {
-            let [history_length, length, row_maximum] =
-                cache.get(id as usize).expect("planned length");
-            let single_cost = if self.contract.nested_padded {
-                history_length
-                    .checked_mul(row_maximum)
-                    .ok_or_else(|| length_error("batch token length overflow"))?
-            } else {
-                length
-            };
-            if self
-                .contract
-                .max_tokens
-                .is_some_and(|budget| single_cost > budget)
-            {
-                return Err(length_error("one sample exceeds Batching.max_tokens"));
-            }
-            let cost = if self.contract.nested_padded {
-                history_sum
-                    .checked_add(history_length)
-                    .and_then(|n| n.checked_mul(maximum.max(row_maximum)))
-            } else if self.contract.packed {
-                sum.checked_add(length)
-            } else {
-                (current.len() + 1).checked_mul(maximum.max(length))
-            }
-            .ok_or_else(|| length_error("batch token length overflow"))?;
-            if !current.is_empty()
-                && (current.len() >= self.contract.max_samples
-                    || self.contract.max_tokens.is_some_and(|budget| cost > budget))
-            {
+            let lengths = cache.get(id as usize).expect("planned length");
+            if costs.add(&self.contract, lengths)? {
                 self.batches.push_back(std::mem::take(&mut current));
-                sum = 0;
-                maximum = 0;
-                history_sum = 0;
             }
             current.push(id);
-            sum += length;
-            history_sum += history_length;
-            maximum = maximum.max(if self.contract.nested_padded {
-                row_maximum
-            } else {
-                length
-            });
         }
         if !(current.is_empty()
             || final_pool && self.contract.drop_last && current.len() < self.contract.max_samples)
@@ -788,6 +760,61 @@ impl LengthPlanning {
         Ok(())
     }
 }
+
+/// Accumulated cost of one open batch, shared by both native planners.
+#[derive(Default)]
+struct BatchCosts {
+    samples: usize,
+    sum: usize,
+    maximum: usize,
+    history_sum: usize,
+}
+
+impl BatchCosts {
+    /// Start a new batch if this anchor would overflow. Returns whether
+    /// the preceding batch must be delivered before the newly added anchor.
+    fn add(&mut self, contract: &LengthContract, lengths: [usize; 3]) -> PyResult<bool> {
+        let [history, length, row_maximum] = lengths;
+        let overflow = || length_error("batch token length overflow");
+        let single = if contract.nested_padded {
+            history.checked_mul(row_maximum).ok_or_else(overflow)?
+        } else {
+            length
+        };
+        if contract.max_tokens.is_some_and(|budget| single > budget) {
+            return Err(length_error("one sample exceeds Batching.max_tokens"));
+        }
+        let maximum = if contract.nested_padded {
+            row_maximum
+        } else {
+            length
+        };
+        let cost = if contract.nested_padded {
+            self.history_sum
+                .checked_add(history)
+                .and_then(|n| n.checked_mul(self.maximum.max(maximum)))
+        } else if contract.packed {
+            self.sum.checked_add(length)
+        } else {
+            (self.samples + 1).checked_mul(self.maximum.max(maximum))
+        }
+        .ok_or_else(overflow)?;
+        let close = self.samples != 0
+            && (self.samples >= contract.max_samples
+                || contract.max_tokens.is_some_and(|budget| cost > budget));
+        if close {
+            *self = Self::default();
+        }
+        self.samples += 1;
+        self.maximum = self.maximum.max(maximum);
+        self.sum = self.sum.checked_add(length).ok_or_else(overflow)?;
+        self.history_sum = self.history_sum.checked_add(history).ok_or_else(overflow)?;
+        Ok(close)
+    }
+}
+
+#[path = "cross_stage_batch_iterator.rs"]
+mod cross_stage;
 
 fn map_runtime_err(error: diskgraph_runtime::RuntimeError) -> PyErr {
     use diskgraph_runtime::RuntimeError;
@@ -1280,6 +1307,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SeedScheduleConfig>()?;
     m.add_class::<SeedSchedule>()?;
     m.add_class::<RuntimeBatchIterator>()?;
+    m.add_class::<cross_stage::CrossStageBatchIterator>()?;
     m.add_function(wrap_pyfunction!(discover_tts, m)?)?;
     Ok(())
 }

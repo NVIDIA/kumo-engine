@@ -19,6 +19,7 @@ from ._c import (
     FkeyConfig,
     TimeUnit,
     SamplerEngine,
+    CrossStageBatchIterator as _CrossStageBatchIterator,
     RuntimeBatchIterator,
     RuntimeLengthCache,
     discover_tts,

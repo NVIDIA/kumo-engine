@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from datetime import UTC
 from pathlib import Path
 from typing import Any
+from weakref import WeakSet
 
 from diskgraph import RuntimeLengthCache, SamplingPlan
 
@@ -67,6 +68,10 @@ def _column_values(pa: Any, values: Any, dtype: Any) -> list[Any]:
     ]
 
 
+class _UnsupportedLengthContract(ValueError):
+    """The fitted input needs a cost that DiskGraph cannot compute from metadata."""
+
+
 class NativeAnchors:
     """An AnchorTask backed by a TT-NG seed extension, with bounded reads.
 
@@ -94,6 +99,7 @@ class NativeAnchors:
         )
         self.path = Path(self._scratch.name)
         self._closed = False
+        self._active_passes = WeakSet()
         self._length_caches: dict[tuple[str, str], RuntimeLengthCache] = {}
         self._last_length_planning_stats = (0, 0)
         try:
@@ -229,12 +235,13 @@ class NativeAnchors:
         if self._stages:
             specs = []
             for stage in self._stages:
+                stage["schema"] = pq.read_schema(stage["path"] / "part-00000.parquet")
                 specs.append(
                     {
                         "name": stage["name"],
                         "columns": [
                             {"name": field.name, **_diskgraph_dtype(pa, field.type)}
-                            for field in pq.read_schema(stage["path"] / "part-00000.parquet")
+                            for field in stage["schema"]
                         ],
                         "primary_key": None,
                         "create_time": "TIMESTAMP" if table.as_of_time is not None else None,
@@ -410,7 +417,11 @@ class NativeAnchors:
         from kumo.pytorch.data.model import ModelSourceBatch
 
         pa = self._pa
-        key = next(k for k in runtime.raw_features if k.endswith("/" + stage["name"]))
+        key = (
+            stage
+            if isinstance(stage, str)
+            else next(k for k in runtime.raw_features if k.endswith("/" + stage["name"]))
+        )
         data = pa.Table.from_batches(runtime.raw_features[key].record_batches)
         columns = {}
         for name, alias in self._aliases.items():
@@ -425,6 +436,11 @@ class NativeAnchors:
             columns[name] = values
         table = self._table
         n = data.num_rows
+        splits = (
+            tuple(columns[table.split].cast(pa.string()).to_pylist())
+            if isinstance(stage, str)
+            else (stage["split"],) * n
+        )
         bound = getattr(self._source, "_materialized_values", None)
         internal = {
             *getattr(bound, "features", {}).values(),
@@ -462,10 +478,9 @@ class NativeAnchors:
             events={},
             row_targets={},
             targets=targets,
-            splits=(stage["split"],) * n,
+            splits=splits,
             request_metadata=tuple(
-                {"split": stage["split"], **{k: v[i] for k, v in metadata.items()}}
-                for i in range(n)
+                {"split": splits[i], **{k: v[i] for k, v in metadata.items()}} for i in range(n)
             ),
         )
 
@@ -551,14 +566,16 @@ class NativeAnchors:
         prepared = assembler._prepared_inputs[policy.length_input]
         spec = prepared.spec
         if not isinstance(spec.source, EventSource) or compiled is None:
-            raise ValueError(
+            raise _UnsupportedLengthContract(
                 "native length planning currently requires an EventSource length input"
             )
         if (
             not isinstance(spec.layout, (Packed, Nested))
             and spec.layout.__class__.__name__ != "Padded"
         ):
-            raise ValueError("native length planning requires Packed/Padded or Nested layout")
+            raise _UnsupportedLengthContract(
+                "native length planning requires Packed/Padded or Nested layout"
+            )
         event_source = spec.source
         selection_key = (
             tuple(event_source.events),
@@ -627,7 +644,7 @@ class NativeAnchors:
                 elif set(declared_columns) != set(stored_costs["columns"]) or len(
                     declared_columns
                 ) != len(set(declared_columns)):
-                    raise ValueError(
+                    raise _UnsupportedLengthContract(
                         "event token metadata does not match this component's stored fields"
                     )
                 if stored_costs and spec.representation.row.missing == "emit":
@@ -737,13 +754,13 @@ class NativeAnchors:
                             and row.missing == "omit"
                         ):
                             continue
-                        raise ValueError(
+                        raise _UnsupportedLengthContract(
                             "native length planning needs validity metadata for this derived field"
                         )
                     metadata = None
                     column = None if supplied and not composite else value.column
                     if column is None and metadata is None:
-                        raise ValueError(
+                        raise _UnsupportedLengthContract(
                             f"post-fit text token lengths missing for {logical}.{local}"
                         )
                     costs.append(
@@ -812,7 +829,7 @@ class NativeAnchors:
     def _typed_batches(
         self,
         assembler,
-        stage,
+        stages,
         *,
         plan,
         projections,
@@ -902,11 +919,10 @@ class NativeAnchors:
             seed=seed,
             epoch=epoch,
         )
-        owned = max(0, (stage["count"] - rank + world_size - 1) // world_size)
-        missing = -(-stage["count"] // world_size) - owned
 
-        def runtime_batches():
-            remaining = missing
+        def stage_batches(stage):
+            owned = max(0, (stage["count"] - rank + world_size - 1) // world_size)
+            remaining = -(-stage["count"] // world_size) - owned
             first = None
             emitted = 0
             iterator = self._iter(
@@ -941,7 +957,26 @@ class NativeAnchors:
                     padding_stage,
                 )
 
-        for runtime, padded, runtime_stage in runtime_batches():
+        def cross_stage_batches():
+            iterator = source._diskgraph._CrossStageBatchIterator(
+                [self._iter(stage, **options, shuffle=shuffle) for stage in stages],
+                shuffle,
+                str(self.path) if policy.bucket_by_length else None,
+            )
+            try:
+                for runtime, anchor_key in iterator:
+                    yield runtime, 0, anchor_key
+                self._last_length_planning_stats = iterator.length_planning_stats()
+            finally:
+                iterator.close()
+
+        if policy.max_tokens is not None and len(stages) > 1:
+            batches = cross_stage_batches()
+            self._active_passes.add(batches)
+        else:
+            batches = (batch for stage in stages for batch in stage_batches(stage))
+
+        for runtime, padded, runtime_stage in batches:
             anchors = self._batch_values(runtime_stage, runtime)
             if length_planning is None and anchors.batch_size < size and drop_last:
                 continue
@@ -993,6 +1028,55 @@ class NativeAnchors:
                     )
                 )
             yield batch
+
+    def _bucketed_request_chunks(self, stages, assembler, selection, *, size, seed, epoch, shuffle):
+        """Stably sort the selected pass by length while retaining only a chunk of requests."""
+        import sqlite3
+        from contextlib import closing
+        from itertools import islice
+
+        def request_chunks():
+            if shuffle:
+                order = self.order(
+                    selection, seed=seed, epoch=epoch, shuffle=True, rank=0, world_size=1
+                )
+                while positions := list(islice(order, size)):
+                    yield positions, self.fetch(selection, positions)
+            else:
+                rows = self._merged_rows(stages)
+                while chunk := list(islice(rows, size)):
+                    yield (
+                        [position for _, position, _ in chunk],
+                        [request for _, _, request in chunk],
+                    )
+
+        # The primary key keeps equal-length anchors in pass order, including for shuffles.
+        with tempfile.TemporaryDirectory(dir=self.path) as directory:
+            # A task may release this suspended pass from another thread.
+            with closing(
+                sqlite3.connect(Path(directory) / "order.sqlite", check_same_thread=False)
+            ) as db:
+                db.execute(
+                    "CREATE TABLE anchors (length INTEGER, ordinal INTEGER, position INTEGER, "
+                    "PRIMARY KEY (length, ordinal)) WITHOUT ROWID"
+                )
+                ordinal = 0
+                for positions, requests in request_chunks():
+                    lengths = assembler._model_batch_lengths(requests)
+                    db.executemany(
+                        "INSERT INTO anchors VALUES (?, ?, ?)",
+                        (
+                            (int(lengths[i]), ordinal + i, position)
+                            for i, position in enumerate(positions)
+                        ),
+                    )
+                    ordinal += len(positions)
+                db.commit()
+                with closing(
+                    db.execute("SELECT position FROM anchors ORDER BY length, ordinal")
+                ) as ordered:
+                    while chunk := ordered.fetchmany(size):
+                        yield self.fetch(selection, [position for (position,) in chunk])
 
     def _requests(self, stage: Any, runtime: Any) -> list[SampleRequest]:
         pa = self._pa
@@ -1106,6 +1190,8 @@ class NativeAnchors:
     def close(self) -> None:
         if not getattr(self, "_closed", True):
             self._closed = True
+            for stream in list(self._active_passes):
+                stream.close()
             sampler = getattr(self, "_history_engine", None)
             self._source._release_sampler(sampler)
             self._runtime = None
@@ -1186,10 +1272,10 @@ class NativeAnchors:
         Fixed-size GNN batches reuse TT-NG topology/features directly. Boundary
         batches spanning two split stages use the normal sampler, since their
         topology cannot be concatenated without changing local node indices.
-        Token-budget and mixed-layout assembly retain the existing batching
-        policy; only anchor storage/order/reading changes.
+        For history token budgets, DiskGraph plans one pass across the selected
+        splits and samples neighborhoods for each completed model batch.
         """
-        from kumo.pytorch.contract.batch import Graph
+        from kumo.pytorch.contract.batch import EventSource, Graph
         from kumo.pytorch.contract.sample import Field
         from kumo.pytorch.task import _mark_padding, _surface_padding
 
@@ -1224,6 +1310,21 @@ class NativeAnchors:
             for prepared in assembler._prepared_inputs.values()
             if isinstance(prepared.spec.representation, Graph)
         }
+        budgeted_history = policy.max_tokens is not None and isinstance(
+            assembler.spec.inputs[policy.length_input].source, EventSource
+        )
+        stages = self._selection(selection)
+        native_lengths = (
+            output_format == "model"
+            and world_size == 1
+            and (
+                budgeted_history
+                and all(stage["schema"] == stages[0]["schema"] for stage in stages[1:])
+                or not neighborhoods
+                and (policy.max_tokens is None or len(stages) == 1)
+            )
+        )
+        native_schedule = assembler._source is source and (fixed or native_lengths)
         name = next(iter(neighborhoods)) if fixed and len(neighborhoods) == 1 else None
         plan = None
         projections: dict[str, list[str]] = {table: [] for table in source._tables}
@@ -1256,7 +1357,7 @@ class NativeAnchors:
                     yield _surface_padding(batch)
 
         named = {}
-        if len(neighborhoods) > 1:
+        if (fixed and len(neighborhoods) > 1) or (not fixed and native_schedule):
             for name in sorted(neighborhoods):
                 fields = {table: [] for table in source._tables}
                 for prepared in assembler._prepared_inputs.values():
@@ -1283,15 +1384,12 @@ class NativeAnchors:
                     "plan": source._sampling_plan(self._sample.neighborhoods[name])[0],
                     "projections": fields,
                 }
-        stages = self._selection(selection)
         # Preserve mixed-stage ordering and validation outside graph-only contracts.
         inspectable_graph = output_format == "inspectable" and self._can_batch_inspectable_graph(
             assembler
         )
-        if (
-            (output_format in {"model", "columnar"} or inspectable_graph or sampled)
-            and (fixed or output_format == "model" and world_size == 1 and not neighborhoods)
-            and assembler._source is self._source
+        if native_schedule and (
+            output_format in {"model", "columnar"} or inspectable_graph or sampled
         ):
             first_owned = None
 
@@ -1323,10 +1421,12 @@ class NativeAnchors:
                 return first_owned
 
             projections[self._sample.entity.table].extend(entity_columns)
-            for stage in stages:
+            if not stages:
+                return
+            try:
                 yield from self._typed_batches(
                     assembler,
-                    stage,
+                    stages,
                     plan=plan,
                     projections=projections,
                     size=size,
@@ -1342,12 +1442,18 @@ class NativeAnchors:
                     deduplicate_edges=deduplicate_edges,
                     padding_anchor=padding_anchor,
                 )
-            return
+                return
+            except _UnsupportedLengthContract:
+                if len(stages) == 1 or policy.max_tokens is None:
+                    raise
+                # Some multi-split inputs require encoded values to determine cost.
+                # Keep their existing request-based planner.
+                named = {}
 
         pending: list[SampleRequest] = []
         first = None
         emitted = 0
-        stages = self._selection(selection)
+        target = -(-sum(stage["count"] for stage in stages) // world_size)
 
         def streams():
             if not shuffle and len(stages) > 1:
@@ -1378,6 +1484,24 @@ class NativeAnchors:
                     yield runtime, self._requests(stage, runtime)
                 offset += stage["count"]
 
+        if output_format == "model" and policy.max_tokens is not None and len(stages) > 1:
+            if policy.bucket_by_length:
+                chunks = self._bucketed_request_chunks(
+                    stages, assembler, selection, size=size, seed=seed, epoch=epoch, shuffle=shuffle
+                )
+                self._active_passes.add(chunks)
+            else:
+                chunks = (requests for _, requests in streams())
+            for batch in assembler._budgeted_model_batches(
+                chunks,
+                maximum=maximum,
+                epoch=epoch,
+                seed=seed,
+                drop_last=policy.drop_last if drop_last is None else drop_last,
+            ):
+                yield _surface_padding(batch)
+            return
+
         for runtime, requests in streams():
             emitted += len(requests)
             if requests and first is None:
@@ -1389,13 +1513,13 @@ class NativeAnchors:
                 )
                 runtime.metadata["_anchor_neighborhood"] = name
             if not pending and len(requests) == size:
-                yield from assemble(requests, runtime, False)
+                yield from assemble(requests, runtime, emitted == target)
             else:
                 pending.extend(requests)
                 while len(pending) >= size:
-                    yield from assemble(pending[:size], None, False)
+                    final = emitted == target and len(pending) == size
+                    yield from assemble(pending[:size], None, final)
                     pending = pending[size:]
-        target = -(-self.count(selection) // world_size)
         if emitted < target:
             if first is None:
                 first = self.fetch(selection, [0])[0]
