@@ -155,6 +155,10 @@ export formats. Every generation call produces rows anew; existing training-tabl
 objects remain reusable across fits. Ingestion remains part of `Trainer.fit()`.
 Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
 the producer and waits for validated native extensions on all targeted nodes.
+Fits and refits then sample and encode on CPU sampler actors using the fitted
+trial encoders. Task manifests are rebound to each node's verified local paths.
+Sampler lifetime is scoped to each fit; optimization, tracking, and evaluation
+stay on the caller. See the Ray guide for CPU reservations and feature limits.
 
 Driver validation/export and producer recovery reuse the existing row export
 under `training_tables/<id>/`; there is no separate cluster row bundle or second

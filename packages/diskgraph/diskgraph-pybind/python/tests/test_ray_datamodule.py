@@ -39,6 +39,7 @@ from kumo_core.diskgraph.ray_sampling import (
     start_sampling_replicas,
     stop_sampling_replicas,
 )
+from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.encoders.tensor_mapper import NumericalTensorMapper
 from kumo_core.task_dataset import DiskgraphTaskManifest
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -104,6 +105,7 @@ def remote_module(
         prefetch_factor=2,
         runtime_options={"num_threads": 1},
         resolve_entity_node_type="users",
+        target_encoder=NumericalTargetEncoder(offset=0, scale=1),
     )
     snapshot = Path(str(seed_table_fixture["parent_root"])) / "index_metadata.json"
     encoder = module.remote_batch_encoder()

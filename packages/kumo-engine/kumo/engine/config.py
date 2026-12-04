@@ -34,7 +34,8 @@ def configure(
             remote URI (an `s3://`/`gs://` path, a Snowflake stage) isn't
             accepted here. `None` leaves the current setting unchanged.
 
-        compute_cluster: Enable remote preparation on an initialized Ray cluster.
+        compute_cluster: Enable remote preparation and training sampling on an
+            initialized Ray cluster.
             Equal repeated configuration is a no-op; conflicting settings fail.
 
     Raises:

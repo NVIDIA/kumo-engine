@@ -37,7 +37,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `text` | Encoding for free-text columns, such as descriptions or reviews, with GloVe 6B 50d word vectors |
 | `mlflow` | MLflow run tracking and model registry |
 | `sagemaker` | SageMaker managed MLflow |
-| `cluster` | Ray for remote snapshot and training-table preparation |
+| `cluster` | Ray for remote preparation, training sampling, and feature encoding |
 | `pytorch` | (Experimental) `kumo.pytorch`, for training your own PyTorch models on your tables |
 
 Kumo Engine defaults to CPU for training and model loading on native Windows; use WSL2 for NVIDIA GPU workloads. On other platforms it selects an NVIDIA GPU or an Apple silicon GPU when available, and CPU otherwise. To choose the device explicitly, pass `accelerator="gpu"`, `"mps"`, or `"cpu"` to `Trainer`.
@@ -147,6 +147,28 @@ and restored on each targeted node before sampling/task materialization proceeds
 Generation itself performs no ingestion. Without ComputeCluster, fit retains
 its normal local ingestion path. Model training and tracking remain on the caller.
 
+With ComputeCluster configured, each fit and refit starts one sampler actor per
+eligible remote CPU node. Actors load the published native extension, bind the
+task manifest to node-local paths, and sample and encode batches using that
+trial's fitted feature and target encoders. The trainer receives encoded batches
+as workers finish. Actors are stopped on success and failure; Ray remains active.
+Set `ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to reserve two CPUs and
+native threads per sampler (default: one). The producer retains one CPU, so its
+node needs that additional CPU to also host a sampler. Startup fails if there is
+no eligible remote worker. Validation, test, prediction, and explanations remain
+local; graph artifacts remain available on the driver. Loaders in cluster-backed
+training runs use no subprocesses, including reloaded best-trial evaluation.
+
+On Databricks, initialize Ray on the intended compute before calling
+`kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native
+builds on the driver and workers. A shared volume can hold the artifact root:
+`cfg = kumo.MLOps((databricks, "/Volumes/main/kumo/artifacts"), on_error="raise")`.
+After configuration, use the same snapshot, training-table, and `Trainer.fit()`
+calls above. The training wire currently supports numerical, categorical,
+timestamp, and multicategorical features; unsupported layouts fail explicitly.
+This wiring is covered by local multi-node Ray tests; a live Databricks training
+run is still required to qualify that deployment.
+
 Matching concurrent snapshot and fit-ingestion requests share work. Valid publications are
 reused on retries. Snapshot identity includes timestamp precision and source
 recording; unknown source versions select fresh snapshots. The snapshot export
@@ -170,6 +192,7 @@ The opt-in smoke test starts a local Ray cluster with multiple logical nodes:
 
 ```bash
 KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_remote_sampling.py
 ```
 
 ## Next Steps
