@@ -1,6 +1,6 @@
 ---
 name: kumo-data-science
-description: "Use for KumoAI graphs and predictive models on relational data in a warehouse, an object store or local files: inspect, visualize or export a graph's schema and relationships; train a model, score data with a trained one, explain its predictions, diagnose its training, publish, reload or retain it, train or score on custom labels or rows, or tune it. Covers churn, propensity, fraud, recommendation, forecasting and link prediction. For a new model it checks that the request names the data, outcome and time window, confirms the inferred tables and task, then generates one notebook or script; it runs it only when asked, in the notebook or as a host job. Also use it, before any general jobs or workspace skill, for a job, schedule, run or cluster that runs a Kumo notebook or scores a model published from one: creating, scheduling, pausing, submitting or debugging it."
+description: "Use for KumoAI graphs and predictive models on relational data in a warehouse, an object store or local files: inspect, visualize or export a graph's schema and relationships; train a model, score data with a trained one, explain its predictions, answer business questions about a recommender's lists, diagnose its training, publish, reload or retain it, train or score on custom labels or rows, or tune it. Covers churn, propensity, fraud, recommendation, forecasting and link prediction. For a new model it checks that the request names the data, outcome and time window, confirms the inferred tables and task, then generates one notebook or script; it runs it only when asked, in the notebook or as a host job. Also use it, before any general jobs or workspace skill, for a job, schedule, run or cluster that runs a Kumo notebook or scores a model published from one: creating, scheduling, pausing, submitting or debugging it."
 ---
 
 # Data Science Agent — Router Skill
@@ -34,7 +34,7 @@ you act on any job, run or cluster.
 ## When to use
 
 Requests that mention any of: kumo, predict, churn, recommend, forecast, fraud, train a model, run
-inference, explain a prediction, feature importance, feature attribution, column cohorts, model
+inference, explain a prediction, is the recommender personalized, why this product, feature importance, feature attribution, column cohorts, model
 metrics, trials, learning curves, publish or load a model, registry publishing, artifact retention,
 caller-supplied labels, weights or splits, encoders, run mode, experiments, tune a model, semantic
 view, metric view, ML Job, compute pool, Databricks job, graph diagram, visualize a graph,
@@ -53,6 +53,7 @@ build and artifact checks:
 | Publish, reload, retain or retrieve a model or its artifacts | `kumo-model-persistence/SKILL.md` |
 | Caller-supplied labels, weights, splits, or exact scoring rows | `kumo-custom-populations/SKILL.md` |
 | Encoders, run mode, bounded experiments, model-plan options | `kumo-model-tuning/SKILL.md` |
+| Business questions about a trained recommender's lists: personalized, repeats or new, why this product, did it learn a pattern | `kumo-recommender-questions/SKILL.md` |
 
 None of these require new-training intake, and none authorizes another fit. Preserve intent the
 user has already given — task, target, run, model version, source, destination — and ask only
