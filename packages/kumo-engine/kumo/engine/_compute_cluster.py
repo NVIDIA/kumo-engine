@@ -263,9 +263,7 @@ class _Producer:
         local_snapshot = _ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
-            table = ArtifactRepository(self.settings).load(
-                rows, snapshot=local_snapshot
-            )
+            table = ArtifactRepository(self.settings).load(rows)
         artifact = self.ingest_table(table, local_snapshot, tt_id)
         return self._finish(artifact, targets)
 

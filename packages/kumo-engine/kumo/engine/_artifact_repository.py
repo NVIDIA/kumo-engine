@@ -144,7 +144,7 @@ class ArtifactRepository:
         self.connector = settings.root.connector
         self.root = settings.root.path.rstrip("/")
         self.observer = observer
-        self._rows: dict[tuple[Path, ArtifactHandle, Path | None], TrainingTable] = {}
+        self._rows: dict[tuple[Path, ArtifactHandle], TrainingTable] = {}
         self._download_slots = threading.BoundedSemaphore(_DOWNLOAD_WORKERS)
         self._row_lock = threading.Lock()
 
@@ -494,16 +494,12 @@ class ArtifactRepository:
         self,
         handle: ArtifactHandle,
         local: Path | None = None,
-        *,
-        snapshot: GraphSnapshot | None = None,
     ) -> GraphSnapshot | TrainingTable:
         """Restore a snapshot, generated rows, or a graph-bound native extension.
 
         Args:
             handle: Credential-free pinned generation reference.
             local: Original snapshot/native directory, avoiding its download.
-            snapshot: Selected snapshot for reconstructing generated rows. Defaults
-                to the snapshot recorded in the row provenance.
 
         Returns:
             A node-local snapshot, generated-row table, or ingested sampling table.
@@ -550,7 +546,7 @@ class ArtifactRepository:
                 else provenance.record_sources,
             )
         if handle.kind == "training_table":
-            return self._load_rows(handle, manifest, snapshot)
+            return self._load_rows(handle, manifest)
         metadata = manifest["metadata"]
         native_snapshot = self.load(ArtifactHandle(**metadata["snapshot"]))
         assert isinstance(native_snapshot, GraphSnapshot)
@@ -580,84 +576,23 @@ class ArtifactRepository:
         return table
 
     def _load_rows(
-        self,
-        handle: ArtifactHandle,
-        manifest: dict[str, Any],
-        snapshot: GraphSnapshot | None = None,
+        self, handle: ArtifactHandle, manifest: dict[str, Any]
     ) -> TrainingTable:
-        """Restore split-labeled exports locally without query generation or ingestion."""
-        from kumo_core.io.json import from_json_dict
-        from kumo_core.model_plan import TrainingTableGenerationPlan
-        from kumo_core.training.custom_table import contract
-        from kumoapi.model_plan import \
-            TrainingTableGenerationPlan as PublicGenerationPlan
-        from kumoapi.train import TrainingTableSpec
-        from pyarrow import parquet
-
+        """Restore prepared rows verbatim without a graph or native generation."""
         from kumo.engine._manifest import TrainingTableManifest
-        from kumo.engine._mlops import MLOps
-        from kumo.engine.graph import GraphSnapshot
-        from kumo.engine.pquery.predictive_query import PredictiveQuery
-        from kumo.engine.pquery.training_table import TrainingTable, _listed
+        from kumo.engine.pquery.training_table import TrainingTable
 
         with self._row_lock:
-            cache_key = (
-                get_scratch_dir().resolve(),
-                handle,
-                None if snapshot is None else snapshot.index_path.resolve(),
-            )
+            cache_key = (get_scratch_dir().resolve(), handle)
             cached = self._rows.get(cache_key)
             if cached is not None and cached.staging_dir.is_dir():
                 return cached
-            provenance = TrainingTableManifest.from_dict(manifest)
-            if (
-                provenance.parents is None
-                or provenance.query is None
-                or provenance.generation_plan is None
-            ):
-                raise ValueError(
-                    "Training-table export lacks reconstruction provenance."
-                )
-            if snapshot is None:
-                parent = self.lookup("snapshot", provenance.parents.snapshot.id)
-                if parent is None:
-                    raise ValueError(
-                        "Training-table export's snapshot is not published."
-                    )
-                loaded = self.load(parent)
-                assert isinstance(loaded, GraphSnapshot)
-                snapshot = loaded
             filesystem, root = _location(self.connector, handle.path)
-            parts = [
-                file
-                for file in _listed(filesystem, root)
-                if file.path.endswith(".parquet")
-            ]
-            if not parts:
-                raise ValueError("Training-table export has no Parquet parts.")
-            schema = parquet.read_schema(parts[0].path, filesystem=filesystem)
-            weight = contract()["weight_output_column"]
-            table = TrainingTable.from_source_table(
-                self.connector[handle.path],
-                TrainingTableSpec(
-                    split_col="SPLIT",
-                    weight_col=weight if weight in schema.names else None,
-                ),
-                pq=PredictiveQuery._from_snapshot(snapshot, provenance.query),
-                snapshot=snapshot,
-                plan=from_json_dict(provenance.generation_plan, PublicGenerationPlan),
-                mlops=MLOps((self.connector, self.root), store=False),
+            table = TrainingTable._from_export(
+                filesystem, root, TrainingTableManifest.from_dict(manifest)
             )
             self.manifest(handle)
-            table = replace(
-                table,
-                id=handle.key,
-                generation_plan=from_json_dict(
-                    provenance.generation_plan, TrainingTableGenerationPlan
-                ),
-                _artifact_handle=handle,
-                _stored_manifest=provenance,
-            )
+            table = replace(table, _artifact_handle=handle)
             self._rows[cache_key] = table
             return table
 

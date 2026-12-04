@@ -18,10 +18,12 @@ from kumo_core.training.table import TrainTableRequest
 from kumoapi.model_plan import \
     TrainingTableGenerationPlan as PublicGenerationPlan
 from kumoapi.train import TrainingTableSpec
+from pyarrow.fs import FileSystem
 
 from kumo.engine import _provenance as provenance
 from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository
 from kumo.engine._manifest import (
+    PreparedTrainingTableBundle,
     SourceTableEntry,
     TrainingTableManifest,
     TrainingTableParents,
@@ -144,6 +146,63 @@ class TrainingTable:
                 f"Exporting without {PROVENANCE_FILE}: {error}",
                 UserWarning, stacklevel=4)
             return {}
+
+    @classmethod
+    def _from_export(
+        cls,
+        filesystem: FileSystem,
+        root: str,
+        manifest: TrainingTableManifest,
+    ) -> "TrainingTable":
+        """Restore prepared exported rows without graph validation or normalization.
+
+        Args:
+            filesystem: Filesystem holding the complete MLOps export.
+            root: Export directory containing split-labeled Parquet parts.
+            manifest: Saved row provenance including native preparation metadata.
+
+        Returns:
+            A local, un-ingested table preserving exported labels and splits.
+
+        Raises:
+            ValueError: Preparation metadata or the exported rows are invalid.
+            OSError: A required export file cannot be read.
+        """
+        from kumo_core.io.json import from_json_dict
+        from kumo_core.training.export import restore_train_table
+
+        from kumo.engine._scratch import new_run_id, train_table_scratch_dir
+
+        metadata = manifest.prepared_bundle
+        if (
+            metadata is None
+            or not manifest.query
+            or manifest.generation_plan is None
+        ):
+            raise ValueError(
+                "Training-table export lacks prepared bundle metadata; "
+                "regenerate and export the training table."
+            )
+        parts = sorted(
+            info.path
+            for info in _listed(filesystem, root)
+            if info.path.endswith(".parquet")
+        )
+        directory = train_table_scratch_dir(new_run_id()) / "restored"
+        restore_train_table(parts, filesystem, str(directory), metadata.files)
+        write_manifest(directory / PROVENANCE_FILE, manifest)
+        return cls(
+            query=manifest.query,
+            train_table_path=directory / "tt.parquet",
+            manifest_path=directory / "manifest.json",
+            staging_dir=directory,
+            required_stages=tuple(metadata.required_stages),
+            generation_plan=from_json_dict(
+                manifest.generation_plan, TrainingTableGenerationPlan
+            ),
+            id=manifest.id,
+            _stored_manifest=manifest,
+        )
 
     @classmethod
     def load_from_connector(cls, connector: Any, *, path: str,
@@ -481,6 +540,7 @@ def _record_manifest(table: TrainingTable, snapshot: GraphSnapshot,
                      source_table: Optional[SourceTableEntry] = None,
                      started: Optional[Start] = None) -> None:
     from kumo_core.io.json import to_json_dict
+    from kumo_core.training.export import bundle_metadata
 
     path = table.staging_dir / PROVENANCE_FILE
     try:
@@ -489,6 +549,9 @@ def _record_manifest(table: TrainingTable, snapshot: GraphSnapshot,
             path,
             TrainingTableManifest(
                 id=table.id,
+                prepared_bundle=PreparedTrainingTableBundle(
+                    files=bundle_metadata(str(table.staging_dir)),
+                    required_stages=list(table.required_stages)),
                 parents=TrainingTableParents(
                     snapshot=embedded(parent) if parent is not None else
                     stub('snapshot', snapshot.id),

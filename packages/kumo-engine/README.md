@@ -134,7 +134,11 @@ calls with the same arguments. Existing `TrainingTable` objects can be reused
 across fits. Generated rows use the existing MLOps export under
 `training_tables/<id>/` for driver loading and restoring fit inputs after producer
 recovery, without a second row upload. They are not broadcast to sampling nodes. The driver
-retains a row copy for existing validation and export APIs.
+retains a row copy for existing validation and export APIs. The provenance sidecar
+also records native preparation metadata. Restoration preserves prepared labels,
+weights, timestamps, and splits without consulting a graph snapshot or rerunning
+`from_source_table()`. Remote restoration requires this metadata; older exports
+must be regenerated.
 
 `Trainer.fit(table, snapshot=snapshot)` offloads native ingestion to the remote
 producer, using the fit's selected snapshot and a per-fit extension identity.
@@ -143,7 +147,7 @@ and restored on each targeted node before sampling/task materialization proceeds
 Generation itself performs no ingestion. Without ComputeCluster, fit retains
 its normal local ingestion path. Model training and tracking remain on the caller.
 
-Matching concurrent preparation requests share work. Valid publications are
+Matching concurrent snapshot and fit-ingestion requests share work. Valid publications are
 reused on retries. Snapshot identity includes timestamp precision and source
 recording; unknown source versions select fresh snapshots. The snapshot export
 format stays unchanged. Pinned snapshot handles reject replaced generations.
