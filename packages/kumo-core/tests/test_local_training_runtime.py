@@ -98,7 +98,10 @@ def test_default_bindings_supply_shared_runtimes(tmp_path):
 
 
 @pytest.mark.parametrize('accelerator', ['cpu', 'gpu', 'mps', 'auto'])
-def test_bindings_pass_instance_accelerator(tmp_path, accelerator):
+@pytest.mark.parametrize('cpu_threads', [None, 4])
+def test_bindings_pass_instance_accelerator(tmp_path, accelerator, cpu_threads):
     training_input = SimpleNamespace(home_dir=str(tmp_path), task=object())
-    bindings = local_training_bindings(training_input, accelerator=accelerator)
+    bindings = local_training_bindings(
+        training_input, accelerator=accelerator, cpu_threads=cpu_threads)
     assert bindings.runtime.trainer_runtime_kwargs()['accelerator'] == accelerator
+    assert bindings.runtime.trainer_runtime_kwargs()['cpu_threads'] == cpu_threads

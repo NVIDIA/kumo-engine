@@ -37,6 +37,7 @@ from kumo_core.callbacks import (
     EarlyStopping,
     TrainingProgressLogger,
 )
+from kumo_core.cpu_threads import validate_cpu_threads
 from kumo_core.diskgraph.metadata import DiskgraphSchema
 from kumo_core.embedding_models import (
     EmbeddingModelStore,
@@ -505,8 +506,11 @@ class Trainer(PortableConfigMixin):
         diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
         embedding_models: EmbeddingModelStore | None = None,
         accelerator: str = 'auto',
+        cpu_threads: int | None = None,
         **kwargs,
     ) -> None:
+        validate_cpu_threads(cpu_threads)
+        self.cpu_threads = cpu_threads
         for name in ('feature_store', 'graph_store'):
             if name in kwargs:
                 raise TypeError(f"{name} is managed internally by the trainer")
@@ -1194,6 +1198,9 @@ class Trainer(PortableConfigMixin):
             inference_mode=False,
             **placement,
         )
+        if (self.cpu_threads is not None
+                and self.pl_trainer.strategy.root_device.type == 'cpu'):
+            torch.set_num_threads(self.cpu_threads)
         if (self.task.task_type.is_link_pred
                 and self.module_kwargs.module != LinkPredModuleType.ID):
             require_faiss(self.pl_trainer.strategy.root_device)
