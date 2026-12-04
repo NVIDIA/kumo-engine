@@ -983,3 +983,55 @@ fn sort_key_alignment_node_table_fk() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn sort_key_on_owner_table_fails_before_output() -> Result<()> {
+    let dir = tempdir()?;
+    let users = dir.path().join("input/users.parquet");
+    let orders = dir.path().join("input/orders.parquet");
+    let output_root = dir.path().join("output");
+    write_parquet(
+        &users,
+        Schema::new(vec![Field::new("id", DataType::Int64, false)]),
+        vec![Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef],
+    )?;
+    write_parquet(
+        &orders,
+        Schema::new(vec![
+            Field::new("user_id", DataType::Int64, false),
+            Field::new("at", DataType::Timestamp(TimeUnit::Second, None), false),
+        ]),
+        vec![
+            Arc::new(Int64Array::from(vec![1i64, 2, 2])) as ArrayRef,
+            Arc::new(TimestampSecondArray::from(vec![10i64, 20, 30])) as ArrayRef,
+        ],
+    )?;
+    let config = serde_json::json!({"dataset_name": "owner_sort_key", "tables": [
+        {"name": "User", "primary_key": "id",
+         "source": {"type": "parquet", "paths": [users.to_string_lossy()]},
+         "columns": [{"name": "id", "ingested_dtype": "int64"}]},
+        {"name": "Order",
+         "source": {"type": "parquet", "paths": [orders.to_string_lossy()]},
+         "columns": [{"name": "user_id", "ingested_dtype": "int64"},
+                     {"name": "at", "ingested_dtype": "timestamp"}],
+         "fkeys": [{"src_column": "user_id", "dst_table": "User",
+                    "forward": {"time": {"table": "Order", "column": "at", "unit": "s"}}}]}
+    ]});
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+
+    let error = ingest(
+        &config_path,
+        output_root.to_str().unwrap(),
+        Dest::Local,
+        IngestOptions::default(),
+    )
+    .expect_err("a forward sort key on the owner table must fail");
+
+    assert!(
+        error.to_string().contains("sort key names table Order"),
+        "{error:#}"
+    );
+    assert!(!output_root.exists());
+    Ok(())
+}
