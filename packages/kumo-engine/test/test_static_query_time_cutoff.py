@@ -13,7 +13,6 @@ import pyarrow.parquet as pq
 import pytest
 from kumoapi.model_plan import ModelPlan
 from kumoapi.plugin import PrepareIngestResult
-from kumoapi.train import TrainingTableSpec
 
 import kumo.engine as kumo
 from kumo.engine._scratch import get_scratch_dir
@@ -83,9 +82,10 @@ def test_custom_prediction_rows_need_timestamp(fitted):
     assert table.row_count == 2
 
 
-class _SnowflakeUnload:
-    r"""Stages a table as Snowflake's unload does: a ``NUMBER(p,0)`` column
-    arrives as ``decimal128(38,0)``, not as the ``int64`` it is declared as.
+class _StoredTypes:
+    """Stages tables with their stored Arrow types, as a warehouse does: an
+    exact-numeric key arrives as a decimal. Object-store staging instead
+    casts it to the declared ``int64``, so it cannot show this.
     """
 
     def __init__(self, tables):
@@ -101,41 +101,22 @@ class _SnowflakeUnload:
             source_size=path.stat().st_size, version='v1')
 
 
-def test_custom_tables_read_snowflake_integer_keys(fitted):
+def test_custom_prediction_rows_read_decimal_keys(fitted, tmp_path):
     _, pquery, snapshot, _, _, times = fitted
-    keys = pa.array([Decimal(i) for i in range(3)], pa.decimal128(38, 0))
-    anchors = pa.array(times[:3])
-    warehouse = kumo.SnowflakeConnector(warehouse='WH', database='DB',
-                                        schema_name='PUBLIC')
-    vars(warehouse)['source_backend'] = _SnowflakeUnload({
+    connector = kumo.FileConnector(root_dir=str(tmp_path))
+    connector.__dict__['source_backend'] = _StoredTypes({
         'POPULATION':
         pa.table({
-            'ENTITY1': keys,
-            'TIMESTAMP': anchors
-        }),
-        'LABELS':
-        pa.table({
-            'ENTITY1': keys,
-            'TIMESTAMP': anchors,
-            'TARGET1': [True, False, True]
-        }),
-        'OVERSIZED':
-        pa.table({
-            'ENTITY1': pa.array([Decimal(2**63)], pa.decimal128(38, 0)),
-            'TIMESTAMP': anchors[:1]
+            'ENTITY1': pa.array([Decimal(i) for i in range(3)],
+                                pa.decimal128(38, 0)),
+            'TIMESTAMP': pa.array(times[:3]),
         }),
     })
 
-    table = PredictionTable.from_source_table(warehouse['POPULATION'],
+    table = PredictionTable.from_source_table(connector['POPULATION'],
                                               pq=pquery, snapshot=snapshot)
 
     assert (table.row_count, table.skipped_rows) == (3, 0)
-    kumo.TrainingTable.from_source_table(warehouse['LABELS'],
-                                         TrainingTableSpec(), pq=pquery,
-                                         snapshot=snapshot)
-    with pytest.raises(ValueError, match='outside the int64 range'):
-        PredictionTable.from_source_table(warehouse['OVERSIZED'],
-                                          pq=pquery, snapshot=snapshot)
 
 
 def test_predict_refuses_static_rows_that_none_can_be_scored(fitted):

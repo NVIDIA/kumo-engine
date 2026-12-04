@@ -111,7 +111,8 @@ def test_training_validation_rejects_schema_mismatch(tmp_path):
 
 
 def test_validation_casts_decimal_entity_keys_to_int64(tmp_path):
-    # Snowflake unloads every NUMBER(p,0) key as decimal128(38,0).
+    # Warehouses stage exact-numeric keys as decimals: Snowflake NUMBER(p,0)
+    # as decimal128(38,0), BigQuery NUMERIC as decimal128(38,9).
     keys = [Decimal(2**62), None, Decimal(-7)]
     pq.write_table(
         pa.table({
@@ -121,7 +122,7 @@ def test_validation_casts_decimal_entity_keys_to_int64(tmp_path):
         }), tmp_path / "part-0.parquet")
     pq.write_table(
         pa.table({
-            "ENTITY1": pa.array([Decimal(3)], pa.decimal256(40, 0)),
+            "ENTITY1": pa.array([Decimal(3)], pa.decimal128(38, 9)),
             "ENTITY": pa.array([Decimal(3)], pa.decimal128(38, 0)),
             "TARGET1": [1],
         }), tmp_path / "part-1.parquet")
@@ -137,25 +138,17 @@ def test_validation_casts_decimal_entity_keys_to_int64(tmp_path):
     assert second["ENTITY1"].to_pylist() == [3]
 
 
-def test_fractional_decimal_entity_keys_stay_rejected(tmp_path):
-    source = tmp_path / "scaled.parquet"
-    pq.write_table(
-        pa.table({"ENTITY1": pa.array([Decimal("1.5")], pa.decimal128(9, 1))}),
-        source)
-
-    with pytest.raises(ValueError, match=r"decimal128\(9, 1\)"):
-        validate_prediction_source(source, _QUERY, _Graph())
-
-
-def test_out_of_range_decimal_entity_key_is_refused(tmp_path):
-    source = tmp_path / "oversized.parquet"
-    stored = pa.table(
-        {"ENTITY1": pa.array([Decimal(1), Decimal(2**63)],
-                             pa.decimal128(38, 0))})
+@pytest.mark.parametrize("key, dtype", [
+    (Decimal("1.5"), pa.decimal128(9, 1)),
+    (Decimal(2**63), pa.decimal128(38, 0)),
+])
+def test_unrepresentable_decimal_entity_key_is_refused(tmp_path, key, dtype):
+    source = tmp_path / "keys.parquet"
+    stored = pa.table({"ENTITY1": pa.array([Decimal(1), key], dtype)})
     pq.write_table(stored, source)
 
-    with pytest.raises(ValueError, match="outside the int64 range"):
+    with pytest.raises(ValueError, match="not a whole number in the int64"):
         validate_prediction_source(source, _QUERY, _Graph())
 
     assert pq.read_table(source).equals(stored)
-    assert [path.name for path in tmp_path.iterdir()] == ["oversized.parquet"]
+    assert [path.name for path in tmp_path.iterdir()] == ["keys.parquet"]
