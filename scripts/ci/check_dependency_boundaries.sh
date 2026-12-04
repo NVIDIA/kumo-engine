@@ -37,7 +37,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 PACKAGES=(
   "packages/kumo-api:kumoapi:kumoapi::typing_extensions|pydantic_core"
   "packages/kumo-pql:kumopql:kumopql:kumopql/grammar:"
-  "packages/kumo-core:src:kumo_core::google"
+  # Triton is intentionally undeclared: lazy, opportunistic acceleration only.
+  # CPU and CUDA installations without Triton retain the PyG implementation.
+  "packages/kumo-core:src:kumo_core::google|triton"
   "packages/kumo-snowflake:src:kumo_snowflake::kumoapi|snowflake|cryptography|pydantic|numpy"
   "packages/kumo-bigquery:src:kumo_bigquery::kumoapi|google"
   "packages/kumo-databricks:src:kumo_databricks::databricks|kumoapi|pydantic"
