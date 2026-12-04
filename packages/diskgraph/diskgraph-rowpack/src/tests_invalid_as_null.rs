@@ -428,6 +428,145 @@ fn fixed_float32_array_inner_null_is_null() -> anyhow::Result<()> {
 }
 
 #[test]
+fn float_array_arrow_matches_scalar() -> anyhow::Result<()> {
+    use arrow_array::{Array, Float32Array, Float64Array, ListArray};
+
+    for storage in [FloatStorage::F16, FloatStorage::F32, FloatStorage::F64] {
+        let mut payload = Vec::new();
+        for value in [
+            0.0_f64,
+            -0.0,
+            1.25,
+            -2.5,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            match storage {
+                FloatStorage::F16 => {
+                    payload.extend_from_slice(&f16::from_f64(value).to_bits().to_le_bytes())
+                }
+                FloatStorage::F32 => payload.extend_from_slice(&(value as f32).to_le_bytes()),
+                FloatStorage::F64 => payload.extend_from_slice(&value.to_le_bytes()),
+            }
+        }
+        // Exercise payloads, signs, and signaling NaNs independently of the encoder.
+        match storage {
+            FloatStorage::F16 => {
+                for bits in [0x7c01_u16, 0xfc01, 0x7e35, 0xfe35] {
+                    payload.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            FloatStorage::F32 => {
+                for bits in [0x7f800001_u32, 0xff800001, 0x7fc01235, 0xffc01235] {
+                    payload.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            FloatStorage::F64 => {
+                for bits in [
+                    0x7ff0000000000001_u64,
+                    0xfff0000000000001,
+                    0x7ff8123500000000,
+                    0xfff8123500000000,
+                ] {
+                    payload.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
+        let mut encoded = payload.as_slice();
+        let mut expected = Vec::new();
+        while !encoded.is_empty() {
+            expected.push(decode_float(&mut encoded, storage)?);
+        }
+        for logical_type in [
+            IngestedType::Float16Array,
+            IngestedType::Float32Array,
+            IngestedType::Float64Array,
+        ] {
+            for fixed in [false, true] {
+                let encoding = if fixed {
+                    ColumnEncoding::FixedFloatArray {
+                        storage,
+                        len: expected.len(),
+                    }
+                } else {
+                    ColumnEncoding::FloatArray { storage }
+                };
+                let decoder = RowPackDecoder::new(one_column_ctx(logical_type, encoding))?;
+                let mut row = vec![1];
+                if !fixed {
+                    write_varint(expected.len() as u64, &mut row);
+                }
+                row.extend_from_slice(&payload);
+                // The second input starts at an odd address; records need no alignment.
+                let mut unaligned = vec![0];
+                unaligned.extend_from_slice(&row);
+                let batch = decoder
+                    .decode_batch_to_arrow(&[row.as_slice(), &[0], &unaligned[1..]], &[0])?;
+                let lists = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<ListArray>()
+                    .unwrap();
+                assert!(lists.is_null(1));
+                for index in [0, 2] {
+                    let values = lists.value(index);
+                    for (i, &reference) in expected.iter().enumerate() {
+                        if logical_type == IngestedType::Float64Array {
+                            let actual = values
+                                .as_any()
+                                .downcast_ref::<Float64Array>()
+                                .unwrap()
+                                .value(i);
+                            assert_eq!(actual.to_bits(), reference.to_bits());
+                        } else {
+                            let actual = values
+                                .as_any()
+                                .downcast_ref::<Float32Array>()
+                                .unwrap()
+                                .value(i);
+                            let reference = reference as f32;
+                            assert_eq!(actual.to_bits(), reference.to_bits());
+                        }
+                    }
+                }
+                for end in 0..row.len() {
+                    assert!(decoder.decode_batch_to_arrow(&[&row[..end]], &[0]).is_err());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_float_arrays_roundtrip() -> anyhow::Result<()> {
+    use arrow_array::ListArray;
+
+    for encoding in [
+        ColumnEncoding::FloatArray {
+            storage: FloatStorage::F32,
+        },
+        ColumnEncoding::FixedFloatArray {
+            storage: FloatStorage::F32,
+            len: 0,
+        },
+    ] {
+        let fixed = matches!(encoding, ColumnEncoding::FixedFloatArray { .. });
+        let decoder = RowPackDecoder::new(one_column_ctx(IngestedType::Float32Array, encoding))?;
+        let row: &[u8] = if fixed { &[1] } else { &[1, 0] };
+        let batch = decoder.decode_batch_to_arrow(&[row], &[0])?;
+        let lists = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!(lists.value_length(0), 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_int64_array_wrong_length_is_null() -> anyhow::Result<()> {
     encode_invalid_as_null(
         fixed_int64_array_ctx(),
