@@ -121,7 +121,10 @@ table = pquery.generate_training_table(snapshot)
 ```
 
 Snapshot and row generation run on one remote producer. Snapshot files stream
-to every targeted node as uploads finish. Generated rows use the existing MLOps
+to every targeted node as uploads finish. Each receiving replica downloads up to
+four files concurrently, including files recovered after missed notifications.
+Final validation waits for active transfers before exposing the local artifact.
+Generated rows use the existing MLOps
 export under `training_tables/<id>/` for driver loading and producer recovery,
 without a second row upload. They are not broadcast to sampling nodes. The driver
 retains a row copy for existing validation and export APIs.

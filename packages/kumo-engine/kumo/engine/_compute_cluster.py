@@ -15,6 +15,7 @@ from typing import Any
 
 from kumo.engine._artifact_publishers import ingest_table
 from kumo.engine._artifact_repository import (
+    _DOWNLOAD_WORKERS,
     ArtifactEvent,
     ArtifactHandle,
     ArtifactRepository,
@@ -126,6 +127,7 @@ class _Producer:
             .options(
                 num_cpus=0,
                 max_restarts=0,
+                max_concurrency=_DOWNLOAD_WORKERS,
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False),
             )
             .remote(

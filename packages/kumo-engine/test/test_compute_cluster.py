@@ -5,6 +5,7 @@
 
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
@@ -217,6 +218,16 @@ def test_multinode_native_preparation(
         original_get = ray.get
         failed_replica = False
 
+        def wait_for_actor_death(actor: ray.actor.ActorHandle) -> None:
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try:
+                    original_get(actor.__ray_ready__.remote(), timeout=30)
+                except ray.exceptions.RayActorError:
+                    return
+                time.sleep(0.01)
+            pytest.fail("Killed actor remained alive")
+
         def kill_replica_during_load(
             reference: object, *args: object, **kwargs: object
         ) -> object:
@@ -224,8 +235,7 @@ def test_multinode_native_preparation(
             result = original_get(reference, *args, **kwargs)
             if getattr(result, "_actor_id", None) == replica._actor_id:
                 ray.kill(replica, no_restart=True)
-                with pytest.raises(ray.exceptions.RayActorError):
-                    original_get(replica.ready.remote(), timeout=30)
+                wait_for_actor_death(replica)
                 failed_replica = True
             return result
 
@@ -249,8 +259,7 @@ def test_multinode_native_preparation(
                 == table.artifact_handle
             )
         assert cluster.producer._actor_id != original_producer._actor_id
-        with pytest.raises(ray.exceptions.RayActorError):
-            original_get(original_producer.register.remote(), timeout=30)
+        wait_for_actor_death(original_producer)
         runtime = cluster.handle
 
         plan = ModelPlan()
@@ -293,13 +302,13 @@ def test_multinode_native_preparation(
         assert loaded == (table.id, True, True)
         replicas = ray.get(runtime._producer.register.remote())
         ray.kill(replicas[node], no_restart=True)
-        with pytest.raises(ray.exceptions.RayActorError):
-            ray.get(replicas[node].ready.remote())
+        wait_for_actor_death(replicas[node])
         assert (
             query.generate_training_table(snapshot).artifact_handle
             == table.artifact_handle
         )
         ray.kill(runtime._producer, no_restart=True)
+        wait_for_actor_death(runtime._producer)
         with pytest.raises(ray.exceptions.RayActorError):
             query.generate_training_table(snapshot)
         assert (

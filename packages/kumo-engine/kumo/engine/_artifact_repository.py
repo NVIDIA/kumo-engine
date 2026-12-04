@@ -12,7 +12,10 @@ import os
 import re
 import shutil
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
+from contextvars import copy_context
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -39,6 +42,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _FORMAT = 1
+_DOWNLOAD_WORKERS = 4
+_DOWNLOAD_LOCKS = 64
 _REFERENCE = "kumo_artifact.json"
 _GENERATION = re.compile(r"[0-9a-f]{32}")
 _KEY = re.compile(r"[a-zA-Z0-9_@-]+")
@@ -140,6 +145,8 @@ class ArtifactRepository:
         self.root = settings.root.path.rstrip("/")
         self.observer = observer
         self._rows: dict[tuple[Path, ArtifactHandle], TrainingTable] = {}
+        self._download_slots = threading.BoundedSemaphore(_DOWNLOAD_WORKERS)
+        self._row_lock = threading.Lock()
 
     def _notify(
         self, action: EventAction, handle: ArtifactHandle, name: str = "", size: int = 0
@@ -595,52 +602,58 @@ class ArtifactRepository:
         from kumo.engine.pquery.predictive_query import PredictiveQuery
         from kumo.engine.pquery.training_table import TrainingTable, _listed
 
-        cache_key = (get_scratch_dir().resolve(), handle)
-        cached = self._rows.get(cache_key)
-        if cached is not None and cached.staging_dir.is_dir():
-            return cached
-        provenance = TrainingTableManifest.from_dict(manifest)
-        if (
-            provenance.parents is None
-            or provenance.query is None
-            or provenance.generation_plan is None
-        ):
-            raise ValueError("Training-table export lacks reconstruction provenance.")
-        parent = self.lookup("snapshot", provenance.parents.snapshot.id)
-        if parent is None:
-            raise ValueError("Training-table export's snapshot is not published.")
-        snapshot = self.load(parent)
-        assert isinstance(snapshot, GraphSnapshot)
-        filesystem, root = _location(self.connector, handle.path)
-        parts = [
-            file for file in _listed(filesystem, root) if file.path.endswith(".parquet")
-        ]
-        if not parts:
-            raise ValueError("Training-table export has no Parquet parts.")
-        schema = parquet.read_schema(parts[0].path, filesystem=filesystem)
-        weight = contract()["weight_output_column"]
-        table = TrainingTable.from_source_table(
-            self.connector[handle.path],
-            TrainingTableSpec(
-                split_col="SPLIT", weight_col=weight if weight in schema.names else None
-            ),
-            pq=PredictiveQuery._from_snapshot(snapshot, provenance.query),
-            snapshot=snapshot,
-            plan=from_json_dict(provenance.generation_plan, PublicGenerationPlan),
-            mlops=MLOps((self.connector, self.root), store=False),
-        )
-        self.manifest(handle)
-        table = replace(
-            table,
-            id=handle.key,
-            generation_plan=from_json_dict(
-                provenance.generation_plan, TrainingTableGenerationPlan
-            ),
-            _artifact_handle=handle,
-            _stored_manifest=provenance,
-        )
-        self._rows[cache_key] = table
-        return table
+        with self._row_lock:
+            cache_key = (get_scratch_dir().resolve(), handle)
+            cached = self._rows.get(cache_key)
+            if cached is not None and cached.staging_dir.is_dir():
+                return cached
+            provenance = TrainingTableManifest.from_dict(manifest)
+            if (
+                provenance.parents is None
+                or provenance.query is None
+                or provenance.generation_plan is None
+            ):
+                raise ValueError(
+                    "Training-table export lacks reconstruction provenance."
+                )
+            parent = self.lookup("snapshot", provenance.parents.snapshot.id)
+            if parent is None:
+                raise ValueError("Training-table export's snapshot is not published.")
+            snapshot = self.load(parent)
+            assert isinstance(snapshot, GraphSnapshot)
+            filesystem, root = _location(self.connector, handle.path)
+            parts = [
+                file
+                for file in _listed(filesystem, root)
+                if file.path.endswith(".parquet")
+            ]
+            if not parts:
+                raise ValueError("Training-table export has no Parquet parts.")
+            schema = parquet.read_schema(parts[0].path, filesystem=filesystem)
+            weight = contract()["weight_output_column"]
+            table = TrainingTable.from_source_table(
+                self.connector[handle.path],
+                TrainingTableSpec(
+                    split_col="SPLIT",
+                    weight_col=weight if weight in schema.names else None,
+                ),
+                pq=PredictiveQuery._from_snapshot(snapshot, provenance.query),
+                snapshot=snapshot,
+                plan=from_json_dict(provenance.generation_plan, PublicGenerationPlan),
+                mlops=MLOps((self.connector, self.root), store=False),
+            )
+            self.manifest(handle)
+            table = replace(
+                table,
+                id=handle.key,
+                generation_plan=from_json_dict(
+                    provenance.generation_plan, TrainingTableGenerationPlan
+                ),
+                _artifact_handle=handle,
+                _stored_manifest=provenance,
+            )
+            self._rows[cache_key] = table
+            return table
 
     def _install_extension(
         self,
@@ -760,24 +773,49 @@ class ArtifactRepository:
         return get_scratch_dir() / "artifacts" / namespace / handle.generation
 
     def receive(self, event: ArtifactEvent) -> None:
-        """Stage a completed file; deduplicate events and fence aborted transfers.
+        """Stage completed files concurrently, deduplicating paths and fencing aborts.
 
         Raises:
             OSError: Download fails.
         """
         cache = self._cache(event.handle)
         cache.parent.mkdir(parents=True, exist_ok=True)
-        with FileLock(f"{cache}.lock"):
-            staging = cache.with_suffix(".staging")
-            aborted = cache.with_suffix(".aborted")
-            if event.action == "abort":
+        aborted = cache.with_suffix(".aborted")
+        if event.action == "abort":
+            with FileLock(f"{cache}.lock"):
                 aborted.touch()
+            return
+        if event.action != "file":
+            return
+        name = _relative(event.relative_path)
+        with _file_locks(cache, [name]):
+            if cache.exists() or aborted.exists():
                 return
-            if cache.exists() or aborted.exists() or event.action != "file":
-                return
-            self._fetch(
-                event.handle, _relative(event.relative_path), event.size, staging
-            )
+            self._fetch(event.handle, name, event.size, cache.with_suffix(".staging"))
+
+    def _download_files(
+        self,
+        handle: ArtifactHandle,
+        files: dict[str, int | dict[str, Any]],
+        staging: Path,
+    ) -> None:
+        """Download missing files in parallel and join writers before releasing locks."""
+        if not files:
+            return
+        with ThreadPoolExecutor(max_workers=min(_DOWNLOAD_WORKERS, len(files))) as pool:
+            pending = [
+                pool.submit(
+                    copy_context().run, self._fetch, handle, name, entry, staging
+                )
+                for name, entry in files.items()
+            ]
+            try:
+                for future in as_completed(pending):
+                    future.result()
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                raise
 
     def _fetch(
         self,
@@ -786,32 +824,33 @@ class ArtifactRepository:
         expected: int | dict[str, Any],
         staging: Path,
     ) -> None:
-        target = staging / name
-        size = expected if isinstance(expected, int) else expected["size"]
-        checksum = None if isinstance(expected, int) else expected["sha256"]
-        if (
-            target.is_file()
-            and target.stat().st_size == size
-            and (checksum is None or _digest(target) == checksum)
-        ):
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        filesystem, root = _location(self.connector, handle.path)
-        digest = hashlib.sha256()
-        folder = "index" if handle.kind == "snapshot" else "files"
-        remote = f"{root}/{handle.generation}/{folder}/{name}"
-        with (
-            filesystem.open_input_stream(remote) as reader,
-            target.open("wb") as writer,
-        ):
-            while chunk := reader.read(_CHUNK):
-                if checksum is not None:
-                    digest.update(chunk)
-                writer.write(chunk)
-        if target.stat().st_size != size or (
-            checksum is not None and digest.hexdigest() != checksum
-        ):
-            raise ValueError(f"Corrupt committed artifact file: {name}")
+        with self._download_slots:
+            target = staging / name
+            size = expected if isinstance(expected, int) else expected["size"]
+            checksum = None if isinstance(expected, int) else expected["sha256"]
+            if (
+                target.is_file()
+                and target.stat().st_size == size
+                and (checksum is None or _digest(target) == checksum)
+            ):
+                return
+            target.parent.mkdir(parents=True, exist_ok=True)
+            filesystem, root = _location(self.connector, handle.path)
+            digest = hashlib.sha256()
+            folder = "index" if handle.kind == "snapshot" else "files"
+            remote = f"{root}/{handle.generation}/{folder}/{name}"
+            with (
+                filesystem.open_input_stream(remote) as reader,
+                target.open("wb") as writer,
+            ):
+                while chunk := reader.read(_CHUNK):
+                    if checksum is not None:
+                        digest.update(chunk)
+                    writer.write(chunk)
+            if target.stat().st_size != size or (
+                checksum is not None and digest.hexdigest() != checksum
+            ):
+                raise ValueError(f"Corrupt committed artifact file: {name}")
 
     def materialize(self, handle: ArtifactHandle) -> Path:
         """Restore exported rows or atomically reconcile a validated native replica.
@@ -833,10 +872,10 @@ class ArtifactRepository:
             if cache.is_dir():
                 self._verify(cache, manifest)
                 return cache
-            staging = cache.with_suffix(".staging")
-            for name, entry in manifest["files"].items():
-                self._fetch(handle, name, entry, staging)
-            os.replace(staging, cache)
+            with _file_locks(cache, manifest["files"]):
+                staging = cache.with_suffix(".staging")
+                self._download_files(handle, manifest["files"], staging)
+                os.replace(staging, cache)
         return cache
 
     def _materialize_snapshot(self, handle: ArtifactHandle) -> Path:
@@ -859,28 +898,28 @@ class ArtifactRepository:
             index_manifest, files, provenance = snapshots._index_files(
                 handle.path, f"{root}/{handle.generation}", manifest, self.connector
             )
-            staging = cache.with_suffix(".staging")
-            for name, size in files:
-                self._fetch(handle, name, size, staging)
-            (staging / snapshots._INDEX_MANIFEST).write_bytes(index_manifest)
-            write_diskgraph_success_marker(
-                str(staging), DiskgraphIngestResult.for_index(cache)
-            )
-            try:
-                snapshots._verify(handle.path, staging, manifest)
-            except ValueError:
-                # Size-only streaming events may have left a damaged partial file.
-                for name, size in files:
-                    (staging / name).unlink()
-                    self._fetch(handle, name, size, staging)
-                snapshots._verify(handle.path, staging, manifest)
-            snapshots._check_readable(staging, manifest)
-            if provenance is not None:
-                (staging / PROVENANCE_FILE).write_bytes(provenance)
-            (staging / snapshots._EXPORT_IDENTITY).write_text(
-                snapshots.export_identity(manifest)
-            )
-            os.replace(staging, cache)
+            with _file_locks(cache, dict(files)):
+                staging = cache.with_suffix(".staging")
+                self._download_files(handle, dict(files), staging)
+                (staging / snapshots._INDEX_MANIFEST).write_bytes(index_manifest)
+                write_diskgraph_success_marker(
+                    str(staging), DiskgraphIngestResult.for_index(cache)
+                )
+                try:
+                    snapshots._verify(handle.path, staging, manifest)
+                except ValueError:
+                    # Size-only streaming events may have left a damaged partial file.
+                    for name, _ in files:
+                        (staging / name).unlink()
+                    self._download_files(handle, dict(files), staging)
+                    snapshots._verify(handle.path, staging, manifest)
+                snapshots._check_readable(staging, manifest)
+                if provenance is not None:
+                    (staging / PROVENANCE_FILE).write_bytes(provenance)
+                (staging / snapshots._EXPORT_IDENTITY).write_text(
+                    snapshots.export_identity(manifest)
+                )
+                os.replace(staging, cache)
         return cache
 
     @staticmethod
@@ -902,3 +941,20 @@ def _build_id(index: Path) -> str:
     if not isinstance(build, str) or not build:
         raise ValueError("An ingested table needs the exact snapshot build identity.")
     return build
+
+
+@contextmanager
+def _file_locks(cache: Path, names: Iterable[str]) -> Iterator[None]:
+    """Fence each file against duplicate downloads and whole-artifact finalization."""
+    directory = cache.with_suffix(".file-locks")
+    directory.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        # Bound open lock files even for indexes containing thousands of parts.
+        stripes = {
+            int.from_bytes(hashlib.sha256(name.encode()).digest()[:4], "big")
+            % _DOWNLOAD_LOCKS
+            for name in names
+        }
+        for stripe in sorted(stripes):
+            locks.enter_context(FileLock(str(directory / str(stripe))))
+        yield
