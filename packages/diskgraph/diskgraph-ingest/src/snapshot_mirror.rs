@@ -539,6 +539,27 @@ fn read_manifest(output_dir: &std::path::Path) -> std::result::Result<Manifest, 
     Ok(manifest)
 }
 
+pub(crate) fn relist_manifest_dir(root: &std::path::Path, dir: &str) -> Result<()> {
+    let mut files = match read_manifest(root) {
+        Ok(manifest) => manifest.files,
+        Err(CorruptionError::MissingManifest(_)) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let prefix = format!("{dir}/");
+    files.retain(|entry| !entry.rel_path.starts_with(&prefix));
+    let mut found = Vec::new();
+    crate::io::walk_local_files(root, &root.join(dir), &Default::default(), &mut found)?;
+    for (rel_path, _, size_bytes) in found {
+        files.push(ManifestEntry {
+            rel_path,
+            size_bytes,
+        });
+    }
+    let manifest = Manifest::new(files);
+    let bytes = serde_json::to_vec_pretty(&manifest).context("serialize _MANIFEST.json")?;
+    crate::write_durable_file(&root.join(MANIFEST_FILENAME), &bytes, MANIFEST_FILENAME)
+}
+
 /// Verify the snapshot rooted at `output_dir` against its `_MANIFEST.json`.
 /// Used by the consumer side after a Python-driven dataplane→local copy
 /// completes, to catch lifecycle-mid-delete races and partial copies

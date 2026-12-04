@@ -34,6 +34,7 @@ pub mod success_marker;
 mod tests_unit;
 pub mod ts_grouping;
 pub mod utils;
+pub mod versions;
 
 pub use crate::column_inference::infer_stage_columns;
 use crate::config::PeakMemStats;

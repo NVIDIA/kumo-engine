@@ -10,12 +10,13 @@ use crate::state::{
 };
 use diskgraph_core::sampling::*;
 use diskgraph_core::sortkey::SortKeyDecoder;
-use diskgraph_core::time::{convert_trunc, TimeUnit};
+use diskgraph_core::time::{convert_floor, convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::{
     is_seed_task_column, Value, FREQUENCY_COL, SPLIT_COL, WEIGHT_COL,
 };
 use diskgraph_index::layout::RelationSegment;
 use diskgraph_index::reader::ShardReader;
+use diskgraph_index::versions::{ShardVersions, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
 use gxhash::HashMap as GxHashMap;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -466,6 +467,8 @@ pub struct DiskGraphEngine {
     pub legacy_recording: bool,
     /// Smallest layer (in edges) whose per-seed dedup runs on the pool.
     pub parallel_commit_min_edges: usize,
+    pub node_versions: Vec<Vec<Option<Arc<ShardVersions>>>>,
+    changed_columns: Vec<Vec<String>>,
 }
 
 const NEW_NODE: u32 = u32::MAX;
@@ -502,6 +505,28 @@ fn node_key(type_id: usize, global_id: u64) -> u64 {
     (global_id << 8) | type_id as u64
 }
 
+#[inline]
+fn node_tau(anchors: &[Option<&[i64]>], node: &NodeRecord) -> Option<i64> {
+    let seed_anchors = anchors.get(node.seed_type_id as usize).copied().flatten()?;
+    seed_anchors.get(node.seed_index as usize).copied()
+}
+
+type AnchoredNodes<'a> = (&'a [NodeRecord], &'a [Option<&'a [i64]>]);
+
+fn sidecar_row(
+    sidecar: Option<&ShardVersions>,
+    local_id: u64,
+    version: u32,
+) -> Result<Option<&[u8]>> {
+    match sidecar {
+        Some(sidecar) if version > 0 => sidecar
+            .row(local_id, version)
+            .map(Some)
+            .map_err(|e| EngineError::DataCorruption(format!("{e:#}"))),
+        _ => Ok(None),
+    }
+}
+
 struct CompiledSamplingPlan {
     layers: Vec<CompiledLayerSpec>,
 }
@@ -531,12 +556,14 @@ impl DiskGraphEngine {
         let sorted_names: Vec<String> = reader.table_names();
         let mut readers_map: HashMap<String, Vec<ShardHandle>> = HashMap::new();
         let mut node_decoders_map: HashMap<String, RowPackDecoder> = HashMap::new();
+        let mut versions_map = HashMap::new();
 
         for name in &sorted_names {
             let table = reader.table(name).ok_or_else(|| {
                 EngineError::Internal(format!("reader missing table {name}"))
             })?;
             let mut shards = Vec::with_capacity(table.shard_count());
+            let mut versions = Vec::new();
             for s in 0..table.shard_count() {
                 let arc = table.shard_arc(s).unwrap();
                 let (min_id, max_id) = table.shard_id_range(s).unwrap();
@@ -548,8 +575,12 @@ impl DiskGraphEngine {
                     min_id,
                     max_id,
                 });
+                if table.has_versions() {
+                    versions.push(table.shard_versions(s));
+                }
             }
             readers_map.insert(name.clone(), shards);
+            versions_map.insert(name.clone(), (table.changed_columns().to_vec(), versions));
 
             if let Some(decoder) = table.node_data_decoder() {
                 node_decoders_map.insert(name.clone(), decoder.clone());
@@ -578,7 +609,7 @@ impl DiskGraphEngine {
 
         let timestamp_unit = reader.metadata().timestamp_unit;
 
-        Ok(Self::new(
+        let mut engine = Self::new(
             readers_map,
             relation_info_map,
             decoders_map,
@@ -587,10 +618,24 @@ impl DiskGraphEngine {
             timestamp_unit,
             random_seed,
             num_threads,
-        ))
+        );
+        (engine.changed_columns, engine.node_versions) = engine
+            .id_to_node_type
+            .iter()
+            .map(|name| versions_map.remove(name).unwrap_or_default())
+            .unzip();
+        Ok(engine)
     }
 
     pub fn load(path: &Path, random_seed: Option<u64>, num_threads: Option<usize>) -> Result<Self> {
+        let manifest = path.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
+        if manifest.try_exists()? {
+            return Err(EngineError::InvalidRequest(format!(
+                "index {} has a versions sidecar, which DiskGraphEngine::load does not read; \
+                 open it with GraphIndexReader and DiskGraphEngine::from_reader",
+                path.display()
+            )));
+        }
 
         let metadata_path = path.join("index_metadata.json");
         let metadata_bytes = std::fs::read(&metadata_path)
@@ -888,11 +933,68 @@ impl DiskGraphEngine {
             thread_pool,
             legacy_recording: false,
             parallel_commit_min_edges: 1 << 15,
+            node_versions: Vec::new(),
+            changed_columns: Vec::new(),
         }
     }
 
     fn per_seed_recording(&self, fused: bool) -> bool {
         !fused && !self.legacy_recording && self.readers.len() <= 256
+    }
+
+    fn anchors<'a>(&self, request: &'a BatchSamplingRequest) -> Vec<Option<&'a [i64]>> {
+        let timestamps = request.seed_timestamps.as_ref();
+        self.id_to_node_type
+            .iter()
+            .map(|t| timestamps.and_then(|m| m.get(t)).map(Vec::as_slice))
+            .collect()
+    }
+
+    fn has_versions(&self) -> bool {
+        self.node_versions.iter().any(|shards| !shards.is_empty())
+    }
+
+    fn type_versions(&self, type_id: usize) -> Option<&[Option<Arc<ShardVersions>>]> {
+        self.node_versions
+            .get(type_id)
+            .filter(|shards| !shards.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    fn version_at(
+        &self,
+        type_id: usize,
+        sidecar: Option<&ShardVersions>,
+        local_id: u64,
+        tau: Option<i64>,
+    ) -> Result<u32> {
+        let tau = tau.ok_or_else(|| {
+            EngineError::InvalidRequest(format!(
+                "node type `{}` has versions, so each read of its rows needs the anchor time \
+                 of the node's root seed",
+                self.id_to_node_type[type_id]
+            ))
+        })?;
+        sidecar.map_or(Ok(0), |sidecar| {
+            sidecar
+                .version_at(local_id, tau)
+                .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))
+        })
+    }
+
+    fn versioned_row(
+        &self,
+        type_id: usize,
+        shard_idx: usize,
+        local_id: u64,
+        tau: Option<i64>,
+    ) -> Result<Option<&[u8]>> {
+        let Some(versions) = self.type_versions(type_id) else {
+            return Ok(None);
+        };
+        let sidecar = versions[shard_idx].as_deref();
+        let version = self.version_at(type_id, sidecar, local_id, tau)?;
+        sidecar_row(sidecar, local_id, version)
     }
 
     pub fn get_type_name_mapping(&self) -> TypeNameMapping {
@@ -1115,6 +1217,17 @@ impl DiskGraphEngine {
         feature_names: &[String],
         output: &mut impl OutputHandler,
     ) -> Result<()> {
+        self.fetch_features_for_type_at(node_type_id, node_ids, None, feature_names, output)
+    }
+
+    fn fetch_features_for_type_at(
+        &self,
+        node_type_id: usize,
+        node_ids: &[u64],
+        anchored: Option<AnchoredNodes<'_>>,
+        feature_names: &[String],
+        output: &mut impl OutputHandler,
+    ) -> Result<()> {
         if node_ids.is_empty() {
             return Ok(());
         }
@@ -1173,9 +1286,10 @@ impl DiskGraphEngine {
         }
 
         // Use Bulk Fetch helper
-        self.accumulate_features_from_ids_chunked(
+        self.accumulate_features_from_ids_at(
             node_type_id,
             node_ids,
+            anchored,
             &col_indices,
             decoder,
             output,
@@ -1223,9 +1337,10 @@ impl DiskGraphEngine {
             )));
         }
 
-        self.accumulate_features_from_ids_chunked(
+        self.accumulate_features_from_ids_at(
             node_type_id,
             node_ids,
+            None,
             &col_indices,
             decoder,
             output,
@@ -1303,6 +1418,7 @@ impl DiskGraphEngine {
         // during sampling; we skip the post-fetch in that case to avoid
         // duplicate batches.
         if !request.flags.fused_feature_fetching {
+            let anchors = self.anchors(request);
             for (type_id, type_state) in &state.type_states {
                 if self
                     .node_decoders
@@ -1332,7 +1448,13 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                self.fetch_features_for_type(*type_id, &node_ids, feature_names, &mut output)?;
+                self.fetch_features_for_type_at(
+                    *type_id,
+                    &node_ids,
+                    Some((&type_state.nodes, &anchors)),
+                    feature_names,
+                    &mut output,
+                )?;
             }
         }
 
@@ -2064,6 +2186,7 @@ impl DiskGraphEngine {
         // Non-fused path: fetch features post-sampling per visited type (same as
         // the stage-table path) so the dict shape matches.
         if !flags.fused_feature_fetching {
+            let anchors = self.anchors(&request);
             for (type_id, type_state) in &state.type_states {
                 if self
                     .node_decoders
@@ -2094,7 +2217,13 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                self.fetch_features_for_type(*type_id, &node_ids, feature_names, &mut output)?;
+                self.fetch_features_for_type_at(
+                    *type_id,
+                    &node_ids,
+                    Some((&type_state.nodes, &anchors)),
+                    feature_names,
+                    &mut output,
+                )?;
             }
         }
 
@@ -2128,6 +2257,22 @@ impl DiskGraphEngine {
             for (name, spec) in &layer.fanouts {
                 if let Some(&id) = self.rel_name_to_id.get(name) {
                     fanouts.insert(id, spec.clone());
+                }
+            }
+            for (rel, &dst) in self.relation_info.iter().enumerate() {
+                let spec = fanouts.get(&rel).or(layer.default_fanout.as_ref());
+                let uniform = spec.filter(|spec| {
+                    matches!(
+                        spec.mode,
+                        SamplingMode::Uniform | SamplingMode::DeterministicUniform
+                    )
+                });
+                if let (Some(spec), Some(_)) = (uniform, self.type_versions(dst)) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "sampling mode {:?} does not read anchor times, so the engine refuses it \
+                         on relation `{}` into versioned node type `{}`",
+                        spec.mode, self.id_to_rel_name[rel], self.id_to_node_type[dst]
+                    )));
                 }
             }
             layers.push(CompiledLayerSpec {
@@ -2189,9 +2334,14 @@ impl DiskGraphEngine {
         let mut request_cow = std::borrow::Cow::Borrowed(request);
         if request.seed_timestamp_unit != self.timestamp_unit {
             if let Some(mut ts_map) = request.seed_timestamps.clone() {
+                let convert = if self.has_versions() {
+                    convert_floor
+                } else {
+                    convert_trunc
+                };
                 for ts_vec in ts_map.values_mut() {
                     for ts in ts_vec.iter_mut() {
-                        *ts = convert_trunc(*ts, request.seed_timestamp_unit, self.timestamp_unit);
+                        *ts = convert(*ts, request.seed_timestamp_unit, self.timestamp_unit);
                     }
                 }
                 let mut owned = request.clone();
@@ -2289,17 +2439,7 @@ impl DiskGraphEngine {
 
         // 3. Process Layers (BFS)
         let compiled_plan = self.compile_plan(&request.plan)?;
-        let anchors: Vec<Option<&[i64]>> = self
-            .id_to_node_type
-            .iter()
-            .map(|t| {
-                request
-                    .seed_timestamps
-                    .as_ref()
-                    .and_then(|m| m.get(t))
-                    .map(Vec::as_slice)
-            })
-            .collect();
+        let anchors = self.anchors(request);
         for layer_idx in 0..request.plan.layers.len() {
             let hop_start = Instant::now();
             let edges_before = state.stats.total_edges;
@@ -2333,12 +2473,12 @@ impl DiskGraphEngine {
                 let scratch = &mut state.decode_scratch;
                 if let Some(ts) = state.type_states.get_mut(&type_id) {
                     if !ts.next_frontier.is_empty() {
-                        let node_ids: Vec<u64> =
-                            ts.next_frontier.iter().map(|n| n.global_id).collect();
+                        let mut leaves = std::mem::take(&mut ts.next_frontier);
                         self.accumulate_features_from_ids_builder(
-                            type_id, &node_ids, ts, scratch, output,
+                            type_id, &leaves, &anchors, ts, scratch, output,
                         )?;
-                        ts.next_frontier.clear();
+                        leaves.clear();
+                        ts.next_frontier = leaves;
                     }
                     self.flush_fused_features(type_id, ts, output)?;
                 }
@@ -2421,7 +2561,8 @@ impl DiskGraphEngine {
     pub(crate) fn accumulate_features_from_ids_builder(
         &self,
         type_id: usize,
-        node_ids: &[u64],
+        nodes: &[NodeRecord],
+        anchors: &[Option<&[i64]>],
         type_state: &mut crate::state::TypeState,
         scratch: &mut RowPackDecodeScratch,
         output: &mut impl OutputHandler,
@@ -2438,10 +2579,17 @@ impl DiskGraphEngine {
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {}", type_id)))?;
 
         // No shard tracking/sorting for fused fetching to strictly preserve order
-        for &global_id in node_ids {
-            let shard_idx = self.find_shard(shards, global_id)?;
+        for node in nodes {
+            let shard_idx = self.find_shard(shards, node.global_id)?;
             let shard = &shards[shard_idx];
-            let local_id = global_id - shard.min_id;
+            let local_id = node.global_id - shard.min_id;
+            let row = self.versioned_row(type_id, shard_idx, local_id, node_tau(anchors, node))?;
+            if row.is_some() {
+                self.accumulate_features_from_data(
+                    type_id, type_state, scratch, decoder, row, output,
+                )?;
+                continue;
+            }
             let edges_view = shard
                 .reader
                 .edges_for_node(local_id)
@@ -2461,12 +2609,70 @@ impl DiskGraphEngine {
         Ok(())
     }
 
-    /// Feature fetching in standalone mode. Multi-threaded to speedup feature
-    /// fetching for cases when sampled subgraph size is large.
-    fn accumulate_features_from_ids_chunked(
+    fn accumulate_features_from_ids_at(
         &self,
         type_id: usize,
         node_ids: &[u64],
+        anchored: Option<AnchoredNodes<'_>>,
+        col_indices: &[usize],
+        decoder: &RowPackDecoder,
+        output: &mut impl OutputHandler,
+    ) -> Result<()> {
+        let (Some(versions), Some((nodes, anchors))) = (self.type_versions(type_id), anchored)
+        else {
+            let columns = &decoder.context().columns;
+            let changed = self.changed_columns.get(type_id);
+            let column = col_indices
+                .iter()
+                .map(|&i| &columns[i].name)
+                .find(|&name| changed.is_some_and(|changed| changed.contains(name)));
+            if let Some(column) = column {
+                return Err(EngineError::InvalidRequest(format!(
+                    "column `{column}` of node type `{}` changes over time, and this read has no \
+                     anchor time to pick its value",
+                    self.id_to_node_type[type_id]
+                )));
+            }
+            return self.accumulate_features_from_ids_chunked(
+                type_id,
+                node_ids,
+                |id| (id, 0),
+                col_indices,
+                decoder,
+                output,
+            );
+        };
+        let shards = &self.readers[type_id];
+        let keys = self.thread_pool.install(|| {
+            node_ids
+                .par_iter()
+                .enumerate()
+                .map(|(pos, &global_id)| {
+                    let shard_idx = self.find_shard(shards, global_id)?;
+                    let local_id = global_id - shards[shard_idx].min_id;
+                    let tau = node_tau(anchors, &nodes[pos]);
+                    let sidecar = versions[shard_idx].as_deref();
+                    Ok((global_id, self.version_at(type_id, sidecar, local_id, tau)?))
+                })
+                .collect::<Result<Vec<(u64, u32)>>>()
+        })?;
+        self.accumulate_features_from_ids_chunked(
+            type_id,
+            &keys,
+            |key| key,
+            col_indices,
+            decoder,
+            output,
+        )
+    }
+
+    /// Feature fetching in standalone mode. Multi-threaded to speedup feature
+    /// fetching for cases when sampled subgraph size is large.
+    fn accumulate_features_from_ids_chunked<K: Copy + Ord + std::hash::Hash + Sync>(
+        &self,
+        type_id: usize,
+        node_ids: &[K],
+        row_key: impl Fn(K) -> (u64, u32) + Sync,
         col_indices: &[usize],
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
@@ -2491,17 +2697,17 @@ impl DiskGraphEngine {
                 let mut dedup_map = HashMap::new();
                 let mut take_indices = vec![0u32; chunk_ids.len()];
 
-                for (pos, &global_id) in chunk_ids.iter().enumerate() {
-                    let idx = *dedup_map.entry(global_id).or_insert_with(|| {
+                for (pos, &key) in chunk_ids.iter().enumerate() {
+                    let idx = *dedup_map.entry(key).or_insert_with(|| {
                         let new_idx = unique_ids_unsorted.len() as u32;
-                        unique_ids_unsorted.push(global_id);
+                        unique_ids_unsorted.push(key);
                         new_idx
                     });
                     take_indices[pos] = idx;
                 }
 
                 // 2. Sort Unique IDs for Sequential Disk I/O
-                let mut sorted_pairs: Vec<(u64, u32)> = unique_ids_unsorted
+                let mut sorted_pairs: Vec<(K, u32)> = unique_ids_unsorted
                     .into_iter()
                     .enumerate()
                     .map(|(i, id)| (id, i as u32))
@@ -2520,13 +2726,14 @@ impl DiskGraphEngine {
                 }
                 let take_array = arrow_array::UInt32Array::from(take_indices);
 
-                let unique_ids: Vec<u64> = sorted_pairs.into_iter().map(|x| x.0).collect();
+                let unique_ids: Vec<K> = sorted_pairs.into_iter().map(|x| x.0).collect();
 
                 // 5. Fetch and Decode ONLY unique IDs
                 let mut raw_rows = Vec::with_capacity(unique_ids.len());
                 let mut last_shard_idx = 0;
 
-                for &global_id in &unique_ids {
+                for &key in &unique_ids {
+                    let (global_id, version) = row_key(key);
                     let shard = if global_id >= shards[last_shard_idx].min_id
                         && global_id <= shards[last_shard_idx].max_id
                     {
@@ -2537,6 +2744,13 @@ impl DiskGraphEngine {
                     };
 
                     let local_id = global_id - shard.min_id;
+                    if version > 0 {
+                        let sidecar = self.node_versions[type_id][last_shard_idx].as_deref();
+                        if let Some(row) = sidecar_row(sidecar, local_id, version)? {
+                            raw_rows.push(decoder.row_or_null(row));
+                            continue;
+                        }
+                    }
                     let edges_view = shard
                         .reader
                         .edges_for_node(local_id)
@@ -2678,11 +2892,7 @@ impl DiskGraphEngine {
                 // root seed type — not an arbitrary `keys().next()` type, which
                 // is wrong (and out-of-bounds) once seed arrays differ in length
                 // across types (e.g. LP lhs vs rhs + negatives).
-                let anchor = anchors
-                    .get(node.seed_type_id as usize)
-                    .copied()
-                    .flatten()
-                    .and_then(|v| v.get(node.seed_index as usize).copied());
+                let anchor = node_tau(anchors, node);
                 if let (Some(dec), Some(anch)) = (decoder, anchor) {
                     let newer = unpacker
                         .partition_point(|key| dec.decode(key).0.is_some_and(|ts| ts > anch));
@@ -2965,6 +3175,10 @@ impl DiskGraphEngine {
                     let (segments, node_data) = edges_view
                         .parse()
                         .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                    let tau = node_tau(anchors, node);
+                    let node_data = self
+                        .versioned_row(src_type_id, shard_idx, local_id, tau)?
+                        .or(node_data);
 
                     // FETCH SOURCE FEATURES (Locality)
                     {

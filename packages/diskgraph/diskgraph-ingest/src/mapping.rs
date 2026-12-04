@@ -753,7 +753,7 @@ impl PkMembershipVerifier {
 
 /// The ingest-side [`Key`] and `diskgraph_index::pkmap::Key` are structurally
 /// identical but distinct types; bridge them for verification.
-fn to_index_key(key: &Key) -> diskgraph_index::pkmap::Key {
+pub(crate) fn to_index_key(key: &Key) -> diskgraph_index::pkmap::Key {
     use diskgraph_index::pkmap::Key as IndexKey;
     match key {
         Key::Int(v) => IndexKey::Int(*v),

@@ -472,6 +472,27 @@ fn test_fused_sampling() {
 }
 
 #[test]
+fn failed_fused_request_leaves_no_rows_in_pooled_state() {
+    let graph = TestGraph::new();
+    let pool = crate::state::StatePool::new();
+    let mut req = make_sampling_request(vec![0, 99], vec![]);
+    req.flags.fused_feature_fetching = true;
+    let mut output = InMemoryOutput::new();
+    let failed = graph.sampler.sample(&req, &mut pool.acquire(), &mut output);
+    assert!(matches!(
+        failed,
+        Err(crate::errors::EngineError::DataCorruption(_))
+    ));
+    req.seed_nodes = [("User".to_string(), vec![1])].into();
+    graph
+        .sampler
+        .sample(&req, &mut pool.acquire(), &mut output)
+        .unwrap();
+    assert_eq!(output.fused_batches.len(), 1);
+    assert_eq!(output.fused_batches[0].1.num_rows(), 1);
+}
+
+#[test]
 fn test_sampling_empty_seeds() {
     let graph = TestGraph::new();
     let mut state = crate::state::StatePool::new().acquire();
@@ -871,9 +892,22 @@ fn test_fetch_features_fused_excludes_weight() {
     // Drive the fused leaf-fetch path for node 0, then flush. Fused mode
     // always fetches every non-reserved column; it does not consult a
     // `ResolvedProjection`.
+    let leaf = crate::state::NodeRecord {
+        global_id: 0,
+        seed_index: 0,
+        local_id: 0,
+        seed_type_id: 0,
+    };
     graph
         .sampler
-        .accumulate_features_from_ids_builder(0, &[0], &mut type_state, &mut scratch, &mut output)
+        .accumulate_features_from_ids_builder(
+            0,
+            &[leaf],
+            &[],
+            &mut type_state,
+            &mut scratch,
+            &mut output,
+        )
         .unwrap();
     graph
         .sampler

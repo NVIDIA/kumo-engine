@@ -15,7 +15,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use crate::ttgen_executor::{execute_numeric_group, NumericAggregatePolicy, NumericRows};
-use crate::ttgen_resolve::{resolve_aggregate_input, resolve_named_path, ResolvedEdge};
+use crate::ttgen_resolve::{
+    refuse_changed_columns, refuse_changed_op, resolve_aggregate_input, resolve_named_path,
+    ResolvedEdge,
+};
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
     Int16Array, Int32Array, Int64Array, Int8Array, LargeStringArray, NullArray, StringArray,
@@ -418,7 +421,7 @@ fn projection(table: &TableReader, names: &[String]) -> Result<Vec<usize>, Strin
     let decoder = table
         .node_data_decoder()
         .ok_or_else(|| format!("table {:?} has no rowpack data", table.node_type()))?;
-    names
+    let columns = names
         .iter()
         .map(|name| {
             decoder
@@ -428,7 +431,9 @@ fn projection(table: &TableReader, names: &[String]) -> Result<Vec<usize>, Strin
                 .position(|column| &column.name == name)
                 .ok_or_else(|| format!("table {:?} has no column {name:?}", table.node_type()))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    refuse_changed_columns(table, &columns, "a temporal row query").map_err(|e| e.to_string())?;
+    Ok(columns)
 }
 
 fn table_rows(
@@ -2321,6 +2326,8 @@ impl PreparedAggregatePlan {
                         None,
                     )
                     .map_err(|e| e.to_string())?;
+                    refuse_changed_op(&resolved, Some((&entity_table, &columns)), &[])
+                        .map_err(|e| e.to_string())?;
                     let crate::ttgen_resolve::ResolvedOp::Aggregate(aggregate) = resolved else {
                         unreachable!()
                     };

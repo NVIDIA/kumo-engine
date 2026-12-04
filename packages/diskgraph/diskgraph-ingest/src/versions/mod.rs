@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+mod audit;
+mod fold;
+mod gate;
+mod roles;
+mod spec;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub use crate::errors::VersionsGateError;
+pub use fold::build_versions;
+pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory};
+pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
+
+pub mod reasons {
+    pub const SNAPSHOT_SPEC: &str = "a snapshot history: build_versions reads only audit logs";
+    pub const UNKNOWN_TABLE: &str = "the index has no node table with this name";
+    pub const EDGE_TABLE: &str = "an edge (link) table has no rows to version";
+    pub const NO_PK_MAP: &str = "the table has no primary-key map";
+    pub const FLOAT_PK: &str = "a Float32 or Float64 primary key cannot be verified";
+    pub const OVERSIZED_ROWS: &str = "the table has rows over the node-data limit";
+    pub const DUPLICATE_PKS: &str = "the table has duplicate primary keys";
+    pub const COLUMN_MISMATCH: &str = "the stored row columns differ from the config columns";
+    pub const NEW_ROW: &str = "a key with no base row: versions only change existing rows";
+    pub const NEW_COLUMN: &str = "a column not in the table: versions only change its columns";
+    pub const PRIMARY_KEY: &str = "a primary-key change makes a new row, which versions never add";
+    pub const FOREIGN_KEY: &str = "a foreign-key change moves edges, which versions never rewrite";
+    pub const CREATE_TIME: &str = "a create-time change moves the row's start and its edge order";
+    pub const END_TIME: &str =
+        "an end-time change deletes or restores the row, which versions never do";
+    pub const EDGE_SORT_KEY: &str = "this column orders edges.bin, which versions never rewrite";
+    pub const UNPARSABLE: &str = "a changed_at, key or value does not parse";
+    pub const NOT_AFTER_CREATE_TIME: &str = "a change at or before the row's create time";
+    pub const DUPLICATE_CELL_TIME: &str = "two changes of one cell at one changed_at";
+    pub const EMPTY_BASE_ROW: &str = "the base row is empty";
+    pub const OLD_VALUE_MISMATCH: &str = "an old_value differs from the value before the change";
+    pub const ROW_TOO_LONG: &str = "a version row is over the node-data limit";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionsStatus {
+    Ok,
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionsReport {
+    pub status: VersionsStatus,
+    pub base_index_build_id: String,
+    pub tables: BTreeMap<String, TableCounts>,
+    pub refusals: BTreeMap<String, RefusalGroup>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCounts {
+    pub changes: u64,
+    pub nodes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RefusalGroup {
+    pub count: u64,
+    pub samples: Vec<RefusalSample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusalSample {
+    pub table: String,
+    pub column: Option<String>,
+    pub key: Option<String>,
+    pub changed_at: Option<String>,
+    pub detail: String,
+}
+
+impl VersionsReport {
+    pub fn new(base_index_build_id: String) -> Self {
+        Self {
+            status: VersionsStatus::Ok,
+            base_index_build_id,
+            tables: BTreeMap::new(),
+            refusals: BTreeMap::new(),
+        }
+    }
+
+    pub fn refuse(&mut self, reason: &str, sample: RefusalSample) {
+        self.status = VersionsStatus::Refused;
+        let group = self.refusals.entry(reason.to_string()).or_default();
+        group.count += 1;
+        if group.samples.len() < 5 {
+            group.samples.push(sample);
+        }
+    }
+}

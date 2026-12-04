@@ -12,6 +12,7 @@ use crate::layout::{
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
 use crate::streaming::EdgeShardInput;
+use crate::versions::{ShardVersions, TableVersions};
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::{
     DatasetMetadata, EdgeRelationMetadata, NodeDataCompression, NodeShardMetadata,
@@ -822,7 +823,7 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
     Ok(())
 }
 
-fn sync_file_len(path: &Path) -> Result<u64> {
+pub(crate) fn sync_file_len(path: &Path) -> Result<u64> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     // Windows FlushFileBuffers requires GENERIC_WRITE on the file handle.
@@ -836,7 +837,7 @@ fn sync_file_len(path: &Path) -> Result<u64> {
     Ok(file.metadata()?.len())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -855,7 +856,7 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("sync directory {}", path.display()))
 }
 
-fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
+pub(crate) fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
     let mut current = Some(start);
     while let Some(path) = current {
         sync_directory(path)?;
@@ -1009,7 +1010,7 @@ pub struct GraphIndexReader {
 
 impl GraphIndexReader {
     pub fn open(metadata_path: &Path, root: &Path) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None)
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], None, true)
     }
 
     /// Open ONLY the named tables of an index (mmaps, pk maps, and rowpack
@@ -1025,7 +1026,21 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables))
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), true)
+    }
+
+    pub fn open_subset_without_versions(
+        metadata_path: &Path,
+        root: &Path,
+        only_tables: &std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Self::open_impl(
+            read_index_metadata(metadata_path)?,
+            root,
+            &[],
+            Some(only_tables),
+            false,
+        )
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1040,7 +1055,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
     ) -> Result<Self> {
-        Self::open_impl(metadata, root, external_node_types, None)
+        Self::open_impl(metadata, root, external_node_types, None, true)
     }
 
     fn open_impl(
@@ -1048,6 +1063,7 @@ impl GraphIndexReader {
         root: &Path,
         external_node_types: &[NodeTypeMetadata],
         only_tables: Option<&std::collections::HashSet<String>>,
+        load_versions: bool,
     ) -> Result<Self> {
         let mut tables = HashMap::new();
         tracing::info!(
@@ -1068,6 +1084,11 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
+        let mut versions = if load_versions {
+            TableVersions::load_all(root, &metadata)?
+        } else {
+            HashMap::new()
+        };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
                 if !only.contains(&node_type.name) {
@@ -1134,6 +1155,7 @@ impl GraphIndexReader {
                 node_data_decoder,
                 node_type.primary_key_map.clone(),
                 pk_map,
+                versions.remove(&node_type.name),
             )?;
             tables.insert(node_type.name.clone(), Arc::new(table));
         }
@@ -1480,6 +1502,7 @@ pub struct TableReader {
     pk_map: Option<PkHashTable>,
     create_time_col: Option<String>,
     end_time_col: Option<String>,
+    versions: Option<TableVersions>,
 }
 
 impl TableReader {
@@ -1493,6 +1516,7 @@ impl TableReader {
         node_data_decoder: Option<diskgraph_rowpack::RowPackDecoder>,
         primary_key_map: Option<PrimaryKeyMap>,
         pk_map: Option<PkHashTable>,
+        versions: Option<TableVersions>,
     ) -> Result<Self> {
         let mut shard_offsets = Vec::with_capacity(node_type.shards.len());
         let mut offset = 0u64;
@@ -1516,6 +1540,7 @@ impl TableReader {
             pk_map,
             create_time_col: node_type.create_time_col.clone(),
             end_time_col: node_type.end_time_col.clone(),
+            versions,
         })
     }
 
@@ -1581,6 +1606,21 @@ impl TableReader {
         self.shard_ranges
             .get(index)
             .map(|r| (r.min_id, r.max_id))
+    }
+
+    pub fn has_versions(&self) -> bool {
+        self.versions.is_some()
+    }
+
+    pub fn changed_columns(&self) -> &[String] {
+        match &self.versions {
+            Some(versions) => versions.changed_columns(),
+            None => &[],
+        }
+    }
+
+    pub fn shard_versions(&self, index: usize) -> Option<Arc<ShardVersions>> {
+        self.versions.as_ref()?.shard(index).cloned()
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {

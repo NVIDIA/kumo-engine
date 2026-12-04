@@ -1,0 +1,779 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arrow::util::display::array_value_to_string;
+use arrow_array::{
+    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampNanosecondArray,
+};
+use diskgraph_core::time::Seconds;
+use diskgraph_core::tt_builder::{DiskGraphTTPlan, FactPseudoTimeSpec, RowFilter};
+use diskgraph_index::graph::{GraphIndexReader, TableReader};
+use diskgraph_index::versions::{
+    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry,
+};
+use diskgraph_ingest::{ingest, Dest, IngestOptions};
+use diskgraph_rowpack::{IngestedType, RowPackEncoder, RowPackScratch, ValueRef};
+use diskgraph_train_table::batch_aggregate::{self, PreparedAggregatePlan};
+use diskgraph_train_table::errors::TTGenResult;
+use diskgraph_train_table::parquet_dataset::ordered_tt_dataset_parts;
+use diskgraph_train_table::pseudo_time::FactPseudoTime;
+use diskgraph_train_table::rhs_catalog::rhs_catalog;
+use diskgraph_train_table::ttgen_executor::execute_tt_pass;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ArrowWriter;
+use serde_json::{json, Value as Json};
+
+type Change<'a> = (u64, i64, &'a str, ValueRef<'a>);
+
+const USER_COLUMNS: &[&str] = &["active", "tier", "cap", "seen"];
+
+fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) {
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let file = fs::File::create(path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+fn build_index(root: &Path, num_shards: usize) -> PathBuf {
+    let (users, products, orders) = (
+        root.join("users.parquet"),
+        root.join("products.parquet"),
+        root.join("orders.parquet"),
+    );
+    write_parquet(
+        &users,
+        vec![
+            (
+                "user_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2])) as ArrayRef,
+            ),
+            (
+                "active",
+                Arc::new(BooleanArray::from(vec![false, true, true])),
+            ),
+            (
+                "tier",
+                Arc::new(StringArray::from(vec!["bronze", "bronze", "silver"])),
+            ),
+            ("score", Arc::new(Float64Array::from(vec![5.0; 3]))),
+            ("cap", Arc::new(Float64Array::from(vec![10.0; 3]))),
+            ("seen", Arc::new(Int64Array::from(vec![0; 3]))),
+            ("created_at", Arc::new(Int64Array::from(vec![0, 0, 1100]))),
+        ],
+    );
+    write_parquet(
+        &products,
+        vec![
+            (
+                "product_id",
+                Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef,
+            ),
+            (
+                "category",
+                Arc::new(StringArray::from(vec!["shoes", "hats"])),
+            ),
+        ],
+    );
+    write_parquet(
+        &orders,
+        vec![
+            (
+                "order_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+            (
+                "user_id",
+                Arc::new(Int64Array::from(vec![0, 1, 2, 0, 1, 2])),
+            ),
+            (
+                "product_id",
+                Arc::new(Int64Array::from(vec![0, 0, 1, 0, 0, 1])),
+            ),
+            ("amount", Arc::new(Float64Array::from(vec![1.0; 6]))),
+            ("status", Arc::new(StringArray::from(vec!["open"; 6]))),
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1200, 1200, 1200, 2200, 2200, 2200])),
+            ),
+        ],
+    );
+    let columns = |specs: &[(&str, &str)]| -> Json {
+        specs
+            .iter()
+            .map(|(name, dtype)| json!({"name": name, "ingested_dtype": dtype}))
+            .collect()
+    };
+    let order_time =
+        json!({"table": "orders", "column": "ts", "bitwidth": 16, "anchor_time": 0, "unit": "s"});
+    let config = json!({
+        "dataset_name": "ttgen_versions",
+        "num_shards": num_shards,
+        "tables": [
+            {
+                "name": "users",
+                "source": {"type": "parquet", "paths": [users]},
+                "primary_key": "user_id",
+                "columns": columns(&[
+                    ("user_id", "int64"), ("active", "bool"), ("tier", "string"),
+                    ("score", "float64"), ("cap", "float64"), ("seen", "int64"),
+                    ("created_at", "int64"),
+                ]),
+            },
+            {
+                "name": "products",
+                "source": {"type": "parquet", "paths": [products]},
+                "primary_key": "product_id",
+                "columns": columns(&[("product_id", "int64"), ("category", "string")]),
+            },
+            {
+                "name": "orders",
+                "source": {"type": "parquet", "paths": [orders]},
+                "primary_key": "order_id",
+                "columns": columns(&[
+                    ("order_id", "int64"), ("user_id", "int64"), ("product_id", "int64"),
+                    ("amount", "float64"), ("status", "string"), ("ts", "int64"),
+                ]),
+                "fkeys": [
+                    {"src_column": "user_id", "dst_table": "users", "reverse": {"time": order_time}},
+                    {"src_column": "product_id", "dst_table": "products"},
+                ],
+            },
+        ],
+    });
+    let config_path = root.join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let index = root.join("index");
+    let options = IngestOptions {
+        parallel: false,
+        ..Default::default()
+    };
+    ingest(&config_path, index.to_str().unwrap(), Dest::Local, options).unwrap();
+    index
+}
+
+fn open_index(index: &Path) -> GraphIndexReader {
+    GraphIndexReader::open(&index.join("index_metadata.json"), index).unwrap()
+}
+
+fn base_values(table: &TableReader, node: u64) -> Json {
+    let decoder = table.node_data_decoder().unwrap();
+    let base = table
+        .edges_for_node(node)
+        .unwrap()
+        .node_data()
+        .unwrap()
+        .unwrap();
+    decoder.decode_json(decoder.row_or_null(base)).unwrap()
+}
+
+fn edited_row(table: &TableReader, node: u64, column: &str, value: &ValueRef) -> Vec<u8> {
+    let decoder = table.node_data_decoder().unwrap();
+    let base = base_values(table, node);
+    let values: Vec<ValueRef> = decoder
+        .context()
+        .columns
+        .iter()
+        .map(|spec| match (&base[&spec.name], spec.logical_type) {
+            _ if spec.name == column => value.clone(),
+            (Json::Bool(flag), _) => ValueRef::Bool(*flag),
+            (Json::String(text), _) => ValueRef::String(text),
+            (Json::Number(number), IngestedType::Int64) => {
+                ValueRef::Int64(number.as_i64().unwrap())
+            }
+            (Json::Number(number), _) => ValueRef::Float64(number.as_f64().unwrap()),
+            _ => ValueRef::Null,
+        })
+        .collect();
+    let mut row = Vec::new();
+    let mut scratch = RowPackScratch::new(decoder.context());
+    let encoder = RowPackEncoder::new(decoder.context().clone()).unwrap();
+    encoder
+        .encode_row_into(&values, &mut row, &mut scratch)
+        .unwrap();
+    row
+}
+
+fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
+    let reader = open_index(index);
+    let mut inputs = BTreeMap::new();
+    for (name, changed, changes) in tables {
+        let table = reader.table(name).unwrap();
+        let mut shards: Vec<ShardVersionsInput> = (0..table.shard_count())
+            .map(|shard| ShardVersionsInput {
+                shard,
+                nodes: table
+                    .shard_id_range(shard)
+                    .map_or(0, |(first, last)| last + 1 - first),
+                entries: Vec::new(),
+            })
+            .collect();
+        for (node, time, column, value) in changes.iter() {
+            let (shard, local) = table.shard_for_node(*node).unwrap();
+            let row = edited_row(&table, *node, column, value);
+            let entries = &mut shards[shard].entries;
+            match entries.last_mut() {
+                Some(entry) if entry.local == local => {
+                    entry.times.push(*time);
+                    entry.rows.push(row);
+                }
+                _ => entries.push(VersionEntry {
+                    local,
+                    times: vec![*time],
+                    rows: vec![row],
+                }),
+            }
+        }
+        let input = TableVersionsInput {
+            changed_columns: changed.iter().map(|column| column.to_string()).collect(),
+            shards,
+        };
+        inputs.insert(name.to_string(), input);
+    }
+    let build = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+    drop(reader);
+    write_versions(index, &build, clock, json!({}), &inputs).unwrap();
+}
+
+fn user_changes() -> Vec<Change<'static>> {
+    vec![
+        (0, 1500, "active", ValueRef::Bool(true)),
+        (1, 1500, "tier", ValueRef::String("gold")),
+        (1, 1800, "tier", ValueRef::String("platinum")),
+        (2, 1500, "cap", ValueRef::Float64(1.0)),
+    ]
+}
+
+fn history_index() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_sidecar(&index, &[("users", USER_COLUMNS, &user_changes())]);
+    (dir, index)
+}
+
+fn execute(plan: &Json, index: &Path, column: &str) -> TTGenResult<Vec<String>> {
+    let plan: DiskGraphTTPlan<Seconds> = serde_json::from_value(plan.clone()).unwrap();
+    let out = tempfile::tempdir()?;
+    let output = execute_tt_pass(&plan, index, out.path())?;
+    let mut rows = Vec::new();
+    for part in ordered_tt_dataset_parts(&output.tt_parquet_path)? {
+        for batch in ParquetRecordBatchReaderBuilder::try_new(fs::File::open(part)?)?.build()? {
+            let batch = batch.unwrap();
+            let entity = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let time = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .unwrap();
+            let value = batch.column_by_name(column).unwrap();
+            for row in 0..batch.num_rows() {
+                let shown = array_value_to_string(value, row).unwrap();
+                rows.push((entity.value(row), time.value(row) / 1_000_000_000, shown));
+            }
+        }
+    }
+    rows.sort();
+    Ok(rows
+        .into_iter()
+        .map(|(entity, time, value)| format!("{entity}@{time}={value}"))
+        .collect())
+}
+
+fn orders_edge() -> Json {
+    json!({"src_table": "users", "src_col": "user_id", "dst_table": "orders", "dst_col": "user_id"})
+}
+
+fn products_edge() -> Json {
+    json!({"src_table": "orders", "src_col": "product_id", "dst_table": "products", "dst_col": "product_id"})
+}
+
+fn category() -> Json {
+    json!({"remote": {"path": [products_edge()], "column": "category"}})
+}
+
+fn aggregate(alias: &str, func: &str, target: Option<&str>, window: i64, row_filter: Json) -> Json {
+    json!({"aggregate": {
+        "alias": alias, "path": [orders_edge()], "func": func, "target_col": target,
+        "window": [0, window], "row_filter": row_filter,
+    }})
+}
+
+fn count_orders(row_filter: Json) -> Json {
+    aggregate("cnt", "count", None, 500, row_filter)
+}
+
+fn compare(lhs: Json, op: &str, rhs: Json) -> Json {
+    json!({"compare": {"lhs": lhs, "op": op, "rhs": rhs}})
+}
+
+fn column(alias: &str, table: &str, name: &str) -> Json {
+    json!({"column": {"alias": alias, "table": table, "column": name}})
+}
+
+fn base_plan() -> Json {
+    json!({
+        "entity": {"table": "users", "column": "user_id", "time_col": null, "valid_to_col": null, "filter": null},
+        "temporal": {"timestamps": [1000, 2000], "forecast_length": 1},
+        "prediction_type": "node",
+        "stages": [{"ops": [count_orders(Json::Null)]}],
+        "target_stype": "numerical",
+    })
+}
+
+fn plan_with(ops: Json) -> Json {
+    let mut plan = base_plan();
+    plan["stages"] = json!([{"ops": ops}]);
+    plan
+}
+
+fn order_plan(stages: Json) -> Json {
+    let mut plan = base_plan();
+    plan["entity"]["table"] = json!("orders");
+    plan["entity"]["column"] = json!("order_id");
+    plan["stages"] = stages;
+    plan
+}
+
+fn active_filter() -> Json {
+    compare(
+        json!({"column": "active"}),
+        "eq",
+        json!({"constant": {"bool": true}}),
+    )
+}
+
+fn split_plan() -> Json {
+    let mut plan = base_plan();
+    plan["temporal"]["timestamps"] = json!([1000, 1600, 2000]);
+    plan["split"] = json!({
+        "kind": "ManualSplit",
+        "split_column": "users.tier",
+        "manual_train_values": ["bronze"],
+        "manual_val_values": ["silver"],
+        "manual_test_values": ["gold", "platinum"],
+    });
+    plan
+}
+
+fn label_plan() -> Json {
+    let mut plan = plan_with(json!([
+        aggregate("wide", "count", None, 900, Json::Null),
+        aggregate("cnt", "count", None, 400, Json::Null),
+        {"compare": {"alias": "ordered", "lhs": "cnt", "op": "gt", "rhs": {"int": 0}}},
+        {"has_edges": {"alias": "linked", "path": [orders_edge()], "window": [0, 600]}},
+        {"logical_op": {"alias": "both", "op": "and", "operands": ["ordered", "linked"]}},
+        column("tier", "users", "tier"),
+        {"compare": {"alias": "gold", "lhs": "tier", "op": "eq", "rhs": {"str": "gold"}}},
+        {"logical_op": {"alias": "label", "op": "and", "operands": ["both", "gold"]}},
+    ]));
+    plan["temporal"]["timestamps"] = json!([899, 900, 1000, 2000]);
+    plan["target_stype"] = json!("boolean");
+    plan
+}
+
+fn frame_query(column: &str) -> String {
+    let frame = json!({
+        "name": "o", "root_type": "users", "path": [], "column_path": [orders_edge()],
+        "time_column": null, "start_seconds": null, "stop_seconds": null, "distinct": false, "columns": [column],
+    });
+    let sequence = json!({"name": "s", "frame": "o", "columns": [column], "order": "ascending"});
+    json!({"frames": [frame], "sequences": [sequence]}).to_string()
+}
+
+fn pseudo_time(reader: &GraphIndexReader, target_col: &str) -> TTGenResult<FactPseudoTime> {
+    let spec = FactPseudoTimeSpec {
+        table: "orders".to_string(),
+        entity_col: "user_id".to_string(),
+        target_col: target_col.to_string(),
+    };
+    FactPseudoTime::new(reader, "users", "user_id", &spec)
+}
+
+#[test]
+fn entity_filter_reads_value_at_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    let mut plan = base_plan();
+    plan["entity"]["filter"] = active_filter();
+    let before = ["1@1000=1", "1@2000=1", "2@1000=1", "2@2000=1"];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), before);
+    write_sidecar(&index, &[("users", USER_COLUMNS, &user_changes())]);
+    let after = ["0@2000=1", "1@1000=1", "1@2000=1", "2@1000=1", "2@2000=1"];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), after);
+}
+
+#[test]
+fn split_value_reads_value_at_anchor() {
+    let (_dir, index) = history_index();
+    let rows = [
+        "0@1000=bronze",
+        "0@1600=bronze",
+        "0@2000=bronze",
+        "1@1000=bronze",
+        "1@1600=gold",
+        "1@2000=platinum",
+        "2@1000=silver",
+        "2@1600=silver",
+        "2@2000=silver",
+    ];
+    assert_eq!(execute(&split_plan(), &index, "users.tier").unwrap(), rows);
+}
+
+#[test]
+fn entity_column_operands_read_seed_at_anchor_and_label_at_window_end() {
+    let (_dir, index) = history_index();
+    let mut plan = base_plan();
+    plan["entity"]["filter"] = compare(
+        json!({"column": "score"}),
+        "gt",
+        json!({"entity_column": "cap"}),
+    );
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), ["2@2000=1"]);
+
+    let under_cap = compare(
+        json!({"column": "amount"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
+    let mut plan = plan_with(json!([count_orders(under_cap)]));
+    plan["temporal"]["timestamps"] = json!([900, 1000, 2000]);
+    let rows = [
+        "0@900=1", "0@1000=1", "0@2000=1", "1@900=1", "1@1000=1", "1@2000=1", "2@900=1",
+        "2@1000=0", "2@2000=0",
+    ];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), rows);
+}
+
+#[test]
+fn lag_include_bit_per_anchor() {
+    let (_dir, index) = history_index();
+    let mut plan = base_plan();
+    plan["entity"]["filter"] = active_filter();
+    plan["temporal"] =
+        json!({"timestamps": [1000, 1500, 2000], "forecast_length": 1, "lag_timesteps": 1});
+    let rows = [
+        "0@1000=false",
+        "0@1500=true",
+        "0@2000=true",
+        "1@1000=true",
+        "1@1500=true",
+        "1@2000=true",
+        "2@1000=true",
+        "2@1500=true",
+        "2@2000=true",
+    ];
+    assert_eq!(execute(&plan, &index, "ENTITY_INCLUDE_BIT").unwrap(), rows);
+}
+
+#[test]
+fn non_temporal_plan_reads_at_emitted_timestamp() {
+    let (_dir, index) = history_index();
+    let mut plan = plan_with(json!([column("tier", "users", "tier")]));
+    plan["temporal"] = Json::Null;
+    plan["entity"]["filter"] = active_filter();
+    plan["target_stype"] = json!("categorical");
+    assert_eq!(
+        execute(&plan, &index, "TARGET1").unwrap(),
+        ["1@0=bronze", "2@0=silver"]
+    );
+    plan["entity"]["default_time_value"] = json!(2000);
+    let at_2000 = ["0@2000=bronze", "1@2000=platinum", "2@2000=silver"];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), at_2000);
+}
+
+#[test]
+fn entity_column_label_reads_latest_label_window_end() {
+    let (_dir, index) = history_index();
+    let rows = [
+        "0@899=false",
+        "0@900=false",
+        "0@1000=false",
+        "0@2000=false",
+        "1@899=false",
+        "1@900=true",
+        "1@1000=true",
+        "1@2000=false",
+        "2@899=false",
+        "2@900=false",
+        "2@1000=false",
+        "2@2000=false",
+    ];
+    assert_eq!(execute(&label_plan(), &index, "TARGET1").unwrap(), rows);
+}
+
+#[test]
+fn versioned_rows_on_a_later_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 2);
+    let (node, user) = {
+        let reader = open_index(&index);
+        let users = reader.table("users").unwrap();
+        let node = users.node_count() - 1;
+        let (shard, local) = users.shard_for_node(node).unwrap();
+        assert!(
+            shard > 0 && local < node,
+            "node {node} is local {local} of shard {shard}"
+        );
+        (node, base_values(&users, node)["user_id"].as_i64().unwrap())
+    };
+    let plans = [
+        (split_plan(), "users.tier", vec!["1600=gold", "2000=gold"]),
+        (
+            label_plan(),
+            "TARGET1",
+            vec!["900=true", "1000=true", "2000=true"],
+        ),
+    ];
+    let before: Vec<_> = plans
+        .iter()
+        .map(|(plan, column, _)| execute(plan, &index, column).unwrap())
+        .collect();
+    let change = (node, 1500, "tier", ValueRef::String("gold"));
+    write_sidecar(&index, &[("users", &["tier"], &[change])]);
+    for ((plan, column, changed), before) in plans.iter().zip(before) {
+        let after = execute(plan, &index, column).unwrap();
+        let rows: Vec<_> = after
+            .into_iter()
+            .filter(|row| !before.contains(row))
+            .collect();
+        let expected: Vec<_> = changed.iter().map(|row| format!("{user}@{row}")).collect();
+        assert_eq!(rows, expected);
+    }
+}
+
+#[test]
+fn unchanged_columns_and_counted_columns_stay_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    let positive = compare(
+        json!({"column": "amount"}),
+        "gt",
+        json!({"constant": {"float": 0.0}}),
+    );
+    let two_hops = json!({"aggregate": {
+        "alias": "n", "path": [orders_edge(), products_edge()], "func": "count", "window": [0, 500],
+    }});
+    let plans = [
+        base_plan(),
+        plan_with(json!([count_orders(positive)])),
+        plan_with(json!([aggregate(
+            "cnt",
+            "count",
+            Some("status"),
+            500,
+            Json::Null
+        )])),
+        plan_with(json!([two_hops])),
+    ];
+    let before: Vec<_> = plans
+        .iter()
+        .map(|plan| execute(plan, &index, "TARGET1").unwrap())
+        .collect();
+    write_sidecar(
+        &index,
+        &[
+            ("users", USER_COLUMNS, &user_changes()),
+            ("orders", &["status"], &[]),
+            ("products", &["category"], &[]),
+        ],
+    );
+    for (plan, rows) in plans.iter().zip(&before) {
+        assert_eq!(&execute(plan, &index, "TARGET1").unwrap(), rows);
+    }
+    let mut plan = base_plan();
+    plan["entity"]["time_col"] = json!("created_at");
+    let rows = ["0@1000=1", "0@2000=1", "1@1000=1", "1@2000=1", "2@2000=1"];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), rows);
+    let reader = open_index(&index);
+    assert!(pseudo_time(&reader, "product_id").is_ok());
+    let frame = batch_aggregate::execute(&reader, "users", &[0], &[3000], &frame_query("amount"));
+    assert!(frame.is_ok());
+}
+
+#[test]
+fn reads_of_changed_columns_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_sidecar(
+        &index,
+        &[
+            ("users", USER_COLUMNS, &user_changes()),
+            ("orders", &["status", "amount"], &[]),
+            ("products", &["category"], &[]),
+        ],
+    );
+    let open = compare(
+        json!({"column": "status"}),
+        "eq",
+        json!({"constant": {"str": "open"}}),
+    );
+    let shoes = compare(category(), "eq", json!({"constant": {"str": "shoes"}}));
+    let same_product = compare(json!({"column": "order_id"}), "eq", category());
+    let under_cap = compare(
+        json!({"column": "order_id"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
+    let user_id = column("uid", "users", "user_id");
+    let sum = aggregate("s", "sum", Some("amount"), 500, Json::Null);
+    let mut time_col = base_plan();
+    time_col["entity"]["time_col"] = json!("seen");
+    let mut valid_to = base_plan();
+    valid_to["entity"]["valid_to_col"] = json!("seen");
+    let tier_op = plan_with(json!([column("tier", "users", "tier"), user_id]));
+    let cap_operand = plan_with(json!([count_orders(under_cap.clone()), user_id]));
+    let below_cap = json!({"compare": {
+        "alias": "cnt", "op": "lt", "rhs": {"entity_column": "cap"},
+    }});
+    let mut stage_cap = base_plan();
+    stage_cap["stages"] =
+        json!([{"ops": [count_orders(Json::Null)], "filter": below_cap}, {"ops": [user_id]}]);
+    let mut entity_remote = order_plan(json!([{"ops": [column("t", "orders", "order_id")]}]));
+    entity_remote["entity"]["filter"] = shoes.clone();
+    let same_category = json!({"compare": {"alias": "a", "op": "eq", "rhs": category()}});
+    let stage_remote = order_plan(json!([
+        {"ops": [column("a", "orders", "order_id")], "filter": same_category},
+        {"ops": [column("t", "orders", "product_id")]},
+    ]));
+    let parent = order_plan(json!([{"ops": [{"column": {
+        "alias": "c", "table": "products", "column": "category", "path": [products_edge()],
+    }}]}]));
+    let has_edges = plan_with(json!([{"has_edges": {
+        "alias": "h", "path": [orders_edge()], "window": [0, 500], "row_filter": open,
+    }}]));
+    let two_hops = plan_with(json!([{"aggregate": {
+        "alias": "c", "path": [orders_edge(), products_edge()], "func": "count_distinct",
+        "target_col": "category", "window": [0, 500],
+    }}]));
+    let items = aggregate(
+        "items",
+        "list_distinct",
+        Some("product_id"),
+        500,
+        Json::Null,
+    );
+    let mut link = plan_with(json!([items]));
+    link["prediction_type"] = json!({"link": {"include_frequency": false}});
+    link["split"] = json!({"kind": "CustomLinkSplit", "split_column": "orders.status"});
+    link["target_stype"] = json!("multicategorical");
+    let lags = json!({"autoregression": {
+        "alias": "lags", "target_op": sum, "lag_offsets": [-1000],
+    }});
+    let future = json!({"future_labels": {
+        "alias": "next", "target_op": sum, "future_offsets": [0],
+    }});
+    let cases = [
+        (time_col, "users", "seen", "the entity time columns"),
+        (valid_to, "users", "seen", "the entity time columns"),
+        (
+            tier_op,
+            "users",
+            "tier",
+            "an entity column op outside the label",
+        ),
+        (cap_operand, "users", "cap", "a row filter"),
+        (stage_cap, "users", "cap", "a stage filter"),
+        (
+            plan_with(json!([count_orders(shoes)])),
+            "products",
+            "category",
+            "a row filter",
+        ),
+        (
+            plan_with(json!([count_orders(same_product)])),
+            "products",
+            "category",
+            "a row filter",
+        ),
+        (entity_remote, "products", "category", "the entity filter"),
+        (stage_remote, "products", "category", "a stage filter"),
+        (
+            parent,
+            "products",
+            "category",
+            "a column op on a related table",
+        ),
+        (
+            plan_with(json!([count_orders(open.clone())])),
+            "orders",
+            "status",
+            "a row filter",
+        ),
+        (has_edges, "orders", "status", "a row filter"),
+        (plan_with(json!([sum])), "orders", "amount", "an aggregate"),
+        (two_hops, "products", "category", "an aggregate"),
+        (link, "orders", "status", "an aggregate"),
+        (
+            plan_with(json!([lags, count_orders(Json::Null)])),
+            "orders",
+            "amount",
+            "an aggregate",
+        ),
+        (
+            plan_with(json!([future, count_orders(Json::Null)])),
+            "orders",
+            "amount",
+            "an aggregate",
+        ),
+    ];
+    let mut errors: Vec<(String, String)> = cases
+        .iter()
+        .map(|(plan, table, column, site)| {
+            let error = execute(plan, &index, "TARGET1")
+                .err()
+                .map(|error| error.to_string());
+            (
+                error.unwrap_or_default(),
+                format!("column '{column}' of table '{table}' in {site}"),
+            )
+        })
+        .collect();
+    let reader = open_index(&index);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let filter: RowFilter = serde_json::from_value(open.clone()).unwrap();
+    let catalog = rhs_catalog(&reader, "orders", Some(&filter), &pool).err();
+    let fact = pseudo_time(&reader, "status").err();
+    let frame = batch_aggregate::execute(&reader, "users", &[0], &[3000], &frame_query("status"));
+    let other_paths = [
+        (
+            catalog.map(|error| error.to_string()),
+            "the RHS catalog filter",
+        ),
+        (fact.map(|error| error.to_string()), "the fact pseudo time"),
+        (frame.err(), "a temporal row query"),
+    ];
+    for (error, site) in other_paths {
+        let expected = format!("column 'status' of table 'orders' in {site}");
+        errors.push((error.unwrap_or_default(), expected));
+    }
+    for (row_filter, table, column) in [(open, "orders", "status"), (under_cap, "users", "cap")] {
+        let mut plan = plan_with(json!([{"aggregate": {
+            "alias": "cnt", "path": [orders_edge()], "func": "count", "time_col": "ts",
+            "window": [0, 500], "row_filter": row_filter,
+        }}]));
+        plan["temporal"] = Json::Null;
+        let error = PreparedAggregatePlan::prepare(&reader, "users", &plan.to_string()).err();
+        let expected = format!("column '{column}' of table '{table}' in a row filter");
+        errors.push((error.unwrap_or_default(), expected));
+    }
+    let failures: Vec<_> = errors
+        .iter()
+        .filter(|(error, expected)| !error.contains(expected.as_str()))
+        .collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
