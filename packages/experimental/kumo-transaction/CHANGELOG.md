@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pin the native loader and GNN dependencies to the merged Kumo Engine main
+  snapshot, keeping installation, lockfile and encoder provenance aligned after
+  the integration branch is deleted.
+
 - Reject unavailable native history calendar arrays during setup, before source
   preparation or training. Python and explicit token-cache paths retain custom
   time-feature support with their existing batch validation.

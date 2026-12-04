@@ -13,7 +13,7 @@ from typing import Any
 
 from tfm.contracts.errors import ExtraUnavailableError
 
-SOURCE_REVISION = "411ed60fe9f9db6eeb0736353b811c1fe057badb"
+SOURCE_REVISION = "05cede4decb4c08f387c8424bf30cdd4a2f94cce"
 
 
 def native_api() -> Any:

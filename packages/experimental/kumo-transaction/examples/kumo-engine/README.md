@@ -55,7 +55,7 @@ before choosing a loader or increasing anchors, history, fanout or depth. The
 default is not a universal speed or memory guarantee.
 
 The project pins Kumo Engine main at
-`411ed60fe9f9db6eeb0736353b811c1fe057badb`; `kumo-pytorch` still lives in
+`05cede4decb4c08f387c8424bf30cdd4a2f94cce`; `kumo-pytorch` still lives in
 `packages/experimental/kumo-pytorch`. The published umbrella wheel does not
 provide this API. Install through the Transaction project uv lockfile, rather than mixing
 published and source native packages. See the

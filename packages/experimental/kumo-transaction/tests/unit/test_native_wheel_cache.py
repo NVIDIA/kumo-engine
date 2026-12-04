@@ -4,8 +4,10 @@
 """CI must never reuse a mixed-source or corrupted native wheel set."""
 
 import json
+import tomllib
 import zipfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from scripts.build_kumo_loader_wheels import PACKAGES, digest, source_identity, valid_cache
@@ -25,6 +27,18 @@ def test_dependency_pins_agree():
     url, revision = source_identity()
     assert url == "https://github.com/NVIDIA/kumo-engine.git"
     assert revision == SOURCE_REVISION
+
+    lock = tomllib.loads(Path("uv.lock").read_text())
+    sources = {
+        package["name"]: urlsplit(package["source"]["git"])
+        for package in lock["package"]
+        if "git" in package["source"]
+    }
+    assert set(sources) == {name.replace("_", "-") for name in PACKAGES}
+    for source in sources.values():
+        assert f"{source.scheme}://{source.netloc}{source.path}" == url
+        assert parse_qs(source.query)["rev"] == [revision]
+        assert source.fragment == revision
 
 
 def test_cache_rejects_modified_bytes_or_revision(tmp_path: Path):
