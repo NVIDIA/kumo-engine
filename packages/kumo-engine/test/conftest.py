@@ -4,6 +4,7 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
@@ -151,9 +152,8 @@ def snapshot(tmp_path):
     return GraphSnapshot('snapshot', tmp_path / 'index', config)
 
 
-@pytest.fixture(scope='module')
-def fitted(tmp_path_factory):
-    root = tmp_path_factory.mktemp('preflight')
+@contextmanager
+def _fit_tiny_graph(root):
     previous = get_scratch_dir()
     kumo.configure(scratch_dir=root / 'scratch')
     try:
@@ -197,6 +197,17 @@ def fitted(tmp_path_factory):
         yield trainer, pquery.generate_prediction_table(snapshot), snapshot
     finally:
         kumo.configure(scratch_dir=previous)
+
+
+@pytest.fixture(scope='module')
+def fit_tiny_graph():
+    return _fit_tiny_graph
+
+
+@pytest.fixture(scope='module')
+def fitted(tmp_path_factory, fit_tiny_graph):
+    with fit_tiny_graph(tmp_path_factory.mktemp('preflight')) as result:
+        yield result
 
 
 @pytest.fixture
