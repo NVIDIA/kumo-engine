@@ -9,7 +9,7 @@ import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from kumo.engine._artifact_repository import (
 from kumo.engine._mlops import MLOps, resolve
 from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
+from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable, _table_id
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,54 @@ class _Producer:
         self.rows[handle] = replace(artifact, _artifact_handle=handle)
         return handle
 
+    def ingest_table(
+        self,
+        table: TrainingTable,
+        snapshot: GraphSnapshot,
+        tt_id: str,
+    ) -> TrainingTable:
+        """Ingest on the producer during fit and publish the native sampling extension.
+
+        Args:
+            table: Published generated rows selected by the fit.
+            snapshot: Published graph selected by the fit.
+            tt_id: Per-fit native extension identity, stable across transfer retries.
+
+        Returns:
+            Table carrying the published native extension reference and producer path.
+
+        Raises:
+            ValueError: Required references or a reused fit identity do not match.
+            OSError: Publication fails.
+            RuntimeError: Native ingestion fails.
+        """
+        from kumo_core.training.table import ingest_train_table
+
+        if table.artifact_handle is None or snapshot.artifact_handle is None:
+            raise ValueError("Remote ingestion needs published rows and snapshot.")
+        repo = ArtifactRepository(self.settings, self._notify)
+        previous = repo.lookup("ingested_training_table", tt_id)
+        if previous is not None:
+            metadata = repo.manifest(previous)["metadata"]
+            if metadata["rows"] != asdict(table.artifact_handle) or metadata[
+                "snapshot"
+            ] != asdict(snapshot.artifact_handle):
+                raise ValueError(
+                    "Fit ingestion identity belongs to different rows or snapshot."
+                )
+            loaded = repo.load(previous)
+            assert isinstance(loaded, TrainingTable)
+            return loaded
+        ingested = ingest_train_table(
+            staging_dir=str(table.staging_dir),
+            index_path=str(snapshot.index_path),
+            tt_id=tt_id,
+        )
+        table = replace(table, _ingested_path=Path(ingested.extension_path))
+        return replace(
+            table, _artifact_handle=repo.publish_tt_ingested(table, snapshot, tt_id)
+        )
+
     def ingest(
         self, rows: ArtifactHandle, snapshot: ArtifactHandle, tt_id: str
     ) -> ArtifactHandle:
@@ -229,9 +278,7 @@ class _Producer:
         table = self.rows.get(rows)
         if table is None:
             table = ArtifactRepository(self.settings).load(rows)
-        artifact = ArtifactRepository(self.settings, self._notify).ingest_table(
-            table, local_snapshot, tt_id
-        )
+        artifact = self.ingest_table(table, local_snapshot, tt_id)
         return self._finish(artifact, targets)
 
     def shutdown(self) -> None:

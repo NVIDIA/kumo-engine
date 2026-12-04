@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Artifact ingestion, publication, and restoration, independent of tracking."""
+"""Artifact publication and restoration, independent of execution and tracking."""
 
 from __future__ import annotations
 
@@ -350,55 +350,6 @@ class ArtifactRepository:
                 f"Could not store training table {table.id} under the "
                 f"artifact root: {error}"
             ) from error
-
-    def ingest_table(
-        self,
-        table: TrainingTable,
-        snapshot: GraphSnapshot,
-        tt_id: str,
-    ) -> TrainingTable:
-        """Ingest on the producer during fit and publish the native sampling extension.
-
-        Args:
-            table: Published generated rows selected by the fit.
-            snapshot: Published graph selected by the fit.
-            tt_id: Per-fit native extension identity, stable across transfer retries.
-
-        Returns:
-            Table carrying the published native extension reference and producer path.
-
-        Raises:
-            ValueError: Required references or a reused fit identity do not match.
-            OSError: Publication fails.
-            RuntimeError: Native ingestion fails.
-        """
-        from kumo_core.training.table import ingest_train_table
-
-        from kumo.engine.pquery.training_table import TrainingTable
-
-        if table.artifact_handle is None or snapshot.artifact_handle is None:
-            raise ValueError("Remote ingestion needs published rows and snapshot.")
-        previous = self.lookup("ingested_training_table", tt_id)
-        if previous is not None:
-            metadata = self.manifest(previous)["metadata"]
-            if metadata["rows"] != asdict(table.artifact_handle) or metadata[
-                "snapshot"
-            ] != asdict(snapshot.artifact_handle):
-                raise ValueError(
-                    "Fit ingestion identity belongs to different rows or snapshot."
-                )
-            loaded = self.load(previous)
-            assert isinstance(loaded, TrainingTable)
-            return loaded
-        ingested = ingest_train_table(
-            staging_dir=str(table.staging_dir),
-            index_path=str(snapshot.index_path),
-            tt_id=tt_id,
-        )
-        table = replace(table, _ingested_path=Path(ingested.extension_path))
-        return replace(
-            table, _artifact_handle=self.publish_tt_ingested(table, snapshot, tt_id)
-        )
 
     def publish_tt_ingested(
         self, table: TrainingTable, snapshot: GraphSnapshot, tt_id: str

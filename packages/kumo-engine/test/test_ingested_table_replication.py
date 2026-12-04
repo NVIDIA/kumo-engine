@@ -23,6 +23,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
     from kumo_core.training import table as native_tables
     from kumo_core.training.workflow import TrainingWorkflowRequest
 
+    from kumo.engine import _compute_cluster as cluster_module
     from kumo.engine.trainer.trainer import Trainer
 
     settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
@@ -35,6 +36,10 @@ def test_restore_ingested_table_without_generation_or_ingest(
         with scoped_scratch_dir(replica_root):
             repo.receive(event)
         received.append(event)
+
+    producer = object.__new__(cluster_module._Producer)
+    producer.settings = settings
+    producer._notify = receive
 
     with scoped_scratch_dir(producer_root):
         snapshot = graph._snapshot_in_root("seconds", True, settings, (), receive)
@@ -58,9 +63,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         rows_handle = repo.publish_tt_rows(table)
         table = replace(table, _artifact_handle=rows_handle)
         assert ingest.call_count == 0
-        prepared = ArtifactRepository(settings, receive).ingest_table(
-            table, snapshot, "tt-fit-example"
-        )
+        prepared = producer.ingest_table(table, snapshot, "tt-fit-example")
         handle = prepared.artifact_handle
         assert handle.kind == "ingested_training_table"
         extension = prepared._ingested_path
@@ -71,7 +74,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         }
         assert not (extension / "tt_ingest_spec.json").exists()
         assert (
-            repo.ingest_table(table, snapshot, "tt-fit-example").artifact_handle
+            producer.ingest_table(table, snapshot, "tt-fit-example").artifact_handle
             == handle
         )
         assert ingest.call_count == 1
@@ -82,10 +85,6 @@ def test_restore_ingested_table_without_generation_or_ingest(
         # Ordinary local generation never opts into the producer's row cache.
         with pytest.raises(AssertionError, match="cache hit regenerated rows"):
             query.generate_training_table(snapshot, mlops=settings)
-        from kumo.engine import _compute_cluster as cluster_module
-
-        producer = object.__new__(cluster_module._Producer)
-        producer.settings = settings
         producer.rows = {}
         replica = Mock()
         replica.load.remote.return_value = snapshot
