@@ -140,6 +140,7 @@ class ArtifactRepository:
         self.connector = connector
         self.root = root.rstrip("/")
         self.observer = observer
+        self._rows: dict[tuple[Path, ArtifactHandle], TrainingTable] = {}
 
     def _notify(
         self, action: EventAction, handle: ArtifactHandle, name: str = "", size: int = 0
@@ -156,7 +157,7 @@ class ArtifactRepository:
             raise ValueError("Invalid artifact kind or key.")
         folder = {
             "snapshot": "snapshots",
-            "training_table": "generated_training_tables",
+            "training_table": "training_tables",
             "ingested_training_table": "native_training_tables",
         }[kind]
         suffix = key.replace("@", "/") if kind == "snapshot" else key
@@ -180,6 +181,11 @@ class ArtifactRepository:
                 return None
             _, manifest = read(self.connector, path)
             return ArtifactHandle(kind, key, manifest["generation"], path)
+        if kind == "training_table":
+            if filesystem.get_file_info(f"{root}/_SUCCESS").type is FileType.NotFound:
+                return None
+            row_generation, _ = self._row_export(path, key)
+            return ArtifactHandle(kind, key, row_generation, path)
         generation = _reference_generation(filesystem, root)
         if generation is None:
             return None
@@ -205,6 +211,13 @@ class ArtifactRepository:
                     "The pinned snapshot generation is no longer available."
                 )
             return manifest
+        if handle.kind == "training_table":
+            generation, provenance = self._row_export(handle.path, handle.key)
+            if generation != handle.generation:
+                raise ValueError(
+                    "The pinned training-table export is no longer available."
+                )
+            return provenance
         filesystem, root = _location(self.connector, handle.path)
         manifest = _read_json(filesystem, f"{root}/{handle.generation}/inventory.json")
         if (
@@ -230,13 +243,40 @@ class ArtifactRepository:
                 raise ValueError(f"Corrupt artifact inventory for {handle.key}.")
         return manifest
 
+    def _row_export(self, path: str, key: str) -> tuple[str, dict[str, Any]]:
+        """Read existing export markers and provenance without adding a format."""
+        from kumo_core.artifact_export import EXPORT_MARKER_NAME
+        from kumo_core.artifacts import PROVENANCE_FILE
+
+        filesystem, root = _location(self.connector, path)
+        if filesystem.get_file_info(f"{root}/_SUCCESS").type is not FileType.File:
+            raise ValueError("Training-table row export is incomplete.")
+        with filesystem.open_input_stream(f"{root}/{EXPORT_MARKER_NAME}") as reader:
+            marker = reader.read()
+        with filesystem.open_input_stream(f"{root}/{PROVENANCE_FILE}") as reader:
+            payload = reader.read()
+        provenance = json.loads(payload)
+        if (
+            not re.fullmatch(b"[0-9a-f]{64}", marker)
+            or not isinstance(provenance, dict)
+            or provenance.get("kind") != "training_table"
+            or provenance.get("id") != key
+        ):
+            raise ValueError("Invalid training-table row export identity.")
+        from kumo.engine.pquery.training_table import _listed, _signature
+
+        signature = json.dumps(
+            _signature(_listed(filesystem, root)), default=str
+        ).encode()
+        return hashlib.sha256(marker + payload + signature).hexdigest()[:32], provenance
+
     def publish(
         self, kind: ArtifactKind, key: str, source: Path, metadata: dict[str, Any]
     ) -> ArtifactHandle:
         """Upload missing artifacts, writing completion and reference last.
 
         Args:
-            kind: Generated rows or ingested table; snapshots use their existing exporter.
+            kind: Ingested table; snapshots and rows use their existing exporters.
             key: Stable artifact identity.
             source: Complete native directory, kept immutable during upload.
             metadata: Credential-free reconstruction metadata.
@@ -248,8 +288,8 @@ class ArtifactRepository:
             ValueError: Existing committed payloads are corrupt or incompatible.
             OSError: A transfer fails.
         """
-        if kind == "snapshot":
-            raise ValueError("Snapshots must use the existing snapshot exporter.")
+        if kind != "ingested_training_table":
+            raise ValueError("Snapshots and rows must use their existing exporters.")
         identity = hashlib.sha256(self._path(kind, key).encode()).hexdigest()
         locks = get_scratch_dir() / "artifacts" / "publication-locks"
         locks.mkdir(parents=True, exist_ok=True)
@@ -331,7 +371,7 @@ class ArtifactRepository:
 
         Args:
             handle: Credential-free pinned generation reference.
-            local: Producer's original directory, avoiding its download.
+            local: Original snapshot/native directory, avoiding its download.
 
         Returns:
             A node-local snapshot, generated-row table, or ingested sampling table.
@@ -379,23 +419,9 @@ class ArtifactRepository:
                 if provenance is None
                 else provenance.record_sources,
             )
-        metadata = manifest["metadata"]
         if handle.kind == "training_table":
-            directory = self.materialize(handle) if local is None else local
-            if local is not None:
-                self._verify(local, manifest)
-            return TrainingTable(
-                query=metadata["query"],
-                staging_dir=directory,
-                train_table_path=directory / _relative(metadata["train_table_path"]),
-                manifest_path=directory / _relative(metadata["manifest_path"]),
-                required_stages=tuple(metadata["required_stages"]),
-                generation_plan=from_json_dict(
-                    metadata["generation_plan"], TrainingTableGenerationPlan
-                ),
-                id=metadata["id"],
-                _artifact_handle=handle,
-            )
+            return self._load_rows(handle, manifest)
+        metadata = manifest["metadata"]
         snapshot = self.load(ArtifactHandle(**metadata["snapshot"]))
         assert isinstance(snapshot, GraphSnapshot)
         build = json.loads(
@@ -428,6 +454,71 @@ class ArtifactRepository:
                 else TrainingTableManifest.from_dict(metadata["provenance"])
             ),
         )
+        return table
+
+    def _load_rows(
+        self, handle: ArtifactHandle, manifest: dict[str, Any]
+    ) -> TrainingTable:
+        """Restore split-labeled exports locally without query generation or ingestion."""
+        from kumo.engine._manifest import TrainingTableManifest
+        from kumo.engine._mlops import MLOps
+        from kumo.engine.graph import GraphSnapshot
+        from kumo.engine.pquery.predictive_query import PredictiveQuery
+        from kumo.engine.pquery.training_table import TrainingTable, _listed
+        from kumo_core.io.json import from_json_dict
+        from kumo_core.model_plan import TrainingTableGenerationPlan
+        from kumo_core.training.custom_table import contract
+        from kumoapi.model_plan import (
+            TrainingTableGenerationPlan as PublicGenerationPlan,
+        )
+        from kumoapi.train import TrainingTableSpec
+        from pyarrow import parquet
+
+        cache_key = (get_scratch_dir().resolve(), handle)
+        cached = self._rows.get(cache_key)
+        if cached is not None and cached.staging_dir.is_dir():
+            return cached
+        provenance = TrainingTableManifest.from_dict(manifest)
+        if (
+            provenance.parents is None
+            or provenance.query is None
+            or provenance.generation_plan is None
+        ):
+            raise ValueError("Training-table export lacks reconstruction provenance.")
+        parent = self.lookup("snapshot", provenance.parents.snapshot.id)
+        if parent is None:
+            raise ValueError("Training-table export's snapshot is not published.")
+        snapshot = self.load(parent)
+        assert isinstance(snapshot, GraphSnapshot)
+        filesystem, root = _location(self.connector, handle.path)
+        parts = [
+            file for file in _listed(filesystem, root) if file.path.endswith(".parquet")
+        ]
+        if not parts:
+            raise ValueError("Training-table export has no Parquet parts.")
+        schema = parquet.read_schema(parts[0].path, filesystem=filesystem)
+        weight = contract()["weight_output_column"]
+        table = TrainingTable.from_source_table(
+            self.connector[handle.path],
+            TrainingTableSpec(
+                split_col="SPLIT", weight_col=weight if weight in schema.names else None
+            ),
+            pq=PredictiveQuery._from_snapshot(snapshot, provenance.query),
+            snapshot=snapshot,
+            plan=from_json_dict(provenance.generation_plan, PublicGenerationPlan),
+            mlops=MLOps((self.connector, self.root), store=False),
+        )
+        self.manifest(handle)
+        table = replace(
+            table,
+            id=handle.key,
+            generation_plan=from_json_dict(
+                provenance.generation_plan, TrainingTableGenerationPlan
+            ),
+            _artifact_handle=handle,
+            _stored_manifest=provenance,
+        )
+        self._rows[cache_key] = table
         return table
 
     def _install_extension(
@@ -506,12 +597,14 @@ class ArtifactRepository:
         return target
 
     def validate_remote(self, handle: ArtifactHandle) -> None:
-        """Verify committed payloads without rewriting them.
+        """Validate row-export identity or verify checksummed native payloads.
 
         Raises:
-            ValueError: Any remote payload is truncated or corrupt.
+            ValueError: An export changed or a native payload is truncated or corrupt.
         """
         manifest = self.manifest(handle)
+        if handle.kind == "training_table":
+            return
         if handle.kind == "snapshot":
             from kumo.engine._snapshot_io import _index_files
 
@@ -600,7 +693,7 @@ class ArtifactRepository:
             raise ValueError(f"Corrupt committed artifact file: {name}")
 
     def materialize(self, handle: ArtifactHandle) -> Path:
-        """Reconcile and validate every file, then atomically expose the replica.
+        """Restore exported rows or atomically reconcile a validated native replica.
 
         Returns:
             Node-local complete directory.
@@ -611,6 +704,8 @@ class ArtifactRepository:
         if handle.kind == "snapshot":
             return self._materialize_snapshot(handle)
         manifest = self.manifest(handle)
+        if handle.kind == "training_table":
+            return self._load_rows(handle, manifest).staging_dir
         cache = self._cache(handle)
         cache.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(f"{cache}.lock"):

@@ -155,11 +155,12 @@ export formats. Generation returns rows; ingestion remains part of `Trainer.fit(
 Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
 the producer and waits for validated native extensions on all targeted nodes.
 
-Private generated-row bundles under `generated_training_tables/<id>/` support
-driver validation/export and producer recovery; rows are not broadcast to sampling
-nodes. Native extensions are stored separately under
+Driver validation/export and producer recovery reuse the existing row export
+under `training_tables/<id>/`; there is no separate cluster row bundle or second
+row upload. Rows are not broadcast to sampling nodes. Native extensions are stored
+separately under
 `native_training_tables/<fit-id>/` and bound to the snapshot selected by the fit.
-These private cluster bundles use inventories. Existing snapshot exports and
+Only these native extension bundles use inventories. Existing snapshot exports and
 MLOps row exports retain their formats. Ingestion and transfer failures propagate
 regardless of the model-tracking `on_error` policy.
 

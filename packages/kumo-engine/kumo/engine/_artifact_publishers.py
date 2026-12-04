@@ -25,7 +25,7 @@ def repository(settings: MLOps, observer: Observer | None = None) -> ArtifactRep
 
 
 def publish_rows(table: TrainingTable, settings: MLOps) -> ArtifactHandle:
-    """Persist generated rows for driver loading and fit-time producer recovery.
+    """Reuse the MLOps row export for driver loading and producer recovery.
 
     Args:
         table: Generated table retaining its local row bundle.
@@ -41,24 +41,10 @@ def publish_rows(table: TrainingTable, settings: MLOps) -> ArtifactHandle:
     if table.id is None:
         raise ValueError("Cluster ingestion needs a generated training-table identity.")
     table._store(settings)
-    repo = ArtifactRepository(settings.root.connector, settings.root.path)
-    return repo.publish(
-        "training_table",
-        table.id,
-        table.staging_dir,
-        {
-            "id": table.id,
-            "query": table.query,
-            "train_table_path": table.train_table_path.relative_to(
-                table.staging_dir
-            ).as_posix(),
-            "manifest_path": table.manifest_path.relative_to(
-                table.staging_dir
-            ).as_posix(),
-            "required_stages": table.required_stages,
-            "generation_plan": to_json_dict(table.generation_plan),
-        },
-    )
+    handle = repository(settings).lookup("training_table", table.id)
+    if handle is None:
+        raise ValueError("Training-table row export is incomplete.")
+    return handle
 
 
 def ingest_table(

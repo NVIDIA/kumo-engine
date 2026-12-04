@@ -121,10 +121,10 @@ table = pquery.generate_training_table(snapshot)
 ```
 
 Snapshot and row generation run on one remote producer. Snapshot files stream
-to every targeted node as uploads finish. Generated rows are exported through
-MLOps and persisted in a private `generated_training_tables/<id>/` bundle for
-driver loading and producer recovery; they are not broadcast to sampling nodes.
-The driver retains a row copy for existing validation and export APIs.
+to every targeted node as uploads finish. Generated rows use the existing MLOps
+export under `training_tables/<id>/` for driver loading and producer recovery,
+without a second row upload. They are not broadcast to sampling nodes. The driver
+retains a row copy for existing validation and export APIs.
 
 `Trainer.fit(table, snapshot=snapshot)` offloads native ingestion to the remote
 producer, using the fit's selected snapshot and a per-fit extension identity.
