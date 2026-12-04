@@ -166,8 +166,13 @@ builds on the driver and workers. A shared volume can hold the artifact root:
 After configuration, use the same snapshot, training-table, and `Trainer.fit()`
 calls above. The training wire currently supports numerical, categorical,
 timestamp, and multicategorical features; unsupported layouts fail explicitly.
-This wiring is covered by local multi-node Ray tests; a live Databricks training
-run is still required to qualify that deployment.
+CPU smoke validation at `3589706c21` passed on Databricks Runtime 17.3 LTS ML
+with three `i3.xlarge` workers and one `i3.xlarge` driver, using Ray 2.60.0 and
+Torch 2.7.0. It covered sampling and encoding on all three workers, both refits,
+sampler cleanup, and prediction from the reloaded model. The test selected
+`faiss-cpu==1.14.3` in place of the wheel's Linux GPU Faiss dependency and retained
+conflicts among preinstalled image packages. Other runtime and GPU profiles
+require separate validation.
 
 Matching concurrent snapshot and fit-ingestion requests share work. Valid publications are
 reused on retries. Snapshot identity includes timestamp precision and source
