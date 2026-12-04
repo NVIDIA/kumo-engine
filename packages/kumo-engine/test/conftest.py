@@ -5,6 +5,7 @@
 import hashlib
 import json
 from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -119,6 +120,38 @@ def graph(tmp_path):
                 connector['events.parquet'], primary_key='EID',
                 time_column='TS').with_column('USER_ID', stype=Stype.ID),
         }, edges=[Edge(src_table='events', fkey='USER_ID', dst_table='users')])
+
+
+@pytest.fixture
+def unpublished_rows_and_feature_graph(
+    graph: kumo.Graph, tmp_path: Path
+) -> tuple[kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph]:
+    """Generate local rows and a separate graph with an additional user feature."""
+    from kumo.engine._scratch import scoped_scratch_dir
+
+    with scoped_scratch_dir(tmp_path / "original"):
+        original = graph.snapshot()
+        rows = kumo.PredictiveQuery(
+            graph=graph,
+            query="PREDICT COUNT(events.*, 0, 7, days) > 0 FOR EACH users.ID",
+        ).generate_training_table(original)
+    source = tmp_path / "data"
+    users = pq.read_table(source / "users.parquet")
+    pq.write_table(
+        users.append_column("FEATURE", users.column("ID")),
+        source / "featured_users.parquet",
+    )
+    selected_graph = kumo.Graph(
+        tables={
+            **graph._named_tables,
+            "users": kumo.Table.from_source_table(
+                kumo.FileConnector(root_dir=str(source))["featured_users.parquet"],
+                primary_key="ID",
+            ),
+        },
+        edges=graph.edges,
+    )
+    return original, rows, selected_graph
 
 
 @pytest.fixture

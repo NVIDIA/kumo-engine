@@ -209,7 +209,7 @@ class _Producer:
                 return None
             loaded = self.rows.get(handle)
             if loaded is None:
-                loaded = repo.load(handle)
+                loaded = repo.load(handle, snapshot=local_snapshot)
             assert isinstance(loaded, TrainingTable)
             return loaded
 
@@ -277,7 +277,9 @@ class _Producer:
         local_snapshot = _ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
-            table = ArtifactRepository(self.settings).load(rows)
+            table = ArtifactRepository(self.settings).load(
+                rows, snapshot=local_snapshot
+            )
         artifact = self.ingest_table(table, local_snapshot, tt_id)
         return self._finish(artifact, targets)
 

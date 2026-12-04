@@ -144,7 +144,7 @@ class ArtifactRepository:
         self.connector = settings.root.connector
         self.root = settings.root.path.rstrip("/")
         self.observer = observer
-        self._rows: dict[tuple[Path, ArtifactHandle], TrainingTable] = {}
+        self._rows: dict[tuple[Path, ArtifactHandle, Path | None], TrainingTable] = {}
         self._download_slots = threading.BoundedSemaphore(_DOWNLOAD_WORKERS)
         self._row_lock = threading.Lock()
 
@@ -491,13 +491,19 @@ class ArtifactRepository:
         return handle
 
     def load(
-        self, handle: ArtifactHandle, local: Path | None = None
+        self,
+        handle: ArtifactHandle,
+        local: Path | None = None,
+        *,
+        snapshot: GraphSnapshot | None = None,
     ) -> GraphSnapshot | TrainingTable:
         """Restore a snapshot, generated rows, or a graph-bound native extension.
 
         Args:
             handle: Credential-free pinned generation reference.
             local: Original snapshot/native directory, avoiding its download.
+            snapshot: Selected snapshot for reconstructing generated rows. Defaults
+                to the snapshot recorded in the row provenance.
 
         Returns:
             A node-local snapshot, generated-row table, or ingested sampling table.
@@ -544,15 +550,15 @@ class ArtifactRepository:
                 else provenance.record_sources,
             )
         if handle.kind == "training_table":
-            return self._load_rows(handle, manifest)
+            return self._load_rows(handle, manifest, snapshot)
         metadata = manifest["metadata"]
-        snapshot = self.load(ArtifactHandle(**metadata["snapshot"]))
-        assert isinstance(snapshot, GraphSnapshot)
-        if _build_id(snapshot.index_path) != metadata["index_build_id"]:
+        native_snapshot = self.load(ArtifactHandle(**metadata["snapshot"]))
+        assert isinstance(native_snapshot, GraphSnapshot)
+        if _build_id(native_snapshot.index_path) != metadata["index_build_id"]:
             raise ValueError(
                 "Ingested training table belongs to a different snapshot build."
             )
-        directory = self._install_extension(handle, snapshot, local, manifest)
+        directory = self._install_extension(handle, native_snapshot, local, manifest)
         table = TrainingTable(
             query=metadata["query"],
             staging_dir=directory,
@@ -574,7 +580,10 @@ class ArtifactRepository:
         return table
 
     def _load_rows(
-        self, handle: ArtifactHandle, manifest: dict[str, Any]
+        self,
+        handle: ArtifactHandle,
+        manifest: dict[str, Any],
+        snapshot: GraphSnapshot | None = None,
     ) -> TrainingTable:
         """Restore split-labeled exports locally without query generation or ingestion."""
         from kumo_core.io.json import from_json_dict
@@ -592,7 +601,11 @@ class ArtifactRepository:
         from kumo.engine.pquery.training_table import TrainingTable, _listed
 
         with self._row_lock:
-            cache_key = (get_scratch_dir().resolve(), handle)
+            cache_key = (
+                get_scratch_dir().resolve(),
+                handle,
+                None if snapshot is None else snapshot.index_path.resolve(),
+            )
             cached = self._rows.get(cache_key)
             if cached is not None and cached.staging_dir.is_dir():
                 return cached
@@ -605,11 +618,15 @@ class ArtifactRepository:
                 raise ValueError(
                     "Training-table export lacks reconstruction provenance."
                 )
-            parent = self.lookup("snapshot", provenance.parents.snapshot.id)
-            if parent is None:
-                raise ValueError("Training-table export's snapshot is not published.")
-            snapshot = self.load(parent)
-            assert isinstance(snapshot, GraphSnapshot)
+            if snapshot is None:
+                parent = self.lookup("snapshot", provenance.parents.snapshot.id)
+                if parent is None:
+                    raise ValueError(
+                        "Training-table export's snapshot is not published."
+                    )
+                loaded = self.load(parent)
+                assert isinstance(loaded, GraphSnapshot)
+                snapshot = loaded
             filesystem, root = _location(self.connector, handle.path)
             parts = [
                 file

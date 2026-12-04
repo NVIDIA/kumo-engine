@@ -138,3 +138,32 @@ def test_row_export_handle_rejects_replaced_or_incomplete_rows(
             (root / "_SUCCESS").rename(root / "incomplete-success")
         with pytest.raises(ValueError, match="pinned training-table|incomplete"):
             ArtifactRepository(settings).load(handle)
+
+
+def test_rows_restore_against_selected_snapshot_without_published_original(
+    unpublished_rows_and_feature_graph: tuple[
+        kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
+    ],
+    tmp_path: Path,
+) -> None:
+    """Selected-snapshot loading preserves row provenance and separate cache entries."""
+    original, rows, graph = unpublished_rows_and_feature_graph
+    settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
+    with scoped_scratch_dir(tmp_path / "selected"):
+        selected = graph.snapshot(mlops=settings)
+        repo = ArtifactRepository(settings)
+        handle = repo.publish_tt_rows(rows)
+        assert selected.id != original.id
+        assert repo.lookup("snapshot", original.id) is None
+
+        restored = repo.load(handle, snapshot=selected)
+
+        assert isinstance(restored, kumo.TrainingTable)
+        assert restored.id == rows.id
+        assert restored.generation_plan == rows.generation_plan
+        assert restored.required_stages == rows.required_stages
+        assert restored.manifest == rows.manifest
+        assert restored._ingested_path is None
+        assert repo.load(handle, snapshot=selected) is restored
+        with pytest.raises(ValueError, match="snapshot is not published"):
+            repo.load(handle)

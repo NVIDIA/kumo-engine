@@ -159,13 +159,18 @@ def test_no_driver_fallback_on_single_node(
     reason="opt-in local multi-node Ray smoke test",
 )
 def test_multinode_native_preparation(
-    graph: kumo.Graph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    unpublished_rows_and_feature_graph: tuple[
+        kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
+    ],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Run native preparation, streaming replicas, reuse, and a newly joined node."""
     import ray
     from ray.cluster_utils import Cluster
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+    original_snapshot, local_rows, graph = unpublished_rows_and_feature_graph
     topology = Cluster()
     topology.add_node(num_cpus=0, include_dashboard=False)
     busy_node = topology.add_node(num_cpus=1)
@@ -283,8 +288,12 @@ def test_multinode_native_preparation(
         plan.optimization.max_epochs = 1
         plan.optimization.max_steps_per_epoch = 2
         trainer = kumo.Trainer(model_plan=plan, accelerator="cpu")
+        repo = cluster_module.ArtifactRepository(settings)
+        assert snapshot.id != original_snapshot.id
+        assert repo.lookup("snapshot", original_snapshot.id) is None
         with kumo.mlops(kumo.MLOps(str(tmp_path / "models"), store=())):
-            trainer.fit(table, snapshot=snapshot)
+            trainer.fit(local_rows, snapshot=snapshot)
+        assert repo.lookup("snapshot", original_snapshot.id) is None
         assert trainer.result is not None
         assert trainer.result.bundle_dir.is_dir()
         assert trainer.result.metrics
@@ -469,6 +478,7 @@ def test_producer_scheduling_supports_ray_node_label_versions(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, node_label: str
 ) -> None:
     """Both supported Ray node-ID spellings constrain placement to CPU workers."""
+    pytest.importorskip("ray")
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
     runtime.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
