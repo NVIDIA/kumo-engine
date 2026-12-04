@@ -68,8 +68,8 @@ def test_mlops_context_is_rejected_only_for_cluster_preparation(
             method(*arguments)
 
 
-def test_matching_concurrent_calls_share_one_generation() -> None:
-    """All waiting callers receive the same object from one producer request."""
+def test_matching_keyed_requests_share_one_operation() -> None:
+    """Keyed snapshot and ingestion requests share a single producer operation."""
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
     runtime._lock = threading.Lock()
@@ -105,6 +105,42 @@ def test_matching_concurrent_calls_share_one_generation() -> None:
         assert first.result() is result and second.result() is result
     assert calls == [1]
     assert runtime._inflight == {}
+
+
+def test_matching_concurrent_table_calls_generate_independently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching public generation requests each reach the producer independently."""
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
+    runtime._lock = threading.Lock()
+    runtime._inflight = {}
+    runtime._recover = Mock()
+    runtime.producer = Mock()
+    runtime.handle = Mock()
+    runtime.handle.load.side_effect = lambda value: value
+    both_calls = threading.Barrier(2)
+
+    def generate(*args: object) -> object:
+        both_calls.wait(timeout=5)
+        return object()
+
+    runtime.producer.table.remote.side_effect = generate
+    ray = Mock()
+    ray.get.side_effect = lambda value: value
+    ray.exceptions.RayActorError = RuntimeError
+    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
+    snapshot = Mock(_artifact_handle=handle)
+    query = Mock(query="PREDICT COUNT(events.*) FOR EACH users.ID")
+
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(runtime.table, query, snapshot, None) for _ in range(2)]
+        results = [call.result(timeout=10) for call in calls]
+
+    assert results[0] is not results[1]
+    assert runtime.producer.table.remote.call_count == 2
+    assert not runtime._inflight
 
 
 def test_notification_queue_applies_backpressure(
@@ -395,8 +431,8 @@ def test_stale_failure_does_not_break_replacement(
     assert not runtime._broken
 
 
-def test_table_graph_validation_precedes_request_sharing(tmp_path: Path) -> None:
-    """An invalid caller cannot receive a valid caller's coalesced result."""
+def test_table_graph_validation_precedes_remote_dispatch(tmp_path: Path) -> None:
+    """Invalid graph/snapshot pairs fail before dispatch to the producer."""
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
     runtime._recover = Mock()

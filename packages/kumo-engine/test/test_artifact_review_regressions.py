@@ -180,16 +180,16 @@ def test_commit_notification_failure_does_not_abort_committed_artifact(
     assert "abort" not in events
 
 
-def test_row_cache_hit_leaves_no_planning_directory(
+def test_producer_generates_rows_even_with_an_existing_export(
     graph: kumo.Graph,
     exported: tuple[kumo.MLOps, kumo.GraphSnapshot],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Producer reuse keeps its existing rows and removes only unused planning paths."""
+    """Published rows and producer memory cannot suppress a new generation call."""
     from dataclasses import replace
 
     from kumo.engine import _compute_cluster as clusters
-    from kumo.engine._scratch import get_scratch_dir
+    from kumo.engine.pquery import predictive_query as queries
 
     settings, snapshot = exported
     query = kumo.PredictiveQuery(
@@ -206,16 +206,21 @@ def test_row_cache_hit_leaves_no_planning_directory(
     ray = Mock()
     ray.get.side_effect = lambda value: value
     monkeypatch.setattr(clusters, "_ray", lambda: ray)
+    generate = Mock(wraps=queries.generate_train_table)
+    monkeypatch.setattr(queries, "generate_train_table", generate)
     monkeypatch.setattr(
-        "kumo.engine.pquery.predictive_query.generate_train_table",
-        Mock(side_effect=AssertionError("cache regenerated rows")),
+        ArtifactRepository,
+        "_load_rows",
+        Mock(side_effect=AssertionError("generation restored existing rows")),
     )
-    monkeypatch.setattr(
-        "kumo_core.training.table.generate_custom_train_table",
-        Mock(side_effect=AssertionError("producer reimported cached rows")),
+
+    first = producer.table(query, snapshot.artifact_handle, None)
+    first_directory = producer.rows[first].staging_dir
+    second = producer.table(query, snapshot.artifact_handle, None)
+    second_directory = producer.rows[second].staging_dir
+
+    assert generate.call_count == 2
+    assert len({table.staging_dir, first_directory, second_directory}) == 3
+    assert all(
+        path.is_dir() for path in (table.staging_dir, first_directory, second_directory)
     )
-    root = get_scratch_dir() / "train_tables"
-    before = set(root.iterdir())
-    assert producer.table(query, snapshot.artifact_handle, None) == handle
-    assert set(root.iterdir()) == before
-    assert table.staging_dir.is_dir()

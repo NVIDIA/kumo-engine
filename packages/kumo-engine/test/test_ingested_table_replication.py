@@ -80,10 +80,10 @@ def test_restore_ingested_table_without_generation_or_ingest(
         assert ingest.call_count == 1
         monkeypatch.setattr(
             "kumo.engine.pquery.predictive_query.generate_train_table",
-            Mock(side_effect=AssertionError("cache hit regenerated rows")),
+            Mock(side_effect=AssertionError("generation executed")),
         )
-        # Ordinary local generation never opts into the producer's row cache.
-        with pytest.raises(AssertionError, match="cache hit regenerated rows"):
+        # Existing exports do not suppress local or producer-side generation.
+        with pytest.raises(AssertionError, match="generation executed"):
             query.generate_training_table(snapshot, mlops=settings)
         producer.rows = {}
         replica = Mock()
@@ -93,7 +93,8 @@ def test_restore_ingested_table_without_generation_or_ingest(
         ray.get.side_effect = lambda value: value
         with monkeypatch.context() as patch:
             patch.setattr(cluster_module, "_ray", lambda: ray)
-            assert producer.table(query, snapshot.artifact_handle, None) == rows_handle
+            with pytest.raises(AssertionError, match="generation executed"):
+                producer.table(query, snapshot.artifact_handle, None)
         cached = repo.load(handle)
         from kumo.engine._compute_cluster import _Replica
 

@@ -151,7 +151,8 @@ Training tables are stored as labeled Parquet rows with a `SPLIT` column and
 provenance under `training_tables/<id>/`, just like explicit row exports.
 
 [Ray preparation](../README.md#prepare-artifacts-on-ray) preserves those public
-export formats. Generation returns rows; ingestion remains part of `Trainer.fit()`.
+export formats. Every generation call produces rows anew; existing training-table
+objects remain reusable across fits. Ingestion remains part of `Trainer.fit()`.
 Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
 the producer and waits for validated native extensions on all targeted nodes.
 

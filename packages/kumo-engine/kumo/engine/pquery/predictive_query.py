@@ -46,7 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from kumo_core.model_plan import ModelPlan as CoreModelPlan
 from kumo_core.model_plan import ModelPlanValueError
@@ -242,7 +242,7 @@ class PredictiveQuery:
         The returned table contains generated rows and split metadata.
         `Trainer.fit` ingests those rows against its selected snapshot and
         builds per-fit task metadata. With ComputeCluster configured, that
-        ingestion runs on the remote producer.
+        ingestion runs on the remote producer. Every call generates rows anew.
 
         Args:
             snapshot: a snapshot of this query's graph to compile against.
@@ -262,10 +262,8 @@ class PredictiveQuery:
     def _generate_training_table(
         self, snapshot: GraphSnapshot,
         plan: Optional[TrainingTableGenerationPlan], mlops: Optional[Any],
-        reuse: Optional[Callable[[TrainingTable, Optional[int]],
-                                 Optional[TrainingTable]]] = None,
     ) -> TrainingTable:
-        """Generate rows, optionally reusing a producer-owned cache after planning."""
+        """Generate fresh rows, preserving the existing MLOps export behavior."""
         self._require_matching_snapshot(snapshot)
         for name in ('train_table_path_override', 'task_path_override'):
             if plan is not None and getattr(plan, name) is not None:
@@ -302,7 +300,7 @@ class PredictiveQuery:
         started = start()
         run_dir = train_table_scratch_dir(new_run_id())
         run_dir.mkdir(parents=True, exist_ok=True)
-        workflow, task_plan = self._prepare_generation(snapshot, options, run_dir)
+        workflow, task_plan, generated = self._generate(snapshot, options, run_dir)
 
         generation_plan = options
         if workflow.query.query_type == 'temporal':
@@ -324,24 +322,6 @@ class PredictiveQuery:
                                 in (task_plan.train_table.compiler_options
                                     or {})),
             )
-
-        if reuse is not None:
-            from kumo.engine.pquery.training_table import _RANDOM_SPLITS
-
-            seed = ((task_plan.train_table.split_config or {}).get('rnd_seed') or 0
-                    if task_plan.train_table.split_family in _RANDOM_SPLITS else None)
-            descriptor = TrainingTable(self.query, run_dir, run_dir, run_dir,
-                                       task_plan.task_dataset.required_stages,
-                                       generation_plan)
-            cached = reuse(descriptor, seed)
-            if cached is not None:
-                import shutil
-
-                if (run_dir != cached.staging_dir
-                        and run_dir not in cached.staging_dir.parents):
-                    shutil.rmtree(run_dir)
-                return cached
-        generated = generate_train_table(task_plan.train_table)
 
         table = TrainingTable(
             query=self.query,

@@ -23,7 +23,7 @@ from kumo.engine._mlops import MLOps, resolve
 from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
 from kumo.engine.graph import GraphSnapshot
-from kumo.engine.pquery.training_table import TrainingTable, _table_id
+from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
 
@@ -201,21 +201,7 @@ class _Producer:
         replica = self.replica_for(_ray().get_runtime_context().get_node_id())
         local_snapshot = _ray().get(replica.load.remote(snapshot))
 
-        def reuse(table: TrainingTable, seed: int | None) -> TrainingTable | None:
-            key = _table_id(table, local_snapshot, seed, None, custom=False)
-            repo = ArtifactRepository(self.settings)
-            handle = repo.lookup("training_table", key)
-            if handle is None:
-                return None
-            loaded = self.rows.get(handle)
-            if loaded is None:
-                loaded = repo.load(handle, snapshot=local_snapshot)
-            assert isinstance(loaded, TrainingTable)
-            return loaded
-
-        artifact = query._generate_training_table(
-            local_snapshot, plan, self.settings, reuse
-        )
+        artifact = query._generate_training_table(local_snapshot, plan, self.settings)
         handle = ArtifactRepository(self.settings).publish_tt_rows(artifact)
         self.rows[handle] = replace(artifact, _artifact_handle=handle)
         return handle
@@ -334,7 +320,7 @@ class ComputeCluster:
             )
         self.config = config
         self._lock = threading.Lock()
-        self._inflight: dict[tuple, Future] = {}
+        self._inflight: dict[object, Future] = {}
         self._workers = workers
         self._broken = False
         self._closed = False
@@ -414,19 +400,21 @@ class ComputeCluster:
                 self._start_producer()
 
     def _coalesce(
-        self, key: tuple, operation: Callable[[Any, ComputeClusterHandle], Any]
+        self, key: tuple | None, operation: Callable[[Any, ComputeClusterHandle], Any]
     ) -> Any:
+        """Share keyed requests; dispatch independently when no key is supplied."""
+        request_key = object() if key is None else key
         with self._lock:
             if self._closed:
                 raise RuntimeError(
                     "ComputeCluster is shut down; configure a new cluster."
                 )
-            future = self._inflight.get(key)
+            future = self._inflight.get(request_key)
             owner = future is None
             if owner:
                 producer, handle = self.producer, self.handle
                 future = Future()
-                self._inflight[key] = future
+                self._inflight[request_key] = future
         assert future is not None
         if not owner:
             return future.result()
@@ -443,7 +431,7 @@ class ComputeCluster:
             raise
         finally:
             with self._lock:
-                del self._inflight[key]
+                del self._inflight[request_key]
 
     def snapshot(
         self,
@@ -471,7 +459,7 @@ class ComputeCluster:
         if not isinstance(handle, ArtifactHandle):
             raise TypeError("Cluster preparation needs a cluster-published snapshot.")
         return self._coalesce(
-            ("table", query.query, handle, repr(plan)),
+            None,
             lambda producer, runtime: runtime.load(
                 _ray().get(producer.table.remote(query, handle, plan))
             ),
