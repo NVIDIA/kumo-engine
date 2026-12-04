@@ -38,6 +38,7 @@ jobs:
         with:
           fail_on_initial_diff_error: true
           output_renamed_files_as_deleted_and_added: true
+          quotepath: false
           # skills/ is the published copy and must match agent-skills/ (publish_nvskills.py).
           # The skills cite these packages; renaming a cited module or SDK name must fail here.
           files: |
@@ -51,7 +52,7 @@ jobs:
             .github/workflows/agent-skills.yml
 
       - name: Set up Python and uv
-        if: github.event_name != 'pull_request' || steps.changes.outputs.any_modified == 'true'
+        if: github.event_name != 'pull_request' || steps.changes.outputs.all_changed_and_modified_files_count != '0'
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           python-version: "3.14"
@@ -60,7 +61,7 @@ jobs:
       # Builds every host package and fails on any reference it does not ship, and checks that
       # every Kumo module and SDK name the skills cite still exists.
       - name: Test skill packaging and scripts
-        if: github.event_name != 'pull_request' || steps.changes.outputs.any_modified == 'true'
+        if: github.event_name != 'pull_request' || steps.changes.outputs.all_changed_and_modified_files_count != '0'
         run: |
           uvx --python 3.14 --from pytest==9.0.3 --with filelock==3.29.5 \
             python -m pytest -c /dev/null --confcutdir=agent-skills/tests \
