@@ -131,7 +131,8 @@ exclude_also = [
 ]
 
 [tool.ty.analysis]
-allowed-unresolved-imports = ["setuptools.**", "tabulate.**"]
+# Triton is lazily imported for an opportunistic optimization, never required.
+allowed-unresolved-imports = ["setuptools.**", "tabulate.**", "triton.**"]
 
 [[tool.ty.overrides]]
 include = ["tests/**"]

@@ -12,7 +12,13 @@ import torch
 import torch_geometric.typing
 from kumo_core.modeling.gnn import fused_aggregation
 from kumo_core.modeling.gnn.hetero import ForeignKeyToPrimaryKeyConv
-from torch_geometric.nn import MultiAggregation
+from torch_geometric.nn import (
+    Aggregation,
+    MeanAggregation,
+    MultiAggregation,
+    StdAggregation,
+    VarAggregation,
+)
 
 _REDUCTIONS = ["sum", "mean", "min", "max", "std"]
 _CUDA_REQUIRED = pytest.mark.skipif(
@@ -92,7 +98,12 @@ def test_compiled_convolution_keeps_pyg_path(monkeypatch: pytest.MonkeyPatch) ->
     "case",
     [
         "dtype",
-        "order",
+        "unsupported",
+        "repeated",
+        "single_unsupported",
+        "single_semi_grad",
+        "semi_grad_first",
+        "single_custom",
         "mode",
         "semi_grad",
         "hook",
@@ -108,13 +119,29 @@ def test_unsupported_configuration_falls_back(
 ) -> None:
     """Leave unsupported precision, aggregation and execution semantics to PyG."""
     monkeypatch.setattr(torch_geometric.typing, "WITH_TORCH_SCATTER", False)
-    aggregation = MultiAggregation(_REDUCTIONS)
+    aggregation: Aggregation = MultiAggregation(_REDUCTIONS)
     features = torch.randn(4, 3, device="cuda", requires_grad=True)
     edges = torch.tensor([[0, 1, 2], [0, 0, 1]], device="cuda")
     if case == "dtype":
         features = features.double()
-    elif case == "order":
-        aggregation = MultiAggregation(list(reversed(_REDUCTIONS)))
+    elif case == "unsupported":
+        aggregation = MultiAggregation(["sum", "var"])
+    elif case == "repeated":
+        aggregation = MultiAggregation(["std", "min", "sum", "std"])
+    elif case == "single_unsupported":
+        aggregation = VarAggregation()
+    elif case == "single_semi_grad":
+        aggregation = StdAggregation(semi_grad=True)
+    elif case == "semi_grad_first":
+        aggregation = MultiAggregation(
+            ["std", "sum"], aggrs_kwargs=[{"semi_grad": True}, {}]
+        )
+    elif case == "single_custom":
+
+        class CustomMeanAggregation(MeanAggregation):
+            """Preserve overridden implementations of otherwise supported reductions."""
+
+        aggregation = CustomMeanAggregation()
     elif case == "mode":
         aggregation = MultiAggregation(_REDUCTIONS, mode="sum")
     elif case == "semi_grad":
@@ -151,7 +178,7 @@ def test_global_module_hook_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     """Global module instrumentation must still observe aggregation calls."""
     load = Mock(side_effect=AssertionError("Global hooks must retain PyG"))
     monkeypatch.setattr(fused_aggregation, "_load_kernel", load)
-    aggregation = MultiAggregation(_REDUCTIONS)
+    aggregation: Aggregation = MultiAggregation(_REDUCTIONS)
     features = torch.randn(4, 3, device="cuda")
     edges = torch.tensor([[0, 1, 2], [0, 0, 1]], device="cuda")
 
@@ -165,20 +192,42 @@ def test_global_module_hook_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @_CUDA_REQUIRED
+@pytest.mark.parametrize(
+    "reductions",
+    [
+        _REDUCTIONS,
+        ["sum", "mean", "max"],
+        ["std", "min", "sum"],
+        list(reversed(_REDUCTIONS)),
+        ["min", "max"],
+        ["std"],
+        *_REDUCTIONS,
+    ],
+)
 def test_convolution_values_and_parameter_gradients(
     monkeypatch: pytest.MonkeyPatch,
+    reductions: str | list[str],
 ) -> None:
-    """Preserve layer outputs and gradients through the real automatic fast path."""
+    """Preserve automatic dispatch, outputs and gradients for each selection.
+
+    Args:
+        monkeypatch: Fixture isolating dispatch and optional scatter behavior.
+        reductions: Single or concatenated aggregation configuration.
+    """
     pytest.importorskip("triton")
     monkeypatch.setattr(torch_geometric.typing, "WITH_TORCH_SCATTER", False)
     torch.manual_seed(3)
-    layer = ForeignKeyToPrimaryKeyConv(7, 5, _REDUCTIONS).cuda()
+    layer = ForeignKeyToPrimaryKeyConv(7, 5, reductions).cuda()
     source = torch.randn(9, 7, device="cuda", requires_grad=True)
     target = torch.empty(6, 0, device="cuda")
     edges = torch.tensor([[0, 1, 1, 2, 3, 4], [0, 0, 0, 1, 1, 3]], device="cuda")
     expected = layer.lin(layer.aggr(source[edges[0]], edges[1], dim_size=6))
     expected.sum().backward()
-    gradients = [parameter.grad.clone() for parameter in layer.parameters()]
+    gradients = []
+    for parameter in layer.parameters():
+        assert parameter.grad is not None
+        gradients.append(parameter.grad.clone())
+    assert source.grad is not None
     expected_source = source.grad.clone()
     layer.zero_grad(set_to_none=True)
     source.grad = None
@@ -193,6 +242,8 @@ def test_convolution_values_and_parameter_gradients(
     for parameter, gradient in zip(layer.parameters(), gradients, strict=True):
         torch.testing.assert_close(parameter.grad, gradient, atol=2e-5, rtol=2e-4)
     kernel.assert_called_once()
+    selected = (reductions,) if isinstance(reductions, str) else tuple(reductions)
+    assert kernel.call_args.args[-1] == selected
 
 
 @pytest.mark.parametrize("bias", [False, True])

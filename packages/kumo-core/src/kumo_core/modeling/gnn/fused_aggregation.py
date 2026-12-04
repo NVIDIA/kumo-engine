@@ -20,17 +20,17 @@ from torch_geometric.nn import (
     SumAggregation,
 )
 
-_REDUCTIONS = (
-    SumAggregation,
-    MeanAggregation,
-    MinAggregation,
-    MaxAggregation,
-    StdAggregation,
-)
+_REDUCTIONS = {
+    SumAggregation: "sum",
+    MeanAggregation: "mean",
+    MinAggregation: "min",
+    MaxAggregation: "max",
+    StdAggregation: "std",
+}
 
 
 @lru_cache(maxsize=1)
-def _load_kernel() -> Callable[[Tensor, Tensor, int], Tensor] | None:
+def _load_kernel() -> Callable[[Tensor, Tensor, int, tuple[str, ...]], Tensor] | None:
     try:
         from kumo_core.modeling.gnn._triton_aggregation import aggregate
     except ModuleNotFoundError as error:
@@ -49,7 +49,8 @@ def try_fused_aggregation(
     """Reduce supported CUDA batches, or leave them to the existing PyG path.
 
     Args:
-        aggregation: Existing aggregation, including its mode and std options.
+        aggregation: A sum, mean, min, max or std aggregation, or their unique
+            concatenated combination, including its mode and std options.
         features: Source node features; the fast path requires finite CUDA FP32.
         edges: CUDA int64 COO indices with the same device as features.
         destinations: Number of destination nodes.
@@ -76,10 +77,6 @@ def try_fused_aggregation(
         or torch.compiler.is_compiling()
         or torch.jit.is_tracing()
         or torch.onnx.is_in_onnx_export()
-        or type(aggregation) is not MultiAggregation
-        or aggregation.mode != "cat"
-        or tuple(type(item) for item in aggregation.aggrs) != _REDUCTIONS
-        or aggregation.aggrs[-1].var_aggr.semi_grad
         # torch-scatter uses different extrema tie gradients during training.
         or (torch_geometric.typing.WITH_TORCH_SCATTER and features.requires_grad)
         or module_hooks._global_forward_hooks
@@ -95,5 +92,21 @@ def try_fused_aggregation(
         )
     ):
         return None
+    if type(aggregation) is MultiAggregation:
+        if aggregation.mode != "cat":
+            return None
+        aggregators = tuple(aggregation.aggrs)
+    else:
+        aggregators = (aggregation,)
+    if not aggregators or any(
+        type(item) not in _REDUCTIONS
+        or (type(item) is StdAggregation and item.var_aggr.semi_grad)
+        for item in aggregators
+    ):
+        return None
+    reductions = tuple(_REDUCTIONS[type(item)] for item in aggregators)
+    # PyG's fused aggregator indexes repeated operators by their last occurrence.
+    if len(set(reductions)) != len(reductions):
+        return None
     kernel = _load_kernel()
-    return None if kernel is None else kernel(features, edges, destinations)
+    return None if kernel is None else kernel(features, edges, destinations, reductions)
