@@ -76,6 +76,7 @@ def test_default_plan_contains_all_six_cases_and_no_cloud_execution(tmp_path, mo
         plan = json.loads((args.output_dir / name / 'plan.json').read_text())
         command = plan[1] if name.startswith('snowflake') else plan[0]
         assert str(runner.workload(name.rsplit('-', 1)[0])) in command
+        assert command[command.index('--package-environment') + 1] == 'isolated'
         assert '--accelerator' in command
         assert command[command.index('--accelerator') + 1] == name.rsplit('-', 1)[1]
     snowflake = json.loads((args.output_dir / 'snowflake-gpu/plan.json').read_text())

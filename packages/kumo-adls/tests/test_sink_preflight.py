@@ -10,8 +10,10 @@ import pytest
 from kumo_adls import native_output
 from kumo_adls.session import CLOUDS
 from kumo_adls.sink import ADLSSinkBackend
+from kumo_core.sources.principals import Principal
 from kumoapi.data_source import ADLSIdentityConfig
 from kumoapi.jobs import WriteMode
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 
 @pytest.mark.parametrize('cloud', list(CLOUDS))
@@ -24,11 +26,16 @@ def test_supported_preflight_constructs_no_clients(monkeypatch, connector,
     monkeypatch.setenv('AZURE_TENANT_ID', 'tenant')
     monkeypatch.setenv('AZURE_CLIENT_ID', 'client')
     monkeypatch.setenv('AZURE_FEDERATED_TOKEN_FILE', '/projected/token')
-    principal = SimpleNamespace(
-        config=ADLSIdentityConfig(tenant_id='tenant', client_id='client',
-                                  cloud=cloud)) if explicit else None
-    backend = ADLSSinkBackend()
-    monkeypatch.setattr(backend, '_principal', lambda _: principal)
+    principal = (
+        Principal(
+            "workload",
+            ADLSIdentityConfig(tenant_id="tenant", client_id="client", cloud=cloud),
+            None,
+        )
+        if explicit
+        else AMBIENT_PRINCIPAL
+    )
+    backend = ADLSSinkBackend(principal)
     forbidden = Mock(
         side_effect=AssertionError('preflight constructed a client'))
     monkeypatch.setattr('kumo_adls.backend.source_access', forbidden)
@@ -51,7 +58,7 @@ def test_default_write_policy_checks_occupancy_but_overwrite_preserves_behavior(
         service, connector):
     from kumo_core.artifact_export import ArtifactDestinationConflict
 
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     target = connector()
     backend.preflight_write_files(target, 'out/')
     service.files['curated/orders/out/part.parquet'] = b'data'
@@ -69,7 +76,7 @@ def test_default_write_policy_checks_occupancy_but_overwrite_preserves_behavior(
 @pytest.mark.parametrize('path', ['out/', 'scores.parquet'])
 def test_preflight_resolves_once_and_only_opens_storage_for_occupancy(
         service, connector, monkeypatch, mode, path):
-    backend = ADLSSinkBackend()
+    backend = ADLSSinkBackend(AMBIENT_PRINCIPAL)
     target = connector()
     resolve = Mock(wraps=backend._resolved)
     filesystem = Mock(wraps=backend._filesystem)

@@ -113,6 +113,7 @@ def commands(args, platform, accelerator, root, source):
             [python, str(base / 'staging.py'), *common, '--pytorch',
              '--source-ref', source, '--output', str(candidate)],
             [python, str(base / 'prepare.py'), '--accelerator', accelerator,
+             '--package-environment', 'isolated',
              '--candidate', str(candidate), '--output-dir', str(payload),
              '--workload', str(workload(platform)),
              '--workload-helper', str(workload('databricks'))],
@@ -127,6 +128,7 @@ def commands(args, platform, accelerator, root, source):
     command = [python, str(HERE / (platform + '_notebook') /
                            ('lifecycle_notebook.py' if platform == 'databricks' else 'run.py')),
                '--execute', '--engine-checks-only', *common,
+               '--package-environment', 'isolated',
                '--candidate', str(candidate), '--workload', str(workload(platform)),
                '--output-dir', str(execution)]
     if platform == 'databricks':

@@ -86,6 +86,8 @@ def aggregate(value, depth=0, *, graph_export=False):
                            for name in ('interactive', 'saved_export')):
         return exported_graph(value)
     result = {'status': status(value.get('status'))}
+    if value.get('package_environment') in ('native', 'isolated'):
+        result['package_environment'] = value['package_environment']
     for key, allowed in DIAGNOSTICS.items():
         diagnostic = value.get(key)
         if isinstance(diagnostic, str) and diagnostic in allowed:

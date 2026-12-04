@@ -27,7 +27,10 @@ def execute(config):
         spec.loader.exec_module(module)
         return module
 
+    package_environment = config['package_environment']
+    native = package_environment == 'native'
     report = dict(
+        package_environment=package_environment,
         status='failed', execution_id=uuid4().hex[:12],
         attempt=config['attempt'], source_commit=config['source_commit'],
         wheel_sha256=config['wheel_sha256'],
@@ -58,9 +61,6 @@ def execute(config):
     try:
         budget = load('sagemaker_budget', 'sagemaker_budget.py')
         with budget.limit(root):
-            assert 'include-system-site-packages = false' in (
-                root / 'venv/pyvenv.cfg').read_text()
-            assert Path(sys.executable).parent == root / 'venv/bin'
             for name, asset in config['assets'].items():
                 path = payload / name
                 assert hashlib.sha256(
@@ -71,13 +71,15 @@ def execute(config):
             (payload / 'runtime-context.json').write_text(json.dumps(context))
             installation = json.loads(
                 (evidence / 'installation.json').read_text())
+            assert Path(installation['interpreter']) == Path(sys.executable)
+            assert sys.flags.isolated, 'Notebook kernel must use isolated Python'
             assert installation['pip_check_returncode'] == 0
             assert installation['wheel_sha256'] == config['wheel_sha256']
             report['installation'] = installation
             helpers = load('lifecycle_helpers', 'wheel_mlops_lifecycle.py')
             wheel = payload / config['candidate']['wheel_file']
             report['environment'] = helpers.check_install(
-                wheel, config['candidate']['expected_version'])
+                wheel, config['candidate']['expected_version'], managed=native)
             sys.path.insert(0, str(payload))
             if config['scenario'] in ('graph', 'all'):
                 fixture = root / 'fixture'
@@ -110,7 +112,8 @@ def execute(config):
                     tracking_arn=config['tracking_arn'],
                     experiment='kumo-test-mlops',
                     model_prefix='kumo-test-mlops', accelerator=config.get('accelerator', 'cpu'),
-                    execution_context='sagemaker', environment='venv',
+                    execution_context='sagemaker',
+                    environment='managed' if native else 'venv',
                     notebook_context=str(payload / 'runtime-context.json'))
                 (lifecycle / 'platform.json').write_text(
                     json.dumps(dict(config=profile, attempt=config['attempt'])))

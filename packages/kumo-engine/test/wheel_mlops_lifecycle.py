@@ -42,6 +42,36 @@ class PrerequisiteError(RuntimeError):
     """A required execution environment is unavailable."""
 
 
+def capture_pip_check(python, flag, log, *, env=None, timeout=120):
+    command = [str(python), flag, '-m', 'pip', '--isolated', 'check']
+    result = subprocess.run(command, env=env, capture_output=True, text=True,
+                            timeout=timeout)
+    log.write_text(result.stdout)
+    if result.stderr:
+        log.with_name(log.stem + '.stderr.log').write_text(result.stderr)
+    if (result.returncode not in (0, 1)
+            or (result.returncode == 1 and not result.stdout.strip())):
+        raise PrerequisiteError('pip check could not inspect the package environment')
+    return result.returncode
+
+
+def pip_conflicts(after, *, baseline=None, platform=None):
+    def conflicts(path):
+        return set(path.read_text().splitlines()) - {'No broken requirements found.', ''}
+
+    current = conflicts(after)
+    if baseline is None:
+        return sorted(current)
+    introduced = current - conflicts(baseline)
+    if platform == 'databricks':
+        # PR #530 retains filelock 4.x and verified that DBR virtualenv works with it.
+        match = re.compile(
+            r'virtualenv [^ ]+ has requirement filelock<4(?:,[^ ]+)?'
+            r', but you have filelock 4\.\d+\.\d+\.')
+        introduced = {line for line in introduced if not match.fullmatch(line)}
+    return sorted(introduced)
+
+
 def read(path):
     return json.loads(path.read_text())
 
@@ -162,7 +192,7 @@ def frame_digest(frame):
 
 
 def check_install(wheel, expected_version, *, managed=False):
-    """Bind execution to a non-editable wheel in an isolated environment."""
+    """Bind execution to the exact non-editable candidate wheel."""
     import diskgraph
     import kumo_core
 
@@ -990,14 +1020,27 @@ def run(args):
         else:
             report['environment'] = check_install(args.wheel,
                                                   args.expected_version)
-        with (root / 'pip-check.log').open('w') as log:
-            subprocess.run(
-                [sys.executable, '-I', '-m', 'pip', '--isolated', 'check'],
-                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+        # Databricks needs the notebook package directory set by its kernel.
+        python_flag = ('-Ps' if profile is not None
+                       and profile.config['environment'] == 'managed'
+                       and profile.config['execution_context'] == 'databricks'
+                       else '-I')
+        baseline = getattr(args, 'pip_check_baseline', None)
+        if baseline is not None and (
+                profile is None or profile.config['environment'] != 'managed'):
+            raise ValueError('A pip baseline requires a native platform profile')
+        log = root / 'pip-check.log'
+        pip_env = dict(os.environ)
+        pip_env.pop('DATABRICKS_TOKEN', None)
+        pip_returncode = capture_pip_check(sys.executable, python_flag, log, env=pip_env)
+        conflicts = pip_conflicts(log, baseline=baseline,
+                                  platform=profile.config['platform'] if profile else None)
+        if conflicts or (baseline is None and pip_returncode):
+            raise PrerequisiteError('Package conflicts: ' + '; '.join(conflicts))
         execution_started = True
         for name in phases:
             command = [
-                sys.executable, '-I',
+                sys.executable, python_flag,
                 str(Path(__file__).resolve()), '--output-dir',
                 str(root), '--wheel',
                 str(args.wheel), '--expected-version', args.expected_version,
@@ -1089,6 +1132,7 @@ def main(argv=None):
     parser.add_argument('--wheel', required=True, type=Path)
     parser.add_argument('--expected-version', required=True)
     parser.add_argument('--attempt', help=argparse.SUPPRESS)
+    parser.add_argument('--pip-check-baseline', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--phase-timeout', type=int, default=600)
     parser.add_argument('--platform-config', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--execute-platform', action='store_true',

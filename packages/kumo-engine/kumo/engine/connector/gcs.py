@@ -65,7 +65,8 @@ class GCSConnector(Connector):
         identity: Optional[GCSIdentity] = None,
         requester_pays_project: Optional[str] = None,
     ) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else GCSIdentity())
         target: GCSConnectorTarget
         if root_dir is None:
             target = GCSAnyURIConnectorTarget()
@@ -95,12 +96,12 @@ class GCSConnector(Connector):
     def source_backend(self):
         GCSSourceBackend = import_provider("kumo_gcs.backend",
                                            "gcs").GCSSourceBackend
-        return GCSSourceBackend(identity=self.identity)
+        return GCSSourceBackend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         GCSSinkBackend = import_provider("kumo_gcs.sink", "gcs").GCSSinkBackend
-        return GCSSinkBackend(identity=self.identity)
+        return GCSSinkBackend(identity=self._principal)
 
     def source_table_for(self, table_name: str) -> GCSSourceTable:
         """Resolve source format and addressing through the provider reader."""

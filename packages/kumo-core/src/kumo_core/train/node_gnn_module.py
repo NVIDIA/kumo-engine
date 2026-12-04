@@ -6,7 +6,18 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow.compute as pc
 import torch
+from kumoapi.model_plan import WeightMode
+from kumoapi.train import TrainingStage
+from torch import Tensor
+from torch_frame import TensorFrame
+from torch_geometric.data import HeteroData
+from torch_geometric.typing import EdgeType, NodeType
+
+from kumo_core.encoders.target.base import TargetEncoder
+from kumo_core.modeling.gnn.transformer import GraphTransformer
 from kumo_core.train.base_module import (
     DEFAULT_LR_SCHEDULER,
     DEFAULT_LR_SCHEDULER_INTERVAL,
@@ -16,14 +27,6 @@ from kumo_core.train.base_node_module import BaseNodeLightningModule
 from kumo_core.train.loss import DistributionLoss, MultiQuantileLoss
 from kumo_core.train.weighting import build_binary_class_weight
 from kumo_core.types import TaskType, TrainModuleOutput
-from kumoapi.model_plan import WeightMode
-from kumoapi.train import TrainingStage
-from kumo_core.encoders.target.base import TargetEncoder
-from kumo_core.modeling.gnn.transformer import GraphTransformer
-from torch import Tensor
-from torch_frame import TensorFrame
-from torch_geometric.data import HeteroData
-from torch_geometric.typing import EdgeType, NodeType
 
 logger = logging.getLogger(__name__)
 
@@ -245,7 +248,8 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
     ) -> TrainModuleOutput:
         out = self.common_step(batch)
         batch_size = batch[self.entity_table_name].batch_size
-        pkey = batch[self.entity_table_name].pkey[:batch_size]
+        pkey = pc.take(batch[self.entity_table_name].pkey,
+                       np.arange(batch_size, dtype=np.int64))
         time = batch[self.train_table_name].get('time')
         assert self.target_encoder is not None
         y = self.target_encoder.encode_tensor(batch[self.train_table_name].y)
@@ -292,7 +296,8 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         else:
             out = self.common_step(batch)
         batch_size = batch[self.entity_table_name].batch_size
-        pkey = batch[self.entity_table_name].pkey[:batch_size]
+        pkey = pc.take(batch[self.entity_table_name].pkey,
+                       np.arange(batch_size, dtype=np.int64))
         time = batch[self.train_table_name].get('time')
 
         result = dict(pkey=pkey, time=time, logits=out)

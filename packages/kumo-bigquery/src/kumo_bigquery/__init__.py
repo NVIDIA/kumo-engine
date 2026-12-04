@@ -7,9 +7,8 @@ Two readers live here and they are not the same thing.
 :class:`BigQuerySourceReader` implements ``kumo_core``'s ``SourceReader`` and
 is what the platform binds through. :class:`BigQuerySourceBackend` implements
 :class:`kumoapi.plugin.SourceBackend` and is what a ``LocalBackend`` registers
-for ``DataSourceType.BIGQUERY``; the identity lifecycle beside it is the rest
-of that plugin; it is in ``backend.py``, not ``source.py``, because that name
-is already the platform reader's. :class:`BigQuerySinkBackend` writes
+for ``DataSourceType.BIGQUERY``. It is in ``backend.py``, not ``source.py``,
+because that name is already the platform reader's. :class:`BigQuerySinkBackend` writes
 prediction output.
 
 Nothing here imports ``kumoai_studio``. That is what lets one distribution serve
@@ -33,7 +32,6 @@ from kumo_bigquery.source import BigQuerySourceReader
 _LAZY_EXPORTS = {
     "BigQuerySinkBackend": "sink",
     "BigQuerySourceBackend": "backend",
-    "close": "session",
     "probe": "session",
 }
 

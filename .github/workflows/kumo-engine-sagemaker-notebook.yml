@@ -6,6 +6,11 @@ name: SageMaker notebook platform checks
 on:  # yamllint disable-line rule:truthy
   workflow_dispatch:
     inputs:
+      package_environment:
+        description: Native runtime compatibility, isolated platform execution, or both
+        type: choice
+        default: isolated
+        options: [native, isolated, both]
       platform_matrix:
         description: Run the shared customer PyTorch platform/device matrix
         type: boolean
@@ -91,6 +96,13 @@ jobs:
       id-token: write
 
   notebook:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        package_environment: >-
+          ${{ fromJSON(inputs.package_environment == 'both' &&
+            '["native","isolated"]' || format('["{0}"]', inputs.package_environment)) }}
     needs: [configuration, wheel]
     if: >-
       !inputs.platform_matrix &&
@@ -162,6 +174,7 @@ jobs:
         env:
           SCENARIO: ${{ inputs.scenario }}
           ENGINE_ONLY: ${{ inputs.engine_checks_only }}
+          PACKAGE_ENVIRONMENT: ${{ matrix.package_environment }}
           WORKLOAD: ${{ inputs.workload }}
         run: |
           python - <<'PY'
@@ -175,6 +188,7 @@ jobs:
           temp = Path(os.environ['RUNNER_TEMP'])
           command = [sys.executable, str(base / 'run.py'), '--execute',
                      '--scenario', os.environ['SCENARIO'],
+                     '--package-environment', os.environ['PACKAGE_ENVIRONMENT'],
                      '--wheel', str(temp / 'sagemaker-wheel' / candidate['wheel_file']),
                      '--fixture', str(temp / 'pr172-inputs-v1.tar.gz'),
                      '--output-dir', str(temp / 'sagemaker-notebook')]
@@ -201,7 +215,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
-          name: sagemaker-notebook-${{ github.run_id }}-${{ github.run_attempt }}
+          name: sagemaker-notebook-${{ github.run_id }}-${{ github.run_attempt }}${{ inputs.package_environment == 'both' && format('-{0}', matrix.package_environment) || '' }}
           path: ${{ runner.temp }}/sagemaker-public/
           if-no-files-found: warn
           retention-days: 7

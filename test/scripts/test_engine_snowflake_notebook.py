@@ -21,6 +21,16 @@ def modules(monkeypatch):
         for name in ('launch', 'prepare', 'verify'))
 
 
+def test_snowflake_rejects_a_reused_package_environment(
+        modules, tmp_path, monkeypatch):
+    support = importlib.import_module('offline_support')
+    monkeypatch.setattr(support.sysconfig, 'get_path', lambda name: str(tmp_path))
+    support.claim_runtime('aaaaaaaaaaaa')
+    with pytest.raises(RuntimeError, match='reused'):
+        support.claim_runtime('bbbbbbbbbbbb')
+    assert (tmp_path / '.kumo-lifecycle-attempt').read_text() == 'aaaaaaaaaaaa\n'
+
+
 def completed():
     return dict(
         status='blocked', engine_checks=dict(
@@ -82,17 +92,23 @@ def test_incomplete_or_erroneous_execution_cannot_pass(modules, change):
         verify.verdict(report)
 
 
+@pytest.mark.parametrize('package_environment', ['native', 'isolated'])
 def test_plan_keeps_large_assets_remote_and_rejects_changed_sources(
-        modules, tmp_path):
+        modules, tmp_path, package_environment):
     launch, prepare, _ = modules
     payload = tmp_path / 'payload'
     manifest = prepare.prepare(
         payload,
-        Path(__file__).parent / 'data/snowflake-candidate.json')
+        Path(__file__).parent / 'data/snowflake-candidate.json',
+        package_environment=package_environment)
     for mode in ('preflight', 'lifecycle'):
         plan = launch.prepare_payload(tmp_path / mode, 'V2.9-CPU-PY3.12',
                                       payload / mode, approved=manifest)
         assert plan['remote_assets'] == manifest['remote_assets']
+        assert plan['package_environment'] == package_environment
+        profile = json.loads((payload / mode / 'snowflake.json').read_text())
+        assert profile['environment'] == ('managed' if package_environment == 'native'
+                                          else 'venv')
         assert not (tmp_path / mode / 'payload/wheelhouse.tar').exists()
         assert len(plan['remote_assets']) == 2
     (payload /
@@ -100,6 +116,26 @@ def test_plan_keeps_large_assets_remote_and_rejects_changed_sources(
     with pytest.raises(ValueError, match='content differs'):
         launch.prepare_payload(tmp_path / 'changed', 'V2.9-CPU-PY3.12',
                                payload / 'lifecycle', approved=manifest)
+
+
+def test_snowflake_plan_rejects_missing_package_environment(modules, tmp_path):
+    launch, prepare, _ = modules
+    payload = tmp_path / 'payload'
+    manifest = prepare.prepare(
+        payload, Path(__file__).parent / 'data/snowflake-candidate.json')
+    del manifest['package_environment']
+    with pytest.raises(ValueError, match='configuration fields'):
+        launch.prepare_payload(tmp_path / 'run', 'V2.9-CPU-PY3.12',
+                               payload / 'preflight', approved=manifest)
+
+
+def test_snowflake_pipeline_rejects_mixed_package_environments(modules, tmp_path):
+    launch, _, _ = modules
+    with pytest.raises(ValueError, match='same package environment'):
+        launch.run_pipeline(tmp_path, {
+            'preflight': {'package_environment': 'isolated'},
+            'lifecycle': {'package_environment': 'native'},
+        }, None, 1)
 
 
 def test_changed_remote_asset_is_rejected_without_download_or_upload(
@@ -288,8 +324,9 @@ def test_customer_lifecycle_requires_its_declared_receipts_and_workload_identity
 
 
 @pytest.mark.parametrize('dirty', [False, True])
+@pytest.mark.parametrize('package_environment', ['native', 'isolated'])
 def test_customer_payload_pins_committed_sources_and_dependency_inventory(
-        modules, monkeypatch, tmp_path, dirty):
+        modules, monkeypatch, tmp_path, dirty, package_environment):
     launch, prepare, _ = modules
     repo = DIRECTORY.parents[3]
     workload = DIRECTORY.parent / 'wheel_mlops_pytorch_snowflake.py'
@@ -322,13 +359,17 @@ def test_customer_payload_pins_committed_sources_and_dependency_inventory(
     if dirty:
         with pytest.raises(ValueError,
                            match='Commit the exact workload source'):
-            prepare.prepare(output, candidate, workload, [helper])
+            prepare.prepare(output, candidate, workload, [helper],
+                            package_environment=package_environment)
         assert not output.exists()
         return
-    approved = prepare.prepare(output, candidate, workload, [helper])
+    approved = prepare.prepare(
+        output, candidate, workload, [helper],
+        package_environment=package_environment)
     for mode in ('preflight', 'negative', 'lifecycle'):
         plan = launch.prepare_payload(tmp_path / mode, 'V2.9-CPU-PY3.12',
                                       output / mode, approved=approved)
+        assert plan['package_environment'] == package_environment
         assert plan['workload']['phases'] == ['train', 'reload']
         assert plan['workload']['wheels'] == [wheel]
         assert (tmp_path / mode / 'payload' / workload.name).is_file()

@@ -11,7 +11,7 @@ from kumo_core.sources.object_store_sessions import (
     ObjectStorePaths,
     ObjectStoreSessions,
 )
-from kumo_core.sources.principals import IdentityRef, Principal
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumo_s3.session import anonymous_filesystem, arrow_connection_options
 from kumoapi.data_source import (
@@ -48,10 +48,8 @@ class S3Sessions(ObjectStoreSessions):
     cannot resolve to two different principals.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an identity ID or the name it was created
-            under. Unset is the common case, and the one the ambient
-            credential chain serves.
+        identity: Principal used for all connections opened by this backend.
+            Use an ambient principal for runtime credential discovery.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its
@@ -72,15 +70,12 @@ class S3Sessions(ObjectStoreSessions):
     def _resolved_session(
             self, connector: Any, bucket: str
     ) -> tuple[S3Session, bool, Optional[S3ConnectionConfig]]:
-        principal = self._principal(connector)
+        principal = self._identity
         with kumo_s3.translated(f'Signing for {bucket}', table=bucket):
-            session = (_session_for(principal)
-                       if principal is not None else kumo_s3.ambient_session())
-        connection = (principal.config.connection if principal is not None
-                      and isinstance(principal.config, S3IdentityConfig) else
-                      None)
-        return session, principal is None or _is_ambient(
-            principal.config), connection
+            session = _session_for(principal)
+        connection = (principal.config.connection
+                      if isinstance(principal.config, S3IdentityConfig) else None)
+        return session, _is_ambient(principal.config), connection
 
     def _source_access(self, connector: Any, bucket: str,
                        region: Optional[str]) -> ObjectStoreAccess:
@@ -158,9 +153,8 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
     setup.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under.
+        identity: Principal used for all connections opened by this backend.
+            Use an ambient principal for runtime credential discovery.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate an S3 table contributes. Defaults to
             ordinary AWS S3; name an S3-compatible service explicitly, or its
@@ -169,12 +163,11 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
             store offers only ``streamed``, so this exists to assert that.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumo_s3 import S3SourceBackend  # doctest: +SKIP
-        >>> kumo.set_backend(kumo.LocalBackend(  # doctest: +SKIP
-        ...     sources={kumo.DataSourceType.S3: S3SourceBackend()}))
-        >>> events = kumo.S3Connector(  # doctest: +SKIP
-        ...     name='events', root_dir='s3://company-data/events/')
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import S3IdentityConfig, S3AmbientAuthentication
+        >>> principal = Principal('ambient', S3IdentityConfig(
+        ...     authentication=S3AmbientAuthentication()), None)
+        >>> backend = S3SourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.S3
@@ -185,7 +178,7 @@ class S3SourceBackend(S3Sessions, ObjectStoreSourceBackend):
 
     def __init__(
         self,
-        identity: Optional[IdentityRef] = None,
+        identity: Principal,
         storage_namespace: Optional[str] = None,
         mode: Optional[ReadMode] = None,
     ) -> None:
@@ -259,7 +252,7 @@ def _optional(value: Optional[SecretStr]) -> Optional[str]:
 
 def _is_ambient(config: Any) -> bool:
     r"""Whether an identity carries no material of its own, and so resolves
-    to exactly what an unset identity does.
+    through the runtime credential chain.
     """
     return isinstance(config, S3IdentityConfig) and isinstance(
         config.authentication, S3AmbientAuthentication)
@@ -271,8 +264,7 @@ def _require_credentials(session: S3Session) -> None:
         raise TypeError(
             f"An S3 session must be a 'pyarrow.fs.S3FileSystem' or a "
             f"'boto3.session.Session'; got {type(session).__name__!r}. "
-            f"Leaving the identity unset is also supported: the reader then "
-            f"signs with the ambient AWS credential chain.")
+            f"Use an ambient principal for the runtime AWS credential chain.")
 
 
 #: STS's answers that mean the material itself is unusable, rather than STS

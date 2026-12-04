@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -21,7 +22,6 @@ from kumo_core.train.artifact_stats import (
 )
 from kumo_core.train.io import StreamingFrameWriter
 from kumo_core.train.output import (
-    ArrowPredOutput,
     PredOutput,
     StreamingPredOutputWriter,
 )
@@ -35,7 +35,7 @@ def test_streaming_prediction_uses_interoperable_timestamp_precision(tmp_path):
     })
 
     with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(PredOutput(frame, None))
+        writer.write(PredOutput(pa.Table.from_pandas(frame, preserve_index=False), None))
 
     paths = [path for path in tmp_path.rglob("*.parquet") if path.is_file()]
     assert len(paths) == 1
@@ -63,7 +63,7 @@ def test_arrow_prediction_matches_pandas_schema_and_values(tmp_path):
     })
     table = pa.Table.from_pandas(expected, preserve_index=False)
     with StreamingPredOutputWriter(str(tmp_path), 0) as writer:
-        writer.write(ArrowPredOutput(table))
+        writer.write(PredOutput(table))
 
     actual = _read_parts(tmp_path).to_pandas()
     expected["TIMESTAMP"] = expected["TIMESTAMP"].astype("datetime64[us]")
@@ -76,7 +76,7 @@ def test_embeddings_only_writer_creates_no_prediction_artifact(tmp_path):
     with StreamingPredOutputWriter(str(tmp_path), 0,
                                    write_predictions=False) as writer:
         writer.write(
-            ArrowPredOutput(
+            PredOutput(
                 pa.table({}),
                 pa.table({
                     "ID": ["user_a"],
@@ -94,7 +94,7 @@ def test_embeddings_only_writer_rejects_prediction_rows(tmp_path):
     with StreamingPredOutputWriter(str(tmp_path), 0,
                                    write_predictions=False) as writer:
         with pytest.raises(ValueError, match="were not requested"):
-            writer.write(ArrowPredOutput(pa.table({"CLASS": ["item_a"]})))
+            writer.write(PredOutput(pa.table({"CLASS": ["item_a"]})))
 
     assert not (tmp_path / "predictions.parquet").exists()
 
@@ -701,7 +701,7 @@ def test_abort_removes_parts_even_after_writer_was_closed(tmp_path):
         max_buffer_size=8,
     )
     writer.write(
-        ArrowPredOutput(pa.table({"value": np.array([1], dtype=np.int64)})))
+        PredOutput(pa.table({"value": np.array([1], dtype=np.int64)})))
     writer.close()
     assert list(tmp_path.rglob("part-00003-*.parquet"))
 
@@ -719,7 +719,7 @@ def test_embedding_close_failure_aborts_prediction_partition(
         max_buffer_size=8,
     )
     writer.write(
-        ArrowPredOutput(
+        PredOutput(
             pa.table({"value": np.array([1], dtype=np.int64)}),
             pa.table({
                 "ID": ["a"],
@@ -770,7 +770,7 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
         output = trainer_module._build_ttng_lp_chunk_output(
             {
                 "pkey":
-                np.array(["lhs-a", "lhs-b"], dtype=object),
+                pa.array(["lhs-a", "lhs-b"]),
                 "target":
                 np.array([[1, 0], [2, -1 if invalid_id is None else invalid_id]
                           ], dtype=np.int64),
@@ -781,9 +781,7 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
                          dtype=np.int64),
             },
             rhs_node_ids=np.arange(3, dtype=np.int64),
-            rhs_pk_arr=np.array([first_key, None, "rhs-2"], dtype=object),
-            rhs_pk_mixed=isinstance(first_key, int),
-            rhs_pk_type=pa.string(),
+            rhs_pk_arr=pa.array([str(first_key), None, "rhs-2"]),
             lhs_fkey_name="USER_ID",
             time_col="EVENT_TIME",
             ignore_time_col=False,
@@ -793,12 +791,11 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
             lhs_table="users",
             rhs_table="items",
             embedding_extra_fields=set(),
-            embedding_ids_as_string=True,
         )
     if invalid_id is not None:
         return
 
-    assert isinstance(output, ArrowPredOutput)
+    assert isinstance(output, PredOutput)
     assert output.table.column_names == [
         "USER_ID", "CLASS", "SCORE", "EVENT_TIME"
     ]
@@ -813,37 +810,17 @@ def test_ttng_lp_callback_builds_arrow_without_pandas_dataframe(
     pd.testing.assert_frame_equal(output.table.to_pandas(), expected)
 
 
-def test_arrow_string_conversion_preserves_null_and_mixed_semantics():
-    from kumo_core.train import diskgraph_nested_trainer as trainer_module
-
-    strings = np.array(["alpha", None, pd.NA, "omega"], dtype=object)
-    assert trainer_module._arrow_string_array(strings).to_pylist() == [
-        "alpha", None, None, "omega"
-    ]
-
-    integers = np.array([1, None, 3], dtype=object)
-    assert trainer_module._arrow_string_array(integers).to_pylist() == [
-        "1", None, "3"
-    ]
-
-    mixed = np.array([1, "two", None, np.nan, b"three"], dtype=object)
-    assert trainer_module._arrow_string_array(mixed).to_pylist() == [
-        "1", "two", None, None, "b'three'"
-    ]
-
-
-def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
+def test_ttng_lp_nullable_integer_class_matches_declared_schema(tmp_path):
     from kumo_core.train import diskgraph_nested_trainer as trainer_module
 
     arrow_output = trainer_module._build_ttng_lp_chunk_output(
         {
-            "pkey": np.array(["lhs-a", "lhs-b", "lhs-c"], dtype=object),
+            "pkey": pa.array(["lhs-a", "lhs-b", "lhs-c"]),
             "target": np.array([[0], [1], [2]], dtype=np.int64),
             "score": np.array([[0.9], [0.8], [0.7]], dtype=np.float32),
         },
         rhs_node_ids=np.arange(3, dtype=np.int64),
-        rhs_pk_arr=np.array([10, None, 30], dtype=object),
-        rhs_pk_type=pa.int64(),
+        rhs_pk_arr=pa.array([10, None, 30], type=pa.int64()),
         lhs_fkey_name="USER_ID",
         time_col="EVENT_TIME",
         ignore_time_col=True,
@@ -853,14 +830,19 @@ def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields=set(),
-        embedding_ids_as_string=False,
     )
     legacy_output = PredOutput(
-        pd.DataFrame({
-            "USER_ID": ["lhs-a", "lhs-b", "lhs-c"],
-            "CLASS": pd.Series([10, None, 30], dtype=object),
-            "SCORE": np.array([0.9, 0.8, 0.7], dtype=np.float32),
-        }))
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                {
+                    "USER_ID": ["lhs-a", "lhs-b", "lhs-c"],
+                    "CLASS": pd.Series([10, None, 30], dtype=pd.Int64Dtype()),
+                    "SCORE": np.array([0.9, 0.8, 0.7], dtype=np.float32),
+                }
+            ),
+            preserve_index=False,
+        )
+    )
 
     legacy_dir = tmp_path / "legacy"
     arrow_dir = tmp_path / "arrow"
@@ -872,7 +854,7 @@ def test_ttng_lp_object_integer_class_matches_legacy_artifact(tmp_path):
     arrow = _read_parts(arrow_dir / "predictions.parquet")
     assert arrow.schema.field("CLASS").type == pa.int64()
     assert arrow.schema.equals(legacy.schema, check_metadata=False)
-    pd.testing.assert_frame_equal(arrow.to_pandas(), legacy.to_pandas())
+    assert arrow.equals(legacy, check_metadata=False)
 
 
 def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
@@ -880,7 +862,7 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
 
     prediction = {
         "pkey":
-        np.array(["lhs-a", "lhs-b"], dtype=object),
+        pa.array(["lhs-a", "lhs-b"]),
         "target":
         np.array([[0], [1]], dtype=np.int64),
         "score":
@@ -894,8 +876,7 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
     output = trainer_module._build_ttng_lp_chunk_output(
         prediction,
         rhs_node_ids=np.arange(2, dtype=np.int64),
-        rhs_pk_arr=np.array(["rhs-0", "rhs-1"]),
-        rhs_pk_type=pa.string(),
+        rhs_pk_arr=pa.array(["rhs-0", "rhs-1"]),
         lhs_fkey_name="USER_ID",
         time_col="EVENT_TIME",
         ignore_time_col=False,
@@ -905,7 +886,6 @@ def test_ttng_lp_arrow_embedding_matches_legacy_schema(tmp_path):
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields={"ANCHOR_TIMESTAMP"},
-        embedding_ids_as_string=True,
     )
     assert output.embedding is not None
     legacy = pd.DataFrame({
@@ -950,15 +930,14 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     job_start = pd.Timestamp("2026-08-14T12:34:56Z")
     arrow_output = trainer_module._build_ttng_lp_chunk_output(
         {
-            "pkey": np.array(["lhs-a", "lhs-b"], dtype=object),
+            "pkey": pa.array(["lhs-a", "lhs-b"]),
             "target": np.array(targets, dtype=np.int64),
             "score": np.array([[0., 0.8], [0.7, 0.]], dtype=np.float32),
             "time": time_values,
             "lhs_embedding": embeddings,
         },
         rhs_node_ids=np.arange(3, dtype=np.int64),
-        rhs_pk_arr=np.asarray(rhs_keys),
-        rhs_pk_type=pa.infer_type(np.asarray(rhs_keys)),
+        rhs_pk_arr=pa.array(np.asarray(rhs_keys)),
         lhs_fkey_name="USER_ID",
         time_col="EVENT_TIME",
         ignore_time_col=False,
@@ -968,7 +947,6 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
         lhs_table="users",
         rhs_table="items",
         embedding_extra_fields={"ANCHOR_TIMESTAMP", "JOB_TIMESTAMP"},
-        embedding_ids_as_string=True,
         class_metadata=(pa.Table.from_pandas(
             pd.DataFrame({'CLASS': pd.Series(
                 dtype=class_dtype)}), preserve_index=False).schema.metadata
@@ -977,7 +955,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     target_tensor = torch.tensor(targets)
     legacy_frame = create_lp_prediction_output(
         outs={
-            "pkey": np.array(["lhs-a", "lhs-b"]),
+            "pkey": pa.array(["lhs-a", "lhs-b"]),
             "target": target_tensor,
             "score": torch.tensor([[0., 0.8], [0.7, 0.]]),
         },
@@ -994,13 +972,18 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
     legacy_frame["EVENT_TIME"] = np.repeat(time_values.astype("datetime64[ns]"),
                                            2)
     legacy_output = PredOutput(
-        legacy_frame,
-        pd.DataFrame({
-            "ID": ["lhs-a", "lhs-b"],
-            "TYPE": ["users", "users"],
-            "EMBEDDING": [row for row in embeddings],
-            "ANCHOR_TIMESTAMP": time_values.astype("datetime64[ns]"),
-        }),
+        pa.Table.from_pandas(legacy_frame, preserve_index=False),
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                {
+                    "ID": ["lhs-a", "lhs-b"],
+                    "TYPE": ["users", "users"],
+                    "EMBEDDING": [row for row in embeddings],
+                    "ANCHOR_TIMESTAMP": time_values.astype("datetime64[ns]"),
+                }
+            ),
+            preserve_index=False,
+        ),
     )
     extra_fields = {
         "PREDICTIONS": ["JOB_TIMESTAMP"],
@@ -1019,7 +1002,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
             following = legacy_frame.copy()
             following["CLASS"] = pd.array([rhs_keys[0]] * 4,
                                           dtype=legacy_frame.CLASS.dtype)
-            writer.write(PredOutput(following))
+            writer.write(PredOutput(pa.Table.from_pandas(following, preserve_index=False)))
     with StreamingPredOutputWriter(
             str(arrow_dir),
             0,
@@ -1029,7 +1012,7 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
         writer.write(arrow_output)
         if all(i < 0 for row in targets for i in row):
             writer.write(
-                ArrowPredOutput(
+                PredOutput(
                     arrow_output.table.set_column(
                         1, "CLASS",
                         pa.array(np.repeat(np.asarray(rhs_keys)[:1], 4)))))
@@ -1050,3 +1033,121 @@ def test_arrow_lp_artifacts_match_legacy_values_schema_and_metadata(
                 ]
                 if class_dtype is not None:
                     assert classes.dtype == class_dtype
+
+
+def test_pred_output_save_preserves_arrow_keys_and_embedding_tables(
+    tmp_path: Path,
+) -> None:
+    """Save typed nullable tables in bounded parts without a pandas round trip."""
+    ids = pa.array(
+        [None if row % 11 == 0 else 2**63 + row for row in range(64)],
+        type=pa.uint64(),
+    )
+    times = pa.array(np.arange(64, dtype=np.int64) * 1000, type=pa.timestamp("ns"))
+    predictions = pa.table({"ID": ids, "TIMESTAMP": times})
+    embeddings = pa.table({"ID": ids, "EMBEDDING": [[1.0, None]] * 64})
+    output = PredOutput(predictions, embeddings, max_size_per_file=128)
+
+    output.save(str(tmp_path), partition_id=7)
+
+    prediction_parts = sorted((tmp_path / "predictions.parquet").glob("*.parquet"))
+    embedding_parts = sorted((tmp_path / "embeddings.parquet").glob("*.parquet"))
+    for paths in (prediction_parts, embedding_parts):
+        assert len(paths) > 1
+        assert all(path.name.startswith("part-00007-") for path in paths)
+        assert all(pq.read_table(path).nbytes <= 128 for path in paths)
+    loaded = pq.read_table(prediction_parts)
+    expected = predictions.set_column(1, "TIMESTAMP", times.cast(pa.timestamp("us")))
+    assert loaded.equals(expected)
+    assert pq.read_table(embedding_parts).equals(embeddings)
+    assert output.table is predictions
+    assert output.embedding is embeddings
+
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_pred_output_save_rejects_nonpositive_size(tmp_path: Path, size: int) -> None:
+    """Reject invalid serialization limits before producing Parquet parts."""
+    output = PredOutput(pa.table({"ID": [1]}), max_size_per_file=size)
+
+    with pytest.raises(ValueError, match="positive"):
+        output.save(str(tmp_path))
+
+    assert not any(path.is_file() for path in tmp_path.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_pred_output_rejected_save_preserves_existing_partition(
+    tmp_path: Path,
+    size: int,
+) -> None:
+    """Reject invalid save limits without removing existing prediction artifacts."""
+    output = PredOutput(
+        pa.table({"ID": [1]}),
+        pa.table({"ID": [1], "EMBEDDING": [[1.0]]}),
+    )
+    output.save(str(tmp_path), partition_id=7)
+    before = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    invalid = PredOutput(output.table, output.embedding, max_size_per_file=size)
+
+    with pytest.raises(ValueError, match="positive"):
+        invalid.save(str(tmp_path), partition_id=7)
+
+    after = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    assert after == before
+    assert len(after) == 2
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        (0, 32, 2),
+        (-1, 32, 2),
+        (32, 0, 2),
+        (32, -1, 2),
+        (32, 32, 0),
+        (32, 32, -1),
+    ],
+)
+@pytest.mark.parametrize("write_predictions", [False, True])
+def test_prediction_writer_validates_before_cleanup(
+    tmp_path: Path,
+    limits: tuple[int, int, int],
+    write_predictions: bool,
+) -> None:
+    """Preserve both artifact streams when writer configuration is rejected."""
+    output = PredOutput(
+        pa.table({"ID": [1]}),
+        pa.table({"ID": [1], "EMBEDDING": [[1.0]]}),
+    )
+    output.save(str(tmp_path), partition_id=7)
+    before = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+
+    with pytest.raises(ValueError, match="positive"):
+        StreamingPredOutputWriter(
+            str(tmp_path),
+            7,
+            write_predictions=write_predictions,
+            max_size_per_file=limits[0],
+            max_buffer_size=limits[1],
+            upload_workers=limits[2],
+        )
+
+    after = {
+        path: path.read_bytes()
+        for path in tmp_path.rglob("*.parquet")
+        if path.is_file()
+    }
+    assert after == before
+    assert len(after) == 2

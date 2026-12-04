@@ -46,9 +46,9 @@ observability_requires = [
     # opentelemetry <1.35 (proto) capped protobuf<5, conflicting with the cp314
     # protobuf>=6.33 floor; the 1.43.0 / 0.64b0 line relaxed that cap. Kept in
     # sync with the opentelemetry requirement here.
-    "opentelemetry-api==1.43.0",
-    "opentelemetry-sdk==1.43.0",
-    "opentelemetry-exporter-otlp==1.43.0",
+    "opentelemetry-api==1.45.2",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-exporter-otlp==1.45.2",
     "pyinstrument==4.6.2",
 ]
 
@@ -217,15 +217,15 @@ rest_requires = [
     "pyOpenSSL==26.4.0",
     "readerwriterlock==1.0.9",
     "greenlet>=3.1",
-    # 0.64b0 pairs with the opentelemetry-api/sdk 1.43.0 core above; kept in
+    # 0.66b2 pairs with the opentelemetry-api/sdk 1.45.2 core above; kept in
     # sync with the opentelemetry/fastapi requirements here.
     # >=0.62b0 is REQUIRED with starlette 1.x / fastapi >=0.137: older
     # instrumentation iterates app.routes and crashes on _IncludedRouter
     # entries (500s every /v0/auth/* request); fixed upstream by
     # opentelemetry-python-contrib#4700 (_flatten_routes).
-    "opentelemetry-instrumentation==0.64b0",
-    "opentelemetry-instrumentation-fastapi==0.64b0",
-    "opentelemetry-distro[otlp]==0.64b0",
+    "opentelemetry-instrumentation==0.66b2",
+    "opentelemetry-instrumentation-fastapi==0.66b2",
+    "opentelemetry-distro[otlp]==0.66b2",
     "fifolock==0.0.20",
     # 6.0.0 reads route.path unguarded while resolving handler names and
     # crashes on starlette 1.x's _IncludedRouter entries; 8.x supports

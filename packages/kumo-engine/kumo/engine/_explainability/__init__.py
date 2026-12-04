@@ -207,6 +207,7 @@ def open_run(run_root: str) -> ExplainabilityView:
     from kumo_core.io import filesystem
 
     from kumo.engine.explain import TrainingExplanations
+    from kumo.engine.trainer._scoring import read_scoring_defaults
     from kumo.engine.trainer._spec import read_bundle_artifact_paths
     from kumo.engine.trainer.trainer import (
         TrainingResult,
@@ -220,10 +221,12 @@ def open_run(run_root: str) -> ExplainabilityView:
         local = _fetch_dir('fetched-run-')
         filesystem.copy(bundle, str(local))
         bundle = str(local)
-    paths, bundle_id = read_bundle_artifact_paths(Path(bundle))
-    holdout, truncated = _listed_holdout(Path(bundle))
+    bundle_dir = Path(bundle)
+    paths, bundle_id = read_bundle_artifact_paths(bundle_dir)
+    holdout, truncated = _listed_holdout(bundle_dir)
     return ExplainabilityView(
         TrainingResult(
             mapping(read_json(posixpath.join(bundle, 'metrics.json'))), paths,
-            Path(bundle), holdout_path=holdout, holdout_truncated=truncated,
-            bundle_id=bundle_id, explanations=explanations))
+            bundle_dir, holdout_path=holdout, holdout_truncated=truncated,
+            bundle_id=bundle_id, explanations=explanations,
+            scoring_defaults=read_scoring_defaults(bundle_dir, paths)))

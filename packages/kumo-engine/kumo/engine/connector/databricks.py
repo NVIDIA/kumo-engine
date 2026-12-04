@@ -90,7 +90,7 @@ class DatabricksConnector(Connector):
         DatabricksSourceBackend = import_provider(
             "kumo_databricks.backend", "databricks").DatabricksSourceBackend
         return DatabricksSourceBackend(
-            identity=self.identity,
+            identity=self._principal,
             staging_volume_path=self.staging_volume_path,
             mode=ReadMode.STAGED if self.require_staged else None,
         )
@@ -99,7 +99,7 @@ class DatabricksConnector(Connector):
     def sink_backend(self) -> ArtifactSink:
         DatabricksSinkBackend = import_provider(
             "kumo_databricks.sink", "databricks").DatabricksSinkBackend
-        return DatabricksSinkBackend(identity=self.identity)
+        return DatabricksSinkBackend(identity=self._principal)
 
     def source_table_for(self, table_name: str) -> DatabricksSourceTable:
         return DatabricksSourceTable(

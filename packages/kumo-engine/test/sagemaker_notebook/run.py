@@ -43,7 +43,6 @@ SOURCES = {
     'sagemaker_budget.py': HERE / 'budget.py',
     'graph_fixture.py': SHARED / 'graph_fixture.py',
     'explanation.py': SHARED / 'explanation.py',
-    'kernel-requirements.txt': HERE / 'kernel-requirements.txt',
 }
 
 
@@ -152,6 +151,10 @@ def verdict(report, spec, job, pipeline):
     if (pipeline.get('PipelineExecutionStatus') != 'Succeeded'
             or pipeline.get('PipelineArn') != expected_pipeline):
         raise ValueError('Notebook pipeline did not succeed for this attempt')
+    package_environment = spec.get('package_environment')
+    if (package_environment not in (None, 'native', 'isolated')
+            or report.get('package_environment') != package_environment):
+        raise ValueError('Notebook package environment differs from the producer')
     if (report['status'] != 'passed'
             or report.get('installation', {}).get('pip_check_returncode') != 0
             or report.get('installation', {}).get('wheel_sha256') != spec['wheel_sha256']
@@ -253,6 +256,9 @@ def execute(args, root):
     assets = {}
     for name, path in SOURCES.items():
         assets[name] = client.asset(name, digest(source(path)), path)
+    if args.package_environment == 'isolated':
+        lock = HERE / 'kernel-requirements.txt'
+        assets[lock.name] = client.asset(lock.name, digest(source(lock)), lock)
     assets[candidate['wheel_file']] = client.asset(candidate['wheel_file'],
                                                    candidate['wheel_sha256'],
                                                    args.wheel)
@@ -268,6 +274,7 @@ def execute(args, root):
     spec = dict(
         cfg, attempt=attempt, candidate=candidate, assets=assets,
         source_commit=commit, test_sources=hashes, scenario=args.scenario,
+        package_environment=args.package_environment,
         wheel_sha256=candidate['wheel_sha256'],
         pipeline_name='kumo-test-notebook-' + attempt,
         notebook_name='kumo-test-' + attempt + '.ipynb',
@@ -533,6 +540,8 @@ def main(argv=None):
     parser.add_argument(
         '--engine-checks-only', action='store_true',
         help='Run execution checks without claiming full UI qualification')
+    parser.add_argument('--package-environment', choices=('native', 'isolated'),
+                        default='isolated')
     parser.add_argument('--scenario', choices=('engine', 'graph', 'all'),
                         default='all')
     parser.add_argument('--ui-run', type=Path, help='Verify retained execution without submitting training')
@@ -575,6 +584,8 @@ def main(argv=None):
         print('Failure sites:', ' > '.join(frames))
         print('Browser checks:',
               json.dumps(browser_diagnostics(root), sort_keys=True))
+    if not args.ui_run:
+        report.setdefault('package_environment', args.package_environment)
     save(root / 'summary.json', report)
     print('Result:', report['status'], 'Summary:', root / 'summary.json')
     return 0 if report['status'] in ('planned', 'passed') else 1

@@ -34,7 +34,8 @@ scoring after a model is published. Never wrap a fit the user wants to inspect i
 A job runs one notebook task, a **job notebook** separate from any interactive one.
 
 - **Score a pinned model** (`batch_inference`). The model is a Unity Catalog registered model,
-  and the job notebook names an explicit integer version (`runtime.md` §5.2). Intake is
+  and the job notebook names an explicit version, a positive integer written as a string
+  (`'2'`) (`runtime.md` §5.2). Intake is
   `kumo-data-science/accept/batch_inference.md`; the load, rebuild and predict code is
   `kumo-model-persistence/references/reuse.md`. The notebook contains no `fit` and no training
   table. Ask for the model if the user has not named it, and for the version only as Node 1a
@@ -196,7 +197,7 @@ a saved job's runs; a one-time run is found from its page or its id as printed a
 | `INTERNAL_ERROR`, or a cluster that failed to start | Platform-side. Report the `state_message` |
 
 Propose the specific fix: say what to change in the job notebook and ask only whether to make
-that change ("Shall I set `MODEL_VERSION = 1` in the job notebook?"). A yes edits that job
+that change ("Shall I set `MODEL_VERSION = '1'` in the job notebook?"). A yes edits that job
 notebook, which this skill generated; it is the one edit of an existing notebook the user can
 approve here. Resubmitting is a separate confirmation, asked after the edit; never "then rerun".
 Tell a repair from a change first. Correcting `MODEL_VERSION` to the version the user already
