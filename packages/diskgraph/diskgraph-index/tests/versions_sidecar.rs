@@ -263,6 +263,21 @@ fn open_rejects_bad_offsets() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn open_maps_entries_for_random_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = write(dir.path(), &two_shards()).unwrap();
+    let shard_dir = dir.path().join("versions/users/shard-00001");
+    let _shard = ShardVersions::open(&shard_dir, &manifest.tables["Users"].shards[1]).unwrap();
+    let path = fs::canonicalize(shard_dir.join("versions.bin")).unwrap();
+    let smaps = fs::read_to_string("/proc/self/smaps").unwrap();
+    let (_, mapping) = smaps.split_once(path.to_str().unwrap()).unwrap();
+    let (_, flags) = mapping.split_once("VmFlags:").unwrap();
+    let flags = flags.lines().next().unwrap();
+    assert!(flags.split_whitespace().any(|flag| flag == "rr"), "{flags}");
+}
+
 #[test]
 fn writer_swaps_in_new_dir() {
     let dir = tempfile::tempdir().unwrap();

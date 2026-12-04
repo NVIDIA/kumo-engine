@@ -4,6 +4,7 @@
 
 use crate::builder::shard_node_count;
 use crate::graph::{sync_directory, sync_directory_chain, sync_file_len};
+use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
@@ -247,6 +248,7 @@ impl ShardVersions {
         let bits = map_file(&dir.join(HAS_VERSIONS_FILENAME))?;
         let offsets = map_file(&dir.join(OFFSETS_FILENAME))?;
         let entries = map_file(&dir.join(ENTRIES_FILENAME))?;
+        advise_random(&entries);
         let mut rank = Vec::with_capacity(bits.len() / 8 + 1);
         let mut set = 0u64;
         for word in bits.chunks(8) {
