@@ -96,6 +96,7 @@ def test_compiled_convolution_keeps_pyg_path(monkeypatch: pytest.MonkeyPatch) ->
         "mode",
         "semi_grad",
         "hook",
+        "backward_pre_hook",
         "scatter",
         "deterministic",
         "compile",
@@ -122,6 +123,8 @@ def test_unsupported_configuration_falls_back(
         )
     elif case == "hook":
         aggregation.aggrs[0].register_forward_hook(lambda *_: None)
+    elif case == "backward_pre_hook":
+        aggregation.register_full_backward_pre_hook(lambda *_: None)
     elif case == "scatter":
         monkeypatch.setattr(torch_geometric.typing, "WITH_TORCH_SCATTER", True)
     elif case == "deterministic":
@@ -140,6 +143,24 @@ def test_unsupported_configuration_falls_back(
     assert (
         fused_aggregation.try_fused_aggregation(aggregation, features, edges, 2) is None
     )
+    load.assert_not_called()
+
+
+@_CUDA_REQUIRED
+def test_global_module_hook_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Global module instrumentation must still observe aggregation calls."""
+    load = Mock(side_effect=AssertionError("Global hooks must retain PyG"))
+    monkeypatch.setattr(fused_aggregation, "_load_kernel", load)
+    aggregation = MultiAggregation(_REDUCTIONS)
+    features = torch.randn(4, 3, device="cuda")
+    edges = torch.tensor([[0, 1, 2], [0, 0, 1]], device="cuda")
+
+    with torch.nn.modules.module.register_module_forward_hook(lambda *_: None):
+        result = fused_aggregation.try_fused_aggregation(
+            aggregation, features, edges, 2
+        )
+
+    assert result is None
     load.assert_not_called()
 
 

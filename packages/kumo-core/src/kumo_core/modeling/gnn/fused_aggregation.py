@@ -9,6 +9,7 @@ from functools import lru_cache
 import torch
 import torch_geometric.typing
 from torch import Tensor
+from torch.nn.modules import module as module_hooks
 from torch_geometric.nn import (
     Aggregation,
     MaxAggregation,
@@ -81,8 +82,15 @@ def try_fused_aggregation(
         or aggregation.aggrs[-1].var_aggr.semi_grad
         # torch-scatter uses different extrema tie gradients during training.
         or (torch_geometric.typing.WITH_TORCH_SCATTER and features.requires_grad)
+        or module_hooks._global_forward_hooks
+        or module_hooks._global_forward_pre_hooks
+        or module_hooks._global_backward_hooks
+        or module_hooks._global_backward_pre_hooks
         or any(
-            module._forward_hooks or module._forward_pre_hooks or module._backward_hooks
+            module._forward_hooks
+            or module._forward_pre_hooks
+            or module._backward_hooks
+            or module._backward_pre_hooks
             for module in aggregation.modules()
         )
     ):
