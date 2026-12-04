@@ -181,7 +181,7 @@ fn record_files(root: &Path, dir: &Path, files: &ManifestAccumulator) -> Result<
             record_files(root, &path, files)?;
         } else {
             let rel_path = path.strip_prefix(root)?.to_string_lossy();
-            files.record(&rel_path, fs::metadata(&path)?.len());
+            files.record(&rel_path.replace('\\', "/"), fs::metadata(&path)?.len());
         }
     }
     Ok(())
