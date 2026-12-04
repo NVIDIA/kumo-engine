@@ -240,8 +240,9 @@ Two further facts: the target destination must be writable by the identity's pri
 3. `kumo.configure(scratch_dir=...)`, then the connector, in the §3 order: `from_spcs_env`,
    `from_connection_toml`, key pair from secrets.
 4. Assert `connector.table_names()` (§3).
-5. Tables → graph → `validate()` → link check (§3.2) → predictive query → `snapshot()` → train → predict
-   (portable core; `snapshot=` is required on `fit` and `predict`).
+5. Tables → graph → `validate()` → link check (§3.2) → unprobed primary-key and event-link
+   diagnostics (`kumoai-reference/references/troubleshooting_signals.md` §0.1) → predictive query →
+   `snapshot()` → train → predict (portable core; `snapshot=` is required on `fit` and `predict`).
 6. Write results to a durable Snowflake destination before the session ends (§3.1, §7).
 
 ---

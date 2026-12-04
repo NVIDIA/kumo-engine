@@ -194,9 +194,10 @@ for every included table and add an `Excluded columns` section to the proposal.
   information. Decide by semantic role, never by matching column names.
 - For a query with a time window, flag every **current-state attribute**: a column on a
   one-row-per-entity table that describes a state the entity can move in and out of (status,
-  plan, tier, stage, active or closed flag, current balance), when the table has no time column
-  recording when that value took effect and no end-time column. A creation or signup date does not
-  count: it dates the row, not the value. Such a column holds only today's value, so every past
+  plan, tier, stage, active or closed flag, current balance), when the source does not retain
+  that attribute's past values with the times they took effect. A creation or signup date does
+  not count: it dates the row, not the value. An end-time column alone does not establish the
+  attribute's history either; `created_at` and `closed_at` do not show when a current status changed. Such a column holds only today's value, so every past
   anchor in training sees today's state — leakage when the state follows the outcome (a status
   set by recent activity, for a churn or activity target). Fixed traits (birth year, signup
   channel) are not flagged. List each under a `Flagged columns` section as
