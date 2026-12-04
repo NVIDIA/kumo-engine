@@ -14,10 +14,8 @@ from __future__ import annotations
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeAlias, TypedDict, cast
+from typing import Any, TypeAlias, TypedDict
 
-import numpy as np
-import pandas as pd
 import pyarrow as pa
 import torch
 from diskgraph.runtime_batch import (
@@ -29,30 +27,18 @@ from diskgraph.runtime_batch import (
     RuntimeTask,
 )
 from torch_frame import TensorFrame
-from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 from torch_geometric.sampler.base import HeteroSamplerOutput
 
 from kumo_core.diskgraph.metadata import normalize_diskgraph_edge_type
 from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.tensor_frame import get_tf
-from kumo_core.encoders.tensor_mapper import (
-    CategoricalTensorMapper,
-    MultiCategoricalTensorMapper,
-    TensorMapper,
-)
+from kumo_core.encoders.tensor_mapper import TensorMapper
 
 # A column value as handed across the diskgraph FFI boundary: the wheel
 # always builds these through pyarrow (see diskgraph-pybind's py_*_array
 # helpers), so this is Arrow-or-absent, never a plain Python list.
 ArrowArray: TypeAlias = pa.Array | pa.ChunkedArray | None
-
-_CLASSIFICATION_TASK_TYPES = frozenset({
-    "binary_classification",
-    "multiclass_classification",
-    "multilabel_classification",
-    "multilabel_ranking",
-})
 
 # LP targets are RHS node ids — must stay int64 (float32 loses ids > 2**24).
 _LINK_PRED_TASK_TYPES = frozenset({
@@ -480,7 +466,7 @@ def _normalize_task_payload(task: RuntimeTask) -> NormalizedTask:
 
     # Set target only when one is present (predict has none). The wheel
     # emits ``task.target`` as a RecordBatch for multi-TARGET; unwrap the
-    # single column to an Array for ``_shape_target``.
+    # single column to an Array for target mapping.
     target = task.target
     if target is not None:
         if isinstance(target, pa.RecordBatch):
@@ -802,7 +788,12 @@ def _attach_seed_table(
 
     target = task.target
     if target is not None and task_type != "forecasting":
-        seed_block.y = _shape_target(target, task_type, target_encoder)
+        if task_type in _LINK_PRED_TASK_TYPES:
+            seed_block.y = _values_to_tensor(target, dtype=torch.long).view(-1)
+        else:
+            if target_encoder is None:
+                raise ValueError("A target encoder is required for non-LP targets")
+            seed_block.y = target_encoder.tensor_mapper(target)
     target_mask = task.target_mask
     if target_mask is not None:
         # bool[B], True == TARGET1 PK did not resolve to an RHS node id.
@@ -966,165 +957,6 @@ def _attach_lp_exclude(
     entity_block.exclude_rhs_index = exclude_rhs_index
     seed_block.exclude_lhs_batch = exclude_lhs_batch
     seed_block.exclude_rhs_index = exclude_rhs_index
-
-
-def _shape_target(
-    target: pa.Array | pa.ChunkedArray,
-    task_type: str | None,
-    target_encoder: TargetEncoder | None = None,
-) -> torch.Tensor | MultiNestedTensor:
-    """Promote target to the shape expected by the Kumo task modules.
-
-    ``target`` has already passed through ``_normalize_task_payload``, which
-    unwraps any single-column TT-NG multi-TARGET ``RecordBatch`` into a plain
-    Arrow array -- so this never sees a ``RecordBatch``.
-    """
-    # LP targets are int64 RHS node ids — keep 1-D; get_ground_truth reads
-    # ``batch[lhs].y`` as node ids.
-    if task_type in _LINK_PRED_TASK_TYPES:
-        return _values_to_tensor(target, dtype=torch.long).view(-1)
-    if task_type in {"multilabel_classification", "multilabel_ranking"}:
-        return _shape_multilabel_target(target, target_encoder)
-
-    if (task_type is not None and task_type in _CLASSIFICATION_TASK_TYPES
-            and target_encoder is not None):
-        return _categorical_indices(target, target_encoder).long().view(-1, 1)
-
-    y = _arrow_array_to_tensor(target)
-
-    if task_type is None:
-        return y
-    if task_type in _CLASSIFICATION_TASK_TYPES:
-        return y.long().view(-1, 1)
-    if y.dim() == 1:
-        return y.to(dtype=torch.float32).view(-1, 1)
-    return y.to(dtype=torch.float32)
-
-
-def _shape_multilabel_target(
-    target: pa.Array | pa.ChunkedArray,
-    target_encoder: TargetEncoder | None,
-) -> MultiNestedTensor:
-    sep = None
-    if target_encoder is not None:
-        sep = getattr(target_encoder.tensor_mapper, "sep", None)
-    values = _array_to_multilabel_lists(target, sep=sep or "|")
-    if target_encoder is None:
-        mapped = [[int(v) for v in row] for row in values]
-    else:
-        mapping = cast(
-            MultiCategoricalTensorMapper, target_encoder.tensor_mapper
-        ).mapping
-        mapped = []
-        for row in values:
-            labels, indices = _target_label_indices(list(row), mapping)
-            if (indices < 0).any():
-                unknown = [
-                    labels[i] for i, idx in enumerate(indices) if idx < 0
-                ]
-                raise ValueError(
-                    "TT-NG multilabel target contains labels not present in "
-                    f"target encoder mapping: {unknown[:5]}")
-            mapped.append([int(i) for i in indices])
-
-    flat: list[int] = []
-    offsets = [0]
-    for row in mapped:
-        flat.extend(row)
-        offsets.append(len(flat))
-    return MultiNestedTensor(
-        num_rows=len(mapped),
-        num_cols=1,
-        values=torch.tensor(flat, dtype=torch.long),
-        offset=torch.tensor(offsets, dtype=torch.long),
-    )
-
-
-def _coerce_numeric_label(value: Any) -> Any:
-    if not isinstance(value, str):
-        return value
-    stripped = value.strip()
-    if stripped == "" or stripped != value:
-        return value
-    try:
-        int_value = int(stripped)
-    except ValueError:
-        try:
-            float_value = float(stripped)
-        except ValueError:
-            return value
-        return float_value if np.isfinite(float_value) else value
-    return int_value if stripped == str(int_value) else value
-
-
-def _target_label_indices(
-    values: list[Any],
-    mapping: pd.Index,
-) -> tuple[list[Any], np.ndarray]:
-    candidates = [values]
-    string_values = [str(v) for v in values]
-    if string_values != values:
-        candidates.append(string_values)
-    numeric_values = [_coerce_numeric_label(v) for v in values]
-    if numeric_values != values:
-        candidates.append(numeric_values)
-
-    indices = mapping.get_indexer(values)
-    for candidate in candidates:
-        candidate_indices = mapping.get_indexer(candidate)
-        if (candidate_indices >= 0).all():
-            return candidate, candidate_indices
-    return values, indices
-
-
-def _categorical_indices(
-    target: pa.Array | pa.ChunkedArray,
-    target_encoder: TargetEncoder,
-) -> torch.Tensor:
-    values = _arrow_array_to_pylist(target)
-
-    mapping = cast(CategoricalTensorMapper, target_encoder.tensor_mapper).mapping
-    values, indices = _target_label_indices(values, mapping)
-    if (indices < 0).any():
-        unknown = [values[i] for i, idx in enumerate(indices) if idx < 0]
-        raise ValueError(
-            "TT-NG categorical target contains labels not present in target "
-            f"encoder mapping: {unknown[:5]}")
-    return torch.tensor(indices, dtype=torch.long)
-
-
-def _array_to_multilabel_lists(
-    values: pa.Array | pa.ChunkedArray, *, sep: str
-) -> list[list[Any]]:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    py_values = values.to_pylist()
-
-    out: list[list[Any]] = []
-    for value in py_values:
-        if value is None:
-            out.append([])
-        elif isinstance(value, str):
-            out.append([v for v in value.split(sep) if v != ""])
-        elif isinstance(value, (list, tuple, np.ndarray)):
-            out.append([v for v in list(value) if v is not None])
-        else:
-            out.append([value])
-    return out
-
-
-def _arrow_array_to_tensor(values: ArrowArray) -> torch.Tensor:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    if isinstance(values, pa.Array) and pa.types.is_list(values.type):
-        return torch.tensor(values.to_pylist(), dtype=torch.float32)
-    return _values_to_tensor(values, dtype=torch.float32)
-
-
-def _arrow_array_to_pylist(values: pa.Array | pa.ChunkedArray) -> list[Any]:
-    if isinstance(values, pa.ChunkedArray):
-        values = values.combine_chunks()
-    return values.to_pylist()
 
 
 def _all_present(values: ArrowArray) -> bool:

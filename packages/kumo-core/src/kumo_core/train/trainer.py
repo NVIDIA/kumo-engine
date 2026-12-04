@@ -1068,13 +1068,21 @@ class Trainer(PortableConfigMixin):
                             f" For task {self.task.name}")
 
     @property
+    def target_dtype(self) -> pa.DataType | None:
+        """Return the saved target type, defaulting legacy target labels to strings."""
+        encoders = self.encoders
+        target = encoders.target if encoders is not None else None
+        return (target.arrow_dtype or pa.string()) if target is not None else None
+
+    @property
     def target_encoder(self) -> TargetEncoder | None:
         if self.encoders.target is None or self.encoders.target.encoder is None:
             return None
         if self._target_encoder is not None:
             return self._target_encoder
         self._target_encoder = TargetEncoder.from_encoder(
-            self.task.task_type, self.encoders.target.encoder)
+            self.task.task_type, self.encoders.target.encoder,
+            target_dtype=self.target_dtype)
         return self._target_encoder
 
     def create_pl_trainer(self):
@@ -2607,7 +2615,9 @@ def _train_result_json_path(log_dir: str) -> str:
     return osp.join(log_dir, 'train_result.json')
 
 
-def save_encoders(root_dir: str, encoders: EncodersConfig):
+def save_encoders(root_dir: str, encoders: EncodersConfig) -> None:
+    """Save fitted encoders and their target dtype as metadata version 2."""
+    encoders.schema_version = 2
     save_json(encoders, osp.join(root_dir, 'encoders.json'))
 
 

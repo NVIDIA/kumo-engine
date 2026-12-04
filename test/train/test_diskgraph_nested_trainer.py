@@ -2072,6 +2072,7 @@ def test_eval_df_uses_adapter_normalized_seed_time() -> None:
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
         train_table_name="train_table",
+        target_encoder=_reg_target_encoder(),
         index_np_time_unit="s",
     )
     seed_time = hetero["train_table"].time
