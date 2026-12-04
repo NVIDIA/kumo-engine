@@ -9,9 +9,10 @@ owned by its caller: close batches before closing the task or its index.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
 
@@ -29,11 +30,11 @@ class NativeTask(Protocol):
 class NativeBatches[BatchT: TrainableBatch]:
     """One native iterator per stage and epoch; native seed/epoch owns anchor ordering.
 
-    ``adapter`` must return owned, validated CPU tensors. At most one adapted
-    batch is prefetched in addition to the batch held by the consumer.
-    Grouped, direct hybrid delivery may also read one raw batch ahead while
-    adapting. Closing waits for the producer and closes its iterator before
-    the caller may close the task. Concurrent consumers are rejected.
+    ``adapter`` must return owned, validated CPU tensors. Grouped, direct
+    sequence training can prefetch up to eight adapted minibatches. Other
+    paths prefetch one. Grouped, direct hybrid delivery may also read one raw
+    batch ahead while adapting. Closing waits for the producer and closes its
+    iterator before the caller may close the task. Concurrent consumers are rejected.
 
     Example::
 
@@ -121,13 +122,18 @@ class NativeBatches[BatchT: TrainableBatch]:
         source: Iterator[Any] | None = None
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-batch")
         reader = worker
+        lookahead = 1
         if self.direct_adapter and self.retrieval_group_size > 1:
             from tfm.data.native_tensors import NativeTensorAdapter
 
-            if type(self.adapter) is NativeTensorAdapter and self.adapter.mode == "hybrid":
-                reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-read")
+            if type(self.adapter) is NativeTensorAdapter:
+                mode = cast(NativeTensorAdapter, self.adapter).mode
+                if mode == "hybrid":
+                    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tfm-native-read")
+                elif mode == "sequence" and self.split == "train":
+                    lookahead = min(8, self.retrieval_group_size - 1)
 
-        pending: Future[BatchT | None] | None = None
+        pending: deque[Future[BatchT | None]] = deque()
         read_pending: Future[Any] | None = None
 
         def read() -> Any:
@@ -198,16 +204,17 @@ class NativeBatches[BatchT: TrainableBatch]:
         try:
             if reader is not worker:
                 read_pending = reader.submit(read_ahead)
-            pending = worker.submit(fetch)
-            while (batch := pending.result()) is not None:
+            for _ in range(lookahead):
+                pending.append(worker.submit(fetch))
+            while (batch := pending.popleft().result()) is not None:
                 emitted = True
-                pending = worker.submit(fetch)
+                pending.append(worker.submit(fetch))
                 yield batch
             if self.samples and not emitted:
                 raise ValueError("Native task returned an empty epoch for a nonempty split")
         finally:
-            if pending is not None:
-                pending.cancel()
+            while pending:
+                pending.popleft().cancel()
             try:
                 if reader is not worker:
                     worker.shutdown(wait=True, cancel_futures=True)

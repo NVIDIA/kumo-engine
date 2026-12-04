@@ -4,6 +4,7 @@
 """End-to-end shared dataset recipes; synthetic data only, CPU-safe."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +53,59 @@ def test_relational_recipe_and_checkpoint_reuse(variant, loader, tmp_path):
     for name in before:
         np.testing.assert_array_equal(before[name], after[name])
     assert json.loads((out / "model.manifest.json").read_text()) == metadata
+
+
+def test_python_relational_trainer_preserves_eager_and_lazy_batches(monkeypatch, tmp_path):
+    from tfm.data.relational_batches import RelationalBatches
+    from tfm.training.trainer import EagerTrainer
+
+    get_batches = RelationalBatches.batches
+    fit = EagerTrainer.fit
+    accesses = []
+    use_lazy = False
+
+    class LazyTrainBatches(Sequence):
+        def __init__(self, batches):
+            self.batches = batches
+
+        def __len__(self):
+            return len(self.batches)
+
+        def __getitem__(self, index):
+            accesses.append(index)
+            return self.batches[index]
+
+    def batches(self, split, **kwargs):
+        values = get_batches(self, split, **kwargs)
+        return LazyTrainBatches(values) if use_lazy and split == "train" else values
+
+    def observe_fit(self, model, train, **kwargs):
+        assert isinstance(train, Sequence)
+        assert len(train) > 1
+        assert kwargs["shuffle"]
+        if use_lazy:
+            assert accesses == [0]  # Selection checks that there is supervision.
+        else:
+            assert isinstance(train, list)
+        result = fit(self, model, train, **kwargs)
+        if use_lazy:
+            assert len(accesses) > 1
+        return result
+
+    monkeypatch.setattr(RelationalBatches, "batches", batches)
+    monkeypatch.setattr(EagerTrainer, "fit", observe_fit)
+    raw = yaml.safe_load(Path("recipes/relational_inputs/config.smoke.yaml").read_text())
+    raw["data"]["loader"] = "python"
+    raw["training"].update(batch_size=1, max_steps=3, shuffle=True)
+    config = tmp_path / "python.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    eager = run_command("smoke", config_path=config, run_dir=tmp_path / "eager", device="cpu")
+    use_lazy = True
+    lazy = run_command("smoke", config_path=config, run_dir=tmp_path / "lazy", device="cpu")
+    with np.load(eager / "embeddings.npz") as expected, np.load(lazy / "embeddings.npz") as actual:
+        assert expected.files == actual.files
+        for name in expected.files:
+            np.testing.assert_array_equal(actual[name], expected[name])
 
 
 def test_sequence_mode_never_builds_or_transfers_a_graph(monkeypatch, tmp_path):

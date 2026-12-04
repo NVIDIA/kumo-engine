@@ -14,7 +14,7 @@ from dataclasses import fields, is_dataclass, replace
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, overload
 
 import numpy as np
 import torch
@@ -108,13 +108,36 @@ def _mode(config: RecipeConfig) -> Mode:
     raise UnsupportedCombinationError(f"Relational runner does not support architecture {kind!r}")
 
 
-def _supervised(values: Sequence[RelationalBatch]) -> list[TrainableBatch]:
-    if not all(
-        isinstance(value, (GraphSupervisedBatch, GraphHistoryBatch, SequenceSupervisedBatch))
-        for value in values
-    ):
+def _require_supervised(value: RelationalBatch) -> TrainableBatch:
+    if not isinstance(value, (GraphSupervisedBatch, GraphHistoryBatch, SequenceSupervisedBatch)):
         raise SchemaError("Training/scoring requires available entity-level targets")
-    return cast(list[TrainableBatch], list(values))
+    return value
+
+
+class _SupervisedBatches(Sequence[TrainableBatch]):
+    def __init__(self, values: Sequence[RelationalBatch]) -> None:
+        self._values = values
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    @overload
+    def __getitem__(self, index: int) -> TrainableBatch: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[TrainableBatch]: ...
+
+    def __getitem__(self, index: int | slice) -> TrainableBatch | Sequence[TrainableBatch]:
+        if isinstance(index, slice):
+            return [_require_supervised(value) for value in self._values[index]]
+        return _require_supervised(self._values[index])
+
+
+def _supervised(values: Sequence[RelationalBatch]) -> Sequence[TrainableBatch]:
+    if isinstance(values, list):
+        return [_require_supervised(value) for value in values]
+    # Keep the trainer's indexed shuffle without collating a lazy source up front.
+    return _SupervisedBatches(values)
 
 
 def _history_controls(values: Sequence[RelationalBatch]) -> list[SequenceSupervisedBatch]:

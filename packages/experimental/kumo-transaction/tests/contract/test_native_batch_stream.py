@@ -80,6 +80,47 @@ def test_adapter_failure_closes_native_iterator_and_propagates():
     assert len(task.closed) == 1
 
 
+@pytest.mark.parametrize("stop_early", (False, True))
+def test_grouped_sequence_training_prefetches_eight_in_order(monkeypatch, stop_early):
+    ready = Event()
+    adapted = []
+
+    class SequenceTask(Task):
+        def count(self, split):
+            return 20
+
+        def batches(self, **kwargs):
+            self.calls.append(kwargs)
+            try:
+                yield from range(10)
+            finally:
+                self.closed.append(get_ident())
+
+    def adapt_sequence(self, value):
+        batch = adapt(value)
+        adapted.append(value)
+        if value == 8:
+            ready.set()
+        return batch
+
+    task = SequenceTask()
+    adapter = object.__new__(NativeTensorAdapter)
+    adapter.mode = "sequence"
+    monkeypatch.setattr(NativeTensorAdapter, "__call__", adapt_sequence)
+    with NativeBatches(
+        task, adapter, batch_size=2, seed=0, retrieval_group_size=32, direct_adapter=True
+    ) as batches:
+        iterator = iter(batches)
+        assert next(iterator).input_ids[0, 0] == 0
+        assert ready.wait(3), "eight minibatches must be ready while the consumer holds one"
+        assert adapted == list(range(9))
+        if not stop_early:
+            assert [batch.input_ids[0, 0].item() for batch in iterator] == list(range(1, 10))
+    assert len(task.calls) == len(task.closed) == 1
+    assert task.calls[0]["retrieval_group_size"] == 32
+    assert len(adapted) == (9 if stop_early else 10)
+
+
 @pytest.mark.parametrize("fail", (False, True))
 def test_grouped_direct_hybrid_overlaps_read_and_preserves_reader_close(monkeypatch, fail):
     read_next = Event()

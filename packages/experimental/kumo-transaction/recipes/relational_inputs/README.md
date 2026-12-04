@@ -39,8 +39,9 @@ Kumo Engine is the default (`data.loader: kumo_pytorch`). To use the Python
 reference path, copy a config, set `data.loader: python`, and pass its path with
 `--config`. See [preparation and memory tradeoffs](../../docs/migration/native-loader-default.md#preparation-and-memory-tradeoffs).
 The native runner indexes source tables once, fits native feature encoders on
-training anchors and streams owned model-ready tensors. It keeps one adapted
-CPU lookahead batch and no split-wide input graph list. Native seed and epoch
+training anchors and streams owned model-ready tensors. It keeps up to eight
+adapted CPU minibatches ahead for grouped sequence training and one otherwise.
+It keeps no split-wide input graph list. Native seed and epoch
 control sample ordering. Resources close after producers finish or stop early.
 
 ## Adapting another dataset

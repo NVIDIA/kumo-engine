@@ -81,9 +81,9 @@ A training epoch opens a continuous native iterator, rather than reopening it
 for each requested batch index. Native seed and epoch control anchor shuffling.
 FutureSubgraph's distinct temporal training stages have one iterator per stage
 and epoch, preserving the shared-graph requirement that one batch has a single
-cutoff. A producer adapts one owned CPU lookahead batch while the consumer runs
-the model. It closes on completion, early stopping or error, before index
-resources are released.
+cutoff. The producer can adapt up to eight CPU minibatches ahead during
+grouped sequence training, and one on other paths. It closes on completion,
+early stopping or error, before index resources are released.
 
 The built-in single-rank loader retrieves compatible padded histories for up
 to 32 logical minibatches on the sequence training split and up to eight
@@ -123,7 +123,7 @@ event, rather than copying events for each requested history.
 | Feature preparation | Fits the selected Python tokenizer on training histories | Fits native feature encoders on training anchors |
 | Sequence training | Prepares histories and tensors, or uses an explicitly prepared token cache | Retrieves and encodes requested source histories per native batch |
 | Graph training | Canonical reference runners retain prepared sampled batch lists | Retrieves neighborhoods per batch; does not retain a split of input graphs |
-| CPU/GPU overlap | Depends on the caller/cache pipeline | One owned adapted CPU lookahead batch, plus native retrieval buffering |
+| CPU/GPU overlap | Depends on the caller/cache pipeline | Bounded adapted CPU lookahead, plus native retrieval buffering |
 | Repeated epochs | Can amortize eager preparation and token-cache work | Repeats retrieval and tensor adaptation; retains fitted encoders and index state |
 
 On-demand loading bounds the **derived model-input working set** to active and
