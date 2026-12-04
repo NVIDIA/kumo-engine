@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod audit;
+mod event_table;
 mod fold;
 mod gate;
 mod precheck;
@@ -14,6 +15,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::errors::VersionsGateError;
+pub use event_table::{
+    materialize_event_tables, materialize_event_tables_in_temp, EventTableLayout,
+    EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
+    TempEventTables,
+};
 pub use fold::build_versions;
 pub use gate::{read_and_gate, CellChange, GatedHistory};
 pub use precheck::precheck_history;
