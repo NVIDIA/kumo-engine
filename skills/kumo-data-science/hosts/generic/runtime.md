@@ -212,8 +212,10 @@ session assumed to exist on this host:
 Use source paths and table names confirmed at intake, not output locations. Report the counts
 and choices defined by §0.1. A unique event link needs specific confirmation, not an automatic
 rejection; unmatched rows need the user's decision even when most rows match. Record approved
-continuations per link. If credentials, unsupported formats/types, resource limits or reader
-errors prevent a required measurement, report it as unresolved and emit a raising guard before
+continuations per link with the exact non-null and matched counts the user reviewed; changed
+counts require another decision, not reuse of a link-only approval. If credentials, unsupported
+formats/types, resource limits or reader errors prevent a required measurement, report it as
+unresolved and emit a raising guard before
 snapshot/training. Never silently skip a check, invent zero counts, or train with coverage still
 `not measured yet`. The emitted artifact must contain the adapted checks, not just a comment
 asking the user to implement them. Diagnostics never change source data or graph choices.

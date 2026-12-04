@@ -54,7 +54,7 @@ lossless integer widening rather than imposing exact source-type equality:
 | Check | Required result and action |
 |---|---|
 | Primary keys not probed in preflight (§1) | Report total, non-null and distinct counts. Stop on missing or repeated keys; report an empty table separately. Test only shared id-like scope columns, requiring both columns non-null and one distinct pair per row, before suggesting a combined key upstream. |
-| Every confirmed link (§2) | Report non-null child rows, matched rows and share, unmatched rows, distinct unmatched values and nulls. Use distinct parent keys so duplicate parent rows cannot multiply counts. Report key-type incompatibility before comparing; do not coerce it into a match. Present any unmatched rows for a user decision, even above 50% coverage. The low-coverage stop defaults on; only explicit acceptance of that link's measured loss permits continuation. |
+| Every confirmed link (§2) | Report non-null child rows, matched rows and share, unmatched rows, distinct unmatched values and nulls. Use distinct parent keys so duplicate parent rows cannot multiply counts. Report key-type incompatibility before comparing; do not coerce it into a match. Any unmatched rows stop for a user decision by default, even above 50% coverage; only explicit acceptance of that link's exact non-null and matched counts permits continuation. Changed approved counts require a new decision. |
 | Leading-zero diagnosis (§2) | Compare string representations only in diagnostic results, never model inputs. Count hypothetical zero-padded matches only for child values no longer than the parent width; never truncate longer values into a match. Report the counts, without padding or casting the source supplied to the graph. |
 | Unprobed event links (§2) | Report non-null and distinct foreign-key counts. If all non-null values are unique, ask whether that relationship is intended; retain it after recording specific confirmation, rather than rejecting it solely for uniqueness. |
 
@@ -188,17 +188,19 @@ print(table.has_primary_key())
 linked columns have incompatible types, `graph.validate()` rejects the graph before ingestion;
 it permits matching types and lossless integer widening, not arbitrary numeric/text coercion.
 **Fix:** There is **no `get_edge_stats()` in this SDK.** The snapshot warns about a low match
-rate (§1a) but keeps going, so the notebook measures it itself, read-only, before
-`graph.snapshot()`, for every link, and stops when fewer than half the rows match unless the
-user has explicitly accepted that link's measured loss. It also counts
+rate (§1a) but keeps going, so the notebook measures it itself, read-only, after graph validation
+and before `graph.snapshot()`, for every link. Any unmatched rows require approval of that link's
+exact non-null and matched counts, including coverage of at least 50%. If approved counts change,
+ask again before continuing. It also counts
 how many would match if the foreign key were padded with leading zeros to the primary key's
 width — the signature of an id that was read as a number somewhere upstream (`007` became `7`):
 ```python
 def q(name):                                   # a quoted Snowflake identifier
     return '"' + name.replace('"', '""') + '"'
 
+graph.validate()    # reject incompatible key types before measuring coverage
 LINKS = [('<src_table>', '<fkey>', '<dst_table>', '<pkey>')]   # every confirmed link
-ACCEPTED_UNMATCHED_LINKS = set()   # (src, fk, dst, pk), only after the user accepts measured loss
+ACCEPTED_LINK_COUNTS = {}   # (src, fk, dst, pk): (non_null, matched), only after user approval
 for src, fk, dst, pk in LINKS:
     n, matched, padded = connector.session().sql(
         f'WITH p AS (SELECT DISTINCT TO_VARCHAR({q(pk)}) AS k FROM {DATABASE}.{SCHEMA}.{q(dst)}), '
@@ -209,15 +211,22 @@ for src, fk, dst, pk in LINKS:
         f'LEFT JOIN p b ON LENGTH(TO_VARCHAR(f.{q(fk)})) <= w.w '
         f'AND b.k = LPAD(TO_VARCHAR(f.{q(fk)}), w.w, \'0\')').collect()[0]
     print(f'{src}.{fk} -> {dst}.{pk}: {matched} of {n} rows match; {padded} if zero-padded')
-    if n and matched < 0.5 * n and (src, fk, dst, pk) not in ACCEPTED_UNMATCHED_LINKS:
+    link, measurement = (src, fk, dst, pk), (n, matched)
+    if ((matched < n or link in ACCEPTED_LINK_COUNTS)
+            and ACCEPTED_LINK_COUNTS.get(link) != measurement):
         raise RuntimeError(f'{src}.{fk} matched {matched} of {n} rows to {dst}.{pk} '
-                           f'({padded} would match zero-padded to the key width).')
+                           f'({padded} would match zero-padded to the key width). '
+                           'Ask the user to review and approve these counts before continuing.')
 ```
 The probe only diagnoses; it never feeds the graph. Report the counts and put the choice to the
-user before training. Record only the particular link whose measured loss the user accepted in
-`ACCEPTED_UNMATCHED_LINKS`; a generic go-ahead or confirmation of the link's identity is not
-acceptance of unmatched rows. Other links still stop by default. When the zero-padded count is
-high, say that the ids lost their leading zeros, that this cannot be recovered in the notebook, and that the fix is upstream: load or store
+user before training. In `ACCEPTED_LINK_COUNTS`, record only the particular link and exact
+`(non_null, matched)` counts the user reviewed and accepted. For example, approving two unmatched
+rows out of three records `(3, 1)`; it does not approve a later `(101, 1)` measurement with 100
+unmatched rows. Never fill the mapping automatically from probe output. A generic go-ahead or
+confirmation of the link's identity is not acceptance of unmatched rows. Missing approval,
+a different link or changed counts stops again; unchanged approved counts may continue. When
+the zero-padded count is high, say that the ids lost their leading zeros, that this cannot be
+recovered in the notebook, and that the fix is upstream: load or store
 `<table>.<fkey>` as text so the zeros survive. Otherwise the link is wrong, or the parent rows are
 missing. Do not cast or pad either side in the notebook.
 A link that loses fewer rows than that passes the snapshot silently. The host runtime's link

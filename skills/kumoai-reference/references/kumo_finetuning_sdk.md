@@ -445,9 +445,10 @@ for w in caught:
     print(f'{w.category.__name__}: {w.message}')
 data_problems = [str(w.message) for w in caught
                  if any(s in str(w.message) for s in DATA_WARNINGS)]
-if data_problems and not DATA_LOSS_ACCEPTED:      # config cell; False unless the user chose
-    raise RuntimeError('Kumo reported a problem in the data; stopped before training:\n'
-                       + '\n'.join(data_problems))
+unreviewed = [message for message in data_problems if message not in ACCEPTED_DATA_WARNINGS]
+if unreviewed:
+    raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
+                       + '\n'.join(unreviewed))
 
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
@@ -470,9 +471,11 @@ PredictiveQuery.generate_prediction_table(snapshot, *, prediction_time=None, pla
   warnings are raised again.
 - **The snapshot cell stops on a data warning.** Repeated or missing primary keys, unparseable
   values and unmatched foreign keys are warnings, not errors: without the stop the notebook trains
-  on what is left. `DATA_LOSS_ACCEPTED = False` goes in the config cell; it becomes `True` only
-  after the user has seen the messages and chosen to continue with the loss, never on the agent's
-  own initiative.
+  on what is left. `ACCEPTED_DATA_WARNINGS = set()` goes in the config cell. Add an exact warning
+  message, including its table, column and reported count, only after the user has reviewed it
+  and explicitly accepted that loss. Never populate it automatically from the current warnings.
+  New or changed messages stop again, even if another warning was accepted earlier; a blanket
+  acceptance flag must not authorize later, unreviewed losses.
 - `GraphSnapshot` exposes `.id`, `.index_path`, `.graph_config`.
 - `TrainingTable` exposes `.train_table_path` (ordinary parquet), `.manifest_path`,
   `.required_stages`, `.generation_plan`.
@@ -728,7 +731,7 @@ from kumoapi.typing import Stype
 from snowflake.snowpark.context import get_active_session
 
 OUTPUT_DATABASE, OUTPUT_SCHEMA, OUTPUT_TABLE = '<db>', '<schema>', '<table>'  # confirmed destination
-DATA_LOSS_ACCEPTED = False      # True only after the user sees the warnings and accepts the loss
+ACCEPTED_DATA_WARNINGS = set()  # exact messages, only after the user reviews and accepts each loss
 
 session = get_active_session()   # §3.3: only where the host provides the session
 
@@ -788,9 +791,10 @@ for w in caught:
     print(f'{w.category.__name__}: {w.message}')
 data_problems = [str(w.message) for w in caught
                  if any(s in str(w.message) for s in DATA_WARNINGS)]
-if data_problems and not DATA_LOSS_ACCEPTED:
-    raise RuntimeError('Kumo reported a problem in the data; stopped before training:\n'
-                       + '\n'.join(data_problems))
+unreviewed = [message for message in data_problems if message not in ACCEPTED_DATA_WARNINGS]
+if unreviewed:
+    raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
+                       + '\n'.join(unreviewed))
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
     snapshot, prediction_time=PREDICTION_TIME,       # NAIVE datetime, inside the event history
@@ -921,13 +925,15 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
 - [ ] Every link out of an event table that preflight did not probe is probed before
       `graph.snapshot()`. A non-repeating link is reported for explicit confirmation, not rejected
       as invalid; continue after recording the user's confirmation (`troubleshooting_signals.md` §2).
-- [ ] Every link's match rate probed before `graph.snapshot()`; the notebook stops when fewer
-      than half its rows match unless the user explicitly accepted that link's measured loss
+- [ ] Every link's match rate probed after graph validation and before `graph.snapshot()`;
+      unmatched rows require approval of that link's exact non-null and matched counts, even
+      above 50% coverage. Changed approved counts require a new decision
       (`troubleshooting_signals.md` §2).
 - [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
       notebook stops when it repeats (`troubleshooting_signals.md` §1).
 - [ ] `graph.snapshot()` before generating any table, inside the §7 data-warning stop, with
-      `DATA_LOSS_ACCEPTED = False` in the config cell.
+      `ACCEPTED_DATA_WARNINGS = set()` in the config cell; only exact user-reviewed messages
+      bypass the stop, never new or changed warnings.
 - [ ] **`trainer.fit(training_table, snapshot=snapshot)`** — `snapshot=` present.
 - [ ] **`trainer.predict(prediction_table, snapshot=snapshot, ...)`** — `snapshot=` present.
 - [ ] `binary_classification_threshold` / `num_classes_to_return` on `predict`, never on

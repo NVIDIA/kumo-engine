@@ -8,6 +8,7 @@ import re
 import sqlite3
 import unittest
 import warnings
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +36,7 @@ class CountIf:
 class Session:
     def __init__(self):
         self.db = sqlite3.connect(':memory:')
+        weakref.finalize(self, self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.create_aggregate('COUNT_IF', 1, CountIf)
         self.db.create_function('IFF', 3, lambda cond, yes, no: yes if cond else no)
@@ -117,33 +119,62 @@ class DataPrepExamplesTest(unittest.TestCase):
             self.run_cell(self.link_cell(), connector=SimpleNamespace(session=unavailable),
                           session=Session(), DATABASE='DB', SCHEMA='SC')
 
-    def snapshot_cell(self):
-        example = block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example')
-        return 'DATA_WARNINGS =' + example.split('DATA_WARNINGS =', 1)[1].split('training_table =', 1)[0]
+    def snapshot_cells(self):
+        for heading in ['## 7. Snapshot, training and prediction tables',
+                        '## 10. Complete verified example']:
+            example = block(REFERENCE / 'kumo_finetuning_sdk.md', heading)
+            yield heading, 'DATA_WARNINGS =' + example.split('\nDATA_WARNINGS =', 1)[1].split(
+                'training_table =', 1)[0]
+
+    def run_snapshot(self, cell, messages, accepted, should_stop=False):
+        trained = []
+
+        def snapshot():
+            for message in messages:
+                warnings.warn(message)
+            return object()
+
+        env = dict(warnings=warnings, graph=SimpleNamespace(snapshot=snapshot),
+                   ACCEPTED_DATA_WARNINGS=accepted, DATA_LOSS_ACCEPTED=True,
+                   reached_training=lambda: trained.append(True))
+        if should_stop:
+            with self.assertRaisesRegex(RuntimeError, 'stopped before training') as caught:
+                self.run_cell(cell + '\nreached_training()', **env)
+            self.assertFalse(trained)
+            return str(caught.exception)
+        out = self.run_cell(cell + '\nreached_training()', **env)
+        self.assertEqual(trained, [True])
+        for message in messages:
+            self.assertIn(message, out)
+        return out
 
     def test_snapshot_guards_clean_warning_and_accepted_paths(self):
-        for message, accepted in [(None, False), ('unrelated warning', False),
-                                  ('Snapshot contains 2 duplicate primary-key row(s)', True)]:
-            with self.subTest(message=message, accepted=accepted):
-                def snapshot():
-                    if message:
-                        warnings.warn(message)
-                    return object()
-                out = self.run_cell(self.snapshot_cell(), warnings=warnings,
-                                    graph=SimpleNamespace(snapshot=snapshot),
-                                    DATA_LOSS_ACCEPTED=accepted)
-                if message:
-                    self.assertIn(message, out)
+        message = 'Snapshot contains 2 duplicate primary-key row(s) for orders.id'
+        for heading, cell in self.snapshot_cells():
+            for messages, accepted in [([], set()), (['unrelated warning'], set()),
+                                       ([message], {message})]:
+                with self.subTest(section=heading, messages=messages, accepted=accepted):
+                    self.run_snapshot(cell, messages, accepted)
 
     def test_snapshot_stops_on_each_data_warning(self):
-        for message in ['duplicate primary-key', 'null or invalid primary key',
-                        'invalid values found', 'non-null rows']:
-            with self.subTest(message=message):
-                def snapshot():
-                    warnings.warn(message)
-                with self.assertRaisesRegex(RuntimeError, 'stopped before training'):
-                    self.run_cell(self.snapshot_cell(), warnings=warnings,
-                                  graph=SimpleNamespace(snapshot=snapshot), DATA_LOSS_ACCEPTED=False)
+        for heading, cell in self.snapshot_cells():
+            for message in ['duplicate primary-key', 'null or invalid primary key',
+                            'invalid values found', 'non-null rows']:
+                with self.subTest(section=heading, message=message):
+                    self.run_snapshot(cell, [message], set(), should_stop=True)
+
+    def test_new_or_changed_warning_requires_new_approval(self):
+        approved = 'Snapshot dropped 5 row(s) with a null or invalid primary key in customers.id'
+        changed_count = approved.replace('5 row(s)', '500 row(s)')
+        changed_table = approved.replace('customers.id', 'orders.id')
+        new_warning = 'Snapshot contains 3 duplicate primary-key row(s) for orders.id'
+        for heading, cell in self.snapshot_cells():
+            for message in [changed_count, changed_table, new_warning]:
+                with self.subTest(section=heading, message=message):
+                    error = self.run_snapshot(cell, [approved, message], {approved}, should_stop=True)
+                    self.assertIn(message, error)
+                    self.assertNotIn(approved, error)
+                    self.run_snapshot(cell, [approved, message], {approved, message})
 
     def test_complete_example_semantic_warning_stops_before_materialization(self):
         example = block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example')
@@ -169,16 +200,41 @@ class DataPrepExamplesTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '2 would match zero-padded'):
             self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
 
-    def test_approved_low_coverage_link_can_continue(self):
+    def run_link_counts(self, non_null, matched, approved):
         code = block(REFERENCE / 'troubleshooting_signals.md',
                      '### Symptom: an edge is declared but the model learns nothing from it')
+        self.assertIn('ACCEPTED_LINK_COUNTS = {}', code)
+        code = code.replace('ACCEPTED_LINK_COUNTS = {}', f'ACCEPTED_LINK_COUNTS = {approved!r}')
         reader = Session()
-        reader.table('<src_table>', '<fkey>', ['a', 'x', 'y'])
+        reader.table('<src_table>', '<fkey>', ['a'] * matched + ['x'] * (non_null - matched))
         reader.table('<dst_table>', '<pkey>', ['a'])
-        code = code.replace('ACCEPTED_UNMATCHED_LINKS = set()',
-                            "ACCEPTED_UNMATCHED_LINKS = {('<src_table>', '<fkey>', '<dst_table>', '<pkey>')}")
-        self.assertIn('1 of 3 rows match', self.run_cell(
-            code, session=reader, DATABASE='DB', SCHEMA='SC'))
+        return self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
+
+    def test_unchanged_approved_counts_can_continue(self):
+        link = ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
+        for counts in [(3, 1), (101, 1), (3, 2)]:
+            with self.subTest(counts=counts):
+                self.assertIn(f'{counts[1]} of {counts[0]} rows match',
+                              self.run_link_counts(*counts, {link: counts}))
+
+    def test_changed_counts_require_new_approval(self):
+        link = ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
+        # Two of three unmatched must not approve 100 of 101 unmatched (or changed matched counts).
+        for counts in [(101, 1), (3, 2), (4, 2), (3, 3)]:
+            with self.subTest(counts=counts):
+                with self.assertRaisesRegex(RuntimeError, 'review and approve these counts'):
+                    self.run_link_counts(*counts, {link: (3, 1)})
+
+    def test_missing_or_other_link_approval_stops_even_above_half_coverage(self):
+        other = ('other_table', '<fkey>', '<dst_table>', '<pkey>')
+        for approved in [{}, {other: (3, 1)}]:
+            for counts in [(3, 1), (3, 2)]:
+                with self.subTest(approved=approved, counts=counts):
+                    with self.assertRaisesRegex(RuntimeError, 'review and approve these counts'):
+                        self.run_link_counts(*counts, approved)
+
+    def test_fully_matched_unapproved_link_does_not_need_loss_acceptance(self):
+        self.assertIn('3 of 3 rows match', self.run_link_counts(3, 3, {}))
 
     def test_composite_key_probe_excludes_null_components(self):
         code = block(REFERENCE / 'troubleshooting_signals.md',
