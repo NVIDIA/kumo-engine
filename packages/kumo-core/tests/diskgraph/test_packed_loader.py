@@ -135,3 +135,16 @@ def test_decode_preserves_validation_error() -> None:
     broken = _PackedLoaderBatch(replace(envelope.batch, buffers=()))
     with pytest.raises(ValueError):
         unpack_hetero_batch(broken.batch)
+
+
+def test_shared_buffers_use_cpu_under_ambient_device() -> None:
+    """Keep worker allocations on shared CPU storage under another device."""
+    graph = _collate(2)
+
+    with torch.device("meta"):
+        envelope = _PackedCollate(lambda _: graph)(None)
+        result = unpack_hetero_batch(envelope.batch)
+
+    assert all(buffer.device.type == "cpu" for buffer in envelope.batch.buffers)
+    assert all(buffer.is_shared() for buffer in envelope.batch.buffers)
+    torch.testing.assert_close(result["node"].n_id, graph["node"].n_id)

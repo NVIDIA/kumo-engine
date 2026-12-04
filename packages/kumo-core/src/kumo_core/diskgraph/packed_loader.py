@@ -26,7 +26,9 @@ def _allocate_shared_buffers(
     requirements: tuple[BufferRequirement, ...],
 ) -> tuple[Tensor, ...]:
     return tuple(
-        torch.empty(requirement.elements, dtype=requirement.dtype).share_memory_()
+        torch.empty(
+            requirement.elements, dtype=requirement.dtype, device="cpu"
+        ).share_memory_()
         for requirement in requirements
     )
 
