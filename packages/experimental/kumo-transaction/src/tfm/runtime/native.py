@@ -127,7 +127,9 @@ def _recorded_predictions(
         values,
         tuple(entities),
         tuple(samples),
-        np.asarray(graph_rows, dtype=np.float32) if collect_graph_raw else values[3],
+        np.asarray(graph_rows, dtype=np.float32)
+        if collect_graph_raw
+        else values[3].astype(np.float32, copy=False),
     )
 
 
