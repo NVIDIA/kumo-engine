@@ -2,26 +2,85 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Validate the schema of a staged custom training or prediction table."""
+"""Prepare and validate a staged custom training or prediction table."""
 
+import os
 from pathlib import Path
 
+import pyarrow as pa
 import pyarrow.parquet as pq
+
+
+def _parts(path) -> list[Path]:
+    path = Path(path)
+    return sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+
+
+def cast_decimal_entity_keys(path) -> None:
+    """Rewrite zero-scale decimal ``ENTITY{k}`` columns as ``int64`` in place.
+
+    Snowflake stores every integer as ``NUMBER(p, 0)`` and unloads it as
+    ``decimal128(38, 0)``. Graph ingestion converts that to the ``int64`` key
+    it is declared as, but DiskGraph's custom-table reader reads no decimals,
+    so a staged key column is converted the same way. Rows are read only when
+    such a column exists. ``path`` must be a staged copy this run owns. A key
+    outside the ``int64`` range raises rather than wrapping.
+    """
+    from kumo_core.training import custom_table
+
+    for part in _parts(path):
+        with pq.ParquetFile(part) as parquet_file:
+            schema = parquet_file.schema_arrow
+            casts = {
+                index: pa.field(field_.name, pa.int64(), field_.nullable,
+                                field_.metadata)
+                for index, field_ in enumerate(schema)
+                if custom_table.column_role(field_.name) == "entity"
+                and pa.types.is_decimal(field_.type) and field_.type.scale == 0
+            }
+            if not casts:
+                continue
+            target = schema
+            for index, field_ in casts.items():
+                target = target.set(index, field_)
+            rewritten = part.with_name(part.name + ".int64-keys")
+            casting = None
+            try:
+                with pq.ParquetWriter(rewritten, target) as writer:
+                    for batch in parquet_file.iter_batches():
+                        columns = list(batch.columns)
+                        for index in casts:
+                            casting = schema.field(index)
+                            columns[index] = columns[index].cast(pa.int64())
+                        casting = None
+                        writer.write_batch(
+                            pa.RecordBatch.from_arrays(columns, schema=target))
+            except pa.ArrowInvalid as error:
+                # Removed only once the writer has closed it.
+                rewritten.unlink(missing_ok=True)
+                if casting is None:
+                    raise
+                raise ValueError(
+                    f"Column {casting.name!r} is {casting.type} and holds a "
+                    f"key outside the int64 range, which a graph primary key "
+                    f"cannot hold.") from error
+        os.replace(rewritten, part)
 
 
 def _validate_source(path, query, graph, *, weight_col, split_col,
                      prediction) -> None:
-    """Check source schema; DiskGraph validates rows during ingestion."""
+    """Convert decimal keys, then check the source schema. DiskGraph
+    validates rows during ingestion."""
     from kumo_core.pquery import query_is_temporal
     from kumo_core.training import custom_table
     from kumo_core.types.enums import TaskType
     from kumoapi.common import KumoValidationError, ValidationResponse
     from kumoapi.typing import Dtype
 
-    path = Path(path)
-    parts = sorted(path.glob("*.parquet")) if path.is_dir() else [path]
+    parts = _parts(path)
     if not parts:
         raise RuntimeError("Custom-table staging produced no parquet files.")
+    cast_decimal_entity_keys(path)
     with pq.ParquetFile(parts[0]) as parquet_file:
         schema = custom_table.stored_schema(
             parquet_file.schema_arrow,

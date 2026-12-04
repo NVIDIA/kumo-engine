@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -107,3 +108,54 @@ def test_training_validation_rejects_schema_mismatch(tmp_path):
     with pytest.raises(ValueError, match="matching schemas"):
         validate_training_source(tmp_path, _QUERY, _Graph(),
                                  TrainingTableSpec())
+
+
+def test_validation_casts_decimal_entity_keys_to_int64(tmp_path):
+    # Snowflake unloads every NUMBER(p,0) key as decimal128(38,0).
+    keys = [Decimal(2**62), None, Decimal(-7)]
+    pq.write_table(
+        pa.table({
+            "ENTITY1": pa.array(keys, pa.decimal128(38, 0)),
+            "ENTITY": pa.array(keys, pa.decimal128(38, 0)),
+            "TARGET1": [0, 1, 0],
+        }), tmp_path / "part-0.parquet")
+    pq.write_table(
+        pa.table({
+            "ENTITY1": pa.array([Decimal(3)], pa.decimal256(40, 0)),
+            "ENTITY": pa.array([Decimal(3)], pa.decimal128(38, 0)),
+            "TARGET1": [1],
+        }), tmp_path / "part-1.parquet")
+
+    validate_training_source(tmp_path, _QUERY, _Graph(), TrainingTableSpec())
+
+    first = pq.read_table(tmp_path / "part-0.parquet")
+    assert first.schema.field("ENTITY1").type == pa.int64()
+    assert first["ENTITY1"].to_pylist() == [2**62, None, -7]
+    # `ENTITY` is a feature column spelled like a key; it stays as stored.
+    assert first.schema.field("ENTITY").type == pa.decimal128(38, 0)
+    second = pq.read_table(tmp_path / "part-1.parquet")
+    assert second["ENTITY1"].to_pylist() == [3]
+
+
+def test_fractional_decimal_entity_keys_stay_rejected(tmp_path):
+    source = tmp_path / "scaled.parquet"
+    pq.write_table(
+        pa.table({"ENTITY1": pa.array([Decimal("1.5")], pa.decimal128(9, 1))}),
+        source)
+
+    with pytest.raises(ValueError, match=r"decimal128\(9, 1\)"):
+        validate_prediction_source(source, _QUERY, _Graph())
+
+
+def test_out_of_range_decimal_entity_key_is_refused(tmp_path):
+    source = tmp_path / "oversized.parquet"
+    stored = pa.table(
+        {"ENTITY1": pa.array([Decimal(1), Decimal(2**63)],
+                             pa.decimal128(38, 0))})
+    pq.write_table(stored, source)
+
+    with pytest.raises(ValueError, match="outside the int64 range"):
+        validate_prediction_source(source, _QUERY, _Graph())
+
+    assert pq.read_table(source).equals(stored)
+    assert [path.name for path in tmp_path.iterdir()] == ["oversized.parquet"]
