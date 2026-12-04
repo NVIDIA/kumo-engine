@@ -13,14 +13,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from kumoapi.data_source import (
-    ADLSAmbientIdentityConfig,
-    DatabricksAuthenticationKind,
-    GoogleAmbientAuthentication,
-    S3AmbientAuthentication,
-)
-
-from kumo.engine._artifact_publishers import ingest_table
 from kumo.engine._artifact_repository import (
     _DOWNLOAD_WORKERS,
     ArtifactEvent,
@@ -41,9 +33,6 @@ class ComputeClusterConfig:
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
-        replica_connector: Connector to the same root using read-only access. Required
-            when the publisher carries explicit credentials; otherwise worker-local
-            ambient authentication may be shared.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -51,46 +40,10 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
-    replica_connector: Connector | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mlops, MLOps):
             raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
-        publisher = self.mlops.root.connector
-        reader = self.replica_connector
-        principal = publisher._principal
-        ambient = principal is None or (
-            isinstance(principal.config, ADLSAmbientIdentityConfig)
-            or isinstance(
-                getattr(principal.config, "authentication", None),
-                (S3AmbientAuthentication, GoogleAmbientAuthentication),
-            )
-            or getattr(principal.config, "authentication", None)
-            == DatabricksAuthenticationKind.AMBIENT
-        )
-        same_identity = (
-            principal is not None
-            and reader is not None
-            and reader._principal is not None
-            and reader._principal.config == principal.config
-            and reader._principal.credentials == principal.credentials
-        )
-        if not ambient and (reader is None or same_identity):
-            raise ValueError(
-                "Explicit publisher credentials or roles require a separate "
-                "replica_connector with read-only access."
-            )
-        if reader is not None and (
-            reader.source_type != publisher.source_type
-            or reader.config != publisher.config
-            or (
-                principal is not None
-                and reader._principal is not None
-                and getattr(principal.config, "connection", None)
-                != getattr(reader._principal.config, "connection", None)
-            )
-        ):
-            raise ValueError("replica_connector must address the same artifact root.")
         if not {"snapshot", "training_table"} <= self.mlops.kinds:
             raise ValueError(
                 "ComputeCluster needs snapshot and training_table storage."
@@ -138,12 +91,11 @@ class _Replica:
 
 
 class _Producer:
-    def __init__(self, settings: MLOps, scratch: str, reader: Connector) -> None:
+    def __init__(self, settings: MLOps, scratch: str) -> None:
         import kumo.settings
 
         kumo.settings.configure(scratch_dir=scratch)
         self.settings = settings
-        self.reader = reader
         self.scratch = scratch
         self.replicas: dict[str, Any] = {}
         self.rows: dict[ArtifactHandle, Any] = {}
@@ -174,7 +126,7 @@ class _Producer:
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False),
             )
             .remote(
-                self.reader,
+                self.settings.root.connector,
                 self.settings.root.path,
                 self.settings.root._uri,
                 self.scratch,
@@ -277,8 +229,8 @@ class _Producer:
         table = self.rows.get(rows)
         if table is None:
             table = ArtifactRepository(self.settings).load(rows)
-        artifact = ingest_table(
-            table, local_snapshot, self.settings, tt_id, self._notify
+        artifact = ArtifactRepository(self.settings, self._notify).ingest_table(
+            table, local_snapshot, tt_id
         )
         return self._finish(artifact, targets)
 
@@ -288,36 +240,11 @@ class _Producer:
         self.replicas.clear()
 
 
-class _Loader:
-    """Route loads without exporting producer operations to caller tasks.
-
-    Args:
-        producer: Internal producer actor used to locate node-local replicas.
-    """
-
-    def __init__(self, producer: Any) -> None:
-        self.producer = producer
-
-    def load(self, node: str, handle: ArtifactHandle) -> Any:
-        """Restore an artifact on the requesting node through its replica.
-
-        Args:
-            node: Ray node ID of the requesting task.
-            handle: Pinned artifact reference to restore.
-
-        Returns:
-            A verified node-local snapshot or training table.
-        """
-        ray = _ray()
-        replica = ray.get(self.producer.replica_for.remote(node))
-        return ray.get(replica.load.remote(handle))
-
-
 @dataclass(frozen=True)
 class ComputeClusterHandle:
     """Serializable actor reference for loading pinned artifacts on worker nodes."""
 
-    _loader: Any
+    _producer: Any
 
     def load(self, handle: ArtifactHandle) -> Any:
         """Load an artifact locally, registering newly joined nodes on demand.
@@ -333,7 +260,8 @@ class ComputeClusterHandle:
         """
         ray = _ray()
         node = ray.get_runtime_context().get_node_id()
-        return ray.get(self._loader.load.remote(node, handle))
+        replica = ray.get(self._producer.replica_for.remote(node))
+        return ray.get(replica.load.remote(handle))
 
 
 class ComputeCluster:
@@ -403,20 +331,14 @@ class ComputeCluster:
             .remote(
                 settings,
                 str(get_scratch_dir().resolve()),
-                self.config.replica_connector or settings.root.connector,
             )
         )
         try:
             ray.get(self.producer.register.remote(), timeout=180)
-            loader = (
-                ray.remote(_Loader)
-                .options(num_cpus=0, max_restarts=0, max_concurrency=16)
-                .remote(self.producer)
-            )
         except BaseException:
             ray.kill(self.producer, no_restart=True)
             raise
-        self.handle = ComputeClusterHandle(loader)
+        self.handle = ComputeClusterHandle(self.producer)
         self._broken = False
 
     def _recover(self) -> None:
@@ -439,7 +361,6 @@ class ComputeCluster:
                     raise RuntimeError("No remote CPU node available for preparation.")
                 self._workers = workers
                 # A replica failure can leave the old producer alive on its CPU.
-                ray.kill(self.handle._loader, no_restart=True)
                 ray.kill(self.producer, no_restart=True)
                 self._start_producer()
 
@@ -549,7 +470,6 @@ class ComputeCluster:
         except ray.exceptions.RayActorError:
             logger.warning("Producer was already unavailable during cluster shutdown")
         finally:
-            ray.kill(self.handle._loader, no_restart=True)
             ray.kill(self.producer, no_restart=True)
 
 

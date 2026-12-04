@@ -75,7 +75,6 @@ from .orchestration import (
 )
 from .table import (
     CustomTrainingTable,
-    GeneratedTrainTableResult,
     PreparedCustomTrainingTable,
     TrainTableIngestResult,
     generate_custom_train_table,
@@ -540,30 +539,6 @@ def _resolved_task_options(
     }
 
 
-def materialize_generated_training_task(
-    request: TrainingWorkflowRequest,
-    task_dataset: TaskDatasetMaterializeSpec,
-    generated: GeneratedTrainTableResult,
-    *,
-    tt_id: str,
-    runtime: Any | None = None,
-) -> MaterializedTrainingTask:
-    """Ingest generated rows and materialize a selected graph/query task.
-
-    ``tt_id`` names a writable extension under the selected graph index.
-    Independent calls that reuse one generated staging directory must supply
-    distinct ids because DiskGraph ingest does not lock or reuse extensions.
-    """
-
-    ingested = ingest_train_table(
-        staging_dir=generated.staging_dir,
-        index_path=request.prepared_graph.index_path,
-        tt_id=tt_id,
-        runtime=runtime,
-    )
-    return materialize_ingested_training_task(request, task_dataset, ingested)
-
-
 def materialize_ingested_training_task(
     request: TrainingWorkflowRequest,
     task_dataset: TaskDatasetMaterializeSpec,
@@ -651,13 +626,13 @@ def materialize_training_task(
             request.custom_training_table,
             runtime=runtime,
         )
-    return materialize_generated_training_task(
-        request,
-        plan.task_dataset,
-        generated,
+    ingested = ingest_train_table(
+        staging_dir=generated.staging_dir,
+        index_path=request.prepared_graph.index_path,
         tt_id=plan.train_table.tt_id,
         runtime=runtime,
     )
+    return materialize_ingested_training_task(request, plan.task_dataset, ingested)
 
 
 def resolve_model_plan(
@@ -967,7 +942,7 @@ __all__ = [
     "TrainingPublisher",
     "TrainingWorkflowRequest",
     "build_training_task_plan",
-    "materialize_generated_training_task",
+    "materialize_ingested_training_task",
     "materialize_training_task",
     "prepare_training_request",
     "resolve_model_plan",

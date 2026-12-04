@@ -247,22 +247,19 @@ def test_multinode_native_preparation(
                 time.sleep(0.01)
             pytest.fail("Killed actor remained alive")
 
-        class FaultingLoader(cluster_module._Loader):
-            """Kill the selected replica after resolving it and before loading."""
+        def kill_replica_after_lookup(
+            reference: object, *args: object, **kwargs: object
+        ) -> object:
+            result = original_get(reference, *args, **kwargs)
+            if isinstance(result, ray.actor.ActorHandle):
+                ray.kill(result, no_restart=True)
+                wait_for_actor_death(result)
+            return result
 
-            def load(self, node: str, handle: ArtifactHandle) -> object:
-                replica = ray.get(self.producer.replica_for.remote(node))
-                ray.kill(replica, no_restart=True)
-                wait_for_actor_death(replica)
-                return ray.get(replica.load.remote(handle))
-
-        ray.kill(cluster.handle._loader, no_restart=True)
-        faulty = (
-            ray.remote(FaultingLoader).options(num_cpus=0).remote(original_producer)
-        )
-        cluster.handle = cluster_module.ComputeClusterHandle(faulty)
-        with pytest.raises(ray.exceptions.RayActorError):
-            query.generate_training_table(snapshot)
+        with monkeypatch.context() as failure_patch:
+            failure_patch.setattr(ray, "get", kill_replica_after_lookup)
+            with pytest.raises(ray.exceptions.RayActorError):
+                query.generate_training_table(snapshot)
         assert cluster._broken
         # Keep an explicit reference to prove recovery frees the producer's CPU.
         original_get(original_producer.register.remote(), timeout=30)
@@ -408,49 +405,37 @@ def test_table_graph_validation_precedes_request_sharing(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize("authentication", ["key", "role"])
-def test_explicit_writer_credentials_require_separate_replica_credentials(
+def test_trusted_cluster_accepts_the_publishers_identity(
     monkeypatch: pytest.MonkeyPatch,
     authentication: str,
 ) -> None:
-    """Publisher access keys are not implicitly broadcast to every replica."""
+    """Trusted replicas use the publisher's configured key or role."""
     from kumo.engine.connector import S3Connector, S3Identity
 
     monkeypatch.setattr("kumo.engine._mlops._require_writable", Mock())
-    writer_identity = (
+    identity = (
         S3Identity(access_key_id="publisher", secret_access_key="publisher")
         if authentication == "key"
         else S3Identity(role_arn="arn:aws:iam::123456789012:role/publisher")
     )
-    reader_identity = (
-        S3Identity(access_key_id="reader", secret_access_key="reader")
-        if authentication == "key"
-        else S3Identity(role_arn="arn:aws:iam::123456789012:role/reader")
-    )
-    publisher = S3Connector(
-        root_dir="s3://test-bucket/artifacts", identity=writer_identity
-    )
-    reader = S3Connector(
-        root_dir="s3://test-bucket/artifacts", identity=reader_identity
-    )
+    publisher = S3Connector(root_dir="s3://test-bucket/artifacts", identity=identity)
     settings = kumo.MLOps((publisher, "runs"))
-    with pytest.raises(ValueError, match="separate replica_connector"):
-        kumo.ComputeClusterConfig(settings)
-    with pytest.raises(ValueError, match="separate replica_connector"):
-        kumo.ComputeClusterConfig(settings, replica_connector=publisher)
-    config = kumo.ComputeClusterConfig(settings, replica_connector=reader)
-    assert config.replica_connector is reader
+
+    config = kumo.ComputeClusterConfig(settings)
+
+    assert config.mlops.root.connector is publisher
 
 
-def test_replica_does_not_require_remote_write_permissions(
+def test_replica_skips_publication_write_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reader identity can initialize replicas without a writable-root probe."""
+    """Replicas load artifacts without repeating the publication write probe."""
     previous = get_scratch_dir()
     connector = kumo.FileConnector(root_dir=str(tmp_path))
     monkeypatch.setattr(
         "kumo.engine._mlops._require_writable",
-        Mock(side_effect=AssertionError("reader attempted write probe")),
+        Mock(side_effect=AssertionError("replica attempted write probe")),
     )
     try:
         replica = cluster_module._Replica(
@@ -461,15 +446,22 @@ def test_replica_does_not_require_remote_write_permissions(
         kumo.configure(scratch_dir=previous)
 
 
-def test_loading_handle_has_no_producer_reference() -> None:
-    """Worker transport exposes the load proxy rather than producer control methods."""
-    from dataclasses import fields
+def test_loading_handle_resolves_the_requesting_nodes_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The handle uses the producer to locate the caller's local artifact replica."""
+    producer, replica, restored = Mock(), Mock(), object()
+    ray = Mock()
+    ray.get_runtime_context.return_value.get_node_id.return_value = "requesting-node"
+    ray.get.side_effect = [replica, restored]
+    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
+    runtime = cluster_module.ComputeClusterHandle(producer)
 
-    assert [field.name for field in fields(cluster_module.ComputeClusterHandle)] == [
-        "_loader"
-    ]
-    assert not hasattr(cluster_module._Loader, "shutdown")
-    assert not hasattr(cluster_module._Loader, "snapshot")
+    assert runtime.load(handle) is restored
+
+    producer.replica_for.remote.assert_called_once_with("requesting-node")
+    replica.load.remote.assert_called_once_with(handle)
 
 
 @pytest.mark.parametrize("node_label", ["ray.io/node-id", "ray.io/node_id"])
@@ -521,7 +513,7 @@ def test_shutdown_prevents_retained_cluster_recovery(
     with pytest.raises(RuntimeError, match="shut down"):
         runtime._coalesce(("unused",), Mock())
     runtime._start_producer.assert_not_called()
-    assert ray.kill.call_count == 2
+    assert ray.kill.call_count == 1
 
 
 def test_replica_rejects_artifact_paths_outside_its_root(tmp_path: Path) -> None:

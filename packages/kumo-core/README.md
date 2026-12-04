@@ -52,7 +52,7 @@ to the explicit argument. For existing generated rows, pass the table's
 saved effective generation settings. Resolved model-plan artifacts retain
 the historical section for compatibility.
 
-For a resumable runtime, use `prepare_training_request()`, `build_training_task_plan()`, and `materialize_generated_training_task()` as separate stages. The one-shot and staged forms call the same core functions; adapters must not implement their own task or training behavior.
+For a resumable runtime, use `prepare_training_request()`, `build_training_task_plan()`, `ingest_train_table()`, and `materialize_ingested_training_task()` as separate stages. The one-shot and staged forms call the same core functions; adapters must not implement their own task or training behavior.
 
 Materialization accepts the selected graph in `TrainingWorkflowRequest`, a `TaskDatasetMaterializeSpec`, the generated table artifacts, and a per-call `tt_id`. To train existing rows against another graph, build the task-dataset specification with `kumo_core.pquery.build_generated_training_task_dataset()` using that graph and the table's saved generation settings and required split stages. This does not rerun training-table generation or require its original combined plan.
 

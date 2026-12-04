@@ -121,13 +121,9 @@ snapshot = graph.snapshot()
 table = pquery.generate_training_table(snapshot)
 ```
 
-The Ray cluster must be trusted. Worker handles expose a load-only proxy rather
-than producer control methods, but they are not a security isolation boundary.
-For publisher access keys or an explicit publisher role, pass a separate
-`replica_connector` to `ComputeClusterConfig`. It must target the same storage
-root using a distinct reader identity with read-only permissions. Replicas do not
-probe for write access. Configure those permissions in the storage provider;
-ambient authentication resolves independently on each node.
+The Ray cluster must be trusted. The producer and replicas share the configured
+MLOps connector and authentication. Worker handles ask the producer for a
+node-local replica, then load artifacts directly from that replica.
 
 Snapshot and row generation run on one remote producer. Snapshot files stream
 to every targeted node as uploads finish. Each receiving replica downloads up to

@@ -168,12 +168,9 @@ a valid committed artifact that a retry reuses. Abort notifications apply only
 to uncommitted publication attempts; replicas discard their abandoned staging
 files after active downloads stop.
 
-ComputeCluster accepts a separate `replica_connector` for read-only access to the
-same root. An explicit publisher key or role requires a distinct reader identity;
-replicas do not receive that publisher credential and do not check write access.
-Storage IAM must grant the reader its read-only permissions. The loading handle
-contains a load-only proxy, while the Ray cluster itself remains a trusted
-execution environment.
+ComputeCluster assumes a trusted Ray cluster. The producer and its replicas share
+its configured MLOps connector and authentication. The loading handle asks the
+producer for a node-local replica, then loads artifacts directly from that replica.
 
 ## Train and register
 

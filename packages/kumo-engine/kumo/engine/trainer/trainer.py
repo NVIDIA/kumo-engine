@@ -1433,11 +1433,10 @@ class Trainer:
                               train_table: TrainingTable, run_dir: Path,
                               effective_plan: ModelPlan) -> Any:
         from kumo_core.training.table import (
-            GeneratedTrainTableResult,
             TrainTableIngestResult,
+            ingest_train_table,
         )
         from kumo_core.training.workflow import (
-            materialize_generated_training_task,
             materialize_ingested_training_task,
         )
 
@@ -1465,23 +1464,17 @@ class Trainer:
             effective_plan.column_processing.encoder_overrides)
         run_dir.mkdir(parents=True, exist_ok=True)
         if train_table._ingested_path is not None:
-            materialized = materialize_ingested_training_task(
-                workflow, task_dataset,
-                TrainTableIngestResult(
-                    str(train_table._ingested_path),
-                    str(train_table._ingested_path / 'manifest.json')),
-            )
+            ingested = TrainTableIngestResult(
+                str(train_table._ingested_path),
+                str(train_table._ingested_path / 'manifest.json'))
         else:
-            materialized = materialize_generated_training_task(
-                workflow,
-                task_dataset,
-                GeneratedTrainTableResult(
-                    train_table_path=str(train_table.train_table_path),
-                    manifest_path=str(train_table.manifest_path),
-                    staging_dir=str(train_table.staging_dir),
-                ),
+            ingested = ingest_train_table(
+                staging_dir=str(train_table.staging_dir),
+                index_path=workflow.prepared_graph.index_path,
                 tt_id=ingest_tt_id,
             )
+        materialized = materialize_ingested_training_task(
+            workflow, task_dataset, ingested)
         if (materialized.task.split.stage_counts.get('test') == 0
                 and not materialized.task.task_type.is_link_pred):
             raise ValueError('The test split is empty: shorten the query '

@@ -12,7 +12,6 @@ import pytest
 from kumoapi.model_plan import ModelPlan
 
 import kumo.engine as kumo
-from kumo.engine._artifact_publishers import ingest_table
 from kumo.engine._artifact_repository import ArtifactEvent, ArtifactRepository
 from kumo.engine._scratch import scoped_scratch_dir
 
@@ -59,7 +58,9 @@ def test_restore_ingested_table_without_generation_or_ingest(
         rows_handle = repo.publish_tt_rows(table)
         table = replace(table, _artifact_handle=rows_handle)
         assert ingest.call_count == 0
-        prepared = ingest_table(table, snapshot, settings, "tt-fit-example", receive)
+        prepared = ArtifactRepository(settings, receive).ingest_table(
+            table, snapshot, "tt-fit-example"
+        )
         handle = prepared.artifact_handle
         assert handle.kind == "ingested_training_table"
         extension = prepared._ingested_path
@@ -70,7 +71,7 @@ def test_restore_ingested_table_without_generation_or_ingest(
         }
         assert not (extension / "tt_ingest_spec.json").exists()
         assert (
-            ingest_table(table, snapshot, settings, "tt-fit-example").artifact_handle
+            repo.ingest_table(table, snapshot, "tt-fit-example").artifact_handle
             == handle
         )
         assert ingest.call_count == 1
@@ -186,10 +187,10 @@ def test_snapshot_handle_rejects_a_replaced_generation(
 
 
 @pytest.mark.parametrize("damage", [False, True])
-def test_snapshot_replica_reconciles_existing_export_files(
+def test_snapshot_replica_reconciles_missed_events_and_rejects_corrupt_files(
     graph: kumo.Graph, tmp_path: Path, damage: bool
 ) -> None:
-    """Existing manifests recover missed events and damaged partial snapshot files."""
+    """Manifests recover missed events; corrupted partial files fail verification."""
     settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
     repo = ArtifactRepository(settings)
     replica_root = tmp_path / "replica"
@@ -213,6 +214,11 @@ def test_snapshot_replica_reconciles_existing_export_files(
         snapshot = graph._snapshot_in_root("seconds", True, settings, (), receive)
     assert streamed
     with scoped_scratch_dir(replica_root):
+        if damage:
+            with pytest.raises(ValueError, match="checksum"):
+                repo.load(snapshot.artifact_handle)
+            assert not repo._cache(snapshot.artifact_handle).exists()
+            return
         restored = repo.load(snapshot.artifact_handle)
         assert isinstance(restored, kumo.GraphSnapshot)
         assert restored.id == snapshot.id

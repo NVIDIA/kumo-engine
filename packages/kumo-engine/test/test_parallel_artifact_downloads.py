@@ -265,7 +265,6 @@ def test_ray_replica_receives_files_in_parallel(
     ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
     producer = object.__new__(clusters._Producer)
     producer.settings = repo.settings
-    producer.reader = repo.connector
     producer.scratch = str(tmp_path / "ray-replica")
     producer.replicas = {}
     try:

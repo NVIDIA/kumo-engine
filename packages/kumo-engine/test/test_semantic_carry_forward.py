@@ -47,11 +47,28 @@ def _stub_generated_task_dataset_builder(monkeypatch):
     )
 
 
+def _stub_training_table_ingestion(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Capture native ingestion inputs while task tests use synthetic graph indexes."""
+    from kumo_core.training.table import TrainTableIngestResult
+
+    def ingest(
+        *, staging_dir: str, index_path: str, tt_id: str
+    ) -> TrainTableIngestResult:
+        extension = Path(index_path) / "train_tables" / tt_id
+        return TrainTableIngestResult(str(extension), str(extension / "manifest.json"))
+
+    ingestion = Mock(side_effect=ingest)
+    monkeypatch.setattr("kumo_core.training.table.ingest_train_table", ingestion)
+    return ingestion
+
+
 def _best_trainer(log_dir):
-    return SimpleNamespace(get_log_dir=lambda fit_mode: str(log_dir),
-                           published_fit_mode=lambda: None,
-                           original_log_dir=str(log_dir),
-                           refit_cfg=SimpleNamespace(refitted_trainval=False))
+    return SimpleNamespace(
+        get_log_dir=lambda fit_mode: str(log_dir),
+        published_fit_mode=lambda: None,
+        original_log_dir=str(log_dir),
+        refit_cfg=SimpleNamespace(refitted_trainval=False),
+    )
 
 
 def _write_prediction_shard(options, frame):
@@ -403,8 +420,9 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
             job_id=kwargs['run_id'],
             artifact_root=str(Path(kwargs['artifact_dir']) / 'task_dataset'))
 
-    def fake_materialize(request, task_dataset, generated, **kwargs):
-        calls.append((request, task_dataset, generated, kwargs.get('tt_id')))
+    def fake_materialize(request, task_dataset, ingested):
+        calls.append((request, task_dataset, ingested,
+                      Path(ingested.extension_path).name))
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
@@ -412,8 +430,9 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
     monkeypatch.setattr(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
+    ingestion = _stub_training_table_ingestion(monkeypatch)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -433,7 +452,7 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
     trainer.fit(train_table, snapshot=snapshot)
 
     assert len(calls) == len(built) == 1
-    request, task_dataset, generated, tt_id = calls[0]
+    request, task_dataset, ingested, tt_id = calls[0]
     assert trainer.model_plan is replacement
     assert request.model_plan.optimization.max_epochs == 7
     assert task_dataset.job_id in tt_id
@@ -441,9 +460,9 @@ def test_fit_consumes_generated_rows_with_fresh_task_metadata(
     assert built[0]['required_stages'] == ('train', 'val', 'test')
     assert built[0]['graph_index_path'] == str(snapshot.index_path)
     assert tt_id == built[0]['tt_id']
-    assert generated.train_table_path == str(train_table.train_table_path)
-    assert generated.manifest_path == str(train_table.manifest_path)
-    assert generated.staging_dir == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['staging_dir'] == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['index_path'] == request.prepared_graph.index_path
+    assert ingested.manifest_path == str(Path(ingested.extension_path) / 'manifest.json')
     assert request.training_table_generation_plan is generation_plan
     assert request.model_plan.training_table_generation == \
         CoreModelPlan().training_table_generation
@@ -537,14 +556,15 @@ def test_fit_materializes_existing_rows_against_explicit_snapshot(
     original = copy.deepcopy(train_table)
     calls = []
 
-    def fake_materialize(request, task_dataset, generated, **kwargs):
-        calls.append((request, task_dataset, generated))
+    def fake_materialize(request, task_dataset, ingested):
+        calls.append((request, task_dataset, ingested))
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
 
+    ingestion = _stub_training_table_ingestion(monkeypatch)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -565,14 +585,14 @@ def test_fit_materializes_existing_rows_against_explicit_snapshot(
 
     assert train_table == original
     assert len(calls) == 1
-    request, task_dataset, generated = calls[0]
+    request, task_dataset, ingested = calls[0]
     assert request.prepared_graph.index_id == updated_snapshot.id
     assert request.prepared_graph.index_path == str(updated_snapshot.index_path)
     features = task_dataset.feature_schema['node_types']['users']
     assert features['feature_columns'] == expected_features
-    assert generated.train_table_path == str(train_table.train_table_path)
-    assert generated.manifest_path == str(train_table.manifest_path)
-    assert generated.staging_dir == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['staging_dir'] == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['index_path'] == request.prepared_graph.index_path
+    assert ingested.manifest_path == str(Path(ingested.extension_path) / 'manifest.json')
     assert task_dataset.task_family == 'node_prediction'
     assert task_dataset.is_temporal is True
     assert task_dataset.required_stages == train_table.required_stages
@@ -613,15 +633,16 @@ def test_fit_uses_selected_graph_task_semantics_without_regenerating_rows(
                              incompatible_config)
     captured = {}
 
-    def fake_materialize(request, task_dataset, generated, **kwargs):
+    def fake_materialize(request, task_dataset, ingested):
         captured.update(request=request, task_dataset=task_dataset,
-                        generated=generated)
+                        ingested=ingested)
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
 
+    ingestion = _stub_training_table_ingestion(monkeypatch)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -644,7 +665,8 @@ def test_fit_uses_selected_graph_task_semantics_without_regenerating_rows(
     assert captured['request'].prepared_graph.index_id == selected.id
     assert captured['request'].prepared_graph.index_path == str(
         selected.index_path)
-    assert captured['generated'].staging_dir == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['staging_dir'] == str(train_table.staging_dir)
+    assert ingestion.call_args.kwargs['index_path'] == str(selected.index_path)
 
 
 def test_repeated_predict_calls_get_distinct_ingest_targets(
@@ -795,8 +817,8 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
             job_id=kwargs['run_id'],
             artifact_root=str(Path(kwargs['artifact_dir']) / 'task_dataset'))
 
-    def fake_materialize(request, task_dataset, generated, **kwargs):
-        tt_ids.append(kwargs.get('tt_id'))
+    def fake_materialize(request, task_dataset, ingested):
+        tt_ids.append(Path(ingested.extension_path).name)
         task_datasets.append(task_dataset)
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
@@ -805,8 +827,9 @@ def test_repeated_fit_calls_get_distinct_ingest_targets(snapshot, tmp_path,
     monkeypatch.setattr(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
+    _stub_training_table_ingestion(monkeypatch)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training',
@@ -880,9 +903,10 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
             job_id=kwargs['run_id'],
             artifact_root=str(Path(kwargs['artifact_dir']) / 'task_dataset'))
 
-    def fake_materialize(request, task_dataset, generated, **kwargs):
+    def fake_materialize(request, task_dataset, ingested):
         with records_lock:
-            records.append((kwargs['tt_id'], task_dataset, request.run_id))
+            records.append((Path(ingested.extension_path).name, task_dataset,
+                            request.run_id))
         return SimpleNamespace(task=Mock(spec=ResolvedNumericalTask, split=_SPLIT),
                                model_plan=CoreModelPlan(),
                                bundle_dir=str(tmp_path))
@@ -901,8 +925,9 @@ def test_concurrent_to_thread_fits_keep_loop_live_and_propagate_results(
     monkeypatch.setattr(
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         fake_build)
+    _stub_training_table_ingestion(monkeypatch)
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         fake_materialize)
     monkeypatch.setattr(
         'kumo_core.training.orchestration.run_callable_training', fake_train)

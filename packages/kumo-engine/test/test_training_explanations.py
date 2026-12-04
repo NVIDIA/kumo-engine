@@ -117,7 +117,11 @@ def test_fit_runs_shared_explanations_after_training(tmp_path, snapshot,
         'kumo.engine.trainer.trainer.build_generated_training_task_dataset',
         lambda **kwargs: SimpleNamespace(feature_schema={'node_types': {}}))
     monkeypatch.setattr(
-        'kumo_core.training.workflow.materialize_generated_training_task',
+        'kumo_core.training.table.ingest_train_table',
+        lambda **kwargs: SimpleNamespace(extension_path='extension',
+                                         manifest_path='manifest'))
+    monkeypatch.setattr(
+        'kumo_core.training.workflow.materialize_ingested_training_task',
         lambda *args, **kwargs: SimpleNamespace(
             task=Mock(spec=ResolvedNumericalTask, split=_SPLIT), model_plan=core_plan,
             bundle_dir=str(tmp_path)))
