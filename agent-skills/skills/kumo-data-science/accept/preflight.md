@@ -139,10 +139,35 @@ agent does not deduplicate or filter. Until the user confirms it, the table is t
 keyless — usable as an edge source, but not as an edge destination and not as the `FOR EACH`
 entity. Confirmation is what lifts that restriction, not the existence of a candidate.
 
+**When you cannot run a probe yourself, the notebook runs it; never ask the user to.** Do not
+send the user a probe query or ask for its counts, and do not hold the proposal for them. Tag the
+key `[inferred, unverified]`, say in the proposal that the notebook probes it, and go on through
+the gates. The notebook runs the same probe as a read-only check cell before `graph.snapshot()`,
+printing the three counts and stopping with the table, column and counts when
+`N_DISTINCT < N_NON_NULL` or `N_NON_NULL < N`. A count the user volunteers replaces the check.
+
+When a key repeats, test whether it is unique together with an **id-like** column that the table
+shares with the tables linking to it — a tenant, organisation, account or region id; never a
+time, amount or other measure, which can make any key look unique:
+`COUNT(DISTINCT <KEY>, <COL>) = COUNT(*)`. If one is, say the key is only unique within `<COL>`
+and suggest a single combined key built upstream; Kumo keys are one column, and the agent never
+builds one. If you cannot run the probe, do not ask the user to run it and do not take a go-ahead
+as its result: the notebook runs it before `graph.snapshot()` and stops when the key repeats
+(`kumoai-reference/references/troubleshooting_signals.md` §1).
+
 ## 4. Time column per table
 
 The first `TIMESTAMP*`, `DATE`, or `DATETIME` column, preferring names ending in `_AT`, `_TS`,
 `_TIME`, `_DATE`, or named `EVENT_TIME` / `TIMESTAMP`. A table with none is static.
+
+The time column decides which rows count as history and which fall into a target window, so the
+pick is never silent. On **every** table's time-column line — even with a single candidate, and
+even when the line came from a host-supplied preflight result — say why it was picked (the only
+timestamp column; named as the row's creation or event time; the first candidate by type and
+name) and list the table's **other** timestamp columns, or say there are none. When a table has
+more than one, ask in the proposal which one marks when the row's fact happened or became known,
+and say how to change it: name the column, and the notebook sets it as `time_column`. Names and
+values cannot settle this; the user does. A column not chosen is still placed in time by §5.
 
 For every time-ranged target aggregation, the table it references must have a usable
 `time_column`. If it does not, say so in the proposal and say what would make the task
@@ -169,12 +194,67 @@ Decide by semantic role, never by a fixed column-name list. Record every exclusi
 in the proposal. Where the role is genuinely ambiguous, do not invent one — show the column as an
 exclusion the user can overturn at the gate, rather than asking the user for column names.
 
+**An interval that ends before it starts.** When a row carries both ends of one interval — its
+time column and a later timestamp that closes the same interval (a delivery, resolution, end or
+expiry time), decided by semantic role — count the rows whose end precedes their start, whether
+or not the end column stays a feature. Excluding the end column (as future information, say)
+does not skip the count: the rows are still in the source, and the user still decides. Kumo
+accepts such rows without a check.
+
+```sql
+SELECT COUNT(*) AS N, SUM(CASE WHEN <END> < <START> THEN 1 ELSE 0 END) AS N_END_BEFORE_START
+FROM <DB>.<SCHEMA>.<TABLE>;
+```
+
+Report a nonzero count under `Not found` with the table, both columns and the count, and let the
+user decide; never correct, filter or drop those rows. When the preflight result in hand did not
+run this probe (a host-supplied result that read only key probes), name the pair in the proposal
+as not yet counted: the notebook counts it (`kumoai-reference/SKILL.md` Step 4).
+
 ## 6. Links
 
 A link is proposed when a column in table A has the **same name** as the primary key of table B
 (`FRAUD_EVENTS.CUSTOMER_ID → CUSTOMERS.CUSTOMER_ID`). Foreign-key constraints, if declared, are
 taken as well, where the source declares any. Nothing else is inferred — no fuzzy matching,
 no value overlap checks, no joins executed.
+
+**A link out of an event table must repeat.** For every link whose source is an event table (it
+has a time column and its rows are occurrences), probe the foreign key with the §3 count:
+`N_DISTINCT = N_NON_NULL` means no parent has more than one event, so no entity has a history to
+learn from — typically a per-event id where the stable entity id belongs. List it under
+`Not found` with the counts and whether the link was inferred or supplied, and ask for the stable
+id. A one-to-one link between two entity tables is normal and needs no probe. If the probe cannot
+run here, the notebook runs it before the snapshot and stops when it fails
+(`kumoai-reference/references/troubleshooting_signals.md` §2); a user's go-ahead is not a probe
+result.
+
+Each link line names its basis: `declared`, `same name`, or `[supplied]` for a link the user
+named. A column whose name only resembles another table's key — a prefix or suffix added, a
+synonym, an abbreviation (`buyer_id` or `xuser_id` beside `user_id`, `sku` beside `product_id`) —
+is never linked on that resemblance: list it under `Not found` as a possible link, say which key it
+might reference, and let the user name it. Once named, it is `[supplied]`, and the user's
+confirmation is the only basis it has.
+
+Value overlap never creates a link, but it is how every link is checked. For each link the graph
+uses, report the share of its non-null values found in the parent key, so a wrong link stands out:
+measured here when you can read rows (a scalar count, as for keys), otherwise by the notebook's link
+check before training (`hosts/<host>/runtime.md`), and shown on the link line as `coverage: not
+measured yet` until then. When it is measured, every link's share goes to the user; a low one means
+the link, or the parent table, is wrong.
+
+**Two links from one table to the same table** — both ends of a connection, a follow, a referral,
+a transfer — are a decision for the user, not two ordinary links. Kumo accepts both, but a query
+that aggregates across that table to the shared parent fails query validation with
+`Ambiguous link between tables` (the foreign key is not unique). Report the pair in the proposal,
+under `Not found`, and ask which the user wants:
+1. **One direction** — keep one link: the graph gets a single `Edge` for the column they name, and
+   the other column is left out of the table's columns.
+2. **Both, directed** — keep both links; fine as long as no query aggregates across that table to
+   the shared parent.
+3. **Undirected** — the user writes each row twice upstream, the second copy with the two columns
+   swapped, and the graph keeps one link.
+
+Propose, never apply: the notebook does not copy, swap or drop rows.
 
 ## 7. Seeds and table mode
 
@@ -205,11 +285,12 @@ Table mode: all-connected [default] — 7 of 7 tables reachable from the seeds
 Metadata
 - customers: primary key CUSTOMER_ID [inferred]
 - fraud_events: primary key EVENT_ID [inferred]
-- fraud_events: time column EVENT_AT [inferred]
+- fraud_events: time column EVENT_AT [inferred] — named as the event time; other timestamp
+  columns: RESOLVED_AT. Which one marks when the event happened? Name another to use it instead
 - ...
 
 Links
-- fraud_events.CUSTOMER_ID -> customers.CUSTOMER_ID [inferred]
+- fraud_events.CUSTOMER_ID -> customers.CUSTOMER_ID [inferred] — same name; coverage: 99.6% of non-null values found
 - ...
 
 Excluded columns
@@ -217,23 +298,30 @@ Excluded columns
 - fraud_events.DAYS_TO_RESOLVE [inferred] — duration of an interval that has not ended yet
 - ...
 
+Column types
+- <table>.<column> [inferred] — Kumo: <stype> (<rule>); its meaning: <stype> — <the user's choice>
+- ...
+
 Not found
 - payments: no primary key inferred [inferred] — treated as keyless; edge source only unless corrected
 - events: no usable time column [inferred] — a time-ranged target cannot reference this table
+- fraud_events: 37 of 120,000 rows have RESOLVED_AT before EVENT_AT [inferred] — reported, not corrected
 - ...
 
 Confirm, or correct any line (your values take precedence).
 ```
 
-`Excluded columns` and `Not found` are local availability-gate extensions to the confirmation
-format.
+`Excluded columns`, `Column types` and `Not found` are local availability-gate extensions to the
+confirmation format. `Column types` follows router Node 1c, *Column types*.
 
 ## 9. Never
 
 - Prepare, transform, aggregate or materialize **model inputs** — joining, cleaning,
   deduplicating, creating labels. A diagnostic scalar aggregate over source rows is permitted
-  solely as evidence for the proposal: row, distinct and null counts for a proposed or candidate key. Its
-  result is reported and then discarded; it is never written anywhere and never reaches training.
+  solely as evidence for the proposal: row, distinct and null counts for a proposed or candidate key,
+  the matched share of a proposed link (§6), and the count of rows whose interval ends before it
+  starts (§5). Its result is reported and then discarded; it is never written anywhere and never
+  reaches training.
 - Rank tables by relevance or drop tables the user did not ask to drop.
 - Proceed to PQL before the proposal is confirmed.
 - Ask the user for columns, types, keys or joins — with one exception: when §0 finds you cannot
