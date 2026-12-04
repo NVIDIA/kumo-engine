@@ -4,6 +4,7 @@
 """Publication, streaming replication, immutable reuse, and failure recovery."""
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -188,10 +189,17 @@ def test_later_upload_blocks_while_earlier_file_replicates(
     original = storage._open_output
     downloaded = threading.Event()
     later_closed = threading.Event()
+    later_opened = threading.Event()
+
+    @contextmanager
+    def two_workers(_items: object) -> Iterator[int]:
+        yield 2
 
     @contextmanager
     def blocked(filesystem, path: str, size: int):
         with original(filesystem, path, size) as stream:
+            if path.endswith("nested/b.bin"):
+                later_opened.set()
             yield stream
             if path.endswith("nested/b.bin"):
                 assert downloaded.wait(5)
@@ -201,12 +209,14 @@ def test_later_upload_blocks_while_earlier_file_replicates(
     def observe(event: ArtifactEvent) -> None:
         repo.receive(event)
         if event.action == "file" and event.relative_path == "a.bin":
+            assert later_opened.wait(5)
             assert not later_closed.is_set()
             assert (
                 repo._cache(event.handle).with_suffix(".staging") / "a.bin"
             ).read_bytes() == (source / "a.bin").read_bytes()
             downloaded.set()
 
+    monkeypatch.setattr("kumo_core.sources.object_store.copies", two_workers)
     monkeypatch.setattr(storage, "_open_output", blocked)
     repo.observer = observe
     with scoped_scratch_dir(tmp_path / "replica"):

@@ -292,12 +292,7 @@ class ArtifactRepository:
 
         from kumo.engine._manifest import SnapshotManifest
         from kumo.engine._mlops import snapshot_path
-        from kumo.engine._snapshot_io import (
-            _FORMAT,
-            _MANIFEST,
-            export,
-            export_location,
-        )
+        from kumo.engine._snapshot_io import export
 
         try:
             self.settings.locate(
@@ -306,19 +301,7 @@ class ArtifactRepository:
                 snapshot_path(snapshot),
             )
             path = self.settings.root.location("snapshots")
-            filesystem, root = _location(
-                self.connector, export_location(snapshot, path)
-            )
-            try:
-                marker = _read_json(filesystem, f"{root}/{_MANIFEST}")
-            except ValueError:
-                marker = None
-            if not (
-                isinstance(marker, dict)
-                and marker.get("format") == _FORMAT
-                and marker.get("snapshot_id") == snapshot.id
-            ):
-                export(snapshot, self.connector, path, self.observer)
+            export(snapshot, self.connector, path, self.observer)
             handle = self.lookup("snapshot", snapshot.id)
             if handle is None:
                 raise ValueError("Snapshot export is incomplete.")
@@ -435,6 +418,15 @@ class ArtifactRepository:
     ) -> ArtifactHandle:
         previous = self.lookup(kind, key)
         if previous is not None:
+            stored = self.manifest(previous)["metadata"]
+            if any(
+                stored.get(key) != metadata.get(key)
+                for key in ("rows", "snapshot")
+                if key in metadata or key in stored
+            ):
+                raise ValueError(
+                    "Fit ingestion identity belongs to different rows or snapshot."
+                )
             self.validate_remote(previous)
             return previous
         path = self._path(kind, key)
@@ -492,10 +484,10 @@ class ArtifactRepository:
                 filesystem.move(temporary, f"{root}/{_REFERENCE}")
             else:
                 _write(filesystem, f"{root}/{_REFERENCE}", reference)
-            self._notify("commit", handle)
         except BaseException:
             self._notify("abort", handle)
             raise
+        self._notify("commit", handle)
         return handle
 
     def load(
@@ -535,11 +527,11 @@ class ArtifactRepository:
                 if existing is not None:
                     local = Path(existing.index_path)
             if local is not None:
-                if not snapshots.holds_export(local, manifest):
-                    raise ValueError("Local snapshot does not match the pinned export.")
-                directory = local
-            else:
-                directory = self.materialize(handle)
+                try:
+                    snapshots._verify(handle.path, local, manifest)
+                except (ValueError, FileNotFoundError):
+                    local = None
+            directory = self.materialize(handle) if local is None else local
             snapshot = GraphSnapshot(
                 manifest["snapshot_id"],
                 directory,
@@ -784,6 +776,10 @@ class ArtifactRepository:
         if event.action == "abort":
             with FileLock(f"{cache}.lock"):
                 aborted.touch()
+                with _file_locks(cache, (), all_stripes=True):
+                    staging = cache.with_suffix(".staging")
+                    if staging.exists():
+                        shutil.rmtree(staging)
             return
         if event.action != "file":
             return
@@ -892,8 +888,14 @@ class ArtifactRepository:
         cache.parent.mkdir(parents=True, exist_ok=True)
         with FileLock(f"{cache}.lock"):
             if cache.is_dir():
-                snapshots._verify(handle.path, cache, manifest)
-                return cache
+                try:
+                    snapshots._verify(handle.path, cache, manifest)
+                except ValueError as error:
+                    logger.warning(
+                        "Repairing damaged snapshot cache %s: %s", cache, error
+                    )
+                else:
+                    return cache
             _, root = _location(self.connector, handle.path)
             index_manifest, files, provenance = snapshots._index_files(
                 handle.path, f"{root}/{handle.generation}", manifest, self.connector
@@ -919,7 +921,17 @@ class ArtifactRepository:
                 (staging / snapshots._EXPORT_IDENTITY).write_text(
                     snapshots.export_identity(manifest)
                 )
-                os.replace(staging, cache)
+                damaged = cache.with_suffix(f".damaged-{uuid4().hex}")
+                if cache.exists():
+                    os.replace(cache, damaged)
+                try:
+                    os.replace(staging, cache)
+                except OSError:
+                    if damaged.exists():
+                        os.replace(damaged, cache)
+                    raise
+                if damaged.exists():
+                    shutil.rmtree(damaged)
         return cache
 
     @staticmethod
@@ -944,7 +956,9 @@ def _build_id(index: Path) -> str:
 
 
 @contextmanager
-def _file_locks(cache: Path, names: Iterable[str]) -> Iterator[None]:
+def _file_locks(
+    cache: Path, names: Iterable[str], *, all_stripes: bool = False
+) -> Iterator[None]:
     """Fence each file against duplicate downloads and whole-artifact finalization."""
     directory = cache.with_suffix(".file-locks")
     directory.mkdir(parents=True, exist_ok=True)
@@ -955,6 +969,6 @@ def _file_locks(cache: Path, names: Iterable[str]) -> Iterator[None]:
             % _DOWNLOAD_LOCKS
             for name in names
         }
-        for stripe in sorted(stripes):
+        for stripe in range(_DOWNLOAD_LOCKS) if all_stripes else sorted(stripes):
             locks.enter_context(FileLock(str(directory / str(stripe))))
         yield

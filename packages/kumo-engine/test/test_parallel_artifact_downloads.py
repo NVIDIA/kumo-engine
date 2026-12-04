@@ -5,7 +5,7 @@
 
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import copy_context
@@ -251,6 +251,7 @@ def test_ray_replica_receives_files_in_parallel(
     ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
     producer = object.__new__(clusters._Producer)
     producer.settings = repo.settings
+    producer.reader = repo.connector
     producer.scratch = str(tmp_path / "ray-replica")
     producer.replicas = {}
     try:
@@ -271,3 +272,63 @@ def test_ray_replica_receives_files_in_parallel(
     finally:
         producer.shutdown()
         ray.shutdown()
+
+
+def test_abort_waits_for_writers_then_discards_staging(
+    published: tuple[ArtifactRepository, ArtifactHandle, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aborts reclaim staged bytes after active writers stop, fencing late events."""
+    repo, handle, source = published
+    original_fetch = repo._fetch
+    original_locks = artifacts._file_locks
+    writing = threading.Event()
+    aborting = threading.Event()
+    release = threading.Event()
+
+    def fetch(
+        handle: ArtifactHandle,
+        name: str,
+        expected: int | dict[str, int | str],
+        staging: Path,
+    ) -> None:
+        if name == "file-1.bin":
+            writing.set()
+            assert release.wait(10)
+        original_fetch(handle, name, expected, staging)
+
+    @contextmanager
+    def locks(
+        cache: Path, names: Iterable[str], *, all_stripes: bool = False
+    ) -> Iterator[None]:
+        if all_stripes:
+            aborting.set()
+        with original_locks(cache, names, all_stripes=all_stripes):
+            yield
+
+    with scoped_scratch_dir(tmp_path / "replica"), ThreadPoolExecutor(2) as pool:
+        file = source / "file-0.bin"
+        repo.receive(ArtifactEvent("file", handle, file.name, file.stat().st_size))
+        monkeypatch.setattr(repo, "_fetch", fetch)
+        monkeypatch.setattr(artifacts, "_file_locks", locks)
+        event = ArtifactEvent(
+            "file", handle, "file-1.bin", (source / "file-1.bin").stat().st_size
+        )
+        receiving = pool.submit(copy_context().run, repo.receive, event)
+        try:
+            assert writing.wait(10)
+            stopped = pool.submit(
+                copy_context().run, repo.receive, ArtifactEvent("abort", handle)
+            )
+            assert aborting.wait(10)
+            assert repo._cache(handle).with_suffix(".aborted").exists()
+            with pytest.raises(TimeoutError):
+                stopped.result(timeout=0.1)
+        finally:
+            release.set()
+        receiving.result(timeout=10)
+        stopped.result(timeout=10)
+        assert not repo._cache(handle).with_suffix(".staging").exists()
+        repo.receive(event)
+        assert not repo._cache(handle).with_suffix(".staging").exists()

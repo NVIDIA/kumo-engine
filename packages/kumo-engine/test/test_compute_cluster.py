@@ -16,6 +16,7 @@ from kumoapi.model_plan import ModelPlan
 import kumo.engine as kumo
 from kumo.engine import _compute_cluster as cluster_module
 from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
+from kumo.engine._scratch import get_scratch_dir
 
 
 def test_cluster_requires_both_storage_kinds(tmp_path: Path) -> None:
@@ -71,12 +72,14 @@ def test_matching_concurrent_calls_share_one_generation() -> None:
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._lock = threading.Lock()
     runtime._inflight = {}
+    runtime.producer = Mock()
+    runtime.handle = Mock()
     entered = threading.Event()
     release = threading.Event()
     result = object()
     calls = []
 
-    def generate():
+    def generate(_producer: object, _handle: object) -> object:
         calls.append(1)
         entered.set()
         assert release.wait(5)
@@ -163,8 +166,25 @@ def test_multinode_native_preparation(
 
     topology = Cluster()
     topology.add_node(num_cpus=0, include_dashboard=False)
+    busy_node = topology.add_node(num_cpus=1)
     topology.add_node(num_cpus=1)
     ray.init(address=topology.address, log_to_driver=False)
+    previous_scratch = get_scratch_dir()
+
+    @ray.remote(num_cpus=1)
+    class Busy:
+        """Reserve the first eligible worker CPU for the placement regression."""
+
+        def ready(self) -> bool:
+            """Report that this actor owns its CPU reservation."""
+            return True
+
+    busy = Busy.options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(
+            busy_node.node_id, soft=False
+        )
+    ).remote()
+    ray.get(busy.ready.remote())
     try:
         settings = kumo.MLOps(str(tmp_path / "shared"), on_error="raise")
         kumo.configure(
@@ -213,10 +233,7 @@ def test_multinode_native_preparation(
         assert cluster is not None
         runtime = cluster.handle
         original_producer = cluster.producer
-        driver_node = ray.get_runtime_context().get_node_id()
-        replica = ray.get(original_producer.replica_for.remote(driver_node))
         original_get = ray.get
-        failed_replica = False
 
         def wait_for_actor_death(actor: ray.actor.ActorHandle) -> None:
             deadline = time.monotonic() + 30
@@ -228,22 +245,22 @@ def test_multinode_native_preparation(
                 time.sleep(0.01)
             pytest.fail("Killed actor remained alive")
 
-        def kill_replica_during_load(
-            reference: object, *args: object, **kwargs: object
-        ) -> object:
-            nonlocal failed_replica
-            result = original_get(reference, *args, **kwargs)
-            if getattr(result, "_actor_id", None) == replica._actor_id:
+        class FaultingLoader(cluster_module._Loader):
+            """Kill the selected replica after resolving it and before loading."""
+
+            def load(self, node: str, handle: ArtifactHandle) -> object:
+                replica = ray.get(self.producer.replica_for.remote(node))
                 ray.kill(replica, no_restart=True)
                 wait_for_actor_death(replica)
-                failed_replica = True
-            return result
+                return ray.get(replica.load.remote(handle))
 
-        with monkeypatch.context() as loading_patch:
-            loading_patch.setattr(ray, "get", kill_replica_during_load)
-            with pytest.raises(ray.exceptions.RayActorError):
-                query.generate_training_table(snapshot)
-        assert failed_replica
+        ray.kill(cluster.handle._loader, no_restart=True)
+        faulty = (
+            ray.remote(FaultingLoader).options(num_cpus=0).remote(original_producer)
+        )
+        cluster.handle = cluster_module.ComputeClusterHandle(faulty)
+        with pytest.raises(ray.exceptions.RayActorError):
+            query.generate_training_table(snapshot)
         assert cluster._broken
         # Keep an explicit reference to prove recovery frees the producer's CPU.
         original_get(original_producer.register.remote(), timeout=30)
@@ -300,15 +317,15 @@ def test_multinode_native_preparation(
             ).remote(runtime, ingested.artifact_handle)
         )
         assert loaded == (table.id, True, True)
-        replicas = ray.get(runtime._producer.register.remote())
+        replicas = ray.get(cluster.producer.register.remote())
         ray.kill(replicas[node], no_restart=True)
         wait_for_actor_death(replicas[node])
         assert (
             query.generate_training_table(snapshot).artifact_handle
             == table.artifact_handle
         )
-        ray.kill(runtime._producer, no_restart=True)
-        wait_for_actor_death(runtime._producer)
+        ray.kill(cluster.producer, no_restart=True)
+        wait_for_actor_death(cluster.producer)
         with pytest.raises(ray.exceptions.RayActorError):
             query.generate_training_table(snapshot)
         assert (
@@ -324,3 +341,153 @@ def test_multinode_native_preparation(
         finally:
             ray.shutdown()
             topology.shutdown()
+            kumo.configure(scratch_dir=previous_scratch)
+
+
+def test_stale_failure_does_not_break_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old producer's delayed failure cannot invalidate its replacement."""
+
+    class ActorUnavailable(RuntimeError):
+        """Stand in for Ray actor errors without starting a cluster."""
+
+    ray = Mock()
+    ray.exceptions.RayActorError = ActorUnavailable
+    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._lock = threading.Lock()
+    runtime._inflight = {}
+    runtime.producer = object()
+    runtime.handle = object()
+    runtime._broken = False
+    old = runtime.producer
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fail(producer: object, handle: object) -> None:
+        assert producer is old
+        entered.set()
+        assert release.wait(5)
+        raise ActorUnavailable("old producer failed")
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(runtime._coalesce, ("old",), fail)
+        try:
+            assert entered.wait(5)
+            with runtime._lock:
+                runtime.producer = object()
+                runtime.handle = object()
+                runtime._broken = False
+        finally:
+            release.set()
+        with pytest.raises(ActorUnavailable):
+            future.result(timeout=5)
+    assert not runtime._broken
+
+
+def test_table_graph_validation_precedes_request_sharing(tmp_path: Path) -> None:
+    """An invalid caller cannot receive a valid caller's coalesced result."""
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._recover = Mock()
+    runtime._coalesce = Mock()
+    handle = ArtifactHandle("snapshot", "graph-a@" + "a" * 16, "a" * 32, "snapshots/a")
+    snapshot = kumo.GraphSnapshot(
+        handle.key, tmp_path, {}, _version="a" * 64, _artifact_handle=handle
+    )
+    query = kumo.PredictiveQuery(
+        Mock(id="graph-b"), "PREDICT COUNT(events.*) FOR EACH users.ID"
+    )
+    with pytest.raises(ValueError, match="graph"):
+        runtime.table(query, snapshot, None)
+    runtime._coalesce.assert_not_called()
+
+
+@pytest.mark.parametrize("authentication", ["key", "role"])
+def test_explicit_writer_credentials_require_separate_replica_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    authentication: str,
+) -> None:
+    """Publisher access keys are not implicitly broadcast to every replica."""
+    from kumo.engine.connector import S3Connector, S3Identity
+
+    monkeypatch.setattr("kumo.engine._mlops._require_writable", Mock())
+    writer_identity = (
+        S3Identity(access_key_id="publisher", secret_access_key="publisher")
+        if authentication == "key"
+        else S3Identity(role_arn="arn:aws:iam::123456789012:role/publisher")
+    )
+    reader_identity = (
+        S3Identity(access_key_id="reader", secret_access_key="reader")
+        if authentication == "key"
+        else S3Identity(role_arn="arn:aws:iam::123456789012:role/reader")
+    )
+    publisher = S3Connector(
+        root_dir="s3://test-bucket/artifacts", identity=writer_identity
+    )
+    reader = S3Connector(
+        root_dir="s3://test-bucket/artifacts", identity=reader_identity
+    )
+    settings = kumo.MLOps((publisher, "runs"))
+    with pytest.raises(ValueError, match="separate replica_connector"):
+        kumo.ComputeClusterConfig(settings)
+    with pytest.raises(ValueError, match="separate replica_connector"):
+        kumo.ComputeClusterConfig(settings, replica_connector=publisher)
+    config = kumo.ComputeClusterConfig(settings, replica_connector=reader)
+    assert config.replica_connector is reader
+
+
+def test_replica_does_not_require_remote_write_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reader identity can initialize replicas without a writable-root probe."""
+    previous = get_scratch_dir()
+    connector = kumo.FileConnector(root_dir=str(tmp_path))
+    monkeypatch.setattr(
+        "kumo.engine._mlops._require_writable",
+        Mock(side_effect=AssertionError("reader attempted write probe")),
+    )
+    try:
+        replica = cluster_module._Replica(
+            connector, "", str(tmp_path), str(tmp_path / "scratch")
+        )
+        assert not replica.repo.settings.kinds
+    finally:
+        kumo.configure(scratch_dir=previous)
+
+
+def test_loading_handle_has_no_producer_reference() -> None:
+    """Worker transport exposes the load proxy rather than producer control methods."""
+    from dataclasses import fields
+
+    assert [field.name for field in fields(cluster_module.ComputeClusterHandle)] == [
+        "_loader"
+    ]
+    assert not hasattr(cluster_module._Loader, "shutdown")
+    assert not hasattr(cluster_module._Loader, "snapshot")
+
+
+@pytest.mark.parametrize("node_label", ["ray.io/node-id", "ray.io/node_id"])
+def test_producer_scheduling_supports_ray_node_label_versions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, node_label: str
+) -> None:
+    """Both supported Ray node-ID spellings constrain placement to CPU workers."""
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
+    runtime._workers = ["worker-a", "worker-b"]
+    ray = Mock()
+    ray.nodes.return_value = [
+        {"NodeID": node, "Labels": {node_label: node}} for node in runtime._workers
+    ]
+    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+
+    runtime._start_producer()
+
+    strategy = ray.remote.return_value.options.call_args_list[0].kwargs[
+        "scheduling_strategy"
+    ]
+    expression = strategy.hard[0]
+    assert expression.key == node_label
+    assert set(expression.operator.values) == set(runtime._workers)
+    ray.get.assert_called_once()

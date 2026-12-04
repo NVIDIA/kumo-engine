@@ -365,7 +365,7 @@ def _load_local(connector: Any, path: str, root: str,
         result = _loaded(store, handle)
         if result is not None and holds_export(Path(result.index_path),
                                                manifest):
-            return result
+            return result, manifest
         legacy = Path(store.staging_path(handle))
         target = Path(store.import_staging_path(handle))
         try:
@@ -376,7 +376,7 @@ def _load_local(connector: Any, path: str, root: str,
                     if existing is not None:
                         if not holds_export(Path(existing.index_path), manifest):
                             raise ValueError(f'Conflicting contents for index build {build_id}')
-                        return store.publish_import(handle, existing)
+                        return store.publish_import(handle, existing), manifest
                 elif target != legacy:
                     raise ValueError('An ID-less export cannot replace a retained legacy snapshot or checkpoint')
                 load_into(connector, path, root, manifest, target)
@@ -386,6 +386,7 @@ def _load_local(connector: Any, path: str, root: str,
                         or newer['snapshot_id'] != manifest['snapshot_id']):
                     raise
                 load_into(connector, path, newer_root, newer, target)
+                manifest = newer
             result = store.publish_import(handle, DiskgraphIngestResult.for_index(target))
         finally:
             if target != legacy:
@@ -394,7 +395,7 @@ def _load_local(connector: Any, path: str, root: str,
     if result is None:
         raise RuntimeError(f'The snapshot loaded from {path} did not pass '
                            'its integrity check.')
-    return result
+    return result, manifest
 
 
 def _snapshot_id(graph_key: str, data_version: str) -> str:
@@ -532,7 +533,7 @@ class GraphSnapshot:
             report_other_graph(
                 f"Snapshot at {path} was taken of another graph.",
                 graph._graph_config, manifest['graph_config'], stacklevel=2)
-        result = _load_local(connector, path, root, manifest)
+        result, manifest = _load_local(connector, path, root, manifest)
         snapshot = cls(id=manifest['snapshot_id'],
                        index_path=Path(result.index_path),
                        _version=manifest['data_version'],
@@ -900,6 +901,8 @@ class Graph:
                     raise_on_error(settings, error, 'Graph.snapshot cache')
                 else:
                     if cached is not None:
+                        events.emit('snapshot_ended', params={
+                            'snapshot_id': cached.id, 'reused': True})
                         return cached
             snapshot = self._snapshot_no_lock(graph_key, persist_dir,
                                               timestamp_precision,

@@ -267,7 +267,7 @@ class FileConnector(Connector):
         self._config = FileConnectorConfig(str(root))
 
         self._constructor_settings = {
-            'root_dir': root_dir,
+            'root_dir': str(root),
         }
 
     @property

@@ -13,6 +13,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from kumoapi.data_source import (
+    ADLSAmbientIdentityConfig,
+    DatabricksAuthenticationKind,
+    GoogleAmbientAuthentication,
+    S3AmbientAuthentication,
+)
+
 from kumo.engine._artifact_publishers import ingest_table
 from kumo.engine._artifact_repository import (
     _DOWNLOAD_WORKERS,
@@ -34,6 +41,9 @@ class ComputeClusterConfig:
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
+        replica_connector: Connector to the same root using read-only access. Required
+            when the publisher carries explicit credentials; otherwise worker-local
+            ambient authentication may be shared.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -41,10 +51,46 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
+    replica_connector: Connector | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mlops, MLOps):
             raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
+        publisher = self.mlops.root.connector
+        reader = self.replica_connector
+        principal = publisher._principal
+        ambient = principal is None or (
+            isinstance(principal.config, ADLSAmbientIdentityConfig)
+            or isinstance(
+                getattr(principal.config, "authentication", None),
+                (S3AmbientAuthentication, GoogleAmbientAuthentication),
+            )
+            or getattr(principal.config, "authentication", None)
+            == DatabricksAuthenticationKind.AMBIENT
+        )
+        same_identity = (
+            principal is not None
+            and reader is not None
+            and reader._principal is not None
+            and reader._principal.config == principal.config
+            and reader._principal.credentials == principal.credentials
+        )
+        if not ambient and (reader is None or same_identity):
+            raise ValueError(
+                "Explicit publisher credentials or roles require a separate "
+                "replica_connector with read-only access."
+            )
+        if reader is not None and (
+            reader.source_type != publisher.source_type
+            or reader.config != publisher.config
+            or (
+                principal is not None
+                and reader._principal is not None
+                and getattr(principal.config, "connection", None)
+                != getattr(reader._principal.config, "connection", None)
+            )
+        ):
+            raise ValueError("replica_connector must address the same artifact root.")
         if not {"snapshot", "training_table"} <= self.mlops.kinds:
             raise ValueError(
                 "ComputeCluster needs snapshot and training_table storage."
@@ -67,7 +113,7 @@ class _Replica:
         settings = MLOps(
             (connector, path),
             tracking=None,
-            store=("snapshot", "training_table"),
+            store=False,
             on_error="raise",
         )
         object.__setattr__(settings, "root", replace(settings.root, _uri=uri))
@@ -90,17 +136,12 @@ class _Replica:
 
 
 class _Producer:
-    def __init__(self, connector: Connector, path: str, uri: str, scratch: str) -> None:
+    def __init__(self, settings: MLOps, scratch: str, reader: Connector) -> None:
         import kumo.settings
 
         kumo.settings.configure(scratch_dir=scratch)
-        self.settings = MLOps(
-            (connector, path),
-            tracking=None,
-            store=("snapshot", "training_table"),
-            on_error="raise",
-        )
-        object.__setattr__(self.settings, "root", replace(self.settings.root, _uri=uri))
+        self.settings = settings
+        self.reader = reader
         self.scratch = scratch
         self.replicas: dict[str, Any] = {}
         self.rows: dict[ArtifactHandle, Any] = {}
@@ -131,7 +172,7 @@ class _Producer:
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node, soft=False),
             )
             .remote(
-                self.settings.root.connector,
+                self.reader,
                 self.settings.root.path,
                 self.settings.root._uri,
                 self.scratch,
@@ -211,7 +252,9 @@ class _Producer:
             handle = repo.lookup("training_table", key)
             if handle is None:
                 return None
-            loaded = repo.load(handle)
+            loaded = self.rows.get(handle)
+            if loaded is None:
+                loaded = repo.load(handle)
             assert isinstance(loaded, TrainingTable)
             return loaded
 
@@ -243,11 +286,36 @@ class _Producer:
         self.replicas.clear()
 
 
+class _Loader:
+    """Route loads without exporting producer operations to caller tasks.
+
+    Args:
+        producer: Internal producer actor used to locate node-local replicas.
+    """
+
+    def __init__(self, producer: Any) -> None:
+        self.producer = producer
+
+    def load(self, node: str, handle: ArtifactHandle) -> Any:
+        """Restore an artifact on the requesting node through its replica.
+
+        Args:
+            node: Ray node ID of the requesting task.
+            handle: Pinned artifact reference to restore.
+
+        Returns:
+            A verified node-local snapshot or training table.
+        """
+        ray = _ray()
+        replica = ray.get(self.producer.replica_for.remote(node))
+        return ray.get(replica.load.remote(handle))
+
+
 @dataclass(frozen=True)
 class ComputeClusterHandle:
     """Serializable actor reference for loading pinned artifacts on worker nodes."""
 
-    _producer: Any
+    _loader: Any
 
     def load(self, handle: ArtifactHandle) -> Any:
         """Load an artifact locally, registering newly joined nodes on demand.
@@ -263,8 +331,7 @@ class ComputeClusterHandle:
         """
         ray = _ray()
         node = ray.get_runtime_context().get_node_id()
-        replica = ray.get(self._producer.replica_for.remote(node))
-        return ray.get(replica.load.remote(handle))
+        return ray.get(self._loader.load.remote(node, handle))
 
 
 class ComputeCluster:
@@ -289,38 +356,64 @@ class ComputeCluster:
         self.config = config
         self._lock = threading.Lock()
         self._inflight: dict[tuple, Future] = {}
-        self._worker = workers[0]
+        self._workers = workers
         self._broken = False
         self._start_producer()
 
     def _start_producer(self) -> None:
         from ray.util.scheduling_strategies import (
-            NodeAffinitySchedulingStrategy,
+            In,
+            NodeLabelSchedulingStrategy,
         )
 
         ray = _ray()
+        nodes = [node for node in ray.nodes() if node["NodeID"] in self._workers]
+        node_label = next(
+            (
+                key
+                for key in ("ray.io/node-id", "ray.io/node_id")
+                if nodes
+                and all(
+                    node.get("Labels", {}).get(key) == node["NodeID"] for node in nodes
+                )
+            ),
+            None,
+        )
+        if node_label is None:
+            raise RuntimeError("Remote CPU nodes must expose Ray node-ID labels.")
+        settings = replace(
+            self.config.mlops,
+            tracking=None,
+            registry=None,
+            on_error="raise",
+            store=("snapshot", "training_table"),
+        )
         self.producer = (
             ray.remote(_Producer)
             .options(
                 num_cpus=1,
                 max_restarts=0,
-                scheduling_strategy=NodeAffinitySchedulingStrategy(
-                    self._worker, soft=False
+                scheduling_strategy=NodeLabelSchedulingStrategy(
+                    {node_label: In(*self._workers)}
                 ),
             )
             .remote(
-                self.config.mlops.root.connector,
-                self.config.mlops.root.path,
-                self.config.mlops.root._uri,
+                settings,
                 str(get_scratch_dir().resolve()),
+                self.config.replica_connector or settings.root.connector,
             )
         )
         try:
-            ray.get(self.producer.register.remote())
+            ray.get(self.producer.register.remote(), timeout=180)
+            loader = (
+                ray.remote(_Loader)
+                .options(num_cpus=0, max_restarts=0, max_concurrency=16)
+                .remote(self.producer)
+            )
         except BaseException:
             ray.kill(self.producer, no_restart=True)
             raise
-        self.handle = ComputeClusterHandle(self.producer)
+        self.handle = ComputeClusterHandle(loader)
         self._broken = False
 
     def _recover(self) -> None:
@@ -340,28 +433,34 @@ class ComputeCluster:
                         raise RuntimeError(
                             "No remote CPU node available for preparation."
                         )
-                    self._worker = workers[0]
+                    self._workers = workers
                     # A replica failure can leave the old producer alive on its CPU.
+                    ray.kill(self.handle._loader, no_restart=True)
                     ray.kill(self.producer, no_restart=True)
                     self._start_producer()
 
-    def _coalesce(self, key: tuple, operation: Callable[[], Any]) -> Any:
+    def _coalesce(
+        self, key: tuple, operation: Callable[[Any, ComputeClusterHandle], Any]
+    ) -> Any:
         with self._lock:
             future = self._inflight.get(key)
             owner = future is None
             if owner:
+                producer, handle = self.producer, self.handle
                 future = Future()
                 self._inflight[key] = future
         assert future is not None
         if not owner:
             return future.result()
         try:
-            result = operation()
+            result = operation(producer, handle)
             future.set_result(result)
             return result
         except BaseException as error:
             if isinstance(error, _ray().exceptions.RayActorError):
-                self._broken = True
+                with self._lock:
+                    if producer is self.producer:
+                        self._broken = True
             future.set_exception(error)
             raise
         finally:
@@ -379,10 +478,8 @@ class ComputeCluster:
         self._recover()
         return self._coalesce(
             ("snapshot", graph.id, precision, record_sources),
-            lambda: self.handle.load(
-                _ray().get(
-                    self.producer.snapshot.remote(graph, precision, record_sources)
-                )
+            lambda producer, runtime: runtime.load(
+                _ray().get(producer.snapshot.remote(graph, precision, record_sources))
             ),
         )
 
@@ -390,14 +487,15 @@ class ComputeCluster:
         self, query: Any, snapshot: Any, plan: Any, mlops: MLOps | None = None
     ) -> Any:
         _validate_generation_mlops(mlops)
+        query._require_matching_snapshot(snapshot)
         self._recover()
         handle = snapshot._artifact_handle
         if not isinstance(handle, ArtifactHandle):
             raise TypeError("Cluster preparation needs a cluster-published snapshot.")
         return self._coalesce(
             ("table", query.query, handle, repr(plan)),
-            lambda: self.handle.load(
-                _ray().get(self.producer.table.remote(query, handle, plan))
+            lambda producer, runtime: runtime.load(
+                _ray().get(producer.table.remote(query, handle, plan))
             ),
         )
 
@@ -427,8 +525,8 @@ class ComputeCluster:
             raise TypeError("Remote fit ingestion expects generated rows.")
         return self._coalesce(
             ("ingest", rows, snapshot_handle, tt_id),
-            lambda: self.handle.load(
-                _ray().get(self.producer.ingest.remote(rows, snapshot_handle, tt_id))
+            lambda producer, runtime: runtime.load(
+                _ray().get(producer.ingest.remote(rows, snapshot_handle, tt_id))
             ),
         )
 
@@ -439,6 +537,7 @@ class ComputeCluster:
         except ray.exceptions.RayActorError:
             logger.warning("Producer was already unavailable during cluster shutdown")
         finally:
+            ray.kill(self.handle._loader, no_restart=True)
             ray.kill(self.producer, no_restart=True)
 
 

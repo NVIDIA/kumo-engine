@@ -162,7 +162,18 @@ separately under
 `native_training_tables/<fit-id>/` and bound to the snapshot selected by the fit.
 Only these native extension bundles use inventories. Existing snapshot exports and
 MLOps row exports retain their formats. Ingestion and transfer failures propagate
-regardless of the model-tracking `on_error` policy.
+regardless of the model-tracking `on_error` policy. Storage publication commits
+before all replica acknowledgements finish: a failed replication call can leave
+a valid committed artifact that a retry reuses. Abort notifications apply only
+to uncommitted publication attempts; replicas discard their abandoned staging
+files after active downloads stop.
+
+ComputeCluster accepts a separate `replica_connector` for read-only access to the
+same root. An explicit publisher key or role requires a distinct reader identity;
+replicas do not receive that publisher credential and do not check write access.
+Storage IAM must grant the reader its read-only permissions. The loading handle
+contains a load-only proxy, while the Ray cluster itself remains a trusted
+execution environment.
 
 ## Train and register
 

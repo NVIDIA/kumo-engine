@@ -335,6 +335,11 @@ class PredictiveQuery:
                                        generation_plan)
             cached = reuse(descriptor, seed)
             if cached is not None:
+                import shutil
+
+                if (run_dir != cached.staging_dir
+                        and run_dir not in cached.staging_dir.parents):
+                    shutil.rmtree(run_dir)
                 return cached
         generated = generate_train_table(task_plan.train_table)
 

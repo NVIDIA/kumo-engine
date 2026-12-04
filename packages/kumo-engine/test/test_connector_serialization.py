@@ -86,3 +86,20 @@ def test_connector_pickle_reconstructs_without_cached_clients(
         assert (
             restored.staging_volume_path == "/Volumes/c/s/v" and restored.require_staged
         )
+
+
+def test_relative_file_root_survives_a_different_worker_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reconstruction keeps the resolved source directory, independent of cwd."""
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    (first / "data").mkdir(parents=True)
+    second.mkdir()
+    monkeypatch.chdir(first)
+    connector = FileConnector(root_dir="data")
+    payload = pickle.dumps(connector)
+    monkeypatch.chdir(second)
+    restored = pickle.loads(payload)
+    assert restored.config == connector.config
+    assert restored._constructor_settings["root_dir"] == str(first / "data")

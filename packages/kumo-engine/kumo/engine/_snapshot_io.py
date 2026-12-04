@@ -293,17 +293,17 @@ def export(snapshot: Any, connector: Any, path: str,
             'crc32': crc32,
         }
         _commit(filesystem, root, generation, json.dumps(marker).encode())
-        if observer is not None:
-            observer(ArtifactEvent('commit', handle))
-        try:
-            (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
-        except OSError:
-            pass
-        return location
     except BaseException:
         if observer is not None:
             observer(ArtifactEvent('abort', handle))
         raise
+    if observer is not None:
+        observer(ArtifactEvent('commit', handle))
+    try:
+        (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
+    except OSError as error:
+        logger.warning('Could not cache snapshot export identity: %s', error)
+    return location
 
 
 def _holds_copy(connector: Any, location: str, snapshot_id: str,

@@ -106,7 +106,8 @@ against the snapshot selected for that fit.
 
 ## Prepare artifacts on Ray
 
-Install the `cluster` extra and initialize a Ray cluster with a CPU-capable
+Install `kumo-engine[cluster,s3]` for the S3 example below (substitute your storage
+provider extra as needed), and initialize a Ray cluster with a CPU-capable
 node other than the driver. Configure shared artifact storage once:
 
 ```python
@@ -119,6 +120,14 @@ kumo.configure(compute_cluster=kumo.ComputeClusterConfig(mlops=cfg))
 snapshot = graph.snapshot()
 table = pquery.generate_training_table(snapshot)
 ```
+
+The Ray cluster must be trusted. Worker handles expose a load-only proxy rather
+than producer control methods, but they are not a security isolation boundary.
+For publisher access keys or an explicit publisher role, pass a separate
+`replica_connector` to `ComputeClusterConfig`. It must target the same storage
+root using a distinct reader identity with read-only permissions. Replicas do not
+probe for write access. Configure those permissions in the storage provider;
+ambient authentication resolves independently on each node.
 
 Snapshot and row generation run on one remote producer. Snapshot files stream
 to every targeted node as uploads finish. Each receiving replica downloads up to
