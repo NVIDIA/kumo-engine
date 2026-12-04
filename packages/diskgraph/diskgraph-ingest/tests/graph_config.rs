@@ -1072,9 +1072,10 @@ fn validate_sort_key_tables() {
         ),
         (
             "Owns",
-            serde_json::json!({"forward": spec("Device", "User"), "reverse": spec("owns", "Owns")}),
+            serde_json::json!({"forward": spec("User", "User"), "reverse": spec("owns", "Owns")}),
             vec![
                 edge("user_id", "reverse", "time", "owns", "User"),
+                edge("device_id", "forward", "time", "User", "Device"),
                 edge("device_id", "forward", "weight", "User", "Device"),
             ],
         ),
