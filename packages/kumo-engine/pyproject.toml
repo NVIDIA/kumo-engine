@@ -35,6 +35,7 @@ classifiers=[
 ]
 
 [project.optional-dependencies]
+cluster=["ray>=2.40,<3"]
 plots=["matplotlib>=3.10.0"]
 # Keep the required backend on Linux x86_64/macOS; both distributions own
 # the same import namespace. This extra does not select Torch or its device.

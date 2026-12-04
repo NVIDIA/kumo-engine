@@ -1383,7 +1383,13 @@ class Trainer:
                 bundle_task_type(warm_start_artifacts),
             )
         _validate_model_plan(model_plan, workflow, train_table)
-        materialized = self._materialize_training(workflow, train_table,
+        from kumo.engine._compute_cluster import compute_cluster
+
+        cluster = compute_cluster()
+        sampling_table = train_table
+        if cluster is not None and train_table._ingested_path is None:
+            sampling_table = cluster.ingest(train_table, snapshot, f'tt-{run_id}')
+        materialized = self._materialize_training(workflow, sampling_table,
                                                   run_dir, effective_plan)
         tracking.start(lambda: fit_spec(FitContext(
             query=train_table.query,
@@ -1426,9 +1432,12 @@ class Trainer:
     def _materialize_training(self, workflow: TrainingWorkflowRequest,
                               train_table: TrainingTable, run_dir: Path,
                               effective_plan: ModelPlan) -> Any:
-        from kumo_core.training.table import GeneratedTrainTableResult
+        from kumo_core.training.table import (
+            TrainTableIngestResult,
+            ingest_train_table,
+        )
         from kumo_core.training.workflow import (
-            materialize_generated_training_task,
+            materialize_ingested_training_task,
         )
 
         ingest_tt_id = f'tt-{workflow.run_id}'
@@ -1454,16 +1463,18 @@ class Trainer:
             self._embedding_models, task_dataset.feature_schema,
             effective_plan.column_processing.encoder_overrides)
         run_dir.mkdir(parents=True, exist_ok=True)
-        materialized = materialize_generated_training_task(
-            workflow,
-            task_dataset,
-            GeneratedTrainTableResult(
-                train_table_path=str(train_table.train_table_path),
-                manifest_path=str(train_table.manifest_path),
+        if train_table._ingested_path is not None:
+            ingested = TrainTableIngestResult(
+                str(train_table._ingested_path),
+                str(train_table._ingested_path / 'manifest.json'))
+        else:
+            ingested = ingest_train_table(
                 staging_dir=str(train_table.staging_dir),
-            ),
-            tt_id=ingest_tt_id,
-        )
+                index_path=workflow.prepared_graph.index_path,
+                tt_id=ingest_tt_id,
+            )
+        materialized = materialize_ingested_training_task(
+            workflow, task_dataset, ingested)
         if (materialized.task.split.stage_counts.get('test') == 0
                 and not materialized.task.task_type.is_link_pred):
             raise ValueError('The test split is empty: shorten the query '
