@@ -8,16 +8,17 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
-from kumo.engine._artifact_repository import ArtifactRepository
-from kumo.engine._scratch import scoped_scratch_dir
 from kumo_core.artifacts import PROVENANCE_FILE
 from kumo_core.training.export import export_train_table
 from kumoapi.train import TrainingTableSpec
+
+import kumo.engine as kumo
+from kumo.engine._artifact_repository import ArtifactRepository
+from kumo.engine._scratch import scoped_scratch_dir
 
 
 @pytest.mark.parametrize("mode", ["classification", "forecast", "weighted"])

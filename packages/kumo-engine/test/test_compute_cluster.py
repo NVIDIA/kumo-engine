@@ -9,11 +9,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
+from kumoapi.model_plan import ModelPlan
+
+import kumo.engine as kumo
 from kumo.engine import _compute_cluster as cluster_module
 from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
-from kumoapi.model_plan import ModelPlan
 
 
 def test_cluster_requires_both_storage_kinds(tmp_path: Path) -> None:
@@ -161,7 +162,7 @@ def test_multinode_native_preparation(
 
     topology = Cluster()
     topology.add_node(num_cpus=0, include_dashboard=False)
-    topology.add_node(num_cpus=2)
+    topology.add_node(num_cpus=1)
     ray.init(address=topology.address, log_to_driver=False)
     try:
         settings = kumo.MLOps(str(tmp_path / "shared"), on_error="raise")
@@ -210,26 +211,59 @@ def test_multinode_native_preparation(
         cluster = kumo.compute_cluster()
         assert cluster is not None
         runtime = cluster.handle
-        captured = {}
+        original_producer = cluster.producer
+        driver_node = ray.get_runtime_context().get_node_id()
+        replica = ray.get(original_producer.replica_for.remote(driver_node))
+        original_get = ray.get
+        failed_replica = False
 
-        def capture_fit_ingestion(self, workflow, sampling_table, run_dir, plan):
-            assert sampling_table._ingested_path.is_dir()
-            assert sampling_table.artifact_handle.kind == "ingested_training_table"
-            captured["table"] = sampling_table
-            raise RuntimeError("fit-remote-ingestion-verified")
+        def kill_replica_during_load(
+            reference: object, *args: object, **kwargs: object
+        ) -> object:
+            nonlocal failed_replica
+            result = original_get(reference, *args, **kwargs)
+            if getattr(result, "_actor_id", None) == replica._actor_id:
+                ray.kill(replica, no_restart=True)
+                with pytest.raises(ray.exceptions.RayActorError):
+                    original_get(replica.ready.remote(), timeout=30)
+                failed_replica = True
+            return result
 
-        with monkeypatch.context() as fit_patch:
-            fit_patch.setattr(
-                kumo.Trainer, "_materialize_training", capture_fit_ingestion
+        with monkeypatch.context() as loading_patch:
+            loading_patch.setattr(ray, "get", kill_replica_during_load)
+            with pytest.raises(ray.exceptions.RayActorError):
+                query.generate_training_table(snapshot)
+        assert failed_replica
+        assert cluster._broken
+        # Keep an explicit reference to prove recovery frees the producer's CPU.
+        original_get(original_producer.register.remote(), timeout=30)
+
+        def bounded_get(reference: object, *args: object, **kwargs: object) -> object:
+            kwargs.setdefault("timeout", 180)
+            return original_get(reference, *args, **kwargs)
+
+        with monkeypatch.context() as recovery_patch:
+            recovery_patch.setattr(ray, "get", bounded_get)
+            assert (
+                query.generate_training_table(snapshot).artifact_handle
+                == table.artifact_handle
             )
-            with (
-                kumo.mlops(kumo.MLOps(str(tmp_path / "models"), store=())),
-                pytest.raises(RuntimeError, match="fit-remote-ingestion-verified"),
-            ):
-                kumo.Trainer(model_plan=ModelPlan(), accelerator="cpu").fit(
-                    table, snapshot=snapshot
-                )
-        assert captured["table"].id == table.id
+        assert cluster.producer._actor_id != original_producer._actor_id
+        with pytest.raises(ray.exceptions.RayActorError):
+            original_get(original_producer.register.remote(), timeout=30)
+        runtime = cluster.handle
+
+        plan = ModelPlan()
+        plan.training_job.disable_explain = True
+        plan.optimization.max_epochs = 1
+        plan.optimization.max_steps_per_epoch = 2
+        trainer = kumo.Trainer(model_plan=plan, accelerator="cpu")
+        with kumo.mlops(kumo.MLOps(str(tmp_path / "models"), store=())):
+            trainer.fit(table, snapshot=snapshot)
+        assert trainer.result is not None
+        assert trainer.result.bundle_dir.is_dir()
+        assert trainer.result.metrics
+        assert trainer.result.snapshot_id == snapshot.id
         ingested = cluster.ingest(table, snapshot, "tt-smoke-fit")
         assert ingested.artifact_handle.kind == "ingested_training_table"
         assert ingested._ingested_path.is_dir()
@@ -276,6 +310,8 @@ def test_multinode_native_preparation(
         assert recovered._ingested_path.is_dir()
 
     finally:
-        kumo.shutdown_compute_cluster()
-        ray.shutdown()
-        topology.shutdown()
+        try:
+            kumo.shutdown_compute_cluster()
+        finally:
+            ray.shutdown()
+            topology.shutdown()

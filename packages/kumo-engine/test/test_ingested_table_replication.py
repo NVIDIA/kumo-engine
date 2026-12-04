@@ -8,21 +8,23 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
+from kumoapi.model_plan import ModelPlan
+
+import kumo.engine as kumo
 from kumo.engine._artifact_publishers import ingest_table
 from kumo.engine._artifact_repository import ArtifactEvent, ArtifactRepository
 from kumo.engine._scratch import scoped_scratch_dir
-from kumoapi.model_plan import ModelPlan
 
 
 def test_restore_ingested_table_without_generation_or_ingest(
     graph: kumo.Graph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Fresh nodes restore native tables and materialize fits without ingesting rows."""
-    from kumo.engine.trainer.trainer import Trainer
     from kumo_core.training import table as native_tables
     from kumo_core.training.workflow import TrainingWorkflowRequest
+
+    from kumo.engine.trainer.trainer import Trainer
 
     settings = kumo.MLOps(str(tmp_path / "storage"), on_error="raise")
     repo = ArtifactRepository(settings)

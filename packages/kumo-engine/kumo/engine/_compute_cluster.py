@@ -108,7 +108,9 @@ class _Producer:
         self.max_pending = 16
 
     def replica_for(self, node: str) -> Any:
-        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        from ray.util.scheduling_strategies import (
+            NodeAffinitySchedulingStrategy,
+        )
 
         ray = _ray()
         existing = self.replicas.get(node)
@@ -290,7 +292,9 @@ class ComputeCluster:
         self._start_producer()
 
     def _start_producer(self) -> None:
-        from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+        from ray.util.scheduling_strategies import (
+            NodeAffinitySchedulingStrategy,
+        )
 
         ray = _ray()
         self.producer = (
@@ -312,10 +316,6 @@ class ComputeCluster:
         try:
             ray.get(self.producer.register.remote())
         except BaseException:
-            try:
-                ray.get(self.producer.shutdown.remote())
-            except ray.exceptions.RayError:
-                logger.warning("Could not shut down failed cluster initialization")
             ray.kill(self.producer, no_restart=True)
             raise
         self.handle = ComputeClusterHandle(self.producer)
@@ -339,6 +339,8 @@ class ComputeCluster:
                             "No remote CPU node available for preparation."
                         )
                     self._worker = workers[0]
+                    # A replica failure can leave the old producer alive on its CPU.
+                    ray.kill(self.producer, no_restart=True)
                     self._start_producer()
 
     def _coalesce(self, key: tuple, operation: Callable[[], Any]) -> Any:
@@ -429,10 +431,13 @@ class ComputeCluster:
         )
 
     def shutdown(self) -> None:
+        ray = _ray()
         try:
-            _ray().get(self.producer.shutdown.remote())
+            ray.get(self.producer.shutdown.remote())
+        except ray.exceptions.RayActorError:
+            logger.warning("Producer was already unavailable during cluster shutdown")
         finally:
-            _ray().kill(self.producer, no_restart=True)
+            ray.kill(self.producer, no_restart=True)
 
 
 _CURRENT: ComputeCluster | None = None

@@ -9,6 +9,7 @@ from kumo_core.artifacts import bundle_id_from_manifest
 from kumo_core.summaries import Dataset, Note, Table, Tag
 
 import kumo.engine as kumo
+from kumo.engine._artifact_repository import ArtifactRepository
 from kumo.engine._deps import Dependencies, FileAsset
 from kumo.engine._manifest import (
     FIT_ROLES,
@@ -34,7 +35,6 @@ from kumo.engine._manifest import (
     artifacts,
     read_manifest,
 )
-from kumo.engine._artifact_repository import ArtifactRepository
 from kumo.engine.trainer.trainer import _store_and_register
 
 

@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from filelock import FileLock
+from pyarrow.fs import FileSystem, FileType
+
 from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import get_scratch_dir
 from kumo.engine._snapshot_io import (
@@ -30,7 +32,6 @@ from kumo.engine._snapshot_io import (
     _transfer,
     _write,
 )
-from pyarrow.fs import FileSystem, FileType
 
 if TYPE_CHECKING:
     from kumo.engine.graph import GraphSnapshot
@@ -280,10 +281,16 @@ class ArtifactRepository:
         Raises:
             RuntimeError: Snapshot export or completion metadata cannot be published.
         """
+        from kumo_core.artifacts import PROVENANCE_FILE
+
         from kumo.engine._manifest import SnapshotManifest
         from kumo.engine._mlops import snapshot_path
-        from kumo.engine._snapshot_io import _FORMAT, _MANIFEST, export, export_location
-        from kumo_core.artifacts import PROVENANCE_FILE
+        from kumo.engine._snapshot_io import (
+            _FORMAT,
+            _MANIFEST,
+            export,
+            export_location,
+        )
 
         try:
             self.settings.locate(
@@ -328,8 +335,9 @@ class ArtifactRepository:
             ValueError: The table has no stable identity.
             RuntimeError: The export or its completion metadata cannot be published.
         """
-        from kumo.engine._manifest import TrainingTableManifest
         from kumo_core.artifacts import PROVENANCE_FILE
+
+        from kumo.engine._manifest import TrainingTableManifest
 
         if table.id is None:
             raise ValueError("Row publication needs a training-table identity.")
@@ -499,11 +507,12 @@ class ArtifactRepository:
             ValueError: Files, generation, or snapshot binding do not match.
             OSError: A required file cannot be restored.
         """
+        from kumo_core.io.json import from_json_dict
+        from kumo_core.model_plan import TrainingTableGenerationPlan
+
         from kumo.engine._manifest import TrainingTableManifest
         from kumo.engine.graph import GraphSnapshot
         from kumo.engine.pquery.training_table import TrainingTable
-        from kumo_core.io.json import from_json_dict
-        from kumo_core.model_plan import TrainingTableGenerationPlan
 
         manifest = self.manifest(handle)
         if handle.kind == "snapshot":
@@ -572,19 +581,19 @@ class ArtifactRepository:
         self, handle: ArtifactHandle, manifest: dict[str, Any]
     ) -> TrainingTable:
         """Restore split-labeled exports locally without query generation or ingestion."""
+        from kumo_core.io.json import from_json_dict
+        from kumo_core.model_plan import TrainingTableGenerationPlan
+        from kumo_core.training.custom_table import contract
+        from kumoapi.model_plan import \
+            TrainingTableGenerationPlan as PublicGenerationPlan
+        from kumoapi.train import TrainingTableSpec
+        from pyarrow import parquet
+
         from kumo.engine._manifest import TrainingTableManifest
         from kumo.engine._mlops import MLOps
         from kumo.engine.graph import GraphSnapshot
         from kumo.engine.pquery.predictive_query import PredictiveQuery
         from kumo.engine.pquery.training_table import TrainingTable, _listed
-        from kumo_core.io.json import from_json_dict
-        from kumo_core.model_plan import TrainingTableGenerationPlan
-        from kumo_core.training.custom_table import contract
-        from kumoapi.model_plan import (
-            TrainingTableGenerationPlan as PublicGenerationPlan,
-        )
-        from kumoapi.train import TrainingTableSpec
-        from pyarrow import parquet
 
         cache_key = (get_scratch_dir().resolve(), handle)
         cached = self._rows.get(cache_key)
@@ -831,12 +840,13 @@ class ArtifactRepository:
         return cache
 
     def _materialize_snapshot(self, handle: ArtifactHandle) -> Path:
-        from kumo.engine import _snapshot_io as snapshots
         from kumo_core.artifacts import PROVENANCE_FILE
         from kumo_core.diskgraph.snapshot import (
             DiskgraphIngestResult,
             write_diskgraph_success_marker,
         )
+
+        from kumo.engine import _snapshot_io as snapshots
 
         manifest = self.manifest(handle)
         cache = self._cache(handle)

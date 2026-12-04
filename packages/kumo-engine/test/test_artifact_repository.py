@@ -8,10 +8,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from kumo.engine._artifact_repository import (
-    ArtifactEvent,
-    ArtifactRepository,
-)
+
+from kumo.engine._artifact_repository import ArtifactEvent, ArtifactRepository
 from kumo.engine._mlops import MLOps
 from kumo.engine._scratch import scoped_scratch_dir
 from kumo.engine.connector import FileConnector

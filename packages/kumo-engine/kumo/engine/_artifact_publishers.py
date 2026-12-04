@@ -6,10 +6,7 @@
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from kumo.engine._artifact_repository import (
-    ArtifactRepository,
-    Observer,
-)
+from kumo.engine._artifact_repository import ArtifactRepository, Observer
 from kumo.engine._mlops import MLOps
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable

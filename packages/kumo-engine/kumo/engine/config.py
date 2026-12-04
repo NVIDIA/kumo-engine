@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Optional, Union
 
 import kumo.settings
-
-from kumo.engine._compute_cluster import ComputeClusterConfig, configure_cluster
+from kumo.engine._compute_cluster import (
+    ComputeClusterConfig,
+    configure_cluster,
+)
 
 
 def configure(

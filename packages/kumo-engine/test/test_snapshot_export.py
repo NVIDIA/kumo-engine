@@ -25,9 +25,9 @@ from kumoapi.typing import Stype
 from pyarrow.fs import LocalFileSystem, SubTreeFileSystem
 
 import kumo.engine as kumo
-from kumo.engine._artifact_repository import ArtifactRepository
 import kumo.engine._snapshot_io as snapshot_io
 from kumo.engine import GraphSnapshot, SnapshotOutputConfig
+from kumo.engine._artifact_repository import ArtifactRepository
 from kumo.engine._scratch import get_scratch_dir
 
 
@@ -454,7 +454,6 @@ def test_redacted_snapshot_has_independent_identity_and_provenance(
     assert _put(redacted, exports) != location
     assert (first / '_provenance.json').read_bytes() == original
     assert redacted.manifest.record_sources is False
-
 
 
 @pytest.mark.parametrize('damage', ['missing_file', 'damaged'])

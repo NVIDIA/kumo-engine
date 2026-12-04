@@ -73,7 +73,11 @@ from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
 
-from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository, Observer
+from kumo.engine._artifact_repository import (
+    ArtifactHandle,
+    ArtifactRepository,
+    Observer,
+)
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -881,7 +885,7 @@ class Graph:
         # mid-build -- a plain in-memory lock wouldn't coordinate across
         # processes, and a lock-file-existence mutex would leave a stale
         # lock behind after a crash.
-        from kumo.engine._mlops import resolve
+        from kumo.engine._mlops import raise_on_error, resolve
 
         settings = resolve(mlops)
         events = _SnapshotEvents(callbacks)
@@ -889,17 +893,19 @@ class Graph:
             'graph': graph_key, 'tables': list(self._named_tables)})
         with _lock(graph_key):
             if settings is not None and settings.wants('snapshot'):
-                cached = self._cached_snapshot(settings, timestamp_precision,
-                                               record_sources)
-                if cached is not None:
-                    return cached
+                try:
+                    cached = self._cached_snapshot(settings, timestamp_precision,
+                                                   record_sources)
+                except Exception as error:
+                    raise_on_error(settings, error, 'Graph.snapshot cache')
+                else:
+                    if cached is not None:
+                        return cached
             snapshot = self._snapshot_no_lock(graph_key, persist_dir,
                                               timestamp_precision,
                                               record_sources, events,
                                               timed=settings is not None)
         if settings is not None and settings.wants('snapshot'):
-            from kumo.engine._mlops import raise_on_error
-
             try:
                 repo = ArtifactRepository(settings, observer)
                 snapshot = replace(
