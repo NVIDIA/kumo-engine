@@ -329,24 +329,21 @@ def _sequence_view(value, start, stop, row_bounds):
     return result
 
 
-def _columns_view(value, start, stop, row_bounds):
-    if "valid" not in value:
-        return {name: _layout_view(column, start, stop) for name, column in value.items()}
-    if "offsets" in value:
-        bounds = value["offsets"]
+def _event_columns_view(value, start, stop, row_bounds):
+    """Restore event columns or aligned labels using their sample boundaries."""
+    bounds = value.get("offsets")
+    if isinstance(bounds, torch.Tensor):
         lo, hi = int(bounds[start]), int(bounds[stop])
-        result = {"offsets": bounds[start : stop + 1] - lo, "valid": value["valid"][lo:hi]}
+        result = {"offsets": bounds[start : stop + 1] - lo}
         width = None
     else:
         lo, hi = start, stop
         width = int(np.diff(row_bounds[start : stop + 1]).max(initial=0))
-        result = {"valid": value["valid"][start:stop, :width]}
+        result = {}
+    if isinstance(value.get("valid"), torch.Tensor):
+        result["valid"] = _layout_view(value["valid"], lo, hi, width=width)
     for name, column in value.items():
-        if (
-            name in {"valid", "offsets"}
-            or name.endswith("cu_seqlens")
-            or name.endswith("max_seqlen")
-        ):
+        if name in result or name.endswith(("cu_seqlens", "max_seqlen")):
             continue
         # Expanding columns carry their own parallel sample boundaries even
         # when the scalar columns use an ordinary padded/packed event axis.
@@ -364,7 +361,14 @@ def batch_views(batch, sizes, row_boundaries, spec, *, prepare_group=None):
     Graph values are supplied separately by the native iterator; they must never
     be sliced as if graph-local node/edge IDs were a sample axis.
     """
-    from kumo.pytorch.contract.batch import Batch, Columns, Flatten, Graph, NextTokenTarget
+    from kumo.pytorch.contract.batch import (
+        AlignedEventTarget,
+        Batch,
+        Columns,
+        Flatten,
+        Graph,
+        NextTokenTarget,
+    )
 
     if sum(sizes) != batch.batch_size or any(size <= 0 for size in sizes):
         raise ValueError("logical batch sizes do not match grouped anchors")
@@ -379,16 +383,27 @@ def batch_views(batch, sizes, row_boundaries, spec, *, prepare_group=None):
             if isinstance(spec.inputs[name].representation, Graph):
                 continue
             bounds = row_boundaries[name]
-            inputs[name] = (
-                _columns_view(value, start, stop, bounds)
-                if isinstance(spec.inputs[name].representation.row, Columns)
-                else _sequence_view(value, start, stop, bounds)
-            )
+            if isinstance(spec.inputs[name].representation.row, Columns):
+                inputs[name] = (
+                    _event_columns_view(value, start, stop, bounds)
+                    if "valid" in value
+                    else {
+                        field: _layout_view(column, start, stop) for field, column in value.items()
+                    }
+                )
+            else:
+                inputs[name] = _sequence_view(value, start, stop, bounds)
         targets = {}
         for name, value in batch.targets.items():
             target = spec.targets[name]
             input_name = getattr(target, "input", None)
-            if input_name is not None and input_name in row_boundaries and isinstance(value, dict):
+            if isinstance(target, AlignedEventTarget):
+                targets[name] = _event_columns_view(
+                    value, start, stop, row_boundaries[target.input]
+                )
+            elif (
+                input_name is not None and input_name in row_boundaries and isinstance(value, dict)
+            ):
                 bounds = row_boundaries[input_name]
                 if isinstance(spec.inputs[input_name].representation.history, Flatten):
                     lo, hi = start, stop

@@ -252,6 +252,52 @@ def test_grouped_supervision_and_drop_last(history_data, tmp_path, target_kind, 
 
 
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("text", [False, True])
+def test_grouped_aligned_event_targets_match_ordinary(tmp_path, packed, text):
+    from conformance.assertions import bound_tables
+    from tests.test_field_outputs import _contract, _tables
+    from tests.test_target_layouts import _text
+
+    contract = _contract()
+    history = replace(
+        contract.batch.inputs["history"],
+        representation=api.Fields((api.Encode("amount", api.Raw()),)),
+        layout=api.Packed() if packed else api.Padded(),
+    )
+    target = api.AlignedEventTarget(
+        input="history",
+        fields=(api.Encode("currency", _text() if text else api.Vocabulary()),),
+    )
+    contract = replace(
+        contract,
+        batch=api.BatchSpec(
+            {"history": history},
+            targets={"heldout": target},
+            batching=api.Batching(max_samples=1),
+        ),
+    )
+    tables = _tables()
+    if text:
+        for row, value in zip(tables["events"], ("a b", None, ""), strict=True):
+            row["currency"] = value
+    path = tmp_path / "anchors.parquet"
+    # Three events, an empty history, then three events across minibatch boundaries.
+    pq.write_table(pa.table({"entity": [1, 2, 1], "cutoff": [40] * 3}), path)
+    anchors = api.AnchorTable(api.Parquet(str(path)), "entity", "cutoff")
+    with bound_tables(contract, tables, "diskgraph") as (dataset, engine):
+        with api.prepare(contract, dataset, engine) as plan:
+            with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+                kwargs = {"output_format": "model", "shuffle": False}
+                ordinary = list(task.batches(**kwargs))
+                grouped = list(task.batches(**kwargs, retrieval_group_size=3))
+                assert len(ordinary) == len(grouped) == 3
+                for expected, actual in zip(ordinary, grouped, strict=True):
+                    _equal(expected.inputs, actual.inputs)
+                    _equal(expected.targets, actual.targets)
+                    _equal(expected.metadata, actual.metadata)
+
+
+@pytest.mark.parametrize("packed", [False, True])
 def test_grouped_views_share_value_storage_and_rebase_offsets(packed):
     import numpy as np
 
