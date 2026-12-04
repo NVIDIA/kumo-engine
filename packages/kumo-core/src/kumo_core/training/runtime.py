@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 import os
-from contextlib import AbstractContextManager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Tuple
 
@@ -35,6 +36,17 @@ class TrainingArtifactRuntime(Protocol):
 
 class DiskgraphTrainingRuntime(Protocol):
     """Engine capabilities needed by DiskGraph-native numerical training."""
+    @property
+    def uses_remote_sampling(self) -> bool:
+        """Whether loaders must stay in the process owning the Ray client."""
+        ...
+
+    def sampling(
+        self, datamodule: DiskgraphLightningDataModule,
+    ) -> AbstractContextManager[None]:
+        """Own optional remote sampling for one fit or refit."""
+        ...
+
     def auto_config(
         self,
         *,
@@ -56,6 +68,39 @@ class DiskgraphTrainingRuntime(Protocol):
 
 class LocalDiskgraphTrainingRuntime:
     """Construct feature access and schema metadata for a local snapshot."""
+    def __init__(
+        self,
+        sampling_context: Callable[
+            [DiskgraphLightningDataModule], AbstractContextManager[None]
+        ] | None = None,
+    ) -> None:
+        """Configure optional sampler ownership.
+
+        Args:
+            sampling_context: Factory owning remote sampling during each fit.
+        """
+        self._sampling_context = sampling_context
+
+    @property
+    def uses_remote_sampling(self) -> bool:
+        """Return whether this runtime owns a remote sampling context."""
+        return self._sampling_context is not None
+
+    def sampling(
+        self, datamodule: DiskgraphLightningDataModule,
+    ) -> AbstractContextManager[None]:
+        """Open the configured sampling context, or retain local iteration.
+
+        Args:
+            datamodule: Initialized module with fitted feature and target mappers.
+
+        Returns:
+            Context owning sampler startup and cleanup for this fit.
+        """
+        if self._sampling_context is None:
+            return nullcontext()
+        return self._sampling_context(datamodule)
+
     def auto_config(
         self,
         *,
