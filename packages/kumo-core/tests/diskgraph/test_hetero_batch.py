@@ -603,3 +603,45 @@ def test_standard_empty_sequence_tensor_frame_roundtrip() -> None:
         num_rows=0,
     )
     _assert_graph(unpack_hetero_batch(pack_hetero_batch(graph)), graph)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_roundtrip_preserves_original_directional_edges(
+    packed: bool, empty: bool
+) -> None:
+    """Retain private directional edges separately from bidirectional edges."""
+    graph = HeteroData()
+    graph["node"].num_nodes = 2
+    edge_type = ("node", "links", "node")
+    store = graph[edge_type]
+    store.edge_index = torch.tensor([[0, 1], [1, 0]])
+    original = (
+        torch.empty((2, 0), dtype=torch.int64) if empty else store.edge_index[:, :1]
+    )
+    store._orig_edge_index = original
+    graph.original_edges = original
+    assert "_orig_edge_index" not in store
+
+    result = (
+        unpack_hetero_batch(pack_hetero_batch(graph))
+        if packed
+        else restore_hetero_batch(describe_hetero_batch(graph))
+    )
+
+    torch.testing.assert_close(result[edge_type].edge_index, store.edge_index)
+    torch.testing.assert_close(result[edge_type]._orig_edge_index, original)
+    assert "_orig_edge_index" not in result[edge_type]
+    assert result[edge_type]._orig_edge_index is result.original_edges
+
+
+def test_default_buffers_use_cpu_under_ambient_device() -> None:
+    """Pack CPU input even when the ambient allocation device is not CPU."""
+    graph = _single_tensor_graph()
+
+    with torch.device("meta"):
+        packed = pack_hetero_batch(graph)
+        result = unpack_hetero_batch(packed)
+
+    assert all(buffer.device.type == "cpu" for buffer in packed.buffers)
+    _assert_graph(result, graph)

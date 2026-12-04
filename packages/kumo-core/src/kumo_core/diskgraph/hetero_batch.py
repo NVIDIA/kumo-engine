@@ -327,7 +327,17 @@ def describe_hetero_batch(data: HeteroData) -> HeteroBatch:
             for name in data.node_types
         ),
         tuple(
-            (edge, encoder.mapping(dict(data[edge].items())))
+            (
+                edge,
+                encoder.mapping(
+                    dict(data[edge].items())
+                    | (
+                        {"_orig_edge_index": data[edge]._orig_edge_index}
+                        if hasattr(data[edge], "_orig_edge_index")
+                        else {}
+                    )
+                ),
+            )
             for edge in data.edge_types
         ),
     )
@@ -529,6 +539,8 @@ def restore_hetero_batch(batch: HeteroBatch) -> HeteroData:
     data = HeteroData()
     for name, attributes in stores:
         store = data._global_store if name is None else data[name]
+        if isinstance(name, tuple) and "_orig_edge_index" in attributes:
+            store._orig_edge_index = attributes.pop("_orig_edge_index")
         store.update(attributes)
     return data
 
@@ -612,7 +624,9 @@ def pack_hetero_batch(
         BufferRequirement(dtype, count) for dtype, count in sizes.items()
     )
     buffers = (
-        tuple(torch.empty(r.elements, dtype=r.dtype) for r in requirements)
+        tuple(
+            torch.empty(r.elements, dtype=r.dtype, device="cpu") for r in requirements
+        )
         if allocate is None
         else allocate(requirements)
     )
