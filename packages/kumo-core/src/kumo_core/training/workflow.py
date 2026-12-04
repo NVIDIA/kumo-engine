@@ -75,8 +75,8 @@ from .orchestration import (
 )
 from .table import (
     CustomTrainingTable,
-    GeneratedTrainTableResult,
     PreparedCustomTrainingTable,
+    TrainTableIngestResult,
     generate_custom_train_table,
     generate_train_table,
     ingest_train_table,
@@ -539,29 +539,26 @@ def _resolved_task_options(
     }
 
 
-def materialize_generated_training_task(
+def materialize_ingested_training_task(
     request: TrainingWorkflowRequest,
     task_dataset: TaskDatasetMaterializeSpec,
-    generated: GeneratedTrainTableResult,
-    *,
-    tt_id: str,
-    runtime: Any | None = None,
+    ingested: TrainTableIngestResult,
 ) -> MaterializedTrainingTask:
-    """Ingest generated rows and materialize a selected graph/query task.
+    """Build per-fit task metadata from an existing ingested extension.
 
-    ``tt_id`` names a writable extension under the selected graph index.
-    Independent calls that reuse one generated staging directory must supply
-    distinct ids because DiskGraph ingest does not lock or reuse extensions.
+    Args:
+        request: Training request bound to the local graph snapshot.
+        task_dataset: Per-fit task and output settings.
+        ingested: Complete extension bound to the same local snapshot.
+
+    Returns:
+        Resolved task and model plan referencing the existing extension.
+
+    Raises:
+        RuntimeError: Native manifests or their graph bindings are invalid.
+        ValueError: Training settings are incompatible with the task.
     """
-
-    ingested = ingest_train_table(
-        staging_dir=generated.staging_dir,
-        index_path=request.prepared_graph.index_path,
-        tt_id=tt_id,
-        runtime=runtime,
-    )
-    # The selected graph path and per-call ingest id determine the actual
-    # extension. Always replace the builder's pre-ingest manifest placeholder.
+    # Replace the builder's placeholder with the selected ingested extension.
     task_dataset = replace(task_dataset,
                            tt_manifest_path=ingested.manifest_path)
     result = materialize_task_dataset(
@@ -629,13 +626,13 @@ def materialize_training_task(
             request.custom_training_table,
             runtime=runtime,
         )
-    return materialize_generated_training_task(
-        request,
-        plan.task_dataset,
-        generated,
+    ingested = ingest_train_table(
+        staging_dir=generated.staging_dir,
+        index_path=request.prepared_graph.index_path,
         tt_id=plan.train_table.tt_id,
         runtime=runtime,
     )
+    return materialize_ingested_training_task(request, plan.task_dataset, ingested)
 
 
 def resolve_model_plan(
@@ -945,7 +942,7 @@ __all__ = [
     "TrainingPublisher",
     "TrainingWorkflowRequest",
     "build_training_task_plan",
-    "materialize_generated_training_task",
+    "materialize_ingested_training_task",
     "materialize_training_task",
     "prepare_training_request",
     "resolve_model_plan",
