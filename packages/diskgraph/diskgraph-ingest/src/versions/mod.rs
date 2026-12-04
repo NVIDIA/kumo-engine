@@ -4,6 +4,7 @@
 
 mod audit;
 mod event_table;
+mod event_types;
 mod fold;
 mod gate;
 mod precheck;
@@ -16,14 +17,14 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::errors::VersionsGateError;
 pub use event_table::{
-    materialize_event_tables, materialize_event_tables_in_temp, EventTableLayout,
-    EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
-    TempEventTables,
+    materialize_event_tables, materialize_event_tables_in_temp, EventTableBaseState,
+    EventTableLayout, EventTableOptions, EventTableReport, EventTableSummary,
+    MaterializedEventTables, TempEventTables,
 };
 pub use fold::build_versions;
 pub use gate::{read_and_gate, CellChange, GatedHistory};
 pub use precheck::precheck_history;
-pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
+pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
 
 pub mod reasons {
     pub const SNAPSHOT_SPEC: &str =

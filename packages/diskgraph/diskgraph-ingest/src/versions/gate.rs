@@ -43,6 +43,10 @@ pub struct GatedHistory {
 pub(super) type Refusal = (&'static str, String);
 
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
+    ensure!(
+        spec.audit_log.is_none(),
+        "unified top-level audit_log is currently supported only in event_table mode"
+    );
     let config = read_persisted_config(index_dir)?;
     let metadata: DatasetMetadata = serde_json::from_str(&read_index_metadata(index_dir)?)?;
     ensure!(
