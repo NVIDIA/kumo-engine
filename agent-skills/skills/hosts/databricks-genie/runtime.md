@@ -108,6 +108,38 @@ def run_sql(statement):
 
 ---
 
+### 3.1 Required read-only diagnostics
+
+After defining `run_sql`, before `graph.snapshot()` or training, emit the checks specified in
+`kumoai-reference/references/troubleshooting_signals.md` §0.1. Translate the reference's
+Snowflake examples to Unity Catalog SQL executed with `run_sql`, on `WAREHOUSE_ID` and the same
+`ws` identity as the connector; never use an active Snowpark session or Spark:
+
+- **Keys not probed in preflight:** count rows, non-null keys and distinct keys. Report empty
+  tables separately; stop on missing or repeated keys. For shared id-like scope columns, count
+  pairs via a grouped subquery and require both components non-null before reporting a scoped key.
+- **Every confirmed link:** join to distinct parent keys; report matched of non-null child rows,
+  the share, unmatched rows, distinct unmatched values and nulls. Quote catalog/schema/table and
+  columns with `q`. Use `COALESCE(SUM(CASE WHEN ... THEN 1 ELSE 0 END), 0)` for conditional counts
+  and convert returned string counts to integers. Report incompatible key types before the
+  comparison; implicit SQL coercion is not evidence of a healthy link. For leading-zero
+  diagnostics use `CAST(... AS STRING)`, `LENGTH` and `LPAD`, with a length guard so a longer
+  child value can never be truncated into a padded match.
+- **Unprobed event links:** count non-null and distinct foreign-key values. A unique link is an
+  observation for confirmation, not proof of an incorrect key. Retain it after recording the
+  user's specific confirmation; do not silently substitute another column.
+
+Print each link's counts and unmatched values' distinct count before asking the user to fix the
+source, correct the link or explicitly accept its measured loss. Keep continuation approvals
+per link with the exact non-null and matched counts the user reviewed; changed counts require
+a new decision. Preserve §0.1's default stops and confirmation requirements. When a query fails,
+returns no usable counts, or lacks permission, name the unresolved check and raise before
+snapshot/training; never report success or train on `coverage: not measured yet`. The notebook
+contains executable adapted checks, not a request for the user to write SQL. All reads are
+read-only evidence: no filtering, casting or padding changes the model input or confirmed graph.
+
+---
+
 ## 4. Destinations and read-back
 
 A confirmed destination `catalog.schema.table` is written through a connector on its own catalog

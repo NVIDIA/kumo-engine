@@ -194,6 +194,34 @@ destination.
 
 ---
 
+### 2.2 Required read-only diagnostics
+
+After connecting and before `graph.snapshot()` or any training, generate the checks in
+`kumoai-reference/references/troubleshooting_signals.md` §0.1: unprobed primary-key nulls and
+uniqueness (including shared id-like scope columns), every link's coverage and leading-zero
+comparison, and unprobed event-link repetition. Use the source's reader, never a Snowpark
+session assumed to exist on this host:
+
+| Source | Reader and adaptation |
+|---|---|
+| Snowflake | `connector.session().sql(...).collect()` with Snowflake quoted identifiers. Use the §1/§2 reference examples and the connector's access context. |
+| BigQuery | `bigquery.Client(project=PROJECT_ID, credentials=BQ_CREDENTIALS).query(sql).result()` with the dataset's own location. Quote all identifiers with `bq_name`. Use `COUNTIF`, `IF`, and `CAST(... AS STRING)` instead of Snowflake-only functions; count composite-key groups in a subquery and check both components for nulls. |
+| Databricks | The statement API on the connector's confirmed SQL warehouse and the same identity (§2, §3). A cluster-only connector has no diagnostic SQL reader specified here: report the missing reader and stop; do not invent a warehouse. Use `q` for identifiers, `SUM(CASE WHEN ... THEN 1 ELSE 0 END)` with a zero default for conditional counts, and `CAST(... AS STRING)` for the diagnostic-only padding comparison. Statement results are strings: convert counts to integers, retaining null handling. |
+| Files, S3, GCS | `pyarrow.dataset` on the confirmed source paths and formats, using the same filesystem credentials as the connector (§2, §3.1). Project only key and scope columns; do not sample these checks. Count nulls, distinct values and pairs, and test non-null child membership against distinct non-null parent keys. Compute diagnostic string padding separately with the length guard; never write or feed transformed arrays into Kumo. |
+
+Use source paths and table names confirmed at intake, not output locations. Report the counts
+and choices defined by §0.1. A unique event link needs specific confirmation, not an automatic
+rejection; unmatched rows need the user's decision even when most rows match. Record approved
+continuations per link with the exact non-null and matched counts the user reviewed; changed
+counts require another decision, not reuse of a link-only approval. If credentials, unsupported
+formats/types, resource limits or reader errors prevent a required measurement, report it as
+unresolved and emit a raising guard before
+snapshot/training. Never silently skip a check, invent zero counts, or train with coverage still
+`not measured yet`. The emitted artifact must contain the adapted checks, not just a comment
+asking the user to implement them. Diagnostics never change source data or graph choices.
+
+---
+
 ## 3. Destinations and read-back
 
 Build the output connector for the destination's own system, and the `PredictionOutputConfig` in
