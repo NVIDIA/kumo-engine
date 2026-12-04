@@ -7,16 +7,17 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import kumo.engine as kumo
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
-from kumo.engine._scratch import get_scratch_dir
 from kumoapi.model_plan import ModelPlan, TrainingTableGenerationPlan
 from kumoapi.train import TrainingTableSpec
 from wheel_gpu_smoke import make_plan
+
+import kumo.engine as kumo
+from kumo.engine._scratch import get_scratch_dir
 
 
 @pytest.fixture(scope="module")
