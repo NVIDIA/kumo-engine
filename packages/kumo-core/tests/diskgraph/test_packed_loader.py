@@ -12,11 +12,11 @@ from dataclasses import replace
 import pyarrow as pa
 import pytest
 import torch
+from kumo_core.diskgraph.hetero_batch import unpack_hetero_batch
 from kumo_core.diskgraph.packed_loader import (
     _allocate_shared_buffers,
     _PackedCollate,
     _PackedLoaderBatch,
-    _unpack_loader_batch,
 )
 from torch import Tensor
 from torch.utils.data import DataLoader
@@ -77,7 +77,7 @@ def test_real_worker_preserves_arrow_aliases_and_ragged(rows: int) -> None:
     assert all(
         buffer.numel() == 0 or buffer.is_shared() for buffer in envelope.batch.buffers
     )
-    data = _unpack_loader_batch(envelope)
+    data = unpack_hetero_batch(envelope.batch)
     assert isinstance(data, HeteroData)
     assert data.worker_pid != os.getpid()
     assert data["node"].n_id is data["node"].alias
@@ -110,7 +110,7 @@ def test_pytorch_pins_dtype_bases_before_reconstruction(
         actual is expected
         for actual, expected in zip(pinned_bases, envelope.batch.buffers, strict=True)
     )
-    data = _unpack_loader_batch(pinned)
+    data = unpack_hetero_batch(pinned.batch)
     assert isinstance(data, HeteroData)
     assert data["node"].n_id is data["node"].alias
     assert data["node"].n_id.untyped_storage().data_ptr() in {
@@ -118,17 +118,15 @@ def test_pytorch_pins_dtype_bases_before_reconstruction(
     }
 
 
-def test_empty_graph_and_passthrough() -> None:
-    """Handle tensor-free graphs and leave direct batches alone."""
+def test_empty_graph() -> None:
+    """Handle tensor-free graphs through the packed transport."""
 
     def empty_collate(batch: None) -> HeteroData:
         return HeteroData()
 
     empty = _PackedCollate(empty_collate)(None)
     assert empty.batch.buffers == ()
-    assert isinstance(_unpack_loader_batch(empty), HeteroData)
-    original = HeteroData()
-    assert _unpack_loader_batch(original) is original
+    assert isinstance(unpack_hetero_batch(empty.batch), HeteroData)
 
 
 def test_decode_preserves_validation_error() -> None:
@@ -136,4 +134,4 @@ def test_decode_preserves_validation_error() -> None:
     envelope = _PackedCollate(_collate)(2)
     broken = _PackedLoaderBatch(replace(envelope.batch, buffers=()))
     with pytest.raises(ValueError):
-        _unpack_loader_batch(broken)
+        unpack_hetero_batch(broken.batch)

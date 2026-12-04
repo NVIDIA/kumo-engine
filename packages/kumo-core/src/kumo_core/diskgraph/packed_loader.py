@@ -17,7 +17,6 @@ from kumo_core.diskgraph.hetero_batch import (
     BufferRequirement,
     PackedHeteroBatch,
     pack_hetero_batch,
-    unpack_hetero_batch,
 )
 
 _Input = TypeVar("_Input")
@@ -65,9 +64,3 @@ class _PackedCollate(Generic[_Input]):
         return _PackedLoaderBatch(
             pack_hetero_batch(self.collate(batch), allocate=_allocate_shared_buffers)
         )
-
-
-def _unpack_loader_batch(batch: object) -> object:
-    if isinstance(batch, _PackedLoaderBatch):
-        return unpack_hetero_batch(batch.batch)
-    return batch

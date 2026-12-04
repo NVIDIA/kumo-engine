@@ -259,7 +259,6 @@ class _StubTrainer:
             batch_size = 16
             num_workers = 0
             pin_memory = False
-            packed_batch_ipc = True
             # Mirrors the real ``LoaderKwargs``; the trainer forwards these
             # to the datamodule, so omitting them here makes the stub drift
             # from the surface it exists to imitate.
@@ -810,7 +809,6 @@ def test_init_happy_path_builds_datamodule_and_calls_pl_helpers(
     )
     assert dm_kwargs["train_batch_size"] == 16
     assert dm_kwargs["eval_batch_size"] == 16
-    assert dm_kwargs["packed_batch_ipc"] is True
     assert dm_kwargs["max_steps_per_epoch"] == 2000
     assert dm_kwargs["min_steps_per_epoch"] == 1
     assert dm_kwargs["max_val_steps"] == 2000
@@ -829,16 +827,6 @@ def test_init_happy_path_builds_datamodule_and_calls_pl_helpers(
     rhs_index_map = stub.pl_model_kwargs["rhs_index_map"]
     assert isinstance(rhs_index_map, pd.DataFrame)
     assert len(rhs_index_map) == 0
-
-
-def test_init_forwards_packed_ipc_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Preserve the explicit legacy transport choice when building loaders."""
-    stub = _StubTrainer()
-    stub.loader_kwargs.packed_batch_ipc = False
-
-    _run_init(stub, monkeypatch=monkeypatch)
-
-    assert stub.datamodule_kwargs["packed_batch_ipc"] is False
 
 
 def test_init_uses_a_handed_over_manifest(
