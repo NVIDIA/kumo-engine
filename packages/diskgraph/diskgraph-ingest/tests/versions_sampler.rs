@@ -236,13 +236,13 @@ impl Fixture {
     }
 
     fn add_versions(&self) -> Result<()> {
-        self.add_versions_at([T1, T2])
+        self.add_versions_at([T1, T2], &[("users", self.user), ("items", self.item)])
     }
 
-    fn add_versions_at(&self, times: [i64; 2]) -> Result<()> {
+    fn add_versions_at(&self, times: [i64; 2], nodes: &[(&str, u64)]) -> Result<()> {
         let reader = open(&self.index)?;
         let mut tables = BTreeMap::new();
-        for (name, node) in [("users", self.user), ("items", self.item)] {
+        for &(name, node) in nodes {
             let table = reader.table(name).unwrap();
             let decoder = table.node_data_decoder().unwrap().clone();
             let id = self.base_of(name, node).0;
@@ -481,34 +481,43 @@ fn node_range(
     Ok(rows_by_seed(&batch, "users").0)
 }
 
-fn assert_refused<T: std::fmt::Debug>(result: Result<T, EngineError>, case: &str) {
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, EngineError>, case: &str) -> String {
     match result {
-        Err(EngineError::InvalidRequest(_)) => {}
+        Err(EngineError::InvalidRequest(message)) => message,
         other => panic!("{case}: expected InvalidRequest, got {other:?}"),
     }
 }
 
 #[test]
-fn uniform_plan_refused_on_versioned_graph() -> Result<()> {
+fn uniform_plan_refused_into_versioned_table() -> Result<()> {
     let fx = Fixture::new()?;
     let (_, before) = fx.engine(1)?;
     fx.add_versions()?;
     let (_, after) = fx.engine(1)?;
     let to_users = relation(&after, "orders", "users");
+    let to_orders = relation(&after, "users", "orders");
     let anchors = Some(&[T1][..]);
+    let users = [fx.user];
     for mode in [SamplingMode::Uniform, SamplingMode::DeterministicUniform] {
         let mut later_layer = named_plan(&to_users, spec(1, TMR));
         later_layer.layers.extend(plan(1, mode.clone()).layers);
         let mut beside_named = named_plan(&to_users, spec(1, TMR));
         beside_named.layers[0].default_fanout = Some(spec(2, mode.clone()));
+        for plan in [
+            named_plan("no_such_relation", spec(2, mode.clone())),
+            named_plan(&to_orders, spec(2, mode.clone())),
+        ] {
+            for fused_fetch in [true, false] {
+                let versioned =
+                    request(&after, "users", &users, anchors, plan.clone(), fused_fetch);
+                run(&after, &versioned)?;
+                runtime(&after, "users", &users, anchors, &plan, fused_fetch)?;
+            }
+        }
         let plans = [
             ("named", named_plan(&to_users, spec(2, mode.clone()))),
             ("default", plan(1, mode.clone())),
             ("zero fanout", named_plan(&to_users, spec(0, mode.clone()))),
-            (
-                "unknown relation",
-                named_plan("no_such_relation", spec(2, mode.clone())),
-            ),
             ("later layer", later_layer),
             ("default beside a named spec", beside_named),
         ];
@@ -533,32 +542,42 @@ fn uniform_plan_refused_on_versioned_graph() -> Result<()> {
             }
         }
     }
+    let uniform = named_plan(&to_users, spec(2, SamplingMode::Uniform));
+    let named = request(&after, "orders", &[fx.order], anchors, uniform, true);
+    let message = assert_refused(run(&after, &named).map(|_| ()), "named");
+    let into_users = format!("relation `{to_users}` into versioned node type `users`");
+    assert!(message.contains(&into_users), "{message}");
     Ok(())
 }
 
 #[test]
-fn fetch_features_refused_for_versioned_type() -> Result<()> {
+fn fetch_features_refuses_only_changed_columns() -> Result<()> {
     let fx = Fixture::new()?;
-    fx.add_versions()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
     let (_, engine) = fx.engine(1)?;
     let users = engine.node_type_to_id["users"];
+    let ids = [fx.user, fx.other_user];
     let mut output = InMemoryOutput::new();
-    for ids in [vec![fx.user], vec![fx.other_user], Vec::new()] {
-        let result = engine.fetch_features_for_type(users, &ids, &[], &mut output);
-        assert_refused(result, &format!("users {ids:?}"));
+    for (names, column) in [
+        (vec![], "column `name`"),
+        (vec!["id".into(), "score".into()], "column `score`"),
+    ] {
+        let result = engine.fetch_features_for_type(users, &ids, &names, &mut output);
+        let message = assert_refused(result, &format!("users {names:?}"));
+        assert!(message.contains(column), "{message}");
     }
-    assert!(output.schema.is_none());
-    assert!(output.feature_batches.is_empty());
 
+    engine.fetch_features_for_type(users, &ids, &["id".to_string()], &mut output)?;
     let orders = engine.node_type_to_id["orders"];
     engine.fetch_features_for_type(orders, &[fx.order, fx.other_order], &[], &mut output)?;
-    let batch = &output.feature_batches[0];
-    let user_ids = batch
-        .column_by_name("user_id")
-        .unwrap()
-        .as_primitive::<Int64Type>();
-    let expected = [fx.base(fx.user).0, fx.base(fx.other_user).0];
-    assert_eq!(user_ids.values().to_vec(), expected);
+    let items = engine.node_type_to_id["items"];
+    engine.fetch_features_for_type(items, &[fx.item], &["name".to_string()], &mut output)?;
+    let column = |batch: usize, name: &str| {
+        let values = output.feature_batches[batch].column_by_name(name).unwrap();
+        values.as_primitive::<Int64Type>().values().to_vec()
+    };
+    let keys = [fx.base(fx.user).0, fx.base(fx.other_user).0];
+    assert_eq!([column(0, "id"), column(1, "user_id")], [keys, keys]);
     Ok(())
 }
 
@@ -624,7 +643,7 @@ fn fused_seed_rows_follow_each_anchor() -> Result<()> {
 #[test]
 fn anchors_in_a_finer_unit_round_down() -> Result<()> {
     let fx = Fixture::new()?;
-    fx.add_versions_at([-1, T2])?;
+    fx.add_versions_at([-1, T2], &[("users", fx.user), ("items", fx.item)])?;
     let (_, engine) = fx.engine(1)?;
     assert_eq!(engine.timestamp_unit, TimeUnit::Seconds);
     let anchors = [-1_500, -1_000, -1, T2 * 1_000 - 1, T2 * 1_000];

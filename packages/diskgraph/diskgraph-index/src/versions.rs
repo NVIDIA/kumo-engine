@@ -135,6 +135,11 @@ pub fn write_versions(
     sync_directory(staging.path())?;
 
     let target = index_dir.join(VERSIONS_DIR);
+    #[cfg(target_os = "linux")]
+    if exchange(staging.path(), &target).is_ok() {
+        sync_directory(index_dir)?;
+        return Ok(manifest);
+    }
     let retired = tempfile::Builder::new()
         .prefix(".versions-old-")
         .tempdir_in(index_dir)?;
@@ -153,6 +158,18 @@ pub fn write_versions(
     let _ = staging.keep();
     sync_directory(index_dir)?;
     Ok(manifest)
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    let (at, flags) = (libc::AT_FDCWD, libc::RENAME_EXCHANGE);
+    match unsafe { libc::syscall(libc::SYS_renameat2, at, a.as_ptr(), at, b.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {

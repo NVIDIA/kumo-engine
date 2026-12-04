@@ -303,16 +303,16 @@ def refusal_cases(ctx, plans):
     cases["orders seeds, fwd_hop, fused, no seed_timestamps"] = (
         lambda engine: sample(engine, "orders", orders, None, plans["fwd_hop"], True))
     uniform = {
-        "uniform fanout": {"fanouts": {ctx.rev: fanout("uniform", 3)}, "default_fanout": None},
+        "uniform fanout": {"fanouts": {ctx.fwd: fanout("uniform", 3)}, "default_fanout": None},
         "deterministic_uniform fanout":
-            {"fanouts": {ctx.rev: fanout("deterministic_uniform", 3)}, "default_fanout": None},
+            {"fanouts": {ctx.fwd: fanout("deterministic_uniform", 3)}, "default_fanout": None},
         "uniform default_fanout": {"fanouts": {}, "default_fanout": fanout("uniform", 3)},
     }
     for label, layer in uniform.items():
         for fused in (True, False):
-            cases[f"{label}, fused={fused}"] = (
+            cases[f"orders seeds, {label}, fused={fused}"] = (
                 lambda engine, plan=plan_json([layer]), fused=fused:
-                    sample(engine, "users", users, taus, plan, fused))
+                    sample(engine, "orders", orders, taus, plan, fused))
     cases["users fetch_features"] = lambda engine: list(engine.fetch_features(
         [{"node_type": "users", "node_ids": users[:4], "feature_names": ["tier"]}]))
     return cases
@@ -324,7 +324,7 @@ def check_cases(check, ctx, cases, refused):
         expect(check, case, lambda: run(ctx.engine))
 
 
-def check_unversioned_orders(check, ctx, plan):
+def check_reads_without_anchor(check, ctx, plan):
     orders = ctx.order_node[:4]
     features, _ = sample(ctx.engine, "orders", orders, None, plan, True)
     table = features.get(ctx.orders_type)
@@ -335,6 +335,14 @@ def check_unversioned_orders(check, ctx, plan):
     got = [value for event in events if event["type"] == "feature"
            for value in event["batch"].column("order_id").to_pylist()]
     check.expect(got, [0, 1, 2, 3], case="orders fetch_features")
+    events = ctx.engine.fetch_features([{"node_type": "users", "node_ids": ctx.user_node[:4],
+                                         "feature_names": ["user_id", "signup_ts"]}])
+    batches = [event["batch"] for event in events if event["type"] == "feature"]
+    table = pa.Table.from_batches(batches)
+    signup = table.column("signup_ts")
+    got = (table.column("user_id").to_pylist(), signup.cast(pa.int64()).to_pylist())
+    want = ([0, 1, 2, 3], [ctx.signup[user] * UNIT_FACTOR[signup.type.unit] for user in range(4)])
+    check.expect(got, want, case="users fetch_features, key and create time")
 
 
 def window_amounts(ctx, user, tau):
@@ -660,6 +668,8 @@ def main():
                 [{"fanouts": {ctx.rev: fanout("temporal_most_recent", 3)}, "default_fanout": None}]),
             "fwd_hop": plan_json(
                 [{"fanouts": {ctx.fwd: fanout("temporal_most_recent", 1)}, "default_fanout": None}]),
+            "uniform_rev_hop": plan_json(
+                [{"fanouts": {ctx.rev: fanout("uniform", 3)}, "default_fanout": None}]),
         }
         cases = refusal_cases(ctx, plans)
         run.check("base_index.cases_accepted", check_cases, ctx, cases, False)
@@ -667,11 +677,13 @@ def main():
             run.check("base_index.ttgen_cases_accepted", check_ttgen_cases, ctx, index_dir, "base")
         if run.check("build_versions", build_versions, ctx, index_dir).error is None:
             run.check("sampler.cases_refused", check_cases, ctx, cases, True)
-            run.check("sampler.unversioned_orders_served", check_unversioned_orders, ctx, plans["0hop"])
+            run.check("sampler.reads_without_anchor_served", check_reads_without_anchor, ctx,
+                      plans["0hop"])
             users = [(ctx.user_node[user], tau, user, True) for user, tau in user_pairs(ctx)]
             runs = [
                 ("users_boundaries.0hop", "users", users, plans["0hop"]),
                 ("users_boundaries.rev_hop", "users", users, plans["rev_hop"]),
+                ("users_boundaries.uniform_rev_hop", "users", users, plans["uniform_rev_hop"]),
                 ("orders_seeds.fwd_hop", "orders", order_seeds(ctx), plans["fwd_hop"]),
             ]
             for label, seed_type, seeds, plan in runs:

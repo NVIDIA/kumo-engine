@@ -1672,12 +1672,21 @@ fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResu
 }
 
 #[pyfunction]
+#[pyo3(signature = (config_json, history_json, output_dir, **kwargs))]
 fn ingest_with_history(
     py: Python<'_>,
     config_json: &str,
     history_json: &str,
     output_dir: &str,
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<String> {
+    for name in ["output_dataplane_dir", "success_marker_content"] {
+        if kwargs.map_or(Ok(false), |kwargs| kwargs.contains(name))? {
+            return Err(DiskgraphConfigError::new_err(format!(
+                "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
+            )));
+        }
+    }
     let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
     config.normalize_multicat_pseudo_list();
@@ -1687,7 +1696,7 @@ fn ingest_with_history(
     diskgraph_ingest::versions::precheck_history(&config, &parse_history(history_json)?)
         .map_err(map_anyhow_err)?;
     let stats: String = wrap_pyfunction!(ingest, py)?
-        .call1((config_json, output_dir))?
+        .call((config_json, output_dir), kwargs)?
         .extract()?;
     let versions = build_versions(py, output_dir, history_json)?;
     Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))

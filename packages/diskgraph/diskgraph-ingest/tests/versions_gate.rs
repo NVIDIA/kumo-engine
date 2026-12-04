@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -328,11 +328,9 @@ fn gate_accepts_feature_changes() -> Result<()> {
     let change = |key, column: &str, tick, at_ms: i64, row_order, old: &str, new: &str| {
         let (node_id, shard, local) = nodes[&key];
         CellChange {
-            table: "users".to_string(),
             node_id,
             shard,
             local,
-            column: column.to_string(),
             column_index: if column == "name" { 1 } else { 2 },
             tick,
             raw_changed_at: i128::from(at_ms) * 1_000_000,
@@ -349,7 +347,7 @@ fn gate_accepts_feature_changes() -> Result<()> {
         change(2, "name", 5000, 5_000_000, 2, "bob", "bobby"),
     ];
     expected.sort_by_key(|c| c.node_id);
-    assert_eq!(gated.changes, expected);
+    assert_eq!(gated.changes, BTreeMap::from([("users".into(), expected)]));
 
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;
     assert_eq!(
@@ -377,8 +375,7 @@ fn gate_rounds_changed_at_up() -> Result<()> {
     let date = Arc::new(Date32Array::from(vec![1]));
     let dates_file = fx.audit("dates.parquet", ints(&[3]), vec![Some("name")], date)?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[millis_file, dates_file])?)?;
-    let mut times: Vec<(i64, i128)> = gated
-        .changes
+    let mut times: Vec<(i64, i128)> = gated.changes["users"]
         .iter()
         .map(|c| (c.tick, c.raw_changed_at))
         .collect();
@@ -415,15 +412,14 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
         ],
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let mut cells: Vec<(&str, i64, Option<&str>)> = gated
-        .changes
+    let mut cells: Vec<(usize, i64, Option<&str>)> = gated.changes["users"]
         .iter()
-        .map(|c| (c.column.as_str(), c.tick, c.new_value.as_deref()))
+        .map(|c| (c.column_index, c.tick, c.new_value.as_deref()))
         .collect();
     cells.sort();
     assert_eq!(
         cells,
-        vec![("name", 7200, Some("anna")), ("score", 10_800, Some("3.0"))]
+        vec![(1, 7200, Some("anna")), (2, 10_800, Some("3.0"))]
     );
     Ok(())
 }
@@ -562,8 +558,7 @@ fn gate_reads_null_typed_columns() -> Result<()> {
         ],
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let cells: Vec<_> = gated
-        .changes
+    let cells: Vec<_> = gated.changes["users"]
         .iter()
         .map(|c| (c.old_value.as_deref(), c.new_value.as_deref()))
         .collect();

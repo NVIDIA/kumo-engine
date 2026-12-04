@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat};
 use diskgraph_core::time::Nanoseconds;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry,
+    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry, VERSIONS_DIR,
 };
 use diskgraph_rowpack::{
     ColumnEncoding, ColumnValueObserver, FloatListView, IngestedType, IntListView, RowAccess,
@@ -29,6 +29,7 @@ use crate::consts::MAX_NODE_DATA_LEN;
 use crate::errors::VersionsGateError;
 use crate::graph_config::{read_persisted_config, GraphConfig, TableSpec};
 use crate::index_metadata::INDEX_METADATA_FILENAME;
+use crate::snapshot_mirror::relist_manifest_dir;
 
 type NodesByShard<'a> = BTreeMap<usize, Vec<&'a [CellChange]>>;
 
@@ -39,9 +40,11 @@ pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsRe
     } = read_and_gate(index_dir, spec)?;
     let config = read_persisted_config(index_dir)?;
     let mut nodes: BTreeMap<&str, NodesByShard> = BTreeMap::new();
-    for node in changes.chunk_by(|a, b| a.table == b.table && a.node_id == b.node_id) {
-        let shards = nodes.entry(&node[0].table).or_default();
-        shards.entry(node[0].shard).or_default().push(node);
+    for (table, changes) in &changes {
+        for node in changes.chunk_by(|a, b| a.node_id == b.node_id) {
+            let shards = nodes.entry(table).or_default();
+            shards.entry(node[0].shard).or_default().push(node);
+        }
     }
     let names: HashSet<String> = nodes.keys().map(|name| name.to_string()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
@@ -56,6 +59,7 @@ pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsRe
     let history_spec = serde_json::to_value(spec)?;
     let build_id = &report.base_index_build_id;
     write_versions(index_dir, build_id, clock, history_spec, &tables)?;
+    relist_manifest_dir(index_dir, VERSIONS_DIR)?;
     Ok(report)
 }
 
@@ -78,7 +82,8 @@ fn fold_table(
     let mut changed_columns = BTreeSet::new();
     let mut inputs = Vec::with_capacity(shards.len());
     for (shard, nodes) in shards {
-        changed_columns.extend(nodes.iter().copied().flatten().map(|c| c.column.as_str()));
+        let changes = nodes.iter().copied().flatten();
+        changed_columns.extend(changes.map(|c| table.columns[c.column_index].name.as_str()));
         let (min_id, max_id) = reader
             .shard_id_range(shard)
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
@@ -96,6 +101,7 @@ fn fold_table(
 }
 
 struct TableFold<'a> {
+    spec: &'a TableSpec,
     reader: &'a TableReader,
     decoder: &'a RowPackDecoder,
     encoder: RowPackEncoder,
@@ -111,7 +117,7 @@ struct TableFold<'a> {
 }
 
 impl<'a> TableFold<'a> {
-    fn new(reader: &'a TableReader, table: &TableSpec) -> Result<Self> {
+    fn new(reader: &'a TableReader, table: &'a TableSpec) -> Result<Self> {
         let decoder = reader
             .node_data_decoder()
             .ok_or_else(|| anyhow!("table {} stores no rows", table.name))?;
@@ -122,6 +128,7 @@ impl<'a> TableFold<'a> {
             .as_ref()
             .and_then(|pk| table.columns.iter().position(|c| &c.name == pk));
         Ok(Self {
+            spec: table,
             reader,
             decoder,
             encoder: RowPackEncoder::new(decoder.context().clone())?,
@@ -142,8 +149,8 @@ impl<'a> TableFold<'a> {
         changes: &[CellChange],
         report: &mut VersionsReport,
     ) -> Result<VersionEntry> {
-        let first = &changes[0];
-        let (table, node_id) = (&first.table, first.node_id);
+        let (first, spec) = (&changes[0], self.spec);
+        let (table, node_id) = (&spec.name, first.node_id);
         let base = self.reader.edges_for_node(node_id)?.node_data()?;
         let base = base.ok_or_else(|| anyhow!("table {table} node {node_id} stores no row"))?;
         let batch = self.decoder.decode_batch_to_arrow(&[base], &self.columns)?;
@@ -157,7 +164,7 @@ impl<'a> TableFold<'a> {
         );
         let key = self.pk_idx.and_then(|idx| cell_text(&state[idx], 0));
         let mut refuse = |reason, change, detail| {
-            report.refuse(reason, sample(change, key.clone(), detail));
+            report.refuse(reason, sample(spec, change, key.clone(), detail));
         };
         let mut entry = VersionEntry {
             local: first.local,
@@ -168,10 +175,7 @@ impl<'a> TableFold<'a> {
             let column = change.column_index;
             let before = self.old_row(&mut state, column, change.old_value.as_deref(), &current);
             let new = change.new_value.as_deref();
-            let native = match self.decoder.context().columns[column].logical_type {
-                IngestedType::Float64Array => new.and_then(float64_list),
-                _ => None,
-            };
+            let native = new.and_then(|new| self.native(&mut state, column, new));
             state[column] = native.unwrap_or_else(|| text(new));
             match before {
                 Err(detail) => refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}")),
@@ -210,25 +214,30 @@ impl<'a> TableFold<'a> {
         current: &[u8],
     ) -> std::result::Result<Vec<u8>, String> {
         state[column] = text(old);
-        let row = self.encode(state, Some(column))?;
-        if row == current {
-            return Ok(row);
+        let row = self.encode(state, Some(column));
+        if row.as_deref() == Ok(current) {
+            return row;
         }
-        let native = match (old, self.decoder.context().columns[column].logical_type) {
-            (Some(_), IngestedType::Timestamp | IngestedType::Date) => self
-                .access
-                .timestamp_in::<Nanoseconds>(column)
-                .ok()
-                .flatten()
-                .map(|nanos| Arc::new(TimestampNanosecondArray::from(vec![nanos])) as ArrayRef),
-            (Some(old), IngestedType::Float64Array) => float64_list(old),
-            _ => None,
-        };
-        let Some(native) = native else {
-            return Ok(row);
+        let Some(native) = old.and_then(|old| self.native(state, column, old)) else {
+            return row;
         };
         state[column] = native;
-        Ok(self.encode(state, Some(column)).unwrap_or(row))
+        self.encode(state, Some(column)).or(row)
+    }
+
+    fn native(&mut self, state: &mut [ArrayRef], column: usize, value: &str) -> Option<ArrayRef> {
+        match self.decoder.context().columns[column].logical_type {
+            IngestedType::Timestamp | IngestedType::Date => {
+                state[column] = text(Some(value));
+                let access = &mut self.access;
+                access.set_cols(state);
+                access.set_row(0);
+                let nanos = access.timestamp_in::<Nanoseconds>(column).ok().flatten()?;
+                Some(Arc::new(TimestampNanosecondArray::from(vec![nanos])))
+            }
+            IngestedType::Float64Array => float64_list(value),
+            _ => None,
+        }
     }
 
     fn encode(
@@ -348,14 +357,19 @@ fn float64_list(text: &str) -> Option<ArrayRef> {
     Some(Arc::new(list))
 }
 
-fn sample(change: &CellChange, key: Option<String>, detail: String) -> RefusalSample {
+fn sample(
+    spec: &TableSpec,
+    change: &CellChange,
+    key: Option<String>,
+    detail: String,
+) -> RefusalSample {
     let nanos = change.raw_changed_at;
     let secs = i64::try_from(nanos.div_euclid(1_000_000_000)).ok();
     let time = secs
         .and_then(|secs| DateTime::from_timestamp(secs, nanos.rem_euclid(1_000_000_000) as u32));
     RefusalSample {
-        table: change.table.clone(),
-        column: Some(change.column.clone()),
+        table: spec.name.clone(),
+        column: Some(spec.columns[change.column_index].name.clone()),
         key,
         changed_at: Some(time.map_or_else(
             || format!("{nanos} ns"),

@@ -264,11 +264,20 @@ fn open_rejects_bad_offsets() {
 }
 
 #[test]
-fn writer_replaces_existing_dir() {
+fn writer_swaps_in_new_dir() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), &two_shards()).unwrap();
+    #[cfg(target_os = "linux")]
+    let old = fs::File::open(dir.path().join("versions")).unwrap();
     let entries = vec![entry(3, &[100], &[B]), entry(5, &[300], &[C])];
     write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&old);
+        let old_path = fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        let old_name = old_path.file_name().unwrap().to_string_lossy();
+        assert!(old_name.starts_with(".versions-new-"), "{old_path:?}");
+    }
 
     let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
     let table = &versions["Users"];

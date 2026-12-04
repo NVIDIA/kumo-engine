@@ -120,11 +120,9 @@ impl<'a> AuditTable<'a> {
                     let new_value = text(4)?;
                     match self.check(row, column.as_deref())? {
                         Ok(cell) => changes.push(CellChange {
-                            table: self.name.to_string(),
                             node_id: cell.node_id,
                             shard: cell.shard,
                             local: cell.local,
-                            column: column.unwrap_or_default(),
                             column_index: cell.column_index,
                             tick: cell.tick,
                             raw_changed_at: cell.raw,

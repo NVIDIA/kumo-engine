@@ -468,6 +468,7 @@ pub struct DiskGraphEngine {
     /// Smallest layer (in edges) whose per-seed dedup runs on the pool.
     pub parallel_commit_min_edges: usize,
     pub node_versions: Vec<Vec<Option<Arc<ShardVersions>>>>,
+    changed_columns: Vec<Vec<String>>,
 }
 
 const NEW_NODE: u32 = u32::MAX;
@@ -555,7 +556,7 @@ impl DiskGraphEngine {
         let sorted_names: Vec<String> = reader.table_names();
         let mut readers_map: HashMap<String, Vec<ShardHandle>> = HashMap::new();
         let mut node_decoders_map: HashMap<String, RowPackDecoder> = HashMap::new();
-        let mut versions_map: HashMap<String, Vec<Option<Arc<ShardVersions>>>> = HashMap::new();
+        let mut versions_map = HashMap::new();
 
         for name in &sorted_names {
             let table = reader.table(name).ok_or_else(|| {
@@ -579,7 +580,7 @@ impl DiskGraphEngine {
                 }
             }
             readers_map.insert(name.clone(), shards);
-            versions_map.insert(name.clone(), versions);
+            versions_map.insert(name.clone(), (table.changed_columns().to_vec(), versions));
 
             if let Some(decoder) = table.node_data_decoder() {
                 node_decoders_map.insert(name.clone(), decoder.clone());
@@ -618,11 +619,11 @@ impl DiskGraphEngine {
             random_seed,
             num_threads,
         );
-        engine.node_versions = engine
+        (engine.changed_columns, engine.node_versions) = engine
             .id_to_node_type
             .iter()
             .map(|name| versions_map.remove(name).unwrap_or_default())
-            .collect();
+            .unzip();
         Ok(engine)
     }
 
@@ -933,6 +934,7 @@ impl DiskGraphEngine {
             legacy_recording: false,
             parallel_commit_min_edges: 1 << 15,
             node_versions: Vec::new(),
+            changed_columns: Vec::new(),
         }
     }
 
@@ -1215,12 +1217,6 @@ impl DiskGraphEngine {
         feature_names: &[String],
         output: &mut impl OutputHandler,
     ) -> Result<()> {
-        if self.type_versions(node_type_id).is_some() {
-            return Err(EngineError::InvalidRequest(format!(
-                "node type `{}` has versions, and fetch_features has no anchor time to pick one",
-                self.id_to_node_type[node_type_id]
-            )));
-        }
         self.fetch_features_for_type_at(node_type_id, node_ids, None, feature_names, output)
     }
 
@@ -2254,25 +2250,6 @@ impl DiskGraphEngine {
         &self,
         plan: &diskgraph_core::sampling::SamplingPlan,
     ) -> Result<CompiledSamplingPlan> {
-        if self.has_versions() {
-            let uniform = plan
-                .layers
-                .iter()
-                .flat_map(|layer| layer.fanouts.values().chain(&layer.default_fanout))
-                .find(|spec| {
-                    matches!(
-                        spec.mode,
-                        SamplingMode::Uniform | SamplingMode::DeterministicUniform
-                    )
-                });
-            if let Some(spec) = uniform {
-                return Err(EngineError::InvalidRequest(format!(
-                    "sampling mode {:?} does not read anchor times, so the engine refuses it \
-                     on a graph with versioned tables",
-                    spec.mode
-                )));
-            }
-        }
         let mut layers = Vec::with_capacity(plan.layers.len());
 
         for layer in &plan.layers {
@@ -2280,6 +2257,22 @@ impl DiskGraphEngine {
             for (name, spec) in &layer.fanouts {
                 if let Some(&id) = self.rel_name_to_id.get(name) {
                     fanouts.insert(id, spec.clone());
+                }
+            }
+            for (rel, &dst) in self.relation_info.iter().enumerate() {
+                let spec = fanouts.get(&rel).or(layer.default_fanout.as_ref());
+                let uniform = spec.filter(|spec| {
+                    matches!(
+                        spec.mode,
+                        SamplingMode::Uniform | SamplingMode::DeterministicUniform
+                    )
+                });
+                if let (Some(spec), Some(_)) = (uniform, self.type_versions(dst)) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "sampling mode {:?} does not read anchor times, so the engine refuses it \
+                         on relation `{}` into versioned node type `{}`",
+                        spec.mode, self.id_to_rel_name[rel], self.id_to_node_type[dst]
+                    )));
                 }
             }
             layers.push(CompiledLayerSpec {
@@ -2625,7 +2618,21 @@ impl DiskGraphEngine {
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
-        let Some(versions) = self.type_versions(type_id) else {
+        let (Some(versions), Some((nodes, anchors))) = (self.type_versions(type_id), anchored)
+        else {
+            let columns = &decoder.context().columns;
+            let changed = self.changed_columns.get(type_id);
+            let column = col_indices
+                .iter()
+                .map(|&i| &columns[i].name)
+                .find(|&name| changed.is_some_and(|changed| changed.contains(name)));
+            if let Some(column) = column {
+                return Err(EngineError::InvalidRequest(format!(
+                    "column `{column}` of node type `{}` changes over time, and this read has no \
+                     anchor time to pick its value",
+                    self.id_to_node_type[type_id]
+                )));
+            }
             return self.accumulate_features_from_ids_chunked(
                 type_id,
                 node_ids,
@@ -2643,7 +2650,7 @@ impl DiskGraphEngine {
                 .map(|(pos, &global_id)| {
                     let shard_idx = self.find_shard(shards, global_id)?;
                     let local_id = global_id - shards[shard_idx].min_id;
-                    let tau = anchored.and_then(|(nodes, anchors)| node_tau(anchors, &nodes[pos]));
+                    let tau = node_tau(anchors, &nodes[pos]);
                     let sidecar = versions[shard_idx].as_deref();
                     Ok((global_id, self.version_at(type_id, sidecar, local_id, tau)?))
                 })

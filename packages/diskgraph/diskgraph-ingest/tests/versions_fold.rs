@@ -15,6 +15,10 @@ use arrow_array::{
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_ingest::consts::MAX_NODE_DATA_LEN;
 use diskgraph_ingest::graph_config::GraphConfig;
+use diskgraph_ingest::snapshot_mirror::{
+    verify_snapshot_integrity, CorruptionError, Manifest, ManifestAccumulator, MANIFEST_FILENAME,
+};
+use diskgraph_ingest::success_marker::SUCCESS_MARKER_FILENAME;
 use diskgraph_ingest::versions::{
     build_versions, reasons, HistorySpec, VersionsGateError, VersionsReport, VersionsStatus,
 };
@@ -88,9 +92,10 @@ impl Fixture {
             "tables": specs,
         }))?;
         let index = dir.path().join("index");
-        let index_path = index.to_str().expect("utf-8 path");
+        let output = index.to_str().expect("utf-8 path");
         let options = IngestOptions::default();
-        ingest_with_stats_from_source(config, None, index_path, Dest::Local, options, None, None)?;
+        let marker = Some("{}");
+        ingest_with_stats_from_source(config, None, output, Dest::Local, options, None, marker)?;
         Ok(Self { dir, index })
     }
 
@@ -167,6 +172,30 @@ fn bytes_at(table: &TableReader, node: u64, tau: i64) -> Result<Vec<u8>> {
 fn row_at(table: &TableReader, node: u64, tau: i64) -> Result<Value> {
     let decoder = table.node_data_decoder().expect("rowpack rows");
     decoder.decode_json(decoder.row_or_null(&bytes_at(table, node, tau)?))
+}
+
+fn record_files(root: &Path, dir: &Path, files: &ManifestAccumulator) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            record_files(root, &path, files)?;
+        } else {
+            let rel_path = path.strip_prefix(root)?.to_string_lossy();
+            files.record(&rel_path, fs::metadata(&path)?.len());
+        }
+    }
+    Ok(())
+}
+
+fn assert_manifest_lists_every_file(index: &Path) -> Result<()> {
+    verify_snapshot_integrity(index)?;
+    let stored = ManifestAccumulator::new();
+    record_files(index, index, &stored)?;
+    let mut files = stored.take();
+    files.retain(|file| ![MANIFEST_FILENAME, SUCCESS_MARKER_FILENAME].contains(&&*file.rel_path));
+    let listed: Manifest = serde_json::from_slice(&fs::read(index.join(MANIFEST_FILENAME))?)?;
+    assert_eq!(listed, Manifest::new(files));
+    Ok(())
 }
 
 fn counts(report: &VersionsReport) -> Vec<(&str, u64)> {
@@ -274,7 +303,8 @@ fn fold_refuses_unparsable_new_value() -> Result<()> {
     )?;
     assert_eq!(counts(&report), [(reasons::UNPARSABLE, 2)]);
     let sample = &report.refusals[reasons::UNPARSABLE].samples[0];
-    assert_eq!(sample.column.as_deref(), Some("score"));
+    let cell = (sample.table.as_str(), sample.column.as_deref());
+    assert_eq!(cell, ("users", Some("score")));
     assert_eq!(sample.key.as_deref(), Some("1"));
     assert_eq!(sample.changed_at.as_deref(), Some("1970-01-01T00:01:40Z"));
     Ok(())
@@ -331,7 +361,7 @@ fn fold_refuses_values_outside_the_column_type() -> Result<()> {
 }
 
 #[test]
-fn fold_matches_old_values_of_native_sources() -> Result<()> {
+fn fold_matches_and_encodes_native_values() -> Result<()> {
     let table = json!({
         "name": "items",
         "primary_key": "id",
@@ -340,19 +370,22 @@ fn fold_matches_old_values_of_native_sources() -> Result<()> {
             {"name": "seen", "dtype": "timestamp"},
             {"name": "day", "dtype": "date"},
             {"name": "vec", "dtype": "float64_array"},
+            {"name": "seen_text", "dtype": "timestamp"},
         ],
     });
-    let seen = TimestampMicrosecondArray::from(vec![1_700_000_000_500_000; 2]);
-    let seen: ArrayRef = Arc::new(seen);
+    let micros = |values: Vec<i64>| Arc::new(TimestampMicrosecondArray::from(values)) as ArrayRef;
     let vec = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some([Some(0.1)]); 2]);
+    let (instant, later) = ("2023-11-14T22:13:20.5Z", "2023-11-15T00:00:00.5Z");
+    let (instant_us, later_us) = (1_700_000_000_500_000, 1_700_006_400_500_000);
     let columns = vec![
         ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
-        ("seen", seen.clone()),
-        ("day", seen),
+        ("seen", micros(vec![instant_us, later_us])),
+        ("day", micros(vec![instant_us, later_us + 500_000])),
         ("vec", Arc::new(vec)),
+        ("seen_text", strings(vec![Some(instant), Some(later)])),
     ];
     let fx = Fixture::new(vec![(table, columns)])?;
-    let (instant, earlier) = ("2023-11-14T22:13:20.5Z", "2023-11-14T22:13:19Z");
+    let earlier = "2023-11-14T22:13:19Z";
     let report = fx.refused(
         "items",
         &[
@@ -361,20 +394,25 @@ fn fold_matches_old_values_of_native_sources() -> Result<()> {
         ],
     )?;
     assert_eq!(counts(&report), [(reasons::OLD_VALUE_MISMATCH, 2)]);
-    let (day, later) = ("2023-11-14 22:13:20", "2023-11-15T00:00:00Z");
+    let next_day = "2023-11-15 00:00:01";
     fx.build(
         "items",
         &[
             (1, "seen", Some(instant), Some(later), T1 * 1000),
-            (1, "day", Some(day), Some("2023-11-20"), T1 * 1000),
+            (1, "day", Some(instant), Some(next_day), T1 * 1000),
             (1, "vec", Some("[0.1]"), Some("[0.2]"), T1 * 1000),
+            (1, "seen_text", Some(instant), Some(later), T1 * 1000),
         ],
     )?;
     let reader = fx.open()?;
     let items = reader.table("items").expect("items table");
-    let one = node(&items, "1")?;
+    let (one, two) = (node(&items, "1")?, node(&items, "2")?);
     assert_eq!(row_at(&items, one, T1 - 1)?["vec"], json!([0.1]));
-    assert_eq!(row_at(&items, one, T1)?["vec"], json!([0.2]));
+    let (row, ingested) = (row_at(&items, one, T1)?, row_at(&items, two, T1)?);
+    assert_eq!(row["vec"], json!([0.2]));
+    for (column, native) in [("seen", "seen"), ("day", "day"), ("seen_text", "seen")] {
+        assert_eq!(row[column], ingested[native], "{column}");
+    }
     Ok(())
 }
 
@@ -399,7 +437,7 @@ fn fold_builds_two_tables_in_one_call() -> Result<()> {
 }
 
 #[test]
-fn fold_rerun_replaces_sidecar() -> Result<()> {
+fn fold_rerun_replaces_sidecar_and_its_manifest_entries() -> Result<()> {
     let fx = Fixture::users()?;
     let first = (1, "score", Some("1.0"), Some("2.0"), T1 * 1000);
     fx.build("users", &[first])?;
@@ -421,6 +459,7 @@ fn fold_rerun_replaces_sidecar() -> Result<()> {
     let second = (1, "score", Some("2.0"), Some("3.0"), T2 * 1000);
     let third = (3, "name", Some("cy"), Some("cyd"), T2 * 1000);
     fx.build("users", &[first, second, third])?;
+    assert_manifest_lists_every_file(&fx.index)?;
     let reader = fx.open()?;
     let users = reader.table("users").expect("users table");
     assert_eq!(users.changed_columns(), ["name", "score"]);
@@ -428,6 +467,11 @@ fn fold_rerun_replaces_sidecar() -> Result<()> {
     assert_eq!(row_at(&users, one, T1)?["score"], json!(2.0));
     assert_eq!(row_at(&users, one, T2)?["score"], json!(3.0));
     assert_eq!(row_at(&users, three, T2)?["name"], json!("cyd"));
+    fs::remove_file(&manifest_path)?;
+    assert!(matches!(
+        verify_snapshot_integrity(&fx.index),
+        Err(CorruptionError::ManifestMismatch { missing, .. }) if missing == ["versions/manifest.json"]
+    ));
     Ok(())
 }
 

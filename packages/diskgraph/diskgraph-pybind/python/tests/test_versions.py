@@ -10,8 +10,8 @@ import pyarrow.parquet as pq
 import pytest
 
 UNKNOWN_TABLE = "the index has no node table with this name"
-NEW_ROW = "new rows (P6) are planned for Stage 3"
-SNAPSHOT_SPEC = "snapshot input is not built yet: the snapshot form is pending with the customer"
+NEW_ROW = "a key with no base row"
+SNAPSHOT_SPEC = "a snapshot history"
 NAMES = ["ann", "bob", "cy", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
 CHANGES = [
     (1, "name", "ann", "anna", 1_000),
@@ -95,7 +95,7 @@ def contents(root):
     }
 
 
-def test_build_versions_writes_the_sidecar(index, tmp_path):
+def test_build_versions_writes_the_sidecar_and_no_snapshot_manifest(index, tmp_path):
     report = diskgraph.build_versions(str(index), history(tmp_path / "a.parquet", CHANGES))
     assert json.loads(report) == {
         "status": "ok",
@@ -104,6 +104,7 @@ def test_build_versions_writes_the_sidecar(index, tmp_path):
         "refusals": {},
     }
     assert manifest(index)["base_index_build_id"] == build_id(index)
+    assert not (index / "_MANIFEST.json").exists()
 
 
 def test_a_longer_history_replaces_the_sidecar(index, tmp_path):
@@ -164,17 +165,31 @@ def test_a_snapshot_spec_is_refused(index):
     assert SNAPSHOT_SPEC in refusal(error)[0]
 
 
-def test_ingest_with_history_equals_ingest_then_build_versions(users, tmp_path):
+def test_ingest_with_history_with_options_equals_ingest_then_build_versions(users, tmp_path):
     spec = history(tmp_path / "a.parquet", CHANGES)
     plain, index = tmp_path / "plain", tmp_path / "index"
-    stats = json.loads(diskgraph.ingest(config(users), str(plain)))
+    options = {"index_build_id": diskgraph.new_index_build_id()}
+    stats = json.loads(diskgraph.ingest(config(users), str(plain), **options))
     expected = json.loads(diskgraph.build_versions(str(plain), spec))
-    result = json.loads(diskgraph.ingest_with_history(config(users), spec, str(index)))
+    result = json.loads(diskgraph.ingest_with_history(config(users), spec, str(index), **options))
     assert result.keys() == {"ingest", "versions"}
     assert result["ingest"] == {**stats, "output": str(index), "perf": result["ingest"]["perf"]}
-    assert result["versions"] == {**expected, "base_index_build_id": build_id(index)}
+    assert result["versions"] == expected
     assert manifest(index)["base_index_build_id"] == build_id(index)
     assert contents(index) == contents(plain)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("output_dataplane_dir", "s3://bucket/index"),
+    ("success_marker_content", "{}"),
+])
+def test_ingest_with_history_refuses_the_publish_options(users, tmp_path, name, value):
+    spec = history(tmp_path / "a.parquet", CHANGES)
+    index = tmp_path / "index"
+    with pytest.raises(diskgraph.DiskgraphConfigError,
+                       match=f"not take {name}: .*then build_versions, then publish"):
+        diskgraph.ingest_with_history(config(users), spec, str(index), **{name: value})
+    assert not index.exists()
 
 
 def test_ingest_with_history_rejects_an_invalid_config(tmp_path):

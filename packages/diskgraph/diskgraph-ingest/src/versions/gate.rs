@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,11 +21,9 @@ use crate::stats::{IngestReport, IngestStats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
-    pub table: String,
     pub node_id: u64,
     pub shard: usize,
     pub local: u64,
-    pub column: String,
     pub column_index: usize,
     pub tick: i64,
     pub raw_changed_at: i128,
@@ -37,7 +35,7 @@ pub struct CellChange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedHistory {
     pub report: VersionsReport,
-    pub changes: Vec<CellChange>,
+    pub changes: BTreeMap<String, Vec<CellChange>>,
 }
 
 pub(super) type Refusal = (&'static str, String);
@@ -64,7 +62,7 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    let mut changes = Vec::new();
+    let mut changes = BTreeMap::new();
     let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
@@ -76,20 +74,20 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
                 continue;
             }
         };
-        let start = changes.len();
+        let mut cells = Vec::new();
         AuditTable::new(table, pk_idx, &reader, &config, &metadata)?.gate(
             audit,
             &mut report,
-            &mut changes,
+            &mut cells,
         )?;
-        changes[start..]
-            .sort_unstable_by_key(|c| (c.node_id, c.tick, c.raw_changed_at, c.row_order));
-        let nodes: HashSet<u64> = changes[start..].iter().map(|c| c.node_id).collect();
+        cells.sort_unstable_by_key(|c| (c.node_id, c.tick, c.raw_changed_at, c.row_order));
+        let nodes: HashSet<u64> = cells.iter().map(|c| c.node_id).collect();
         let counts = TableCounts {
-            changes: (changes.len() - start) as u64,
+            changes: cells.len() as u64,
             nodes: nodes.len() as u64,
         };
         report.tables.insert(name.clone(), counts);
+        changes.insert(name.clone(), cells);
     }
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     Ok(GatedHistory { report, changes })
