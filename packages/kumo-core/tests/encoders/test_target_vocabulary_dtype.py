@@ -25,6 +25,10 @@ from pydantic import TypeAdapter
         (pa.int64(), ["2", "0", "1"], [2, 0, 1]),
         (pa.int64(), [2, 0, 1], [2, 0, 1]),
         (pa.int64(), [str(2**63 - 1), "0", "-1"], [2**63 - 1, 0, -1]),
+        (pa.uint64(), [2**63, 0], [2**63, 0]),
+        (pa.uint64(), [2**64 - 1, 0], [2**64 - 1, 0]),
+        (pa.uint64(), [str(2**63), "0"], [2**63, 0]),
+        (pa.uint64(), [str(2**64 - 1), "0"], [2**64 - 1, 0]),
         (pa.float64(), ["2.5", "0", "1"], [2.5, 0.0, 1.0]),
         (pa.bool_(), ["true", "false"], [True, False]),
         (pa.bool_(), [True, False], [True, False]),
@@ -200,3 +204,51 @@ def test_typed_null_multilabel_batch_selects_list_decoding() -> None:
     result = encoder.decode(torch.tensor([[1.0]]))
 
     assert result.iloc[0].tolist() == [42]
+
+
+@pytest.mark.parametrize("stored_as_strings", [False, True])
+def test_unsigned_multilabel_vocabulary_preserves_full_range(
+    stored_as_strings: bool,
+) -> None:
+    """Native and saved unsigned classes retain exact IDs through multi-hot encoding."""
+    labels = [2**64 - 1, 2**63, 0]
+    counts = [
+        [str(label) if stored_as_strings else label, 10 - index]
+        for index, label in enumerate(labels)
+    ]
+    config = MultiCategorical(
+        _stats={
+            ColStatType.MULTI_CATEGORY_COUNTS: counts,
+            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
+        }
+    )
+    encoder = TargetEncoder.from_encoder(
+        TaskType.MULTILABEL_CLASSIFICATION,
+        config,
+        target_dtype=pa.list_(pa.uint64()),
+    )
+    assert isinstance(encoder, MultiCategoricalTargetEncoder)
+    targets = pa.array([[2**64 - 1, 2**63], [0], []], type=pa.list_(pa.uint64()))
+
+    result = encoder.encode_tensor(encoder.tensor_mapper(targets))
+
+    assert encoder.tensor_mapper.mapping.tolist() == labels
+    torch.testing.assert_close(
+        result, torch.tensor([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "dtype"),
+    [(-1, pa.uint64()), (2**64, pa.uint64()), (2**63, pa.int64()), (1.5, pa.int64())],
+)
+def test_target_vocabulary_rejects_overflow_and_fractional_integer_labels(
+    label: float, dtype: pa.DataType
+) -> None:
+    """Explicit integer construction must preserve overflow and truncation checks."""
+    config = Index(_stats={ColStatType.CATEGORY_COUNTS: [[label, 10], [0, 5]]})
+
+    with pytest.raises(ValueError, match="Target vocabulary cannot be converted"):
+        TargetEncoder.from_encoder(
+            TaskType.MULTICLASS_CLASSIFICATION, config, target_dtype=dtype
+        )

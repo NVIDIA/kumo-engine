@@ -18,30 +18,41 @@ from pydantic import TypeAdapter, ValidationError
 
 
 @pytest.mark.parametrize(
-    "dtype",
+    ("dtype", "encoded"),
     [
-        pa.int64(),
-        pa.uint64(),
-        pa.float32(),
-        pa.bool_(),
-        pa.string(),
-        pa.binary(),
-        pa.duration("ns"),
-        pa.list_(pa.int64()),
-        pa.large_list(pa.string()),
-        pa.list_(pa.int64(), 2),
-        pa.dictionary(pa.int32(), pa.string()),
+        (pa.int64(), "int64"),
+        (pa.uint64(), "uint64"),
+        (pa.float32(), "float"),
+        (pa.bool_(), "bool"),
+        (pa.string(), "string"),
+        (pa.binary(), "binary"),
+        (pa.duration("ns"), "duration[ns]"),
+        (pa.list_(pa.int64()), ["list", "int64"]),
+        (pa.large_list(pa.string()), ["large_list", "string"]),
+        (pa.list_(pa.int64(), 2), ["fixed_size_list", "int64", 2]),
+        (
+            pa.dictionary(pa.int32(), pa.string()),
+            ["dictionary", "int32", "string", False],
+        ),
+        (
+            pa.dictionary(pa.int32(), pa.string(), ordered=True),
+            ["dictionary", "int32", "string", True],
+        ),
     ],
 )
-def test_target_dtype_metadata_round_trip(dtype: pa.DataType) -> None:
-    """Arrow schema metadata preserves complete types across JSON serialization."""
+def test_target_dtype_metadata_round_trip(
+    dtype: pa.DataType, encoded: str | list[str | int | bool]
+) -> None:
+    """Readable scalar aliases and tagged arrays survive JSON serialization."""
     config = EncodersConfig(target=TargetEncoderConfig("TARGET", Index()))
     assert config.target is not None
     config.target.record_dtype(dtype)
     serde = TypeAdapter(EncodersConfig)
 
+    payload = serde.dump_python(config, mode="json")
     restored = serde.validate_json(serde.dump_json(config))
 
+    assert payload["target"]["target_dtype"] == encoded
     assert restored.schema_version == 2
     assert restored.target is not None
     assert restored.target.arrow_dtype == dtype
@@ -68,8 +79,24 @@ def test_future_encoder_metadata_version_is_rejected() -> None:
         TypeAdapter(EncodersConfig).validate_python({"schema_version": 3})
 
 
-@pytest.mark.parametrize("encoded", ["not base64", "aW52YWxpZA=="])
-def test_corrupt_target_dtype_metadata_is_rejected(encoded: str) -> None:
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        "unknown_type",
+        [],
+        ["list"],
+        ["list", "unknown_type"],
+        ["unknown_container", "int64"],
+        ["list", "int64", 2],
+        ["fixed_size_list", "int64", -1],
+        ["fixed_size_list", "int64", True],
+        ["dictionary", "string", "string", False],
+        ["dictionary", "int32", "string", "false"],
+    ],
+)
+def test_corrupt_target_dtype_metadata_is_rejected(
+    encoded: str | list[str | int | bool],
+) -> None:
     """Malformed dtype metadata fails explicitly rather than defaulting to strings."""
     config = TargetEncoderConfig("TARGET", Index(), target_dtype=encoded)
 
@@ -209,3 +236,17 @@ def test_legacy_numeric_vocabulary_defaults_to_string_output() -> None:
     result = encoder.decode(torch.tensor([[0], [1]]))
 
     assert result.tolist() == ["2", "0"]
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [pa.timestamp("ns", tz="UTC"), pa.struct([("value", pa.int64())])],
+)
+def test_unsupported_dtype_is_rejected_before_recording(dtype: pa.DataType) -> None:
+    """Unsupported aliases fail without modifying an existing configuration."""
+    config = TargetEncoderConfig("TARGET", Index(), target_dtype="int64")
+
+    with pytest.raises(ValueError, match="Unsupported target dtype metadata"):
+        config.record_dtype(dtype)
+
+    assert config.arrow_dtype == pa.int64()

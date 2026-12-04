@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from numbers import Integral
 from typing import Generic, TypeVar
 
 import pandas as pd
@@ -154,9 +155,19 @@ def _typed_target_counts(
     ):
         target_dtype = target_dtype.value_type
     try:
-        labels = pa.array([pair[0] for pair in category_counts])
+        values = [pair[0] for pair in category_counts]
+        native_integers = pa.types.is_integer(target_dtype) and all(
+            isinstance(value, Integral) and not isinstance(value, bool)
+            for value in values
+        )
+        labels = pa.array(values, type=target_dtype if native_integers else None)
         labels = pc.cast(labels, target_dtype, safe=True)
-    except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError) as error:
+    except (
+        pa.ArrowInvalid,
+        pa.ArrowNotImplementedError,
+        pa.ArrowTypeError,
+        OverflowError,
+    ) as error:
         raise ValueError(
             f"Target vocabulary cannot be converted to {target_dtype}: {error}"
         ) from error
