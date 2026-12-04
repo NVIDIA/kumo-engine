@@ -287,8 +287,6 @@ class LoaderKwargs(CastMixin):
     filter_per_worker: bool = True
     # Pairs with the non-blocking transfer in BaseLightningModule.
     pin_memory: bool = False
-    # Coalesce local subprocess Diskgraph batches into shared dtype buffers.
-    packed_batch_ipc: bool = True
     # Keeps workers and their sampler state alive across epochs.
     persistent_workers: bool = False
     # Batches each worker runs ahead. None leaves PyTorch's default of 2.

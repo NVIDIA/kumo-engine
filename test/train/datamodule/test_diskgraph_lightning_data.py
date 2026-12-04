@@ -43,6 +43,7 @@ from kumo_core.diskgraph.lightning_data import (
     DiskgraphValidRHS,
     _ShuffleStreamState,
 )
+from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.encoders.tensor_mapper import (
     CategoricalTensorMapper,
     NumericalTensorMapper,
@@ -1657,6 +1658,13 @@ def test_dataloader_passes_through_prefetch_factor(
     assert dm.train_dataloader().prefetch_factor == 4
 
 
+def _probe_graph(value: int | str) -> HeteroData:
+    """Build a graph payload for worker lifecycle probes."""
+    graph = HeteroData()
+    graph.value = value
+    return graph
+
+
 def _worker_pool_loader(
     registry: dldm._WorkerPoolRegistry,
     *,
@@ -1666,6 +1674,7 @@ def _worker_pool_loader(
 ) -> DataLoader:
     return dldm._WorkerPoolDataLoader(
         _WorkerProbeIterable(advertised_batches),
+        collate_fn=_PackedCollate(_probe_graph),
         phase=phase,
         registry=registry,
         batch_size=None,
@@ -1690,7 +1699,7 @@ class _LifecycleProbeLoader:
 class _LifecycleProbeIterator:
     def __init__(self, shutdown: Any = None) -> None:
         self._workers = (types.SimpleNamespace(pid=101), )
-        self._batches = iter(['final-batch'])
+        self._batches = iter([_PackedCollate(_probe_graph)('final-batch')])
         self._shutdown = shutdown or (lambda: None)
 
     def __next__(self) -> Any:
@@ -2046,7 +2055,7 @@ def test_final_batch_survives_private_shutdown_thread_construction_failure(
     monkeypatch.setattr(dldm, '_WORKER_COOPERATIVE_GRACE_SECONDS', 0.0)
     monkeypatch.setattr(dldm, '_WORKER_TERM_GRACE_SECONDS', 0.0)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic private construction failure'):
@@ -2073,7 +2082,7 @@ def test_final_batch_survives_private_shutdown_thread_start_failure(
     monkeypatch.setattr(dldm, '_WORKER_COOPERATIVE_GRACE_SECONDS', 0.0)
     monkeypatch.setattr(dldm, '_WORKER_TERM_GRACE_SECONDS', 0.0)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic private start failure'):
@@ -2094,7 +2103,7 @@ def test_final_batch_survives_cleanup_polling_exception(
 
     monkeypatch.setattr(handle, 'exited', _fail_poll)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic pidfd polling failure'):
         iterator.close()
@@ -2121,7 +2130,7 @@ def test_final_batch_survives_cleanup_signaling_exception(
     monkeypatch.setattr(dldm, '_WORKER_SHUTDOWN_DEADLINE_SECONDS', 1.0)
 
     try:
-        assert next(iterator) == 'final-batch'
+        assert next(iterator).value == 'final-batch'
         with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                            match='synthetic pidfd signaling failure'):
             iterator.close()
@@ -2233,7 +2242,7 @@ def test_successful_final_batch_does_not_start_cleanup(
 
     monkeypatch.setattr(threading.Thread, 'start', _record_start)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
 
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     assert handle.alive
@@ -4635,17 +4644,13 @@ def _install_packed_test_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("phase", ["train", "val", "test", "predict"])
-@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("workers", [0, 1])
 def test_local_loader_packed_transport(
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
-    packed: bool,
     workers: int,
 ) -> None:
     """Real worker loaders return model-ready graphs in every supported phase."""
-    from kumo_core.diskgraph.packed_loader import _PackedCollate
-
     _install_packed_test_runtime(monkeypatch)
     dm = DiskgraphLightningDataModule(
         _manifest(),
@@ -4654,12 +4659,11 @@ def test_local_loader_packed_transport(
         train_batch_size=2,
         eval_batch_size=2,
         num_workers=workers,
-        packed_batch_ipc=packed,
     )
     dm._pk_col_dict = {"User": "pk"}
     dm._time_col_dict = {}
     loader = getattr(dm, f"{phase}_dataloader")()
-    assert isinstance(loader.collate_fn, _PackedCollate) is (packed and workers > 0)
+    assert isinstance(loader.collate_fn, _PackedCollate) is (workers > 0)
     batches = list(loader)
     assert batches
     assert all(isinstance(batch, HeteroData) for batch in batches)
@@ -4686,7 +4690,7 @@ def test_packed_decode_failure_closes_real_workers(
     def reject_decode(batch: object) -> object:
         raise ValueError("decode sentinel")
 
-    monkeypatch.setattr(dldm, "_unpack_loader_batch", reject_decode)
+    monkeypatch.setattr(dldm, "unpack_hetero_batch", reject_decode)
     with pytest.raises(ValueError, match="decode sentinel"):
         next(iterator)
     assert iterator.fetched == 0
