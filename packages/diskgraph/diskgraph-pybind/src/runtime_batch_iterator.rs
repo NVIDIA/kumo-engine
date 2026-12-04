@@ -63,6 +63,8 @@ fn py_bool_array<'py>(py: Python<'py>, values: Vec<bool>) -> PyResult<Bound<'py,
 use diskgraph_engine::output::{GraphChannel, RawFeatureBank, SamplingBatch, TaskBag};
 use diskgraph_runtime::{RuntimeBatch, RuntimeHistory};
 
+type PythonHistoryGroup = (Py<PyAny>, Vec<usize>, Vec<Py<PyAny>>);
+
 /// Construct DiskGraph-owned Python records while retaining Arrow buffer owners.
 fn runtime_batch_to_python<'py>(
     py: Python<'py>,
@@ -972,6 +974,24 @@ impl RuntimeBatchIterator {
     }
 }
 
+impl RuntimeBatchIterator {
+    fn next_logical_ids(&mut self) -> PyResult<Option<Vec<u64>>> {
+        if let Some(planning) = self.planning.as_mut() {
+            while planning.batches.is_empty() {
+                let Some(pool) = self.inner.next_sampling_batch().map_err(map_runtime_err)? else {
+                    return Ok(None);
+                };
+                planning.consumed += pool.task.tt_stage_node_ids.len();
+                planning.enqueue(&pool, self.inner.history().unwrap(),
+                    planning.consumed == self.inner.num_samples())?;
+            }
+            Ok(planning.batches.pop_front())
+        } else {
+            self.inner.next_seed_ids().map_err(map_runtime_err)
+        }
+    }
+}
+
 #[pymethods]
 impl RuntimeBatchIterator {
     /// Backwards-compatible constructor: open an index and immediately
@@ -1214,39 +1234,49 @@ impl RuntimeBatchIterator {
             .map_err(map_runtime_err)?;
         self.batch_to_python(py, batch)
     }
+    /// Collect already planned batches; neither batch composition nor graph RNG changes.
+    #[pyo3(signature = (max_batches, minimum_samples=0))]
+    pub fn next_history_group(
+        &mut self,
+        py: Python<'_>,
+        max_batches: usize,
+        minimum_samples: usize,
+    ) -> PyResult<Option<PythonHistoryGroup>> {
+        if max_batches == 0 {
+            return Err(length_error("max_batches must be positive"));
+        }
+        let next = py.detach(|| {
+            let mut batches = Vec::new();
+            for _ in 0..max_batches {
+                match self.next_logical_ids()? {
+                    Some(ids) if ids.len() >= minimum_samples => batches.push(ids),
+                    Some(_) => break,
+                    None => break,
+                }
+            }
+            if batches.is_empty() { return Ok(None); }
+            let sizes = batches.iter().map(Vec::len).collect::<Vec<_>>();
+            let (group, graphs) = self.inner.sample_history_group(&batches)
+                .map_err(map_runtime_err)?;
+            Ok::<_, PyErr>(Some((group, sizes, graphs)))
+        })?;
+        next.map(|(group, sizes, graphs)| {
+            Ok((self.batch_to_python(py, group)?, sizes,
+                graphs.into_iter().map(|batch| self.batch_to_python(py, batch))
+                    .collect::<PyResult<Vec<_>>>()?))
+        }).transpose()
+    }
+
     pub fn next_batch(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let next = py.detach(|| {
-            let batch = if let Some(planning) = self.planning.as_mut() {
-                while planning.batches.is_empty() {
-                    let Some(pool) = self
-                        .inner
-                        .next_sampling_batch()
-                        .map_err(map_runtime_err)?
-                    else {
-                        return Ok(None);
-                    };
-                    planning.consumed += pool.task.tt_stage_node_ids.len();
-                    planning.enqueue(
-                        &pool,
-                        self.inner.history().unwrap(),
-                        planning.consumed == self.inner.num_samples(),
-                    )?;
-                }
-                Some(
-                    self.inner
-                        .sample_stage_ids(&planning.batches.pop_front().unwrap())
-                        .map_err(map_runtime_err)?,
-                )
+            if self.planning.is_some() {
+                self.next_logical_ids()?.map(|ids| self.inner.sample_stage_ids(&ids)
+                    .map_err(map_runtime_err)).transpose()
             } else {
-                self.inner.next_batch().map_err(map_runtime_err)?
-            };
-            let Some(batch) = batch else {
-                return Ok(None);
-            };
-            Ok::<_, PyErr>(Some(batch))
+                self.inner.next_batch().map_err(map_runtime_err)
+            }
         })?;
-        next.map(|batch| self.batch_to_python(py, batch))
-            .transpose()
+        next.map(|batch| self.batch_to_python(py, batch)).transpose()
     }
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
