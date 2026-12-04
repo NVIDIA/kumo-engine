@@ -65,6 +65,13 @@ def key_columns(
     canonical: bool = False,
 ) -> tuple[pa.Array, pa.Array | None]:
     """Match JSON identity bytes; keep composite/unusual scalar rules explicit."""
+    for column in columns:
+        values = block.column(column)
+        if pa.types.is_timestamp(values.type) and values.type.unit == "ns":
+            ticks = pc.cast(values, pa.int64())
+            exact = pc.equal(ticks, pc.multiply(pc.divide(ticks, 1000), 1000))
+            if not pc.all(pc.fill_null(exact, True)).as_py():
+                raise SchemaError(f"{path}: sub-microsecond timestamp keys are unsupported")
     if len(columns) == 1:
         values = block.column(columns[0])
         if not nullable and values.null_count:

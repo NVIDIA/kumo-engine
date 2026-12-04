@@ -159,6 +159,7 @@ def test_canonical_recipe_loader_selection_respects_native_capabilities():
     python_presets = {
         Path("recipes/blueprint_v1/config.multi_gpu.yaml"),
         Path("recipes/blueprint_v2/config.scale.yaml"),
+        Path("recipes/pragma_like/config.pragma_l.yaml"),
     }
     for path in Path("recipes").glob("*/config*.yaml"):
         expected = "python" if path in python_presets else "kumo_pytorch"

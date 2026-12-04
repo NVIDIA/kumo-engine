@@ -380,6 +380,8 @@ def build_sequences_at_label_cutoffs(
                 if i in seen:
                     raise ValueError("Native loader repeated an anchor")
                 seen.add(i)
+                if not history:
+                    continue
                 selected = reference.build_entity_sequences(
                     history,
                     rows[i].timestamp,

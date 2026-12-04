@@ -32,14 +32,18 @@ def test_explicit_python_sequence_recipe_without_native(monkeypatch, tmp_path):
 def test_sequence_recipe_uses_native_by_default(name, monkeypatch, tmp_path):
     pytest.importorskip("kumo.pytorch.api", reason="requires the native extra")
     from tfm.data import native_history
+    from tfm.extras import kumo_pytorch
 
-    actual = native_history.temporary_engine
+    actual = kumo_pytorch.temporary_engine
     calls = []
 
     def observed(*args, **kwargs):
         calls.append(True)
         return actual(*args, **kwargs)
 
+    # The source provider imports from extras; the object-history helper binds
+    # its alias at import. Observe both without relying on test import order.
+    monkeypatch.setattr(kumo_pytorch, "temporary_engine", observed)
     monkeypatch.setattr(native_history, "temporary_engine", observed)
     out = run_command(
         "smoke",

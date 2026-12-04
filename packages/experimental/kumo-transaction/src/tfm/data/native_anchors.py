@@ -19,7 +19,7 @@ from tfm.config import RelationalTaskConfig
 from tfm.contracts.errors import SchemaError, UnsupportedCombinationError
 from tfm.contracts.graph import utc_us
 from tfm.contracts.table_source import TableSource
-from tfm.data.native_source import NativeSourceFiles, source_entity_id, source_key_values
+from tfm.data.native_source import NativeSourceFiles, _clocks, source_entity_id, source_key_values
 from tfm.data.relational import timestamp
 
 
@@ -107,6 +107,13 @@ def _task_anchors(source: NativeSourceFiles, task: RelationalTaskConfig, output:
     def candidates() -> Iterator[dict[str, Any]]:
         if task.anchors is not None:
             for batch in pq.ParquetFile(task.anchors).iter_batches(batch_size=4096):
+                dtype = batch.schema.field("cutoff").type
+                if (
+                    pa.types.is_timestamp(dtype)
+                    and dtype.unit == "ns"
+                    and dtype.tz in {"UTC", "+00:00"}
+                ):
+                    _clocks(batch, "cutoff", "anchors.cutoff")
                 for row in batch.to_pylist():
                     yield {**row, "split": row.get("split", "predict")}
         elif task.cutoffs:

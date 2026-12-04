@@ -600,3 +600,16 @@ def test_custom_source_loader_cache_is_rejected_during_config_validation(monkeyp
     raw["data"].update(loader="review_custom", token_cache="unused.kvt")
     with pytest.raises(ValidationError, match="Custom source loaders do not support token caches"):
         RecipeConfig.model_validate(raw)
+
+
+def test_ns_key_check_precedes_python_conversion():
+    from tfm.data._native_keys import key_columns
+
+    block = pa.record_batch([pa.array([1], type=pa.timestamp("ns", tz="UTC"))], names=["id"])
+    with pytest.raises(SchemaError, match="sub-microsecond"):
+        key_columns(
+            block,
+            ("id",),
+            "roots.key",
+            lambda *_: pytest.fail("Arrow must reject before Python scalar conversion"),
+        )

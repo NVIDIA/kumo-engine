@@ -260,6 +260,15 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             writer = pq.ParquetWriter(output, schema)
             raw_writer = pq.ParquetWriter(raw_output, raw_schema)
             for batch in pq.ParquetFile(path).iter_batches(batch_size=4096):
+                dtype = batch.schema.field("cutoff").type
+                if (
+                    pa.types.is_timestamp(dtype)
+                    and dtype.unit == "ns"
+                    and dtype.tz in {"UTC", "+00:00"}
+                ):
+                    from tfm.data.native_source import _clocks
+
+                    _clocks(batch, "cutoff", "anchors.cutoff")
                 rows, raw_rows = [], []
                 for row in batch.to_pylist():
                     key = tuple(row[c] for c in table.key)
