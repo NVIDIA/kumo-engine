@@ -25,6 +25,7 @@ import torch
 import yaml
 
 from tfm.config import RecipeConfig
+from tfm.contracts.errors import IncompatibleCompositionError
 from tfm.data.splits.temporal import parse_duration as parse_duration
 from tfm.data.splits.temporal import parse_timestamp as parse_timestamp
 from tfm.evaluation.reporting.report import write_json
@@ -32,6 +33,24 @@ from tfm.inference.embedding import EmbeddingTable
 from tfm.training.backends import backend_capabilities, check_backend_supports
 from tfm.training.checkpointing import save_checkpoint
 from tfm.training.device import device_environment
+
+
+def check_native_time_features(config: RecipeConfig) -> None:
+    """Reject calendar inputs unavailable from native history tensor delivery."""
+    if config.data.loader == "python" or config.data.token_cache is not None:
+        return
+    granularity = config.model.composition.granularity
+    if granularity.type not in {"profile_history", "profile_event_decoder", "gnn_sequence"}:
+        return
+    from tfm.data.native_spec import NATIVE_EVENT_ARRAYS
+
+    missing = sorted(set(granularity.time_features) - set(NATIVE_EVENT_ARRAYS))
+    if missing:
+        raise IncompatibleCompositionError(
+            f"Configured time_features require {missing}, which native history batches "
+            f"do not emit; available event arrays are {list(NATIVE_EVENT_ARRAYS)}. "
+            "Use supported time features or a Python/token-cache path supplying those arrays."
+        )
 
 
 def repo_root() -> Path:
@@ -145,7 +164,7 @@ def write_embeddings_manifest(
 def check_backend_for_run(
     config: RecipeConfig, device: torch.device, *, layout: str | None = None
 ) -> None:
-    """Refuse a configuration the selected backend cannot execute (ADR 0011)."""
+    """Refuse a configuration the selected backend cannot execute (backend contracts)."""
     check_backend_supports(
         backend_capabilities(config.training.backend),
         backbone=config.model.backbone.strip().lower(),

@@ -783,7 +783,32 @@ impl SamplerEngine {
                 "node type {node_type} has no primary-key index"
             )));
         }
-        py.detach(move || lookup_node_ids_from_arrow(&table, primary_keys.as_ref()))
+        // Verified PK reads may fault independently. Reuse this sampler's pool
+        // rather than serializing an entire Arrow batch on one IO stream.
+        let pool = &self.engine.thread_pool;
+        py.detach(move || {
+            if primary_keys.len() < 2048 || pool.current_num_threads() == 1 {
+                return lookup_node_ids_from_arrow(&table, primary_keys.as_ref());
+            }
+            use rayon::prelude::*;
+            let chunk_size = primary_keys.len().div_ceil(pool.current_num_threads());
+            let chunks: Vec<_> = pool.install(|| {
+                (0..primary_keys.len()).step_by(chunk_size).collect::<Vec<_>>()
+                    .into_par_iter()
+                    .map(|start| {
+                        let values = primary_keys.slice(
+                            start, chunk_size.min(primary_keys.len() - start),
+                        );
+                        lookup_node_ids_from_arrow(&table, values.as_ref())
+                    })
+                    .collect()
+            });
+            if chunks.iter().any(Result::is_err) {
+                // Keep the first failing input and its original batch offset.
+                return lookup_node_ids_from_arrow(&table, primary_keys.as_ref());
+            }
+            Ok(chunks.into_iter().flat_map(Result::unwrap).collect())
+        })
     }
 
     /// Traverse exact relation paths and derive temporal sequences/aggregates.
