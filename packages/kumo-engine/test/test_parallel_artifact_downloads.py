@@ -163,6 +163,8 @@ def test_streaming_and_finalization_share_file_locks(
     original_fetch = repo._fetch
     writing = threading.Event()
     release = threading.Event()
+    finalizing = threading.Event()
+    original_locks = artifacts._file_locks
 
     def fetch(
         handle: ArtifactHandle,
@@ -175,6 +177,17 @@ def test_streaming_and_finalization_share_file_locks(
             assert release.wait(10)
         original_fetch(handle, name, expected, staging)
 
+    @contextmanager
+    def file_locks(
+        cache: Path, names: Iterable[str], *, all_stripes: bool = False
+    ) -> Iterator[None]:
+        names = tuple(names)
+        if len(names) > 1:
+            finalizing.set()
+        with original_locks(cache, names, all_stripes=all_stripes):
+            yield
+
+    monkeypatch.setattr(artifacts, "_file_locks", file_locks)
     monkeypatch.setattr(repo, "_fetch", fetch)
     event = ArtifactEvent(
         "file", handle, "file-0.bin", (source / "file-0.bin").stat().st_size
@@ -184,6 +197,7 @@ def test_streaming_and_finalization_share_file_locks(
         try:
             assert writing.wait(10)
             materializing = pool.submit(copy_context().run, repo.materialize, handle)
+            assert finalizing.wait(10)
             with pytest.raises(TimeoutError):
                 materializing.result(timeout=0.1)
             assert not repo._cache(handle).exists()

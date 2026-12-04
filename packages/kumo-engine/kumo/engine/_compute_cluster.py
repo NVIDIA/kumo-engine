@@ -132,6 +132,8 @@ class _Replica:
         self.repo.load(handle, self.originals.get(handle))
 
     def load(self, handle: ArtifactHandle) -> Any:
+        if handle.path != self.repo._path(handle.kind, handle.key):
+            raise ValueError("Artifact handle is outside the configured artifact root.")
         return self.repo.load(handle, self.originals.get(handle))
 
 
@@ -358,6 +360,7 @@ class ComputeCluster:
         self._inflight: dict[tuple, Future] = {}
         self._workers = workers
         self._broken = False
+        self._closed = False
         self._start_producer()
 
     def _start_producer(self) -> None:
@@ -417,32 +420,37 @@ class ComputeCluster:
         self._broken = False
 
     def _recover(self) -> None:
-        if self._broken:
-            with self._lock:
-                if self._broken:
-                    ray = _ray()
-                    driver = ray.get_runtime_context().get_node_id()
-                    workers = [
-                        node["NodeID"]
-                        for node in ray.nodes()
-                        if node["Alive"]
-                        and node["NodeID"] != driver
-                        and node["Resources"].get("CPU", 0) >= 1
-                    ]
-                    if not workers:
-                        raise RuntimeError(
-                            "No remote CPU node available for preparation."
-                        )
-                    self._workers = workers
-                    # A replica failure can leave the old producer alive on its CPU.
-                    ray.kill(self.handle._loader, no_restart=True)
-                    ray.kill(self.producer, no_restart=True)
-                    self._start_producer()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(
+                    "ComputeCluster is shut down; configure a new cluster."
+                )
+            if self._broken:
+                ray = _ray()
+                driver = ray.get_runtime_context().get_node_id()
+                workers = [
+                    node["NodeID"]
+                    for node in ray.nodes()
+                    if node["Alive"]
+                    and node["NodeID"] != driver
+                    and node["Resources"].get("CPU", 0) >= 1
+                ]
+                if not workers:
+                    raise RuntimeError("No remote CPU node available for preparation.")
+                self._workers = workers
+                # A replica failure can leave the old producer alive on its CPU.
+                ray.kill(self.handle._loader, no_restart=True)
+                ray.kill(self.producer, no_restart=True)
+                self._start_producer()
 
     def _coalesce(
         self, key: tuple, operation: Callable[[Any, ComputeClusterHandle], Any]
     ) -> Any:
         with self._lock:
+            if self._closed:
+                raise RuntimeError(
+                    "ComputeCluster is shut down; configure a new cluster."
+                )
             future = self._inflight.get(key)
             owner = future is None
             if owner:
@@ -531,6 +539,10 @@ class ComputeCluster:
         )
 
     def shutdown(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
         ray = _ray()
         try:
             ray.get(self.producer.shutdown.remote())

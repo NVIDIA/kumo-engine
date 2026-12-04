@@ -53,6 +53,7 @@ def test_mlops_context_is_rejected_only_for_cluster_preparation(
 ) -> None:
     """Generation owns MLOps checks; cluster lookup remains valid during fits."""
     runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
     monkeypatch.setattr(cluster_module, "_CURRENT", runtime)
     settings = kumo.MLOps(str(tmp_path))
     method = getattr(runtime, operation)
@@ -70,6 +71,7 @@ def test_mlops_context_is_rejected_only_for_cluster_preparation(
 def test_matching_concurrent_calls_share_one_generation() -> None:
     """All waiting callers receive the same object from one producer request."""
     runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
     runtime._lock = threading.Lock()
     runtime._inflight = {}
     runtime.producer = Mock()
@@ -356,6 +358,7 @@ def test_stale_failure_does_not_break_replacement(
     ray.exceptions.RayActorError = ActorUnavailable
     monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
     runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
     runtime._lock = threading.Lock()
     runtime._inflight = {}
     runtime.producer = object()
@@ -389,6 +392,7 @@ def test_stale_failure_does_not_break_replacement(
 def test_table_graph_validation_precedes_request_sharing(tmp_path: Path) -> None:
     """An invalid caller cannot receive a valid caller's coalesced result."""
     runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
     runtime._recover = Mock()
     runtime._coalesce = Mock()
     handle = ArtifactHandle("snapshot", "graph-a@" + "a" * 16, "a" * 32, "snapshots/a")
@@ -474,6 +478,7 @@ def test_producer_scheduling_supports_ray_node_label_versions(
 ) -> None:
     """Both supported Ray node-ID spellings constrain placement to CPU workers."""
     runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
     runtime.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
     runtime._workers = ["worker-a", "worker-b"]
     ray = Mock()
@@ -491,3 +496,40 @@ def test_producer_scheduling_supports_ray_node_label_versions(
     assert expression.key == node_label
     assert set(expression.operator.values) == set(runtime._workers)
     ray.get.assert_called_once()
+
+
+def test_shutdown_prevents_retained_cluster_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retained runtime cannot recreate actors after its owner shuts it down."""
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
+    runtime._lock = threading.Lock()
+    runtime.producer = Mock()
+    runtime.handle = Mock()
+    runtime._broken = True
+    ray = Mock()
+    ray.exceptions.RayActorError = RuntimeError
+    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    runtime._start_producer = Mock()
+
+    runtime.shutdown()
+    runtime.shutdown()
+
+    with pytest.raises(RuntimeError, match="shut down"):
+        runtime._recover()
+    with pytest.raises(RuntimeError, match="shut down"):
+        runtime._coalesce(("unused",), Mock())
+    runtime._start_producer.assert_not_called()
+    assert ray.kill.call_count == 2
+
+
+def test_replica_rejects_artifact_paths_outside_its_root(tmp_path: Path) -> None:
+    """A loading handle does not expand the configured artifact namespace."""
+    replica = object.__new__(cluster_module._Replica)
+    replica.repo = cluster_module.ArtifactRepository(kumo.MLOps(str(tmp_path)))
+    replica.originals = {}
+    handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "/elsewhere/snapshot")
+
+    with pytest.raises(ValueError, match="outside the configured"):
+        replica.load(handle)
