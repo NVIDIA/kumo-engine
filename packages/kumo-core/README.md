@@ -72,6 +72,24 @@ Scores retain the input dtype, exclusions are applied on MPS, and query
 gradients are computed with PyTorch. This retrieval path does not establish
 support for the full training pipeline on MPS.
 
+## Optional Triton aggregation
+
+CUDA FP32 FK-to-PK layers automatically use a fused aggregation when Triton is
+installed and the aggregation is exactly `["sum", "mean", "min", "max", "std"]`
+with concatenation and full std gradients. Triton is not a required dependency;
+install a version compatible with your CUDA PyTorch build to use this path.
+The first eligible batch JIT-compiles the kernels and needs a working Triton
+toolchain and writable compiler cache.
+
+The kernel avoids materializing edge messages and shares a traversal across
+the five reductions. It supports varying graph sizes and first-order training
+gradients. It assumes finite features; FP32 atomic accumulation is nondeterministic
+and can change rounding, particularly for small variances. CPU, other dtypes,
+other aggregation configurations, deterministic execution, tracing/compilation,
+and hooked aggregation modules retain the PyG path. Training with torch-scatter
+also retains PyG to preserve its different extrema tie gradients. Empty-edge
+bias behavior and linear projections are unchanged.
+
 ## Development and validation
 
 The legacy in-memory feature stores and graph-store abstractions are retired.
