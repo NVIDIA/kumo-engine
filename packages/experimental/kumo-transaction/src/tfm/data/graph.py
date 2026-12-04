@@ -44,6 +44,7 @@ class GraphTable:
     features: tuple[str, ...]
     targets: tuple[str, ...] = ()
     immutable: bool = False
+    windowed: bool = True
 
     def __post_init__(self) -> None:
         if (
@@ -174,6 +175,16 @@ class GraphSampler:
                 ((t, f"rev_{role}", s), (s, link.source_id), time)
             )
 
+    @property
+    def loader_manifest(self) -> dict[str, str]:
+        """Identify this loader independently of its callers."""
+        return {"name": "python"}
+
+    @property
+    def tie_policy(self) -> str:
+        """Describe equal-time neighbor ordering for run provenance."""
+        return "canonical PK ascending"
+
     def row_time(self, key: NodeKey) -> int:
         at = self.rows[key].available_at
         return STATIC_TIME if at is None else utc_us(at)
@@ -197,7 +208,11 @@ class GraphSampler:
             if role == relation
             and time <= cutoff
             and self.row_time(other) <= cutoff
-            and (self.event_time_us(other) == STATIC_TIME or self.event_time_us(other) >= start)
+            and (
+                not self.tables[other[0]].windowed
+                or self.event_time_us(other) == STATIC_TIME
+                or self.event_time_us(other) >= start
+            )
         ]
         found.sort(key=lambda item: (-self.event_time_us(item[0]), item[0][1]))
         return found[: self.fanout] if capped else found
@@ -207,7 +222,11 @@ class GraphSampler:
     ) -> tuple[dict[NodeKey, int], dict[tuple[EdgeType, NodeKey, NodeKey], int]]:
         if root not in self.rows or self.row_time(root) > cutoff:
             raise ValueError("Root is missing or not available at anchor cutoff")
-        if self.event_time_us(root) != STATIC_TIME and self.event_time_us(root) < start:
+        if (
+            self.tables[root[0]].windowed
+            and self.event_time_us(root) != STATIC_TIME
+            and self.event_time_us(root) < start
+        ):
             raise ValueError("Root predates observation window; declare immutable identity roots")
         distances = {root: 0}
         edges: dict[tuple[EdgeType, NodeKey, NodeKey], int] = {}
@@ -331,6 +350,9 @@ class GraphSampler:
             {r: torch.tensor(x, dtype=torch.long) for r, x in edge_times.items()},
             torch.tensor(roots, dtype=torch.long),
             sharing=sharing,
+            window_exempt_types=frozenset(
+                name for name, table in self.tables.items() if not table.windowed
+            ),
         )
         return order_graph_by_hop(batch, self.depth) if hop_trim else batch
 
@@ -504,49 +526,46 @@ def order_graph_by_hop(batch: GraphBatch, depth: int) -> GraphBatch:
     batch.assert_validated()
     if depth < 1 or any(x.device.type != "cpu" for x in batch.node_features.values()):
         raise ValueError("Build hop ordering on CPU with positive depth before device transfer")
-    adjacency: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    for (source, _, target), edges in batch.edge_index.items():
-        for send, receive in edges.t().tolist():
-            a, b = (source, send), (target, receive)
-            adjacency.setdefault(a, set()).add(b)
-            adjacency.setdefault(b, set()).add(a)
-    distances = {(batch.root_type, i): 0 for i in batch.root_index.tolist()}
-    queue = deque(distances)
-    while queue:
-        parent = queue.popleft()
-        for child in sorted(adjacency.get(parent, ())):
-            if child not in distances:
-                distances[child] = distances[parent] + 1
-                queue.append(child)
-    if (
-        len(distances) != sum(len(x) for x in batch.node_features.values())
-        or max(distances.values(), default=0) > depth
-    ):
+    # Bounded synchronous relaxation computes the same undirected minimum
+    # distances without materializing Python nodes, adjacency sets or queues.
+    distance = {
+        name: torch.full((len(x),), depth + 1, dtype=torch.long)
+        for name, x in batch.node_features.items()
+    }
+    distance[batch.root_type][batch.root_index] = 0
+    for _ in range(depth):
+        following = {name: value.clone() for name, value in distance.items()}
+        for (source, _, target), index in batch.edge_index.items():
+            following[target].scatter_reduce_(
+                0, index[1], distance[source][index[0]] + 1, reduce="amin"
+            )
+            following[source].scatter_reduce_(
+                0, index[0], distance[target][index[1]] + 1, reduce="amin"
+            )
+        if all(torch.equal(following[name], value) for name, value in distance.items()):
+            break
+        distance = following
+    if any(bool((value > depth).any()) for value in distance.values()):
         raise ValueError("Retrieved graph has unreachable nodes or exceeds requested hop depth")
     order, inverse, hops, node_counts = {}, {}, {}, {}
-    for name, features in batch.node_features.items():
-        indices = sorted(range(len(features)), key=lambda i: (distances[name, i], i))
-        order[name] = torch.tensor(indices, dtype=torch.long)
-        inverse[name] = torch.empty(len(features), dtype=torch.long)
-        inverse[name][order[name]] = torch.arange(len(features))
-        hops[name] = torch.tensor([distances[name, i] for i in indices], dtype=torch.long)
-        node_counts[name] = tuple(int((hops[name] == h).sum()) for h in range(depth + 1))
+    for name, value in distance.items():
+        order[name] = value.argsort(stable=True)
+        inverse[name] = torch.empty_like(order[name])
+        inverse[name][order[name]] = torch.arange(len(value))
+        hops[name] = value[order[name]]
+        node_counts[name] = tuple(torch.bincount(value, minlength=depth + 1).tolist())
     edges, clocks, edge_counts = {}, {}, {}
     for role, original in batch.edge_index.items():
         source, _, target = role
-        indices = [
-            i
-            for i, receive in enumerate(original[1].tolist())
-            if distances[target, receive] < depth
-        ]
-        indices.sort(key=lambda i: (distances[target, int(original[1, i])], i))
-        selected = torch.tensor(indices, dtype=torch.long)
+        receiver = distance[target][original[1]]
+        selected = (receiver < depth).nonzero().flatten()
+        selected = selected[receiver[selected].argsort(stable=True)]
         edges[role] = torch.stack(
             (inverse[source][original[0, selected]], inverse[target][original[1, selected]])
         )
         clocks[role] = batch.edge_available_us[role][selected]
-        receiver_hop = hops[target][edges[role][1]]
-        edge_counts[role] = tuple(int((receiver_hop == h).sum()) for h in range(depth))
+        receiver_hop = receiver[selected]
+        edge_counts[role] = tuple(torch.bincount(receiver_hop, minlength=depth).tolist())
     return replace(
         batch,
         node_features={name: x[order[name]] for name, x in batch.node_features.items()},
