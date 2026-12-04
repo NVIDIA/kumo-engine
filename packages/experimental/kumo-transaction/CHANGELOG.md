@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reject unavailable native history calendar arrays during setup, before source
+  preparation or training. Python and explicit token-cache paths retain custom
+  time-feature support with their existing batch validation.
+
 - Tighten native recipe validation for prediction-history anchors, temporal
   windows, partitioned labels, nullable owners and CSV schemas. Preserve bounded
   forecast histories, exact source snapshots, iterator ownership and cleanup.

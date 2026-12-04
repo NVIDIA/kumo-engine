@@ -30,6 +30,12 @@ Copy a recipe configuration, set that field, and pass the copy with
 `tfm <stage> --recipe <slug> --config <path>`. There is no automatic fallback
 when the native runtime or a required schema capability is unavailable.
 
+Native history batches provide the calendar event arrays `hour`, `dow` and
+`dom`. Sequence and hybrid `time_features` may select any subset of these
+arrays; unsupported names are rejected during setup, before source preparation.
+Custom calendar arrays require a Python tokenizer or explicit token cache that
+supplies them, and remain subject to batch validation.
+
 ## Install and run
 
 Start in the Transaction package directory:

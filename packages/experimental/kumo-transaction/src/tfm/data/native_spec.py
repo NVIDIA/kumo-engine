@@ -24,6 +24,10 @@ from tfm.data.relational import key_token
 from tfm.data.validation.schema import PROHIBITED_INPUT_KEYS
 from tfm.extras.kumo_pytorch import native_api
 
+# Model event-array names and their native calendar derivations.
+NATIVE_CALENDAR_PARTS = (("hour", "hour"), ("dow", "weekday"), ("dom", "day"))
+NATIVE_EVENT_ARRAYS = tuple(name for name, _ in NATIVE_CALENDAR_PARTS)
+
 
 class _AnchorFitSource:
     """Use the native API's sampled fitting path, not whole-column statistics.
@@ -319,9 +323,10 @@ def history_contract(
         fields.update(
             {
                 "__clock": api.Field(column=table.event_time),
-                "__hour": api.Derived(api.CalendarPart("hour"), ("__clock",)),
-                "__dow": api.Derived(api.CalendarPart("weekday"), ("__clock",)),
-                "__dom": api.Derived(api.CalendarPart("day"), ("__clock",)),
+                **{
+                    f"__{name}": api.Derived(api.CalendarPart(part), ("__clock",))
+                    for name, part in NATIVE_CALENDAR_PARTS
+                },
                 "__age": api.EventTimeDelta(unit="seconds"),
                 "__amount_raw": (
                     api.Field(column=table.numeric[amount_key])
@@ -391,7 +396,11 @@ def history_contract(
                     api.Fields(
                         tuple(
                             api.Encode(field, api.Raw())
-                            for field in ("__hour", "__dow", "__dom", "__age", "__amount")
+                            for field in (
+                                *(f"__{name}" for name in NATIVE_EVENT_ARRAYS),
+                                "__age",
+                                "__amount",
+                            )
                         ),
                         row=api.Columns(),
                     ),

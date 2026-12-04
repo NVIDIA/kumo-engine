@@ -52,6 +52,7 @@ from tfm.pooling.registry import build_readout
 from tfm.position.none import NoPE
 from tfm.position.time_rope import TimeRoPE
 from tfm.runtime.common import (
+    check_native_time_features,
     default_run_dir,
     source_provenance,
     write_environment_manifest,
@@ -189,6 +190,8 @@ def run_command(
         else _mode(config)
     )
     needs_history = (mode != "graph" or legacy) and config.runtime.stage != "pretrain"
+    if needs_history:
+        check_native_time_features(config)
     if needs_history and (
         config.features.tokenizer != "key_value_time"
         or config.features.tokenizer_options

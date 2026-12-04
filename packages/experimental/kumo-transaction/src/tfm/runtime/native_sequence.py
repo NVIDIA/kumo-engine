@@ -28,6 +28,7 @@ from tfm.evaluation.fraud.baselines import fit_predict_probe
 from tfm.evaluation.fraud.metrics import classification_metrics
 from tfm.evaluation.reporting.report import metrics_markdown, write_json
 from tfm.runtime.common import (
+    check_native_time_features,
     default_run_dir,
     source_provenance,
     write_environment_manifest,
@@ -114,6 +115,7 @@ def run_command(
 ) -> Path:
     """Train and score without an event corpus, tokenizer fit or whole-split inputs."""
     del config_path
+    check_native_time_features(config)
     if device is not None:
         config = config.model_copy(
             update={"runtime": config.runtime.model_copy(update={"device": device})}

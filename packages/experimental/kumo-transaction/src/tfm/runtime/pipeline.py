@@ -46,6 +46,7 @@ from tfm.objectives.supervised import SupervisedHead
 from tfm.runtime.common import (
     apply_device_override,
     check_backend_for_run,
+    check_native_time_features,
     default_run_dir,
     is_primary_process,
     recipe_dir,
@@ -208,6 +209,7 @@ def setup_run(
         config = load_recipe_config(config_file)
         recipe_name = recipe or config_file.resolve().parent.name
     config = apply_device_override(config, device)
+    check_native_time_features(config)
     seed_everything(config.seed)
     resolved_device = resolve_device(config.runtime.device)
     # Before data preparation, which is the slow part at book scale.

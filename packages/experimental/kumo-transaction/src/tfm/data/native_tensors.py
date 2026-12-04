@@ -31,6 +31,7 @@ from tfm.data._graph_union import share_graph as _share_graph
 from tfm.data.adapters.kumo_graph import from_kumo_graph
 from tfm.data.graph import order_graph_by_hop
 from tfm.data.native_source import AVAILABLE_US
+from tfm.data.native_spec import NATIVE_EVENT_ARRAYS
 
 
 def _pad_events(value: Tensor) -> Tensor:
@@ -291,7 +292,7 @@ class NativeTensorAdapter:
         auxiliary = inputs["history_aux"]
         times = {
             name: _owned(_pad_events(auxiliary[name]["values"]))
-            for name in ("__hour", "__dow", "__dom", "__age", "__amount")
+            for name in (*(f"__{name}" for name in NATIVE_EVENT_ARRAYS), "__age", "__amount")
         }
         if self.history_limit is not None and event_mask.shape[1] > self.history_limit:
             count = event_mask.sum(1)
@@ -385,7 +386,7 @@ class NativeTensorAdapter:
             elapsed_log=(8 * torch.log1p(elapsed / 8)).float(),
             events={
                 name: times[f"__{name}"].long().masked_fill(~event_mask, 0)
-                for name in ("hour", "dow", "dom")
+                for name in NATIVE_EVENT_ARRAYS
             },
             prof_key_ids=profile_keys,
             prof_value_ids=profile_values,
