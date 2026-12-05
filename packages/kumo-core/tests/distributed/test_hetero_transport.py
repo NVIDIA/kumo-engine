@@ -29,7 +29,6 @@ from kumo_core.diskgraph.ray_sampling import RayRuntimeIndex, _SamplerReplica
 from kumo_core.diskgraph.runtime_adapter import runtime_batch_to_hetero
 from kumo_core.encoders.tensor_mapper import TimestampTensorMapper
 from kumoapi.typing import Stype
-from tests.distributed.test_ray_sampling import _batch, _config, _request
 from torch_frame import TensorFrame
 from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
@@ -101,17 +100,26 @@ def test_wire_preserves_graph_values_and_buffer_ownership() -> None:
     graph = _graph()
     metadata, arrays = pack_python_hetero(graph)
     assert isinstance(metadata, HeteroMetadata)
-    assert metadata.version == 1
-    assert any(np.shares_memory(array, graph["nodes"].n_id.numpy()) for array in arrays)
+    assert metadata.version == 2
+    assert len(arrays) == len(set(metadata.dtypes)) == 3
+    assert all(array.dtype == np.uint8 for array in arrays)
+    assert not any(
+        np.shares_memory(array, graph["nodes"].n_id.numpy()) for array in arrays
+    )
     decoded = unpack_python_hetero(metadata, arrays)
     _assert_graph(decoded, graph)
-    assert np.shares_memory(decoded["nodes"].n_id.numpy(), graph["nodes"].n_id.numpy())
+    assert any(
+        np.shares_memory(decoded["nodes"].n_id.numpy(), array) for array in arrays
+    )
+    assert not np.shares_memory(
+        decoded["nodes"].n_id.numpy(), graph["nodes"].n_id.numpy()
+    )
     del graph, arrays, metadata
     gc.collect()
     assert decoded["nodes"].n_id.tolist() == [11, 12]
 
 
-def test_wire_copies_strided_views_only() -> None:
+def test_wire_coalesces_strided_views() -> None:
     """Noncontiguous tensors are packed contiguously without changing values."""
     graph = _graph()
     graph["nodes"].n_id = torch.arange(4, dtype=torch.int64)[::2]
@@ -129,25 +137,27 @@ def test_wire_rejects_invalid_layout(failure: str) -> None:
     """Invalid descriptors cannot silently change tensor layout or graph topology."""
     metadata, arrays = pack_python_hetero(_graph())
     spec = metadata
-    node = spec.nodes["nodes"]
-    attribute = node.attributes["n_id"]
+    layout = spec.layouts[0]
     if failure == "version":
-        spec = replace(spec, version=2)
+        spec = replace(spec, version=1)
     elif failure == "dtype":
-        node.attributes["n_id"] = replace(attribute, dtype="float32")
+        spec = replace(
+            spec, layouts=(replace(layout, dtype=torch.float32), *spec.layouts[1:])
+        )
     elif failure == "shape":
-        node.attributes["n_id"] = replace(attribute, shape=[999])
+        spec = replace(
+            spec, layouts=(replace(layout, shape=(999999,)), *spec.layouts[1:])
+        )
     elif failure == "duplicate":
-        node.attributes["duplicate"] = attribute
+        spec = replace(spec, layouts=(*spec.layouts, layout))
     elif failure == "unused":
-        arrays.append(np.empty(0, dtype=np.int64))
+        arrays.append(np.empty(0, dtype=np.uint8))
     elif failure == "offset":
-        nested = next(f for f in node.features if f.kind == "multicategorical")
-        assert nested.offset is not None
-        arrays[nested.offset.buffer] = np.array([0, 9, 2], dtype=np.int64)
+        spec = replace(spec, layouts=(replace(layout, offset=-1), *spec.layouts[1:]))
     else:
-        key, description, counts = spec.edges[0]
-        spec.edges[0] = ((key[0], key[1], "missing"), description, counts)
+        key, attributes = spec.graph.edges[0]
+        graph = replace(spec.graph, edges=(((key[0], key[1], "missing"), attributes),))
+        spec = replace(spec, graph=graph)
     with pytest.raises((ValueError, TypeError)):
         unpack_python_hetero(spec, arrays)
 
@@ -165,6 +175,8 @@ def _encode_runtime(batch: RuntimeBatch) -> HeteroData:
 
 def test_actor_uses_existing_python_encoder_and_emits_separate_buffers() -> None:
     """Actor responses contain NumPy arrays rather than pickled tensor objects."""
+    from tests.distributed.test_ray_sampling import _batch, _config, _request
+
     request = _request()
     replica = _SamplerReplica.__new__(_SamplerReplica)
     replica.config = replace(_config(), batch_encoder=_encode_runtime)
@@ -189,6 +201,8 @@ def test_actor_uses_existing_python_encoder_and_emits_separate_buffers() -> None
 
 def test_reference_client_requires_encoded_response() -> None:
     """The trainer consumes encoded graphs and rejects legacy raw responses."""
+    from tests.distributed.test_ray_sampling import _batch, _request
+
     request = _request()
     metadata, arrays = pack_python_hetero(_graph())
     encoded = (metadata, arrays)
@@ -202,12 +216,14 @@ def test_reference_client_requires_encoded_response() -> None:
         client._sample(request)
 
 
-def test_wire_rejects_extra_edge_attributes() -> None:
-    """Unsupported edge data must fail instead of suggesting another serializer."""
+def test_wire_preserves_extra_edge_attributes() -> None:
+    """The shared packer retains additional tensor-valued edge attributes."""
     graph = _graph()
     graph["nodes", "connects", "nodes"].score = torch.ones(2)
-    with pytest.raises(NotImplementedError, match="unsupported"):
-        pack_python_hetero(graph)
+    result = unpack_python_hetero(*pack_python_hetero(graph))
+    torch.testing.assert_close(
+        result["nodes", "connects", "nodes"].score, torch.ones(2)
+    )
 
 
 def test_dataclass_transport_does_not_require_msgpack(
@@ -223,17 +239,16 @@ def test_dataclass_transport_does_not_require_msgpack(
 def test_metadata_is_frozen_slotted_and_pickleable() -> None:
     """Metadata uses ordinary frozen dataclasses with standard pickle support."""
     metadata, arrays = pack_python_hetero(_graph())
-    node = metadata.nodes["nodes"]
-    feature = node.features[0]
     for record, field in (
         (metadata, "version"),
-        (node, "rows"),
-        (feature, "kind"),
-        (feature.value, "buffer"),
+        (metadata.graph, "nodes"),
+        (metadata.layouts[0], "buffer"),
     ):
         assert not hasattr(record, "__dict__")
         with pytest.raises(FrozenInstanceError):
             setattr(record, field, None)
     restored = pickle.loads(pickle.dumps(metadata, protocol=5))
-    assert restored == metadata
+    assert restored.version == metadata.version
+    assert restored.dtypes == metadata.dtypes
+    assert restored.layouts == metadata.layouts
     _assert_graph(unpack_python_hetero(restored, arrays), _graph())

@@ -11,7 +11,7 @@ from diskgraph.sampling_options import SamplingOptions
 
 from kumo_core.diskgraph.hetero_wire import HeteroMetadata, TensorBuffer
 
-WIRE_VERSION = 2
+WIRE_VERSION = 3
 SAMPLING_VERSION = 1
 
 

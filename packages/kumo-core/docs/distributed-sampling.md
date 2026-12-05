@@ -155,22 +155,29 @@ succeed. Snapshot copying, artifact distribution, and Ray lifetime are separate.
 
 ## Wire format and ownership
 
-The metadata records contain node/edge types, feature names, sampling counts, tensor
-shapes/dtypes, and buffer indices. Tensor contents remain separate contiguous
-NumPy arrays. Actors return `(metadata, buffers)` directly. Ray handles the
+The metadata records contain node/edge types, feature names, sampling counts,
+tensor shapes/dtypes, element offsets, and buffer indices. The shared
+`hetero_batch` packer copies each unique logical tensor once into one contiguous
+CPU allocation per Torch dtype. Repeated references to the same tensor share one
+logical layout. The Ray adapter exposes each allocation as a flat NumPy byte
+view, including Torch dtypes without a NumPy equivalent. Actors return
+`(metadata, buffers)` directly. Ray handles the
 tuple, frozen metadata dataclasses, and out-of-band array serialization.
 Metadata uses Ray's default Python-object serialization; buffers remain separate.
 There is no application-level binary metadata codec or outer response wrapper.
 
-Graph wire version 1 supports CPU int64/float32/float64 tensors and numerical,
-categorical, timestamp, and ragged multi-categorical TensorFrame features.
-Nonempty primary keys, global attributes, extra edge attributes, and unsupported
-feature layouts fail explicitly. Noncontiguous tensors require a contiguous
-copy; contiguous storage is borrowed. Received tensors retain NumPy owners.
+Graph wire version 2 uses the shared packer's metadata for dense CPU tensors,
+TensorFrame features and targets, ragged/embedding features, Arrow primary keys,
+global attributes, and original directional edges. Unsupported Python attribute
+types fail explicitly. Packing normalizes tensor strides and distinct storage
+views; repeated references to the same tensor retain object identity.
+Reconstruction uses zero-copy tensor views into the received dtype buffers,
+retaining their NumPy owners. Buffer alignment, native byte order, capacities,
+layouts, and overlapping storage are validated.
 Treat the received buffers as read-only and clone before in-place writes.
 Receiver-side zero-copy does not eliminate cross-host network transfer.
 
-Request wire version 2 and graph wire version 1 are independent. All participants
+Request wire version 3 and graph wire version 2 are independent. All participants
 must run the matching implementation. Old raw or whole-graph responses are
 rejected rather than routed to trainer-side feature encoding.
 
