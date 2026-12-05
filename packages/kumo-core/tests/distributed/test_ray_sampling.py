@@ -48,8 +48,6 @@ if TYPE_CHECKING:
     from ray.actor import ActorHandle
     from torch_geometric.data import HeteroData
 
-pytest.importorskip("ray", reason="Install kumo-core[ray] for backend tests")
-
 _ARTIFACTS = ArtifactIdentity("snapshot", "task", "mapping")
 
 

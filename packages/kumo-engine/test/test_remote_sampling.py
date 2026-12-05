@@ -5,23 +5,26 @@
 
 import json
 import os
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
 from diskgraph.runtime_batch import RuntimeBatch
-from kumo.engine import _sampling
-from kumo.engine._artifact_repository import ArtifactHandle
-from kumo.engine._compute_cluster import ComputeCluster
-from kumo.engine._scratch import get_scratch_dir
 from kumo_core.diskgraph.lightning_data import DiskgraphTaskBatchIterable
 from kumo_core.diskgraph.ray_sampling import SamplerActor
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 from torch_geometric.data import HeteroData
+
+import kumo.engine as kumo
+from kumo.engine import _sampling
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import ComputeCluster
+from kumo.engine._scratch import get_scratch_dir
 
 
 def test_runtime_sampling_context_owns_fit_and_failure() -> None:
@@ -166,6 +169,11 @@ def test_sampling_context_placement_and_cleanup(
 
     ray.get.side_effect = get
     monkeypatch.setattr(_sampling, "_ray", lambda: ray)
+    strategies = ModuleType("ray.util.scheduling_strategies")
+    strategies.__dict__["NodeAffinitySchedulingStrategy"] = Mock(
+        side_effect=lambda node, soft: SimpleNamespace(node_id=node, soft=soft)
+    )
+    monkeypatch.setitem(sys.modules, strategies.__name__, strategies)
     table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
 
     def run() -> None:

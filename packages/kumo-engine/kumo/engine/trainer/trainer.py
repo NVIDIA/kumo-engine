@@ -1517,8 +1517,11 @@ class Trainer:
             accelerator=self._accelerator, instrumentation=events)
         cluster = compute_cluster()
         if cluster is not None:
+            from kumo_core.training.runtime import (
+                LocalDiskgraphTrainingRuntime,
+            )
+
             from kumo.engine._sampling import sampling_context
-            from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 
             bindings.runtime.diskgraph_runtime = LocalDiskgraphTrainingRuntime(
                 functools.partial(sampling_context, cluster, sampling_handle))
