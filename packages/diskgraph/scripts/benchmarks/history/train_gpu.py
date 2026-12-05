@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import os
+import resource
 import statistics
 import time
 import zlib
@@ -15,6 +17,16 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+
+
+def _proc_io_read_bytes() -> int:
+    try:
+        for ln in Path("/proc/self/io").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("read_bytes:"):
+                return int(ln.split(":", 1)[1].strip())
+    except OSError:
+        pass
+    return 0
 
 
 def _dict_hash_col(col: pa.Array, vocab_size: int = 1024) -> np.ndarray:
@@ -90,7 +102,9 @@ def run_train_worker(payload: dict[str, Any]) -> dict[str, Any]:
 
     mode, mf_p, idx_dir = payload["mode"], payload["runtime_manifest_path"], payload["index_dir"]
     ent, fact, evt = payload["entity_table"], payload["fact_table"], f"{payload['entity_table']}{payload['table_suffix']}"
-    bs, steps, seed, nthr = int(payload["batch_size"]), int(payload["train_steps"]), int(payload["seed"]), payload.get("num_threads")
+    bs, steps, epochs = int(payload["batch_size"]), int(payload.get("train_steps", 0)), int(payload.get("epochs", 0))
+    max_steps_ep = int(payload.get("max_steps_per_epoch", 0))
+    seed, nthr = int(payload["seed"]), payload.get("num_threads")
     req_dev = str(payload.get("device", "auto")).lower()
 
     torch.manual_seed(seed)
@@ -166,49 +180,109 @@ def run_train_worker(payload: dict[str, Any]) -> dict[str, Any]:
     def _to_dev(a: np.ndarray) -> torch.Tensor:
         return torch.from_numpy(a).to(device)
 
-    warmup, total_run = 3, 3 + steps
-    completed = tot_samp = epoch = step_idx = 0
-    step_ms, data_ms, final_loss, t_loop0 = [], [], 0.0, None
+    epoch_metrics: list[dict[str, Any]] = []
+    step_ms: list[float] = []
+    data_ms: list[float] = []
+    completed = tot_samp = 0
+    final_loss = 0.0
 
-    while step_idx < total_run:
+    def _make_iter(ep_idx: int):
         if use_native:
-            it, _ = rt.iter(diskgraph.SamplingOptions(stage=stage, batch_size=bs, sampling_plan=plan, shuffle=True, rnd_seed=seed, epoch=epoch, drop_last=False, fused=True, entity_node_type=ent))
+            it, _ = rt.iter(diskgraph.SamplingOptions(stage=stage, batch_size=bs, sampling_plan=plan, shuffle=True, rnd_seed=seed, epoch=ep_idx, drop_last=False, fused=True, entity_node_type=ent))
         else:
-            it, _ = rt.iter(stage=stage, batch_size=bs, sampling_plan=plan, num_workers=1, worker_id=0, shuffle=True, rnd_seed=seed, epoch=epoch, drop_last=False, fused=True, entity_node_type=ent)
-        epoch += 1; it_iter = iter(it); had = False
-        while step_idx < total_run:
-            td0 = time.perf_counter()
-            try: batch = next(it_iter)
-            except StopIteration: break
-            had = True
-            b_len, ext_np, y_np = _extract(batch)
-            if b_len == 0: continue
-            model.ensure(ext_np, opt)
-            td1 = time.perf_counter()
-            if is_cuda: torch.cuda.synchronize(device)
-            tc0 = time.perf_counter()
-            feats = {t: (_to_dev(nm), _to_dev(cm), _to_dev(si)) for t, (nm, cm, si) in ext_np.items()}
-            opt.zero_grad(set_to_none=True)
-            loss = loss_fn(model(b_len, feats), _to_dev(y_np))
-            loss.backward(); opt.step()
-            if is_cuda: torch.cuda.synchronize(device)
-            tc1 = time.perf_counter()
-            final_loss = float(loss.detach().item()); step_idx += 1
-            if step_idx == warmup:
-                if is_cuda: torch.cuda.reset_peak_memory_stats(device)
-                t_loop0 = time.perf_counter()
-            elif step_idx > warmup:
-                completed += 1; tot_samp += b_len
-                dm, cm_ = (td1 - td0) * 1000.0, (tc1 - tc0) * 1000.0
-                data_ms.append(dm); step_ms.append(dm + cm_)
-        if not had: break
+            it, _ = rt.iter(stage=stage, batch_size=bs, sampling_plan=plan, num_workers=1, worker_id=0, shuffle=True, rnd_seed=seed, epoch=ep_idx, drop_last=False, fused=True, entity_node_type=ent)
+        return iter(it)
 
-    ws = (time.perf_counter() - t_loop0) if t_loop0 is not None else (sum(step_ms) / 1000.0)
+    if epochs > 0:
+        if is_cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+        t_all0 = time.perf_counter()
+        for ep in range(epochs):
+            it_iter = _make_iter(ep)
+            ep_steps = ep_samps = 0
+            ep_step_ms: list[float] = []
+            ep_data_ms: list[float] = []
+            io0 = _proc_io_read_bytes()
+            flt0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+            t_ep0 = time.perf_counter()
+            while max_steps_ep <= 0 or ep_steps < max_steps_ep:
+                td0 = time.perf_counter()
+                try: batch = next(it_iter)
+                except StopIteration: break
+                b_len, ext_np, y_np = _extract(batch)
+                if b_len == 0: continue
+                model.ensure(ext_np, opt)
+                td1 = time.perf_counter()
+                if is_cuda: torch.cuda.synchronize(device)
+                tc0 = time.perf_counter()
+                feats = {t: (_to_dev(nm), _to_dev(cm), _to_dev(si)) for t, (nm, cm, si) in ext_np.items()}
+                opt.zero_grad(set_to_none=True)
+                loss = loss_fn(model(b_len, feats), _to_dev(y_np))
+                loss.backward(); opt.step()
+                if is_cuda: torch.cuda.synchronize(device)
+                tc1 = time.perf_counter()
+                final_loss = float(loss.detach().item())
+                dm, cm_ = (td1 - td0) * 1000.0, (tc1 - tc0) * 1000.0
+                ep_steps += 1; ep_samps += b_len
+                ep_data_ms.append(dm); ep_step_ms.append(dm + cm_)
+                data_ms.append(dm); step_ms.append(dm + cm_)
+            ep_wall = time.perf_counter() - t_ep0
+            io1 = _proc_io_read_bytes()
+            flt1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+            ep_tot = sum(ep_step_ms)
+            completed += ep_steps; tot_samp += ep_samps
+            epoch_metrics.append({
+                "epoch": ep + 1, "steps": ep_steps, "samples": ep_samps,
+                "wall_s": round(ep_wall, 4),
+                "steps_per_s": round(ep_steps / ep_wall, 2) if ep_wall > 0 else 0.0,
+                "samples_per_s": round(ep_samps / ep_wall, 1) if ep_wall > 0 else 0.0,
+                "p50_ms": round(float(np.percentile(ep_step_ms, 50)), 3) if ep_step_ms else 0.0,
+                "p95_ms": round(float(np.percentile(ep_step_ms, 95)), 3) if ep_step_ms else 0.0,
+                "data_pct": round(100.0 * sum(ep_data_ms) / ep_tot, 1) if ep_tot > 0 else 0.0,
+                "ssd_read_mb": round(max(0, io1 - io0) / (1024.0**2), 2),
+                "majflt": max(0, flt1 - flt0),
+            })
+        ws = time.perf_counter() - t_all0
+    else:
+        warmup, total_run = 3, 3 + steps
+        epoch = step_idx = 0
+        t_loop0 = None
+        while step_idx < total_run:
+            it_iter = _make_iter(epoch); epoch += 1; had = False
+            while step_idx < total_run:
+                td0 = time.perf_counter()
+                try: batch = next(it_iter)
+                except StopIteration: break
+                had = True
+                b_len, ext_np, y_np = _extract(batch)
+                if b_len == 0: continue
+                model.ensure(ext_np, opt)
+                td1 = time.perf_counter()
+                if is_cuda: torch.cuda.synchronize(device)
+                tc0 = time.perf_counter()
+                feats = {t: (_to_dev(nm), _to_dev(cm), _to_dev(si)) for t, (nm, cm, si) in ext_np.items()}
+                opt.zero_grad(set_to_none=True)
+                loss = loss_fn(model(b_len, feats), _to_dev(y_np))
+                loss.backward(); opt.step()
+                if is_cuda: torch.cuda.synchronize(device)
+                tc1 = time.perf_counter()
+                final_loss = float(loss.detach().item()); step_idx += 1
+                if step_idx == warmup:
+                    if is_cuda: torch.cuda.reset_peak_memory_stats(device)
+                    t_loop0 = time.perf_counter()
+                elif step_idx > warmup:
+                    completed += 1; tot_samp += b_len
+                    dm, cm_ = (td1 - td0) * 1000.0, (tc1 - tc0) * 1000.0
+                    data_ms.append(dm); step_ms.append(dm + cm_)
+            if not had: break
+        ws = (time.perf_counter() - t_loop0) if t_loop0 is not None else (sum(step_ms) / 1000.0)
+
     tot_ms = sum(step_ms)
     return {
         "mode": mode, "stage": stage, "event_fanout": ev_fanout,
         "train_device": str(device), "gpu_name": gpu_name,
         "gpu_peak_vram_mb": round(torch.cuda.max_memory_allocated(device) / (1024.0**2), 2) if is_cuda else 0.0,
+        "epochs": epochs, "epoch_metrics": epoch_metrics,
         "train_steps_completed": completed, "train_total_samples": tot_samp, "train_wall_s": round(ws, 4),
         "train_steps_per_s": round(completed / ws, 2) if ws > 0 else 0.0,
         "train_samples_per_s": round(tot_samp / ws, 1) if ws > 0 else 0.0,

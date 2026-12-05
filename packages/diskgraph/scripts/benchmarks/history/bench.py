@@ -510,6 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--base-state", {"choices": ("latest", "initial"), "default": "latest"}), ("--mem-budget-mb", {"type": int}),
         ("--num-threads", {"type": int}), ("--cold-sampling", {"action": "store_true"}), ("--memory-max", {}),
         ("--device", {"choices": ("auto", "cuda", "cpu"), "default": "auto"}), ("--train-steps", {"type": int, "default": 100}),
+        ("--epochs", {"type": int, "default": 0}), ("--max-steps-per-epoch", {"type": int, "default": 0}),
         ("--sample-batches", {"type": int, "default": 200}), ("--batch-size", {"type": int, "default": 256}),
         ("--table-suffix", {"default": "__events"}), ("--seed", {"type": int, "default": 42}), ("--hw-profile", {}),
         ("--skip-train", {"action": "store_true"}), ("--skip-ttgen", {"action": "store_true"}), ("--skip-oracle", {"action": "store_true"}),
@@ -578,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.skip_train and not me["ttgen"].get("error"):
                 try:
                     me["training"] = run_worker("train", {"mode": mode, "index_dir": str(idx_dir), "runtime_manifest_path": str(mp), "entity_table": entity, "fact_table": fact,
-                                                          "table_suffix": args.table_suffix, "batch_size": args.batch_size, "train_steps": args.train_steps, "device": args.device, "seed": args.seed, "num_threads": args.num_threads}, jobs_dir, f"{mode}_train", args.memory_max)
+                                                          "table_suffix": args.table_suffix, "batch_size": args.batch_size, "train_steps": args.train_steps, "epochs": args.epochs, "max_steps_per_epoch": args.max_steps_per_epoch, "device": args.device, "seed": args.seed, "num_threads": args.num_threads}, jobs_dir, f"{mode}_train", args.memory_max)
                 except Exception as exc: me["training"] = {"error": str(exc)}
 
     if not args.skip_oracle and "versions" in built and "event_table_ff" in built:
