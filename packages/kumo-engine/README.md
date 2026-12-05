@@ -37,7 +37,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `text` | Encoding for free-text columns, such as descriptions or reviews, with GloVe 6B 50d word vectors |
 | `mlflow` | MLflow run tracking and model registry |
 | `sagemaker` | SageMaker managed MLflow |
-| `cluster` | Ray for remote snapshot and training-table preparation |
+| `cluster` | Ray for remote preparation, training sampling, and feature encoding |
 | `pytorch` | (Experimental) `kumo.pytorch`, for training your own PyTorch models on your tables |
 
 Kumo Engine defaults to CPU for training and model loading on native Windows; use WSL2 for NVIDIA GPU workloads. On other platforms it selects an NVIDIA GPU or an Apple silicon GPU when available, and CPU otherwise. To choose the device explicitly, pass `accelerator="gpu"`, `"mps"`, or `"cpu"` to `Trainer`.
@@ -147,6 +147,37 @@ and restored on each targeted node before sampling/task materialization proceeds
 Generation itself performs no ingestion. Without ComputeCluster, fit retains
 its normal local ingestion path. Model training and tracking remain on the caller.
 
+With ComputeCluster configured, each fit and refit starts one sampler actor per
+available Ray CPU on each eligible remote node. Actors load the published native extension, bind the
+task manifest to node-local paths, and sample and encode batches using that
+trial's fitted feature and target encoders. The trainer receives encoded batches
+as workers finish. Actors are stopped on success and failure; Ray remains active.
+By default, a node with C whole available Ray CPUs runs C actors with C native
+threads each. Each actor reserves one Ray CPU; this intentionally allows C-squared
+native threads on that node. Available CPUs already exclude the producer's
+retained CPU and other reservations. Set
+`ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to use two native threads per
+actor while retaining the same actor count. Thread count can affect native
+neighbor samples; use an explicit count when reproducing results across hardware
+or CPU-availability changes. Startup fails if no remote worker has an available CPU. Validation, test, prediction, and explanations remain
+local; graph artifacts remain available on the driver. Loaders in cluster-backed
+training runs use no subprocesses, including reloaded best-trial evaluation.
+
+On Databricks, initialize Ray on the intended compute before calling
+`kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native
+builds on the driver and workers. A shared volume can hold the artifact root:
+`cfg = kumo.MLOps((databricks, "/Volumes/main/kumo/artifacts"), on_error="raise")`.
+After configuration, use the same snapshot, training-table, and `Trainer.fit()`
+calls above. The training wire currently supports numerical, categorical,
+timestamp, and multicategorical features; unsupported layouts fail explicitly.
+CPU smoke validation at `3589706c21` passed on Databricks Runtime 17.3 LTS ML
+with three `i3.xlarge` workers and one `i3.xlarge` driver, using Ray 2.60.0 and
+Torch 2.7.0. It covered sampling and encoding on all three workers, both refits,
+sampler cleanup, and prediction from the reloaded model. The test selected
+`faiss-cpu==1.14.3` in place of the wheel's Linux GPU Faiss dependency and retained
+conflicts among preinstalled image packages. Other runtime and GPU profiles
+require separate validation.
+
 Matching concurrent snapshot and fit-ingestion requests share work. Valid publications are
 reused on retries. Snapshot identity includes timestamp precision and source
 recording; unknown source versions select fresh snapshots. The snapshot export
@@ -170,6 +201,7 @@ The opt-in smoke test starts a local Ray cluster with multiple logical nodes:
 
 ```bash
 KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_remote_sampling.py
 ```
 
 ## Next Steps

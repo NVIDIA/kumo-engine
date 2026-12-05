@@ -129,7 +129,7 @@ def test_matching_concurrent_table_calls_generate_independently(
     ray = Mock()
     ray.get.side_effect = lambda value: value
     ray.exceptions.RayActorError = RuntimeError
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
     snapshot = Mock(_artifact_handle=handle)
     query = Mock(query="PREDICT COUNT(events.*) FOR EACH users.ID")
@@ -151,7 +151,7 @@ def test_notification_queue_applies_backpressure(
     ray = Mock()
     ray.get_runtime_context.return_value.get_node_id.return_value = "producer"
     ray.wait.side_effect = lambda tasks, num_returns: (tasks[:1], tasks[1:])
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     producer.replicas = {"replica": Mock(), "producer": Mock()}
     producer.pending = []
     producer._notification_lock = threading.Lock()
@@ -398,7 +398,7 @@ def test_stale_failure_does_not_break_replacement(
 
     ray = Mock()
     ray.exceptions.RayActorError = ActorUnavailable
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
     runtime._lock = threading.Lock()
@@ -499,7 +499,7 @@ def test_loading_handle_resolves_the_requesting_nodes_replica(
     ray = Mock()
     ray.get_runtime_context.return_value.get_node_id.return_value = "requesting-node"
     ray.get.side_effect = [replica, restored]
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
     runtime = cluster_module.ComputeClusterHandle(producer)
 
@@ -523,7 +523,7 @@ def test_producer_scheduling_supports_ray_node_label_versions(
     ray.nodes.return_value = [
         {"NodeID": node, "Labels": {node_label: node}} for node in runtime._workers
     ]
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
 
     runtime._start_producer()
 
@@ -548,7 +548,7 @@ def test_shutdown_prevents_retained_cluster_recovery(
     runtime._broken = True
     ray = Mock()
     ray.exceptions.RayActorError = RuntimeError
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     runtime._start_producer = Mock()
 
     runtime.shutdown()

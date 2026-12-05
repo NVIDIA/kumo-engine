@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from kumo_core.ray_runtime import get_ray
+
 from kumo.engine._artifact_repository import (
     _DOWNLOAD_WORKERS,
     ArtifactEvent,
@@ -30,10 +32,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ComputeClusterConfig:
-    """Configure preparation on an already initialized multi-node Ray cluster.
+    """Configure preparation and sampling on an initialized multi-node Ray cluster.
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
+        sampling_threads: Native threads per sampler. None uses the node's
+            available CPU count. Each actor reserves one Ray CPU.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -41,22 +45,19 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
+    sampling_threads: int | None = None
 
     def __post_init__(self) -> None:
+        if self.sampling_threads is not None and (
+            type(self.sampling_threads) is not int or self.sampling_threads < 1
+        ):
+            raise ValueError("sampling_threads must be a positive integer.")
         if not isinstance(self.mlops, MLOps):
             raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
         if not {"snapshot", "training_table"} <= self.mlops.kinds:
             raise ValueError(
                 "ComputeCluster needs snapshot and training_table storage."
             )
-
-
-def _ray() -> Any:
-    try:
-        import ray
-    except ImportError as error:
-        raise ImportError("Cluster preparation needs kumo-engine[cluster].") from error
-    return ray
 
 
 class _Replica:
@@ -109,7 +110,7 @@ class _Producer:
             NodeAffinitySchedulingStrategy,
         )
 
-        ray = _ray()
+        ray = get_ray()
         existing = self.replicas.get(node)
         if existing is not None:
             try:
@@ -142,15 +143,19 @@ class _Producer:
         return actor
 
     def register(self) -> dict[str, Any]:
-        live = {node["NodeID"] for node in _ray().nodes() if node["Alive"]}
+        live = {node["NodeID"] for node in get_ray().nodes() if node["Alive"]}
         for node in self.replicas.keys() - live:
             del self.replicas[node]
         for node in live:
             self.replica_for(node)
         return self.replicas
 
+    def node_id(self) -> str:
+        """Return the ID of the node whose CPU reservation belongs to preparation."""
+        return str(get_ray().get_runtime_context().get_node_id())
+
     def _notify(self, event: ArtifactEvent) -> None:
-        ray = _ray()
+        ray = get_ray()
         producer_node = ray.get_runtime_context().get_node_id()
         with self._notification_lock:
             for node, replica in self.replicas.items():
@@ -162,7 +167,7 @@ class _Producer:
                     ray.get(done)
 
     def _finish(self, artifact: Any, targets: dict[str, Any]) -> ArtifactHandle:
-        ray = _ray()
+        ray = get_ray()
         handle = artifact._artifact_handle
         if not isinstance(handle, ArtifactHandle):
             raise TypeError("Producer did not publish a pinned artifact.")
@@ -198,8 +203,8 @@ class _Producer:
         return self._finish(artifact, targets)
 
     def table(self, query: Any, snapshot: ArtifactHandle, plan: Any) -> ArtifactHandle:
-        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
-        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        replica = self.replica_for(get_ray().get_runtime_context().get_node_id())
+        local_snapshot = get_ray().get(replica.load.remote(snapshot))
 
         artifact = query._generate_training_table(local_snapshot, plan, self.settings)
         handle = ArtifactRepository(self.settings).publish_tt_rows(artifact)
@@ -259,8 +264,8 @@ class _Producer:
     ) -> ArtifactHandle:
         self.pending.clear()
         targets = dict(self.register())
-        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
-        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        replica = self.replica_for(get_ray().get_runtime_context().get_node_id())
+        local_snapshot = get_ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
             table = ArtifactRepository(self.settings).load(rows)
@@ -269,7 +274,7 @@ class _Producer:
 
     def shutdown(self) -> None:
         for actor in self.replicas.values():
-            _ray().kill(actor, no_restart=True)
+            get_ray().kill(actor, no_restart=True)
         self.replicas.clear()
 
 
@@ -291,7 +296,7 @@ class ComputeClusterHandle:
         Raises:
             ValueError: Committed contents fail compatibility or integrity checks.
         """
-        ray = _ray()
+        ray = get_ray()
         node = ray.get_runtime_context().get_node_id()
         replica = ray.get(self._producer.replica_for.remote(node))
         return ray.get(replica.load.remote(handle))
@@ -301,9 +306,7 @@ class ComputeCluster:
     """Process-owned remote producer; concurrent matching requests share a future."""
 
     def __init__(self, config: ComputeClusterConfig) -> None:
-        ray = _ray()
-        if not ray.is_initialized():
-            raise RuntimeError("Initialize Ray before configuring compute_cluster.")
+        ray = get_ray(require_initialized=True)
         driver = ray.get_runtime_context().get_node_id()
         workers = [
             node["NodeID"]
@@ -330,7 +333,7 @@ class ComputeCluster:
             NodeLabelSchedulingStrategy,
         )
 
-        ray = _ray()
+        ray = get_ray()
         nodes = [node for node in ray.nodes() if node["NodeID"] in self._workers]
         node_label = next(
             (
@@ -381,7 +384,7 @@ class ComputeCluster:
                     "ComputeCluster is shut down; configure a new cluster."
                 )
             if self._broken:
-                ray = _ray()
+                ray = get_ray()
                 driver = ray.get_runtime_context().get_node_id()
                 workers = [
                     node["NodeID"]
@@ -421,7 +424,7 @@ class ComputeCluster:
             future.set_result(result)
             return result
         except BaseException as error:
-            if isinstance(error, _ray().exceptions.RayActorError):
+            if isinstance(error, get_ray().exceptions.RayActorError):
                 with self._lock:
                     if producer is self.producer:
                         self._broken = True
@@ -443,7 +446,7 @@ class ComputeCluster:
         return self._coalesce(
             ("snapshot", graph.id, precision, record_sources),
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.snapshot.remote(graph, precision, record_sources))
+                get_ray().get(producer.snapshot.remote(graph, precision, record_sources))
             ),
         )
 
@@ -459,7 +462,7 @@ class ComputeCluster:
         return self._coalesce(
             None,
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.table.remote(query, handle, plan))
+                get_ray().get(producer.table.remote(query, handle, plan))
             ),
         )
 
@@ -490,7 +493,7 @@ class ComputeCluster:
         return self._coalesce(
             ("ingest", rows, snapshot_handle, tt_id),
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.ingest.remote(rows, snapshot_handle, tt_id))
+                get_ray().get(producer.ingest.remote(rows, snapshot_handle, tt_id))
             ),
         )
 
@@ -499,7 +502,7 @@ class ComputeCluster:
             if self._closed:
                 return
             self._closed = True
-        ray = _ray()
+        ray = get_ray()
         try:
             ray.get(self.producer.shutdown.remote())
         except ray.exceptions.RayActorError:

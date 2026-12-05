@@ -1029,7 +1029,9 @@ class DiskgraphNestedTrainer(Trainer):
             runtime_options=runtime_options,
             runtime_num_workers=getattr(self, '_runtime_num_workers', 1),
             runtime_worker_id=getattr(self, '_runtime_worker_id', 0),
-            num_workers=self.loader_kwargs.num_workers,
+            num_workers=(0 if self.diskgraph_runtime is not None
+                         and self.diskgraph_runtime.uses_remote_sampling else
+                         self.loader_kwargs.num_workers),
             pin_memory=self.loader_kwargs.pin_memory,
             persistent_workers=self.loader_kwargs.persistent_workers,
             prefetch_factor=self.loader_kwargs.prefetch_factor,
