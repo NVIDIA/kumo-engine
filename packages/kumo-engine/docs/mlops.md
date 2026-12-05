@@ -145,6 +145,34 @@ table = kumo.TrainingTable.load_from_connector(cfg, path=f"training_tables/{tabl
 
 `location=` loads the version an alias (or `version=`) names from the tracker's registry, one way on every platform. A loaded model is a `Trainer`; its `result` is the `TrainingResult` (`.id`, `.manifest`, `.metrics`, `.scoring_defaults`, `.holdout_df()`).
 
+Snapshots use the existing `kumo_snapshot.json` export format, including its
+native file manifest, checksums, provenance, and generation directory.
+Training tables are stored as labeled Parquet rows with a `SPLIT` column and
+provenance under `training_tables/<id>/`, just like explicit row exports.
+
+[Ray preparation](../README.md#prepare-artifacts-on-ray) preserves those public
+export formats. Every generation call produces rows anew; existing training-table
+objects remain reusable across fits. Ingestion remains part of `Trainer.fit()`.
+Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
+the producer and waits for validated native extensions on all targeted nodes.
+
+Driver validation/export and producer recovery reuse the existing row export
+under `training_tables/<id>/`; there is no separate cluster row bundle or second
+row upload. Rows are not broadcast to sampling nodes. Native extensions are stored
+separately under
+`native_training_tables/<fit-id>/` and bound to the snapshot selected by the fit.
+Only these native extension bundles use inventories. Existing snapshot exports and
+MLOps row exports retain their formats. Ingestion and transfer failures propagate
+regardless of the model-tracking `on_error` policy. Storage publication commits
+before all replica acknowledgements finish: a failed replication call can leave
+a valid committed artifact that a retry reuses. Abort notifications apply only
+to uncommitted publication attempts; replicas discard their abandoned staging
+files after active downloads stop.
+
+ComputeCluster assumes a trusted Ray cluster. The producer and its replicas share
+its configured MLOps connector and authentication. The loading handle asks the
+producer for a node-local replica, then loads artifacts directly from that replica.
+
 ## Train and register
 
 `fit` inside the block stores the bundle under `models/<id>/`, records the fit as one run (a child run per hyperparameter-search trial attempt on MLflow, `trial-<n>-attempt-<m>/` names inside the run on Snowflake), and registers the model as a new version of the registry location, moving its alias to it.
@@ -488,6 +516,7 @@ snowflake = SnowflakeTracking(SnowflakeConnector(warehouse="<wh>", database="ML"
 - **GPU:** on a plain GPU VM or SageMaker image, install a torch build that matches the NVIDIA driver first, e.g. `pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.12.*" torchvision`. PyPI's default torch is built for a recent CUDA (`torch.version.cuda`; CUDA 13 needs driver ≥ 580); cu126 runs on ≥ 525.60. With `accelerator="auto"`, a torch that cannot use the driver runs on CPU: check `torch.cuda.is_available()`.
 - **Databricks:** Runtime 17.3 LTS ML or later keeps its torch, torchvision and pyarrow (kumo-engine accepts pyarrow 16 through 24; a custom CA bundle for S3 needs 21 or later). On 16.4 LTS ML pip replaces torch and breaks torchvision. The parent folder of an experiment path must exist. Outside Databricks, registering in or loading from Unity Catalog also needs the extra for the cloud the workspace runs on: `s3` (AWS), `adls` (Azure) or `gcs` (GCP). Without it, the error names the missing client and the extra that installs it.
 - **Disk:** `kumo.configure(scratch_dir=...)` holds snapshots, tables and bundles; Python's own temporary files (multiprocessing) follow `TMPDIR`, so point both at a large local disk.
+- **TensorBoard (optional):** when `tensorboard` is installed, training also writes per-epoch train and validation metrics, test metrics when a trial is evaluated on the test split, and the learning rate every 50 steps (`params/learning_rate`). Each trial's directory under `trainer.scratch_dir` has a `tensorboard` folder. View the logs with `tensorboard --logdir <trainer.scratch_dir>`, or in a notebook with `%load_ext tensorboard` and `%tensorboard --logdir <trainer.scratch_dir>`. Event files stay in the scratch directory. Exported bundles and MLflow runs omit them.
 - **MLflow:** the `mlflow` extra installs `mlflow-skinny` 3.5 or later (Databricks Runtime 17.3 ships 3.0.1, which `%pip` upgrades); a 3.x client works against SageMaker's MLflow 3.0 servers.
 - **SageMaker serving:** MLflow's stock serving containers cannot install kumo-engine; on SageMaker endpoints serve with `-m /opt/ml/model -p 8080`. GPU endpoints need a driver for CUDA 12.6 (set `InferenceAmiVersion`, e.g. `al2023-ami-sagemaker-inference-gpu-4-1`); batch transform takes JSON (`dataframe_split` plus `params`).
 

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The Blueprint v2 configs build the model ADR 0012 describes."""
+"""The Blueprint v2 configs build the model Blueprint v2 guide describes."""
 
 from __future__ import annotations
 
@@ -189,7 +189,8 @@ def test_an_ambiguous_or_unscorable_evaluation_is_refused(
 
 
 def _with_time_features(time_features: dict, granularity: str = "profile_event_decoder"):
-    raw = load_recipe_config(RECIPE / "config.smoke.yaml").model_dump(mode="json")
+    recipe = Path("recipes/gnn_sequence") if granularity == "gnn_sequence" else RECIPE
+    raw = load_recipe_config(recipe / "config.smoke.yaml").model_dump(mode="json")
     raw["model"]["composition"]["granularity"].update(type=granularity)
     raw["model"]["composition"]["granularity"]["time_features"] = time_features
     return RecipeConfig.model_validate(raw)
@@ -257,5 +258,65 @@ def test_a_time_feature_the_tokenizer_does_not_emit_is_refused_at_setup(tmp_path
     from tfm.runtime.pipeline import setup_run
 
     config = _with_time_features({"hour": 24, "minute": 60})
+    config.data.loader = "python"
     with pytest.raises(IncompatibleCompositionError, match=r"\['minute'\], which this tokenizer"):
         setup_run(config=config, run_dir=tmp_path / "run", device="cpu")
+
+
+@pytest.mark.parametrize(
+    "granularity", ["profile_history", "profile_event_decoder", "gnn_sequence"]
+)
+def test_native_calendar_rejects_unavailable_arrays(granularity: str) -> None:
+    from tfm.runtime.common import check_native_time_features
+
+    config = _with_time_features({"hour": 24, "minute": 60}, granularity)
+    with pytest.raises(IncompatibleCompositionError, match=r"\['minute'\].*native history"):
+        check_native_time_features(config)
+
+
+@pytest.mark.parametrize("features", [{"hour": 24}, {"hour": 24, "dow": 7, "dom": 31}])
+def test_native_calendar_accepts_supported_subsets(features: dict) -> None:
+    from tfm.runtime.common import check_native_time_features
+
+    check_native_time_features(_with_time_features(features))
+
+
+@pytest.mark.parametrize("prepared_cache", [False, True])
+def test_native_calendar_guard_preserves_custom_python_and_cache_arrays(
+    prepared_cache: bool,
+) -> None:
+    from tfm.runtime.common import check_native_time_features
+
+    config = _with_time_features({"minute": 60})
+    if prepared_cache:
+        config.data.token_cache = Path("custom-cache")
+    else:
+        config.data.loader = "python"
+    check_native_time_features(config)
+
+
+@pytest.mark.parametrize("entrypoint", ["setup", "sequence", "hybrid"])
+def test_native_calendar_fails_before_source_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    from tfm.runtime import native, native_sequence, pipeline
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unsupported calendar reached source preparation")
+
+    config = _with_time_features(
+        {"hour": 24, "minute": 60},
+        "gnn_sequence" if entrypoint == "hybrid" else "profile_event_decoder",
+    )
+    monkeypatch.setattr(pipeline, "prepare_data", forbidden)
+    monkeypatch.setattr(native_sequence, "table_source", forbidden)
+    monkeypatch.setattr(native, "table_source", forbidden)
+    with pytest.raises(IncompatibleCompositionError, match=r"\['minute'\].*native history"):
+        if entrypoint == "setup":
+            pipeline.setup_run(config=config, run_dir=tmp_path / "run", device="cpu")
+        else:
+            runner = native if entrypoint == "hybrid" else native_sequence
+            runner.run_command(
+                "train", config=config, config_path=None, run_dir=tmp_path / "run", device="cpu"
+            )
+    assert not (tmp_path / "run").exists()
