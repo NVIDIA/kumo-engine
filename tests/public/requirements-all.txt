@@ -4,7 +4,7 @@ numpy==2.3.3
 pandas==2.3.3
 # Snowflake's public driver supports Arrow <24 on Python 3.14.
 pyarrow==23.0.1
-pydantic==2.13.5
+pydantic==2.14.4
 pytest==9.1.1
 pytest-socket==0.8.1
 torch==2.12.0
