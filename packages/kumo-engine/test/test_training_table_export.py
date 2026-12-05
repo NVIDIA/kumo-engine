@@ -15,7 +15,12 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from kumo_core.artifact_export import (
+    EXPORT_MARKER_NAME,
+    ArtifactDestinationConflict,
+)
 from kumoapi.graph import Edge
+from kumoapi.jobs import WriteMode
 from kumoapi.model_plan import ModelPlan, TrainingTableGenerationPlan
 from kumoapi.train import TrainingTableSpec
 from kumoapi.typing import Stype
@@ -246,29 +251,92 @@ def test_forecasting_export_roundtrip(graph):
     assert _seeds(reimported)[1] == counts
 
 
-def test_reexport_and_trailing_slash(graph, monkeypatch, caplog):
+@pytest.mark.parametrize('mode', [None, WriteMode.OVERWRITE])
+def test_reexport_and_trailing_slash(graph, monkeypatch, caplog, mode):
     import kumo_core.artifact_export
 
     _, _, connector, out = graph
     query = 'PREDICT ents.LABEL FOR EACH ents.ID'
-    _, table, first = _export(graph, query, 'retry')
+    name = f'retry_{mode and mode.name}'
+    _, table, first = _export(graph, query, name)
 
     def listing():
-        parts = sorted((out / 'retry').glob('*.parquet'))
-        return [p.name for p in parts], sum(
-            pq.ParquetFile(p).metadata.num_rows for p in parts)
+        return sorted(p.name for p in (out / name).rglob('*')), sum(
+            pq.ParquetFile(p).metadata.num_rows
+            for p in (out / name).glob('*.parquet'))
 
     before = listing()
-    config = TrainingTableOutputConfig(connector, 'retry')
+    config = TrainingTableOutputConfig(connector, name, mode)
     monkeypatch.setattr(kumo_core.artifact_export, 'export_selected_files',
                         lambda *a, **k: pytest.fail('uploaded again'))
     with caplog.at_level('INFO', logger='kumo_core.object_store_sink'):
         table.export(config)
         table.export(config)
     assert 'reused it' in caplog.text
-    assert config.table_name == 'retry/'
+    assert config.table_name == f'{name}/'
     assert listing() == before
     assert before[1] == first.num_rows == sum(_seeds(table)[1].values())
+
+
+def _refuse_conversion(monkeypatch):
+    from kumo_core.training import export
+
+    monkeypatch.setattr(export, 'export_train_table',
+                        Mock(side_effect=AssertionError('converted')))
+
+
+@pytest.mark.parametrize('mode', [None, WriteMode.OVERWRITE])
+def test_files_kumo_did_not_write_are_never_deleted(graph, monkeypatch, mode):
+    _, _, connector, out = graph
+    folder = out / f'foreign_{mode and mode.name}'
+    folder.mkdir()
+    (folder / 'old.txt').write_text('other')
+    _, table = _generate(graph)
+    _refuse_conversion(monkeypatch)
+    with pytest.raises(ArtifactDestinationConflict, match="didn't write"):
+        table.export(TrainingTableOutputConfig(connector, folder.name, mode))
+    assert [p.name for p in folder.iterdir()] == ['old.txt']
+
+
+def test_overwrite_replaces_an_earlier_export(graph, monkeypatch):
+    _, _, connector, out = graph
+    folder = out / 'replaced'
+    _export(graph, LABEL, folder.name)
+    marker = (folder / EXPORT_MARKER_NAME).read_text()
+    (folder / 'stale').mkdir()
+    (folder / 'stale' / 'part.parquet').write_bytes(b'stale')
+    _, table = _generate(graph)
+    with monkeypatch.context() as patch:
+        _refuse_conversion(patch)
+        with pytest.raises(ArtifactDestinationConflict,
+                           match='write_mode=WriteMode.OVERWRITE'):
+            table.export(TrainingTableOutputConfig(connector, folder.name))
+    assert (folder / 'stale' / 'part.parquet').exists()
+
+    table.export(
+        TrainingTableOutputConfig(connector, folder.name, WriteMode.OVERWRITE))
+    assert not (folder / 'stale').exists()
+    assert (folder / EXPORT_MARKER_NAME).read_text() != marker
+    assert sum(pq.ParquetFile(p).metadata.num_rows
+               for p in folder.glob('*.parquet')) == sum(
+                   _seeds(table)[1].values())
+
+
+def test_an_interrupted_export_is_retried(graph, monkeypatch):
+    from kumo_core.object_store_sink import _ArrowExportFiles
+
+    _, _, connector, out = graph
+    _, table = _generate(graph)
+    config = TrainingTableOutputConfig(connector, 'interrupted')
+    with monkeypatch.context() as patch:
+        patch.setattr(_ArrowExportFiles, 'copy_files_threaded',
+                      Mock(side_effect=RuntimeError('interrupted')))
+        with pytest.raises(RuntimeError, match='interrupted'):
+            table.export(config)
+    assert (out / 'interrupted' / EXPORT_MARKER_NAME).exists()
+    assert not (out / 'interrupted' / '_SUCCESS').exists()
+    table.export(config)
+    assert (out / 'interrupted' / '_SUCCESS').exists()
 
 
 @pytest.mark.parametrize('prediction', [False, True])
@@ -447,13 +515,17 @@ def test_unreadable_manifest_still_exports(graph):
 def test_no_sidecar_for_warehouse_or_csv_exports(graph):
     _, _, connector, out = graph
     _, table = _generate(graph)
-    write_files = Mock()
+    write_files, preflight = Mock(), Mock()
     warehouse = SimpleNamespace(
         source_type='SNOWFLAKE',
-        sink_backend=SimpleNamespace(write_files=write_files))
+        sink_backend=SimpleNamespace(write_files=write_files,
+                                     preflight_write_files=preflight,
+                                     supports_replace=True))
     table.export(TrainingTableOutputConfig(warehouse, 'DB.SCHEMA.TT'))
-    assert [call.kwargs for call in write_files.call_args_list] == [{
-        'export_id': f'{table.tt_id}:tt-export-v1'}]
+    (call,) = write_files.call_args_list
+    assert call.args[3] is WriteMode.OVERWRITE
+    assert call.kwargs == {'export_id': f'{table.tt_id}:tt-export-v1'}
+    preflight.assert_not_called()
     table.export(TrainingTableOutputConfig(connector, 'rows.csv/'))
     assert not (out / 'rows.csv' / '_provenance.json').exists()
 

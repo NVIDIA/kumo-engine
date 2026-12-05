@@ -86,8 +86,6 @@ def test_mlops_keeps_every_run_on_the_artifact_root(fitted, tmp_path):
 
 def test_overwrite_replaces_the_destination(fitted, tmp_path):
     trainer, table, snapshot = fitted
-    (tmp_path / 'results').mkdir()
-    (tmp_path / 'results' / 'old.txt').write_text('other')
     output = PredictionOutputConfig(
         kumo.FileConnector(root_dir=str(tmp_path)),
         output_paths={'predictions': 'results/'},
@@ -95,7 +93,6 @@ def test_overwrite_replaces_the_destination(fitted, tmp_path):
 
     for _ in range(2):
         run = _predict(trainer, table, snapshot, output)
-        assert not (tmp_path / 'results' / 'old.txt').exists()
         assert run.manifest.outputs[0].destination.location == \
             f'{tmp_path}/results'
         assert json.loads((tmp_path / 'results' / '_provenance.json'
@@ -103,8 +100,9 @@ def test_overwrite_replaces_the_destination(fitted, tmp_path):
         assert pd.read_parquet(tmp_path / 'results').shape[0] == run.num_rows
 
 
+@pytest.mark.parametrize('mode', [None, WriteMode.OVERWRITE])
 def test_occupied_output_directory_fails_before_scoring(fitted, tmp_path,
-                                                        monkeypatch):
+                                                        monkeypatch, mode):
     trainer, table, snapshot = fitted
     taken = tmp_path / 'results'
     taken.mkdir()
@@ -116,8 +114,9 @@ def test_occupied_output_directory_fails_before_scoring(fitted, tmp_path,
     monkeypatch.setattr('kumo_core.prediction.score_prediction', score)
     output = PredictionOutputConfig(
         kumo.FileConnector(root_dir=str(tmp_path)),
-        artifact_type=PredictionArtifactType.PREDICTIONS, table_name='results/')
+        artifact_type=PredictionArtifactType.PREDICTIONS, table_name='results/',
+        write_mode=mode)
     with pytest.raises(ArtifactDestinationConflict,
-                       match=f"'file://{taken}/'.*write_mode=WriteMode"):
+                       match=f"'file://{taken}/' holds files Kumo didn't write"):
         _predict(trainer, table, snapshot, output)
     assert [p.name for p in taken.iterdir()] == ['old.txt']

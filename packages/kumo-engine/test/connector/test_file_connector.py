@@ -506,14 +506,17 @@ def test_output_permissions_are_rechecked_at_publication(local):
     assert not (root / 'results').exists()
 
 
-@pytest.mark.parametrize('foreign', ['old.txt', '_KUMO_EXPORT'])
-def test_output_preflight_rejects_occupied_directory(local, foreign):
+@pytest.mark.parametrize('foreign, refusal', [
+    ('old.txt', "didn't write"),
+    ('_KUMO_EXPORT', 'another export'),
+])
+def test_output_preflight_rejects_occupied_directory(local, foreign, refusal):
     connector, root = local
     sink = connector.sink_backend
     (root / 'results').mkdir()
     (root / 'results' / foreign).write_text('other')
     before = set(root.rglob('*'))
-    with pytest.raises(ArtifactDestinationConflict, match='another export'):
+    with pytest.raises(ArtifactDestinationConflict, match=refusal):
         sink.preflight_write_files(connector, 'results/')
     # Publication refuses the same destination, so the check cannot drift.
     with pytest.raises(ArtifactDestinationConflict):
