@@ -31,7 +31,6 @@ from kumo_core.diskgraph.lightning_data import (
     RemoteDataLoader,
 )
 from kumo_core.diskgraph.ray_sampling import (
-    ArtifactIdentity,
     RayBackendConfig,
     RayRuntimeIndex,
     ReplicaConfig,
@@ -109,11 +108,8 @@ def remote_module(
     )
     snapshot = Path(str(seed_table_fixture["parent_root"])) / "index_metadata.json"
     encoder = module.remote_batch_encoder()
-    artifacts = ArtifactIdentity(
-        sha256(snapshot.read_bytes()).hexdigest(),
-        sha256(manifest_path.read_bytes()).hexdigest(),
-        sha256(ray.cloudpickle.dumps(encoder)).hexdigest(),
-    )
+    snapshot_digest = sha256(snapshot.read_bytes()).hexdigest()
+    task_digest = sha256(manifest_path.read_bytes()).hexdigest()
     ray.init(
         num_cpus=2,
         namespace="remote-datamodule",
@@ -127,14 +123,20 @@ def remote_module(
             ray.get_runtime_context().get_node_id(), soft=False
         )
         config = ReplicaConfig(
-            str(manifest_path), str(snapshot), artifacts, 42, 1, encoder
+            str(manifest_path),
+            str(snapshot),
+            snapshot_digest,
+            task_digest,
+            42,
+            1,
+            encoder,
         )
         actors = start_sampling_replicas([config, config], [placement, placement])
         module.sampling_backend = RayBackendConfig(
             actors,
-            artifacts,
+            task_digest,
             42,
-            1,
+            None,
         )
         yield module
     finally:

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import cast
 
 from filelock import FileLock
-from kumo_core.diskgraph.batch_contract import ArtifactIdentity, BatchRequest
+from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
 from kumo_core.diskgraph.ray_sampling import (
@@ -24,13 +25,10 @@ from kumo_core.diskgraph.ray_sampling import (
     SamplerActor,
     _SamplerReplica,
 )
+from kumo_core.ray_runtime import available_node_cpus, get_ray
 
 from kumo.engine._artifact_repository import ArtifactHandle
-from kumo.engine._compute_cluster import (
-    ComputeCluster,
-    ComputeClusterHandle,
-    _ray,
-)
+from kumo.engine._compute_cluster import ComputeCluster, ComputeClusterHandle
 from kumo.engine._scratch import get_scratch_dir
 from kumo.engine.pquery.training_table import TrainingTable
 
@@ -41,7 +39,6 @@ class _SamplingSpec:
 
     runtime_manifest: str
     encoder: RuntimeBatchEncoder
-    artifacts: ArtifactIdentity
     engine_seed: int
     num_threads: int
 
@@ -80,7 +77,8 @@ def _local_manifest(manifest: str, extension: Path) -> Path:
                 (original_graph, graph),
             ):
                 if value == original or value.startswith(f"{original}/"):
-                    suffix = value[len(original):]
+                    start = len(original)
+                    suffix = value[start:]
                     return f"{local}{suffix}"
         return value
 
@@ -111,16 +109,12 @@ class _ClusterSampler:
             (restored._ingested_path / "diskgraph_manifest.json").read_text()
         )
         snapshot = Path(native["graph_index_path"]) / "index_metadata.json"
-        artifacts = ArtifactIdentity(
-            sha256(snapshot.read_bytes()).hexdigest(),
-            sha256(path.read_bytes()).hexdigest(),
-            spec.artifacts.mapping_digest,
-        )
         self.sampler = _SamplerReplica(
             ReplicaConfig(
                 str(path),
                 str(snapshot),
-                artifacts,
+                sha256(snapshot.read_bytes()).hexdigest(),
+                sha256(path.read_bytes()).hexdigest(),
                 spec.engine_seed,
                 spec.num_threads,
                 spec.encoder,
@@ -140,13 +134,43 @@ class _ClusterSampler:
         self.sampler.drain()
 
 
+def _stop_samplers(actors: list[SamplerActor], cpus: dict[str, int]) -> None:
+    """Kill owned actors and wait for their CPU budget before another refit.
+
+    Args:
+        actors: Samplers created by this sampling context, including partial startup.
+        cpus: Free CPU counts captured before starting the pool.
+
+    Raises:
+        TimeoutError: The captured CPU budget is unavailable after five minutes.
+        RuntimeError: Ray cannot terminate an actor or query resources.
+    """
+    if not actors:
+        return
+    ray = get_ray()
+    with ExitStack() as cleanup:
+        for actor in actors:
+            cleanup.callback(ray.kill, actor, no_restart=True)
+    deadline = time.monotonic() + 300
+    while True:
+        available = available_node_cpus()
+        if all(
+            node not in available or available[node] >= count
+            for node, count in cpus.items()
+        ):
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Sampler CPU reservations were not released.")
+        time.sleep(0.05)
+
+
 @contextmanager
 def sampling_context(
     cluster: ComputeCluster,
     table: ArtifactHandle | None,
     datamodule: DiskgraphLightningDataModule,
 ) -> Iterator[None]:
-    """Own one remote sampler per eligible worker for a fit or refit.
+    """Own one sampler per available remote CPU for a fit or refit.
 
     Args:
         cluster: Configured preparation runtime with caller-owned Ray lifetime.
@@ -167,51 +191,50 @@ def sampling_context(
     if datamodule.sampling_backend is not None:
         raise ValueError("The training module already owns a sampling backend.")
     cluster._recover()
-    ray = _ray()
+    ray = get_ray()
     driver = ray.get_runtime_context().get_node_id()
-    producer = ray.get(cluster.producer.node_id.remote())
-    threads = cluster.config.sampling_threads
+    available = available_node_cpus()
     nodes = [
-        node["NodeID"]
+        (node["NodeID"], available.get(node["NodeID"], 0))
         for node in ray.nodes()
         if node["Alive"]
         and node["NodeID"] != driver
-        and node["Resources"].get("CPU", 0) >= threads + (node["NodeID"] == producer)
+        and available.get(node["NodeID"], 0) > 0
     ]
     if not nodes:
-        raise ValueError("No remote worker has enough CPUs for sampling_threads.")
+        raise ValueError("No remote worker has an available CPU for sampling.")
     manifest = Path(datamodule.task_manifest.runtime_manifest_path).read_text()
     encoder = datamodule.remote_batch_encoder()
-    graph = json.loads(manifest)["graph"]["index_path"]
-    artifacts = ArtifactIdentity(
-        sha256((Path(graph) / "index_metadata.json").read_bytes()).hexdigest(),
-        sha256(manifest.encode()).hexdigest(),
-        sha256(ray.cloudpickle.dumps(encoder)).hexdigest(),
-    )
-    spec = _SamplingSpec(manifest, encoder, artifacts, datamodule.base_seed, threads)
+    task_digest = sha256(manifest.encode()).hexdigest()
     actors: list[SamplerActor] = []
     with ExitStack() as cleanup:
+        cleanup.callback(_stop_samplers, actors, dict(nodes))
         actor_class = ray.remote(_ClusterSampler)
-        for node in nodes:
-            actor = cast(
-                SamplerActor,
-                actor_class.options(
-                    num_cpus=threads,
-                    max_concurrency=1,
-                    max_restarts=0,
-                    max_task_retries=0,
-                    scheduling_strategy=NodeAffinitySchedulingStrategy(
-                        node, soft=False
-                    ),
-                ).remote(cluster.handle, table, spec),
-            )
-            cleanup.callback(ray.kill, actor, no_restart=True)
-            actors.append(actor)
+        for node, cpus in nodes:
+            threads = cluster.config.sampling_threads or cpus
+            spec = _SamplingSpec(manifest, encoder, datamodule.base_seed, threads)
+            for _ in range(cpus):
+                actor = cast(
+                    SamplerActor,
+                    actor_class.options(
+                        num_cpus=1,
+                        max_concurrency=1,
+                        max_restarts=0,
+                        max_task_retries=0,
+                        scheduling_strategy=NodeAffinitySchedulingStrategy(
+                            node, soft=False
+                        ),
+                    ).remote(cluster.handle, table, spec),
+                )
+                actors.append(actor)
         ray.get([actor.ready.remote() for actor in actors], timeout=300)
         datamodule.shutdown_dataloader_workers()
         datamodule.num_workers = 0
         datamodule.sampling_backend = RayBackendConfig(
-            tuple(actors), artifacts, datamodule.base_seed, threads
+            tuple(actors),
+            task_digest,
+            datamodule.base_seed,
+            cluster.config.sampling_threads,
         )
         try:
             yield

@@ -39,18 +39,14 @@ def remote_index(
 ) -> Iterator[RayRuntimeIndex]:
     """Open two native samplers on a local Ray cluster; close only owned actors."""
     backend = pytest.importorskip("kumo_core.diskgraph.ray_sampling")
-    from kumo_core.diskgraph.batch_contract import ArtifactIdentity
 
     ray = pytest.importorskip("ray")
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     manifest = seed_table_fixture["manifest_path"]
     snapshot = str(Path(seed_table_fixture["parent_root"]) / "index_metadata.json")
-    artifacts = ArtifactIdentity(
-        sha256(Path(snapshot).read_bytes()).hexdigest(),
-        sha256(Path(manifest).read_bytes()).hexdigest(),
-        "native-test-mapping",
-    )
+    snapshot_digest = sha256(Path(snapshot).read_bytes()).hexdigest()
+    task_digest = sha256(Path(manifest).read_bytes()).hexdigest()
     ray.init(
         num_cpus=2,
         namespace="native-sampling-tests",
@@ -66,7 +62,13 @@ def remote_index(
 
         ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
         replica = backend.ReplicaConfig(
-            manifest, snapshot, artifacts, 42, 1, batch_encoder=_encode_native_runtime
+            manifest,
+            snapshot,
+            snapshot_digest,
+            task_digest,
+            42,
+            1,
+            batch_encoder=_encode_native_runtime,
         )
         actors = backend.start_sampling_replicas(
             [replica, replica], [placement, placement]
@@ -74,9 +76,9 @@ def remote_index(
         try:
             config = backend.RayBackendConfig(
                 actors,
-                artifacts,
+                task_digest,
                 42,
-                1,
+                None,
             )
             yield backend.RayRuntimeIndex(manifest, config)
         finally:

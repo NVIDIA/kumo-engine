@@ -16,7 +16,6 @@ from diskgraph.sampling_options import SamplingOptions
 from diskgraph.sampling_plan import SamplingPlan
 from kumo_core.diskgraph import ray_sampling, remote_loader
 from kumo_core.diskgraph.batch_contract import (
-    ArtifactIdentity,
     BatchRequest,
     HeteroBatchPayload,
 )
@@ -99,10 +98,10 @@ class _Transport:
             cancel=lambda ref, **_options: self.cancelled.append(ref),
             exceptions=ray.exceptions,
         )
-        monkeypatch.setattr(ray_sampling, "_ray", lambda: transport)
+        monkeypatch.setattr(ray_sampling, "get_ray", lambda **kwargs: transport)
         self.config = RayBackendConfig(
             cast(tuple[SamplerActor, ...], self.actors),
-            ArtifactIdentity("snapshot", "task", "mapping"),
+            "task",
             42,
             1,
             request_timeout=1,
@@ -346,6 +345,7 @@ def test_task_dataset_owns_direct_remote_iteration(
         assert previous is not None
         source.__dict__["_runtime_index_handle"] = object()
         state = source.__getstate__()
+        assert isinstance(state, dict)
         assert state["_remote_iterator"] is None
         assert "_runtime_index_handle" not in state
         # Replacing the dataset iterator drains its previous receiver directly.

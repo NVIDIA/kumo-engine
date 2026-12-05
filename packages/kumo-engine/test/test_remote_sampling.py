@@ -115,7 +115,6 @@ def test_cluster_sampler_restores_before_opening_native_index(
     spec = _sampling._SamplingSpec(
         manifest,
         Mock(),
-        _sampling.ArtifactIdentity("snapshot", "task", "mapping"),
         42,
         1,
     )
@@ -124,7 +123,7 @@ def test_cluster_sampler_restores_before_opening_native_index(
     handle.load.assert_called_once_with(table)
     config = constructor.call_args.args[0]
     config.verify()
-    assert config.artifacts.mapping_digest == "mapping"
+    assert config.batch_encoder is spec.encoder
     actor.ready()
     request = Mock()
     assert actor.sample(request) is constructor.return_value.sample.return_value
@@ -136,11 +135,15 @@ def test_cluster_sampler_restores_before_opening_native_index(
         _sampling._ClusterSampler(handle, table, spec)
 
 
-@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+@pytest.mark.parametrize("threads", [None, 2])
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain", "capacity"])
 def test_sampling_context_placement_and_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+    threads: int | None,
 ) -> None:
-    """Exclude the driver and reserved producer CPU; clean up every exit path."""
+    """Use free CPUs on heterogeneous workers and clean up every exit path."""
     graph = tmp_path / "graph"
     graph.mkdir()
     (graph / "index_metadata.json").write_text("{}")
@@ -149,7 +152,9 @@ def test_sampling_context_placement_and_cleanup(
     module = Mock(sampling_backend=None, base_seed=42, num_workers=4)
     module.task_manifest.runtime_manifest_path = str(manifest)
     cluster = Mock(spec=ComputeCluster)
-    cluster.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
+    cluster.config = kumo.ComputeClusterConfig(
+        kumo.MLOps(str(tmp_path)), sampling_threads=threads
+    )
     cluster.handle = Mock()
     cluster.producer = Mock()
     cluster.producer.node_id.remote.return_value = "b" * 56
@@ -157,9 +162,8 @@ def test_sampling_context_placement_and_cleanup(
     ray.get_runtime_context.return_value.get_node_id.return_value = "a" * 56
     ray.nodes.return_value = [
         {"NodeID": node, "Alive": True, "Resources": {"CPU": cpus}}
-        for node, cpus in (("a" * 56, 8), ("b" * 56, 1), ("c" * 56, 2))
+        for node, cpus in (("a" * 56, 8), ("b" * 56, 8), ("c" * 56, 4), ("d" * 56, 8))
     ]
-    ray.cloudpickle.dumps.return_value = b"fitted state"
     actor = ray.remote.return_value.options.return_value.remote.return_value
 
     def get(value: object, **kwargs: object) -> object:
@@ -168,7 +172,17 @@ def test_sampling_context_placement_and_cleanup(
         return value
 
     ray.get.side_effect = get
-    monkeypatch.setattr(_sampling, "_ray", lambda: ray)
+    monkeypatch.setattr(_sampling, "get_ray", lambda **kwargs: ray)
+    monkeypatch.setattr(
+        _sampling,
+        "available_node_cpus",
+        lambda: {
+            "a" * 56: 8,
+            "b" * 56: 0 if failure == "capacity" else 2,
+            "c" * 56: 0 if failure == "capacity" else 3,
+            "d" * 56: 0,
+        },
+    )
     strategies = ModuleType("ray.util.scheduling_strategies")
     strategies.__dict__["NodeAffinitySchedulingStrategy"] = Mock(
         side_effect=lambda node, soft: SimpleNamespace(node_id=node, soft=soft)
@@ -178,7 +192,8 @@ def test_sampling_context_placement_and_cleanup(
 
     def run() -> None:
         with _sampling.sampling_context(cluster, table, module):
-            assert module.sampling_backend.replicas == (actor,)
+            assert module.sampling_backend.replicas == (actor,) * 5
+            assert module.sampling_backend.num_threads == threads
             assert module.num_workers == 0
             if failure == "drain":
                 module.shutdown_dataloader_workers.side_effect = RuntimeError(
@@ -189,11 +204,27 @@ def test_sampling_context_placement_and_cleanup(
 
     if failure is None:
         run()
+    elif failure == "capacity":
+        with pytest.raises(ValueError, match="available CPU"):
+            run()
+        ray.remote.assert_not_called()
+        ray.kill.assert_not_called()
+        assert module.sampling_backend is None
+        return
     else:
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
             run()
     assert module.sampling_backend is None
-    ray.kill.assert_called_once_with(actor, no_restart=True)
+    assert ray.kill.call_count == 5
+    ray.kill.assert_called_with(actor, no_restart=True)
+    submitted = ray.remote.return_value.options.return_value.remote.call_args_list
+    assert [call.args[2].num_threads for call in submitted] == (
+        [2, 2, 3, 3, 3] if threads is None else [threads] * 5
+    )
+    placements = ray.remote.return_value.options.call_args_list
+    assert [call.kwargs["scheduling_strategy"].node_id for call in placements] == (
+        ["b" * 56] * 2 + ["c" * 56] * 3
+    )
     placement = ray.remote.return_value.options.call_args.kwargs
     assert placement["scheduling_strategy"].node_id == "c" * 56
     assert placement["num_cpus"] == 1
@@ -207,6 +238,42 @@ def test_sampling_threads_validation(tmp_path: Path, threads: object) -> None:
         kumo.ComputeClusterConfig(
             kumo.MLOps(str(tmp_path)), sampling_threads=cast(int, threads)
         )
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_sampler_cleanup_waits_for_cpu_release(
+    monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
+    """Fence the next fit on resource release and bound a failed shutdown wait."""
+    ray = Mock()
+    actor = Mock()
+    query = Mock(side_effect=[{"worker": 0}, {"worker": 1}])
+    sleep = Mock()
+    monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
+    monkeypatch.setattr(_sampling, "available_node_cpus", query)
+    monkeypatch.setattr(_sampling.time, "sleep", sleep)
+    monkeypatch.setattr(
+        _sampling.time, "monotonic", Mock(side_effect=[0, 0 if released else 301])
+    )
+    if released:
+        _sampling._stop_samplers([actor], {"worker": 1})
+        sleep.assert_called_once_with(0.05)
+        assert query.call_count == 2
+    else:
+        with pytest.raises(TimeoutError, match="not released"):
+            _sampling._stop_samplers([actor], {"worker": 1})
+        sleep.assert_not_called()
+    ray.kill.assert_called_once_with(actor, no_restart=True)
+
+
+def test_sampler_cleanup_allows_removed_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A departed worker cannot retain schedulable CPU reservations."""
+    ray = Mock()
+    actor = Mock()
+    monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
+    monkeypatch.setattr(_sampling, "available_node_cpus", dict)
+    _sampling._stop_samplers([actor], {"departed": 2})
+    ray.kill.assert_called_once_with(actor, no_restart=True)
 
 
 @pytest.mark.skipif(
@@ -263,6 +330,7 @@ def test_public_fit_uses_remote_sampling(
         assert len(set(remote_epochs)) == 3
         assert trainer.result is not None and trainer.result.metrics
         for actors in remote_epochs:
+            assert len(actors) == 2
             for actor in actors:
                 with pytest.raises(ray.exceptions.RayActorError):
                     ray.get(actor.ready.remote(), timeout=30)
