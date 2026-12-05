@@ -14,10 +14,6 @@ from pathlib import Path
 from typing import cast
 
 from filelock import FileLock
-from kumo.engine._artifact_repository import ArtifactHandle
-from kumo.engine._compute_cluster import ComputeCluster, ComputeClusterHandle, _ray
-from kumo.engine._scratch import get_scratch_dir
-from kumo.engine.pquery.training_table import TrainingTable
 from kumo_core.diskgraph.batch_contract import ArtifactIdentity, BatchRequest
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
@@ -28,6 +24,15 @@ from kumo_core.diskgraph.ray_sampling import (
     SamplerActor,
     _SamplerReplica,
 )
+
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import (
+    ComputeCluster,
+    ComputeClusterHandle,
+    _ray,
+)
+from kumo.engine._scratch import get_scratch_dir
+from kumo.engine.pquery.training_table import TrainingTable
 
 
 @dataclass(frozen=True)
@@ -75,7 +80,8 @@ def _local_manifest(manifest: str, extension: Path) -> Path:
                 (original_graph, graph),
             ):
                 if value == original or value.startswith(f"{original}/"):
-                    return f"{local}{value[len(original) :]}"
+                    suffix = value[len(original):]
+                    return f"{local}{suffix}"
         return value
 
     contents = json.dumps(rebind(runtime), sort_keys=True)
