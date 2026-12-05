@@ -56,7 +56,10 @@ uv run --no-sync tfm smoke --recipe gnn_sequence
 
 The lockfile pins matching Kumo Engine packages, including the unpublished
 `kumo-pytorch` package and DiskGraph runtime, at
-`411ed60fe9f9db6eeb0736353b811c1fe057badb`. Install rustup, a C/C++ compiler
+`05cede4decb4c08f387c8424bf30cdd4a2f94cce`, the merged integration snapshot on
+Engine `main`. Native checkpoints record this source revision; use a new run
+when moving from the previous pin, rather than reusing encoders from that snapshot.
+Install rustup, a C/C++ compiler
 and Linux build tools first. A cold native build can take tens of minutes.
 Do not install the older published `kumo-engine==1.0.1` bundle over these
 packages: it also owns the `diskgraph` namespace.

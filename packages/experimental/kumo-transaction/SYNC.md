@@ -7,8 +7,10 @@ The imported distribution remains `2.0.0a4`; the loader changes are unreleased.
 The source revision and hashes are recorded in `UPSTREAM.json`.
 
 This sync ports native sequence loading and graph/hybrid recipes into
-Engine. It preserves the standalone package's pinned Kumo PyTorch dependency
-revision rather than changing the experimental runtime during migration.
+Engine. Native loader dependencies now use the merged Engine `main` snapshot
+`05cede4decb4c08f387c8424bf30cdd4a2f94cce`; keep all six source pins, the
+Transaction lockfile and `tfm.extras.kumo_pytorch.SOURCE_REVISION` aligned
+when updating that snapshot.
 
 ## Local adaptations
 
