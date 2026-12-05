@@ -20,7 +20,6 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
-from types import ModuleType
 from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, cast
 
 import pyarrow as pa
@@ -30,27 +29,27 @@ from diskgraph.sampling_options import InheritEngineSeed, SamplingOptions
 from torch_geometric.data import HeteroData
 
 from kumo_core.diskgraph.batch_contract import (
-    ArtifactIdentity,
     BatchRequest,
     HeteroBatchPayload,
     SamplingContractError,
 )
 from kumo_core.diskgraph.hetero_wire import pack_python_hetero, unpack_python_hetero
+from kumo_core.ray_runtime import get_ray
 
 if TYPE_CHECKING:
     from ray import ObjectRef
     from ray.util.scheduling_strategies import SchedulingStrategyT
 
 _MethodArgs = ParamSpec("_MethodArgs")
-_MethodResult = TypeVar("_MethodResult")
+_MethodResult_co = TypeVar("_MethodResult_co", covariant=True)
 
 
-class RemoteMethod(Protocol[_MethodArgs, _MethodResult]):
+class RemoteMethod(Protocol[_MethodArgs, _MethodResult_co]):
     """Typed invocation surface for a bound Ray actor method."""
 
     def remote(
         self, *args: _MethodArgs.args, **kwargs: _MethodArgs.kwargs
-    ) -> ObjectRef[_MethodResult]:
+    ) -> ObjectRef[_MethodResult_co]:
         """Submit a method call and return its typed Ray reference."""
         ...
 
@@ -89,27 +88,6 @@ class SamplingUnavailableError(RuntimeError):
     """No compatible healthy replica can satisfy the request within its budget."""
 
 
-def _ray() -> ModuleType:
-    """Import optional Ray without changing its version or runtime lifecycle."""
-    try:
-        import ray
-    except ModuleNotFoundError as error:
-        if error.name != "ray":
-            raise
-        raise ModuleNotFoundError(
-            "Remote sampling requires Ray; install kumo-core[ray].", name="ray"
-        ) from error
-    return ray
-
-
-def _initialized_ray() -> ModuleType:
-    """Require the caller to initialize Ray before using remote sampling."""
-    ray = _ray()
-    if not ray.is_initialized():
-        raise RuntimeError("Initialize Ray before using remote sampling")
-    return ray
-
-
 @dataclass(frozen=True)
 class ReplicaConfig:
     """Local placement and immutable artifacts for one persistent CPU sampler.
@@ -121,7 +99,8 @@ class ReplicaConfig:
 
     manifest_path: str
     snapshot_manifest_path: str
-    artifacts: ArtifactIdentity
+    snapshot_digest: str
+    task_digest: str
     engine_seed: int
     num_threads: int
     batch_encoder: Callable[[RuntimeBatch], HeteroData]
@@ -139,8 +118,8 @@ class ReplicaConfig:
         if not callable(self.batch_encoder):
             raise SamplingContractError("sampler requires a batch encoder")
         for path, expected in (
-            (self.snapshot_manifest_path, self.artifacts.snapshot_digest),
-            (self.manifest_path, self.artifacts.task_digest),
+            (self.snapshot_manifest_path, self.snapshot_digest),
+            (self.manifest_path, self.task_digest),
         ):
             if sha256(Path(path).read_bytes()).hexdigest() != expected:
                 raise SamplingContractError(
@@ -153,9 +132,9 @@ class RayBackendConfig:
     """Sampler handles and settings for a caller-initialized Ray runtime."""
 
     replicas: tuple[SamplerActor, ...]
-    artifacts: ArtifactIdentity
+    task_digest: str
     engine_seed: int
-    num_threads: int
+    num_threads: int | None
     request_timeout: float = 300.0
     max_retries: int = 1
 
@@ -163,7 +142,10 @@ class RayBackendConfig:
         if (
             self.max_retries < 0
             or self.engine_seed < 0
-            or self.num_threads < 1
+            or (
+                self.num_threads is not None
+                and (type(self.num_threads) is not int or self.num_threads < 1)
+            )
             or not math.isfinite(self.request_timeout)
             or self.request_timeout <= 0
         ):
@@ -181,7 +163,7 @@ class _SamplerPool:
     """
 
     def __init__(self, config: RayBackendConfig) -> None:
-        self.ray = _initialized_ray()
+        self.ray = get_ray(require_initialized=True)
         self.config = config
         self.replicas = config.replicas
         self.available = deque(range(len(self.replicas)))
@@ -336,9 +318,9 @@ class _SamplerReplica:
 
     def sample(self, request: BatchRequest) -> HeteroBatchPayload:
         """Sample and encode a graph before returning metadata and NumPy buffers."""
-        if (
-            request.engine_seed != self.config.engine_seed
-            or request.num_threads != self.config.num_threads
+        if request.engine_seed != self.config.engine_seed or (
+            request.num_threads is not None
+            and request.num_threads != self.config.num_threads
         ):
             raise SamplingContractError("request does not match replica RNG settings")
         request.validate()
@@ -387,9 +369,10 @@ def start_sampling_replicas(
         raise SamplingContractError("one explicit placement is required per replica")
     baseline = configs[0]
     if any(
-        (c.artifacts, c.engine_seed, c.num_threads)
+        (c.snapshot_digest, c.task_digest, c.engine_seed, c.num_threads)
         != (
-            baseline.artifacts,
+            baseline.snapshot_digest,
+            baseline.task_digest,
             baseline.engine_seed,
             baseline.num_threads,
         )
@@ -398,7 +381,7 @@ def start_sampling_replicas(
         raise SamplingContractError(
             "replicas must have identical artifacts and RNG pools"
         )
-    ray = _initialized_ray()
+    ray = get_ray(require_initialized=True)
     actors: list[SamplerActor] = []
     with ExitStack() as cleanup:
         actor_class = ray.remote(_SamplerReplica)
@@ -431,7 +414,7 @@ def stop_sampling_replicas(replicas: tuple[SamplerActor, ...]) -> None:
     """
     if not replicas:
         return
-    ray = _initialized_ray()
+    ray = get_ray(require_initialized=True)
     for actor in replicas:
         ray.kill(actor, no_restart=True)
 
@@ -483,7 +466,7 @@ class RayRuntimeIndex:
             )
         if not self._manifest_verified:
             digest = sha256(Path(self.manifest_path).read_bytes()).hexdigest()
-            if digest != self.config.artifacts.task_digest:
+            if digest != self.config.task_digest:
                 raise SamplingContractError("trainer task manifest digest differs")
             self._manifest_verified = True
         configuration = (
@@ -532,7 +515,7 @@ class RayRuntimeIndex:
         return unpack_python_hetero(*payload)
 
     def _receive(self, request: BatchRequest) -> HeteroBatchPayload:
-        ray = _ray()
+        ray = get_ray()
         for attempt in range(self.config.max_retries + 1):
             ref = self.samplers.submit(request)
             try:

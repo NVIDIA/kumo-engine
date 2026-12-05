@@ -148,14 +148,18 @@ Generation itself performs no ingestion. Without ComputeCluster, fit retains
 its normal local ingestion path. Model training and tracking remain on the caller.
 
 With ComputeCluster configured, each fit and refit starts one sampler actor per
-eligible remote CPU node. Actors load the published native extension, bind the
+available Ray CPU on each eligible remote node. Actors load the published native extension, bind the
 task manifest to node-local paths, and sample and encode batches using that
 trial's fitted feature and target encoders. The trainer receives encoded batches
 as workers finish. Actors are stopped on success and failure; Ray remains active.
-Set `ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to reserve two CPUs and
-native threads per sampler (default: one). The producer retains one CPU, so its
-node needs that additional CPU to also host a sampler. Startup fails if there is
-no eligible remote worker. Validation, test, prediction, and explanations remain
+By default, a node with C whole available Ray CPUs runs C actors with C native
+threads each. Each actor reserves one Ray CPU; this intentionally allows C-squared
+native threads on that node. Available CPUs already exclude the producer's
+retained CPU and other reservations. Set
+`ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to use two native threads per
+actor while retaining the same actor count. Thread count can affect native
+neighbor samples; use an explicit count when reproducing results across hardware
+or CPU-availability changes. Startup fails if no remote worker has an available CPU. Validation, test, prediction, and explanations remain
 local; graph artifacts remain available on the driver. Loaders in cluster-backed
 training runs use no subprocesses, including reloaded best-trial evaluation.
 

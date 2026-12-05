@@ -4,7 +4,8 @@ The optional `kumo-core[ray]` extra installs Ray without an exact version pin.
 Ray 2.59.0 is the tested version; the backend does not enforce a version string.
 The launcher owns compatible Ray installations across the cluster and must call
 `ray.init(...)` in each trainer process before creating or consuming sampler
-actors. Core sampling never initializes, reconnects, or shuts down Ray.
+actors. Core sampling never initializes, reconnects, or shuts down Ray. Preparation and
+sampling share the lazy import/initialization checks in `kumo_core.ray_runtime`.
 All participants need the DiskGraph-owned `SamplingPlan`, `SamplingOptions`, and `RuntimeBatch` APIs from
 #454 (stacked on #449 and #445), plus the native stateless sampling operation.
 
@@ -18,9 +19,9 @@ iteration continues to return typed runtime batches for local collation.
 `ReplicaConfig.batch_encoder` is a required serializable callable taking a
 DiskGraph `RuntimeBatch` and returning CPU `HeteroData`. The actor invokes it after
 sampling, then calls `pack_python_hetero`. Existing fitted Kumo mappers can be
-reused through `runtime_batch_to_hetero` with `attach_pkeys=False`; fitted state
-must agree with `ArtifactIdentity.mapping_digest` across replicas. Encoder state
-is sent at actor creation rather than in each request.
+reused through `runtime_batch_to_hetero` with `attach_pkeys=False`. The launcher
+supplies the same fitted encoder to every actor at creation, rather than in each
+request. No separate encoder digest is computed.
 
 The launcher owns artifact distribution, file-checksum verification, consistent
 local paths, and snapshot leases. `ReplicaConfig.verify()` checks snapshot/task
@@ -35,11 +36,11 @@ Actor restart and automatic method retries are disabled.
 
 ## Requests and consumption
 
-`batch_contract.py` defines artifact identities, explicit seed requests,
+`batch_contract.py` defines explicit seed requests,
 and the `HeteroBatchPayload` tuple type alias. DiskGraph owns sampling configuration and raw runtime
 records; kumo-core defines no duplicate native batch schemas or JSON option
-adapters. Artifact identities stay in replica/backend configuration and are not
-repeated in batch requests. Local manifests are verified during initialization.
+adapters. Manifest digests stay directly in replica/backend configuration and
+are not repeated in batch requests. Local manifests are verified during initialization.
 `BatchRequest.validate()` checks validity and returns `None`.
 
 `seed_schedule.py` builds the native seed schedule using only task metadata and
@@ -49,7 +50,7 @@ semantics. Sharding, epoch, shuffle, selection, and weighted scheduling stay on
 the trainer and are reset in actor-side options. Options are shallow frozen:
 callers must not mutate their projection/selection containers during iteration.
 
-Create `RayBackendConfig` from the replica handles and artifact identities, then
+Create `RayBackendConfig` from the replica handles and trainer task digest, then
 construct `RayRuntimeIndex(manifest_path, config)`. The configuration stores actor
 handles directly; it carries no address, namespace, or manually pickled handles.
 The caller must initialize Ray before transferring actor handles to another
@@ -78,6 +79,21 @@ Attach the resulting `RayBackendConfig` as the DataModule's `sampling_backend`
 before constructing a training iterator, or supply it to the constructor. Engine
 seed and DataModule base seed must match. Actor CPU/thread settings belong to
 the backend and need not equal the trainer's local evaluation thread settings.
+`num_threads=None` on the backend/request delegates thread counts to each actor;
+an explicit value requires that count on every actor. Native neighbor sampling
+can depend on thread count, so use an explicit count for reproducibility across
+hardware or CPU-availability changes.
+
+The SDK reads Ray's currently available CPU resources once per fit/refit, after
+recovering the producer. For each non-driver live node with C whole free CPUs,
+it starts C actors, each reserving one Ray CPU and using C native threads by
+default. Existing reservations, including the producer's retained CPU, are
+already excluded. `sampling_threads` overrides native threads per actor without
+changing actor count or its one-CPU reservation. This intentionally permits
+C-squared native threads per worker. The resource snapshot can become stale if
+other workloads claim CPUs before actor creation; normal Ray admission and the
+startup timeout still apply. Cleanup waits for the pre-pool CPU budget to return
+before a subsequent refit; departed nodes are excluded from that wait.
 
 `DiskgraphTaskBatchIterable` is the common dataset for both paths: its iterator
 returns local `RuntimeBatch` values or already encoded remote `HeteroData` values.
@@ -122,12 +138,19 @@ Cluster provisioning and Ray initialization remain caller-owned.
 After the launcher places immutable artifacts and calls `ray.init(...)`, wiring is:
 
 ```python
+from hashlib import sha256
+from pathlib import Path
+
 encoder = datamodule.remote_batch_encoder()
+sampling_threads = 2
+snapshot_digest = sha256(Path(snapshot_path).read_bytes()).hexdigest()
+task_digest = sha256(Path(task_path).read_bytes()).hexdigest()
 configs = [
     ReplicaConfig(
         manifest_path=task_path,
         snapshot_manifest_path=snapshot_path,
-        artifacts=artifacts,
+        snapshot_digest=snapshot_digest,
+        task_digest=task_digest,
         engine_seed=datamodule.base_seed,
         num_threads=sampling_threads,
         batch_encoder=encoder,
@@ -138,7 +161,7 @@ actors = start_sampling_replicas(configs, placements)
 try:
     datamodule.sampling_backend = RayBackendConfig(
         replicas=actors,
-        artifacts=artifacts,
+        task_digest=task_digest,
         engine_seed=datamodule.base_seed,
         num_threads=sampling_threads,
     )
@@ -149,8 +172,7 @@ finally:
 ```
 
 Here `placements` selects the sampler nodes, each path identifies the matching
-node-local artifact, and `artifacts.mapping_digest` identifies the fitted encoder
-state. Launchers retain snapshot leases until loader drain and actor shutdown
+node-local artifact, and the same fitted encoder is passed to every replica. Launchers retain snapshot leases until loader drain and actor shutdown
 succeed. Snapshot copying, artifact distribution, and Ray lifetime are separate.
 
 ## Wire format and ownership
@@ -177,7 +199,7 @@ layouts, and overlapping storage are validated.
 Treat the received buffers as read-only and clone before in-place writes.
 Receiver-side zero-copy does not eliminate cross-host network transfer.
 
-Request wire version 3 and graph wire version 2 are independent. All participants
+Request wire version 4 and graph wire version 2 are independent. All participants
 must run the matching implementation. Old raw or whole-graph responses are
 rejected rather than routed to trainer-side feature encoding.
 

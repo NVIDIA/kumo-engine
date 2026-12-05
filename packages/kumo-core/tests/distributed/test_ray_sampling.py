@@ -25,7 +25,6 @@ from diskgraph.sampling_options import (
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan
 from kumo_core.diskgraph.batch_contract import (
     WIRE_VERSION,
-    ArtifactIdentity,
     BatchRequest,
     HeteroBatchPayload,
     SamplingContractError,
@@ -37,7 +36,6 @@ from kumo_core.diskgraph.ray_sampling import (
     ReplicaConfig,
     SamplerActor,
     SamplingUnavailableError,
-    _ray,
     _SamplerPool,
     _SamplerReplica,
     start_sampling_replicas,
@@ -47,8 +45,6 @@ from kumo_core.diskgraph.ray_sampling import (
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
     from torch_geometric.data import HeteroData
-
-_ARTIFACTS = ArtifactIdentity("snapshot", "task", "mapping")
 
 
 def _request() -> BatchRequest:
@@ -75,7 +71,8 @@ def _config() -> ReplicaConfig:
     return ReplicaConfig(
         "runtime.json",
         "snapshot.json",
-        _ARTIFACTS,
+        "snapshot",
+        "task",
         42,
         2,
         batch_encoder=_encode_batch,
@@ -170,17 +167,18 @@ def test_replica_verifies_artifacts_and_budgets() -> None:
     config = _config()
     content = b"immutable manifest"
     digest = sha256(content).hexdigest()
-    config = replace(config, artifacts=ArtifactIdentity(digest, digest, "mapping"))
+    config = replace(config, snapshot_digest=digest, task_digest=digest)
     with patch("pathlib.Path.read_bytes", return_value=content):
         config.verify()
         with pytest.raises(SamplingContractError, match="digest"):
-            replace(config, artifacts=_ARTIFACTS).verify()
+            replace(config, task_digest="other").verify()
     with pytest.raises(SamplingContractError, match="thread/context"):
         replace(config, num_threads=0).verify()
 
 
-def test_replica_reuses_context_without_advancing_it() -> None:
-    request = _request()
+@pytest.mark.parametrize("threads", [None, 2])
+def test_replica_reuses_context_without_advancing_it(threads: int | None) -> None:
+    request = replace(_request(), num_threads=threads)
     context = MagicMock()
     context.sample_request.return_value = _batch(request)
     index = MagicMock()
@@ -191,7 +189,7 @@ def test_replica_reuses_context_without_advancing_it() -> None:
     replica = _SamplerReplica.__new__(_SamplerReplica)
 
     replica.config, replica.index, replica.contexts = config, index, []
-    with patch("kumo_core.diskgraph.ray_sampling._ray", return_value=ray):
+    with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         one = replica.sample(request)
         two = replica.sample(request)
     assert isinstance(one, tuple) and isinstance(two, tuple)
@@ -215,7 +213,7 @@ def test_actor_startup_cleanup_and_explicit_placement() -> None:
     ray = MagicMock()
     ray.get.side_effect = RuntimeError("readiness failed")
     with (
-        patch("kumo_core.diskgraph.ray_sampling._ray", return_value=ray),
+        patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray),
         pytest.raises(RuntimeError, match="readiness"),
     ):
         start_sampling_replicas([_config()], ["node-affinity"])
@@ -226,37 +224,6 @@ def test_actor_startup_cleanup_and_explicit_placement() -> None:
     assert options["num_cpus"] == 2
 
 
-def test_ray_import_does_not_require_a_version_or_initialized_runtime() -> None:
-    """Dependency discovery leaves runtime compatibility and setup to the caller."""
-    module = ModuleType("ray")
-    initialize = MagicMock()
-    module.__dict__.update({"__version__": "another-version", "init": initialize})
-    with patch.dict("sys.modules", {"ray": module}):
-        assert _ray() is module
-    initialize.assert_not_called()
-
-
-def test_missing_ray_reports_the_optional_extra() -> None:
-    """Explain how to install the backend without making Ray a local dependency."""
-    with (
-        patch.dict("sys.modules", {"ray": None}),
-        pytest.raises(ModuleNotFoundError, match=r"kumo-core\[ray\]") as caught,
-    ):
-        _ray()
-    assert caught.value.name == "ray"
-
-
-def test_ray_import_preserves_missing_transitive_dependency() -> None:
-    """Do not disguise a broken Ray installation as a missing Ray package."""
-    error = ModuleNotFoundError("missing Ray dependency", name="other_dependency")
-    with (
-        patch("builtins.__import__", side_effect=error),
-        pytest.raises(ModuleNotFoundError) as caught,
-    ):
-        _ray()
-    assert caught.value is error
-
-
 @pytest.mark.parametrize("operation", ["client", "start", "stop"])
 def test_sampling_requires_caller_initialized_ray(operation: str) -> None:
     """Never let Ray actor/client operations implicitly create a local cluster."""
@@ -264,11 +231,11 @@ def test_sampling_requires_caller_initialized_ray(operation: str) -> None:
     ray.is_initialized.return_value = False
     actor = cast(SamplerActor, MagicMock())
     with (
-        patch("kumo_core.diskgraph.ray_sampling._ray", return_value=ray),
+        patch.dict("sys.modules", {"ray": ray}),
         pytest.raises(RuntimeError, match="Initialize Ray"),
     ):
         if operation == "client":
-            _SamplerPool(RayBackendConfig((actor,), _ARTIFACTS, 42, 2))
+            _SamplerPool(RayBackendConfig((actor,), "task", 42, 2))
         elif operation == "start":
             start_sampling_replicas([_config()], ["node-affinity"])
         else:
@@ -280,7 +247,7 @@ def test_sampling_requires_caller_initialized_ray(operation: str) -> None:
 
 def test_empty_replica_cleanup_does_not_load_ray() -> None:
     """Allow launcher cleanup when no sampler actors were created."""
-    with patch("kumo_core.diskgraph.ray_sampling._ray") as load:
+    with patch("kumo_core.diskgraph.ray_sampling.get_ray") as load:
         stop_sampling_replicas(())
     load.assert_not_called()
 
@@ -288,8 +255,8 @@ def test_empty_replica_cleanup_does_not_load_ray() -> None:
 def test_backend_config_retains_actor_handles_directly() -> None:
     """Keep handles without importing Ray or serializing them inside configuration."""
     actors = (cast(SamplerActor, MagicMock()),)
-    with patch("kumo_core.diskgraph.ray_sampling._ray") as load:
-        config = RayBackendConfig(actors, _ARTIFACTS, 42, 2)
+    with patch("kumo_core.diskgraph.ray_sampling.get_ray") as load:
+        config = RayBackendConfig(actors, "task", 42, 2)
     assert config.replicas is actors
     load.assert_not_called()
 
@@ -297,7 +264,7 @@ def test_backend_config_retains_actor_handles_directly() -> None:
 def test_backend_config_rejects_legacy_encoded_handles() -> None:
     """Reject an opaque descriptor that would require deferred reconnection."""
     with pytest.raises(SamplingContractError, match="nonempty tuple"):
-        RayBackendConfig(cast(tuple[SamplerActor, ...], b"actors"), _ARTIFACTS, 42, 2)
+        RayBackendConfig(cast(tuple[SamplerActor, ...], b"actors"), "task", 42, 2)
 
 
 @pytest.fixture(scope="module")
@@ -326,7 +293,7 @@ def test_backend_descriptor_uses_caller_initialized_process(
     replicas = [ray.remote(_EncodedReplica).remote()]
     config = RayBackendConfig(
         tuple(replicas),
-        _ARTIFACTS,
+        "task",
         42,
         2,
     )
@@ -365,7 +332,7 @@ def test_trainer_rejects_mismatched_seed_manifest_before_scheduling() -> None:
     client._manifest_verified = False
     client.manifest_path = "runtime.json"
     client.config = MagicMock()
-    client.config.artifacts.task_digest = sha256(b"expected").hexdigest()
+    client.config.task_digest = sha256(b"expected").hexdigest()
     with (
         patch("pathlib.Path.read_bytes", return_value=b"other task"),
         pytest.raises(SamplingContractError, match="trainer task manifest"),
@@ -385,7 +352,6 @@ def test_request_lookahead_does_not_start_sampling(
     client._manifest_verified = True
     client.manifest_path = "metadata-only.json"
     client.config = MagicMock()
-    client.config.artifacts = _ARTIFACTS
     client.config.engine_seed = 42
     client.config.num_threads = 2
     schedule = MagicMock()
@@ -524,7 +490,7 @@ def _backend(
 ) -> RayBackendConfig:
     return RayBackendConfig(
         replicas,
-        _ARTIFACTS,
+        "task",
         42,
         2,
         request_timeout=request_timeout,
@@ -587,8 +553,8 @@ def test_direct_call_has_no_control_rpcs() -> None:
     actor = MagicMock()
     ref = actor.sample.remote.return_value
     ray.get.return_value = _payload(_request())
-    config = RayBackendConfig((actor,), _ARTIFACTS, 42, 2)
-    with patch("kumo_core.diskgraph.ray_sampling._ray", return_value=ray):
+    config = RayBackendConfig((actor,), "task", 42, 2)
+    with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         pool = _SamplerPool(config)
         unpack_python_hetero(
             *cast(HeteroBatchPayload, pool.get(pool.submit(_request())))
@@ -603,7 +569,7 @@ def test_direct_call_has_no_control_rpcs() -> None:
 def test_shutdown_kills_only_owned_actors() -> None:
     """Shutdown needs no broker or Ray runtime shutdown."""
     ray = MagicMock()
-    with patch("kumo_core.diskgraph.ray_sampling._ray", return_value=ray):
+    with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         stop_sampling_replicas((MagicMock(), MagicMock()))
     assert ray.kill.call_count == 2
     ray.shutdown.assert_not_called()

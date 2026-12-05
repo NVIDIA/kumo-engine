@@ -11,7 +11,7 @@ from diskgraph.sampling_options import SamplingOptions
 
 from kumo_core.diskgraph.hetero_wire import HeteroMetadata, TensorBuffer
 
-WIRE_VERSION = 3
+WIRE_VERSION = 4
 SAMPLING_VERSION = 1
 
 
@@ -20,17 +20,8 @@ class SamplingContractError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class ArtifactIdentity:
-    """Snapshot, task-manifest, and fitted-mapping digests shared by replicas."""
-
-    snapshot_digest: str
-    task_digest: str
-    mapping_digest: str
-
-
-@dataclass(frozen=True)
 class BatchRequest:
-    """An explicit logical batch; actor placement never participates in its RNG."""
+    """Explicit logical seeds and options, with an optional sampler thread constraint."""
 
     epoch: int
     logical_shard: int
@@ -39,7 +30,7 @@ class BatchRequest:
     seed_ids: tuple[int, ...]
     options: SamplingOptions
     engine_seed: int
-    num_threads: int
+    num_threads: int | None
     wire_version: int = WIRE_VERSION
     sampling_version: int = SAMPLING_VERSION
 
@@ -58,7 +49,6 @@ class BatchRequest:
             self.engine_seed,
             self.logical_shard,
             self.logical_shard_count,
-            self.num_threads,
             self.epoch,
             self.batch_ordinal,
         )
@@ -75,7 +65,10 @@ class BatchRequest:
             or any(not 0 <= seed < 2**64 for seed in self.seed_ids)
             or not 0 <= self.engine_seed < 2**64
             or not 0 <= self.logical_shard < self.logical_shard_count
-            or self.num_threads < 1
+            or (
+                self.num_threads is not None
+                and (type(self.num_threads) is not int or self.num_threads < 1)
+            )
             or min(
                 self.epoch,
                 self.logical_shard,
