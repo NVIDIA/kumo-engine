@@ -502,6 +502,39 @@ fn node_key(type_id: usize, global_id: u64) -> u64 {
     (global_id << 8) | type_id as u64
 }
 
+/// The decay of a supported weighted mode, converted to clock ticks: `Some(None)` draws by
+/// the stored weight alone, `None` is not a supported weighted mode.
+fn weighted_decay(mode: &SamplingMode, clock: TimeUnit) -> Option<Option<crate::weighted::Decay>> {
+    use crate::weighted::Decay;
+    let (SamplingMode::Weighted { weighting } | SamplingMode::TemporalWeighted { weighting }) =
+        mode
+    else {
+        return None;
+    };
+    let seconds_per_tick = clock.tick_nanos() as f64 / 1e9;
+    match weighting {
+        Weighting::Indexed => Some(None),
+        Weighting::ExponentialDecay { lambda } => Some(Some(Decay::Exponential {
+            rate: lambda * seconds_per_tick,
+        })),
+        Weighting::LinearDecay { half_life_seconds } => Some(Some(Decay::Linear {
+            span: *half_life_seconds as f64 / seconds_per_tick,
+        })),
+        Weighting::CustomExpression { .. } => None,
+    }
+}
+
+fn uses_indexed_weight(mode: &SamplingMode) -> bool {
+    matches!(
+        mode,
+        SamplingMode::Weighted {
+            weighting: Weighting::Indexed
+        } | SamplingMode::TemporalWeighted {
+            weighting: Weighting::Indexed
+        }
+    )
+}
+
 struct CompiledSamplingPlan {
     layers: Vec<CompiledLayerSpec>,
 }
@@ -1352,6 +1385,34 @@ impl DiskGraphEngine {
         flags: &SamplingFlags,
         projection: Arc<ResolvedProjection>,
     ) -> Result<crate::output::SamplingBatch> {
+        self.sample_runtime_neighborhood_with_filter(
+            stage_table,
+            root_type,
+            task,
+            name,
+            plan,
+            flags,
+            projection,
+            None,
+        )
+    }
+
+    /// Sample a named channel with the same fact visibility as its anchor batch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_runtime_neighborhood_with_filter(
+        &self,
+        stage_table: &str,
+        root_type: &str,
+        task: &crate::output::TaskBag,
+        name: &str,
+        plan: &SamplingPlan,
+        flags: &SamplingFlags,
+        projection: Arc<ResolvedProjection>,
+        pseudo_time: Option<PseudoTimeFilter<'_>>,
+    ) -> Result<crate::output::SamplingBatch> {
+        let cutoff = pseudo_time
+            .map(|filter| self.node_cutoff(filter))
+            .transpose()?;
         let prefix = format!("{}/", stage_table.split('/').next().unwrap_or(""));
         let seed_type_ids = self
             .id_to_node_type
@@ -1393,7 +1454,7 @@ impl DiskGraphEngine {
             relations,
             seed_type_ids,
             projection,
-            None,
+            cutoff.as_ref(),
         )
     }
 
@@ -2123,11 +2184,59 @@ impl DiskGraphEngine {
     ) -> Result<CompiledSamplingPlan> {
         let mut layers = Vec::with_capacity(plan.layers.len());
 
+        let requires_weight = |spec: &FanoutSpec| {
+            uses_indexed_weight(&spec.mode) && spec.absent_key_policy == AbsentKeyPolicy::RejectPlan
+        };
+        let requires_time = |spec: &FanoutSpec| {
+            weighted_decay(&spec.mode, self.timestamp_unit).is_some_and(|d| d.is_some())
+                && spec.absent_key_policy == AbsentKeyPolicy::RejectPlan
+        };
+        let check_time = |id: usize, name: &str| {
+            if self
+                .decoders
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(SortKeyDecoder::has_timestamp)
+            {
+                Ok(())
+            } else {
+                Err(EngineError::InvalidRequest(format!(
+                    "relation `{name}` has no edge time to decay"
+                )))
+            }
+        };
+        let check_weight = |id: usize, name: &str| {
+            if self
+                .decoders
+                .get(id)
+                .and_then(Option::as_ref)
+                .is_some_and(SortKeyDecoder::has_weight)
+            {
+                Ok(())
+            } else {
+                Err(EngineError::InvalidRequest(format!(
+                    "relation `{name}` has no indexed weight"
+                )))
+            }
+        };
         for layer in &plan.layers {
             let mut fanouts = HashMap::new();
             for (name, spec) in &layer.fanouts {
                 if let Some(&id) = self.rel_name_to_id.get(name) {
+                    if requires_weight(spec) {
+                        check_weight(id, name)?;
+                    }
+                    if requires_time(spec) {
+                        check_time(id, name)?;
+                    }
                     fanouts.insert(id, spec.clone());
+                }
+            }
+            if layer.default_fanout.as_ref().is_some_and(requires_weight) {
+                for (name, &id) in &self.rel_name_to_id {
+                    if !fanouts.contains_key(&id) {
+                        check_weight(id, name)?;
+                    }
                 }
             }
             layers.push(CompiledLayerSpec {
@@ -2642,6 +2751,7 @@ impl DiskGraphEngine {
         node: &NodeRecord,
         rel_id: usize,
         segment: &RelationSegment<'_>,
+        shard: Option<&ShardReader>,
         fanout_spec: &diskgraph_core::sampling::FanoutSpec,
         anchors: &[Option<&[i64]>],
         dst_scratch: &mut Vec<u64>,
@@ -2649,46 +2759,74 @@ impl DiskGraphEngine {
         cutoff: Option<&NodeCutoff<'_>>,
         mut on_edge: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
-        let edge_count = segment.count as usize;
-        if edge_count == 0 {
-            return Ok(());
-        }
-
-        let mut unpacker = EdgeUnpacker::new(segment.data, &segment.layout);
         let k = fanout_spec.fanout as usize;
-        if k == 0
-            && matches!(
-                fanout_spec.mode,
-                SamplingMode::Uniform
-                    | SamplingMode::DeterministicUniform
-                    | SamplingMode::TemporalMostRecent
-            )
+        let weighted = weighted_decay(&fanout_spec.mode, self.timestamp_unit);
+        let indexed = matches!(weighted, Some(None));
+        let mut edge_count = segment.count as usize;
+        if edge_count == 0
+            || (k == 0
+                && (weighted.is_some()
+                    || matches!(
+                        fanout_spec.mode,
+                        SamplingMode::Uniform
+                            | SamplingMode::DeterministicUniform
+                            | SamplingMode::TemporalMostRecent
+                    )))
         {
             return Ok(());
         }
+
         let cutoff = cutoff.filter(|c| self.relation_info.get(rel_id) == Some(&c.type_id));
+        let decoder = self.decoders.get(rel_id).and_then(Option::as_ref);
+        let mut unpacker = EdgeUnpacker::new(segment.data, &segment.layout);
+        let row = if indexed {
+            shard.and_then(|s| s.weighted_row(segment))
+        } else {
+            None
+        };
+        // A root occurrence inherits the timestamp of its own seed type and seed index.
+        let mut anchor = None;
+        if weighted.is_some() || matches!(fanout_spec.mode, SamplingMode::TemporalMostRecent) {
+            anchor = anchors
+                .get(node.seed_type_id as usize)
+                .copied()
+                .flatten()
+                .and_then(|times| times.get(node.seed_index as usize).copied());
+            if let Some((dec, at)) = decoder
+                .zip(anchor)
+                .filter(|(_, at)| row.is_none_or(|row| *at < row.latest_timestamp()))
+            {
+                let newer =
+                    unpacker.partition_point(|key| dec.decode(key).0.is_some_and(|ts| ts > at));
+                unpacker.advance(newer);
+                edge_count -= newer;
+            }
+        }
+        // A missing indexed weight with RejectPlan was rejected during compilation.
+        // Uniform fallback sees the same temporal suffix and fact visibility mask.
+        let decay = weighted.flatten();
+        let mode = if (indexed && !decoder.is_some_and(SortKeyDecoder::has_weight))
+            || (decay.is_some() && !decoder.is_some_and(SortKeyDecoder::has_timestamp))
+        {
+            &SamplingMode::Uniform
+        } else {
+            &fanout_spec.mode
+        };
 
-        match fanout_spec.mode {
+        match mode {
+            mode if weighted_decay(mode, self.timestamp_unit).is_some() => {
+                return crate::weighted::sample(
+                    row,
+                    unpacker,
+                    decoder.expect("weight or edge time checked above"),
+                    k,
+                    self.sampling_seed(node, rel_id, mode),
+                    cutoff.map(|c| move |dst| c.visible(dst)),
+                    decay.map(|decay| (decay, anchor)),
+                    on_edge,
+                );
+            }
             SamplingMode::TemporalMostRecent => {
-                let decoder = self
-                    .decoders
-                    .get(rel_id)
-                    .and_then(|d: &Option<SortKeyDecoder>| d.as_ref());
-                // Resolve the anchor against the array of the node's *own*
-                // root seed type — not an arbitrary `keys().next()` type, which
-                // is wrong (and out-of-bounds) once seed arrays differ in length
-                // across types (e.g. LP lhs vs rhs + negatives).
-                let anchor = anchors
-                    .get(node.seed_type_id as usize)
-                    .copied()
-                    .flatten()
-                    .and_then(|v| v.get(node.seed_index as usize).copied());
-                if let (Some(dec), Some(anch)) = (decoder, anchor) {
-                    let newer = unpacker
-                        .partition_point(|key| dec.decode(key).0.is_some_and(|ts| ts > anch));
-                    unpacker.advance(newer);
-                }
-
                 let mut n = 0;
                 let batch_size = k.min(128);
 
@@ -2748,10 +2886,11 @@ impl DiskGraphEngine {
                     return Ok(());
                 }
                 use rand::SeedableRng;
-                let mut rng = match self.sampling_seed(node, rel_id, &fanout_spec.mode) {
+                let mut rng = match self.sampling_seed(node, rel_id, mode) {
                     Some(seed) => rand_chacha::ChaCha8Rng::seed_from_u64(seed),
                     None => rand_chacha::ChaCha8Rng::seed_from_u64(rand::random()),
                 };
+                let visible_segment = unpacker.clone();
                 let budget = k.saturating_mul(16).saturating_add(32);
                 if budget < edge_count / 2 {
                     // Shuffled order makes the first k visible candidates uniform.
@@ -2759,7 +2898,7 @@ impl DiskGraphEngine {
                         rand::seq::index::sample(&mut rng, edge_count, budget).into_vec();
                     let mut picked = Vec::new();
                     for index in candidates {
-                        let mut candidate = EdgeUnpacker::new(segment.data, &segment.layout);
+                        let mut candidate = visible_segment.clone();
                         candidate.advance(index);
                         let mut dst = [0];
                         let mut key = [0];
@@ -2814,7 +2953,7 @@ impl DiskGraphEngine {
                 picked.sort_unstable();
                 let mut picked = picked.into_iter().peekable();
                 let mut position = 0;
-                unpacker = EdgeUnpacker::new(segment.data, &segment.layout);
+                unpacker = visible_segment;
                 while picked.peek().is_some() {
                     let count = unpacker.unpack_batch(dst_scratch, key_scratch);
                     if count == 0 {
@@ -2847,7 +2986,7 @@ impl DiskGraphEngine {
                     }
                 } else {
                     let mut sorted_indices =
-                        self.uniform_indices(node, rel_id, &fanout_spec.mode, edge_count, k);
+                        self.uniform_indices(node, rel_id, mode, edge_count, k);
                     sorted_indices.sort_unstable();
 
                     let mut current_pos = 0;
@@ -2885,7 +3024,9 @@ impl DiskGraphEngine {
     fn sampling_seed(&self, node: &NodeRecord, rel_id: usize, mode: &SamplingMode) -> Option<u64> {
         let seed = match mode {
             SamplingMode::DeterministicUniform => Some(DETERMINISTIC_UNIFORM_SEED_V1),
-            SamplingMode::Uniform => self.random_seed,
+            SamplingMode::Uniform
+            | SamplingMode::Weighted { .. }
+            | SamplingMode::TemporalWeighted { .. } => self.random_seed,
             _ => None,
         };
         seed.map(|seed| {
@@ -2984,6 +3125,7 @@ impl DiskGraphEngine {
                         layer_idx,
                         src_type_id,
                         &segments,
+                        &shard.reader,
                         node,
                         layer_spec,
                         request,
@@ -3026,7 +3168,7 @@ impl DiskGraphEngine {
                 .map(|(shard_idx, (mut shard_nodes, mut local_raw_edges))| {
                     local_raw_edges.clear();
                     if shard_nodes.is_empty() {
-                        return local_raw_edges;
+                        return Ok(local_raw_edges);
                     }
                     let shard = &shards[shard_idx];
 
@@ -3047,9 +3189,9 @@ impl DiskGraphEngine {
                         // HUB DEDUPING
                         if last_id != Some(node.global_id) {
                             let local_id = node.global_id - shard.min_id;
-                            if let Ok(edges_view) = shard.reader.edges_for_node(local_id) {
-                                current_segments = edges_view.relation_segments().unwrap_or_default();
-                            }
+                            let edges_view = shard.reader.edges_for_node(local_id)
+                                .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                            current_segments = edges_view.relation_segments()?;
                             last_id = Some(node.global_id);
                         }
 
@@ -3078,10 +3220,11 @@ impl DiskGraphEngine {
                             if let Some(fanout_spec) = fanout_spec {
                                 let dst_type_id = *self.relation_info.get(rel_id).unwrap_or(&usize::MAX);
                                 if dst_type_id != usize::MAX {
-                                    let _ = self.sample_segment_edges(
+                                    self.sample_segment_edges(
                                         node,
                                         rel_id,
                                         segment,
+                                        Some(&shard.reader),
                                         fanout_spec,
                                         anchors,
                                         &mut dst_scratch,
@@ -3099,15 +3242,15 @@ impl DiskGraphEngine {
                                             });
                                             Ok(())
                                         }
-                                    );
+                                    )?;
                                 }
                             }
                         }
                     }
-                    local_raw_edges
+                    Ok(local_raw_edges)
                 })
-                .collect()
-            );
+                .collect::<Result<_>>()
+            )?;
 
             if self.per_seed_recording(fused) {
                 self.commit_edges(layer_idx, &raw_edges_results, state, output)?;
@@ -3146,6 +3289,7 @@ impl DiskGraphEngine {
         layer_idx: usize,
         src_type_id: usize,
         segments: &[RelationSegment],
+        shard: &ShardReader,
         node: &NodeRecord,
         layer_spec: &CompiledLayerSpec,
         request: &BatchSamplingRequest,
@@ -3185,6 +3329,7 @@ impl DiskGraphEngine {
                         node,
                         rel_id,
                         segment,
+                        Some(shard),
                         fanout_spec,
                         anchors,
                         &mut dst_scratch,

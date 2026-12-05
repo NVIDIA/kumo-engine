@@ -51,6 +51,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`NeighborhoodSpec`](samples.md#neighborhoodspec) | `kumo.pytorch` | Rows belonging to one sampled neighborhood around the entity. |
 | [`GraphLayer`](samples.md#graphlayer) | `kumo.pytorch` | Relationship traversals performed from one neighborhood frontier. |
 | [`GraphSample`](samples.md#graphsample) | `kumo.pytorch` | One bounded relationship traversal used to select neighboring rows. |
+| [`TimeDecay`](samples.md#timedecay) | `kumo.pytorch` | Down-weight older rows in a `"weighted"` `GraphSample`. |
 | [`ExternalTarget`](samples.md#externaltarget) | `kumo.pytorch` | The type of a caller-supplied label; an absent label remains missing. |
 | [`RowTarget`](samples.md#rowtarget) | `kumo.pytorch` | Select one future row and expose configured fields as one target event. |
 | [`SampleRequest`](samples.md#samplerequest) | `kumo.pytorch` | One requested entity/time pair and any already-derived target values. |

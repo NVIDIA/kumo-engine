@@ -400,7 +400,7 @@ def list_features_graph_with_inner_nulls(tmp_path_factory):
 
 
 @pytest.fixture
-def parent_index(tmp_path):
+def parent_index(tmp_path, request):
     """Ingest a tiny users+orders parent DG index. Returns index path."""
     import diskgraph
 
@@ -409,6 +409,8 @@ def parent_index(tmp_path):
     parent_root = tmp_path / "parent_idx"
 
     n_users = 12
+    # An indirect parameter adds indexed weights for fanout visibility tests.
+    weight = getattr(request, "param", None)
     orders_per_user = 6
     pq.write_table(
         pa.table({"user_id": pa.array(list(range(n_users)), type=pa.int64())}),
@@ -454,6 +456,7 @@ def parent_index(tmp_path):
                         "dst_table": "users",
                         "forward": {},
                         "reverse": {
+                            **({"weight": weight} if weight else {}),
                             "time": {
                                 "table": "orders",
                                 "column": "order_time",

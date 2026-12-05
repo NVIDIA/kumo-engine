@@ -1155,6 +1155,7 @@ mod new_schema_types {
             table: "purchases".into(),
             expr: "quantity * price".into(),
             dtype: "float32".into(),
+            sampling_index: true,
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert!(json.contains(r#""table":"purchases""#));
@@ -1177,6 +1178,7 @@ mod new_schema_types {
             table: "t".into(),
             expr: "log(amount + 1) * factor".into(),
             dtype: "float32".into(),
+            sampling_index: true,
         };
         let json = serde_json::to_string(&spec).unwrap();
         let parsed: WeightSpec = serde_json::from_str(&json).unwrap();
@@ -1216,6 +1218,7 @@ mod new_schema_types {
                 table: "t".into(),
                 expr: "w".into(),
                 dtype: "byte".into(),
+                sampling_index: true,
             }),
         };
         let json = serde_json::to_string(&spec).unwrap();
@@ -1237,6 +1240,7 @@ mod new_schema_types {
                 table: "t".into(),
                 expr: "amount".into(),
                 dtype: "uint16".into(),
+                sampling_index: true,
             }),
         };
         let json = serde_json::to_string(&spec).unwrap();
@@ -1298,6 +1302,7 @@ mod new_schema_types {
                     table: "transactions".into(),
                     expr: "amount".into(),
                     dtype: "float16".into(),
+                    sampling_index: true,
                 }),
             }),
             bidirectional: true,
@@ -1446,6 +1451,7 @@ mod new_schema_types {
                     table: "purchases".into(),
                     expr: "quantity * price".into(),
                     dtype: "float32".into(),
+                    sampling_index: true,
                 }),
             }),
             reverse: Some(DirectionSpec {
@@ -1520,6 +1526,7 @@ mod new_schema_types {
             table: "edges".into(),
             expr: "w1 + w2".into(),
             dtype: "float16".into(),
+            sampling_index: true,
         };
         let json = serde_json::to_string(&original).unwrap();
         let parsed: WeightSpec = serde_json::from_str(&json).unwrap();
@@ -1540,6 +1547,7 @@ mod new_schema_types {
                 table: "t".into(),
                 expr: "w".into(),
                 dtype: "byte".into(),
+                sampling_index: true,
             }),
         };
         let json = serde_json::to_string(&original).unwrap();

@@ -688,6 +688,27 @@ class RowTarget:
 
 
 @dataclass(frozen=True)
+class TimeDecay:
+    """Down-weight older rows in a ``"weighted"`` `GraphSample`.
+
+    A row ``half_life`` seconds older than the anchor counts half as much as a
+    row at the anchor. ``"exponential"`` keeps halving with every further
+    half-life; ``"linear"`` falls in a straight line to zero at twice the
+    half-life. The decay multiplies ``RelationSpec.weight``, or weighs rows by
+    age alone when the relation declares none. Needs the destination's clock.
+    """
+
+    half_life: int
+    shape: Literal["exponential", "linear"] = "exponential"
+
+    def __post_init__(self) -> None:
+        if type(self.half_life) is not int or self.half_life <= 0:
+            raise ValueError("decay half_life must be a positive number of seconds")
+        if self.shape not in {"exponential", "linear"}:
+            raise ValueError("decay shape must be 'exponential' or 'linear'")
+
+
+@dataclass(frozen=True)
 class GraphSample:
     """One bounded relationship traversal used to select neighboring rows.
 
@@ -700,26 +721,33 @@ class GraphSample:
         at or before the anchor and requires a declared clock. Uniform samples
         without replacement, ignoring the real-time anchor even on timed tables.
         Which equally recent neighbors are kept is unspecified (G-GRAPH-001).
+        Weighted samples without replacement in proportion to the relation's
+        ``weight``, at or before the anchor when the destination has a
+        clock; DiskGraph backend only.
 
     Relations-topology edges keep the declared left-to-right orientation whatever
     the traversal direction, self-relations included. Sampled topology retains
     the native traversal direction instead.
     :param time_column: overrides the destination table's declared clock.
+    :param decay: down-weights older rows; ``"weighted"`` only.
     """
 
     relation: str
     fanout: int
     direction: Literal["forward", "reverse"] = "forward"
-    strategy: Literal["recent", "uniform"] | None = None
+    strategy: Literal["recent", "uniform", "weighted"] | None = None
     time_column: str | None = None
+    decay: TimeDecay | None = None
 
     def __post_init__(self) -> None:
         if self.fanout <= 0:
             raise ValueError("graph fanout must be positive")
         if self.direction not in {"forward", "reverse"}:
             raise ValueError("graph direction must be 'forward' or 'reverse'")
-        if self.strategy not in {None, "uniform", "recent"}:
-            raise ValueError("graph strategy must be None, 'uniform' or 'recent'")
+        if self.strategy not in {None, "uniform", "recent", "weighted"}:
+            raise ValueError("graph strategy must be None, 'uniform', 'recent' or 'weighted'")
+        if self.decay is not None and self.strategy != "weighted":
+            raise ValueError("graph decay needs strategy='weighted'")
 
 
 @dataclass(frozen=True)

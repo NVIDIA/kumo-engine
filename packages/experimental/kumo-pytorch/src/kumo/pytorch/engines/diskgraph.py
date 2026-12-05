@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import time
 import uuid
@@ -16,7 +17,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -67,6 +68,7 @@ from kumo.pytorch.contract.sample import (
     SampleRequest,
     SampleSpec,
     TargetValue,
+    TimeDecay,
     _normalize_supplied_targets,
     _typed_map_groups,
     _value_evaluation_order,
@@ -268,6 +270,11 @@ class DiskGraphEngine:
         seed used by ``Task.batches`` for anchor shuffling. Rebuilding an index
         can change selections because native sampling uses physical node IDs.
     :param num_shards: index shards.
+    :param weight_dtype: how ``RelationSpec.weight`` values are stored. ``"float16"``,
+        ``"uint16"`` and ``"byte"`` shrink each edge but round its weight.
+    :param weight_index: build DiskGraph's weight index for rows with at least
+        2,048 edges, which makes undecayed weighted draws fast on large rows at
+        28-36 bytes per indexed edge. ``False`` scans those rows instead.
     :param encoder_cutoffs: ``encoder_cutoff`` values whose column statistics an ingest computes.
     """
 
@@ -282,6 +289,8 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        weight_dtype: Literal["float32", "float16", "uint32", "uint16", "byte"] = "float32",
+        weight_index: bool = True,
     ):
         self._initialize(
             managed_paths(),
@@ -289,6 +298,8 @@ class DiskGraphEngine:
             random_seed=random_seed,
             num_shards=num_shards,
             encoder_cutoffs=encoder_cutoffs,
+            weight_dtype=weight_dtype,
+            weight_index=weight_index,
         )
 
     def _initialize(
@@ -300,7 +311,15 @@ class DiskGraphEngine:
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
         binding: IndexBinding | None = None,
+        weight_dtype: str = "float32",
+        weight_index: bool = True,
     ) -> None:
+        if weight_dtype not in {"float32", "float16", "uint32", "uint16", "byte"}:
+            raise ValueError(
+                "weight_dtype must be 'float32', 'float16', 'uint32', 'uint16' or 'byte'"
+            )
+        self.weight_dtype = weight_dtype
+        self.weight_index = weight_index
         if isinstance(encoder_cutoffs, str):
             raise TypeError("encoder_cutoffs is a list of cutoffs; wrap a single one in a list")
         self._paths = paths
@@ -549,6 +568,8 @@ class DiskGraphEngine:
             self.index,
             num_shards=self.num_shards,
             num_threads=self.num_threads,
+            weight_dtype=self.weight_dtype,
+            weight_index=self.weight_index,
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
             index_build_id=self.index_build_id,
         )
@@ -2298,6 +2319,15 @@ class DiskGraphSource:
             raise RuntimeError(f"DiskGraph result has no projected column {name!r}")
         return columns[name]
 
+    def _weighted(self, decay: TimeDecay | None) -> Any:
+        dg = self._diskgraph
+        if decay is None:
+            return dg.WeightedSampling()
+        if decay.shape == "exponential":
+            return dg.WeightedSampling(dg.ExponentialDecay(math.log(2) / decay.half_life))
+        # DiskGraph's linear decay reaches zero at its span; a half-life is half of it.
+        return dg.WeightedSampling(dg.LinearDecay(2 * decay.half_life))
+
     def _sampling_plan(
         self,
         neighborhood: NeighborhoodSpec,
@@ -2340,7 +2370,9 @@ class DiskGraphSource:
                 physical_relations[physical] = traversal.relation
                 fanouts[physical] = self._diskgraph.FanoutSpec(
                     traversal.fanout,
-                    "temporal_most_recent" if strategy == "recent" else "uniform",
+                    self._weighted(traversal.decay)
+                    if strategy == "weighted"
+                    else {"recent": "temporal_most_recent", "uniform": "uniform"}[strategy],
                     "reject_plan",
                 )
             layers.append(self._diskgraph.LayerSpec(fanouts=fanouts))

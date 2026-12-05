@@ -705,6 +705,27 @@ class _Validator:
                             f"'recent' sampling of {end!r} has no time column to order by",
                             "declare TableSpec.time_column or use strategy='uniform'",
                         )
+                    end_key = (
+                        relation.right_key
+                        if traversal.direction == "forward"
+                        else relation.left_key
+                    )
+                    if traversal.strategy == "weighted" and (
+                        (relation.weight is None and traversal.decay is None)
+                        or end_key == self.tables[end].primary_key
+                    ):
+                        self.add(
+                            f"{item}.strategy",
+                            f"'weighted' sampling needs a RelationSpec.weight or decay on "
+                            f"{relation.name!r} and a traversal into its non-primary-key table",
+                            "declare RelationSpec.weight or use strategy='uniform'",
+                        )
+                    if traversal.decay is not None and table_clock(self.tables[end]) is None:
+                        self.add(
+                            f"{item}.decay",
+                            f"decay of {end!r} rows has no time column to measure age by",
+                            "declare TableSpec.time_column",
+                        )
                 frontier = destinations
 
 
@@ -727,6 +748,10 @@ def _encode(value: Any) -> Any:
         if isinstance(value, Graph) and value.topology == "relations":
             # Keep existing artifacts and default graph fingerprints unchanged.
             del arguments["topology"]
+        if type(value).__name__ == "RelationSpec" and value.weight is None:
+            del arguments["weight"]
+        if type(value).__name__ == "GraphSample" and value.decay is None:
+            del arguments["decay"]
         if type(value).__name__ == "IdSpace" and not value.special_ids:
             del arguments["special_ids"]
         if type(value).__name__ == "Vocabulary" and value.values is not None:
