@@ -110,13 +110,24 @@ buffers retain their original owners and must remain read-only during delivery.
 This contract is not the version-1 format from the remote-sampling prototype.
 Local subprocess Diskgraph loaders always use this transport for training,
 validation, test and prediction. Workers sample and encode first, then copy into
-shared dtype buffers. The main process reconstructs `HeteroData` before model
-execution. With `pin_memory=True`, PyTorch pins each dtype buffer once before
-reconstruction. Zero-worker and explanation loaders keep their direct path.
+shared dtype buffers. Each worker reuses two exclusive slots; handles are sent
+only on initial registration, dtype changes or capacity growth. Capacity rounds
+up geometrically with a 64 KiB minimum per dtype, retaining at most 128 MiB per
+slot (256 MiB per worker). Larger batches use independent shared buffers and do
+not permanently enlarge the pool. Old and new storage may coexist during growth.
+
+The main process copies used prefixes into owned CPU memory, then acknowledges
+the slot and reconstructs `HeteroData` before model execution. With
+`pin_memory=True` on a CUDA runtime, PyTorch's pin thread makes that copy directly
+into pinned memory, once per dtype. Retained CPU batches and asynchronous GPU
+copies therefore never read reusable worker storage. Storage generations and
+per-slot sequences reject stale registrations and duplicate messages. Pool
+shutdown cancels blocked workers, releases mappings and creates fresh channels
+for the next epoch. Zero-worker and explanation loaders keep their direct path.
 Device transfer behavior is unchanged.
 
-Remote transport integration, buffer pooling and direct encoder writes into
-destination buffers are separate changes.
+Remote transport integration and direct encoder writes into destination buffers
+are separate changes. Pinned and GPU storage use PyTorch's existing allocators.
 
 ## Development and validation
 

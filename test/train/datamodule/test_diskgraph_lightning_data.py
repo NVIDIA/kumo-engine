@@ -4699,8 +4699,21 @@ def test_packed_decode_failure_closes_real_workers(
 
 
 @pytest.mark.filterwarnings("ignore:.*LeafSpec.*:FutureWarning")
+@pytest.mark.parametrize(
+    "accelerator",
+    [
+        "cpu",
+        pytest.param(
+            "gpu",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="Requires CUDA"
+            ),
+        ),
+    ],
+)
 def test_packed_lightning_train_validation_repeated_epochs(
     monkeypatch: pytest.MonkeyPatch,
+    accelerator: str,
 ) -> None:
     """Exercise actual DataModule collators with worker IPC across two epochs."""
     _install_packed_test_runtime(monkeypatch)
@@ -4710,10 +4723,20 @@ def test_packed_lightning_train_validation_repeated_epochs(
             super().__init__()
             self.validation_batches = 0
 
+        def training_step(self, batch: HeteroData, batch_idx: int) -> torch.Tensor:
+            assert batch["train_table"].input_id.device == self.device
+            return super().training_step(batch, batch_idx)
+
         def validation_step(self, batch: HeteroData, batch_idx: int) -> None:
             assert isinstance(batch, HeteroData)
             assert isinstance(batch["User"].pkey, pa.Array)
+            assert batch["train_table"].input_id.device == self.device
             self.validation_batches += 1
+
+        def predict_step(self, batch: HeteroData, batch_idx: int) -> torch.Tensor:
+            assert batch["train_table"].input_id.device == self.device
+            assert isinstance(batch["User"].pkey, pa.Array)
+            return batch["train_table"].input_id.cpu()
 
     dm = DiskgraphLightningDataModule(
         _manifest(),
@@ -4723,12 +4746,13 @@ def test_packed_lightning_train_validation_repeated_epochs(
         eval_batch_size=2,
         num_workers=1,
         persistent_workers=True,
+        pin_memory=accelerator == "gpu",
     )
     dm._pk_col_dict = {"User": "pk"}
     dm._time_col_dict = {}
     model = PackedSmokeModel()
     trainer = pl.Trainer(
-        accelerator="cpu",
+        accelerator=accelerator,
         devices=1,
         max_epochs=2,
         logger=False,
@@ -4740,6 +4764,10 @@ def test_packed_lightning_train_validation_repeated_epochs(
     trainer.fit(model, datamodule=dm)
     assert set(model.step_epochs) == {0, 1}
     assert model.validation_batches == 2
+    assert dm.active_dataloader_worker_pids == ()
+
+    predictions = trainer.predict(model, datamodule=dm)
+    assert predictions
     assert dm.active_dataloader_worker_pids == ()
 
 
@@ -4772,6 +4800,64 @@ def test_packed_collate_error_closes_real_workers(
         next(iterator)
     assert dm.active_dataloader_worker_pids == ()
     _assert_processes_gone(pids)
+
+
+def test_pooled_loader_closes_and_restarts_with_deep_prefetch() -> None:
+    """Early shutdown cancels bounded producers and a new epoch gets a fresh pool."""
+    registry = dldm._WorkerPoolRegistry()
+    loader = dldm._WorkerPoolDataLoader(
+        [4] * 100,
+        phase="train",
+        registry=registry,
+        batch_size=None,
+        num_workers=2,
+        multiprocessing_context="fork",
+        persistent_workers=True,
+        prefetch_factor=8,
+        collate_fn=_PackedCollate(_probe_graph),
+    )
+    iterator = iter(loader)
+    first_pool = loader._packed_buffer_pool
+    assert first_pool is not None
+    first_pids = registry.worker_pids
+    try:
+        retained = next(iterator)
+    finally:
+        iterator.close("test-early-stop")
+    assert first_pool.closed
+    assert first_pool.statistics["retained_bytes"] == 0
+    _assert_processes_gone(first_pids)
+
+    iterator = iter(loader)
+    second_pool = loader._packed_buffer_pool
+    assert second_pool is not None and second_pool is not first_pool
+    second_pids = registry.worker_pids
+    try:
+        assert next(iterator).value == 4
+    finally:
+        iterator.close("test-restart")
+    assert retained.value == 4
+    assert second_pool.closed
+    assert registry.worker_pids == ()
+    _assert_processes_gone(second_pids)
+
+
+def test_pooled_loader_construction_failure_closes_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure before PyTorch exposes an iterator must still close the new pool."""
+    loader = _worker_pool_loader(
+        dldm._WorkerPoolRegistry(), phase="train", advertised_batches=2
+    )
+
+    def fail_construct(instance: DataLoader) -> None:
+        raise ValueError("iterator construction sentinel")
+
+    monkeypatch.setattr(DataLoader, "__iter__", fail_construct)
+    with pytest.raises(ValueError, match="construction sentinel"):
+        iter(loader)
+    assert loader._packed_buffer_pool is not None
+    assert loader._packed_buffer_pool.closed
 
 
 if __name__ == "__main__":

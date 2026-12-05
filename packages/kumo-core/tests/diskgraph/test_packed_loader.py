@@ -142,7 +142,7 @@ def test_shared_buffers_use_cpu_under_ambient_device() -> None:
     graph = _collate(2)
 
     with torch.device("meta"):
-        envelope = _PackedCollate(lambda _: graph)(None)
+        envelope = _PackedCollate[None](lambda _: graph)(None)
         result = unpack_hetero_batch(envelope.batch)
 
     assert all(buffer.device.type == "cpu" for buffer in envelope.batch.buffers)

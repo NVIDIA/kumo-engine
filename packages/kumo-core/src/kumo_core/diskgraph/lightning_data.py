@@ -19,7 +19,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -34,6 +34,7 @@ from diskgraph.sampling_plan import SamplingPlan
 from torch._utils import ExceptionWrapper
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from kumo_core.diskgraph._buffer_pool import _PackedBufferPool
 from kumo_core.diskgraph.hetero_batch import unpack_hetero_batch
 from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.diskgraph.runtime_adapter import (
@@ -421,6 +422,8 @@ class _WorkerPoolIterator(Iterator[Any]):
     ) -> None:
         self._iterator: Iterator[Any] | None = iterator
         self._loader_ref = weakref.ref(loader)
+        self._packed_buffer_pool: _PackedBufferPool | None = getattr(
+            loader, "_packed_buffer_pool", None)
         self._registry_ref = weakref.ref(registry)
         self.phase = phase
         self.fetched = 0
@@ -444,7 +447,7 @@ class _WorkerPoolIterator(Iterator[Any]):
         if iterator is None:
             raise StopIteration
         try:
-            batch = unpack_hetero_batch(next(iterator).batch)
+            batch = unpack_hetero_batch(next(iterator).materialize().batch)
         except StopIteration:
             self.close('stop-iteration')
             raise
@@ -799,6 +802,8 @@ class _WorkerPoolIterator(Iterator[Any]):
             return True
 
     def _complete_cleanup(self) -> None:
+        if self._packed_buffer_pool is not None:
+            self._packed_buffer_pool.close()
         registry = self._registry_ref()
         if registry is not None:
             registry.complete(self)
@@ -854,6 +859,8 @@ class _WorkerPoolIterator(Iterator[Any]):
         close_worker_handles: bool = True,
     ) -> None:
         """Idempotently publish failure without depending on worker I/O."""
+        if self._packed_buffer_pool is not None:
+            self._packed_buffer_pool.close()
         with self._state_condition:
             published = self._set_failure_locked(detail,
                                                  remaining_pids=remaining_pids)
@@ -874,6 +881,8 @@ class _WorkerPoolIterator(Iterator[Any]):
 
     def close(self, reason: str = 'explicit-close') -> None:
         """Synchronously enforce one absolute phase-level shutdown deadline."""
+        if self._packed_buffer_pool is not None:
+            self._packed_buffer_pool.stop()
         owner = False
         close_handles = False
         with self._state_condition:
@@ -938,10 +947,13 @@ class _WorkerPoolIterator(Iterator[Any]):
 
 class _WorkerPoolDataLoader(DataLoader):
     """DataLoader whose iterator has explicit worker-pool ownership."""
+
+    collate_fn: Callable[[object], object]
     def __init__(self, *args: Any, phase: str, registry: _WorkerPoolRegistry,
                  **kwargs: Any) -> None:
         self._worker_pool_phase = phase
         self._worker_pool_registry = registry
+        self._packed_buffer_pool: _PackedBufferPool | None = None
         super().__init__(*args, **kwargs)
 
     def __iter__(self) -> Iterator[Any]:
@@ -949,9 +961,17 @@ class _WorkerPoolDataLoader(DataLoader):
         # processes. In particular, reject unsupported mid-epoch validation
         # without first doubling the process/memory footprint.
         self._worker_pool_registry.ensure_can_start(self._worker_pool_phase)
+        pool = None
+        if self.num_workers > 0 and isinstance(self.collate_fn, _PackedCollate):
+            context = self.multiprocessing_context or mp.get_context()
+            pool = _PackedBufferPool(self.num_workers, context)
+            self._packed_buffer_pool = pool
+            self.collate_fn = _PackedCollate(self.collate_fn.collate, pool.channels)
         try:
             iterator = super().__iter__()
         except BaseException:
+            if pool is not None:
+                pool.stop()
             # Persistent-worker setup may assign a partially constructed
             # iterator before raising. Take ownership if it is discoverable so
             # already-started workers cannot escape the registry.
@@ -972,13 +992,20 @@ class _WorkerPoolDataLoader(DataLoader):
                             'DataLoader iterator', self._worker_pool_phase)
                     except BaseException:
                         pass
+            if pool is not None:
+                pool.close()
             raise
-        return _WorkerPoolIterator(
-            iterator,
-            loader=self,
-            registry=self._worker_pool_registry,
-            phase=self._worker_pool_phase,
-        )
+        try:
+            return _WorkerPoolIterator(
+                iterator,
+                loader=self,
+                registry=self._worker_pool_registry,
+                phase=self._worker_pool_phase,
+            )
+        except BaseException:
+            if pool is not None:
+                pool.close()
+            raise
 
 
 def _load_json(path: str) -> Mapping[str, Any]:
