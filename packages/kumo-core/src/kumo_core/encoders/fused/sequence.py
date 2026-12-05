@@ -122,6 +122,8 @@ class FusedSequenceEncoder(FusedEncoder[
 
     def _normalize(self, values: Tensor) -> Tensor:
         """Normalizes values according to the specified scalers per column."""
+        if all(scaler is None for scaler in self.scalers):
+            return values
         scales = self.scales
         start = 0
         for col_dim, scaler in zip(self.col_dims, self.scalers):
@@ -144,13 +146,18 @@ class FusedSequenceEncoder(FusedEncoder[
         col_names: list[str] | None = None,
     ) -> MultiEmbeddingTensor:
         self.validate_col_order(col_names)
-        values = feat.values
-        na_mask = values.isnan() | values.isinf()
-        values = torch.where(
-            na_mask.view(feat.num_rows, self.total_col_dims),
-            self.impute_values,
-            values.view(feat.num_rows, self.total_col_dims),
-        )
+        # Match the imputation buffer's dtype promotion before replacing
+        # nonfinite values in one pass. NumericalList imputes with zero.
+        values = feat.values.view(feat.num_rows, self.total_col_dims).to(
+            torch.result_type(feat.values, self.impute_values))
+        if values.requires_grad:
+            # Select zero gradients at missing values even when the upstream
+            # gradient is nonfinite; nan_to_num instead multiplies by zero.
+            values = values.masked_fill(~torch.isfinite(values), 0.0)
+        else:
+            values = torch.nan_to_num(
+                values, nan=0.0, posinf=0.0, neginf=0.0,
+            )
         if modeling_context.is_explaining():
             self.save_for_backward(values, feat.offset)
         values = self._normalize(values)
