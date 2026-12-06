@@ -277,6 +277,26 @@ fn format_ip(bytes: &[u8; 16]) -> String {
     v6.to_ipv4_mapped().map_or_else(|| IpAddr::V6(v6).to_string(), |v4| IpAddr::V4(v4).to_string())
 }
 
+pub(super) fn format_pk_bytes(pk_bytes: &[u8], pk_spec: &ColumnSpec) -> Option<String> {
+    let mut slice = pk_bytes;
+    let key = crate::read_key_from_buf_for_type(&mut slice, &pk_spec.ingested_dtype).ok()?;
+    Some(match key {
+        crate::mapping::Key::Int(v) => match pk_spec.ingested_dtype {
+            IngestedType::UInt8
+            | IngestedType::UInt16
+            | IngestedType::UInt32
+            | IngestedType::UInt64 => v.to_string(),
+            _ => (v as i64).to_string(),
+        },
+        crate::mapping::Key::Bytes(b) => {
+            String::from_utf8(b).unwrap_or_else(|e| format!("bytes({})", e.into_bytes().len()))
+        }
+        crate::mapping::Key::Uuid(b) => format_uuid(&b),
+        crate::mapping::Key::Uuid256(b) => format_uuid256(&b),
+        crate::mapping::Key::Ip(b) => format_ip(&b),
+    })
+}
+
 pub(super) fn parse_audit_string(
     raw: Option<&str>,
     col: &ColumnSpec,
@@ -608,88 +628,142 @@ impl BaseRec {
         self.pk_bytes.cmp(&other.pk_bytes)
     }
 
-    pub(super) fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        w.write_all(&[1])?;
-        write_bytes(w, &self.pk_bytes)?;
-        write_cell_value(w, &self.pk_val)?;
-        match self.create_time_ns {
+    pub(super) fn write_parts_bin<W: Write>(
+        w: &mut W,
+        pk_bytes: &[u8],
+        pk_val: &CellValue,
+        create_time_ns: Option<i128>,
+        values: &[CellValue],
+    ) -> io::Result<()> {
+        match create_time_ns {
             None => w.write_all(&[0])?,
-            Some(ns) => write_tagged(w, 1, &ns.to_le_bytes())?,
+            Some(ns) => match i64::try_from(ns) {
+                Ok(ns64) => write_tagged(w, 1, &ns64.to_le_bytes())?,
+                Err(_) => write_tagged(w, 2, &ns.to_le_bytes())?,
+            },
         }
-        w.write_all(&(self.values.len() as u32).to_le_bytes())?;
-        for v in &self.values { write_cell_value(w, v)?; }
+        write_bytes(w, pk_bytes)?;
+        write_cell_value(w, pk_val)?;
+        let len = u32::try_from(values.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many columns"))?;
+        write_varu32(w, len)?;
+        for v in values {
+            write_cell_value(w, v)?;
+        }
         Ok(())
     }
 
+    pub(super) fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        Self::write_parts_bin(w, &self.pk_bytes, &self.pk_val, self.create_time_ns, &self.values)
+    }
+
     pub(super) fn read_bin<R: Read>(r: &mut R) -> io::Result<Option<Self>> {
-        if !read_marker(r)? { return Ok(None); }
+        let Some(tag) = read_opt_u8(r)? else { return Ok(None); };
+        let create_time_ns = match tag {
+            0 => None,
+            1 => Some(i128::from(i64::from_le_bytes(read_arr(r)?))),
+            2 => Some(i128::from_le_bytes(read_arr(r)?)),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid base create_time tag {other}"),
+                ));
+            }
+        };
         let pk_bytes = read_bytes(r)?;
         let pk_val = read_cell_value_bin(r)?;
-        let create_time_ns = (read_u8(r)? != 0).then(|| read_arr(r).map(i128::from_le_bytes)).transpose()?;
-        let len = u32::from_le_bytes(read_arr(r)?) as usize;
+        let len = read_varu32(r)? as usize;
         let values = (0..len).map(|_| read_cell_value_bin(r)).collect::<io::Result<Vec<_>>>()?;
         Ok(Some(Self { pk_bytes, pk_val, create_time_ns, values }))
     }
 }
 
 pub(super) struct AuditRec {
-    pub pk_bytes: Vec<u8>,
-    pub key_text: Option<String>,
+    pub pk_bytes: Box<[u8]>,
     pub col_idx: u32,
     pub raw_ts_ns: i128,
     pub tick: i64,
     pub row_order: u64,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
+    pub old_value: Option<Box<str>>,
+    pub new_value: Option<Box<str>>,
 }
 
 impl AuditRec {
     pub(super) fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.pk_bytes.len()
-            + self.key_text.as_ref().map_or(0, String::len)
-            + self.old_value.as_ref().map_or(0, String::len)
-            + self.new_value.as_ref().map_or(0, String::len)
+            + self.old_value.as_deref().map_or(0, str::len)
+            + self.new_value.as_deref().map_or(0, str::len)
     }
 
     pub(super) fn cmp_key(&self, other: &Self) -> Ordering {
-        (&self.pk_bytes, self.tick, self.raw_ts_ns, self.row_order).cmp(&(
-            &other.pk_bytes, other.tick, other.raw_ts_ns, other.row_order,
+        (&*self.pk_bytes, self.tick, self.raw_ts_ns, self.row_order).cmp(&(
+            &*other.pk_bytes, other.tick, other.raw_ts_ns, other.row_order,
         ))
     }
 
-    pub(super) fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        w.write_all(&[1])?;
-        write_bytes(w, &self.pk_bytes)?;
-        write_opt_str(w, self.key_text.as_deref())?;
-        w.write_all(&self.col_idx.to_le_bytes())?;
-        w.write_all(&self.raw_ts_ns.to_le_bytes())?;
-        w.write_all(&self.tick.to_le_bytes())?;
-        w.write_all(&self.row_order.to_le_bytes())?;
-        write_opt_str(w, self.old_value.as_deref())?;
-        write_opt_str(w, self.new_value.as_deref())
+    pub(super) fn write_parts_bin<W: Write>(
+        w: &mut W,
+        pk_bytes: &[u8],
+        col_idx: u32,
+        raw_ts_ns: i128,
+        row_order: u64,
+        old_value: Option<&str>,
+        new_value: Option<&str>,
+    ) -> io::Result<()> {
+        if let Ok(ts64) = i64::try_from(raw_ts_ns) {
+            write_tagged(w, 1, &ts64.to_le_bytes())?;
+        } else {
+            write_tagged(w, 2, &raw_ts_ns.to_le_bytes())?;
+        }
+        write_bytes(w, pk_bytes)?;
+        write_varu32(w, col_idx)?;
+        write_varu64(w, row_order)?;
+        write_opt_str(w, old_value)?;
+        write_opt_str(w, new_value)
     }
 
-    pub(super) fn read_bin<R: Read>(r: &mut R) -> io::Result<Option<Self>> {
-        if !read_marker(r)? { return Ok(None); }
-        Ok(Some(Self {
-            pk_bytes: read_bytes(r)?,
-            key_text: read_opt_str(r)?,
-            col_idx: u32::from_le_bytes(read_arr(r)?),
-            raw_ts_ns: i128::from_le_bytes(read_arr(r)?),
-            tick: i64::from_le_bytes(read_arr(r)?),
-            row_order: u64::from_le_bytes(read_arr(r)?),
-            old_value: read_opt_str(r)?,
-            new_value: read_opt_str(r)?,
-        }))
+    pub(super) fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        Self::write_parts_bin(
+            w,
+            &self.pk_bytes,
+            self.col_idx,
+            self.raw_ts_ns,
+            self.row_order,
+            self.old_value.as_deref(),
+            self.new_value.as_deref(),
+        )
+    }
+
+    pub(super) fn read_bin<R: Read>(r: &mut R, clock: TimeUnit) -> io::Result<Option<Self>> {
+        let Some(tag) = read_opt_u8(r)? else { return Ok(None); };
+        let raw_ts_ns = match tag {
+            1 => i128::from(i64::from_le_bytes(read_arr(r)?)),
+            2 => i128::from_le_bytes(read_arr(r)?),
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid audit timestamp tag {other}"),
+                ));
+            }
+        };
+        let pk_bytes = read_bytes(r)?.into_boxed_slice();
+        let col_idx = read_varu32(r)?;
+        let row_order = read_varu64(r)?;
+        let old_value = read_opt_str(r)?;
+        let new_value = read_opt_str(r)?;
+        let tick = super::audit::ceil_ticks(raw_ts_ns, clock).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "audit timestamp outside index clock")
+        })?;
+        Ok(Some(Self { pk_bytes, col_idx, raw_ts_ns, tick, row_order, old_value, new_value }))
     }
 }
 
-fn read_marker<R: Read>(r: &mut R) -> io::Result<bool> {
+fn read_opt_u8<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
     let mut b = [0u8; 1];
     match r.read_exact(&mut b) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Ok(()) => Ok(Some(b[0])),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -702,24 +776,85 @@ fn read_arr<const N: usize, R: Read>(r: &mut R) -> io::Result<[u8; N]> {
 
 fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> { Ok(read_arr::<1, _>(r)?[0]) }
 
+fn write_varu32<W: Write>(w: &mut W, mut v: u32) -> io::Result<()> {
+    let mut buf = [0u8; 5];
+    let mut i = 0;
+    while v >= 0x80 {
+        buf[i] = (v as u8) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+    buf[i] = v as u8;
+    w.write_all(&buf[..=i])
+}
+
+fn read_varu32<R: Read>(r: &mut R) -> io::Result<u32> {
+    let mut out = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = read_u8(r)?;
+        if shift == 28 && (b & 0xf0) != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "varu32 overflow"));
+        }
+        out |= u32::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+}
+
+fn write_varu64<W: Write>(w: &mut W, mut v: u64) -> io::Result<()> {
+    let mut buf = [0u8; 10];
+    let mut i = 0;
+    while v >= 0x80 {
+        buf[i] = (v as u8) | 0x80;
+        v >>= 7;
+        i += 1;
+    }
+    buf[i] = v as u8;
+    w.write_all(&buf[..=i])
+}
+
+fn read_varu64<R: Read>(r: &mut R) -> io::Result<u64> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = read_u8(r)?;
+        if shift == 63 && b > 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "varu64 overflow"));
+        }
+        out |= u64::from(b & 0x7f) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+    }
+}
+
 fn write_tagged<W: Write>(w: &mut W, tag: u8, bytes: &[u8]) -> io::Result<()> {
     w.write_all(&[tag])?;
     w.write_all(bytes)
 }
 
 fn write_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
-    w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "byte slice exceeds u32::MAX"))?;
+    write_varu32(w, len)?;
     w.write_all(bytes)
 }
 
 fn write_list<W: Write, T>(w: &mut W, tag: u8, xs: &[T], mut f: impl FnMut(&mut W, &T) -> io::Result<()>) -> io::Result<()> {
-    write_tagged(w, tag, &(xs.len() as u32).to_le_bytes())?;
+    let len = u32::try_from(xs.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "list exceeds u32::MAX"))?;
+    w.write_all(&[tag])?;
+    write_varu32(w, len)?;
     for x in xs { f(w, x)?; }
     Ok(())
 }
 
 fn read_bytes<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
-    let len = u32::from_le_bytes(read_arr(r)?) as usize;
+    let len = read_varu32(r)? as usize;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
     Ok(buf)
@@ -731,13 +866,27 @@ fn read_utf8<R: Read>(r: &mut R) -> io::Result<String> {
 
 fn write_opt_str<W: Write>(w: &mut W, s: Option<&str>) -> io::Result<()> {
     match s {
-        None => w.write_all(&[0]),
-        Some(v) => { w.write_all(&[1])?; write_bytes(w, v.as_bytes()) }
+        None => write_varu32(w, 0),
+        Some(v) => {
+            let len_plus_one = u32::try_from(v.len())
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "string exceeds u32::MAX - 1"))?;
+            write_varu32(w, len_plus_one)?;
+            w.write_all(v.as_bytes())
+        }
     }
 }
 
-fn read_opt_str<R: Read>(r: &mut R) -> io::Result<Option<String>> {
-    if read_u8(r)? == 0 { Ok(None) } else { Ok(Some(read_utf8(r)?)) }
+fn read_opt_str<R: Read>(r: &mut R) -> io::Result<Option<Box<str>>> {
+    let len_plus_one = read_varu32(r)? as usize;
+    if len_plus_one == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len_plus_one - 1];
+    r.read_exact(&mut buf)?;
+    let s = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(s.into_boxed_str()))
 }
 
 fn write_cell_value<W: Write>(w: &mut W, val: &CellValue) -> io::Result<()> {
@@ -764,7 +913,7 @@ fn write_cell_value<W: Write>(w: &mut W, val: &CellValue) -> io::Result<()> {
 fn read_cell_value_bin<R: Read>(r: &mut R) -> io::Result<CellValue> {
     macro_rules! read_list {
         ($variant:ident, $fn:expr) => {{
-            let len = u32::from_le_bytes(read_arr(r)?) as usize;
+            let len = read_varu32(r)? as usize;
             (0..len).map(|_| $fn(r)).collect::<io::Result<Vec<_>>>().map(CellValue::$variant)
         }};
     }

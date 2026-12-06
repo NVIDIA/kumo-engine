@@ -309,7 +309,7 @@ pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
     array.is_null(row) || array.data_type() == &DataType::Null
 }
 
-pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
+pub(super) fn str_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     if is_null(array, row) {
         return Ok(None);
     }
@@ -322,7 +322,11 @@ pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
     } else {
         bail!("expected strings, found {}", array.data_type());
     };
-    Ok(Some(text.to_string()))
+    Ok(Some(text))
+}
+
+pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
+    Ok(str_at(array, row)?.map(str::to_string))
 }
 
 pub(super) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {

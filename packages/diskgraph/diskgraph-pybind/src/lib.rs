@@ -1672,7 +1672,7 @@ fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResu
 }
 
 #[pyfunction]
-#[pyo3(signature = (config_json, history_json, output_dir, *, layout="forward_filled", base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None))]
+#[pyo3(signature = (config_json, history_json, output_dir, *, layout="forward_filled", base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None, allow_mutable_fkeys=false))]
 #[allow(clippy::too_many_arguments)]
 fn materialize_event_tables(
     py: Python<'_>,
@@ -1684,6 +1684,7 @@ fn materialize_event_tables(
     table_suffix: &str,
     partitions: Option<usize>,
     mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
 ) -> PyResult<String> {
     let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
@@ -1702,6 +1703,7 @@ fn materialize_event_tables(
         table_suffix: table_suffix.to_string(),
         partitions,
         mem_budget_mb,
+        allow_mutable_fkeys,
     };
     let output_dir = std::path::PathBuf::from(output_dir);
     let materialized = py
@@ -1734,6 +1736,7 @@ fn materialize_event_tables(
     table_suffix="__events",
     partitions=None,
     mem_budget_mb=None,
+    allow_mutable_fkeys=false,
     col_stats=true,
     cat_count_strategy="hybrid",
     output_dataplane_dir=None,
@@ -1754,6 +1757,7 @@ fn ingest_with_history(
     table_suffix: &str,
     partitions: Option<usize>,
     mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
     col_stats: bool,
     cat_count_strategy: &str,
     output_dataplane_dir: Option<&str>,
@@ -1807,6 +1811,7 @@ fn ingest_with_history(
                 table_suffix: table_suffix.to_string(),
                 partitions,
                 mem_budget_mb,
+                allow_mutable_fkeys,
             };
             let out_path = std::path::Path::new(output_dir);
             let _temp_guard: Option<diskgraph_ingest::versions::TempEventTables>;

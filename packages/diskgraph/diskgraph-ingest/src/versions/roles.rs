@@ -18,19 +18,30 @@ pub(super) fn column_roles(
     table: &TableSpec,
 ) -> Result<ColumnRoles> {
     let sort_keys = sort_key_columns(config, Some(metadata), table)?;
-    build_column_roles(table, &sort_keys)
+    build_column_roles(table, &sort_keys, false)
 }
 
 pub(super) fn config_column_roles(
     config: &GraphConfig,
     table: &TableSpec,
 ) -> Result<ColumnRoles> {
-    let sort_keys = sort_key_columns(config, None, table)?;
-    build_column_roles(table, &sort_keys)
+    config_column_roles_with_fkeys(config, table, false)
 }
 
-fn build_column_roles(table: &TableSpec, sort_keys: &[String]) -> Result<ColumnRoles> {
-    let fkeys = table.fkeys.iter().map(|f| &f.src_column);
+pub(super) fn config_column_roles_with_fkeys(
+    config: &GraphConfig,
+    table: &TableSpec,
+    allow_mutable_fkeys: bool,
+) -> Result<ColumnRoles> {
+    let sort_keys = sort_key_columns(config, None, table)?;
+    build_column_roles(table, &sort_keys, allow_mutable_fkeys)
+}
+
+fn build_column_roles(
+    table: &TableSpec,
+    sort_keys: &[String],
+    allow_mutable_fkeys: bool,
+) -> Result<ColumnRoles> {
     let mut roles = HashMap::new();
     let mut add = |columns: Vec<&String>, role: (&'static str, &'static str)| {
         for column in columns {
@@ -41,7 +52,10 @@ fn build_column_roles(table: &TableSpec, sort_keys: &[String]) -> Result<ColumnR
         table.primary_key.iter().collect(),
         (reasons::PRIMARY_KEY, "the primary key"),
     );
-    add(fkeys.collect(), (reasons::FOREIGN_KEY, "a foreign key"));
+    if !allow_mutable_fkeys {
+        let fkeys = table.fkeys.iter().map(|f| &f.src_column);
+        add(fkeys.collect(), (reasons::FOREIGN_KEY, "a foreign key"));
+    }
     add(
         table.create_time.iter().collect(),
         (reasons::CREATE_TIME, "the create time"),

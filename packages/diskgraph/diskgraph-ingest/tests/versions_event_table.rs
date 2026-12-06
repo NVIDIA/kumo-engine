@@ -746,3 +746,95 @@ fn subtick_clock_alignment_float16_utf8view_unified_rejection_and_consistency() 
 
     Ok(())
 }
+
+#[test]
+fn mutable_foreign_key_opt_in_migrates_fk_and_ingests() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (groups_p, users_p, tickets_p, audit_p) = (
+        dir.path().join("groups.parquet"),
+        dir.path().join("users.parquet"),
+        dir.path().join("tickets.parquet"),
+        dir.path().join("audit.parquet"),
+    );
+    write_parquet(&groups_p, vec![("id", i64a(&[10, 20])), ("name", stra(&["Group A", "Group B"]))])?;
+    write_parquet(&users_p, vec![("id", i64a(&[100])), ("name", stra(&["alice"]))])?;
+    write_parquet(&tickets_p, vec![
+        ("id", i64a(&[1, 2])),
+        ("created_at", tsa(&[500, 600])),
+        ("requester_id", i64a(&[100, 100])),
+        ("assignment_group", i64a(&[20, 10])),
+        ("title", stra(&["t1", "t2"])),
+    ])?;
+    write_audit_s(&audit_p, &[(1, "assignment_group", Some("10"), Some("20"), 1_000)])?;
+
+    let config: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "mutable_fk",
+        "num_shards": 2,
+        "tables": [
+            {
+                "name": "groups", "primary_key": "id",
+                "columns": [col_spec("id", "int64"), col_spec("name", "string")],
+                "source": {"type": "parquet", "paths": [groups_p.to_str().unwrap()]}
+            },
+            {
+                "name": "users", "primary_key": "id",
+                "columns": [col_spec("id", "int64"), col_spec("name", "string")],
+                "source": {"type": "parquet", "paths": [users_p.to_str().unwrap()]}
+            },
+            {
+                "name": "tickets", "primary_key": "id", "create_time": "created_at",
+                "columns": [
+                    col_spec("id", "int64"), col_spec("created_at", "timestamp"),
+                    col_spec("requester_id", "int64"), col_spec("assignment_group", "int64"),
+                    col_spec("title", "string")
+                ],
+                "fkeys": [
+                    {"src_column": "requester_id", "dst_table": "users"},
+                    {
+                        "src_column": "assignment_group", "dst_table": "groups",
+                        "reverse": {"time": {"table": "tickets", "column": "created_at", "unit": "s"}}
+                    }
+                ],
+                "source": {"type": "parquet", "paths": [tickets_p.to_str().unwrap()]}
+            }
+        ]
+    }))?;
+    let spec = audit_spec("tickets", &[&audit_p])?;
+
+    // Refused by default (allow_mutable_fkeys = false).
+    let refused_out = dir.path().join("refused");
+    let err = materialize_event_tables(&config, &spec, &refused_out, &EventTableOptions::default()).unwrap_err();
+    assert!(err.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::FOREIGN_KEY));
+    assert!(!refused_out.exists());
+
+    // Succeeds when allow_mutable_fkeys = true, migrates assignment_group FK to tickets__events.
+    let mat = materialize_event_tables(
+        &config,
+        &spec,
+        &dir.path().join("ok"),
+        &EventTableOptions { allow_mutable_fkeys: true, partitions: Some(2), ..Default::default() },
+    )?;
+    let tickets_tbl = mat.config.tables.iter().find(|t| t.name == "tickets").unwrap();
+    assert_eq!(
+        tickets_tbl.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["id", "created_at", "requester_id", "title"]
+    );
+    assert_eq!(tickets_tbl.fkeys.len(), 1);
+    assert_eq!(tickets_tbl.fkeys[0].src_column, "requester_id");
+
+    let ev_tbl = mat.config.tables.iter().find(|t| t.name == "tickets__events").unwrap();
+    assert_eq!(ev_tbl.fkeys.len(), 2);
+    let moved = ev_tbl.fkeys.iter().find(|fk| fk.src_column == "assignment_group").unwrap();
+    assert_eq!(moved.dst_table, "groups");
+    assert_eq!(
+        moved.reverse.as_ref().and_then(|d| d.time.as_ref()).map(|t| (t.table.as_str(), t.column.as_str(), t.unit.as_str())),
+        Some(("tickets__events", "at", "s"))
+    );
+
+    let index_dir = dir.path().join("index");
+    ingest_config(mat.config, &index_dir)?;
+    let reader = GraphIndexReader::open(&index_dir.join("index_metadata.json"), &index_dir)?;
+    assert!(reader.metadata().edge_relations.iter().any(|r| r.src_type == "tickets__events" && r.dst_type == "groups"));
+    assert!(reader.metadata().edge_relations.iter().any(|r| r.src_type == "tickets" && r.dst_type == "tickets__events"));
+    Ok(())
+}

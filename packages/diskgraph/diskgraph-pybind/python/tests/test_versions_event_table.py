@@ -422,3 +422,100 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_l"), layout="bogus")
     with pytest.raises(diskgraph.DiskgraphConfigError, match="unknown event table base_state"):
         diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_b"), base_state="bogus")
+
+
+def test_mutable_foreign_key_end_to_end_pit_traversal(tmp_path):
+    groups_p = tmp_path / "groups.parquet"
+    tickets_p = tmp_path / "tickets.parquet"
+    audit_p = tmp_path / "audit.parquet"
+
+    pq.write_table(
+        pa.table({
+            "id": pa.array([10, 20], pa.int64()),
+            "name": pa.array(["Group A", "Group B"], pa.string()),
+        }),
+        groups_p,
+    )
+    pq.write_table(
+        pa.table({
+            "id": pa.array([1, 2], pa.int64()),
+            "created_at": pa.array([500, 500], pa.timestamp("s")),
+            "assignment_group": pa.array([20, 10], pa.int64()),
+            "title": pa.array(["t1", "t2"], pa.string()),
+        }),
+        tickets_p,
+    )
+    hist = _write_history(audit_p, [(1, "assignment_group", "10", "20", 1_000)], table="tickets")
+    cfg = json.dumps({
+        "dataset_name": "mutable_fk_py",
+        "num_shards": 2,
+        "tables": [
+            {
+                "name": "groups",
+                "primary_key": "id",
+                "columns": [
+                    {"name": "id", "ingested_dtype": "int64"},
+                    {"name": "name", "ingested_dtype": "string", "semantic_type": "categorical"},
+                ],
+                "source": {"type": "parquet", "paths": [str(groups_p)]},
+            },
+            {
+                "name": "tickets",
+                "primary_key": "id",
+                "create_time": "created_at",
+                "columns": [
+                    {"name": "id", "ingested_dtype": "int64"},
+                    {"name": "created_at", "ingested_dtype": "timestamp"},
+                    {"name": "assignment_group", "ingested_dtype": "int64"},
+                    {"name": "title", "ingested_dtype": "string"},
+                ],
+                "fkeys": [{
+                    "src_column": "assignment_group",
+                    "dst_table": "groups",
+                    "reverse": {"time": {"table": "tickets", "column": "created_at", "unit": "s"}},
+                }],
+                "source": {"type": "parquet", "paths": [str(tickets_p)]},
+            },
+        ],
+    })
+
+    # Default allow_mutable_fkeys=False refuses foreign key mutations.
+    refused_idx = tmp_path / "refused_idx"
+    with pytest.raises(diskgraph.DiskgraphDataError):
+        diskgraph.ingest_with_history(cfg, hist, str(refused_idx), mode="event_table")
+    assert not refused_idx.exists()
+
+    # Opt-in allow_mutable_fkeys=True ingests & enables PIT FK traversal tickets -> tickets__events -> groups.
+    idx_dir = tmp_path / "mutable_fk_idx"
+    res = json.loads(
+        diskgraph.ingest_with_history(
+            cfg, hist, str(idx_dir), mode="event_table", allow_mutable_fkeys=True
+        )
+    )
+    assert res["event_tables"]["status"] == "ok"
+
+    engine = diskgraph.SamplerEngine(str(idx_dir))
+    rel_ev = _find_rel(engine, "tickets", "tickets__events")
+    rel_grp = _find_rel(engine, "tickets__events", "groups")
+    plan = {
+        "layers": [
+            {
+                "fanouts": {rel_ev: {"fanout": 1, "mode": "temporal_most_recent", "absent_key_policy": "reject_plan"}},
+                "default_fanout": None,
+            },
+            {
+                "fanouts": {rel_grp: {"fanout": 1, "mode": "temporal_most_recent", "absent_key_policy": "uniform_fallback"}},
+                "default_fanout": None,
+            },
+        ]
+    }
+    t1_nid, t2_nid = engine.lookup_node_ids("tickets", pa.array([1, 2], pa.int64()))
+
+    g_at_t1 = _sample_feats(engine, {"tickets": [t1_nid]}, plan, {"tickets": [700]})["groups"]
+    g_at_t2 = _sample_feats(engine, {"tickets": [t1_nid]}, plan, {"tickets": [1_500]})["groups"]
+    assert (g_at_t1["id"][0].as_py(), g_at_t1["name"][0].as_py()) == (10, "Group A")
+    assert (g_at_t2["id"][0].as_py(), g_at_t2["name"][0].as_py()) == (20, "Group B")
+
+    for tau in [700, 1_500]:
+        g2 = _sample_feats(engine, {"tickets": [t2_nid]}, plan, {"tickets": [tau]})["groups"]
+        assert (g2["id"][0].as_py(), g2["name"][0].as_py()) == (10, "Group A")
