@@ -156,8 +156,8 @@ class DataPrepExamplesTest(unittest.TestCase):
                     callback(event)
             return SimpleNamespace(id='build-1')
 
-        env = dict(warnings=warnings, graph=SimpleNamespace(snapshot=snapshot,
-                                                           edges=[object()] if links else []),
+        graph = SimpleNamespace(snapshot=snapshot, edges=[object()] if links else [])
+        env = dict(warnings=warnings, graph=graph,
                    ACCEPTED_DATA_WARNINGS=accepted, DATA_LOSS_ACCEPTED=True,
                    reached_training=lambda: trained.append(True))
         if should_stop:
