@@ -16,6 +16,8 @@ Workload generator, isolated-subprocess benchmark runner, GPU GNN training worke
 | `bench.py` | Isolated-subprocess orchestrator measuring 50 ms polled `peak_ssd_mb`, final SSD breakdown, `peak_rss_mb`, CPU%, `/proc/self/io`, warm & cold-NVMe sampling, TT-gen, GPU training, oracle check, and SoL efficiency. |
 | `train_gpu.py` | CUDA/CPU PyTorch `HeteroGNN` worker with vectorized Arrow featurization, H2D transfers, and `torch.cuda.synchronize()` step/data-vs-compute timing. |
 | `sol.py` | Analytical Speed-of-Light model for Storage, Build (1T/MT), and Cold-NVMe Sampling with optional `--probe-hw`. |
+| `gen_itsm_cfp.py` | Vectorized 21-table / 37-FK enterprise ITSM Change-Failure-Prediction (CFP) generator with unified & per-table `sys_audit` (`--base-state latest\|initial`). |
+| `itsm_bench.py` | End-to-end multi-table ITSM CFP benchmark comparing `baseline`, `versions` (on `initial`), `event_table_ff`, `event_table_ff_mutfk`, and `event_table_sparse_mutfk` with 3-hop HeteroGNN GPU training and optional cgroup RAM cap. |
 
 ## 1. Generate Workload
 
@@ -47,6 +49,24 @@ python bench.py \
 ```bash
 python sol.py --probe-hw --workload <data-dir>/synth_100k/workload_meta.json \
   --measured <work-dir>/run_100k/results.json --ram-cap-gb 1.0
+```
+
+## 4. Multi-Table ITSM CFP Benchmark (21 Tables, Unified + Per-Table Audit)
+
+```bash
+# Latest base state (event_table modes + mutable FKs + 3-hop CFP GPU training):
+python itsm_bench.py \
+  --data-dir <data-dir>/itsm_scale10 --work-dir <work-dir>/itsm_latest \
+  --scale 10 --base-state latest \
+  --modes baseline,event_table_ff,event_table_ff_mutfk,event_table_sparse_mutfk \
+  --cold-sampling --memory-max 2G --epochs 3 --steps-per-epoch 100 --verify-oracle
+
+# Initial base state (includes PR #594 `versions` sidecar on per-table non-FK split):
+python itsm_bench.py \
+  --data-dir <data-dir>/itsm_scale1_init --work-dir <work-dir>/itsm_init \
+  --scale 1 --base-state initial \
+  --modes baseline,versions,event_table_ff,event_table_ff_mutfk \
+  --epochs 3 --steps-per-epoch 100 --verify-oracle
 ```
 
 ## Metric Legend
