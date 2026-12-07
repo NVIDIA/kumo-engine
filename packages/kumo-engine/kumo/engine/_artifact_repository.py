@@ -205,6 +205,7 @@ class ArtifactRepository:
         Raises:
             ValueError: Metadata is missing, incompatible, or malformed.
         """
+        manifest: dict[str, Any] | None
         if handle.kind == "snapshot":
             from kumo.engine._snapshot_io import read
 
@@ -780,10 +781,11 @@ class ArtifactRepository:
             ):
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
-            filesystem, root = _location(self.connector, handle.path)
             digest = hashlib.sha256()
             folder = "index" if handle.kind == "snapshot" else "files"
-            remote = f"{root}/{handle.generation}/{folder}/{name}"
+            filesystem, remote = _location(
+                self.connector, f"{handle.path}/{handle.generation}/{folder}/{name}"
+            )
             with (
                 filesystem.open_input_stream(remote) as reader,
                 target.open("wb") as writer,
