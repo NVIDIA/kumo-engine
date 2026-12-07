@@ -313,9 +313,12 @@ Leakage causes to screen for:
 - A feature directly or indirectly contains the future target.
 - An event timestamp marks the start of a period while another column summarizes what happened
   by the end of that period.
-- A supposedly static entity column is overwritten over time, so the historical value is not
-  recoverable. Flagged at the graph gate (`kumo-data-science/SKILL.md` Node 1c, current-state
-  attributes); the user decides.
+- A supposedly static entity column is overwritten over time, so its current value cannot
+  represent past anchors. Apply the graph gate (`kumo-data-science/SKILL.md` Node 1c,
+  current-state attributes): without history, flag and ask; with its time-stamped history in
+  the confirmed graph, propose excluding the current-value feature and carry the confirmed
+  exclusion into the positional column list. Adding history does not make today's value safe.
+  A query-required column cannot be silently dropped; stop for the user's query/graph decision.
 - Training and holdout periods overlap or are ordered incorrectly.
 
 Fix the source timeline or drop the leaking field. Do not compensate with model tuning.
@@ -327,6 +330,39 @@ on Oct 1, use a boundary of `2025-09-30 23:59:59` rather than midnight on Oct 1.
 
 If no table in the schema has a usable timestamp, a temporal query cannot be posed — surface
 this to the user rather than proceeding.
+
+### Current-state selection examples
+
+These are alternative **confirmed** proposals for a temporal query that does not reference
+`current_status`. The column list is the selected source columns, not a runtime filter.
+
+#### History present: confirmed exclusion
+
+The confirmed graph includes time-stamped status history. The proposal lists
+`customers.current_status` under `Excluded columns`; the customer table must not restore it:
+
+```python
+customers = kumo.Table.from_source_table(
+    connector['customers'], ['customer_id', 'created_at'],
+    primary_key='customer_id', time_column='created_at',
+)
+```
+
+#### History absent: flag-only confirmed selection
+
+The proposal flags `customers.current_status`; the user has not chosen to exclude it or add
+history. Preserve the existing flag-only selection rather than silently dropping it:
+
+```python
+customers = kumo.Table.from_source_table(
+    connector['customers'], ['customer_id', 'created_at', 'current_status'],
+    primary_key='customer_id', time_column='created_at',
+)
+```
+
+If `current_status` is the target or any other query-required column, the history-present
+exclusion example is not applicable. Stop at the proposal for a query/graph decision; do not
+silently drop the query-required column or generate contradictory instructions.
 
 ---
 

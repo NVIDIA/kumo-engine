@@ -135,8 +135,10 @@ per link with the exact non-null and matched counts the user reviewed; changed c
 a new decision. Preserve §0.1's default stops and confirmation requirements. When a query fails,
 returns no usable counts, or lacks permission, name the unresolved check and raise before
 snapshot/training; never report success or train on `coverage: not measured yet`. The notebook
-contains executable adapted checks, not a request for the user to write SQL. All reads are
-read-only evidence: no filtering, casting or padding changes the model input or confirmed graph.
+contains executable adapted checks, not a request for the user to write SQL. Live counts do not
+approve a reused snapshot build: apply `kumoai-reference/references/kumo_finetuning_sdk.md` §7's
+reuse/completion-evidence stop before generating tables or training. All reads are read-only
+evidence: no filtering, casting or padding changes the model input or confirmed graph.
 
 ---
 

@@ -438,9 +438,10 @@ import warnings
 # (troubleshooting_signals.md §1a). Stop here, before any training, so the user decides first.
 DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
                  'invalid values found', 'non-null rows')
+snapshot_events = []
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter('always')
-    snapshot = graph.snapshot()
+    snapshot = graph.snapshot(callbacks=[snapshot_events.append])
 for w in caught:
     print(f'{w.category.__name__}: {w.message}')
 data_problems = [str(w.message) for w in caught
@@ -449,6 +450,11 @@ unreviewed = [message for message in data_problems if message not in ACCEPTED_DA
 if unreviewed:
     raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
                        + '\n'.join(unreviewed))
+ended = [event for event in snapshot_events if event.name == 'snapshot_ended'
+         and event.params.get('snapshot_id') == snapshot.id]
+if graph.edges and (len(ended) != 1 or ended[0].params.get('reused') is not False):
+    raise RuntimeError('Live-source counts do not approve a reused or unverified snapshot build; '
+                       'stopped before training. Establish build-specific evidence first.')
 
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
@@ -459,7 +465,7 @@ prediction_table = pquery.generate_prediction_table(
 Source: shipped package (`kumo.engine.graph`, `kumo.engine.pquery.predictive_query`):
 
 ```
-Graph.snapshot()
+Graph.snapshot(timestamp_precision='seconds', *, record_sources=True, mlops=None, callbacks=())
 PredictiveQuery.generate_training_table(snapshot, plan=None)
 PredictiveQuery.generate_prediction_table(snapshot, *, prediction_time=None, plan=None)
 ```
@@ -468,7 +474,18 @@ PredictiveQuery.generate_prediction_table(snapshot, *, prediction_time=None, pla
   `generate_prediction_table`.
 - `graph.snapshot()` reads every table through its connector and builds an on-disk DiskGraph index
   under the scratch directory. An unchanged valid snapshot is reused on later runs, and its data
-  warnings are raised again.
+  warnings are raised again. Reuse is keyed by source versions, not by a live link probe.
+- **Live counts do not approve a reused build.** Snowflake views use hour-bucket versions, so a
+  view can change while `snapshot()` still reuses an older build. Capture the supported
+  `snapshot_ended` callback's `snapshot_id` and `reused` flag as above. For a graph with links,
+  reuse or missing completion evidence stops before table generation/training; accepting a
+  warning or current live counts does not override that stop. No public per-link match-count
+  accessor was found on `GraphSnapshot`; do not invent one, use private cache internals, or
+  treat `source_changes()` as build-count evidence. Establish counts for the actual build or
+  an immutable source state shared by measurement and ingestion before revising this guard.
+  Do not delete caches or force a rebuild on the user's behalf. A fresh build still does not
+  make a live probe atomic with ingestion; retain the final-read race limitation in
+  `troubleshooting_signals.md` §2.
 - **The snapshot cell stops on a data warning.** Repeated or missing primary keys, unparseable
   values and unmatched foreign keys are warnings, not errors: without the stop the notebook trains
   on what is left. `ACCEPTED_DATA_WARNINGS = set()` goes in the config cell. Add an exact warning
@@ -784,9 +801,10 @@ if type_warnings:
 PREDICTION_TIME = datetime(2026, 8, 1)
 DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
                  'invalid values found', 'non-null rows')
+snapshot_events = []
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter('always')
-    snapshot = graph.snapshot()
+    snapshot = graph.snapshot(callbacks=[snapshot_events.append])
 for w in caught:
     print(f'{w.category.__name__}: {w.message}')
 data_problems = [str(w.message) for w in caught
@@ -795,6 +813,11 @@ unreviewed = [message for message in data_problems if message not in ACCEPTED_DA
 if unreviewed:
     raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
                        + '\n'.join(unreviewed))
+ended = [event for event in snapshot_events if event.name == 'snapshot_ended'
+         and event.params.get('snapshot_id') == snapshot.id]
+if graph.edges and (len(ended) != 1 or ended[0].params.get('reused') is not False):
+    raise RuntimeError('Live-source counts do not approve a reused or unverified snapshot build; '
+                       'stopped before training. Establish build-specific evidence first.')
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
     snapshot, prediction_time=PREDICTION_TIME,       # NAIVE datetime, inside the event history
@@ -931,7 +954,9 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
       above 50% coverage. Changed approved counts require a new decision. If the measured source
       state cannot be pinned for the snapshot, re-run the probe in the snapshot cell immediately
       before `graph.snapshot()`, retaining the reviewed counts. Changes after that final read
-      are not detected; this is not an atomic consistent-read guarantee
+      are not detected; this is not an atomic consistent-read guarantee. Live counts also do
+      not cover a reused build: apply the §7 reuse/completion-evidence stop before training,
+      including when a Snowflake view's hour-bucket version has not changed
       (`troubleshooting_signals.md` §2).
 - [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
       notebook stops when it repeats (`troubleshooting_signals.md` §1).

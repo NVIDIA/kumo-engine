@@ -7,7 +7,7 @@ description: "Use for KumoAI graphs and predictive models on relational data in 
 
 ## Build marker
 
-**`SKILL-BUILD: 2026-12-03-b8f03724-dirty`**
+**`SKILL-BUILD: 2026-12-07-5adbface-dirty`**
 
 Quote this string verbatim whenever asked which build of the skill is loaded. If you cannot read
 it from this file, you have not loaded the skill — say so rather than guessing.
@@ -192,19 +192,25 @@ for every included table and add an `Excluded columns` section to the proposal.
   other candidate feature whose value is determined only after that time: the interval's realized
   duration, or a summary of the completed interval. At the row timestamp those values are future
   information. Decide by semantic role, never by matching column names.
-- For a query with a time window, flag every **current-state attribute**: a column on a
+- For a query with a time window, identify every **current-state attribute**: a column on a
   one-row-per-entity table that describes a state the entity can move in and out of (status,
-  plan, tier, stage, active or closed flag, current balance), when the confirmed graph does not
-  use that attribute's past values with the times they took effect. A creation or signup date does
-  not count: it dates the row, not the value. An end-time column alone does not establish the
-  attribute's history either; `created_at` and `closed_at` do not show when a current status changed. Such a column holds only today's value, so every past
-  anchor in training sees today's state — leakage when the state follows the outcome (a status
-  set by recent activity, for a churn or activity target). Fixed traits (birth year, signup
-  channel) are not flagged. List each under a `Flagged columns` section as
-  `<table>.<column> — current-state attribute, <row count> rows, no history [inferred]` and ask
-  whether its past values exist, for example as a history table with a time column. Flag only:
-  it stays selected unless the user chooses to leave it out or adds the history table to the
-  confirmed graph. History elsewhere in the source does not remove the flag.
+  plan, tier, stage, active or closed flag, current balance). A creation or signup date does not
+  record when that value took effect. An end-time column alone does not establish the attribute's
+  history either; `created_at` and `closed_at` do not show when a current status changed. Today's
+  value can leak later state at past anchors, even after a separate history table is added.
+  Fixed traits (birth year, signup channel) are not flagged.
+  - **History absent from the confirmed graph:** preserve the flag-only behavior. List each as
+    `<table>.<column> — current-state attribute, <row count> rows, no history [inferred]` under
+    `Flagged columns`, ask whether time-stamped past values exist, and keep the column selected
+    unless the user chooses to leave it out. History merely present elsewhere in the source
+    does not remove the flag.
+  - **Its time-stamped history is in the confirmed graph:** propose excluding the corresponding
+    current-value feature under `Excluded columns`, with the reason that adding history does
+    not make today's value safe at past anchors. After confirmation, carry that exclusion into
+    the table's explicit positional column list; do not silently restore it during generation.
+    This does not authorize dropping the query's target or any other query-required column.
+    If the current-value column is required by the query, keep it available and stop for a user
+    decision on the query or graph; do not silently drop it or proceed with conflicting rules.
 - Separate the target column from columns derived from it; both rules apply at once.
   - The target column itself **always stays** in the positional column list. The query references
     it by name, so dropping it fails with a missing column.

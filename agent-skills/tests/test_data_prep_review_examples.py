@@ -63,8 +63,12 @@ class DataPrepExamplesTest(unittest.TestCase):
             exec(compile(code, '<documented cell>', 'exec'), env)
         return output.getvalue()
 
-    def link_cell(self):
-        return block(SKILLS / 'hosts/snowflake-coco/runtime.md', '### 3.2 Link check')
+    def link_cell(self, accepted=None):
+        code = block(SKILLS / 'hosts/snowflake-coco/runtime.md', '### 3.2 Link check')
+        if accepted is not None:
+            self.assertIn('ACCEPTED_LINK_COUNTS = {}', code)
+            code = code.replace('ACCEPTED_LINK_COUNTS = {}', f'ACCEPTED_LINK_COUNTS = {accepted!r}')
+        return code
 
     def link_env(self, child, parent):
         reader = Session()
@@ -83,10 +87,22 @@ class DataPrepExamplesTest(unittest.TestCase):
         self.assertIn('0 of 0 non-null rows matched', out)
         self.assertIn('0 unmatched rows', out)
 
-    def test_partial_link_reports_unmatched_and_null(self):
-        out = self.run_cell(self.link_cell(), **self.link_env(['a', 'x', None], ['a']))
+    def test_partial_link_reports_unmatched_and_null_after_specific_approval(self):
+        link = ('<child>', '<fk>', '<parent>', '<pk>')
+        out = self.run_cell(self.link_cell({link: (2, 1)}), **self.link_env(['a', 'x', None], ['a']))
         self.assertIn('1 of 2 non-null rows matched (50.0%)', out)
         self.assertIn('1 unmatched rows, 1 distinct unmatched values; 1 null', out)
+
+    def test_snowflake_sixty_percent_link_requires_exact_count_approval(self):
+        link = ('<child>', '<fk>', '<parent>', '<pk>')
+        child = ['a'] * 60 + ['x'] * 40
+        for approved in [{}, {link: (100, 59)}, {link: (101, 60)},
+                         {('other', '<fk>', '<parent>', '<pk>'): (100, 60)}]:
+            with self.subTest(approved=approved):
+                with self.assertRaisesRegex(RuntimeError, 'unreviewed counts.*stopped before snapshot'):
+                    self.run_cell(self.link_cell(approved), **self.link_env(child, ['a']))
+        self.assertIn('60 of 100 non-null rows matched (60.0%)', self.run_cell(
+            self.link_cell({link: (100, 60)}), **self.link_env(child, ['a'])))
 
     def test_failed_comparison_preserves_cause_and_names(self):
         error = ValueError('incompatible columns')
@@ -126,15 +142,22 @@ class DataPrepExamplesTest(unittest.TestCase):
             yield heading, 'DATA_WARNINGS =' + example.split('\nDATA_WARNINGS =', 1)[1].split(
                 'training_table =', 1)[0]
 
-    def run_snapshot(self, cell, messages, accepted, should_stop=False):
+    def run_snapshot(self, cell, messages, accepted, should_stop=False, *, reused=False,
+                     completion=True, event_id='build-1', links=True):
         trained = []
 
-        def snapshot():
+        def snapshot(*, callbacks):
             for message in messages:
                 warnings.warn(message)
-            return object()
+            if completion:
+                event = SimpleNamespace(name='snapshot_ended',
+                                        params={'snapshot_id': event_id, 'reused': reused})
+                for callback in callbacks:
+                    callback(event)
+            return SimpleNamespace(id='build-1')
 
-        env = dict(warnings=warnings, graph=SimpleNamespace(snapshot=snapshot),
+        env = dict(warnings=warnings, graph=SimpleNamespace(snapshot=snapshot,
+                                                           edges=[object()] if links else []),
                    ACCEPTED_DATA_WARNINGS=accepted, DATA_LOSS_ACCEPTED=True,
                    reached_training=lambda: trained.append(True))
         if should_stop:
@@ -175,6 +198,57 @@ class DataPrepExamplesTest(unittest.TestCase):
                     self.assertIn(message, error)
                     self.assertNotIn(approved, error)
                     self.run_snapshot(cell, [approved, message], {approved, message})
+
+    def test_reused_snapshot_is_not_approved_by_live_counts_or_warning_acceptance(self):
+        # Live view: 100/100 match. The cached build can still be the older 90/100 build.
+        # This live probe passes, and that is deliberately insufficient to approve reuse.
+        self.assertIn('100 of 100 non-null rows matched', self.run_cell(
+            self.link_cell(), **self.link_env(['a'] * 100, ['a'])))
+        approved_warning = 'Snapshot contains 2 duplicate primary-key row(s) for orders.id'
+        for heading, cell in self.snapshot_cells():
+            for messages, accepted in [([], set()), ([approved_warning], {approved_warning})]:
+                with self.subTest(section=heading, accepted=accepted):
+                    error = self.run_snapshot(cell, messages, accepted, should_stop=True, reused=True)
+                    self.assertIn('reused or unverified snapshot build', error)
+
+    def test_missing_or_wrong_snapshot_completion_evidence_stops(self):
+        for heading, cell in self.snapshot_cells():
+            for evidence in [dict(completion=False), dict(event_id='older-build'), dict(reused=None)]:
+                with self.subTest(section=heading, evidence=evidence):
+                    self.run_snapshot(cell, [], set(), should_stop=True, **evidence)
+
+    def test_linkless_snapshot_does_not_require_link_count_evidence(self):
+        for heading, cell in self.snapshot_cells():
+            with self.subTest(section=heading):
+                self.run_snapshot(cell, [], set(), reused=True, links=False)
+
+    def test_snapshot_guard_uses_the_sdk_completion_event_contract(self):
+        graph_source = (SKILLS.parents[1] / 'packages/kumo-engine/kumo/engine/graph.py').read_text()
+        self.assertIn("events.emit('snapshot_ended', params={", graph_source)
+        self.assertIn("'snapshot_id': snapshot_id, 'reused': existing is not None", graph_source)
+        for _, cell in self.snapshot_cells():
+            self.assertIn('snapshot = graph.snapshot(callbacks=[snapshot_events.append])', cell)
+
+    def test_confirmed_history_selection_examples_carry_explicit_columns(self):
+        path = REFERENCE / 'graph_construction.md'
+        cases = [
+            ('#### History present: confirmed exclusion', ['customer_id', 'created_at']),
+            ('#### History absent: flag-only confirmed selection',
+             ['customer_id', 'created_at', 'current_status']),
+        ]
+        for heading, expected in cases:
+            with self.subTest(case=heading):
+                tables = []
+
+                def construct(source, columns, **kwargs):
+                    tables.append((source, columns, kwargs))
+                    return object()
+
+                self.run_cell(block(path, heading),
+                              kumo=SimpleNamespace(Table=SimpleNamespace(from_source_table=construct)),
+                              connector={'customers': 'confirmed source'})
+                self.assertEqual(tables, [('confirmed source', expected, {
+                    'primary_key': 'customer_id', 'time_column': 'created_at'})])
 
     def test_complete_example_semantic_warning_stops_before_materialization(self):
         example = block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example')

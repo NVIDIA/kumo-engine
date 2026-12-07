@@ -218,7 +218,9 @@ formats/types, resource limits or reader errors prevent a required measurement, 
 unresolved and emit a raising guard before
 snapshot/training. Never silently skip a check, invent zero counts, or train with coverage still
 `not measured yet`. The emitted artifact must contain the adapted checks, not just a comment
-asking the user to implement them. Diagnostics never change source data or graph choices.
+asking the user to implement them. Live counts do not approve a reused snapshot build: apply
+`kumoai-reference/references/kumo_finetuning_sdk.md` §7's reuse/completion-evidence stop before
+generating tables or training. Diagnostics never change source data or graph choices.
 
 ---
 

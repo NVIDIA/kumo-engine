@@ -230,13 +230,25 @@ recovered in the notebook, and that the fix is upstream: load or store
 `<table>.<fkey>` as text so the zeros survive. Otherwise the link is wrong, or the parent rows are
 missing. Do not cast or pad either side in the notebook.
 
-**Final recheck, not a consistent-read guarantee.** The approved counts must apply to the state
-read by the snapshot. If that state cannot be pinned, emit this probe again in the snapshot cell,
-immediately before `graph.snapshot()`, retaining the user-approved counts rather than overwriting
-them with the new measurements. Any changed approved measurement stops for a new decision.
-Do not leave an earlier probe cell as the only check. This narrows but does not close the race:
-source changes after the final read are not detected. Do not claim the probe and snapshot are
-atomic or that these scalar counts identify an immutable set of rows.
+**Reused builds are not covered by live-source counts.** Snowflake views receive an hour-bucket
+source version. A build taken at 10:01 with 90/100 matches can therefore be reused at 10:05 even
+if the live view now has 100/100 matches. Approval of the live counts does not approve that build,
+including when the final live probe succeeds. The SDK reports reuse through `snapshot_ended`
+callbacks, but `GraphSnapshot` has no public per-link match-count accessor established here.
+Use the §7 guard in `kumo_finetuning_sdk.md`: graphs with links stop before generating tables or
+training on a reused build or missing completion evidence. Do not bypass it with accepted live
+counts, a warning approval, an unchanged hour-bucket version, or `source_changes()` output.
+Build-specific counts or an immutable source state shared by the probe and ingestion must be
+established before changing that stop; do not invent snapshot statistics APIs or delete caches.
+
+**Final recheck, not a consistent-read guarantee.** For a fresh build, emit this probe again in
+the snapshot cell immediately before `graph.snapshot()` unless the same immutable source state
+is pinned for both reads. Retain the user-approved counts rather than overwriting them with the
+new measurements. Any changed approved measurement stops for a new decision. Do not leave an
+earlier probe cell as the only check. This narrows but does not close the race: source changes
+after the final read are not detected. It also does not establish what an older reused build
+contains. Do not claim the probe and snapshot are atomic or that scalar counts identify an
+immutable set of rows.
 
 A link that loses fewer rows than that passes the snapshot silently. The host runtime's link
 check cell, run after `graph.validate()` and before the snapshot, counts matched, unmatched and

@@ -158,6 +158,7 @@ def q(name):
 
 graph.validate()    # reject incompatible key types before SQL can coerce them into a match
 LINKS = [('<child>', '<fk>', '<parent>', '<pk>')]    # every confirmed link, names as in the catalog
+ACCEPTED_LINK_COUNTS = {}   # (child, fk, parent, pk): (non_null, matched), only after user approval
 for child, fk, parent, pk in LINKS:
     try:
         r = connector.session().sql(
@@ -176,6 +177,11 @@ for child, fk, parent, pk in LINKS:
     print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
           f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
           f'unmatched values; {r["N"] - r["NON_NULL"]} null')
+    link, counts = (child, fk, parent, pk), (r['NON_NULL'], matched)
+    if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
+            and ACCEPTED_LINK_COUNTS.get(link) != counts):
+        raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
+                           f'unreviewed counts {counts}; stopped before snapshot/training.')
 ```
 
 **Read its output before anything else the run reports.** Every link's line goes into your reply
@@ -184,7 +190,12 @@ lead the reply with the table, column, unmatched rows and distinct values, say t
 parent rows missing from the parent table, values that differ in format (`007` vs `7`), or a wrong
 link when few or none match — and ask the user to choose: fix the source upstream, correct the
 link, or continue knowing those rows get no edge. Stop there; a fix to an unrelated code error
-waits for their answer. Never filter the rows, add parents, or cast either side in the notebook.
+waits for their answer. Only after the user accepts this measured loss, record that link's exact
+`(non_null, matched)` counts in `ACCEPTED_LINK_COUNTS`; never populate it automatically from the
+current results. Changed counts or another link require a new decision, even above 50% coverage.
+Live-source approvals do not approve an older reused snapshot build; apply the snapshot reuse
+guard in `kumoai-reference/references/kumo_finetuning_sdk.md` §7 before training. Never filter
+the rows, add parents, or cast either side in the notebook.
 
 
 ---
