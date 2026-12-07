@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end multi-table ITSM Change-Failure-Prediction (CFP) history benchmark.
 
-Benchmarks `baseline`, `versions` (PR #594 sidecar on `--base-state initial`),
-`event_table_ff`, `event_table_ff_mutfk`, and `event_table_sparse_mutfk` across:
+Benchmarks `baseline`, `versions` (PR #594 sidecar on `--base-state latest`),
+`event_table_ff`, and `event_table_ff_mutfk` across:
   1. Isolated-subprocess build (materialize + DiskGraph ingest, 50 ms Peak SSD poll).
   2. Point-in-time oracle verification (state transitions + 2-hop mutable FK traversal).
   3. 3-hop CFP PyTorch HeteroGNN GPU/CPU training (optional cold NVMe + cgroup RAM cap).
@@ -32,7 +32,6 @@ ALL_MODES = [
     "versions",
     "event_table_ff",
     "event_table_ff_mutfk",
-    "event_table_sparse",
 ]
 
 
@@ -104,7 +103,7 @@ def _build_cfp_plan(engine: Any, mode: str) -> tuple[dict[str, Any], list[str]]:
     is_event = mode.startswith("event_table")
     is_mutfk = "mutfk" in mode
     is_versions = mode == "versions"
-    ev_fanout = 4 if "sparse" in mode else 1
+    ev_fanout = 1
     non_temp_mode = "temporal_most_recent" if is_versions else "uniform"
 
     l0: dict[str, Any] = {}
@@ -181,7 +180,6 @@ def _worker_build(args: argparse.Namespace) -> None:
         diskgraph.ingest_with_history(cfg_json, hist_json, str(idx_dir), mode="versions")
     elif args.mode.startswith("event_table"):
         is_mutfk = "mutfk" in args.mode
-        layout = "sparse" if "sparse" in args.mode else "forward_filled"
         hist_name = "history_unified_full.json" if is_mutfk else "history_unified_non_fk.json"
         hist_json = (data_dir / hist_name).read_text(encoding="utf-8")
         tm0 = time.perf_counter()
@@ -190,7 +188,6 @@ def _worker_build(args: argparse.Namespace) -> None:
                 cfg_json,
                 hist_json,
                 str(ev_dir),
-                layout=layout,
                 base_state=args.base_state,
                 mem_budget_mb=args.mem_budget_mb,
                 allow_mutable_fkeys=is_mutfk,
@@ -267,28 +264,20 @@ def _worker_oracle(args: argparse.Namespace) -> None:
     st_aud = cr_aud.filter(pc.equal(cr_aud["fieldname"], "state"))
     st_ts_s = _to_seconds(st_aud["sys_created_on"])
 
-    ev_f = 4 if "sparse" in args.mode else 1
-    plan_1hop = {"layers": [{"fanouts": {cr_ev_rel: {"fanout": ev_f, "mode": "temporal_most_recent", "absent_key_policy": "reject_plan"}}, "default_fanout": None}]}
+    plan_1hop = {"layers": [{"fanouts": {cr_ev_rel: {"fanout": 1, "mode": "temporal_most_recent", "absent_key_policy": "reject_plan"}}, "default_fanout": None}]}
     n_st = min(50, st_aud.num_rows)
     st_ok = 0
     for i in range(n_st):
         doc_id = st_aud["documentid"][i].as_py()
         old_v, new_v, ts_s = st_aud["oldvalue"][i].as_py(), st_aud["newvalue"][i].as_py(), int(st_ts_s[i])
         nid = eng.lookup_node_ids("change_request", pa.array([doc_id], pa.string()))[0]
-        if "sparse" in args.mode:
-            # Sparse emits non-null only on ticks where `state` changed; check latest non-null
-            col_a = sample_feats({"change_request": [nid]}, plan_1hop, {"change_request": [ts_s]})["change_request__events"]["state"].to_pylist()
-            got_a = next((v for v in col_a if v is not None), None)
-            if got_a == new_v:
-                st_ok += 1
-        else:
-            got_b = sample_feats({"change_request": [nid]}, plan_1hop, {"change_request": [ts_s - 1]})["change_request__events"]["state"][0].as_py()
-            got_a = sample_feats({"change_request": [nid]}, plan_1hop, {"change_request": [ts_s]})["change_request__events"]["state"][0].as_py()
-            if got_b == old_v and got_a == new_v:
-                st_ok += 1
+        got_b = sample_feats({"change_request": [nid]}, plan_1hop, {"change_request": [ts_s - 1]})["change_request__events"]["state"][0].as_py()
+        got_a = sample_feats({"change_request": [nid]}, plan_1hop, {"change_request": [ts_s]})["change_request__events"]["state"][0].as_py()
+        if got_b == old_v and got_a == new_v:
+            st_ok += 1
 
     fk_ok, n_fk = 0, 0
-    if "mutfk" in args.mode and "sparse" not in args.mode:
+    if "mutfk" in args.mode:
         ag_aud = cr_aud.filter(pc.equal(cr_aud["fieldname"], "assignment_group"))
         ag_ts_s = _to_seconds(ag_aud["sys_created_on"])
         ev_grp_rel = _find_rel(rels, "change_request__events", "sys_user_group", "assignment_group")
@@ -508,7 +497,7 @@ def main() -> None:
     ap.add_argument("--scale", type=int, default=1, help="Dataset scale if generating (1=550K/2M, 10=5.5M/20M)")
     ap.add_argument("--base-state", choices=["latest", "initial"], default="latest")
     ap.add_argument("--force-gen", action="store_true", help="Regenerate dataset even if data-dir exists")
-    ap.add_argument("--modes", default="baseline,versions,event_table_ff,event_table_ff_mutfk,event_table_sparse")
+    ap.add_argument("--modes", default="baseline,versions,event_table_ff,event_table_ff_mutfk")
     ap.add_argument("--mem-budget-mb", type=int, default=512)
     ap.add_argument("--memory-max", default=None, help="Optional cgroup v2 MemoryMax cap for training (e.g. 2G)")
     ap.add_argument("--cold-sampling", action="store_true", help="Drop index page cache before training")

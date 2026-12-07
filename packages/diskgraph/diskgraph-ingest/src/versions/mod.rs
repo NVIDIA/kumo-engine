@@ -20,8 +20,8 @@ use crate::graph_config::TableSpec;
 pub use crate::errors::VersionsGateError;
 pub use event_table::{
     materialize_event_tables, materialize_event_tables_in_temp, EventTableBaseState,
-    EventTableLayout, EventTableOptions, EventTableReport, EventTableSummary,
-    MaterializedEventTables, TempEventTables,
+    EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
+    TempEventTables,
 };
 pub use fold::build_versions;
 pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory};

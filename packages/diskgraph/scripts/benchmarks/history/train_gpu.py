@@ -115,7 +115,7 @@ def run_train_worker(payload: dict[str, Any]) -> dict[str, Any]:
     gpu_name = torch.cuda.get_device_name(device) if is_cuda else None
 
     probe = diskgraph.SamplerEngine(idx_dir, random_seed=seed, num_threads=nthr)
-    ev_fanout = 4 if mode == "event_table_sparse" else 1
+    ev_fanout = 1
     rels, plan, use_native = _build_plan(diskgraph, probe, ent, fact, evt, ev_fanout)
     del probe
 

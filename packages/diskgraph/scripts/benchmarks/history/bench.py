@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sol as sol_mod  # noqa: E402
 import train_gpu  # noqa: E402
 
-VALID_MODES = ("baseline", "versions", "event_table_ff", "event_table_sparse")
+VALID_MODES = ("baseline", "versions", "event_table_ff")
 UNITS = {"s": ("seconds", 1), "sec": ("seconds", 1), "second": ("seconds", 1), "seconds": ("seconds", 1),
          "ms": ("milliseconds", 10**3), "millisecond": ("milliseconds", 10**3), "milliseconds": ("milliseconds", 10**3),
          "us": ("microseconds", 10**6), "microsecond": ("microseconds", 10**6), "microseconds": ("microseconds", 10**6),
@@ -289,12 +289,12 @@ def _w_iso_versions(p: dict[str, Any]) -> dict[str, Any]:
 def _w_iso_materialize(p: dict[str, Any]) -> dict[str, Any]:
     import diskgraph
     ev = Path(p["event_tables_dir"]); shutil.rmtree(ev, ignore_errors=True)
-    kw = {"layout": p["layout"], "base_state": p["base_state"], "table_suffix": p["table_suffix"],
+    kw = {"base_state": p["base_state"], "table_suffix": p["table_suffix"],
           **({"mem_budget_mb": int(p["mem_budget_mb"])} if p.get("mem_budget_mb") is not None else {})}
     t0 = time.perf_counter()
     mat = json.loads(diskgraph.materialize_event_tables(Path(p["config_path"]).read_text(encoding="utf-8"), Path(p["history_path"]).read_text(encoding="utf-8"), str(ev), **kw))
     dt, ev_mb = time.perf_counter() - t0, mb(dir_size_bytes(ev)); shutil.rmtree(ev, ignore_errors=True)
-    return {"step": "iso_materialize_ff" if p["layout"] == "forward_filled" else "iso_materialize_sparse", "materialize_s": round(dt, 4), "event_parquet_mb": ev_mb, "report": mat.get("report")}
+    return {"step": "iso_materialize_ff", "materialize_s": round(dt, 4), "event_parquet_mb": ev_mb, "report": mat.get("report")}
 
 def _w_full_build(p: dict[str, Any]) -> dict[str, Any]:
     import diskgraph
@@ -302,7 +302,7 @@ def _w_full_build(p: dict[str, Any]) -> dict[str, Any]:
     mode = p.get("mode", "event_table")
     kw: dict[str, Any] = {"mode": mode}
     if mode == "event_table":
-        kw.update({"layout": p["layout"], "base_state": p["base_state"], "table_suffix": p["table_suffix"]})
+        kw.update({"base_state": p["base_state"], "table_suffix": p["table_suffix"]})
     else:
         kw["base_state"] = "initial"
     if p.get("mem_budget_mb") is not None:
@@ -550,8 +550,7 @@ def main(argv: list[str] | None = None) -> int:
                 iso_s, side_mb, idx_mb, tot_s = iso["build_versions_s"], iso["versions_sidecar_mb"], iso["index_ssd_mb"], round(ing["ingest_s"] + iso["build_versions_s"], 4)
                 peak_ssd, peak_rss = max(ing["peak_ssd_mb"], iso["peak_ssd_mb"]), max(ing["peak_rss_mb"], iso["peak_rss_mb"])
             else:
-                lay = "forward_filled" if mode == "event_table_ff" else "sparse"
-                common = {"config_path": str(cfg_p), "history_path": str(hist_p), "layout": lay, "base_state": args.base_state, "table_suffix": args.table_suffix, "mem_budget_mb": args.mem_budget_mb}
+                common = {"config_path": str(cfg_p), "history_path": str(hist_p), "base_state": args.base_state, "table_suffix": args.table_suffix, "mem_budget_mb": args.mem_budget_mb}
                 iso = run_worker("iso_materialize", {**common, "event_tables_dir": str(mdir / "event_tables")}, jobs_dir, f"{mode}_iso", None, mdir, tmp_dir)
                 full = run_worker("full_build", {**common, "index_dir": str(idx_dir)}, jobs_dir, f"{mode}_full", None, mdir, tmp_dir)
                 iso_s, ev_mb, tot_s, idx_mb = iso["materialize_s"], iso["event_parquet_mb"], full["full_build_s"], full["index_ssd_mb"]

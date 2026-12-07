@@ -247,30 +247,6 @@ def test_latest_and_initial_base_state_parity_with_versions_oracle(dataset, tmp_
                 assert ev_state == ver_state == _expected_state(uid, tau)
 
 
-def test_sparse_layout_fanout4_trajectory(dataset, tmp_path):
-    idx_dir = tmp_path / "idx_sparse"
-    diskgraph.ingest_with_history(
-        _graph_config(dataset["users_latest"]),
-        dataset["history"],
-        str(idx_dir),
-        mode="event_table",
-        layout="sparse",
-        table_suffix="__hist",
-    )
-    engine = diskgraph.SamplerEngine(str(idx_dir))
-    rel = _find_rel(engine, "users", "users__hist")
-    u1 = engine.lookup_node_ids("users", pa.array([1], pa.int64()))[0]
-    plan = {"layers": [{"fanouts": {rel: {"fanout": 4, "mode": "temporal_most_recent", "absent_key_policy": "reject_plan"}}, "default_fanout": None}]}
-
-    feats = _sample_feats(engine, {"users": [u1]}, plan, {"users": [5_000]})
-    ev = feats["users__hist"]
-    traj = sorted(
-        zip(ev["at"].cast(pa.int64()).to_pylist(), ev["status"].to_pylist(), ev["score"].to_pylist()),
-        key=lambda r: r[0],
-    )
-    assert traj == [(0, "active", 1.5), (1_000, "suspended", 9.0), (2_000, "closed", None)]
-
-
 def test_unified_multi_table_audit_log_end_to_end(tmp_path):
     users_p, items_p, audit_p = tmp_path / "u.parquet", tmp_path / "i.parquet", tmp_path / "audit.parquet"
     pq.write_table(pa.table({"id": pa.array([1, 2], pa.int64()), "status": ["closed", "active"]}), users_p)
@@ -416,7 +392,7 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         assert reason in _refusal(err)[0]
         assert not out_p.exists()
 
-    # Invalid mode / layout / base_state / mutable-FK combinations raise DiskgraphConfigError.
+    # Invalid mode / base_state / mutable-FK combinations raise DiskgraphConfigError.
     with pytest.raises(diskgraph.DiskgraphConfigError, match="Unknown history mode"):
         diskgraph.ingest_with_history(cfg, dataset["history"], str(tmp_path / "bad_m"), mode="bogus")
     with pytest.raises(diskgraph.DiskgraphConfigError, match="base_state='latest'"):
@@ -427,16 +403,6 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         diskgraph.ingest_with_history(
             cfg, dataset["history"], str(tmp_path / "bad_ver_fk"), mode="versions", allow_mutable_fkeys=True
         )
-    with pytest.raises(diskgraph.DiskgraphConfigError, match="forward_filled"):
-        diskgraph.materialize_event_tables(
-            cfg, dataset["history"], str(tmp_path / "bad_sp_fk"), layout="sparse", allow_mutable_fkeys=True
-        )
-    with pytest.raises(diskgraph.DiskgraphConfigError, match="forward_filled"):
-        diskgraph.ingest_with_history(
-            cfg, dataset["history"], str(tmp_path / "bad_sp_fk_ing"), mode="event_table", layout="sparse", allow_mutable_fkeys=True
-        )
-    with pytest.raises(diskgraph.DiskgraphConfigError, match="unknown event table layout"):
-        diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_l"), layout="bogus")
     with pytest.raises(diskgraph.DiskgraphConfigError, match="unknown event table base_state"):
         diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_b"), base_state="bogus")
 

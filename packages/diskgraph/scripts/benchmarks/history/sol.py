@@ -63,9 +63,8 @@ def _storage_sol(wl: dict[str, Any]) -> dict[str, Any]:
     vs, f3 = n * VER_D + n * mt * (rf + VER_H), n * VER_D + n * mc * (rc + F3_H)
     bdrop = max(0.0, base - n * max(0.0, rm - 16.0))
     ff = bdrop + n * (1.0 + mt) * (CSR_E + CSR_N + rm)
-    sp = bdrop + n * (CSR_E + CSR_N + rm) + n * mt * (CSR_E + CSR_N + rc + 16.0)
     _e = lambda tb, hb: {"total_index_bytes": int(round(tb)), "total_index_mb": round(tb / MIB, 2), "history_delta_bytes": int(round(hb)), "history_delta_mb": round(hb / MIB, 2), "amp_vs_baseline": round(_sd(tb, base), 2) if base > 0 else 1.0}
-    return {"baseline": _e(base, 0.0), "versions": _e(base + vs, vs), "versions_f3_delta": _e(base + f3, f3), "event_table_ff": _e(ff, ff - base), "event_table_sparse": _e(sp, sp - base)}
+    return {"baseline": _e(base, 0.0), "versions": _e(base + vs, vs), "versions_f3_delta": _e(base + f3, f3), "event_table_ff": _e(ff, ff - base)}
 
 
 def _build_sol(hw: dict[str, Any], wl: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
@@ -90,7 +89,6 @@ def _build_sol(hw: dict[str, Any], wl: dict[str, Any], st: dict[str, Any]) -> di
         "versions": _c(aud_pq, n * rf, 0.0, float(st["versions"]["history_delta_bytes"]), aud_log + n * (1.0 + mt) * rf),
         "versions_f3_delta": _c(aud_pq, n * rm, 0.0, float(st["versions_f3_delta"]["history_delta_bytes"]), aud_log + n * mc * rc),
         "event_table_ff": _c(aud_pq, base_proj, aud_log + n * rm, max(1.0, n * (1.0 + mt) * rm * 0.45), aud_log + n * (1.0 + mt) * rm),
-        "event_table_sparse": _c(aud_pq, base_proj, aud_log + n * rm, max(1.0, (n * rm + n * mt * (rc + 16.0)) * 0.45), aud_log + n * rm + n * mt * (rc + 16.0)),
     }
 
 
@@ -111,7 +109,7 @@ def _cold_sampling_sol(hw: dict[str, Any], wl: dict[str, Any], st: dict[str, Any
                 "warm_sol_p50_ms": round(cpu_s * 1000.0, 3), "warm_sol_batches_per_s": round(_sd(1000.0, cpu_s * 1000.0), 2)}
 
     return {m: _m(st[m]["total_index_bytes"], ex) for m, ex in (
-        ("baseline", 0.0), ("versions", mut_f), ("versions_f3_delta", mut_f), ("event_table_ff", 1.0 + max(1.0, fo)), ("event_table_sparse", 1.0 + max(1.0, fo)))}
+        ("baseline", 0.0), ("versions", mut_f), ("versions_f3_delta", mut_f), ("event_table_ff", 1.0 + max(1.0, fo)))}
 
 
 def compute_sol(hw: dict[str, Any] | None, workload: dict[str, Any]) -> dict[str, Any]:
@@ -123,7 +121,7 @@ def compute_sol(hw: dict[str, Any] | None, workload: dict[str, Any]) -> dict[str
 
 def compare_measured_vs_sol(measured: dict[str, Any], sol: dict[str, Any]) -> dict[str, Any]:
     mdata, rows = measured.get("modes", measured), {}
-    for mode in ("baseline", "versions", "event_table_ff", "event_table_sparse"):
+    for mode in ("baseline", "versions", "event_table_ff"):
         if mode not in mdata: continue
         me = mdata[mode] or {}
         b, iso, cold = me.get("build") or {}, me.get("iso_history") or {}, me.get("cold_sampling") or me.get("sampling") or {}

@@ -22,7 +22,7 @@ use diskgraph_index::graph::GraphIndexReader;
 use diskgraph_ingest::graph_config::GraphConfig;
 use diskgraph_ingest::versions::{
     materialize_event_tables, precheck_history, read_and_gate, reasons, EventTableBaseState,
-    EventTableLayout, EventTableOptions, HistorySpec, VersionsGateError, VersionsStatus,
+    EventTableOptions, HistorySpec, VersionsGateError, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{RowPackDecodeScratch, ValueRef};
@@ -143,7 +143,7 @@ fn str_list(rows: &[Option<&[&str]>]) -> ArrayRef {
 }
 
 #[test]
-fn latest_default_temporal_forward_filled_sparse_and_diskgraph_ingest() -> Result<()> {
+fn latest_default_temporal_forward_filled_and_diskgraph_ingest() -> Result<()> {
     let dir = TempDir::new()?;
     let (users_p, audit_p) = (dir.path().join("users.parquet"), dir.path().join("audit.parquet"));
 
@@ -196,19 +196,6 @@ fn latest_default_temporal_forward_filled_sparse_and_diskgraph_ingest() -> Resul
         (3, 900, Some("cy".into()), Some(3.5)),
     ]);
 
-    let sp = materialize_event_tables(
-        &config, &spec, &dir.path().join("sp"),
-        &EventTableOptions { layout: EventTableLayout::Sparse, partitions: Some(3), ..Default::default() },
-    )?;
-    assert_eq!(read_user_events(&sp.report.tables["users"].paths, "at")?, vec![
-        (1, 500, Some("ann".into()), Some(1.5)),
-        (1, 1_000, Some("anna".into()), Some(9.0)),
-        (1, 2_000, Some("annie".into()), None),
-        (2, 800, Some("bob".into()), Some(2.5)),
-        (2, 1_500, None, Some(3.0)),
-        (3, 900, Some("cy".into()), Some(3.5)),
-    ]);
-
     let index_dir = dir.path().join("index");
     ingest_config(ff.config, &index_dir)?;
     let reader = GraphIndexReader::open(&index_dir.join("index_metadata.json"), &index_dir)?;
@@ -235,7 +222,7 @@ fn latest_default_temporal_forward_filled_sparse_and_diskgraph_ingest() -> Resul
 }
 
 #[test]
-fn initial_base_state_parity_forward_filled_and_sparse() -> Result<()> {
+fn initial_base_state_parity_forward_filled() -> Result<()> {
     let dir = TempDir::new()?;
     let (init_p, latest_p, audit_p) = (dir.path().join("init.parquet"), dir.path().join("latest.parquet"), dir.path().join("audit.parquet"));
     write_parquet(&init_p, vec![("id", i64a(&[1, 2, 3])), ("name", stra(&["ann", "bob", "cy"])), ("score", f64a(&[1.5, 2.5, 3.5]))])?;
@@ -254,17 +241,15 @@ fn initial_base_state_parity_forward_filled_and_sparse() -> Result<()> {
         table_cfg("users", "id", None, None, cols, &latest_p)?,
         audit_spec("users", &[&audit_p])?,
     );
-    for layout in [EventTableLayout::ForwardFilled, EventTableLayout::Sparse] {
-        let mi = materialize_event_tables(
-            &cfg_i, &spec, &dir.path().join(format!("i_{layout:?}")),
-            &EventTableOptions { layout, base_state: EventTableBaseState::Initial, partitions: Some(3), ..Default::default() },
-        )?;
-        let ml = materialize_event_tables(
-            &cfg_l, &spec, &dir.path().join(format!("l_{layout:?}")),
-            &EventTableOptions { layout, base_state: EventTableBaseState::Latest, partitions: Some(3), ..Default::default() },
-        )?;
-        assert_eq!(read_user_events(&mi.report.tables["users"].paths, "at")?, read_user_events(&ml.report.tables["users"].paths, "at")?);
-    }
+    let mi = materialize_event_tables(
+        &cfg_i, &spec, &dir.path().join("i_ff"),
+        &EventTableOptions { base_state: EventTableBaseState::Initial, partitions: Some(3), ..Default::default() },
+    )?;
+    let ml = materialize_event_tables(
+        &cfg_l, &spec, &dir.path().join("l_ff"),
+        &EventTableOptions { base_state: EventTableBaseState::Latest, partitions: Some(3), ..Default::default() },
+    )?;
+    assert_eq!(read_user_events(&mi.report.tables["users"].paths, "at")?, read_user_events(&ml.report.tables["users"].paths, "at")?);
     Ok(())
 }
 
@@ -806,22 +791,6 @@ fn mutable_foreign_key_opt_in_migrates_fk_and_ingests() -> Result<()> {
     let err = materialize_event_tables(&config, &spec, &refused_out, &EventTableOptions::default()).unwrap_err();
     assert!(err.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::FOREIGN_KEY));
     assert!(!refused_out.exists());
-
-    // Fail-closed: allow_mutable_fkeys = true is incompatible with layout = Sparse.
-    let sparse_refused_out = dir.path().join("sparse_refused");
-    let err = materialize_event_tables(
-        &config,
-        &spec,
-        &sparse_refused_out,
-        &EventTableOptions {
-            allow_mutable_fkeys: true,
-            layout: EventTableLayout::Sparse,
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("allow_mutable_fkeys requires layout='forward_filled'"));
-    assert!(!sparse_refused_out.exists());
 
     // Succeeds when allow_mutable_fkeys = true, migrates assignment_group FK to tickets__events.
     let mat = materialize_event_tables(

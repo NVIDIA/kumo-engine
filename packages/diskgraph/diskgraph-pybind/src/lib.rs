@@ -1672,14 +1672,13 @@ fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResu
 }
 
 #[pyfunction]
-#[pyo3(signature = (config_json, history_json, output_dir, *, layout="forward_filled", base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None, allow_mutable_fkeys=false))]
+#[pyo3(signature = (config_json, history_json, output_dir, *, base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None, allow_mutable_fkeys=false))]
 #[allow(clippy::too_many_arguments)]
 fn materialize_event_tables(
     py: Python<'_>,
     config_json: &str,
     history_json: &str,
     output_dir: &str,
-    layout: &str,
     base_state: &str,
     table_suffix: &str,
     partitions: Option<usize>,
@@ -1693,17 +1692,9 @@ fn materialize_event_tables(
         .validate()
         .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
     let spec = parse_history(history_json)?;
-    let layout = diskgraph_ingest::versions::EventTableLayout::from_str_name(layout)
-        .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
     let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(base_state)
         .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
-    if allow_mutable_fkeys && layout == diskgraph_ingest::versions::EventTableLayout::Sparse {
-        return Err(DiskgraphConfigError::new_err(
-            "allow_mutable_fkeys=True requires layout='forward_filled' (sparse ticks leave unedited FK columns null)",
-        ));
-    }
     let options = diskgraph_ingest::versions::EventTableOptions {
-        layout,
         base_state,
         table_suffix: table_suffix.to_string(),
         partitions,
@@ -1735,7 +1726,6 @@ fn materialize_event_tables(
     output_dir,
     *,
     mode="versions",
-    layout="forward_filled",
     base_state=None,
     event_tables_dir=None,
     table_suffix="__events",
@@ -1756,7 +1746,6 @@ fn ingest_with_history(
     history_json: &str,
     output_dir: &str,
     mode: &str,
-    layout: &str,
     base_state: Option<&str>,
     event_tables_dir: Option<&str>,
     table_suffix: &str,
@@ -1821,19 +1810,11 @@ fn ingest_with_history(
             Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
         }
         "event_table" => {
-            let layout = diskgraph_ingest::versions::EventTableLayout::from_str_name(layout)
-                .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
             let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(
                 base_state.unwrap_or("latest"),
             )
             .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
-            if allow_mutable_fkeys && layout == diskgraph_ingest::versions::EventTableLayout::Sparse {
-                return Err(DiskgraphConfigError::new_err(
-                    "allow_mutable_fkeys=True requires layout='forward_filled' (sparse ticks leave unedited FK columns null)",
-                ));
-            }
             let options = diskgraph_ingest::versions::EventTableOptions {
-                layout,
                 base_state,
                 table_suffix: table_suffix.to_string(),
                 partitions,

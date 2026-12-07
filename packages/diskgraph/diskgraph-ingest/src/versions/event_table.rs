@@ -77,24 +77,6 @@ fn open_spill_reader(path: &Path) -> io::Result<SpillReader> {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EventTableLayout {
-    #[default]
-    ForwardFilled,
-    Sparse,
-}
-
-impl EventTableLayout {
-    pub fn from_str_name(value: &str) -> Result<Self> {
-        match value {
-            "forward_filled" => Ok(Self::ForwardFilled),
-            "sparse" => Ok(Self::Sparse),
-            other => bail!("unknown event table layout '{other}' (expected 'forward_filled' or 'sparse')"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum EventTableBaseState {
     #[default]
     Latest,
@@ -113,7 +95,6 @@ impl EventTableBaseState {
 
 #[derive(Debug, Clone)]
 pub struct EventTableOptions {
-    pub layout: EventTableLayout,
     pub base_state: EventTableBaseState,
     pub table_suffix: String,
     pub partitions: Option<usize>,
@@ -124,7 +105,6 @@ pub struct EventTableOptions {
 impl Default for EventTableOptions {
     fn default() -> Self {
         Self {
-            layout: EventTableLayout::ForwardFilled,
             base_state: EventTableBaseState::Latest,
             table_suffix: DEFAULT_TABLE_SUFFIX.to_string(),
             partitions: None,
@@ -137,7 +117,6 @@ impl Default for EventTableOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventTableSummary {
     pub event_table: String,
-    pub layout: EventTableLayout,
     pub paths: Vec<String>,
     pub mutated_columns: Vec<String>,
     pub base_rows: u64,
@@ -186,10 +165,6 @@ pub fn materialize_event_tables(
     options: &EventTableOptions,
 ) -> Result<MaterializedEventTables> {
     ensure!(!options.table_suffix.trim().is_empty(), "event table suffix cannot be empty");
-    ensure!(
-        !(options.allow_mutable_fkeys && options.layout == EventTableLayout::Sparse),
-        "allow_mutable_fkeys requires layout='forward_filled' (sparse ticks leave unedited FK columns null)"
-    );
     ensure!(config.timestamp_unit.is_index_clock(), "{:?} is not an index clock", config.timestamp_unit);
 
     let mut gate_report = VersionsReport::new(String::new());
@@ -277,7 +252,6 @@ pub fn materialize_event_tables(
             final_out: &final_out,
             clock: config.timestamp_unit,
             timeless_v0_ts,
-            layout: options.layout,
             base_state: options.base_state,
             per_worker_budget,
             explicit_partitions,
@@ -341,7 +315,6 @@ pub fn materialize_event_tables(
             plan.table.name.clone(),
             EventTableSummary {
                 event_table: plan.event_table_name.clone(),
-                layout: options.layout,
                 paths: final_paths,
                 mutated_columns,
                 base_rows: base_row_counts[t_idx],
@@ -1351,7 +1324,6 @@ struct MergeCtx<'a> {
     final_out: &'a Path,
     clock: TimeUnit,
     timeless_v0_ts: i64,
-    layout: EventTableLayout,
     base_state: EventTableBaseState,
     per_worker_budget: usize,
     explicit_partitions: bool,
@@ -1362,7 +1334,6 @@ struct ShardWriter {
     schema: Arc<Schema>,
     writer: Option<ArrowWriter<File>>,
     builder: EventBatchBuilder,
-    sparse_row: Vec<CellValue>,
     event_rows: u64,
 }
 
@@ -1374,7 +1345,6 @@ impl ShardWriter {
             schema: plan.output_schema.clone(),
             writer: None,
             builder: EventBatchBuilder::new(pk_spec, plan.event_time_unit, &plan.mut_specs, &plan.decimal_meta, plan.output_schema.clone())?,
-            sparse_row: vec![CellValue::Null; plan.mut_specs.len()],
             event_rows: 0,
         })
     }
@@ -1390,21 +1360,6 @@ impl ShardWriter {
             self.writer.as_mut().unwrap().write(&self.builder.finish_batch()?)?;
         }
         Ok(())
-    }
-
-    fn emit_layout(&mut self, layout: EventTableLayout, pk_val: &CellValue, ts: i64, current: &[CellValue], changed: &[bool]) -> Result<()> {
-        match layout {
-            EventTableLayout::ForwardFilled => self.emit(pk_val, ts, current),
-            EventTableLayout::Sparse => {
-                for i in 0..current.len() {
-                    self.sparse_row[i] = if changed[i] { current[i].clone() } else { CellValue::Null };
-                }
-                let row = std::mem::take(&mut self.sparse_row);
-                let res = self.emit(pk_val, ts, &row);
-                self.sparse_row = row;
-                res
-            }
-        }
     }
 
     fn close(mut self) -> Result<()> {
@@ -1433,7 +1388,6 @@ struct Pass2Scratch {
     entity_audits: Vec<AuditRec>,
     parsed_news: Vec<CellValue>,
     seen_cell_time: HashSet<(u32, i128)>,
-    changed_in_tick: Vec<bool>,
     refusals: BTreeMap<String, RefusalGroup>,
     versioned_nodes: u64,
 }
@@ -1447,7 +1401,6 @@ impl Pass2Scratch {
             entity_audits: Vec::new(),
             parsed_news: Vec::new(),
             seen_cell_time: HashSet::new(),
-            changed_in_tick: vec![false; plan.mut_specs.len()],
             refusals: BTreeMap::new(),
             versioned_nodes: 0,
         }
@@ -1693,14 +1646,11 @@ fn merge_join_bucket_into_shard(
         if !fold_ok || !scratch.refusals.is_empty() { continue; }
 
         shard.emit(&base.pk_val, v0_ts, &current)?;
-        scratch.changed_in_tick.fill(false);
         for (pos, rec) in scratch.entity_audits.iter().enumerate() {
             let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
             current[m] = std::mem::replace(&mut scratch.parsed_news[pos], CellValue::Null);
-            scratch.changed_in_tick[m] = true;
             if scratch.entity_audits.get(pos + 1).is_none_or(|n| n.tick != rec.tick) {
-                shard.emit_layout(ctx.layout, &base.pk_val, rec.tick, &current, &scratch.changed_in_tick)?;
-                scratch.changed_in_tick.fill(false);
+                shard.emit(&base.pk_val, rec.tick, &current)?;
             }
         }
     }
