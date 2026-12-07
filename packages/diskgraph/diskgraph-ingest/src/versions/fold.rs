@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +11,6 @@ use anyhow::{anyhow, ensure, Result};
 use arrow_array::types::{Decimal256Type, DecimalType, Float64Type};
 use arrow_array::{ArrayRef, ListArray, StringArray, TimestampNanosecondArray};
 use arrow_buffer::i256;
-use chrono::{DateTime, SecondsFormat};
 use diskgraph_core::time::Nanoseconds;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
@@ -21,17 +21,27 @@ use diskgraph_rowpack::{
     RowAccessStats, RowPackDecodeScratch, RowPackDecoder, RowPackEncoder, StringListView,
 };
 use half::f16;
+use rayon::prelude::*;
 
 use super::audit::cell_text;
 use super::spec::HistorySpec;
-use super::{read_and_gate, reasons, CellChange, GatedHistory, RefusalSample, VersionsReport};
+use super::{read_and_gate, reasons, sample, CellChange, GatedHistory, VersionsReport};
+use crate::col_stats::{
+    add_history_vocab, CategoryCountStrategy, ColumnVocab, FileColStats, HistoryVocab, StatSet,
+    TableCategoryCounts,
+};
 use crate::consts::MAX_NODE_DATA_LEN;
+use crate::cutoff_col_stats::add_history_vocab_to_cutoff_files;
 use crate::errors::VersionsGateError;
-use crate::graph_config::{read_persisted_config, GraphConfig, TableSpec};
+use crate::graph_config::{
+    read_persisted_config, ColumnSpec, GraphConfig, SemanticType, TableSpec,
+};
 use crate::index_metadata::INDEX_METADATA_FILENAME;
 use crate::snapshot_mirror::relist_manifest_dir;
 
 type NodesByShard<'a> = BTreeMap<usize, Vec<&'a [CellChange]>>;
+
+const FOLD_CHUNK_NODES: usize = 1024;
 
 pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
     let GatedHistory {
@@ -51,15 +61,23 @@ pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsRe
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
     let clock = index.metadata().timestamp_unit;
     let mut tables = BTreeMap::new();
+    let mut vocab = HistoryVocab::new();
     for (name, shards) in nodes {
-        let table = fold_table(&index, &config, name, shards, &mut report)?;
+        let (table, columns) = fold_table(&index, &config, name, shards, &mut report)?;
         tables.insert(name.to_string(), table);
+        if !columns.is_empty() {
+            vocab.insert(name.to_string(), columns);
+        }
     }
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
+    let mut rewritten = add_history_vocab(index_dir, &vocab)?;
+    rewritten.extend(add_history_vocab_to_cutoff_files(index_dir, &vocab)?);
+    relist_manifest_dir(index_dir, VERSIONS_DIR, &rewritten)?;
     let history_spec = serde_json::to_value(spec)?;
     let build_id = &report.base_index_build_id;
-    write_versions(index_dir, build_id, clock, history_spec, &tables)?;
-    relist_manifest_dir(index_dir, VERSIONS_DIR)?;
+    let vocab = serde_json::to_vec(&vocab)?;
+    write_versions(index_dir, build_id, clock, history_spec, &tables, &vocab)?;
+    relist_manifest_dir(index_dir, VERSIONS_DIR, &[])?;
     Ok(report)
 }
 
@@ -69,7 +87,7 @@ fn fold_table(
     name: &str,
     shards: NodesByShard,
     report: &mut VersionsReport,
-) -> Result<TableVersionsInput> {
+) -> Result<(TableVersionsInput, BTreeMap<String, ColumnVocab>)> {
     let reader = index
         .table(name)
         .ok_or_else(|| anyhow!("the index has no node table {name}"))?;
@@ -78,69 +96,132 @@ fn fold_table(
         .iter()
         .find(|table| table.name == name)
         .ok_or_else(|| anyhow!("the config has no table {name}"))?;
-    let mut fold = TableFold::new(&reader, table)?;
-    let mut changed_columns = BTreeSet::new();
+    let mut changed = BTreeSet::new();
     let mut inputs = Vec::with_capacity(shards.len());
-    for (shard, nodes) in shards {
-        let changes = nodes.iter().copied().flatten();
-        changed_columns.extend(changes.map(|c| table.columns[c.column_index].name.as_str()));
+    let mut chunks = Vec::new();
+    for (shard, nodes) in &shards {
+        changed.extend(nodes.iter().copied().flatten().map(|c| c.column_index));
         let (min_id, max_id) = reader
-            .shard_id_range(shard)
+            .shard_id_range(*shard)
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
-        let entries = nodes.iter().map(|node| fold.node(node, report));
+        let input = inputs.len();
+        chunks.extend(nodes.chunks(FOLD_CHUNK_NODES).map(|c| (input, c)));
         inputs.push(ShardVersionsInput {
-            shard,
+            shard: *shard,
             nodes: max_id - min_id + 1,
-            entries: entries.collect::<Result<_>>()?,
+            entries: Vec::with_capacity(nodes.len()),
         });
     }
-    Ok(TableVersionsInput {
-        changed_columns: changed_columns.into_iter().map(String::from).collect(),
+    let vocab_types = [
+        SemanticType::Categorical,
+        SemanticType::Id,
+        SemanticType::Multicategorical,
+    ];
+    let stat_set = |(c, column): (usize, &ColumnSpec)| match column.semantic_type {
+        Some(stype) if changed.contains(&c) && vocab_types.contains(&stype) => Some(stype).into(),
+        _ => StatSet::default(),
+    };
+    let stat_sets: Vec<StatSet> = table.columns.iter().enumerate().map(stat_set).collect();
+    let counted = stat_sets.iter().any(|set| *set != StatSet::default());
+    let strategy = CategoryCountStrategy::Hybrid;
+    let new_counts = || Arc::new(TableCategoryCounts::new(strategy, &stat_sets, false));
+    let counts = counted.then(new_counts);
+    let history = counts.as_ref().map(|counts| (&stat_sets[..], counts));
+    let folded = chunks
+        .par_iter()
+        .map_init(
+            || TableFold::new(&reader, table, history),
+            |fold, &(input, nodes)| {
+                let fold = fold.as_mut().map_err(|error| anyhow!("{error:#}"))?;
+                let mut chunk_report = VersionsReport::new(String::new());
+                let entries = nodes.iter().map(|node| fold.node(node, &mut chunk_report));
+                let entries = entries.collect::<Result<Vec<_>>>()?;
+                if let Some((stats, _)) = &mut fold.history {
+                    stats.flush_categories();
+                }
+                Ok((input, entries, chunk_report))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    for (input, entries, chunk_report) in folded {
+        inputs[input].entries.extend(entries);
+        report.merge(chunk_report);
+    }
+    let mut vocab = BTreeMap::new();
+    if let Some(counts) = counts {
+        let shared = || anyhow!("the history counts of table {name} are still shared");
+        let counts = Arc::try_unwrap(counts).map_err(|_| shared())?;
+        for (column, counts) in table.columns.iter().zip(counts.columns) {
+            let (Some(counts), Some(semantic_type)) = (counts, column.semantic_type) else {
+                continue;
+            };
+            let column_counts = Arc::try_unwrap(counts).map_err(|_| shared())?;
+            let published = column_counts.into_sorted_counts();
+            let capped = published.capped || published.counts.is_none();
+            let entry = ColumnVocab {
+                semantic_type,
+                ingested_dtype: column.ingested_dtype.clone(),
+                capped,
+                counts: published.counts.filter(|_| !capped).unwrap_or_default(),
+            };
+            vocab.insert(column.name.clone(), entry);
+        }
+    }
+    let names = changed.iter().map(|&c| table.columns[c].name.clone());
+    let mut changed_columns: Vec<String> = names.collect();
+    changed_columns.sort();
+    let input = TableVersionsInput {
+        changed_columns,
         shards: inputs,
-    })
+    };
+    Ok((input, vocab))
 }
 
 struct TableFold<'a> {
     spec: &'a TableSpec,
     reader: &'a TableReader,
     decoder: &'a RowPackDecoder,
-    encoder: RowPackEncoder,
-    access: RowAccess<'static>,
+    encoder: RowEncoder,
     pk_idx: Option<usize>,
     columns: Vec<usize>,
-    key_bufs: Vec<Vec<u8>>,
-    tags: Vec<u8>,
-    bools: Vec<u8>,
-    data: Vec<u8>,
-    halves: Vec<f16>,
     scratch: RowPackDecodeScratch,
+    history: Option<(FileColStats, Vec<bool>)>,
 }
 
+type History<'a> = Option<(&'a [StatSet], &'a Arc<TableCategoryCounts>)>;
+
 impl<'a> TableFold<'a> {
-    fn new(reader: &'a TableReader, table: &'a TableSpec) -> Result<Self> {
+    fn new(reader: &'a TableReader, table: &'a TableSpec, history: History<'_>) -> Result<Self> {
         let decoder = reader
             .node_data_decoder()
             .ok_or_else(|| anyhow!("table {} stores no rows", table.name))?;
         let hints = crate::build_row_access_hints(table);
-        let key_bufs = vec![Vec::new(); hints.len()];
         let pk_idx = table
             .primary_key
             .as_ref()
             .and_then(|pk| table.columns.iter().position(|c| &c.name == pk));
+        let stats = |(sets, counts): (&[StatSet], &Arc<TableCategoryCounts>)| {
+            FileColStats::new_with_stat_sets(&table.columns, sets, Arc::clone(counts))
+        };
+        let history = history.map(stats).transpose()?;
         Ok(Self {
             spec: table,
             reader,
             decoder,
-            encoder: RowPackEncoder::new(decoder.context().clone())?,
-            access: RowAccess::new(hints, RowAccessStats::new(None)).with_clock(decoder.clock()),
+            encoder: RowEncoder {
+                pack: RowPackEncoder::new(decoder.context().clone())?,
+                key_bufs: vec![Vec::new(); hints.len()],
+                access: RowAccess::new(hints, RowAccessStats::new(None))
+                    .with_clock(decoder.clock()),
+                tags: Vec::new(),
+                bools: Vec::new(),
+                data: Vec::new(),
+                halves: Vec::new(),
+            },
             pk_idx,
             columns: (0..decoder.context().columns.len()).collect(),
-            key_bufs,
-            tags: Vec::new(),
-            bools: Vec::new(),
-            data: Vec::new(),
-            halves: Vec::new(),
             scratch: RowPackDecodeScratch::default(),
+            history: history.map(|stats| (stats, vec![true; table.columns.len()])),
         })
     }
 
@@ -163,7 +244,9 @@ impl<'a> TableFold<'a> {
             "table {table} node {node_id}: the base row does not encode back to its stored bytes"
         );
         let key = self.pk_idx.and_then(|idx| cell_text(&state[idx], 0));
+        let refused = Cell::new(false);
         let mut refuse = |reason, change, detail| {
+            refused.set(true);
             report.refuse(reason, sample(spec, change, key.clone(), detail));
         };
         let mut entry = VersionEntry {
@@ -171,39 +254,98 @@ impl<'a> TableFold<'a> {
             times: Vec::new(),
             rows: Vec::new(),
         };
-        for (i, change) in changes.iter().enumerate() {
+        let mut columns = Vec::new();
+        let mut texts = vec![None; state.len()];
+        for change in changes {
             let column = change.column_index;
-            let before = self.old_row(&mut state, column, change.old_value.as_deref(), &current);
-            let new = change.new_value.as_deref();
-            let native = new.and_then(|new| self.native(&mut state, column, new));
-            state[column] = native.unwrap_or_else(|| text(new));
-            match before {
-                Err(detail) => refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}")),
-                Ok(row) if row != current => {
-                    let value = crate::truncate_sample(&self.value(&current, column));
-                    let detail =
-                        format!("old_value differs from the value before the change, {value}");
-                    refuse(reasons::OLD_VALUE_MISMATCH, change, detail);
-                }
-                Ok(_) => {}
+            if columns.contains(&column) {
+                continue;
             }
-            match self.encode(&state, Some(column)) {
+            columns.push(column);
+            texts[column] = change.old_value.as_deref();
+            match self.set(&mut state, column, texts[column]) {
                 Ok(row) => current = row,
                 Err(detail) => {
-                    refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"));
-                    break;
+                    refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}"));
+                    return Ok(entry);
                 }
             }
-            if changes.get(i + 1).map(|next| next.tick) != Some(change.tick) {
-                if current.len() > MAX_NODE_DATA_LEN {
-                    let detail = format!("the row has {} bytes", current.len());
-                    refuse(reasons::ROW_TOO_LONG, change, detail);
+        }
+        let (mut time, mut at) = (i64::MIN, first);
+        let mut ticks = changes.chunk_by(|a, b| a.tick == b.tick);
+        loop {
+            if current.len() > MAX_NODE_DATA_LEN {
+                let row = if entry.times.is_empty() {
+                    "the create-time row"
+                } else {
+                    "the row"
+                };
+                let detail = format!("{row} has {} bytes", current.len());
+                refuse(reasons::ROW_TOO_LONG, at, detail);
+            }
+            entry.times.push(time);
+            entry.rows.push(current.clone());
+            let Some(tick) = ticks.next() else {
+                break;
+            };
+            self.observe(&state, tick)?;
+            for change in tick {
+                let column = change.column_index;
+                let old = change.old_value.as_deref();
+                if texts[column] != old {
+                    match self.old_row(&mut state, column, old, &current) {
+                        Err(detail) => {
+                            refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}"))
+                        }
+                        Ok(row) if row != current => {
+                            let value = crate::truncate_sample(&self.value(&current, column));
+                            let detail = format!(
+                                "old_value differs from the value before the change, {value}"
+                            );
+                            refuse(reasons::OLD_VALUE_MISMATCH, change, detail);
+                        }
+                        Ok(_) => {}
+                    }
                 }
-                entry.times.push(change.tick);
-                entry.rows.push(current.clone());
+                texts[column] = change.new_value.as_deref();
+                match self.set(&mut state, column, texts[column]) {
+                    Ok(row) => current = row,
+                    Err(detail) => {
+                        refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"));
+                        return Ok(entry);
+                    }
+                }
+            }
+            at = &tick[tick.len() - 1];
+            time = at.tick;
+        }
+        if refused.get() {
+            return Ok(entry);
+        }
+        let mut stored = batch.columns().to_vec();
+        for &column in &columns {
+            let last = changes.iter().rev().find(|c| c.column_index == column);
+            let last = last.expect("each column comes from a change");
+            let row = self.old_row(&mut stored, column, last.new_value.as_deref(), base);
+            if row.as_deref() != Ok(base) {
+                let value = crate::truncate_sample(&self.value(base, column));
+                let detail = format!("the stored row has {value}");
+                refuse(reasons::LAST_VALUE_MISMATCH, last, detail);
+                break;
             }
         }
         Ok(entry)
+    }
+
+    fn set(
+        &mut self,
+        state: &mut [ArrayRef],
+        column: usize,
+        value: Option<&str>,
+    ) -> std::result::Result<Vec<u8>, String> {
+        let native = value.and_then(|value| self.native(state, column, value));
+        state[column] = native.unwrap_or_else(|| text(value));
+        self.encode(state, Some(column))
     }
 
     fn old_row(
@@ -229,7 +371,7 @@ impl<'a> TableFold<'a> {
         match self.decoder.context().columns[column].logical_type {
             IngestedType::Timestamp | IngestedType::Date => {
                 state[column] = text(Some(value));
-                let access = &mut self.access;
+                let access = &mut self.encoder.access;
                 access.set_cols(state);
                 access.set_row(0);
                 let nanos = access.timestamp_in::<Nanoseconds>(column).ok().flatten()?;
@@ -245,24 +387,9 @@ impl<'a> TableFold<'a> {
         state: &[ArrayRef],
         changed: Option<usize>,
     ) -> std::result::Result<Vec<u8>, String> {
-        self.access.set_cols(state);
-        self.access.set_row(0);
-        self.tags.clear();
-        self.bools.clear();
-        self.data.clear();
         let mut failures = ParseFailures::default();
         self.encoder
-            .encode_row_observed(
-                &mut self.access,
-                &mut self.tags,
-                &mut self.bools,
-                &mut self.data,
-                &mut self.halves,
-                &self.key_bufs,
-                None,
-                None,
-                &mut failures,
-            )
+            .encode(state, None, &mut failures)
             .map_err(|error| format!("{error:#}"))?;
         let columns = &self.decoder.context().columns;
         let failed = failures.0.first().copied();
@@ -271,12 +398,29 @@ impl<'a> TableFold<'a> {
                 "{} does not parse as {:?}",
                 columns[idx].name, columns[idx].logical_type
             )),
-            None => Ok([&self.tags[..], &self.bools, &self.data].concat()),
+            None => {
+                let encoder = &self.encoder;
+                Ok([&encoder.tags[..], &encoder.bools, &encoder.data].concat())
+            }
         }
     }
 
+    fn observe(&mut self, state: &[ArrayRef], tick: &[CellChange]) -> Result<()> {
+        let Some((stats, skip)) = &mut self.history else {
+            return Ok(());
+        };
+        skip.fill(true);
+        for change in tick {
+            skip[change.column_index] = !stats.collects(change.column_index);
+        }
+        if skip.iter().all(|&skip| skip) {
+            return Ok(());
+        }
+        self.encoder.encode(state, Some(skip), stats)
+    }
+
     fn fits(&self, column: usize) -> bool {
-        let access = &self.access;
+        let access = &self.encoder.access;
         let context = &self.decoder.context().columns[column];
         let precision = match context.encoding {
             ColumnEncoding::Decimal { precision, .. } => precision as u8,
@@ -318,6 +462,43 @@ impl<'a> TableFold<'a> {
     }
 }
 
+struct RowEncoder {
+    pack: RowPackEncoder,
+    access: RowAccess<'static>,
+    key_bufs: Vec<Vec<u8>>,
+    tags: Vec<u8>,
+    bools: Vec<u8>,
+    data: Vec<u8>,
+    halves: Vec<f16>,
+}
+
+impl RowEncoder {
+    fn encode(
+        &mut self,
+        state: &[ArrayRef],
+        null_columns: Option<&[bool]>,
+        observer: &mut impl ColumnValueObserver,
+    ) -> Result<()> {
+        self.access.set_cols(state);
+        self.access.set_row(0);
+        self.tags.clear();
+        self.bools.clear();
+        self.data.clear();
+        self.pack.encode_row_observed(
+            &mut self.access,
+            &mut self.tags,
+            &mut self.bools,
+            &mut self.data,
+            &mut self.halves,
+            &self.key_bufs,
+            None,
+            null_columns,
+            observer,
+        )?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct ParseFailures(Vec<usize>);
 
@@ -355,26 +536,4 @@ fn float64_list(text: &str) -> Option<ArrayRef> {
     };
     let list = ListArray::from_iter_primitive::<Float64Type, _, _>([Some(values)]);
     Some(Arc::new(list))
-}
-
-fn sample(
-    spec: &TableSpec,
-    change: &CellChange,
-    key: Option<String>,
-    detail: String,
-) -> RefusalSample {
-    let nanos = change.raw_changed_at;
-    let secs = i64::try_from(nanos.div_euclid(1_000_000_000)).ok();
-    let time = secs
-        .and_then(|secs| DateTime::from_timestamp(secs, nanos.rem_euclid(1_000_000_000) as u32));
-    RefusalSample {
-        table: spec.name.clone(),
-        column: Some(spec.columns[change.column_index].name.clone()),
-        key,
-        changed_at: Some(time.map_or_else(
-            || format!("{nanos} ns"),
-            |time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-        )),
-        detail,
-    }
 }

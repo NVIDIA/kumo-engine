@@ -141,7 +141,7 @@ fn versions_switch_at_change_time() -> Result<()> {
     drop(users);
     drop(reader);
     let tables = BTreeMap::from([("users".to_string(), table)]);
-    write_versions(&index, &build_id, clock, json!({}), &tables)?;
+    write_versions(&index, &build_id, clock, json!({}), &tables, b"{}")?;
 
     let reader = open(&index)?;
     let users = reader.table("users").unwrap();
@@ -166,10 +166,11 @@ fn open_fails_on_stale_versions() -> Result<()> {
     let metadata = open(&index)?.metadata().clone();
     let build_id = metadata.index_build_id.unwrap();
     let clock = metadata.timestamp_unit;
-    write_versions(&index, &build_id, clock, json!({}), &BTreeMap::new())?;
+    let tables = BTreeMap::new();
+    write_versions(&index, &build_id, clock, json!({}), &tables, b"{}")?;
     assert!(open(&index).is_ok());
 
-    write_versions(&index, "stale-build", clock, json!({}), &BTreeMap::new())?;
+    write_versions(&index, "stale-build", clock, json!({}), &tables, b"{}")?;
     let error = open(&index).err().unwrap();
     assert!(format!("{error:#}").contains("stale-build"), "{error:#}");
     Ok(())

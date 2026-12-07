@@ -71,7 +71,7 @@ fn two_shards() -> BTreeMap<String, TableVersionsInput> {
 
 fn write(dir: &Path, tables: &BTreeMap<String, TableVersionsInput>) -> Result<VersionsManifest> {
     let spec = json!({"tables": {"Users": {}}});
-    write_versions(dir, BUILD, TimeUnit::Seconds, spec, tables)
+    write_versions(dir, BUILD, TimeUnit::Seconds, spec, tables, b"{}")
 }
 
 fn load(dir: &Path, build: Option<&str>, clock: &str) -> Result<HashMap<String, TableVersions>> {

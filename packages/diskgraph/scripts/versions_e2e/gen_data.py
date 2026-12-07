@@ -38,13 +38,6 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
     signup = START + rng.integers(0, 180 * DAY, n_users)
     tiers = rng.choice(TIERS, n_users)
     scores = np.round(rng.uniform(0, 100, n_users), 2)
-    pq.write_table(pa.table({
-        "user_id": np.arange(n_users, dtype=np.int64),
-        "signup_ts": pa.array(signup * 1_000_000, type=pa.timestamp("us")),
-        "tier": tiers,
-        "score": scores,
-        "status": ["active"] * n_users,
-    }), out / "users.parquet")
 
     order_users = rng.integers(0, n_users, n_orders)
     order_time = signup[order_users] + rng.integers(DAY, 300 * DAY, n_orders)
@@ -61,9 +54,10 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
     }
     rows = {"user_id": [], "column_name": [], "old_value": [], "new_value": [], "changed_at": []}
     changes = {}
+    latest = {u: dict(state) for u, state in base.items()}
     for u in rng.choice(n_users, int(n_users * changed_share), replace=False):
         u = int(u)
-        current = dict(base[u])
+        current = latest[u]
         offsets = np.sort(rng.choice(np.arange(DAY, 400 * DAY, 3_600), rng.integers(1, 6), replace=False))
         for offset in offsets:
             raw_us = (int(signup[u]) + int(offset)) * 1_000_000 + int(rng.choice([0, 0, 0, 250_000, 999_999]))
@@ -86,6 +80,11 @@ def make_dataset(out_dir, n_users=20_000, n_orders=180_000, changed_share=0.4, s
                 tick = math.ceil(changed_at / 1_000_000)
                 changes.setdefault(u, []).append((tick, changed_at, column, new))
                 current[column] = new
+    pq.write_table(pa.table({
+        "user_id": np.arange(n_users, dtype=np.int64),
+        "signup_ts": pa.array(signup * 1_000_000, type=pa.timestamp("us")),
+        **{column: [latest[u][column] for u in range(n_users)] for column in ("tier", "score", "status")},
+    }), out / "users.parquet")
     audit = pa.table({**rows, "changed_at": pa.array(rows["changed_at"], type=pa.timestamp("us"))})
     pq.write_table(audit.take(rng.permutation(audit.num_rows)), out / "users_audit.parquet")
     for u in changes:

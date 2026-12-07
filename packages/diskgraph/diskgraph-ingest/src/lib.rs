@@ -8424,7 +8424,8 @@ impl IngestContext {
             );
         }
         if let Some(request) = &self.cutoff_col_stats {
-            request.publish(require_local_output(&self.target)?, clock, cutoff_tables)?;
+            let output = require_local_output(&self.target)?;
+            request.publish(output, clock, cutoff_tables, None)?;
         }
         drop(node_senders);
         drop(edge_senders);

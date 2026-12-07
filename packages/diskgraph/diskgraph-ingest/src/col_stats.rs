@@ -9,14 +9,16 @@
 //! per-file stats are merged into a shared `TableColStats` accumulator
 //! via a mutex.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::graph_config::{ColumnSpec, IngestedType, SemanticType};
 use diskgraph_core::time::{split_parts, TimeUnit};
 use diskgraph_rowpack::{ColumnValueObserver, FloatListView, IntListView, StringListView};
+use serde_json::value::RawValue;
 use serde_json::{json, Value as JsonValue};
 
 // ---------------------------------------------------------------------------
@@ -3366,6 +3368,15 @@ pub fn write_col_stats(
     })
 }
 
+fn kumo_files(table: &str) -> [(String, usize); 2] {
+    use crate::col_stats_export::{COL_STATS_DIR, COL_STATS_FULL, COL_STATS_MIN};
+    let files = [
+        (COL_STATS_FULL, usize::MAX),
+        (COL_STATS_MIN, MIN_CATEGORY_COUNTS),
+    ];
+    files.map(|(subdir, limit)| (format!("{COL_STATS_DIR}/{subdir}/{table}.json"), limit))
+}
+
 fn publish_table(
     target: &crate::io::OutputTarget,
     table: ColStatsTable<'_>,
@@ -3405,11 +3416,7 @@ fn publish_table(
         .zip(&column_names)
         .zip(&ingested_types)
         .filter_map(|((counts, col_name), ingested_type)| {
-            let kind = if ingested_type.is_integer_like() {
-                CatKeyKind::Int
-            } else {
-                CatKeyKind::Str
-            };
+            let kind = summary_key_kind(ingested_type);
             Some((col_name.clone(), (counts.as_deref()?, kind)))
         })
         .collect();
@@ -3418,12 +3425,7 @@ fn publish_table(
         let kumo_writer = data_version.is_some().then(|| {
             let (name, kumo) = (&name, &kumo);
             scope.spawn(move || -> anyhow::Result<()> {
-                use crate::col_stats_export::{COL_STATS_DIR, COL_STATS_FULL, COL_STATS_MIN};
-                for (subdir, limit) in [
-                    (COL_STATS_FULL, usize::MAX),
-                    (COL_STATS_MIN, MIN_CATEGORY_COUNTS),
-                ] {
-                    let rel = format!("{COL_STATS_DIR}/{subdir}/{name}.json");
+                for (rel, limit) in kumo_files(name) {
                     write_stream(target, &rel, |out| kumo.write(&kumo.stats, limit, out))?;
                 }
                 Ok(())
@@ -3535,17 +3537,8 @@ impl FileColStats {
         let keys = each_collector(self.cols.iter(), &self.extra_cols)
             .filter(|(col_idx, _)| counts[*col_idx].is_some())
             .filter_map(|(col_idx, col)| {
-                let (stat, kind) = match col {
-                    ColumnStatsCollector::Categorical { .. } | ColumnStatsCollector::Id { .. } => (
-                        "CATEGORY_COUNTS",
-                        kumo_cat_key_kind(ingested_types.get(col_idx)),
-                    ),
-                    ColumnStatsCollector::Multicategorical { .. } => {
-                        ("MULTI_CATEGORY_COUNTS", CatKeyKind::Str)
-                    }
-                    _ => return None,
-                };
-                let key = kumo_key(column_names.get(col_idx)?, kumo_stype_key(col), stat, false);
+                let name = column_names.get(col_idx)?;
+                let (key, kind) = kumo_counts_key(col, name, ingested_types.get(col_idx))?;
                 Some((key, col_idx, kind))
             })
             .collect();
@@ -3754,6 +3747,29 @@ enum CatKeyKind {
     Float,
 }
 
+fn summary_key_kind(ingested_type: &IngestedType) -> CatKeyKind {
+    if ingested_type.is_integer_like() {
+        CatKeyKind::Int
+    } else {
+        CatKeyKind::Str
+    }
+}
+
+fn kumo_counts_key(
+    col: &ColumnStatsCollector,
+    name: &str,
+    ingested_type: Option<&IngestedType>,
+) -> Option<(String, CatKeyKind)> {
+    let (stat, kind) = match col {
+        ColumnStatsCollector::Categorical { .. } | ColumnStatsCollector::Id { .. } => {
+            ("CATEGORY_COUNTS", kumo_cat_key_kind(ingested_type))
+        }
+        ColumnStatsCollector::Multicategorical { .. } => ("MULTI_CATEGORY_COUNTS", CatKeyKind::Str),
+        _ => return None,
+    };
+    Some((kumo_key(name, kumo_stype_key(col), stat, false), kind))
+}
+
 fn kumo_cat_key_kind(ingested_type: Option<&IngestedType>) -> CatKeyKind {
     match ingested_type {
         Some(IngestedType::Bool) => CatKeyKind::Bool,
@@ -3807,9 +3823,255 @@ impl serde::Serialize for CatKey<'_> {
     }
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ColumnVocab {
+    pub(crate) semantic_type: SemanticType,
+    pub(crate) ingested_dtype: IngestedType,
+    pub(crate) capped: bool,
+    pub(crate) counts: Vec<(String, u64)>,
+}
+
+pub type HistoryVocab = BTreeMap<String, BTreeMap<String, ColumnVocab>>;
+
+type StatsEntries = BTreeMap<String, BTreeMap<String, Box<RawValue>>>;
+
+pub(crate) type StatsFile = BTreeMap<String, StatsEntries>;
+
+type MergedColumn = (String, Vec<(String, u64)>, bool);
+
+fn union_counts(
+    base: Vec<(String, u64)>,
+    base_capped: bool,
+    vocab: &ColumnVocab,
+    cap: usize,
+) -> (Vec<(String, u64)>, bool) {
+    if base_capped {
+        return (base, true);
+    }
+    let known: HashSet<&str> = base.iter().map(|(key, _)| key.as_str()).collect();
+    let absent: Vec<_> = vocab
+        .counts
+        .iter()
+        .filter(|(key, _)| !known.contains(key.as_str()))
+        .cloned()
+        .collect();
+    let room = cap.saturating_sub(base.len());
+    let capped = vocab.capped || absent.len() > room;
+    let mut merged = base;
+    merged.extend(absent.into_iter().take(room));
+    merged.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    (merged, capped)
+}
+
+pub fn read_history_vocab(index_dir: &Path) -> anyhow::Result<Option<HistoryVocab>> {
+    use diskgraph_index::versions::{VERSIONS_DIR, VOCAB_FILENAME};
+    let path = index_dir.join(VERSIONS_DIR).join(VOCAB_FILENAME);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&std::fs::read(&path)?)?))
+}
+
+fn raw(text: String) -> anyhow::Result<Box<RawValue>> {
+    Ok(RawValue::from_string(text)?)
+}
+
+pub(crate) fn add_vocab_to_table(
+    stats: &mut StatsFile,
+    table: &str,
+    columns: &BTreeMap<String, ColumnVocab>,
+    depth: Option<usize>,
+) -> anyhow::Result<(bool, Vec<MergedColumn>)> {
+    let (mut changed, mut merged) = (false, Vec::new());
+    let Some(entries) = stats.get_mut(table) else {
+        return Ok((changed, merged));
+    };
+    for (column, vocab) in columns {
+        let Some(entry) = entries.get_mut(column) else {
+            continue;
+        };
+        let Some(counts) = entry.get("category_counts") else {
+            continue;
+        };
+        let stype: Option<SemanticType> = json_field(Some(entry), "semantic_type")?;
+        let multi = |stype: Option<SemanticType>| stype == Some(SemanticType::Multicategorical);
+        if multi(stype) != multi(Some(vocab.semantic_type)) {
+            continue;
+        }
+        let base: Vec<(JsonValue, u64)> = serde_json::from_str(counts.get())?;
+        let base = base
+            .into_iter()
+            .map(|(key, count)| match key {
+                JsonValue::String(key) => Ok((key, count)),
+                JsonValue::Number(key) => Ok((key.to_string(), count)),
+                other => Err(anyhow::anyhow!("{table}.{column} has category key {other}")),
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let flag: Option<bool> = json_field(Some(entry), "category_counts_capped")?;
+        let (len, base_capped) = (base.len(), flag.unwrap_or(false));
+        let (list, capped) = union_counts(base, base_capped, vocab, MAX_CATEGORIES as usize);
+        if list.len() != len || capped != base_capped {
+            let mut array = Vec::new();
+            let kind = summary_key_kind(&vocab.ingested_dtype);
+            write_cat_array(&mut array, &list, kind, depth)?;
+            entry.insert("category_counts".into(), raw(String::from_utf8(array)?)?);
+            if flag.is_some() {
+                entry.insert("category_counts_capped".into(), raw(capped.to_string())?);
+            }
+            changed = true;
+        }
+        merged.push((column.clone(), list, capped));
+    }
+    Ok((changed, merged))
+}
+
+fn json_field<T: serde::de::DeserializeOwned>(
+    entry: Option<&BTreeMap<String, Box<RawValue>>>,
+    field: &str,
+) -> anyhow::Result<Option<T>> {
+    let value = entry.and_then(|entry| entry.get(field));
+    Ok(value.map(|v| serde_json::from_str(v.get())).transpose()?)
+}
+
+fn set_kumo_value(entries: &mut StatsEntries, key: &str, value: String) -> anyhow::Result<()> {
+    if let Some(entry) = entries.get_mut(key) {
+        entry.insert("value".into(), raw(value)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn add_history_vocab(
+    index_dir: &Path,
+    vocab: &HistoryVocab,
+) -> anyhow::Result<Vec<String>> {
+    let root = index_dir.join("col_stats.json");
+    if vocab.is_empty() || !root.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut stats: StatsFile = serde_json::from_slice(&std::fs::read(&root)?)?;
+    let mut read = vec!["col_stats.json".to_string()];
+    let mut root_changed = false;
+    let mut tables = Vec::new();
+    for (table, columns) in vocab {
+        let (changed, merged) = add_vocab_to_table(&mut stats, table, columns, Some(3))?;
+        root_changed |= changed;
+        tables.push((table, columns, merged));
+    }
+    if root_changed {
+        let bytes = serde_json::to_vec_pretty(&stats)?;
+        crate::write_durable_file(&root, &bytes, "col_stats.json")?;
+    }
+    for (table, columns, merged) in tables {
+        for (rel, limit) in kumo_files(table) {
+            let path = index_dir.join(&rel);
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            let mut entries: StatsEntries = serde_json::from_slice(&bytes)?;
+            for (column, list, capped) in &merged {
+                let vocab = &columns[column];
+                let dtype = &vocab.ingested_dtype;
+                let semantic_type = Some(vocab.semantic_type);
+                let col = ColumnStatsCollector::from_column_type(&semantic_type, dtype, None);
+                let (counts_key, kind) = kumo_counts_key(&col, column, Some(dtype))
+                    .expect("a vocab column keeps category counts");
+                let mut array = Vec::new();
+                write_cat_array(&mut array, &list[..list.len().min(limit)], kind, None)?;
+                set_kumo_value(&mut entries, &counts_key, String::from_utf8(array)?)?;
+                if *capped {
+                    continue;
+                }
+                let stype = kumo_stype_key(&col);
+                let unique_key = kumo_key(column, stype, "NUM_UNIQUE", false);
+                let fraction_key = kumo_key(column, stype, "UNIQUE_FRACTION", false);
+                let Some(rows) = json_field::<u64>(entries.get(&unique_key), "num_entries")? else {
+                    continue;
+                };
+                let unique = (list.len() as u64).min(rows);
+                set_kumo_value(&mut entries, &unique_key, unique.to_string())?;
+                let fraction = serde_json::to_string(&kumo_safe_div(unique, rows))?;
+                set_kumo_value(&mut entries, &fraction_key, fraction)?;
+            }
+            let new = serde_json::to_vec(&entries)?;
+            if new != bytes {
+                crate::write_durable_file(&path, &new, &rel)?;
+            }
+            read.push(rel);
+        }
+    }
+    Ok(read)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pairs(pairs: &[(&str, u64)]) -> Vec<(String, u64)> {
+        pairs.iter().map(|&(k, n)| (k.into(), n)).collect()
+    }
+
+    fn history(counts: &[(&str, u64)], capped: bool) -> ColumnVocab {
+        ColumnVocab {
+            semantic_type: SemanticType::Categorical,
+            ingested_dtype: IngestedType::String,
+            capped,
+            counts: pairs(counts),
+        }
+    }
+
+    #[test]
+    fn add_vocab_to_table_merges_by_entry_kind_and_flag() {
+        let file = r#"{"t":{
+            "c":{"category_counts":[["a",3]],"category_counts_capped":false},
+            "m":{"semantic_type":"multicategorical","category_counts":[["a",3]]},
+            "n":{"semantic_type":"categorical"},
+            "z":{"category_counts":[["a",3]]}}}"#;
+        let mut stats: StatsFile = serde_json::from_str(file).unwrap();
+        let b = || history(&[("b", 1)], false);
+        let columns = BTreeMap::from([
+            ("c".to_string(), history(&[], true)),
+            ("m".to_string(), b()),
+            ("n".to_string(), b()),
+            ("z".to_string(), b()),
+        ]);
+        add_vocab_to_table(&mut stats, "t", &columns, None).unwrap();
+        let t = &stats["t"];
+        assert_eq!(t["c"]["category_counts_capped"].get(), "true");
+        assert_eq!(t["m"]["category_counts"].get(), r#"[["a",3]]"#);
+        assert!(!t["n"].contains_key("category_counts"));
+        assert_eq!(t["z"]["category_counts"].get(), r#"[["a",3],["b",1]]"#);
+        assert!(!t["z"].contains_key("category_counts_capped"));
+    }
+
+    #[test]
+    fn add_history_vocab_keeps_the_num_unique_of_a_capped_union() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = r#"{"t":{"c":{"category_counts":[["a",3]],"category_counts_capped":true}}}"#;
+        std::fs::write(dir.path().join("col_stats.json"), root).unwrap();
+        let full = dir.path().join(&kumo_files("t")[0].0);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        let key = "c__kumo.categorical__NUM_UNIQUE__False";
+        let kumo = format!(r#"{{"{key}":{{"value":7,"num_entries":9}}}}"#);
+        std::fs::write(&full, kumo).unwrap();
+        let columns = BTreeMap::from([("c".to_string(), history(&[("b", 1)], false))]);
+        let vocab = HistoryVocab::from([("t".to_string(), columns)]);
+        add_history_vocab(dir.path(), &vocab).unwrap();
+        let entries: StatsEntries = serde_json::from_slice(&std::fs::read(&full).unwrap()).unwrap();
+        assert_eq!(entries[key]["value"].get(), "7");
+    }
+
+    #[test]
+    fn union_counts_adds_only_absent_keys_within_the_cap() {
+        let replaced = history(&[("a", 9), ("c", 2)], false);
+        let merged = union_counts(pairs(&[("b", 5), ("a", 1)]), false, &replaced, 10);
+        assert_eq!(merged, (pairs(&[("b", 5), ("c", 2), ("a", 1)]), false));
+        let replaced = history(&[("x", 2), ("y", 2), ("z", 1)], false);
+        let merged = union_counts(pairs(&[("a", 3)]), false, &replaced, 3);
+        assert_eq!(merged, (pairs(&[("a", 3), ("x", 2), ("y", 2)]), true));
+        let merged = union_counts(pairs(&[("a", 3)]), true, &replaced, 10);
+        assert_eq!(merged, (pairs(&[("a", 3)]), true));
+    }
 
     /// Build a minimal `Vec<ColumnSpec>` for tests that only care about
     /// `semantic_type`. All columns get `IngestedType::String` and no

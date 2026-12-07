@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
+pub const VOCAB_FILENAME: &str = "vocab.json";
 const VERSIONS_FORMAT_VERSION: u32 = 1;
 const HAS_VERSIONS_FILENAME: &str = "has_versions.bin";
 const OFFSETS_FILENAME: &str = "offsets.bin";
@@ -91,6 +92,7 @@ pub fn write_versions(
     timestamp_unit: TimeUnit,
     history_spec: serde_json::Value,
     tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
 ) -> Result<VersionsManifest> {
     let mut table_metas = BTreeMap::new();
     for (name, table) in tables {
@@ -130,6 +132,9 @@ pub fn write_versions(
             sync_directory_chain(&dir, staging.path())?;
         }
     }
+    let vocab_path = staging.path().join(VOCAB_FILENAME);
+    fs::write(&vocab_path, vocab)?;
+    sync_file_len(&vocab_path)?;
     let manifest_path = staging.path().join(VERSIONS_MANIFEST_FILENAME);
     fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     sync_file_len(&manifest_path)?;

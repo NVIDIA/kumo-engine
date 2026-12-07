@@ -285,8 +285,8 @@ fn explain_refuses_index_with_versions() -> Result<()> {
         vec![
             Arc::new(StringArray::from(vec!["u1"])) as ArrayRef,
             Arc::new(StringArray::from(vec!["country"])),
-            Arc::new(StringArray::from(vec!["us"])),
             Arc::new(StringArray::from(vec!["ca"])),
+            Arc::new(StringArray::from(vec!["us"])),
             Arc::new(TimestampSecondArray::from(vec![1_000])),
         ],
     )?;

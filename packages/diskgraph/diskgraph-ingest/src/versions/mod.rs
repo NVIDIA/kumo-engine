@@ -10,7 +10,10 @@ mod spec;
 
 use std::collections::BTreeMap;
 
+use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
+
+use crate::graph_config::TableSpec;
 
 pub use crate::errors::VersionsGateError;
 pub use fold::build_versions;
@@ -39,8 +42,11 @@ pub mod reasons {
     pub const DUPLICATE_CELL_TIME: &str = "two changes of one cell at one changed_at";
     pub const EMPTY_BASE_ROW: &str = "the base row is empty";
     pub const OLD_VALUE_MISMATCH: &str = "an old_value differs from the value before the change";
+    pub const LAST_VALUE_MISMATCH: &str = "the last new_value differs from the stored row";
     pub const ROW_TOO_LONG: &str = "a version row is over the node-data limit";
 }
+
+const SAMPLES: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,6 +60,7 @@ pub struct VersionsReport {
     pub status: VersionsStatus,
     pub base_index_build_id: String,
     pub tables: BTreeMap<String, TableCounts>,
+    pub skipped_rows: u64,
     pub refusals: BTreeMap<String, RefusalGroup>,
 }
 
@@ -84,6 +91,7 @@ impl VersionsReport {
             status: VersionsStatus::Ok,
             base_index_build_id,
             tables: BTreeMap::new(),
+            skipped_rows: 0,
             refusals: BTreeMap::new(),
         }
     }
@@ -92,8 +100,44 @@ impl VersionsReport {
         self.status = VersionsStatus::Refused;
         let group = self.refusals.entry(reason.to_string()).or_default();
         group.count += 1;
-        if group.samples.len() < 5 {
+        if group.samples.len() < SAMPLES {
             group.samples.push(sample);
         }
     }
+
+    fn merge(&mut self, other: VersionsReport) {
+        self.skipped_rows += other.skipped_rows;
+        for (reason, other) in other.refusals {
+            self.status = VersionsStatus::Refused;
+            let group = self.refusals.entry(reason).or_default();
+            group.count += other.count;
+            let room = SAMPLES - group.samples.len();
+            group.samples.extend(other.samples.into_iter().take(room));
+        }
+    }
+}
+
+fn sample(
+    spec: &TableSpec,
+    change: &CellChange,
+    key: Option<String>,
+    detail: String,
+) -> RefusalSample {
+    RefusalSample {
+        table: spec.name.clone(),
+        column: Some(spec.columns[change.column_index].name.clone()),
+        key,
+        changed_at: Some(changed_at_text(change.raw_changed_at)),
+        detail,
+    }
+}
+
+fn changed_at_text(nanos: i128) -> String {
+    let secs = i64::try_from(nanos.div_euclid(1_000_000_000)).ok();
+    let time = secs
+        .and_then(|secs| DateTime::from_timestamp(secs, nanos.rem_euclid(1_000_000_000) as u32));
+    time.map_or_else(
+        || format!("{nanos} ns"),
+        |time| time.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+    )
 }

@@ -240,7 +240,7 @@ fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
     let build = reader.metadata().index_build_id.clone().unwrap();
     let clock = reader.metadata().timestamp_unit;
     drop(reader);
-    write_versions(index, &build, clock, json!({}), &inputs).unwrap();
+    write_versions(index, &build, clock, json!({}), &inputs, b"{}").unwrap();
 }
 
 fn user_changes() -> Vec<Change<'static>> {

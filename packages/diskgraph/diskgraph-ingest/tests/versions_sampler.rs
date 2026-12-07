@@ -278,7 +278,7 @@ impl Fixture {
         let build_id = reader.metadata().index_build_id.clone().unwrap();
         let clock = reader.metadata().timestamp_unit;
         drop(reader);
-        write_versions(&self.index, &build_id, clock, json!({}), &tables)?;
+        write_versions(&self.index, &build_id, clock, json!({}), &tables, b"{}")?;
         Ok(())
     }
 

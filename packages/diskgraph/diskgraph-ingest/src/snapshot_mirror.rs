@@ -539,7 +539,11 @@ fn read_manifest(output_dir: &std::path::Path) -> std::result::Result<Manifest, 
     Ok(manifest)
 }
 
-pub(crate) fn relist_manifest_dir(root: &std::path::Path, dir: &str) -> Result<()> {
+pub(crate) fn relist_manifest_dir(
+    root: &std::path::Path,
+    dir: &str,
+    rewritten: &[String],
+) -> Result<()> {
     let mut files = match read_manifest(root) {
         Ok(manifest) => manifest.files,
         Err(CorruptionError::MissingManifest(_)) => return Ok(()),
@@ -547,8 +551,15 @@ pub(crate) fn relist_manifest_dir(root: &std::path::Path, dir: &str) -> Result<(
     };
     let prefix = format!("{dir}/");
     files.retain(|entry| !entry.rel_path.starts_with(&prefix));
+    for entry in &mut files {
+        if rewritten.contains(&entry.rel_path) {
+            entry.size_bytes = std::fs::metadata(root.join(&entry.rel_path))?.len();
+        }
+    }
     let mut found = Vec::new();
-    crate::io::walk_local_files(root, &root.join(dir), &Default::default(), &mut found)?;
+    if root.join(dir).is_dir() {
+        crate::io::walk_local_files(root, &root.join(dir), &Default::default(), &mut found)?;
+    }
     for (rel_path, _, size_bytes) in found {
         files.push(ManifestEntry {
             rel_path,

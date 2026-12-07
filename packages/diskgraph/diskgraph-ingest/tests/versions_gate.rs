@@ -22,6 +22,7 @@ use diskgraph_ingest::versions::{
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{RowPackDecodeScratch, ValueRef};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -42,7 +43,9 @@ struct Fixture {
 fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
     let columns = columns.into_iter().map(|(name, array)| (name, array, true));
     let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-    let mut writer = ArrowWriter::try_new(fs::File::create(path)?, batch.schema(), None)?;
+    let groups = WriterProperties::builder().set_max_row_group_row_count(Some(1));
+    let file = fs::File::create(path)?;
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(groups.build()))?;
     writer.write(&batch)?;
     writer.close()?;
     Ok(())
@@ -356,6 +359,7 @@ fn gate_accepts_feature_changes() -> Result<()> {
             "status": "ok",
             "base_index_build_id": metadata["index_build_id"],
             "tables": {"users": {"changes": 5, "nodes": 2}},
+            "skipped_rows": 0,
             "refusals": {},
         })
     );
@@ -427,18 +431,22 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
 #[test]
 fn gate_refuses_new_key() -> Result<()> {
     let fx = Fixture::new()?;
-    let keys = Arc::new(Int64Array::from(vec![Some(90), None]));
-    let at = millis(vec![4_000_000; 2]);
-    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 2], at)?;
+    let keys = vec![Some(94), Some(93), Some(92), Some(91), Some(90), None];
+    let keys = Arc::new(Int64Array::from(keys));
+    let at = millis(vec![4_000_000; 6]);
+    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 6], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
-    assert_refused(&report, reasons::NEW_ROW, 2);
+    assert_refused(&report, reasons::NEW_ROW, 6);
+    let samples = &report.refusals[reasons::NEW_ROW].samples;
+    let keys: Vec<_> = samples.iter().map(|s| s.key.as_deref()).collect();
+    assert_eq!(keys, ["94", "93", "92", "91", "90"].map(Some));
     Ok(())
 }
 
 #[test]
 fn gate_refuses_new_column() -> Result<()> {
     let fx = Fixture::new()?;
-    let at = millis(vec![4_000_000, 4_000_000]);
+    let at = millis(vec![4_000_500, 4_000_000]);
     let path = fx.audit(
         "audit.parquet",
         ints(&[1, 2]),
@@ -451,6 +459,8 @@ fn gate_refuses_new_column() -> Result<()> {
     assert_eq!(sample.table, "users");
     assert_eq!(sample.column.as_deref(), Some("email"));
     assert_eq!(sample.key.as_deref(), Some("1"));
+    let time = Some("1970-01-01T01:06:40.500Z");
+    assert_eq!(sample.changed_at.as_deref(), time);
     Ok(())
 }
 
@@ -462,6 +472,9 @@ fn gate_refuses_unparsable_changed_at() -> Result<()> {
     let path = fx.audit("audit.parquet", ints(&[1, 2, 3]), vec![Some("name"); 3], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::UNPARSABLE, 2);
+    let samples = &report.refusals[reasons::UNPARSABLE].samples;
+    let times: Vec<_> = samples.iter().map(|s| s.changed_at.as_deref()).collect();
+    assert_eq!(times, [Some("not a time"), None]);
     Ok(())
 }
 
@@ -494,6 +507,9 @@ fn gate_refuses_duplicate_cell_time() -> Result<()> {
     )?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::DUPLICATE_CELL_TIME, 1);
+    let sample = &report.refusals[reasons::DUPLICATE_CELL_TIME].samples[0];
+    assert_eq!(sample.column.as_deref(), Some("name"));
+    assert_eq!(sample.key.as_deref(), Some("1"));
     Ok(())
 }
 

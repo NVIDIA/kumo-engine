@@ -12,13 +12,15 @@ import pytest
 UNKNOWN_TABLE = "the index has no node table with this name"
 NEW_ROW = "a key with no base row"
 SNAPSHOT_SPEC = "a snapshot history"
-NAMES = ["ann", "bob", "cy", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
+NAMES = ["annie", "bob", "cyd", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
+SCORES = [1.5, 3.0, 3.5, 5.0, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5]
 CHANGES = [
     (1, "name", "ann", "anna", 1_000),
     (2, "score", "2.5", "3.0", 1_000),
     (1, "name", "anna", "annie", 2_000),
     (3, "name", "cy", "cyd", 1_500),
 ]
+REPLACED = {"ann": 1, "anna": 1, "cy": 1}
 ROLES = {"key": "row_key", "column": "field", "old_value": "before", "new_value": "after",
          "changed_at": "at"}
 SNAPSHOTS = {"snapshots": {"paths": ["snapshots.parquet"], "snapshot_time": "snapshot_ts"}}
@@ -27,8 +29,7 @@ SNAPSHOTS = {"snapshots": {"paths": ["snapshots.parquet"], "snapshot_time": "sna
 @pytest.fixture(scope="module")
 def users(tmp_path_factory):
     path = tmp_path_factory.mktemp("versions") / "users.parquet"
-    scores = [key + 0.5 for key in range(1, 13)]
-    pq.write_table(pa.table({"id": list(range(1, 13)), "name": NAMES, "score": scores}), path)
+    pq.write_table(pa.table({"id": list(range(1, 13)), "name": NAMES, "score": SCORES}), path)
     return path
 
 
@@ -47,7 +48,7 @@ def config(users, primary_key="id"):
             "primary_key": primary_key,
             "columns": [
                 {"name": "id", "ingested_dtype": "int64"},
-                {"name": "name", "ingested_dtype": "string"},
+                {"name": "name", "ingested_dtype": "string", "semantic_type": "categorical"},
                 {"name": "score", "ingested_dtype": "float64"},
             ],
             "source": {"type": "parquet", "paths": [str(users)]},
@@ -101,6 +102,7 @@ def test_build_versions_writes_the_sidecar_and_no_snapshot_manifest(index, tmp_p
         "status": "ok",
         "base_index_build_id": build_id(index),
         "tables": {"users": {"changes": 4, "nodes": 3}},
+        "skipped_rows": 0,
         "refusals": {},
     }
     assert manifest(index)["base_index_build_id"] == build_id(index)
@@ -177,6 +179,14 @@ def test_ingest_with_history_with_options_equals_ingest_then_build_versions(user
     assert result["versions"] == expected
     assert manifest(index)["base_index_build_id"] == build_id(index)
     assert contents(index) == contents(plain)
+
+
+def test_cutoff_col_stats_after_build_versions_have_the_replaced_values(index, tmp_path):
+    diskgraph.build_versions(str(index), history(tmp_path / "a.parquet", CHANGES))
+    request = {"cutoffs": [None], "dirs": ["all"], "columns": {"users": {"name": ["categorical"]}}}
+    diskgraph.cutoff_col_stats(str(index), json.dumps(request))
+    stats = json.loads((index / "col_stats" / "all" / "users.col_stats.json").read_text())
+    assert REPLACED.items() <= dict(stats["users"]["name"]["category_counts"]).items()
 
 
 @pytest.mark.parametrize("name, value", [
