@@ -264,10 +264,42 @@ class DataPrepExamplesTest(unittest.TestCase):
         reader.table('<event_table>', '<foreign_key>', ['a', 'b'])
         with self.assertRaisesRegex(RuntimeError, 'awaiting confirmation'):
             self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
+        link = ('<event_table>', '<foreign_key>', '<parent_table>', '<parent_key>')
         confirmed = code.replace('CONFIRMED_UNIQUE_EVENT_LINKS = set()',
-                                 "CONFIRMED_UNIQUE_EVENT_LINKS = {('<event_table>', '<foreign_key>')}")
+                                 f'CONFIRMED_UNIQUE_EVENT_LINKS = {{{link!r}}}')
         self.assertIn('2 non-null rows, 2 distinct', self.run_cell(
             confirmed, session=reader, DATABASE='DB', SCHEMA='SC'))
+
+    def test_event_link_parent_or_key_change_requires_new_confirmation(self):
+        code = block(REFERENCE / 'troubleshooting_signals.md',
+                     "### Symptom: an event table's foreign key never repeats")
+        original = ('<event_table>', '<foreign_key>', '<parent_table>', '<parent_key>')
+        approved = code.replace('CONFIRMED_UNIQUE_EVENT_LINKS = set()',
+                                f'CONFIRMED_UNIQUE_EVENT_LINKS = {{{original!r}}}')
+        reader = Session()
+        reader.table('<event_table>', '<foreign_key>', ['a', 'b'])
+        for replacement in [original[:2] + ('other_parent', original[3]),
+                            original[:3] + ('other_key',)]:
+            with self.subTest(relationship=replacement):
+                changed = approved.replace(f'EVENT_LINKS = [{original!r}]',
+                                           f'EVENT_LINKS = [{replacement!r}]')
+                self.assertNotEqual(changed, approved)
+                with self.assertRaisesRegex(RuntimeError, 'awaiting confirmation'):
+                    self.run_cell(changed, session=reader, DATABASE='DB', SCHEMA='SC')
+                renewed = changed.replace(f'CONFIRMED_UNIQUE_EVENT_LINKS = {{{original!r}}}',
+                                          f'CONFIRMED_UNIQUE_EVENT_LINKS = {{{replacement!r}}}')
+                self.assertIn('2 non-null rows, 2 distinct', self.run_cell(
+                    renewed, session=reader, DATABASE='DB', SCHEMA='SC'))
+
+    def test_old_source_column_only_confirmation_does_not_approve_relationship(self):
+        code = block(REFERENCE / 'troubleshooting_signals.md',
+                     "### Symptom: an event table's foreign key never repeats")
+        code = code.replace('CONFIRMED_UNIQUE_EVENT_LINKS = set()',
+                            "CONFIRMED_UNIQUE_EVENT_LINKS = {('<event_table>', '<foreign_key>')}")
+        reader = Session()
+        reader.table('<event_table>', '<foreign_key>', ['a', 'b'])
+        with self.assertRaisesRegex(RuntimeError, 'awaiting confirmation'):
+            self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
 
     def test_repeating_event_link_does_not_require_unique_link_confirmation(self):
         code = block(REFERENCE / 'troubleshooting_signals.md',

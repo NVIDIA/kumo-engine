@@ -7,7 +7,7 @@ description: "Use for KumoAI graphs and predictive models on relational data in 
 
 ## Build marker
 
-**`SKILL-BUILD: 2026-12-03-58a29dc1-dirty`**
+**`SKILL-BUILD: 2026-12-03-b8f03724-dirty`**
 
 Quote this string verbatim whenever asked which build of the skill is loaded. If you cannot read
 it from this file, you have not loaded the skill — say so rather than guessing.
@@ -194,8 +194,8 @@ for every included table and add an `Excluded columns` section to the proposal.
   information. Decide by semantic role, never by matching column names.
 - For a query with a time window, flag every **current-state attribute**: a column on a
   one-row-per-entity table that describes a state the entity can move in and out of (status,
-  plan, tier, stage, active or closed flag, current balance), when the source does not retain
-  that attribute's past values with the times they took effect. A creation or signup date does
+  plan, tier, stage, active or closed flag, current balance), when the confirmed graph does not
+  use that attribute's past values with the times they took effect. A creation or signup date does
   not count: it dates the row, not the value. An end-time column alone does not establish the
   attribute's history either; `created_at` and `closed_at` do not show when a current status changed. Such a column holds only today's value, so every past
   anchor in training sees today's state — leakage when the state follows the outcome (a status
@@ -203,7 +203,8 @@ for every included table and add an `Excluded columns` section to the proposal.
   channel) are not flagged. List each under a `Flagged columns` section as
   `<table>.<column> — current-state attribute, <row count> rows, no history [inferred]` and ask
   whether its past values exist, for example as a history table with a time column. Flag only:
-  it stays selected unless the user chooses to leave it out or supplies the history.
+  it stays selected unless the user chooses to leave it out or adds the history table to the
+  confirmed graph. History elsewhere in the source does not remove the flag.
 - Separate the target column from columns derived from it; both rules apply at once.
   - The target column itself **always stays** in the positional column list. The query references
     it by name, so dropping it fails with a missing column.

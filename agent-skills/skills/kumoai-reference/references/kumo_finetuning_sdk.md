@@ -924,10 +924,14 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
 - [ ] `pquery.validate()` and `get_task_type()` run before training, both called with no arguments.
 - [ ] Every link out of an event table that preflight did not probe is probed before
       `graph.snapshot()`. A non-repeating link is reported for explicit confirmation, not rejected
-      as invalid; continue after recording the user's confirmation (`troubleshooting_signals.md` §2).
+      as invalid; record confirmation of the full source-table/FK/parent-table/PK relationship,
+      not only the source column (`troubleshooting_signals.md` §2).
 - [ ] Every link's match rate probed after graph validation and before `graph.snapshot()`;
       unmatched rows require approval of that link's exact non-null and matched counts, even
-      above 50% coverage. Changed approved counts require a new decision
+      above 50% coverage. Changed approved counts require a new decision. If the measured source
+      state cannot be pinned for the snapshot, re-run the probe in the snapshot cell immediately
+      before `graph.snapshot()`, retaining the reviewed counts. Changes after that final read
+      are not detected; this is not an atomic consistent-read guarantee
       (`troubleshooting_signals.md` §2).
 - [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
       notebook stops when it repeats (`troubleshooting_signals.md` §1).

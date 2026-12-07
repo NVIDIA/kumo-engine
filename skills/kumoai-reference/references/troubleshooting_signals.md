@@ -229,6 +229,15 @@ the zero-padded count is high, say that the ids lost their leading zeros, that t
 recovered in the notebook, and that the fix is upstream: load or store
 `<table>.<fkey>` as text so the zeros survive. Otherwise the link is wrong, or the parent rows are
 missing. Do not cast or pad either side in the notebook.
+
+**Final recheck, not a consistent-read guarantee.** The approved counts must apply to the state
+read by the snapshot. If that state cannot be pinned, emit this probe again in the snapshot cell,
+immediately before `graph.snapshot()`, retaining the user-approved counts rather than overwriting
+them with the new measurements. Any changed approved measurement stops for a new decision.
+Do not leave an earlier probe cell as the only check. This narrows but does not close the race:
+source changes after the final read are not detected. Do not claim the probe and snapshot are
+atomic or that these scalar counts identify an immutable set of rows.
+
 A link that loses fewer rows than that passes the snapshot silently. The host runtime's link
 check cell, run after `graph.validate()` and before the snapshot, counts matched, unmatched and
 null values for every link. Report each link's share, and put any unmatched rows to the user before
@@ -250,21 +259,24 @@ empty until the user has seen the counts and confirmed that link, not merely sai
 def q(name):                                   # a quoted Snowflake identifier
     return '"' + name.replace('"', '""') + '"'
 
-EVENT_LINKS = [('<event_table>', '<foreign_key>')]   # every unprobed event link
-CONFIRMED_UNIQUE_EVENT_LINKS = set()                # (table, fkey), only after explicit confirmation
-for table, fkey in EVENT_LINKS:
+EVENT_LINKS = [('<event_table>', '<foreign_key>', '<parent_table>', '<parent_key>')]
+CONFIRMED_UNIQUE_EVENT_LINKS = set()   # (table, fkey, parent, pkey), only after explicit confirmation
+for table, fkey, parent, pkey in EVENT_LINKS:   # every unprobed event link
     n, n_distinct = connector.session().sql(
         f'SELECT COUNT({q(fkey)}), COUNT(DISTINCT {q(fkey)}) '
         f'FROM {DATABASE}.{SCHEMA}.{q(table)}').collect()[0]
-    print(f'{table}.{fkey}: {n} non-null rows, {n_distinct} distinct values')
+    print(f'{table}.{fkey} -> {parent}.{pkey}: {n} non-null rows, {n_distinct} distinct values')
     if n and n_distinct == n:
-        print(f'WARNING: {table}.{fkey} never repeats; confirm whether this link is intended.')
-        if (table, fkey) not in CONFIRMED_UNIQUE_EVENT_LINKS:
-            raise RuntimeError(f'{table}.{fkey}: awaiting confirmation of the reported unique link.')
+        print(f'WARNING: {table}.{fkey} never repeats; confirm this link to {parent}.{pkey}.')
+        if (table, fkey, parent, pkey) not in CONFIRMED_UNIQUE_EVENT_LINKS:
+            raise RuntimeError(f'{table}.{fkey} -> {parent}.{pkey}: '
+                               'awaiting confirmation of the reported unique link.')
 ```
 Report the table, column, counts and whether the link was inferred or supplied. Let the user
 confirm the link or name another stable id; after explicit confirmation, continue with the
-retained link and its recorded confirmation. Never replace or drop it silently. A one-to-one
+retained link and its recorded confirmation of all four relationship fields. Correcting either
+the parent table or its key requires a new confirmation, even when all values match the new
+parent. Never replace or drop it silently. A one-to-one
 link between two entity tables is normal; do not probe it.
 
 ### Symptom: the edge direction looks wrong / no neighbors are sampled
