@@ -12,7 +12,7 @@ kumo-ai/docs,notebooks/kumotabular-example.ipynb,structured-data-models/tabular/
 kumo-ai/kumo,DRAFT-NB-BUNDLE-20261102/example_notebooks/modules/02_static_vs_temporal_query.ipynb,kumo-engine/cross-industry/notebooks/local_kumo_engine_static_and_temporal_queries.ipynb,cleaned
 kumo-ai/kumo,DRAFT-NB-BUNDLE-20261102/example_notebooks/modules/06_custom_training_table.ipynb,kumo-engine/cross-industry/notebooks/local_kumo_engine_custom_training_table.ipynb,cleaned
 kumo-ai/kumo,DRAFT-NB-BUNDLE-20261102/example_notebooks/modules/07_custom_prediction_table.ipynb,kumo-engine/cross-industry/notebooks/databricks_kumo_engine_custom_prediction_population.ipynb,cleaned
-NVIDIA/kumo-engine,packages/kumo-engine/notebooks/graph_visualizer.ipynb,kumo-engine/cross-industry/notebooks/local_kumo_engine_graph_visualization_preview.ipynb,commented_preview
+NVIDIA/kumo-engine,packages/kumo-engine/notebooks/graph_visualizer.ipynb,kumo-engine/cross-industry/notebooks/local_kumo_engine_graph_visualization.ipynb,cleaned
 kumo-ai/docs,fern/assets/notebooks/adventureworks_customer_walkthrough.ipynb,kumo-engine/retail/notebooks/snowflake_kumo_engine_adventureworks_repeat_orders.ipynb,cleaned
 kumo-ai/docs,fern/assets/notebooks/azure_databricks_fraud_walkthrough.ipynb,kumo-engine/fsi/notebooks/databricks_kumo_engine_fraud_detection.ipynb,cleaned
 kumo-ai/docs,fern/assets/notebooks/azure_databricks_adventureworks_walkthrough.ipynb,kumo-engine/retail/notebooks/databricks_kumo_engine_adventureworks_repeat_orders.ipynb,cleaned
