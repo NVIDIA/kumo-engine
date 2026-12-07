@@ -128,7 +128,7 @@ impl ShardReader {
 }
 
 #[cfg(unix)]
-fn advise_random(map: &Mmap) {
+pub(crate) fn advise_random(map: &Mmap) {
     let ret = unsafe {
         madvise(
             map.as_ptr() as *mut libc::c_void,
@@ -142,7 +142,7 @@ fn advise_random(map: &Mmap) {
 }
 
 #[cfg(windows)]
-fn advise_random(_map: &Mmap) {}
+pub(crate) fn advise_random(_map: &Mmap) {}
 
 pub(crate) fn decode_offset(
     offsets: &[u8],

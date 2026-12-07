@@ -807,6 +807,22 @@ fn mutable_foreign_key_opt_in_migrates_fk_and_ingests() -> Result<()> {
     assert!(err.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::FOREIGN_KEY));
     assert!(!refused_out.exists());
 
+    // Fail-closed: allow_mutable_fkeys = true is incompatible with layout = Sparse.
+    let sparse_refused_out = dir.path().join("sparse_refused");
+    let err = materialize_event_tables(
+        &config,
+        &spec,
+        &sparse_refused_out,
+        &EventTableOptions {
+            allow_mutable_fkeys: true,
+            layout: EventTableLayout::Sparse,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("allow_mutable_fkeys requires layout='forward_filled'"));
+    assert!(!sparse_refused_out.exists());
+
     // Succeeds when allow_mutable_fkeys = true, migrates assignment_group FK to tickets__events.
     let mat = materialize_event_tables(
         &config,

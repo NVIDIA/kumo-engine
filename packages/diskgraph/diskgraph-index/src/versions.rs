@@ -2,6 +2,9 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::builder::shard_node_count;
+use crate::graph::{sync_directory, sync_directory_chain, sync_file_len};
+use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
@@ -15,7 +18,8 @@ use std::sync::Arc;
 
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
-pub const VERSIONS_FORMAT_VERSION: u32 = 1;
+pub const VOCAB_FILENAME: &str = "vocab.json";
+const VERSIONS_FORMAT_VERSION: u32 = 1;
 const HAS_VERSIONS_FILENAME: &str = "has_versions.bin";
 const OFFSETS_FILENAME: &str = "offsets.bin";
 const ENTRIES_FILENAME: &str = "versions.bin";
@@ -88,6 +92,7 @@ pub fn write_versions(
     timestamp_unit: TimeUnit,
     history_spec: serde_json::Value,
     tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
 ) -> Result<VersionsManifest> {
     let mut table_metas = BTreeMap::new();
     for (name, table) in tables {
@@ -100,14 +105,11 @@ pub fn write_versions(
             );
             shards.push(shard_meta(shard).with_context(|| format!("table {name}"))?);
         }
-        let changed_columns = table.changed_columns.clone();
-        table_metas.insert(
-            name.clone(),
-            TableVersionsMeta {
-                changed_columns,
-                shards,
-            },
-        );
+        let table_meta = TableVersionsMeta {
+            changed_columns: table.changed_columns.clone(),
+            shards,
+        };
+        table_metas.insert(name.clone(), table_meta);
     }
     let manifest = VersionsManifest {
         format_version: VERSIONS_FORMAT_VERSION,
@@ -122,16 +124,28 @@ pub fn write_versions(
         .tempdir_in(index_dir)?;
     for (name, table) in tables {
         for shard in &table.shards {
-            write_shard(&shard_dir(staging.path(), name, shard.shard), shard)?;
+            let dir = shard_dir(staging.path(), name, shard.shard);
+            write_shard(&dir, shard)?;
+            for file in [OFFSETS_FILENAME, ENTRIES_FILENAME, HAS_VERSIONS_FILENAME] {
+                sync_file_len(&dir.join(file))?;
+            }
+            sync_directory_chain(&dir, staging.path())?;
         }
     }
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::write(
-        staging.path().join(VERSIONS_MANIFEST_FILENAME),
-        manifest_bytes,
-    )?;
+    let vocab_path = staging.path().join(VOCAB_FILENAME);
+    fs::write(&vocab_path, vocab)?;
+    sync_file_len(&vocab_path)?;
+    let manifest_path = staging.path().join(VERSIONS_MANIFEST_FILENAME);
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+    sync_file_len(&manifest_path)?;
+    sync_directory(staging.path())?;
 
     let target = index_dir.join(VERSIONS_DIR);
+    #[cfg(target_os = "linux")]
+    if exchange(staging.path(), &target).is_ok() {
+        sync_directory(index_dir)?;
+        return Ok(manifest);
+    }
     let retired = tempfile::Builder::new()
         .prefix(".versions-old-")
         .tempdir_in(index_dir)?;
@@ -148,11 +162,25 @@ pub fn write_versions(
         return Err(error).context(format!("publish {}", target.display()));
     }
     let _ = staging.keep();
+    sync_directory(index_dir)?;
     Ok(manifest)
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let a = CString::new(a.as_os_str().as_bytes())?;
+    let b = CString::new(b.as_os_str().as_bytes())?;
+    let (at, flags) = (libc::AT_FDCWD, libc::RENAME_EXCHANGE);
+    match unsafe { libc::syscall(libc::SYS_renameat2, at, a.as_ptr(), at, b.as_ptr(), flags) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
     let mut next_local = 0;
+    let mut versions = 0;
     for entry in &shard.entries {
         ensure!(
             entry.local >= next_local
@@ -166,16 +194,13 @@ fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
             shard.nodes
         );
         next_local = entry.local + 1;
+        versions += entry.times.len() as u64;
     }
     Ok(ShardVersionsMeta {
         shard: shard.shard,
         nodes: shard.nodes,
         versioned_nodes: shard.entries.len() as u64,
-        versions: shard
-            .entries
-            .iter()
-            .map(|entry| entry.times.len() as u64)
-            .sum(),
+        versions,
     })
 }
 
@@ -228,6 +253,7 @@ impl ShardVersions {
         let bits = map_file(&dir.join(HAS_VERSIONS_FILENAME))?;
         let offsets = map_file(&dir.join(OFFSETS_FILENAME))?;
         let entries = map_file(&dir.join(ENTRIES_FILENAME))?;
+        advise_random(&entries);
         let mut rank = Vec::with_capacity(bits.len() / 8 + 1);
         let mut set = 0u64;
         for word in bits.chunks(8) {
@@ -335,20 +361,13 @@ impl TableVersions {
     pub fn shard(&self, index: usize) -> Option<&Arc<ShardVersions>> {
         self.shards.get(index)?.as_ref()
     }
-}
 
-pub struct IndexVersions {
-    manifest: VersionsManifest,
-    tables: HashMap<String, Arc<TableVersions>>,
-}
-
-impl IndexVersions {
-    pub fn load(root: &Path, metadata: &DatasetMetadata) -> Result<Option<Self>> {
+    pub fn load_all(root: &Path, metadata: &DatasetMetadata) -> Result<HashMap<String, Self>> {
         let versions_dir = root.join(VERSIONS_DIR);
         let path = versions_dir.join(VERSIONS_MANIFEST_FILENAME);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
             Err(error) => return Err(error).context(format!("read {}", path.display())),
         };
         let manifest: VersionsManifest =
@@ -365,49 +384,31 @@ impl IndexVersions {
             metadata.timestamp_unit
         );
         let mut tables = HashMap::new();
-        for (name, table) in &manifest.tables {
-            let ranges = &metadata
+        for (name, table) in manifest.tables {
+            let node_type = metadata
                 .node_types
                 .iter()
-                .find(|node_type| &node_type.name == name)
-                .ok_or_else(|| anyhow!("versions sidecar names unknown table {name}"))?
-                .shards;
-            let mut shards = vec![None; ranges.len()];
+                .find(|node_type| node_type.name == name)
+                .ok_or_else(|| anyhow!("versions sidecar names unknown table {name}"))?;
+            let mut shards = vec![None; node_type.shards.len()];
             for meta in &table.shards {
-                let nodes = ranges.get(meta.shard).map(|range| {
-                    if range.max_id >= range.min_id {
-                        (range.max_id - range.min_id).saturating_add(1)
-                    } else {
-                        0
-                    }
-                });
+                let nodes = shard_node_count(node_type, meta.shard).ok();
                 ensure!(
                     nodes == Some(meta.nodes) && shards[meta.shard].is_none(),
                     "versions sidecar lists shard {} of table {name} twice or with {} nodes, but the index has {nodes:?}",
                     meta.shard,
                     meta.nodes
                 );
-                let dir = shard_dir(&versions_dir, name, meta.shard);
+                let dir = shard_dir(&versions_dir, &name, meta.shard);
                 let shard = ShardVersions::open(&dir, meta)?;
                 shards[meta.shard] = Some(Arc::new(shard));
             }
-            let changed_columns = table.changed_columns.clone();
-            tables.insert(
-                name.clone(),
-                Arc::new(TableVersions {
-                    changed_columns,
-                    shards,
-                }),
-            );
+            let versions = Self {
+                changed_columns: table.changed_columns,
+                shards,
+            };
+            tables.insert(name, versions);
         }
-        Ok(Some(Self { manifest, tables }))
-    }
-
-    pub fn manifest(&self) -> &VersionsManifest {
-        &self.manifest
-    }
-
-    pub fn table(&self, name: &str) -> Option<Arc<TableVersions>> {
-        self.tables.get(name).cloned()
+        Ok(tables)
     }
 }

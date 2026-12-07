@@ -488,12 +488,8 @@ fn failed_fused_request_leaves_no_rows_in_pooled_state() {
         .sampler
         .sample(&req, &mut pool.acquire(), &mut output)
         .unwrap();
-    let rows: Vec<usize> = output
-        .fused_batches
-        .iter()
-        .map(|(_, batch)| batch.num_rows())
-        .collect();
-    assert_eq!(rows, [1]);
+    assert_eq!(output.fused_batches.len(), 1);
+    assert_eq!(output.fused_batches[0].1.num_rows(), 1);
 }
 
 #[test]

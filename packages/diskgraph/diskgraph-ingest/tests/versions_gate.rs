@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +22,7 @@ use diskgraph_ingest::versions::{
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{RowPackDecodeScratch, ValueRef};
 use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -32,9 +33,6 @@ struct Variant {
     weight_expr: Option<&'static str>,
     duplicate_id: bool,
     self_fk_reverse_time: bool,
-    one_way_self_fk: bool,
-    link_table: bool,
-    orders_without_pk: bool,
 }
 
 struct Fixture {
@@ -45,7 +43,9 @@ struct Fixture {
 fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
     let columns = columns.into_iter().map(|(name, array)| (name, array, true));
     let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-    let mut writer = ArrowWriter::try_new(fs::File::create(path)?, batch.schema(), None)?;
+    let groups = WriterProperties::builder().set_max_row_group_row_count(Some(1));
+    let file = fs::File::create(path)?;
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(groups.build()))?;
     writer.write(&batch)?;
     writer.close()?;
     Ok(())
@@ -135,18 +135,13 @@ impl Fixture {
                 "src_column": "referrer_id",
                 "dst_table": "users",
                 "reverse": {"time": time},
-                "bidirectional": !variant.one_way_self_fk,
+                "bidirectional": false,
             }]);
         }
         users_table["columns"] = Value::Array(users_columns);
-        let orders_pk = if variant.orders_without_pk {
-            Value::Null
-        } else {
-            json!("order_id")
-        };
         let orders_table = json!({
             "name": "orders",
-            "primary_key": orders_pk,
+            "primary_key": "order_id",
             "create_time": "order_time",
             "columns": [
                 column("order_id", "int64"),
@@ -161,25 +156,10 @@ impl Fixture {
                 "reverse": {"time": {"table": "orders", "column": "order_time", "unit": "s"}},
             }],
         });
-        let mut tables = vec![users_table, orders_table];
-        if variant.link_table {
-            let follows = dir.path().join("follows.parquet");
-            write_parquet(
-                &follows,
-                vec![("src", ints(&[1, 2])), ("dst", ints(&[2, 3]))],
-            )?;
-            let fk = |column: &str| json!({"edge_column": column, "ref_table": "users"});
-            tables.push(json!({
-                "name": "follows",
-                "columns": [column("src", "int64"), column("dst", "int64")],
-                "source": {"type": "parquet", "paths": [follows]},
-                "edge_table": {"src_fk": fk("src"), "dst_fk": fk("dst")},
-            }));
-        }
         let config: GraphConfig = serde_json::from_value(json!({
             "dataset_name": "versions_gate",
             "num_shards": 2,
-            "tables": tables,
+            "tables": [users_table, orders_table],
         }))?;
         let index = dir.path().join("index");
         let index_path = index.to_str().expect("utf-8 path");
@@ -300,35 +280,6 @@ fn gate_refuses_unknown_table() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_snapshot_spec() -> Result<()> {
-    let fx = Fixture::new()?;
-    let snapshots = json!({"paths": ["users_snapshots.parquet"], "snapshot_time": "snapshot_ts"});
-    let spec = json!({"tables": {"users": {"snapshots": snapshots}}});
-    let report = refused(&fx.index, &HistorySpec::from_json(&spec.to_string())?);
-    assert_refused(&report, reasons::SNAPSHOT_SPEC, 1);
-    assert_eq!(
-        reasons::SNAPSHOT_SPEC,
-        "snapshot input is not built yet: the snapshot form is pending with the customer"
-    );
-    Ok(())
-}
-
-#[test]
-fn gate_refuses_float_pk_table() -> Result<()> {
-    let fx = Fixture::new()?;
-    let config_path = fx.index.join("diskgraph_config.json");
-    let mut config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
-    let pk = &mut config["tables"][0]["columns"][0];
-    assert_eq!(pk["name"], "id");
-    pk["ingested_dtype"] = json!("float64");
-    fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    let path = fx.changes("audit.parquet", &[(1, "name", "ann", "a", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("users", &[path])?);
-    assert_refused(&report, reasons::FLOAT_PK, 1);
-    Ok(())
-}
-
-#[test]
 fn gate_refuses_table_with_oversized_rows() -> Result<()> {
     let fx = Fixture::new()?;
     let stats_path = fx.index.join("ingest_stats.json");
@@ -350,6 +301,9 @@ fn gate_refuses_table_with_duplicate_pks() -> Result<()> {
     let path = fx.changes("audit.parquet", &[(2, "name", "bob", "b", 4_000_000)])?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::DUPLICATE_PKS, 1);
+    let path = fx.changes("fk.parquet", &[(10, "user_id", "1", "2", 4_000_000)])?;
+    let report = refused(&fx.index, &audit_spec("orders", &[path])?);
+    assert_refused(&report, reasons::FOREIGN_KEY, 1);
     Ok(())
 }
 
@@ -377,11 +331,9 @@ fn gate_accepts_feature_changes() -> Result<()> {
     let change = |key, column: &str, tick, at_ms: i64, row_order, old: &str, new: &str| {
         let (node_id, shard, local) = nodes[&key];
         CellChange {
-            table: "users".to_string(),
             node_id,
             shard,
             local,
-            column: column.to_string(),
             column_index: if column == "name" { 1 } else { 2 },
             tick,
             raw_changed_at: i128::from(at_ms) * 1_000_000,
@@ -398,16 +350,16 @@ fn gate_accepts_feature_changes() -> Result<()> {
         change(2, "name", 5000, 5_000_000, 2, "bob", "bobby"),
     ];
     expected.sort_by_key(|c| c.node_id);
-    assert_eq!(gated.changes, expected);
+    assert_eq!(gated.changes, BTreeMap::from([("users".into(), expected)]));
 
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;
-    assert!(metadata["index_build_id"].is_string());
     assert_eq!(
         serde_json::to_value(&gated.report)?,
         json!({
             "status": "ok",
             "base_index_build_id": metadata["index_build_id"],
             "tables": {"users": {"changes": 5, "nodes": 2}},
+            "skipped_rows": 0,
             "refusals": {},
         })
     );
@@ -427,8 +379,7 @@ fn gate_rounds_changed_at_up() -> Result<()> {
     let date = Arc::new(Date32Array::from(vec![1]));
     let dates_file = fx.audit("dates.parquet", ints(&[3]), vec![Some("name")], date)?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[millis_file, dates_file])?)?;
-    let mut times: Vec<(i64, i128)> = gated
-        .changes
+    let mut times: Vec<(i64, i128)> = gated.changes["users"]
         .iter()
         .map(|c| (c.tick, c.raw_changed_at))
         .collect();
@@ -465,15 +416,14 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
         ],
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let mut cells: Vec<(&str, i64, Option<&str>)> = gated
-        .changes
+    let mut cells: Vec<(usize, i64, Option<&str>)> = gated.changes["users"]
         .iter()
-        .map(|c| (c.column.as_str(), c.tick, c.new_value.as_deref()))
+        .map(|c| (c.column_index, c.tick, c.new_value.as_deref()))
         .collect();
     cells.sort();
     assert_eq!(
         cells,
-        vec![("name", 7200, Some("anna")), ("score", 10_800, Some("3.0"))]
+        vec![(1, 7200, Some("anna")), (2, 10_800, Some("3.0"))]
     );
     Ok(())
 }
@@ -481,21 +431,22 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
 #[test]
 fn gate_refuses_new_key() -> Result<()> {
     let fx = Fixture::new()?;
-    let mut keys: Vec<Option<i64>> = (90..97).map(Some).collect();
-    keys.push(None);
+    let keys = vec![Some(94), Some(93), Some(92), Some(91), Some(90), None];
     let keys = Arc::new(Int64Array::from(keys));
-    let at = millis(vec![4_000_000; 8]);
-    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 8], at)?;
+    let at = millis(vec![4_000_000; 6]);
+    let path = fx.audit("audit.parquet", keys, vec![Some("name"); 6], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
-    assert_refused(&report, reasons::NEW_ROW, 8);
-    assert_eq!(report.refusals[reasons::NEW_ROW].samples.len(), 5);
+    assert_refused(&report, reasons::NEW_ROW, 6);
+    let samples = &report.refusals[reasons::NEW_ROW].samples;
+    let keys: Vec<_> = samples.iter().map(|s| s.key.as_deref()).collect();
+    assert_eq!(keys, ["94", "93", "92", "91", "90"].map(Some));
     Ok(())
 }
 
 #[test]
 fn gate_refuses_new_column() -> Result<()> {
     let fx = Fixture::new()?;
-    let at = millis(vec![4_000_000, 4_000_000]);
+    let at = millis(vec![4_000_500, 4_000_000]);
     let path = fx.audit(
         "audit.parquet",
         ints(&[1, 2]),
@@ -508,6 +459,8 @@ fn gate_refuses_new_column() -> Result<()> {
     assert_eq!(sample.table, "users");
     assert_eq!(sample.column.as_deref(), Some("email"));
     assert_eq!(sample.key.as_deref(), Some("1"));
+    let time = Some("1970-01-01T01:06:40.500Z");
+    assert_eq!(sample.changed_at.as_deref(), time);
     Ok(())
 }
 
@@ -519,6 +472,9 @@ fn gate_refuses_unparsable_changed_at() -> Result<()> {
     let path = fx.audit("audit.parquet", ints(&[1, 2, 3]), vec![Some("name"); 3], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::UNPARSABLE, 2);
+    let samples = &report.refusals[reasons::UNPARSABLE].samples;
+    let times: Vec<_> = samples.iter().map(|s| s.changed_at.as_deref()).collect();
+    assert_eq!(times, [Some("not a time"), None]);
     Ok(())
 }
 
@@ -551,6 +507,9 @@ fn gate_refuses_duplicate_cell_time() -> Result<()> {
     )?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::DUPLICATE_CELL_TIME, 1);
+    let sample = &report.refusals[reasons::DUPLICATE_CELL_TIME].samples[0];
+    assert_eq!(sample.column.as_deref(), Some("name"));
+    assert_eq!(sample.key.as_deref(), Some("1"));
     Ok(())
 }
 
@@ -580,15 +539,6 @@ fn gate_refuses_end_time_column() -> Result<()> {
         ..Variant::default()
     };
     refuses_users_change(variant, "closed_ts", reasons::END_TIME)
-}
-
-#[test]
-fn gate_refuses_time_sort_key_column() -> Result<()> {
-    let variant = Variant {
-        time_sort_key: true,
-        ..Variant::default()
-    };
-    refuses_users_change(variant, "last_login", reasons::EDGE_SORT_KEY)
 }
 
 #[test]
@@ -624,8 +574,7 @@ fn gate_reads_null_typed_columns() -> Result<()> {
         ],
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let cells: Vec<_> = gated
-        .changes
+    let cells: Vec<_> = gated.changes["users"]
         .iter()
         .map(|c| (c.old_value.as_deref(), c.new_value.as_deref()))
         .collect();
@@ -636,30 +585,6 @@ fn gate_reads_null_typed_columns() -> Result<()> {
     let path = fx.audit("null_keys.parquet", keys, vec![Some("name")], at)?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::NEW_ROW, 1);
-    Ok(())
-}
-
-#[test]
-fn gate_refuses_edge_table() -> Result<()> {
-    let fx = Fixture::with(Variant {
-        link_table: true,
-        ..Variant::default()
-    })?;
-    let path = fx.changes("audit.parquet", &[(1, "dst", "2", "3", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("follows", &[path])?);
-    assert_refused(&report, reasons::EDGE_TABLE, 1);
-    Ok(())
-}
-
-#[test]
-fn gate_refuses_table_without_pk() -> Result<()> {
-    let fx = Fixture::with(Variant {
-        orders_without_pk: true,
-        ..Variant::default()
-    })?;
-    let path = fx.changes("audit.parquet", &[(10, "user_id", "1", "2", 4_000_000)])?;
-    let report = refused(&fx.index, &audit_spec("orders", &[path])?);
-    assert_refused(&report, reasons::NO_PK_MAP, 1);
     Ok(())
 }
 
@@ -679,19 +604,9 @@ fn gate_refuses_column_mismatch() -> Result<()> {
 }
 
 #[test]
-fn gate_refuses_reverse_time_sort_key_column() -> Result<()> {
-    let variant = Variant {
-        self_fk_reverse_time: true,
-        ..Variant::default()
-    };
-    refuses_users_change(variant, "last_login", reasons::EDGE_SORT_KEY)
-}
-
-#[test]
 fn gate_refuses_sort_key_column_named_only_in_config() -> Result<()> {
     let fx = Fixture::with(Variant {
         self_fk_reverse_time: true,
-        one_way_self_fk: true,
         ..Variant::default()
     })?;
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;

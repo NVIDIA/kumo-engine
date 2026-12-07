@@ -107,7 +107,8 @@ fn from_index(index_dir: &Path, output_dir: &Path, request: &CutoffColStatsReque
         }
         tables.push(table);
     }
-    request.publish(output_dir, clock, tables)
+    let vocab = diskgraph_ingest::col_stats::read_history_vocab(index_dir)?;
+    request.publish(output_dir, clock, tables, vocab.as_ref())
 }
 
 /// Recomputes statistics from stored rows into `index_dir/col_stats/<dir>/`.

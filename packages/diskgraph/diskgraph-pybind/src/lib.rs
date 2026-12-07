@@ -1663,10 +1663,10 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
 
 #[pyfunction]
 fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
-    parse_history(history_json)?;
+    let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let report = py
-        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, history_json))
+        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, &spec))
         .map_err(map_anyhow_err)?;
     serde_json::to_string(&report).map_err(map_py_err)
 }
@@ -1697,6 +1697,11 @@ fn materialize_event_tables(
         .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
     let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(base_state)
         .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+    if allow_mutable_fkeys && layout == diskgraph_ingest::versions::EventTableLayout::Sparse {
+        return Err(DiskgraphConfigError::new_err(
+            "allow_mutable_fkeys=True requires layout='forward_filled' (sparse ticks leave unedited FK columns null)",
+        ));
+    }
     let options = diskgraph_ingest::versions::EventTableOptions {
         layout,
         base_state,
@@ -1765,6 +1770,18 @@ fn ingest_with_history(
     cutoff_col_stats: Option<&str>,
     index_build_id: Option<&str>,
 ) -> PyResult<String> {
+    if mode == "versions" {
+        for (name, present) in [
+            ("output_dataplane_dir", output_dataplane_dir.is_some()),
+            ("success_marker_content", success_marker_content.is_some()),
+        ] {
+            if present {
+                return Err(DiskgraphConfigError::new_err(format!(
+                    "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
+                )));
+            }
+        }
+    }
     let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
     config.normalize_multicat_pseudo_list();
@@ -1784,11 +1801,16 @@ fn ingest_with_history(
     match mode {
         "versions" => {
             if let Some(state) = base_state {
-                if state != "initial" {
+                if state != "latest" {
                     return Err(DiskgraphConfigError::new_err(
-                        "mode='versions' currently supports only base_state='initial'",
+                        "mode='versions' supports only base_state='latest'",
                     ));
                 }
+            }
+            if allow_mutable_fkeys {
+                return Err(DiskgraphConfigError::new_err(
+                    "allow_mutable_fkeys=True is supported only in mode='event_table'",
+                ));
             }
             diskgraph_ingest::versions::precheck_history(&config, &spec)
                 .map_err(map_anyhow_err)?;
@@ -1805,6 +1827,11 @@ fn ingest_with_history(
                 base_state.unwrap_or("latest"),
             )
             .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+            if allow_mutable_fkeys && layout == diskgraph_ingest::versions::EventTableLayout::Sparse {
+                return Err(DiskgraphConfigError::new_err(
+                    "allow_mutable_fkeys=True requires layout='forward_filled' (sparse ticks leave unedited FK columns null)",
+                ));
+            }
             let options = diskgraph_ingest::versions::EventTableOptions {
                 layout,
                 base_state,

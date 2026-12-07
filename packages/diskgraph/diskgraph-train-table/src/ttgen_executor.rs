@@ -1850,21 +1850,17 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         .and_then(|idx| read_column_i64(&plan.entity_table, entity_node, idx))
         .map(Abs::<U>::from_raw);
 
-    // 2. Pre-resolve entity column values (for filter RHS EntityColumn)
     // 3. Entity-level filter
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
     //    Instead, emit rows with entity_include_bit = false (needed for
     //    autoregressive lag features in the ML model).
-    let entity_rows = plan
-        .entity_table
-        .has_versions()
-        .then(|| VersionedRow::new(&plan.entity_table, entity_node))
-        .transpose()?
-        .flatten();
-    let mut seed = match entity_rows {
-        Some(_) => EntitySeed::default(),
-        None => entity_seed(plan, entity_node, node_row(&plan.entity_table, entity_node)),
+    let entity_rows = if plan.entity_table.has_versions() {
+        VersionedRow::new(&plan.entity_table, entity_node)?
+    } else {
+        None
     };
+    let base = node_row(&plan.entity_table, entity_node);
+    let mut seed = entity_seed(plan, entity_node, base);
     if entity_rows.is_none() && !seed.include && plan.lag_timesteps <= 0 {
         return Ok(());
     }
@@ -1884,23 +1880,22 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         if !plan.fits_clock(Abs::<U>::from_raw(0)) {
             return Ok(());
         }
-        let mut label = None;
+        let mut row = base;
         if let Some(rows) = &entity_rows {
-            let row = rows.row(rows.version(ts.raw())?)?;
+            row = rows.row(rows.version(ts.raw())?)?;
             seed = entity_seed(plan, entity_node, row);
             if !seed.include && plan.lag_timesteps <= 0 {
                 return Ok(());
             }
-            label = Some(row);
         }
         link_frequencies.clear();
         link_split_values.clear();
         if execute_stages(
             plan,
             entity_node,
+            row,
             &seed.cols,
             None,
-            label.map(|row| (row, seed.cols.as_slice())),
             aliases,
             link_frequencies,
             link_split_values,
@@ -1948,24 +1943,22 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     };
 
     // 5. Iterate valid timestamps
-    let mut seed_version = None;
+    let mut seed_version = 0;
     for &ts in timestamps.iter().take(last_valid).skip(first_valid) {
-        let mut label = None;
+        let mut row = base;
+        let mut label_cols = None;
         if let Some(rows) = &entity_rows {
             let version = rows.version(ts.raw())?;
-            if seed_version != Some(version) {
+            if version != seed_version {
                 seed = entity_seed(plan, entity_node, rows.row(version)?);
-                seed_version = Some(version);
+                seed_version = version;
             }
             if !seed.include && plan.lag_timesteps <= 0 {
                 continue;
             }
             let label_version = rows.version(plan.label_end(ts).raw())?;
-            let row = rows.row(label_version)?;
-            label = Some((
-                row,
-                (label_version != version).then(|| entity_columns(plan, row)),
-            ));
+            row = rows.row(label_version)?;
+            label_cols = (label_version != version).then(|| entity_columns(plan, row));
         }
         // Execute all stages for this (entity, timestamp)
         link_frequencies.clear();
@@ -1973,11 +1966,9 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         if execute_stages(
             plan,
             entity_node,
-            &seed.cols,
+            row,
+            label_cols.as_deref().unwrap_or(&seed.cols),
             Some(ts),
-            label
-                .as_ref()
-                .map(|(row, cols)| (*row, cols.as_deref().unwrap_or(&seed.cols))),
             aliases,
             link_frequencies,
             link_split_values,
@@ -2007,9 +1998,6 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     Ok(())
 }
 
-type EntityLabel<'a> = (Option<&'a [u8]>, &'a [Option<Value>]);
-
-#[derive(Default)]
 struct EntitySeed {
     cols: Vec<Option<Value>>,
     split_value: Option<Value>,
@@ -2750,17 +2738,13 @@ fn execute_target_sequence<U: UnitSystem>(
 fn execute_stages<U: UnitSystem>(
     plan: &ResolvedPlan<U>,
     entity_node: u64,
+    entity_row: Option<&[u8]>,
     entity_cols: &[Option<Value>],
     observation_ts: Option<Abs<U>>,
-    entity_label: Option<EntityLabel<'_>>,
     aliases: &mut [Option<Value>],
     link_frequencies: &mut Vec<i64>,
     link_split_values: &mut Vec<Value>,
 ) -> TTGenResult<bool> {
-    let op_cols = |alias: usize| match entity_label {
-        Some((_, cols)) if plan.label_aliases.contains(&alias) => cols,
-        _ => entity_cols,
-    };
     for stage in &plan.stages {
         let mut position = 0;
         while position < stage.ops.len() {
@@ -2839,7 +2823,7 @@ fn execute_stages<U: UnitSystem>(
                         aliases[aggregate.alias_idx] = execute_aggregate(
                             entity_node,
                             aggregate,
-                            op_cols(aggregate.alias_idx),
+                            entity_cols,
                             observation_ts,
                             link_frequencies,
                             link_split_values,
@@ -2854,24 +2838,21 @@ fn execute_stages<U: UnitSystem>(
                 ResolvedOp::Aggregate(agg) => execute_aggregate(
                     entity_node,
                     agg,
-                    op_cols(agg.alias_idx),
+                    entity_cols,
                     observation_ts,
                     link_frequencies,
                     link_split_values,
                 ),
-                ResolvedOp::HasEdges(has_edges) => execute_has_edges(
-                    plan,
-                    entity_node,
-                    has_edges,
-                    op_cols(has_edges.alias_idx),
-                    observation_ts,
-                ),
+                ResolvedOp::HasEdges(has_edges) => {
+                    execute_has_edges(plan, entity_node, has_edges, entity_cols, observation_ts)
+                }
                 ResolvedOp::Column(col) => {
                     match resolve_remote_node(&col.path, entity_node) {
                         Some(column_node) => {
-                            let row = match entity_label {
-                                Some((row, _)) if col.path.is_empty() => row,
-                                _ => node_row(&col.table, column_node),
+                            let row = if col.path.is_empty() {
+                                entity_row
+                            } else {
+                                node_row(&col.table, column_node)
                             };
                             // Route A direct-target read site (kumo#28400). For
                             // multicat sources, emit `Value::List(tokens)` so the

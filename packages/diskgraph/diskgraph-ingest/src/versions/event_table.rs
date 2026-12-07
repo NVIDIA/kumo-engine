@@ -186,6 +186,10 @@ pub fn materialize_event_tables(
     options: &EventTableOptions,
 ) -> Result<MaterializedEventTables> {
     ensure!(!options.table_suffix.trim().is_empty(), "event table suffix cannot be empty");
+    ensure!(
+        !(options.allow_mutable_fkeys && options.layout == EventTableLayout::Sparse),
+        "allow_mutable_fkeys requires layout='forward_filled' (sparse ticks leave unedited FK columns null)"
+    );
     ensure!(config.timestamp_unit.is_index_clock(), "{:?} is not an index clock", config.timestamp_unit);
 
     let mut gate_report = VersionsReport::new(String::new());
@@ -385,7 +389,7 @@ struct AuditCols {
 impl AuditCols {
     fn from_per_table(a: &AuditLogSpec) -> Self {
         Self {
-            table_col: None, key: a.key.clone(), column: a.column.clone(),
+            table_col: a.table.clone(), key: a.key.clone(), column: a.column.clone(),
             old_value: a.old_value.clone(), new_value: a.new_value.clone(), changed_at: a.changed_at.clone(),
         }
     }
@@ -558,7 +562,7 @@ fn prescan<'a>(
     }
 
     let mut discovered: Vec<Discovered<'a>> = Vec::new();
-    let mut unified_tasks: Option<Vec<AuditRgTask>> = None;
+    let mut shared_tasks: Vec<AuditRgTask> = Vec::new();
 
     if let Some(unified) = &spec.audit_log {
         let cols = AuditCols::from_unified(unified);
@@ -591,7 +595,7 @@ fn prescan<'a>(
                 }
             }
         }
-        unified_tasks = Some(tasks);
+        shared_tasks = tasks;
     } else {
         let mut checked = Vec::new();
         for (name, history) in &spec.tables {
@@ -603,19 +607,47 @@ fn prescan<'a>(
         if report.status == VersionsStatus::Refused {
             return Ok((Vec::new(), Vec::new()));
         }
+        // Group entries sharing an identical AuditLogSpec with `table: Some(...)` so the shared
+        // file is scanned once (matching #594's gate.rs behavior).
+        let mut grouped: Vec<(&AuditLogSpec, Vec<(&TableSpec, usize)>)> = Vec::new();
         for (table, pk_idx, audit) in checked {
+            if audit.table.is_some() {
+                if let Some((_, members)) = grouped.iter_mut().find(|(a, _)| *a == audit) {
+                    members.push((table, pk_idx));
+                    continue;
+                }
+            }
+            grouped.push((audit, vec![(table, pk_idx)]));
+        }
+        for (audit, members) in grouped {
             let cols = AuditCols::from_per_table(audit);
             let tasks = inspect_audit_files(&audit.paths, &cols)?;
             let per_rg: Vec<_> = tasks.par_iter().map(prescan_rg_columns).collect();
-            let mut col_counts: HashMap<Option<String>, u64> = HashMap::new();
+            let mut by_table: TableColCounts = BTreeMap::new();
             for res in per_rg {
-                for (_, cmap) in res? {
-                    for (c, cnt) in cmap { *col_counts.entry(c).or_default() += cnt; }
+                for (t, cmap) in res? {
+                    let entry = by_table.entry(t).or_default();
+                    for (c, cnt) in cmap { *entry.entry(c).or_default() += cnt; }
                 }
             }
-            discovered.push(Discovered {
-                table, pk_idx, col_counts, changed_at_col: audit.changed_at.clone(), raw_tasks: tasks,
-            });
+            if audit.table.is_some() {
+                for (table, pk_idx) in members {
+                    let col_counts = by_table.remove(&Some(table.name.clone())).unwrap_or_default();
+                    discovered.push(Discovered {
+                        table, pk_idx, col_counts, changed_at_col: audit.changed_at.clone(), raw_tasks: Vec::new(),
+                    });
+                }
+                shared_tasks.extend(tasks);
+            } else {
+                let (table, pk_idx) = members[0];
+                let mut col_counts: HashMap<Option<String>, u64> = HashMap::new();
+                for (_, cmap) in by_table {
+                    for (c, cnt) in cmap { *col_counts.entry(c).or_default() += cnt; }
+                }
+                discovered.push(Discovered {
+                    table, pk_idx, col_counts, changed_at_col: audit.changed_at.clone(), raw_tasks: tasks,
+                });
+            }
         }
     }
 
@@ -660,8 +692,8 @@ fn prescan<'a>(
             all_audit_tasks.push(task);
         }
     }
-    if let Some(tasks) = unified_tasks {
-        if !plans.is_empty() { all_audit_tasks = tasks; }
+    if !plans.is_empty() {
+        all_audit_tasks.extend(shared_tasks);
     }
     Ok((plans, all_audit_tasks))
 }

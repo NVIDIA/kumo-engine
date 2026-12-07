@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use diskgraph_ingest::versions::{
-    reasons, HistorySpec, RefusalSample, TableHistory, VersionsGateError, VersionsReport,
+    reasons, HistorySpec, RefusalSample, VersionsGateError, VersionsReport,
 };
 use serde_json::json;
 
 #[test]
-fn gate_refuses_mixed_kinds() {
+fn spec_takes_one_kind_of_history() {
     let audit_log = json!({"audit_log": {
         "paths": ["users_audit.parquet"],
         "key": "id",
@@ -31,26 +31,14 @@ fn gate_refuses_mixed_kinds() {
         .expect_err("a table with both kinds parsed");
     assert!(format!("{err:#}").contains("exactly one"), "{err:#}");
 
-    let one_kind = json!({"tables": {"users": audit_log}});
-    let spec = HistorySpec::from_json(&one_kind.to_string()).expect("one kind parses");
-    assert_eq!(
-        serde_json::to_value(&spec).expect("spec serializes"),
-        one_kind
-    );
-}
-
-#[test]
-fn spec_parses_snapshot_form() {
-    let snapshots = json!({"tables": {"users": {"snapshots": {
-        "paths": ["users_snapshots.parquet"],
-        "snapshot_time": "snapshot_ts",
-    }}}});
-    let spec = HistorySpec::from_json(&snapshots.to_string()).expect("snapshots parse");
-    assert!(matches!(spec.tables["users"], TableHistory::Snapshots(_)));
-    assert_eq!(
-        serde_json::to_value(&spec).expect("spec serializes"),
-        snapshots
-    );
+    for history in [audit_log, snapshots] {
+        let one_kind = json!({"tables": {"users": history}});
+        let spec = HistorySpec::from_json(&one_kind.to_string()).expect("one kind parses");
+        assert_eq!(
+            serde_json::to_value(&spec).expect("spec serializes"),
+            one_kind
+        );
+    }
 }
 
 #[test]
@@ -74,7 +62,6 @@ fn report_counts_refusals_and_keeps_five_samples() {
     assert_eq!(group["count"], 7);
     assert_eq!(group["samples"].as_array().map(Vec::len), Some(5));
     assert_eq!(group["samples"][4]["key"], "4");
-    let err = anyhow::Error::from(VersionsGateError(report));
+    let err = VersionsGateError(report);
     assert!(err.to_string().contains("(7)"), "{err}");
-    assert!(err.downcast_ref::<VersionsGateError>().is_some());
 }

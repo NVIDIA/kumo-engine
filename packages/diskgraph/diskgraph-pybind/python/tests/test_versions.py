@@ -10,15 +10,17 @@ import pyarrow.parquet as pq
 import pytest
 
 UNKNOWN_TABLE = "the index has no node table with this name"
-NEW_ROW = "new rows (P6) are planned for Stage 3"
-SNAPSHOT_SPEC = "snapshot input is not built yet: the snapshot form is pending with the customer"
-NAMES = ["ann", "bob", "cy", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
+NEW_ROW = "a key with no base row"
+SNAPSHOT_SPEC = "a snapshot history"
+NAMES = ["annie", "bob", "cyd", "di", "ed", "flo", "gus", "hal", "ivy", "jo", "kim", "lu"]
+SCORES = [1.5, 3.0, 3.5, 5.0, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5]
 CHANGES = [
     (1, "name", "ann", "anna", 1_000),
     (2, "score", "2.5", "3.0", 1_000),
     (1, "name", "anna", "annie", 2_000),
     (3, "name", "cy", "cyd", 1_500),
 ]
+REPLACED = {"ann": 1, "anna": 1, "cy": 1}
 ROLES = {"key": "row_key", "column": "field", "old_value": "before", "new_value": "after",
          "changed_at": "at"}
 SNAPSHOTS = {"snapshots": {"paths": ["snapshots.parquet"], "snapshot_time": "snapshot_ts"}}
@@ -27,8 +29,7 @@ SNAPSHOTS = {"snapshots": {"paths": ["snapshots.parquet"], "snapshot_time": "sna
 @pytest.fixture(scope="module")
 def users(tmp_path_factory):
     path = tmp_path_factory.mktemp("versions") / "users.parquet"
-    scores = [key + 0.5 for key in range(1, 13)]
-    pq.write_table(pa.table({"id": list(range(1, 13)), "name": NAMES, "score": scores}), path)
+    pq.write_table(pa.table({"id": list(range(1, 13)), "name": NAMES, "score": SCORES}), path)
     return path
 
 
@@ -47,7 +48,7 @@ def config(users, primary_key="id"):
             "primary_key": primary_key,
             "columns": [
                 {"name": "id", "ingested_dtype": "int64"},
-                {"name": "name", "ingested_dtype": "string"},
+                {"name": "name", "ingested_dtype": "string", "semantic_type": "categorical"},
                 {"name": "score", "ingested_dtype": "float64"},
             ],
             "source": {"type": "parquet", "paths": [str(users)]},
@@ -95,15 +96,17 @@ def contents(root):
     }
 
 
-def test_build_versions_writes_the_sidecar(index, tmp_path):
+def test_build_versions_writes_the_sidecar_and_no_snapshot_manifest(index, tmp_path):
     report = diskgraph.build_versions(str(index), history(tmp_path / "a.parquet", CHANGES))
     assert json.loads(report) == {
         "status": "ok",
         "base_index_build_id": build_id(index),
         "tables": {"users": {"changes": 4, "nodes": 3}},
+        "skipped_rows": 0,
         "refusals": {},
     }
     assert manifest(index)["base_index_build_id"] == build_id(index)
+    assert not (index / "_MANIFEST.json").exists()
 
 
 def test_a_longer_history_replaces_the_sidecar(index, tmp_path):
@@ -164,17 +167,39 @@ def test_a_snapshot_spec_is_refused(index):
     assert SNAPSHOT_SPEC in refusal(error)[0]
 
 
-def test_ingest_with_history_equals_ingest_then_build_versions(users, tmp_path):
+def test_ingest_with_history_with_options_equals_ingest_then_build_versions(users, tmp_path):
     spec = history(tmp_path / "a.parquet", CHANGES)
     plain, index = tmp_path / "plain", tmp_path / "index"
-    stats = json.loads(diskgraph.ingest(config(users), str(plain)))
+    options = {"index_build_id": diskgraph.new_index_build_id()}
+    stats = json.loads(diskgraph.ingest(config(users), str(plain), **options))
     expected = json.loads(diskgraph.build_versions(str(plain), spec))
-    result = json.loads(diskgraph.ingest_with_history(config(users), spec, str(index)))
+    result = json.loads(diskgraph.ingest_with_history(config(users), spec, str(index), **options))
     assert result.keys() == {"ingest", "versions"}
     assert result["ingest"] == {**stats, "output": str(index), "perf": result["ingest"]["perf"]}
-    assert result["versions"] == {**expected, "base_index_build_id": build_id(index)}
+    assert result["versions"] == expected
     assert manifest(index)["base_index_build_id"] == build_id(index)
     assert contents(index) == contents(plain)
+
+
+def test_cutoff_col_stats_after_build_versions_have_the_replaced_values(index, tmp_path):
+    diskgraph.build_versions(str(index), history(tmp_path / "a.parquet", CHANGES))
+    request = {"cutoffs": [None], "dirs": ["all"], "columns": {"users": {"name": ["categorical"]}}}
+    diskgraph.cutoff_col_stats(str(index), json.dumps(request))
+    stats = json.loads((index / "col_stats" / "all" / "users.col_stats.json").read_text())
+    assert REPLACED.items() <= dict(stats["users"]["name"]["category_counts"]).items()
+
+
+@pytest.mark.parametrize("name, value", [
+    ("output_dataplane_dir", "s3://bucket/index"),
+    ("success_marker_content", "{}"),
+])
+def test_ingest_with_history_refuses_the_publish_options(users, tmp_path, name, value):
+    spec = history(tmp_path / "a.parquet", CHANGES)
+    index = tmp_path / "index"
+    with pytest.raises(diskgraph.DiskgraphConfigError,
+                       match=f"not take {name}: .*then build_versions, then publish"):
+        diskgraph.ingest_with_history(config(users), spec, str(index), **{name: value})
+    assert not index.exists()
 
 
 def test_ingest_with_history_rejects_an_invalid_config(tmp_path):

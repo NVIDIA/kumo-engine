@@ -12,7 +12,7 @@ use crate::layout::{
 use crate::pkmap::{self, Key, PkHashTable};
 use crate::reader::ShardReader;
 use crate::streaming::EdgeShardInput;
-use crate::versions::{IndexVersions, ShardVersions, TableVersions};
+use crate::versions::{ShardVersions, TableVersions};
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::{
     DatasetMetadata, EdgeRelationMetadata, NodeDataCompression, NodeShardMetadata,
@@ -823,7 +823,7 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
     Ok(())
 }
 
-fn sync_file_len(path: &Path) -> Result<u64> {
+pub(crate) fn sync_file_len(path: &Path) -> Result<u64> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     // Windows FlushFileBuffers requires GENERIC_WRITE on the file handle.
@@ -837,7 +837,7 @@ fn sync_file_len(path: &Path) -> Result<u64> {
     Ok(file.metadata()?.len())
 }
 
-fn sync_directory(path: &Path) -> Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -856,7 +856,7 @@ fn sync_directory(path: &Path) -> Result<()> {
         .with_context(|| format!("sync directory {}", path.display()))
 }
 
-fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
+pub(crate) fn sync_directory_chain(start: &Path, stop: &Path) -> Result<()> {
     let mut current = Some(start);
     while let Some(path) = current {
         sync_directory(path)?;
@@ -1034,7 +1034,13 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), false)
+        Self::open_impl(
+            read_index_metadata(metadata_path)?,
+            root,
+            &[],
+            Some(only_tables),
+            false,
+        )
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1078,10 +1084,10 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
-        let index_versions = if load_versions {
-            IndexVersions::load(root, &metadata)?
+        let mut versions = if load_versions {
+            TableVersions::load_all(root, &metadata)?
         } else {
-            None
+            HashMap::new()
         };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
@@ -1149,9 +1155,7 @@ impl GraphIndexReader {
                 node_data_decoder,
                 node_type.primary_key_map.clone(),
                 pk_map,
-                index_versions
-                    .as_ref()
-                    .and_then(|versions| versions.table(&node_type.name)),
+                versions.remove(&node_type.name),
             )?;
             tables.insert(node_type.name.clone(), Arc::new(table));
         }
@@ -1498,7 +1502,7 @@ pub struct TableReader {
     pk_map: Option<PkHashTable>,
     create_time_col: Option<String>,
     end_time_col: Option<String>,
-    versions: Option<Arc<TableVersions>>,
+    versions: Option<TableVersions>,
 }
 
 impl TableReader {
@@ -1512,7 +1516,7 @@ impl TableReader {
         node_data_decoder: Option<diskgraph_rowpack::RowPackDecoder>,
         primary_key_map: Option<PrimaryKeyMap>,
         pk_map: Option<PkHashTable>,
-        versions: Option<Arc<TableVersions>>,
+        versions: Option<TableVersions>,
     ) -> Result<Self> {
         let mut shard_offsets = Vec::with_capacity(node_type.shards.len());
         let mut offset = 0u64;
@@ -1617,34 +1621,6 @@ impl TableReader {
 
     pub fn shard_versions(&self, index: usize) -> Option<Arc<ShardVersions>> {
         self.versions.as_ref()?.shard(index).cloned()
-    }
-
-    fn node_versions(&self, node_id: u64) -> Result<Option<(&ShardVersions, u64)>> {
-        let (shard_idx, local_idx) = self
-            .shard_for_node(node_id)
-            .ok_or_else(|| anyhow!("node id {node_id} not in shard ranges"))?;
-        let shard = self
-            .versions
-            .as_ref()
-            .and_then(|versions| versions.shard(shard_idx));
-        Ok(shard.map(|shard| (shard.as_ref(), local_idx)))
-    }
-
-    pub fn version_at(&self, node_id: u64, tau: i64) -> Result<u32> {
-        match self.node_versions(node_id)? {
-            Some((shard, local_idx)) => shard.version_at(local_idx, tau),
-            None => Ok(0),
-        }
-    }
-
-    pub fn node_data_at(&self, node_id: u64, tau: i64) -> Result<Option<&[u8]>> {
-        if let Some((shard, local_idx)) = self.node_versions(node_id)? {
-            let version = shard.version_at(local_idx, tau)?;
-            if version > 0 {
-                return shard.row(local_idx, version).map(Some);
-            }
-        }
-        Ok(self.edges_for_node(node_id)?.node_data()?)
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {

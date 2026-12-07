@@ -2,7 +2,6 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::sync::Arc;
 
@@ -20,13 +19,17 @@ use diskgraph_index::graph::TableReader;
 use diskgraph_rowpack::{
     RowAccess, RowAccessHints, RowAccessStats, RowPackDecodeScratch, ValueRef,
 };
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
+use parquet::arrow::ProjectionMask;
+use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 
 use super::gate::Refusal;
 use super::roles::{column_roles, ColumnRoles};
 use super::spec::AuditLogSpec;
-use super::{reasons, CellChange, RefusalSample, VersionsReport};
+use super::{changed_at_text, reasons, CellChange, RefusalSample, VersionsReport};
 use crate::graph_config::{GraphConfig, TableSpec};
 
 struct Cell {
@@ -47,14 +50,12 @@ pub(super) struct AuditTable<'a> {
     create_idx: Option<usize>,
     clock: TimeUnit,
     access: RowAccess<'static>,
-    seen: HashSet<(u64, usize, i128)>,
     buf: Vec<u8>,
     scratch: RowPackDecodeScratch,
 }
 
 impl<'a> AuditTable<'a> {
     pub(super) fn new(
-        name: &'a str,
         table: &'a TableSpec,
         pk_idx: usize,
         reader: &'a TableReader,
@@ -64,7 +65,7 @@ impl<'a> AuditTable<'a> {
         let mut hints = vec![RowAccessHints::default(); 5];
         hints[0] = crate::build_row_access_hints(table).swap_remove(pk_idx);
         Ok(Self {
-            name,
+            name: &table.name,
             table,
             pk_idx,
             reader,
@@ -76,77 +77,50 @@ impl<'a> AuditTable<'a> {
             clock: metadata.timestamp_unit,
             access: RowAccess::new(hints, RowAccessStats::new(None))
                 .with_clock(TimeUnit::Nanoseconds),
-            seen: HashSet::new(),
             buf: Vec::new(),
             scratch: RowPackDecodeScratch::default(),
         })
     }
 
-    pub(super) fn gate(
+    fn row(
         &mut self,
-        audit: &AuditLogSpec,
+        row: usize,
+        row_order: u64,
+        roles: &[&String; 5],
         report: &mut VersionsReport,
         changes: &mut Vec<CellChange>,
     ) -> Result<()> {
-        let mut row_order = 0u64;
-        for path in &audit.paths {
-            let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
-            let batches = ParquetRecordBatchReaderBuilder::try_new(file)
-                .with_context(|| format!("read audit log {path}"))?
-                .build()?;
-            for batch in batches {
-                let batch = batch.with_context(|| format!("read audit log {path}"))?;
-                let roles = [
-                    &audit.key,
-                    &audit.changed_at,
-                    &audit.column,
-                    &audit.old_value,
-                    &audit.new_value,
-                ];
-                let arrays = roles
-                    .iter()
-                    .map(|name| {
-                        let array = batch.column_by_name(name).cloned();
-                        array.ok_or_else(|| anyhow!("audit log {path} has no column {name}"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                self.access.set_cols(&arrays);
-                for row in 0..batch.num_rows() {
-                    self.access.set_row(row);
-                    let text = |role: usize| {
-                        text_at(self.access.array(role)?, row)
-                            .with_context(|| format!("audit log {path} column {}", roles[role]))
-                    };
-                    let column = text(2)?;
-                    let old_value = text(3)?;
-                    let new_value = text(4)?;
-                    match self.check(row, column.as_deref())? {
-                        Ok(cell) => changes.push(CellChange {
-                            table: self.name.to_string(),
-                            node_id: cell.node_id,
-                            shard: cell.shard,
-                            local: cell.local,
-                            column: column.unwrap_or_default(),
-                            column_index: cell.column_index,
-                            tick: cell.tick,
-                            raw_changed_at: cell.raw,
-                            row_order,
-                            old_value,
-                            new_value,
-                        }),
-                        Err((reason, detail)) => report.refuse(
-                            reason,
-                            RefusalSample {
-                                table: self.name.to_string(),
-                                column,
-                                key: cell_text(self.access.array(0)?, row),
-                                changed_at: cell_text(self.access.array(1)?, row),
-                                detail,
-                            },
-                        ),
-                    }
-                    row_order += 1;
-                }
+        self.access.set_row(row);
+        let text = |role: usize| {
+            text_at(self.access.array(role)?, row)
+                .with_context(|| format!("audit log column {}", roles[role]))
+        };
+        let column = text(2)?;
+        let old_value = text(3)?;
+        let new_value = text(4)?;
+        match self.check(row, column.as_deref())? {
+            Ok(cell) => changes.push(CellChange {
+                node_id: cell.node_id,
+                shard: cell.shard,
+                local: cell.local,
+                column_index: cell.column_index,
+                tick: cell.tick,
+                raw_changed_at: cell.raw,
+                row_order,
+                old_value,
+                new_value,
+            }),
+            Err((reason, detail)) => {
+                let times = self.access.array(1)?;
+                let time = changed_at_nanos(&self.access, row).map(changed_at_text);
+                let sample = RefusalSample {
+                    table: self.name.to_string(),
+                    column,
+                    key: cell_text(self.access.array(0)?, row),
+                    changed_at: time.or_else(|| cell_text(times, row)),
+                    detail,
+                };
+                report.refuse(reason, sample);
             }
         }
         Ok(())
@@ -210,10 +184,6 @@ impl<'a> AuditTable<'a> {
                 return refuse(reasons::NOT_AFTER_CREATE_TIME, detail);
             }
         }
-        if !self.seen.insert((node_id, column_index, raw)) {
-            let detail = "another change of this cell has the same changed_at".into();
-            return refuse(reasons::DUPLICATE_CELL_TIME, detail);
-        }
         let (shard, local) = reader
             .shard_for_node(node_id)
             .ok_or_else(|| anyhow!("node {node_id} is outside the shards of {}", self.name))?;
@@ -240,6 +210,97 @@ impl<'a> AuditTable<'a> {
             _ => None,
         })
     }
+}
+
+pub(super) fn read_log<'a>(
+    audit: &AuditLogSpec,
+    tables: impl Fn() -> Result<Vec<AuditTable<'a>>> + Sync + Send,
+    cells: &mut [Vec<CellChange>],
+    report: &mut VersionsReport,
+) -> Result<()> {
+    let mut groups = Vec::new();
+    let mut first_row = 0u64;
+    for path in &audit.paths {
+        let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .with_context(|| format!("read audit log {path}"))?;
+        for (group, meta) in metadata.metadata().row_groups().iter().enumerate() {
+            groups.push((path, metadata.clone(), group, first_row));
+            first_row += meta.num_rows() as u64;
+        }
+    }
+    let parts = groups
+        .par_iter()
+        .map_init(tables, |tables, (path, metadata, group, first_row)| {
+            let tables = tables.as_mut().map_err(|error| anyhow!("{error:#}"))?;
+            let cells = vec![Vec::new(); tables.len()];
+            let mut part = (cells, VersionsReport::new(String::new()));
+            let group = (metadata, *group, *first_row);
+            read_group(audit, path, group, tables, &mut part)?;
+            Ok(part)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (i, all) in cells.iter_mut().enumerate() {
+        all.reserve(parts.iter().map(|(part, _)| part[i].len()).sum());
+    }
+    for (part, part_report) in parts {
+        for (all, part) in cells.iter_mut().zip(part) {
+            all.extend(part);
+        }
+        report.merge(part_report);
+    }
+    Ok(())
+}
+
+fn read_group(
+    audit: &AuditLogSpec,
+    path: &str,
+    (metadata, group, mut row_order): (&ArrowReaderMetadata, usize, u64),
+    tables: &mut [AuditTable<'_>],
+    (cells, report): &mut (Vec<Vec<CellChange>>, VersionsReport),
+) -> Result<()> {
+    let roles = [
+        &audit.key,
+        &audit.changed_at,
+        &audit.column,
+        &audit.old_value,
+        &audit.new_value,
+    ];
+    let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone());
+    let wanted = || roles.into_iter().chain(&audit.table);
+    let roots = wanted().filter_map(|name| metadata.schema().index_of(name).ok());
+    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+    let builder = builder.with_row_groups(vec![group]).with_projection(mask);
+    for batch in builder.build()? {
+        let batch = batch.with_context(|| format!("read audit log {path}"))?;
+        let column = |name: &String| {
+            let array = batch.column_by_name(name).cloned();
+            array.ok_or_else(|| anyhow!("audit log {path} has no column {name}"))
+        };
+        let arrays = wanted().map(column).collect::<Result<Vec<_>>>()?;
+        for table in tables.iter_mut() {
+            table.access.set_cols(&arrays);
+        }
+        for row in 0..batch.num_rows() {
+            let target = if audit.table.is_some() {
+                let name = text_at(tables[0].access.array(5)?, row)
+                    .with_context(|| format!("audit log {path} table column"))?;
+                let name = name.as_deref();
+                tables.iter().position(|table| Some(table.name) == name)
+            } else {
+                Some(0)
+            };
+            match target {
+                Some(i) => tables[i]
+                    .row(row, row_order, &roles, report, &mut cells[i])
+                    .with_context(|| format!("audit log {path}"))?,
+                None => report.skipped_rows += 1,
+            }
+            row_order += 1;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
@@ -302,7 +363,8 @@ pub(super) fn timestamp_ns_at(access: &RowAccess<'_>, col: usize, row: usize) ->
 
 pub(super) fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     let tick = i128::from(clock.tick_nanos());
-    i64::try_from(nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0)).ok()
+    let ticks = nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0);
+    i64::try_from(ticks).ok().filter(|&ticks| ticks != i64::MIN)
 }
 
 pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
@@ -337,5 +399,24 @@ pub(super) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
         JsonValue::Null => None,
         JsonValue::String(text) => Some(text),
         other => Some(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceil_ticks_leaves_i64_min_to_the_create_time_row() {
+        let (second, unit) = (1_000_000_000, TimeUnit::Seconds);
+        let min = i128::from(i64::MIN) * second;
+        assert_eq!(ceil_ticks(min, unit), None);
+        assert_eq!(ceil_ticks(min + second, unit), Some(i64::MIN + 1));
+    }
+
+    #[test]
+    fn changed_at_text_shows_nanoseconds_outside_the_calendar() {
+        let nanos = i128::from(i64::MAX) * 1_000_000_000;
+        assert_eq!(changed_at_text(nanos), format!("{nanos} ns"));
     }
 }

@@ -7,17 +7,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use arrow_array::types::Float64Type;
+use arrow_array::types::{Float64Type, Int32Type};
 use arrow_array::{
-    ArrayRef, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
+    ArrayRef, DictionaryArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
-use diskgraph_core::time::TimeUnit;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
+use diskgraph_ingest::col_stats::CategoryCountStrategy;
 use diskgraph_ingest::consts::MAX_NODE_DATA_LEN;
+use diskgraph_ingest::cutoff_col_stats::CutoffColStatsRequest;
 use diskgraph_ingest::graph_config::GraphConfig;
+use diskgraph_ingest::snapshot_mirror::{
+    verify_snapshot_integrity, CorruptionError, Manifest, ManifestAccumulator, MANIFEST_FILENAME,
+};
+use diskgraph_ingest::success_marker::SUCCESS_MARKER_FILENAME;
 use diskgraph_ingest::versions::{
-    build_versions, reasons, VersionsGateError, VersionsReport, VersionsStatus,
+    build_versions, reasons, HistorySpec, VersionsGateError, VersionsReport, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{ColumnEncoding, StringEncoding};
@@ -29,6 +34,7 @@ const T1: i64 = 100;
 const T2: i64 = 200;
 
 type Change<'a> = (i64, &'a str, Option<&'a str>, Option<&'a str>, i64);
+type SharedLog<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, Change<'a>)]);
 
 struct Fixture {
     dir: TempDir,
@@ -75,6 +81,13 @@ fn users_table(name: &str) -> (Value, Vec<(&'static str, ArrayRef)>) {
 
 impl Fixture {
     fn new(tables: Vec<(Value, Vec<(&str, ArrayRef)>)>) -> Result<Self> {
+        Self::with_options(tables, IngestOptions::default())
+    }
+
+    fn with_options(
+        tables: Vec<(Value, Vec<(&str, ArrayRef)>)>,
+        options: IngestOptions,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let mut specs = Vec::new();
         for (i, (mut table, columns)) in tables.into_iter().enumerate() {
@@ -89,9 +102,9 @@ impl Fixture {
             "tables": specs,
         }))?;
         let index = dir.path().join("index");
-        let index_path = index.to_str().expect("utf-8 path");
-        let options = IngestOptions::default();
-        ingest_with_stats_from_source(config, None, index_path, Dest::Local, options, None, None)?;
+        let output = index.to_str().expect("utf-8 path");
+        let marker = Some("{}");
+        ingest_with_stats_from_source(config, None, output, Dest::Local, options, None, marker)?;
         Ok(Self { dir, index })
     }
 
@@ -107,30 +120,28 @@ impl Fixture {
         let mut spec = json!({"tables": {}});
         for &(table, changes) in tables {
             let path = self.dir.path().join(format!("{table}_audit.parquet"));
-            let keys = Int64Array::from_iter_values(changes.iter().map(|c| c.0));
-            let names = strings(changes.iter().map(|c| Some(c.1)).collect());
-            let old = strings(changes.iter().map(|c| c.2).collect());
-            let new = strings(changes.iter().map(|c| c.3).collect());
-            let at = TimestampMillisecondArray::from_iter_values(changes.iter().map(|c| c.4));
-            let columns = vec![
-                ("key", Arc::new(keys) as ArrayRef),
-                ("column_name", names),
-                ("old_value", old),
-                ("new_value", new),
-                ("changed_at", Arc::new(at)),
-            ];
-            write_parquet(&path, columns)?;
-            let audit_log = json!({
-                "paths": [path],
-                "key": "key",
-                "column": "column_name",
-                "old_value": "old_value",
-                "new_value": "new_value",
-                "changed_at": "changed_at",
-            });
-            spec["tables"][table] = json!({"audit_log": audit_log});
+            write_parquet(&path, audit_columns(changes))?;
+            spec["tables"][table] = json!({"audit_log": audit_log(&path)});
         }
-        build_versions(&self.index, &spec.to_string())
+        build_versions(&self.index, &HistorySpec::from_json(&spec.to_string())?)
+    }
+
+    fn build_shared(&self, logs: &[SharedLog]) -> Result<VersionsReport> {
+        let mut spec = json!({"tables": {}});
+        for &(file, tables, rows) in logs {
+            let path = self.dir.path().join(file);
+            let changes: Vec<Change> = rows.iter().map(|row| row.1).collect();
+            let mut columns = audit_columns(&changes);
+            let names: DictionaryArray<Int32Type> = rows.iter().map(|row| row.0).collect();
+            columns.push(("table_name", Arc::new(names)));
+            write_parquet(&path, columns)?;
+            let mut audit_log = audit_log(&path);
+            audit_log["table"] = json!("table_name");
+            for &table in tables {
+                spec["tables"][table] = json!({"audit_log": audit_log});
+            }
+        }
+        build_versions(&self.index, &HistorySpec::from_json(&spec.to_string())?)
     }
 
     fn refused(&self, table: &str, changes: &[Change]) -> Result<VersionsReport> {
@@ -147,21 +158,75 @@ impl Fixture {
     }
 }
 
+fn audit_columns(changes: &[Change]) -> Vec<(&'static str, ArrayRef)> {
+    let keys = Int64Array::from_iter_values(changes.iter().map(|c| c.0));
+    let names = strings(changes.iter().map(|c| Some(c.1)).collect());
+    let at = TimestampMillisecondArray::from_iter_values(changes.iter().map(|c| c.4));
+    vec![
+        ("key", Arc::new(keys) as ArrayRef),
+        ("column_name", names),
+        ("old_value", strings(changes.iter().map(|c| c.2).collect())),
+        ("new_value", strings(changes.iter().map(|c| c.3).collect())),
+        ("changed_at", Arc::new(at)),
+    ]
+}
+
+fn audit_log(path: &Path) -> Value {
+    json!({
+        "paths": [path],
+        "key": "key",
+        "column": "column_name",
+        "old_value": "old_value",
+        "new_value": "new_value",
+        "changed_at": "changed_at",
+    })
+}
+
 fn node(table: &TableReader, key: &str) -> Result<u64> {
     let node = table.node_id_from_pk(&table.parse_pk_key(key)?)?;
     node.ok_or_else(|| anyhow!("no node has key {key}"))
 }
 
 fn bytes_at(table: &TableReader, node: u64, tau: i64) -> Result<Vec<u8>> {
-    let row = table.node_data_at(node, tau)?;
-    Ok(row
-        .ok_or_else(|| anyhow!("node {node} has no row"))?
-        .to_vec())
+    let (shard, local) = table.shard_for_node(node).expect("node in a shard");
+    if let Some(versions) = table.shard_versions(shard) {
+        let version = versions.version_at(local, tau)?;
+        if version > 0 {
+            return Ok(versions.row(local, version)?.to_vec());
+        }
+    }
+    let row = table.edges_for_node(node)?.node_data()?;
+    row.map(<[u8]>::to_vec)
+        .ok_or_else(|| anyhow!("node {node} has no row"))
 }
 
 fn row_at(table: &TableReader, node: u64, tau: i64) -> Result<Value> {
     let decoder = table.node_data_decoder().expect("rowpack rows");
     decoder.decode_json(decoder.row_or_null(&bytes_at(table, node, tau)?))
+}
+
+fn record_files(root: &Path, dir: &Path, files: &ManifestAccumulator) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            record_files(root, &path, files)?;
+        } else {
+            let rel_path = path.strip_prefix(root)?.to_string_lossy();
+            files.record(&rel_path.replace('\\', "/"), fs::metadata(&path)?.len());
+        }
+    }
+    Ok(())
+}
+
+fn assert_manifest_lists_every_file(index: &Path) -> Result<()> {
+    verify_snapshot_integrity(index)?;
+    let stored = ManifestAccumulator::new();
+    record_files(index, index, &stored)?;
+    let mut files = stored.take();
+    files.retain(|file| ![MANIFEST_FILENAME, SUCCESS_MARKER_FILENAME].contains(&&*file.rel_path));
+    let listed: Manifest = serde_json::from_slice(&fs::read(index.join(MANIFEST_FILENAME))?)?;
+    assert_eq!(listed, Manifest::new(files));
+    Ok(())
 }
 
 fn counts(report: &VersionsReport) -> Vec<(&str, u64)> {
@@ -177,8 +242,8 @@ fn fold_builds_versions_in_time_order() -> Result<()> {
     let report = fx.build(
         "users",
         &[
-            (1, "score", Some("2.0"), Some("3.0"), T2 * 1000),
-            (1, "score", Some("1.0"), Some("2.0"), T1 * 1000),
+            (1, "score", Some("2.0"), Some("1.0"), T2 * 1000),
+            (1, "score", Some("3.0"), Some("2.0"), T1 * 1000),
         ],
     )?;
     assert_eq!(report.status, VersionsStatus::Ok);
@@ -188,15 +253,18 @@ fn fold_builds_versions_in_time_order() -> Result<()> {
     let users = reader.table("users").expect("users table");
     assert_eq!(users.changed_columns(), ["score"]);
     let (one, two) = (node(&users, "1")?, node(&users, "2")?);
-    let base = row_at(&users, one, i64::MIN)?;
+    let stored = users.edges_for_node(one)?.node_data()?.map(<[u8]>::to_vec);
+    assert_eq!(Some(bytes_at(&users, one, i64::MAX)?), stored);
+    let base = row_at(&users, one, i64::MAX)?;
     assert_eq!(base["score"], json!(1.0));
     let other = bytes_at(&users, two, i64::MIN)?;
     let scores = [
-        (T1 - 1, 1.0),
+        (i64::MIN, 3.0),
+        (T1 - 1, 3.0),
         (T1, 2.0),
         (T2 - 1, 2.0),
-        (T2, 3.0),
-        (i64::MAX, 3.0),
+        (T2, 1.0),
+        (i64::MAX, 1.0),
     ];
     for (tau, score) in scores {
         let mut want = base.clone();
@@ -213,78 +281,108 @@ fn fold_merges_changes_in_one_tick() -> Result<()> {
     fx.build(
         "users",
         &[
-            (3, "score", Some("3.5"), Some("3.75"), 100_600),
-            (3, "name", Some("cy"), Some("cyd"), 100_200),
-            (3, "score", Some("3.0"), Some("3.5"), 100_300),
+            (3, "score", Some("3.5"), Some("3.0"), 100_600),
+            (3, "name", Some("cyd"), Some("cy"), 100_200),
+            (3, "score", Some("3.75"), Some("3.5"), 100_300),
         ],
     )?;
     let reader = fx.open()?;
     let users = reader.table("users").expect("users table");
     let three = node(&users, "3")?;
-    assert_eq!(users.version_at(three, 100)?, 0);
-    assert_eq!(users.version_at(three, 101)?, 1);
-    assert_eq!(users.version_at(three, i64::MAX)?, 1);
-    let mut want = row_at(&users, three, 100)?;
+    let (shard, local) = users.shard_for_node(three).expect("node in a shard");
+    let versions = users.shard_versions(shard).expect("shard versions");
+    assert_eq!(versions.version_at(local, 100)?, 1);
+    assert_eq!(versions.version_at(local, 101)?, 2);
+    assert_eq!(versions.version_at(local, i64::MAX)?, 2);
+    let mut want = row_at(&users, three, 101)?;
     want["name"] = json!("cyd");
     want["score"] = json!(3.75);
-    assert_eq!(row_at(&users, three, 101)?, want);
+    assert_eq!(row_at(&users, three, 100)?, want);
     Ok(())
 }
 
 #[test]
-fn fold_typed_old_value_comparison() -> Result<()> {
+fn fold_compares_typed_old_and_last_values() -> Result<()> {
     let fx = Fixture::users()?;
     fx.build(
         "users",
         &[
-            (2, "score", Some("1.50"), Some("2.5"), T1 * 1000),
-            (3, "name", Some("cy"), None, T1 * 1000),
-            (4, "score", None, Some("4.5"), T1 * 1000),
+            (2, "score", Some("3.0"), Some("2.50"), T1 * 1000),
+            (2, "score", Some("2.5"), Some("1.50"), T2 * 1000),
+            (3, "name", None, Some("cy"), T1 * 1000),
+            (4, "score", Some("4.5"), None, T1 * 1000),
         ],
     )?;
     let reader = fx.open()?;
     let users = reader.table("users").expect("users table");
     let (two, three, four) = (node(&users, "2")?, node(&users, "3")?, node(&users, "4")?);
-    assert_eq!(row_at(&users, two, T1 - 1)?["score"], json!(1.5));
+    assert_eq!(row_at(&users, two, T1 - 1)?["score"], json!(3.0));
     assert_eq!(row_at(&users, two, T1)?["score"], json!(2.5));
-    assert_eq!(row_at(&users, three, T1 - 1)?["name"], json!("cy"));
-    assert_eq!(row_at(&users, three, T1)?["name"], Value::Null);
-    assert_eq!(row_at(&users, four, T1 - 1)?["score"], Value::Null);
-    assert_eq!(row_at(&users, four, T1)?["score"], json!(4.5));
+    assert_eq!(row_at(&users, two, T2)?["score"], json!(1.5));
+    assert_eq!(row_at(&users, three, T1 - 1)?["name"], Value::Null);
+    assert_eq!(row_at(&users, three, T1)?["name"], json!("cy"));
+    assert_eq!(row_at(&users, four, T1 - 1)?["score"], json!(4.5));
+    assert_eq!(row_at(&users, four, T1)?["score"], Value::Null);
     Ok(())
 }
 
 #[test]
-fn fold_refuses_unparsable_new_value() -> Result<()> {
+fn fold_refuses_a_last_value_that_differs_from_the_stored_row() -> Result<()> {
+    let fx = Fixture::users()?;
+    let report = fx.refused(
+        "users",
+        &[
+            (1, "score", Some("3.0"), Some("2.0"), T1 * 1000),
+            (2, "name", Some("bobby"), Some("bob"), T1 * 1000),
+            (1, "name", Some("anna"), Some("bob"), T1 * 1000),
+        ],
+    )?;
+    assert_eq!(counts(&report), [(reasons::LAST_VALUE_MISMATCH, 1)]);
+    let sample = &report.refusals[reasons::LAST_VALUE_MISMATCH].samples[0];
+    let cell = (sample.column.as_deref(), sample.key.as_deref());
+    assert_eq!(cell, (Some("score"), Some("1")));
+    assert!(sample.detail.contains("1.0"), "{}", sample.detail);
+    Ok(())
+}
+
+#[test]
+fn fold_refuses_unparsable_values_once_per_node() -> Result<()> {
     let fx = Fixture::users()?;
     let report = fx.refused(
         "users",
         &[
             (1, "score", Some("1.0"), Some("abc"), T1 * 1000),
-            (2, "score", Some("x"), Some("2.0"), T1 * 1000),
-            (3, "name", Some("cy"), Some("cyd"), T1 * 1000),
+            (2, "score", Some("x"), Some("1.5"), T1 * 1000),
+            (3, "name", Some("cyd"), Some("cy"), T1 * 1000),
+            (2, "name", Some("bobby"), Some("bob"), T1 * 1000),
         ],
     )?;
     assert_eq!(counts(&report), [(reasons::UNPARSABLE, 2)]);
     let sample = &report.refusals[reasons::UNPARSABLE].samples[0];
-    assert_eq!(sample.column.as_deref(), Some("score"));
+    let cell = (sample.table.as_str(), sample.column.as_deref());
+    assert_eq!(cell, ("users", Some("score")));
     assert_eq!(sample.key.as_deref(), Some("1"));
+    assert_eq!(sample.changed_at.as_deref(), Some("1970-01-01T00:01:40Z"));
     Ok(())
 }
 
 #[test]
-fn fold_refuses_old_value_mismatch() -> Result<()> {
+fn fold_refuses_old_values_that_differ_or_do_not_parse() -> Result<()> {
     let fx = Fixture::users()?;
     let long = "x".repeat(10_000);
     let report = fx.refused(
         "users",
         &[
             (1, "name", Some("ann"), Some(&long), T1 * 1000),
-            (1, "name", Some("ann"), Some("z"), T2 * 1000),
-            (2, "name", None, Some("bobby"), T1 * 1000),
+            (1, "name", Some("anna"), Some("ann"), T2 * 1000),
+            (2, "name", Some("bob"), Some("bobby"), T1 * 1000),
+            (2, "name", None, Some("bo"), T2 * 1000),
+            (4, "score", Some("2.0"), Some("2.5"), T1 * 1000),
+            (4, "score", Some("x"), None, T2 * 1000),
         ],
     )?;
-    assert_eq!(counts(&report), [(reasons::OLD_VALUE_MISMATCH, 2)]);
+    let want = [(reasons::UNPARSABLE, 1), (reasons::OLD_VALUE_MISMATCH, 2)];
+    assert_eq!(counts(&report), want);
     let samples = &report.refusals[reasons::OLD_VALUE_MISMATCH].samples;
     assert!(samples.iter().all(|sample| sample.detail.len() < 200));
     Ok(())
@@ -293,15 +391,17 @@ fn fold_refuses_old_value_mismatch() -> Result<()> {
 #[test]
 fn fold_refuses_values_outside_the_column_type() -> Result<()> {
     let mut config = vec![json!({"name": "id", "dtype": "int64"})];
-    let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6]);
+    let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7]);
     let mut sources = vec![("id", Arc::new(ids) as ArrayRef)];
     for name in ["int8", "int16", "u_int8", "u_int16"] {
         config.push(json!({"name": name, "dtype": name}));
-        sources.push((name, strings(vec![Some("44"); 6])));
+        sources.push((name, strings(vec![Some("44"); 7])));
     }
-    let decimal = json!({"name": "decimal", "dtype": "decimal128", "precision": 4, "scale": 2});
-    config.push(decimal);
-    sources.push(("decimal", strings(vec![Some("12.34"); 6])));
+    for (name, dtype, precision) in [("decimal", "decimal128", 4), ("wide", "decimal256", 40)] {
+        config.push(json!({"name": name, "dtype": dtype, "precision": precision, "scale": 2}));
+        sources.push((name, strings(vec![Some("12.34"); 7])));
+    }
+    let too_wide = format!("1{}.00", "0".repeat(38));
     let table = json!({"name": "items", "primary_key": "id", "columns": config});
     let fx = Fixture::new(vec![(table, sources)])?;
     let report = fx.refused(
@@ -312,15 +412,16 @@ fn fold_refuses_values_outside_the_column_type() -> Result<()> {
             (3, "u_int8", Some("44"), Some("256"), T1 * 1000),
             (4, "u_int16", Some("44"), Some("65536"), T1 * 1000),
             (5, "decimal", Some("12.34"), Some("999.99"), T1 * 1000),
-            (6, "int8", Some("300"), Some("45"), T1 * 1000),
+            (6, "int8", Some("300"), Some("44"), T1 * 1000),
+            (7, "wide", Some("12.34"), Some(&too_wide), T1 * 1000),
         ],
     )?;
-    assert_eq!(counts(&report), [(reasons::UNPARSABLE, 6)]);
+    assert_eq!(counts(&report), [(reasons::UNPARSABLE, 7)]);
     Ok(())
 }
 
 #[test]
-fn fold_matches_old_values_of_native_sources() -> Result<()> {
+fn fold_matches_and_encodes_native_values() -> Result<()> {
     let table = json!({
         "name": "items",
         "primary_key": "id",
@@ -329,50 +430,62 @@ fn fold_matches_old_values_of_native_sources() -> Result<()> {
             {"name": "seen", "dtype": "timestamp"},
             {"name": "day", "dtype": "date"},
             {"name": "vec", "dtype": "float64_array"},
+            {"name": "seen_text", "dtype": "timestamp"},
         ],
     });
-    let seen = TimestampMicrosecondArray::from(vec![1_700_000_000_500_000; 2]);
-    let seen: ArrayRef = Arc::new(seen);
+    let micros = |values: Vec<i64>| Arc::new(TimestampMicrosecondArray::from(values)) as ArrayRef;
     let vec = ListArray::from_iter_primitive::<Float64Type, _, _>(vec![Some([Some(0.1)]); 2]);
+    let (instant, later) = ("2023-11-14T22:13:20.5Z", "2023-11-15T00:00:00.5Z");
+    let (instant_us, later_us) = (1_700_000_000_500_000, 1_700_006_400_500_000);
     let columns = vec![
         ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
-        ("seen", seen.clone()),
-        ("day", seen),
+        ("seen", micros(vec![instant_us, later_us])),
+        ("day", micros(vec![instant_us, later_us + 500_000])),
         ("vec", Arc::new(vec)),
+        ("seen_text", strings(vec![Some(instant), Some(later)])),
     ];
     let fx = Fixture::new(vec![(table, columns)])?;
-    let (instant, earlier) = ("2023-11-14T22:13:20.5Z", "2023-11-14T22:13:19Z");
+    let earlier = "2023-11-14T22:13:19Z";
     let report = fx.refused(
         "items",
         &[
-            (2, "seen", Some(earlier), None, T1 * 1000),
-            (2, "vec", Some("[0.2]"), None, T1 * 1000),
+            (2, "seen", Some(instant), Some(later), T1 * 1000),
+            (2, "seen", Some(earlier), Some(later), T2 * 1000),
+            (2, "vec", Some("[0.3]"), Some("[0.1]"), T1 * 1000),
+            (2, "vec", Some("[0.2]"), Some("[0.1]"), T2 * 1000),
         ],
     )?;
     assert_eq!(counts(&report), [(reasons::OLD_VALUE_MISMATCH, 2)]);
-    let (day, later) = ("2023-11-14 22:13:20", "2023-11-15T00:00:00Z");
+    let next_day = "2023-11-15 00:00:01";
     fx.build(
         "items",
         &[
-            (1, "seen", Some(instant), Some(later), T1 * 1000),
-            (1, "day", Some(day), Some("2023-11-20"), T1 * 1000),
-            (1, "vec", Some("[0.1]"), Some("[0.5]"), T1 * 1000),
+            (1, "seen", Some(later), Some(instant), T1 * 1000),
+            (1, "day", Some(next_day), Some(instant), T1 * 1000),
+            (1, "vec", Some("[0.2]"), Some("[0.1]"), T1 * 1000),
+            (1, "seen_text", Some(later), Some(instant), T1 * 1000),
         ],
     )?;
     let reader = fx.open()?;
     let items = reader.table("items").expect("items table");
-    let one = node(&items, "1")?;
-    assert_eq!(row_at(&items, one, T1 - 1)?["vec"], json!([0.1]));
-    assert_eq!(row_at(&items, one, T1)?["vec"], json!([0.5]));
+    let (one, two) = (node(&items, "1")?, node(&items, "2")?);
+    assert_eq!(row_at(&items, one, T1)?["vec"], json!([0.1]));
+    let (row, ingested) = (row_at(&items, one, T1 - 1)?, row_at(&items, two, T1)?);
+    assert_eq!(row["vec"], json!([0.2]));
+    for (column, native) in [("seen", "seen"), ("day", "day"), ("seen_text", "seen")] {
+        assert_eq!(row[column], ingested[native], "{column}");
+    }
     Ok(())
 }
 
 #[test]
 fn fold_builds_two_tables_in_one_call() -> Result<()> {
     let fx = Fixture::new(vec![users_table("accounts"), users_table("users")])?;
-    let renamed = [(1, "name", Some("ann"), Some("anna"), T1 * 1000)];
-    let rescored = [(1, "score", Some("1.0"), Some("2.0"), T1 * 1000)];
+    let renamed = [(1, "name", Some("anna"), Some("ann"), T1 * 1000)];
+    let rescored = [(1, "score", Some("2.0"), Some("1.0"), T1 * 1000)];
     fx.build_tables(&[("accounts", &renamed), ("users", &rescored)])?;
+    let vocab = read_json(&fx.index.join("versions/vocab.json"))?;
+    assert_eq!(vocab["users"], Value::Null);
     let reader = fx.open()?;
     let accounts = reader.table("accounts").expect("accounts table");
     let users = reader.table("users").expect("users table");
@@ -380,61 +493,107 @@ fn fold_builds_two_tables_in_one_call() -> Result<()> {
     assert_eq!(account, user);
     assert_eq!(accounts.changed_columns(), ["name"]);
     assert_eq!(users.changed_columns(), ["score"]);
-    let row = row_at(&accounts, account, T1)?;
+    let row = row_at(&accounts, account, T1 - 1)?;
     assert_eq!((&row["name"], &row["score"]), (&json!("anna"), &json!(1.0)));
-    let row = row_at(&users, user, T1)?;
+    let row = row_at(&users, user, T1 - 1)?;
     assert_eq!((&row["name"], &row["score"]), (&json!("ann"), &json!(2.0)));
     Ok(())
 }
 
 #[test]
-fn fold_rerun_replaces_sidecar() -> Result<()> {
+fn fold_routes_one_shared_audit_log_by_table() -> Result<()> {
+    let (mut users, mut columns) = users_table("users");
+    users["columns"].as_array_mut().expect("columns").swap(1, 2);
+    columns.swap(1, 2);
+    let fx = Fixture::new(vec![users_table("staff"), (users, columns)])?;
+    let rows = [
+        ("users", (1, "score", Some("2.0"), Some("1.0"), T1 * 1000)),
+        ("orders", (1, "total", Some("5"), Some("6"), T1 * 1000)),
+        ("staff", (1, "name", Some("anna"), Some("ann"), T1 * 1000)),
+        ("staff", (2, "score", Some("2.5"), Some("1.5"), T2 * 1000)),
+    ];
+    let report = fx.build_shared(&[("audit.parquet", &["staff", "users"], &rows)])?;
+    let tables = serde_json::to_value(&report.tables)?;
+    let want = json!({"staff": {"changes": 2, "nodes": 2}, "users": {"changes": 1, "nodes": 1}});
+    assert_eq!(tables, want);
+    assert_eq!(report.skipped_rows, 1);
+    let manifest = read_json(&fx.index.join("versions/manifest.json"))?;
+    let spec = &manifest["history_spec"]["tables"]["users"]["audit_log"];
+    assert_eq!(spec["table"], json!("table_name"));
+    let logs = [
+        ("staff.parquet", &["staff"][..], &rows[2..]),
+        ("users.parquet", &["users"], &rows[..1]),
+    ];
+    for build in [None, Some(&logs)] {
+        if let Some(logs) = build {
+            fx.build_shared(logs)?;
+        }
+        let reader = fx.open()?;
+        let staff = reader.table("staff").expect("staff table");
+        let users = reader.table("users").expect("users table");
+        let row = row_at(&staff, node(&staff, "1")?, T1 - 1)?;
+        assert_eq!((&row["name"], &row["score"]), (&json!("anna"), &json!(1.0)));
+        let row = row_at(&users, node(&users, "1")?, T1 - 1)?;
+        assert_eq!((&row["name"], &row["score"]), (&json!("ann"), &json!(2.0)));
+    }
+    Ok(())
+}
+
+#[test]
+fn fold_reads_a_log_without_a_table_column_for_each_table() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("accounts"), users_table("users")])?;
+    let path = fx.dir.path().join("audit.parquet");
+    let renamed = [(1, "name", Some("anna"), Some("ann"), T1 * 1000)];
+    write_parquet(&path, audit_columns(&renamed))?;
+    let history = json!({"audit_log": audit_log(&path)});
+    let spec = json!({"tables": {"accounts": history, "users": history}});
+    build_versions(&fx.index, &HistorySpec::from_json(&spec.to_string())?)?;
+    let reader = fx.open()?;
+    for name in ["accounts", "users"] {
+        let table = reader.table(name).expect("table");
+        let row = row_at(&table, node(&table, "1")?, T1 - 1)?;
+        assert_eq!(row["name"], json!("anna"), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fold_rerun_replaces_sidecar_and_its_manifest_entries() -> Result<()> {
     let fx = Fixture::users()?;
-    let first = (1, "score", Some("1.0"), Some("2.0"), T1 * 1000);
+    let first = (1, "score", Some("2.0"), Some("1.0"), T2 * 1000);
     fx.build("users", &[first])?;
     let manifest_path = fx.index.join("versions").join("manifest.json");
     let manifest = fs::read(&manifest_path)?;
-    let stale = (1, "score", Some("9.0"), Some("3.0"), T2 * 1000);
+    let stale = (1, "score", Some("9.0"), Some("1.0"), T1 * 1000);
     let refusal = fx.build("users", &[first, stale]).err();
     assert!(refusal.is_some_and(|error| error.is::<VersionsGateError>()));
     assert_eq!(fs::read(&manifest_path)?, manifest);
     {
         let reader = fx.open()?;
         let users = reader.table("users").expect("users table");
-        assert_eq!(row_at(&users, node(&users, "1")?, T2)?["score"], json!(2.0));
+        assert_eq!(row_at(&users, node(&users, "1")?, T1)?["score"], json!(2.0));
     }
     let mut rejected: Value = serde_json::from_slice(&manifest)?;
     rejected["base_index_build_id"] = json!("another build");
     fs::write(&manifest_path, serde_json::to_vec(&rejected)?)?;
     assert!(fx.open().is_err());
-    let second = (1, "score", Some("2.0"), Some("3.0"), T2 * 1000);
-    let third = (3, "name", Some("cy"), Some("cyd"), T2 * 1000);
+    let second = (1, "score", Some("3.0"), Some("2.0"), T1 * 1000);
+    let third = (3, "name", Some("cyd"), Some("cy"), T2 * 1000);
     fx.build("users", &[first, second, third])?;
+    assert_manifest_lists_every_file(&fx.index)?;
     let reader = fx.open()?;
     let users = reader.table("users").expect("users table");
     assert_eq!(users.changed_columns(), ["name", "score"]);
     let (one, three) = (node(&users, "1")?, node(&users, "3")?);
+    assert_eq!(row_at(&users, one, T1 - 1)?["score"], json!(3.0));
     assert_eq!(row_at(&users, one, T1)?["score"], json!(2.0));
-    assert_eq!(row_at(&users, one, T2)?["score"], json!(3.0));
-    assert_eq!(row_at(&users, three, T2)?["name"], json!("cyd"));
-    let mut names: Vec<String> = fs::read_dir(&fx.index)?
-        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<_>>()?;
-    names.retain(|name| name.contains("versions"));
-    assert_eq!(names, ["versions"]);
-    Ok(())
-}
-
-#[test]
-fn fold_rounds_changed_at_up() -> Result<()> {
-    let fx = Fixture::users()?;
-    fx.build("users", &[(1, "score", Some("1.0"), Some("2.0"), 10_250)])?;
-    let reader = fx.open()?;
-    assert_eq!(reader.metadata().timestamp_unit, TimeUnit::Seconds);
-    let users = reader.table("users").expect("users table");
-    let one = node(&users, "1")?;
-    assert_eq!(row_at(&users, one, 10)?["score"], json!(1.0));
-    assert_eq!(row_at(&users, one, 11)?["score"], json!(2.0));
+    assert_eq!(row_at(&users, one, T2)?["score"], json!(1.0));
+    assert_eq!(row_at(&users, three, T2 - 1)?["name"], json!("cyd"));
+    fs::remove_file(&manifest_path)?;
+    assert!(matches!(
+        verify_snapshot_integrity(&fx.index),
+        Err(CorruptionError::ManifestMismatch { missing, .. }) if missing == ["versions/manifest.json"]
+    ));
     Ok(())
 }
 
@@ -442,8 +601,26 @@ fn fold_rounds_changed_at_up() -> Result<()> {
 fn fold_refuses_row_over_max_len() -> Result<()> {
     let fx = Fixture::users()?;
     let long = "x".repeat(MAX_NODE_DATA_LEN);
-    let report = fx.refused("users", &[(1, "name", Some("ann"), Some(&long), T1 * 1000)])?;
-    assert_eq!(counts(&report), [(reasons::ROW_TOO_LONG, 1)]);
+    let report = fx.refused(
+        "users",
+        &[
+            (1, "name", Some("ann"), Some("bo"), T1 * 1000),
+            (1, "name", Some("bo"), Some(&long), T2 * 1000),
+            (1, "name", Some(&long), Some("ann"), 300_000),
+            (2, "name", Some(&long), Some("bob"), T1 * 1000),
+        ],
+    )?;
+    assert_eq!(counts(&report), [(reasons::ROW_TOO_LONG, 2)]);
+    let samples = &report.refusals[reasons::ROW_TOO_LONG].samples;
+    let rows: Vec<_> = samples
+        .iter()
+        .map(|s| (s.changed_at.as_deref(), s.detail.split(" has ").next()))
+        .collect();
+    let expected = [
+        (Some("1970-01-01T00:03:20Z"), Some("the row")),
+        (Some("1970-01-01T00:01:40Z"), Some("the create-time row")),
+    ];
+    assert_eq!(rows, expected);
     Ok(())
 }
 
@@ -537,6 +714,205 @@ fn fold_round_trips_every_logical_type() -> Result<()> {
     assert_eq!(row_at(&items, two, T1)?, want);
     for node in [one, two] {
         assert_eq!(bytes_at(&items, node, T2)?, bytes_at(&items, node, T1 - 1)?);
+    }
+    Ok(())
+}
+
+const HISTORY: [Change; 12] = [
+    (1, "score", Some("9.0"), Some("8.0"), T1 * 1000),
+    (1, "score", Some("8.0"), Some("1.0"), T2 * 1000),
+    (1, "tier", Some("bronze"), Some("gold"), T2 * 1000),
+    (2, "tier", Some("bronze"), Some("platinum"), T1 * 1000),
+    (2, "tier", Some("platinum"), Some("gold"), T2 * 1000),
+    (3, "tier", Some("copper"), Some("steel"), 100_200),
+    (3, "tier", Some("steel"), Some("silver"), 100_600),
+    (4, "level", Some("07"), Some("2"), T1 * 1000),
+    (4, "tier", Some("iron"), Some("silver"), T1 * 1000),
+    (5, "tier", Some("zinc"), Some("gold"), T1 * 1000),
+    (5, "tags", Some("z|w"), Some("x"), T1 * 1000),
+    (6, "score", Some("4.0"), Some("2.5"), T1 * 1000),
+];
+
+fn accounts_table(name: &str) -> (Value, Vec<(&'static str, ArrayRef)>) {
+    let table = json!({
+        "name": name,
+        "primary_key": "id",
+        "create_time": "signup_ts",
+        "data_version": "v1",
+        "columns": [
+            {"name": "id", "dtype": "int64"},
+            {"name": "tier", "dtype": "string", "semantic_type": "categorical"},
+            {"name": "level", "dtype": "int64", "semantic_type": "id"},
+            {
+                "name": "tags",
+                "dtype": "string",
+                "semantic_type": "multicategorical",
+                "multicategorical_delimiter": "|",
+            },
+            {"name": "score", "dtype": "float64", "semantic_type": "numerical"},
+            {"name": "signup_ts", "dtype": "timestamp"},
+        ],
+    });
+    let tiers = ["gold", "gold", "silver", "silver", "gold", "silver"];
+    let tags = ["x", "x|y", "y", "y", "x", "y"];
+    let scores = Float64Array::from(vec![1.0, 2.0, 3.0, 4.0, 5.0, 2.5]);
+    let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6]);
+    let signups = TimestampSecondArray::from(vec![1, 2, 3, 4, 5, 6]);
+    let columns = vec![
+        ("id", Arc::new(ids) as ArrayRef),
+        ("tier", strings(tiers.map(Some).to_vec())),
+        ("level", Arc::new(Int64Array::from(vec![1, 1, 2, 2, 3, 3]))),
+        ("tags", strings(tags.map(Some).to_vec())),
+        ("score", Arc::new(scores)),
+        ("signup_ts", Arc::new(signups)),
+    ];
+    (table, columns)
+}
+
+fn read_json(path: &Path) -> Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn stats_options() -> IngestOptions {
+    IngestOptions {
+        col_stats: true,
+        cat_count_strategy: CategoryCountStrategy::Hybrid,
+        ..IngestOptions::default()
+    }
+}
+
+#[test]
+fn fold_adds_replaced_values_to_col_stats() -> Result<()> {
+    let fx = Fixture::with_options(vec![accounts_table("accounts")], stats_options())?;
+    let root = fx.index.join("col_stats.json");
+    let full_path = fx.index.join("kumo_col_stats/col_stats_full/accounts.json");
+    let before = fs::read(&root)?;
+    let mismatch = [(2, "tier", Some("bronze"), Some("silver"), T1 * 1000)];
+    assert!(fx.build("accounts", &mismatch).is_err());
+    assert_eq!(fs::read(&root)?, before);
+    fx.build("accounts", &HISTORY)?;
+    let stats = &read_json(&root)?["accounts"];
+    let tier = json!([
+        ["gold", 3],
+        ["silver", 3],
+        ["bronze", 2],
+        ["copper", 1],
+        ["iron", 1],
+        ["platinum", 1],
+        ["zinc", 1]
+    ]);
+    assert_eq!(stats["tier"]["category_counts"], tier);
+    let level = json!([[1, 2], [2, 2], [3, 2], [7, 1]]);
+    assert_eq!(stats["level"]["category_counts"], level);
+    let tags = json!([["y", 4], ["x", 3], ["w", 1], ["z", 1]]);
+    assert_eq!(stats["tags"]["category_counts"], tags);
+    let full = read_json(&full_path)?;
+    let min = read_json(&fx.index.join("kumo_col_stats/col_stats_min/accounts.json"))?;
+    let keys = [
+        "tier__kumo.categorical__CATEGORY_COUNTS__False",
+        "tier__kumo.categorical__NUM_UNIQUE__False",
+        "tier__kumo.categorical__UNIQUE_FRACTION__False",
+        "level__kumo.ID__CATEGORY_COUNTS__False",
+        "tags__kumo.multicategorical__MULTI_CATEGORY_COUNTS__False",
+    ];
+    let want = [tier.clone(), json!(6), json!(1.0), level, tags];
+    assert_eq!(keys.map(|key| full[key]["value"].clone()), want);
+    assert_eq!(min[keys[0]]["value"], tier);
+    let vocab = read_json(&fx.index.join("versions/vocab.json"))?;
+    let replaced = json!([
+        ["bronze", 2],
+        ["copper", 1],
+        ["iron", 1],
+        ["platinum", 1],
+        ["zinc", 1]
+    ]);
+    assert_eq!(vocab["accounts"]["tier"]["counts"], replaced);
+    assert_eq!(vocab["accounts"]["level"]["counts"], json!([["7", 1]]));
+    assert_manifest_lists_every_file(&fx.index)?;
+    let (root_bytes, full_bytes) = (fs::read(&root)?, fs::read(&full_path)?);
+    fx.build("accounts", &HISTORY)?;
+    assert_eq!(fs::read(&root)?, root_bytes);
+    assert_eq!(fs::read(&full_path)?, full_bytes);
+    Ok(())
+}
+
+#[test]
+fn fold_adds_replaced_values_to_existing_cutoff_col_stats() -> Result<()> {
+    let request: CutoffColStatsRequest = serde_json::from_value(json!({
+        "cutoffs": [3, null],
+        "dirs": ["early", "all"],
+        "columns": {"accounts": {"tier": ["categorical"]}},
+    }))?;
+    let options = IngestOptions {
+        cutoff_col_stats: Some(request),
+        ..IngestOptions::default()
+    };
+    let tables = vec![accounts_table("accounts"), accounts_table("staff")];
+    let fx = Fixture::with_options(tables, options)?;
+    let col_stats = fx.index.join("col_stats");
+    let path = |dir: &str| col_stats.join(format!("{dir}/accounts.col_stats.json"));
+    let staff = [(1, "tier", Some("nickel"), Some("gold"), T1 * 1000)];
+    fx.build_tables(&[("accounts", &HISTORY[..]), ("staff", &staff)])?;
+    let (early, all) = (read_json(&path("early"))?, read_json(&path("all"))?);
+    let early_tier = json!([
+        ["bronze", 2],
+        ["gold", 2],
+        ["copper", 1],
+        ["iron", 1],
+        ["platinum", 1],
+        ["silver", 1],
+        ["zinc", 1]
+    ]);
+    assert_eq!(early["accounts"]["tier"]["category_counts"], early_tier);
+    let all_tier = json!([
+        ["gold", 3],
+        ["silver", 3],
+        ["bronze", 2],
+        ["copper", 1],
+        ["iron", 1],
+        ["platinum", 1],
+        ["zinc", 1]
+    ]);
+    assert_eq!(all["accounts"]["tier"]["category_counts"], all_tier);
+    let vocab = read_json(&fx.index.join("versions/vocab.json"))?;
+    assert_eq!(vocab["staff"]["tier"]["counts"], json!([["nickel", 1]]));
+    assert_manifest_lists_every_file(&fx.index)?;
+    Ok(())
+}
+
+#[test]
+fn fold_counts_replaced_values_across_the_chunks_of_a_shard() -> Result<()> {
+    let nodes = 2_100;
+    let table = json!({
+        "name": "accounts",
+        "primary_key": "id",
+        "create_time": "signup_ts",
+        "columns": [
+            {"name": "id", "dtype": "int64"},
+            {"name": "tier", "dtype": "string", "semantic_type": "categorical"},
+            {"name": "signup_ts", "dtype": "timestamp"},
+        ],
+    });
+    let ids = Int64Array::from_iter_values(1..=nodes);
+    let signups = TimestampSecondArray::from(vec![1; nodes as usize]);
+    let columns = vec![
+        ("id", Arc::new(ids) as ArrayRef),
+        ("tier", strings(vec![Some("gold"); nodes as usize])),
+        ("signup_ts", Arc::new(signups)),
+    ];
+    let fx = Fixture::with_options(vec![(table, columns)], stats_options())?;
+    let changes: Vec<Change> = (1..=nodes)
+        .map(|id| (id, "tier", Some("bronze"), Some("gold"), T1 * 1000))
+        .collect();
+    fx.build("accounts", &changes)?;
+    let stats = read_json(&fx.index.join("col_stats.json"))?;
+    let tier = json!([["bronze", nodes], ["gold", nodes]]);
+    assert_eq!(stats["accounts"]["tier"]["category_counts"], tier);
+    let reader = fx.open()?;
+    let accounts = reader.table("accounts").expect("accounts table");
+    for id in 1..=nodes {
+        let row = row_at(&accounts, node(&accounts, &id.to_string())?, T1 - 1)?;
+        assert_eq!(row["tier"], json!("bronze"), "node {id}");
     }
     Ok(())
 }

@@ -27,6 +27,8 @@ pub enum TableHistory {
 #[serde(deny_unknown_fields)]
 pub struct AuditLogSpec {
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
     pub key: String,
     pub column: String,
     pub old_value: String,

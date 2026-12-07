@@ -32,7 +32,7 @@ ALL_MODES = [
     "versions",
     "event_table_ff",
     "event_table_ff_mutfk",
-    "event_table_sparse_mutfk",
+    "event_table_sparse",
 ]
 
 
@@ -508,7 +508,7 @@ def main() -> None:
     ap.add_argument("--scale", type=int, default=1, help="Dataset scale if generating (1=550K/2M, 10=5.5M/20M)")
     ap.add_argument("--base-state", choices=["latest", "initial"], default="latest")
     ap.add_argument("--force-gen", action="store_true", help="Regenerate dataset even if data-dir exists")
-    ap.add_argument("--modes", default="baseline,event_table_ff,event_table_ff_mutfk,event_table_sparse_mutfk")
+    ap.add_argument("--modes", default="baseline,versions,event_table_ff,event_table_ff_mutfk,event_table_sparse")
     ap.add_argument("--mem-budget-mb", type=int, default=512)
     ap.add_argument("--memory-max", default=None, help="Optional cgroup v2 MemoryMax cap for training (e.g. 2G)")
     ap.add_argument("--cold-sampling", action="store_true", help="Drop index page cache before training")
@@ -564,9 +564,9 @@ def main() -> None:
     }
 
     for mode in modes:
-        if mode == "versions" and args.base_state == "latest":
-            print(f"[skip] versions requires --base-state initial (current: latest)", flush=True)
-            results["modes"][mode] = {"skipped": "versions requires --base-state initial"}
+        if mode == "versions" and args.base_state != "latest":
+            print(f"[skip] versions requires --base-state latest (current: {args.base_state})", flush=True)
+            results["modes"][mode] = {"skipped": "versions requires --base-state latest"}
             continue
 
         mode_dir = args.work_dir / mode

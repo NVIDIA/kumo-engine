@@ -13,9 +13,9 @@ import pyarrow.parquet as pq
 import pytest
 
 UNKNOWN_TABLE = "the index has no node table with this name"
-NEW_ROW = "new rows (P6) are planned for Stage 3"
+NEW_ROW = "a key with no base row: versions only change existing rows"
 OLD_VALUE_MISMATCH = "an old_value differs from the value before the change"
-SNAPSHOT_SPEC = "snapshot input is not built yet: the snapshot form is pending with the customer"
+SNAPSHOT_SPEC = "a snapshot history: build_versions reads only audit logs"
 ROLES = {"key": "row_key", "column": "field", "old_value": "before", "new_value": "after", "changed_at": "at"}
 
 USER_IDS = [1, 2, 3, 4]
@@ -210,36 +210,41 @@ def test_default_latest_forward_filled_end_to_end_pit_and_cleanup(dataset, tmp_p
             assert state == _expected_state(uid, tau)
 
 
-def test_initial_base_state_parity_with_versions_oracle(dataset, tmp_path):
-    cfg = _graph_config(dataset["users_init"], dataset["orders"], data_version="v1")
-    ev_idx, ver_idx = tmp_path / "ev_init", tmp_path / "ver_init"
+def test_latest_and_initial_base_state_parity_with_versions_oracle(dataset, tmp_path):
+    cfg_latest = _graph_config(dataset["users_latest"], dataset["orders"], data_version="v1")
+    cfg_init = _graph_config(dataset["users_init"], dataset["orders"], data_version="v1")
+    ev_latest, ev_init, ver_idx = tmp_path / "ev_latest", tmp_path / "ev_init", tmp_path / "ver_latest"
 
-    diskgraph.ingest_with_history(cfg, dataset["history"], str(ev_idx), mode="event_table", base_state="initial")
-    diskgraph.ingest_with_history(cfg, dataset["history"], str(ver_idx), mode="versions")
+    diskgraph.ingest_with_history(cfg_latest, dataset["history"], str(ev_latest), mode="event_table")
+    diskgraph.ingest_with_history(cfg_init, dataset["history"], str(ev_init), mode="event_table", base_state="initial")
+    diskgraph.ingest_with_history(cfg_latest, dataset["history"], str(ver_idx), mode="versions")
 
-    ev_eng, ver_eng = diskgraph.SamplerEngine(str(ev_idx)), diskgraph.SamplerEngine(str(ver_idx))
-    ev_plan = _pit_plan(_find_rel(ev_eng, "orders", "users"), _find_rel(ev_eng, "users", "users__events"))
+    ver_eng = diskgraph.SamplerEngine(str(ver_idx))
     ver_plan = _pit_plan(_find_rel(ver_eng, "orders", "users"))
-    ev_orders = ev_eng.lookup_node_ids("orders", pa.array(ORDER_IDS, pa.int64()))
     ver_orders = ver_eng.lookup_node_ids("orders", pa.array(ORDER_IDS, pa.int64()))
 
-    for tau in [500, 1_000, 1_500, 2_000, 5_000]:
-        for idx, uid in enumerate(USER_IDS):
-            ef = _sample_feats(ev_eng, {"orders": [ev_orders[idx]]}, ev_plan, {"orders": [tau]})
-            vf = _sample_feats(ver_eng, {"orders": [ver_orders[idx]]}, ver_plan, {"orders": [tau]})
-            ev_state = (
-                ef["users"]["id"][0].as_py(),
-                ef["users"]["country"][0].as_py(),
-                ef["users__events"]["status"][0].as_py(),
-                ef["users__events"]["score"][0].as_py(),
-            )
-            ver_state = (
-                vf["users"]["id"][0].as_py(),
-                vf["users"]["country"][0].as_py(),
-                vf["users"]["status"][0].as_py(),
-                vf["users"]["score"][0].as_py(),
-            )
-            assert ev_state == ver_state == _expected_state(uid, tau)
+    for ev_dir in (ev_latest, ev_init):
+        ev_eng = diskgraph.SamplerEngine(str(ev_dir))
+        ev_plan = _pit_plan(_find_rel(ev_eng, "orders", "users"), _find_rel(ev_eng, "users", "users__events"))
+        ev_orders = ev_eng.lookup_node_ids("orders", pa.array(ORDER_IDS, pa.int64()))
+
+        for tau in [500, 1_000, 1_500, 2_000, 5_000]:
+            for idx, uid in enumerate(USER_IDS):
+                ef = _sample_feats(ev_eng, {"orders": [ev_orders[idx]]}, ev_plan, {"orders": [tau]})
+                vf = _sample_feats(ver_eng, {"orders": [ver_orders[idx]]}, ver_plan, {"orders": [tau]})
+                ev_state = (
+                    ef["users"]["id"][0].as_py(),
+                    ef["users"]["country"][0].as_py(),
+                    ef["users__events"]["status"][0].as_py(),
+                    ef["users__events"]["score"][0].as_py(),
+                )
+                ver_state = (
+                    vf["users"]["id"][0].as_py(),
+                    vf["users"]["country"][0].as_py(),
+                    vf["users"]["status"][0].as_py(),
+                    vf["users"]["score"][0].as_py(),
+                )
+                assert ev_state == ver_state == _expected_state(uid, tau)
 
 
 def test_sparse_layout_fanout4_trajectory(dataset, tmp_path):
@@ -411,12 +416,24 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         assert reason in _refusal(err)[0]
         assert not out_p.exists()
 
-    # Invalid mode / layout / base_state raise DiskgraphConfigError.
+    # Invalid mode / layout / base_state / mutable-FK combinations raise DiskgraphConfigError.
     with pytest.raises(diskgraph.DiskgraphConfigError, match="Unknown history mode"):
         diskgraph.ingest_with_history(cfg, dataset["history"], str(tmp_path / "bad_m"), mode="bogus")
-    with pytest.raises(diskgraph.DiskgraphConfigError, match="base_state='initial'"):
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="base_state='latest'"):
         diskgraph.ingest_with_history(
-            cfg, dataset["history"], str(tmp_path / "bad_ver_bs"), mode="versions", base_state="latest"
+            cfg, dataset["history"], str(tmp_path / "bad_ver_bs"), mode="versions", base_state="initial"
+        )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="allow_mutable_fkeys"):
+        diskgraph.ingest_with_history(
+            cfg, dataset["history"], str(tmp_path / "bad_ver_fk"), mode="versions", allow_mutable_fkeys=True
+        )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="forward_filled"):
+        diskgraph.materialize_event_tables(
+            cfg, dataset["history"], str(tmp_path / "bad_sp_fk"), layout="sparse", allow_mutable_fkeys=True
+        )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="forward_filled"):
+        diskgraph.ingest_with_history(
+            cfg, dataset["history"], str(tmp_path / "bad_sp_fk_ing"), mode="event_table", layout="sparse", allow_mutable_fkeys=True
         )
     with pytest.raises(diskgraph.DiskgraphConfigError, match="unknown event table layout"):
         diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_l"), layout="bogus")

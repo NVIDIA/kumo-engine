@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,21 +11,19 @@ use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 
-use super::audit::AuditTable;
+use super::audit::{cell_text, read_log, AuditTable};
 use super::spec::{AuditLogSpec, HistorySpec, TableHistory};
-use super::{reasons, RefusalSample, TableCounts, VersionsReport, VersionsStatus};
+use super::{reasons, sample, RefusalSample, TableCounts, VersionsReport};
 use crate::errors::VersionsGateError;
 use crate::graph_config::{read_persisted_config, GraphConfig, IngestedType, TableSpec};
 use crate::index_metadata::{read_index_metadata, INDEX_METADATA_FILENAME};
-use crate::stats::IngestReport;
+use crate::stats::{IngestReport, IngestStats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
-    pub table: String,
     pub node_id: u64,
     pub shard: usize,
     pub local: u64,
-    pub column: String,
     pub column_index: usize,
     pub tick: i64,
     pub raw_changed_at: i128,
@@ -37,7 +35,7 @@ pub struct CellChange {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedHistory {
     pub report: VersionsReport,
-    pub changes: Vec<CellChange>,
+    pub changes: BTreeMap<String, Vec<CellChange>>,
 }
 
 pub(super) type Refusal = (&'static str, String);
@@ -49,11 +47,8 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     );
     let config = read_persisted_config(index_dir)?;
     let metadata: DatasetMetadata = serde_json::from_str(&read_index_metadata(index_dir)?)?;
-    ensure!(
-        metadata.timestamp_unit.is_index_clock(),
-        "{:?} is not an index clock",
-        metadata.timestamp_unit
-    );
+    let clock = metadata.timestamp_unit;
+    ensure!(clock.is_index_clock(), "{clock:?} is not an index clock");
     let build_id = metadata
         .index_build_id
         .clone()
@@ -66,54 +61,70 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     let mut report = VersionsReport::new(build_id);
     let mut audits = Vec::new();
     for (name, history) in &spec.tables {
-        match check_table(name, history, &config, &ingest) {
+        match check_table(name, history, &config, &ingest.stats) {
             Ok(audit) => audits.push((name, audit)),
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    let mut changes = Vec::new();
-    if !audits.is_empty() {
-        let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
-        let index = GraphIndexReader::open_subset_without_versions(
-            &index_dir.join(INDEX_METADATA_FILENAME),
-            index_dir,
-            &names,
-        )?;
-        for (name, (table, pk_idx, audit)) in audits {
-            let reader = match stored_table(&index, name, table) {
-                Ok(reader) => reader,
-                Err((reason, detail)) => {
-                    report.refuse(reason, table_sample(name, detail));
-                    continue;
-                }
-            };
-            let start = changes.len();
-            AuditTable::new(name, table, pk_idx, &reader, &config, &metadata)?.gate(
-                audit,
-                &mut report,
-                &mut changes,
-            )?;
-            let nodes: HashSet<u64> = changes[start..].iter().map(|c| c.node_id).collect();
-            let counts = TableCounts {
-                changes: (changes.len() - start) as u64,
-                nodes: nodes.len() as u64,
-            };
-            report.tables.insert(name.clone(), counts);
+    let mut changes = BTreeMap::new();
+    let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
+    let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
+    let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
+    let mut targets = Vec::new();
+    for (name, (table, pk_idx, audit)) in audits {
+        match stored_table(&index, name, table) {
+            Ok(reader) => targets.push((name, table, pk_idx, audit, reader)),
+            Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    if report.status == VersionsStatus::Refused {
-        return Err(VersionsGateError(report).into());
+    let mut logs: Vec<(&AuditLogSpec, Vec<usize>)> = Vec::new();
+    for (i, &(_, _, _, audit, _)) in targets.iter().enumerate() {
+        let shared = logs.iter_mut().find(|(log, _)| *log == audit);
+        match shared.filter(|_| audit.table.is_some()) {
+            Some((_, members)) => members.push(i),
+            None => logs.push((audit, vec![i])),
+        }
     }
-    changes.sort_unstable_by(|a, b| {
-        (&a.table, a.node_id, a.tick, a.raw_changed_at, a.row_order).cmp(&(
-            &b.table,
-            b.node_id,
-            b.tick,
-            b.raw_changed_at,
-            b.row_order,
-        ))
-    });
+    for (audit, members) in logs {
+        let tables = || {
+            let table = |&i: &usize| {
+                let (_, table, pk_idx, _, reader) = &targets[i];
+                AuditTable::new(table, *pk_idx, reader, &config, &metadata)
+            };
+            members.iter().map(table).collect::<Result<Vec<_>>>()
+        };
+        let mut cells = vec![Vec::new(); members.len()];
+        read_log(audit, tables, &mut cells, &mut report)?;
+        for (&i, mut cells) in members.iter().zip(cells) {
+            let (name, table, pk_idx, _, reader) = &targets[i];
+            cells.sort_unstable_by_key(|c| (c.node_id, c.tick, c.raw_changed_at, c.row_order));
+            refuse_duplicate_cells(table, *pk_idx, reader, &cells, &mut report)?;
+            let nodes = cells.chunk_by(|a, b| a.node_id == b.node_id).count();
+            let counts = TableCounts {
+                changes: cells.len() as u64,
+                nodes: nodes as u64,
+            };
+            report.tables.insert(name.to_string(), counts);
+            changes.insert(name.to_string(), cells);
+        }
+    }
+    ensure!(report.refusals.is_empty(), VersionsGateError(report));
     Ok(GatedHistory { report, changes })
+}
+
+pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
+    ensure!(
+        spec.audit_log.is_none(),
+        "unified top-level audit_log is currently supported only in event_table mode"
+    );
+    let mut report = VersionsReport::new(String::new());
+    for (name, history) in &spec.tables {
+        if let Err((reason, detail)) = check_config(name, history, config) {
+            report.refuse(reason, table_sample(name, detail));
+        }
+    }
+    ensure!(report.refusals.is_empty(), VersionsGateError(report));
+    Ok(())
 }
 
 pub(super) fn check_config<'a>(
@@ -125,10 +136,8 @@ pub(super) fn check_config<'a>(
         return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
     };
     let Some(table) = config.tables.iter().find(|table| table.name == name) else {
-        return Err((
-            reasons::UNKNOWN_TABLE,
-            format!("the config has no table {name}"),
-        ));
+        let detail = format!("the config has no table {name}");
+        return Err((reasons::UNKNOWN_TABLE, detail));
     };
     if table.edge_table.is_some() {
         return Err((reasons::EDGE_TABLE, format!("{name} is an edge table")));
@@ -139,11 +148,9 @@ pub(super) fn check_config<'a>(
         .and_then(|pk| table.columns.iter().position(|c| &c.name == pk))
         .ok_or_else(|| (reasons::NO_PK_MAP, format!("{name} has no primary key")))?;
     let pk = &table.columns[pk_idx];
-    if matches!(
-        pk.ingested_dtype,
-        IngestedType::Float32 | IngestedType::Float64
-    ) {
-        let detail = format!("primary key {} is {:?}", pk.name, pk.ingested_dtype);
+    let dtype = &pk.ingested_dtype;
+    if matches!(dtype, IngestedType::Float32 | IngestedType::Float64) {
+        let detail = format!("primary key {} is {dtype:?}", pk.name);
         return Err((reasons::FLOAT_PK, detail));
     }
     Ok((table, pk_idx, audit))
@@ -153,16 +160,12 @@ fn check_table<'a>(
     name: &str,
     history: &'a TableHistory,
     config: &'a GraphConfig,
-    ingest: &IngestReport,
+    stats: &IngestStats,
 ) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
     let checked = check_config(name, history, config)?;
-    let stats = &ingest.stats;
-    if let Some(rows) = stats
-        .oversized_rows_counts
-        .get(name)
-        .filter(|&&rows| rows > 0)
-    {
-        let detail = format!("ingest_stats.json counts {rows} oversized rows");
+    let oversized = stats.oversized_rows_counts.get(name).copied().unwrap_or(0);
+    if oversized > 0 {
+        let detail = format!("ingest_stats.json counts {oversized} oversized rows");
         return Err((reasons::OVERSIZED_ROWS, detail));
     }
     let duplicates: u64 = stats
@@ -184,31 +187,56 @@ fn stored_table(
     table: &TableSpec,
 ) -> std::result::Result<Arc<TableReader>, Refusal> {
     let Some(reader) = index.table(name) else {
-        return Err((
-            reasons::UNKNOWN_TABLE,
-            format!("the index has no node table {name}"),
-        ));
+        let detail = format!("the index has no node table {name}");
+        return Err((reasons::UNKNOWN_TABLE, detail));
     };
     if reader.pk_map().is_none() {
         return Err((reasons::NO_PK_MAP, format!("{name} has no primary-key map")));
     }
     let stored: Vec<&str> = reader
         .node_data_decoder()
-        .map(|decoder| {
-            decoder
-                .context()
-                .columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .flat_map(|decoder| &decoder.context().columns)
+        .map(|c| c.name.as_str())
+        .collect();
     let configured: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
     if stored != configured {
         let detail = format!("stored {stored:?}, config {configured:?}");
         return Err((reasons::COLUMN_MISMATCH, detail));
     }
     Ok(reader)
+}
+
+fn refuse_duplicate_cells(
+    table: &TableSpec,
+    pk_idx: usize,
+    reader: &TableReader,
+    cells: &[CellChange],
+    report: &mut VersionsReport,
+) -> Result<()> {
+    let same_time = |a: &CellChange, b: &CellChange| {
+        (a.node_id, a.raw_changed_at) == (b.node_id, b.raw_changed_at)
+    };
+    for run in cells.chunk_by(same_time) {
+        for (i, cell) in run.iter().enumerate() {
+            if run[..i].iter().any(|c| c.column_index == cell.column_index) {
+                let key = stored_key(reader, pk_idx, cell.node_id)?;
+                let detail = "another change of this cell has the same changed_at".into();
+                let refusal = sample(table, cell, key, detail);
+                report.refuse(reasons::DUPLICATE_CELL_TIME, refusal);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stored_key(reader: &TableReader, pk_idx: usize, node_id: u64) -> Result<Option<String>> {
+    let decoder = reader.node_data_decoder();
+    let decoder = decoder.ok_or_else(|| anyhow!("node {node_id} has no row decoder"))?;
+    let row = reader.edges_for_node(node_id)?.node_data()?;
+    let row = row.ok_or_else(|| anyhow!("node {node_id} stores no row"))?;
+    let batch = decoder.decode_batch_to_arrow(&[row], &[pk_idx])?;
+    Ok(cell_text(batch.column(0), 0))
 }
 
 pub(super) fn table_sample(table: &str, detail: String) -> RefusalSample {
