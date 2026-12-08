@@ -205,7 +205,9 @@ def test_remote_training_batches_match_local_and_evaluation_stays_local(
         try:
             assert not isinstance(local, RemoteDataLoader)
             assert local.num_workers == module.num_workers
-            assert cast(DiskgraphTaskBatchIterable, local.dataset).sampling_backend is None
+            assert (
+                cast(DiskgraphTaskBatchIterable, local.dataset).sampling_backend is None
+            )
             assert isinstance(next(iter(local)), HeteroData)
         finally:
             module.shutdown_dataloader_workers()
