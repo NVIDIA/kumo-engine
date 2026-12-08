@@ -1115,7 +1115,9 @@ class AutoTrainer:
                 continue
             name = os.path.basename(os.path.normpath(run_dir))
             try:
-                df = pd.read_csv(osp.join(run_dir, "val_result.csv"))
+                with filesystem.open_file(osp.join(run_dir, "val_result.csv"),
+                                          "rt") as file:
+                    df = pd.read_csv(file)
 
                 result = df[self.val_tune_metric].values[0]
                 if pd.isna(result):
