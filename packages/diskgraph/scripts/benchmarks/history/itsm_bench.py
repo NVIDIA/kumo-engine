@@ -179,7 +179,11 @@ def _worker_build(args: argparse.Namespace) -> None:
         diskgraph.ingest(cfg_json, str(idx_dir))
     elif args.mode == "versions":
         hist_json = (data_dir / "history_per_table_non_fk.json").read_text(encoding="utf-8")
-        res = json.loads(diskgraph.ingest_with_history(cfg_json, hist_json, str(idx_dir), mode="versions"))
+        res = json.loads(
+            diskgraph.ingest_with_history(
+                cfg_json, hist_json, str(idx_dir), mode="versions", mem_budget_mb=args.mem_budget_mb
+            )
+        )
         audited_tables = len(res.get("versions", {}).get("tables", {}))
     elif args.mode == "versions_mutfk":
         uni = json.loads((data_dir / "history_unified_full.json").read_text(encoding="utf-8"))["audit_log"]
@@ -204,7 +208,12 @@ def _worker_build(args: argparse.Namespace) -> None:
         hist_json = json.dumps({"tables": {t: per_tbl_spec for t in aud_tables}})
         res = json.loads(
             diskgraph.ingest_with_history(
-                cfg_json, hist_json, str(idx_dir), mode="versions", allow_mutable_fkeys=True
+                cfg_json,
+                hist_json,
+                str(idx_dir),
+                mode="versions",
+                mem_budget_mb=args.mem_budget_mb,
+                allow_mutable_fkeys=True,
             )
         )
         audited_tables = len(res.get("versions", {}).get("tables", {}))

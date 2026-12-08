@@ -62,6 +62,23 @@ pub struct GatedHistory {
 
 pub(super) type Refusal = (&'static str, String);
 
+pub(super) struct PreparedTarget {
+    pub name: String,
+    pub table_idx: usize,
+    pub pk_idx: usize,
+    pub audit: AuditLogSpec,
+    pub reader: Arc<TableReader>,
+}
+
+pub(super) struct PreparedGate {
+    pub config: GraphConfig,
+    pub metadata: DatasetMetadata,
+    pub index: GraphIndexReader,
+    pub report: VersionsReport,
+    pub targets: Vec<PreparedTarget>,
+    pub logs: Vec<Vec<usize>>,
+}
+
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
     read_and_gate_with_options(index_dir, spec, &VersionsOptions::default())
 }
@@ -71,14 +88,62 @@ pub fn read_and_gate_with_options(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<GatedHistory> {
-    read_and_gate_internal(index_dir, spec, options).map(|(history, _, _)| history)
+    let PreparedGate {
+        config,
+        metadata,
+        index: _index,
+        mut report,
+        targets,
+        logs,
+    } = prepare_gate(index_dir, spec, options)?;
+    let mut gated = BTreeMap::new();
+    let allow_mutable_fkeys = options.allow_mutable_fkeys;
+    for members in logs {
+        let audit = &targets[members[0]].audit;
+        let tables = || {
+            let table = |&i: &usize| {
+                let target = &targets[i];
+                let table = &config.tables[target.table_idx];
+                AuditTable::new(
+                    table,
+                    target.pk_idx,
+                    &target.reader,
+                    &config,
+                    &metadata,
+                    allow_mutable_fkeys,
+                )
+            };
+            members.iter().map(table).collect::<Result<Vec<_>>>()
+        };
+        let mut logged = vec![GatedTable::default(); members.len()];
+        read_log(audit, tables, &mut logged, &mut report)?;
+        for (&i, mut table) in members.iter().zip(logged) {
+            let target = &targets[i];
+            let spec = &config.tables[target.table_idx];
+            let cells = &mut table.changes;
+            cells.par_sort_unstable_by_key(|c| (c.node_id, c.raw_changed_at, c.row_order));
+            refuse_duplicate_cells(spec, target.pk_idx, &target.reader, cells, &mut report)?;
+            let nodes = cells.chunk_by(|a, b| a.node_id == b.node_id).count();
+            let counts = TableCounts {
+                changes: cells.len() as u64,
+                nodes: nodes as u64,
+            };
+            report.tables.insert(target.name.clone(), counts);
+            gated.insert(target.name.clone(), table);
+        }
+    }
+    ensure!(report.refusals.is_empty(), VersionsGateError(report));
+    Ok(GatedHistory {
+        report,
+        tables: gated,
+    })
 }
 
-pub(super) fn read_and_gate_internal(
+pub(super) fn prepare_gate(
     index_dir: &Path,
     spec: &HistorySpec,
     options: &VersionsOptions,
-) -> Result<(GatedHistory, GraphConfig, GraphIndexReader)> {
+) -> Result<PreparedGate> {
     ensure!(
         spec.audit_log.is_none(),
         "unified top-level audit_log is currently supported only in event_table mode"
@@ -97,18 +162,24 @@ pub(super) fn read_and_gate_internal(
         .with_context(|| format!("parse {}", stats_path.display()))?;
 
     let mut report = VersionsReport::new(build_id);
-    let mut audits = Vec::new();
+    let mut audits: Vec<(&String, usize, usize, &AuditLogSpec)> = Vec::new();
     for (name, history) in &spec.tables {
         match check_table(name, history, &config, &ingest.stats) {
-            Ok(audit) => audits.push((name, audit)),
+            Ok((table, pk_idx, audit)) => {
+                let table_idx = config
+                    .tables
+                    .iter()
+                    .position(|t| std::ptr::eq(t, table))
+                    .expect("checked table is in config.tables");
+                audits.push((name, table_idx, pk_idx, audit));
+            }
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    let mut gated = BTreeMap::new();
-    let mut names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
+    let mut names: HashSet<String> = audits.iter().map(|(name, _, _, _)| (*name).clone()).collect();
     if options.allow_mutable_fkeys {
-        for (_, (table, _, _)) in &audits {
-            for fk in &table.fkeys {
+        for &(_, table_idx, _, _) in &audits {
+            for fk in &config.tables[table_idx].fkeys {
                 names.insert(fk.dst_table.clone());
             }
         }
@@ -116,61 +187,36 @@ pub(super) fn read_and_gate_internal(
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
     let mut targets = Vec::new();
-    for (name, (table, pk_idx, audit)) in audits {
-        match stored_table(&index, name, table) {
-            Ok(reader) => targets.push((name, table, pk_idx, audit, reader)),
+    for (name, table_idx, pk_idx, audit) in audits {
+        match stored_table(&index, name, &config.tables[table_idx]) {
+            Ok(reader) => targets.push(PreparedTarget {
+                name: name.clone(),
+                table_idx,
+                pk_idx,
+                audit: audit.clone(),
+                reader,
+            }),
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    let mut logs: Vec<(&AuditLogSpec, Vec<usize>)> = Vec::new();
-    for (i, &(_, _, _, audit, _)) in targets.iter().enumerate() {
-        let shared = logs.iter_mut().find(|(log, _)| *log == audit);
-        match shared.filter(|_| audit.table.is_some()) {
-            Some((_, members)) => members.push(i),
-            None => logs.push((audit, vec![i])),
+    let mut logs: Vec<Vec<usize>> = Vec::new();
+    for (i, target) in targets.iter().enumerate() {
+        let shared = logs
+            .iter_mut()
+            .find(|members| targets[members[0]].audit == target.audit);
+        match shared.filter(|_| target.audit.table.is_some()) {
+            Some(members) => members.push(i),
+            None => logs.push(vec![i]),
         }
     }
-    let allow_mutable_fkeys = options.allow_mutable_fkeys;
-    for (audit, members) in logs {
-        let tables = || {
-            let table = |&i: &usize| {
-                let (_, table, pk_idx, _, reader) = &targets[i];
-                AuditTable::new(
-                    table,
-                    *pk_idx,
-                    reader,
-                    &config,
-                    &metadata,
-                    allow_mutable_fkeys,
-                )
-            };
-            members.iter().map(table).collect::<Result<Vec<_>>>()
-        };
-        let mut logged = vec![GatedTable::default(); members.len()];
-        read_log(audit, tables, &mut logged, &mut report)?;
-        for (&i, mut table) in members.iter().zip(logged) {
-            let (name, spec, pk_idx, _, reader) = &targets[i];
-            let cells = &mut table.changes;
-            cells.par_sort_unstable_by_key(|c| (c.node_id, c.raw_changed_at, c.row_order));
-            refuse_duplicate_cells(spec, *pk_idx, reader, cells, &mut report)?;
-            let nodes = cells.chunk_by(|a, b| a.node_id == b.node_id).count();
-            let counts = TableCounts {
-                changes: cells.len() as u64,
-                nodes: nodes as u64,
-            };
-            report.tables.insert(name.to_string(), counts);
-            gated.insert(name.to_string(), table);
-        }
-    }
-    ensure!(report.refusals.is_empty(), VersionsGateError(report));
-    Ok((
-        GatedHistory {
-            report,
-            tables: gated,
-        },
+    Ok(PreparedGate {
         config,
+        metadata,
         index,
-    ))
+        report,
+        targets,
+        logs,
+    })
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
@@ -276,7 +322,7 @@ fn stored_table(
     Ok(reader)
 }
 
-fn refuse_duplicate_cells(
+pub(super) fn refuse_duplicate_cells(
     table: &TableSpec,
     pk_idx: usize,
     reader: &TableReader,

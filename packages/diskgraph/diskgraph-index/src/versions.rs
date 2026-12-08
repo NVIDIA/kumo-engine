@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tempfile::TempDir;
 
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
@@ -164,34 +165,125 @@ pub fn write_versions(
     )
 }
 
-pub fn write_versions_with_staging<F>(
+pub fn create_versions_staging_dir(index_dir: &Path) -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(".versions-new-")
+        .tempdir_in(index_dir)?)
+}
+
+pub struct ShardVersionsWriter {
+    dir: PathBuf,
+    shard: usize,
+    nodes: u64,
+    bits: Vec<u8>,
+    offsets: BufWriter<File>,
+    entries: BufWriter<File>,
+    offset: u64,
+    next_local: u64,
+    versioned_nodes: u64,
+    versions: u64,
+}
+
+impl ShardVersionsWriter {
+    pub fn create(
+        staging_dir: &Path,
+        table_name: &str,
+        shard: usize,
+        nodes: u64,
+    ) -> Result<Self> {
+        let dir = shard_dir(staging_dir, table_name, shard);
+        fs::create_dir_all(&dir)?;
+        let bits = vec![0u8; usize::try_from(bitmap_len(nodes))?];
+        let mut offsets = BufWriter::new(File::create(dir.join(OFFSETS_FILENAME))?);
+        let entries = BufWriter::new(File::create(dir.join(ENTRIES_FILENAME))?);
+        offsets.write_all(&0u64.to_le_bytes())?;
+        Ok(Self {
+            dir,
+            shard,
+            nodes,
+            bits,
+            offsets,
+            entries,
+            offset: 0,
+            next_local: 0,
+            versioned_nodes: 0,
+            versions: 0,
+        })
+    }
+
+    pub fn push_batch(&mut self, batch: &EntryBatch) -> Result<()> {
+        for &(local, end) in &batch.entries {
+            ensure!(
+                local >= self.next_local && local < self.nodes,
+                "shard {} local id {local} needs an ascending id below {} nodes",
+                self.shard,
+                self.nodes
+            );
+            self.bits[(local / 8) as usize] |= 1 << (local % 8);
+            self.offsets
+                .write_all(&(self.offset + end as u64).to_le_bytes())?;
+            self.next_local = local + 1;
+        }
+        self.entries.write_all(&batch.bytes)?;
+        self.offset += batch.bytes.len() as u64;
+        self.versioned_nodes += batch.entries.len() as u64;
+        self.versions += batch.versions;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<ShardVersionsMeta> {
+        self.offsets.flush()?;
+        self.entries.flush()?;
+        drop(self.offsets);
+        drop(self.entries);
+        fs::write(self.dir.join(HAS_VERSIONS_FILENAME), &self.bits)?;
+        sync_shard_files(
+            &self.dir,
+            &[OFFSETS_FILENAME, ENTRIES_FILENAME, HAS_VERSIONS_FILENAME],
+        )?;
+        Ok(ShardVersionsMeta {
+            shard: self.shard,
+            nodes: self.nodes,
+            versioned_nodes: self.versioned_nodes,
+            versions: self.versions,
+        })
+    }
+}
+
+pub fn write_single_shard(
+    staging_dir: &Path,
+    table_name: &str,
+    shard: &ShardVersionsInput,
+) -> Result<ShardVersionsMeta> {
+    let mut writer = ShardVersionsWriter::create(staging_dir, table_name, shard.shard, shard.nodes)?;
+    for batch in &shard.batches {
+        writer
+            .push_batch(batch)
+            .with_context(|| format!("table {table_name}"))?;
+    }
+    writer.finish()
+}
+
+pub fn publish_staged_versions(
     index_dir: &Path,
+    staging: TempDir,
     base_index_build_id: &str,
     timestamp_unit: TimeUnit,
     history_spec: serde_json::Value,
-    tables: &BTreeMap<String, TableVersionsInput>,
+    table_metas: BTreeMap<String, TableVersionsMeta>,
     vocab: &[u8],
-    stage_extra: F,
-) -> Result<VersionsManifest>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
-    let mut table_metas = BTreeMap::new();
-    for (name, table) in tables {
-        let mut shards: Vec<ShardVersionsMeta> = Vec::new();
-        for shard in &table.shards {
+) -> Result<VersionsManifest> {
+    for (name, table) in &table_metas {
+        for (i, meta) in table.shards.iter().enumerate() {
             ensure!(
-                shards.iter().all(|meta| meta.shard != shard.shard),
+                table.shards[..i].iter().all(|prev| prev.shard != meta.shard),
                 "table {name} lists shard {} twice",
-                shard.shard
+                meta.shard
             );
-            shards.push(shard_meta(shard).with_context(|| format!("table {name}"))?);
         }
-        let table_meta = TableVersionsMeta {
-            changed_columns: table.changed_columns.clone(),
-            shards,
-        };
-        table_metas.insert(name.clone(), table_meta);
+        if !table.shards.is_empty() {
+            sync_directory(&staging.path().join(name.to_lowercase()))?;
+        }
     }
     let manifest = VersionsManifest {
         format_version: VERSIONS_FORMAT_VERSION,
@@ -201,33 +293,9 @@ where
         tables: table_metas,
     };
 
-    let staging = tempfile::Builder::new()
-        .prefix(".versions-new-")
-        .tempdir_in(index_dir)?;
-    let mut jobs: Vec<(&str, &ShardVersionsInput)> = Vec::new();
-    for (name, table) in tables {
-        if !table.shards.is_empty() {
-            fs::create_dir_all(staging.path().join(name.to_lowercase()))?;
-        }
-        for shard in &table.shards {
-            jobs.push((name.as_str(), shard));
-        }
-    }
-    jobs.par_iter().try_for_each(|&(name, shard)| -> Result<()> {
-        let dir = shard_dir(staging.path(), name, shard.shard);
-        write_shard(&dir, shard)?;
-        sync_shard_files(&dir, &[OFFSETS_FILENAME, ENTRIES_FILENAME, HAS_VERSIONS_FILENAME])?;
-        Ok(())
-    })?;
-    for (name, table) in tables {
-        if !table.shards.is_empty() {
-            sync_directory(&staging.path().join(name.to_lowercase()))?;
-        }
-    }
     let vocab_path = staging.path().join(VOCAB_FILENAME);
     fs::write(&vocab_path, vocab)?;
     sync_file_len(&vocab_path)?;
-    stage_extra(staging.path())?;
     let manifest_path = staging.path().join(VERSIONS_MANIFEST_FILENAME);
     fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     sync_file_len(&manifest_path)?;
@@ -257,6 +325,75 @@ where
     let _ = staging.keep();
     sync_directory(index_dir)?;
     Ok(manifest)
+}
+
+pub fn write_versions_with_staging<F>(
+    index_dir: &Path,
+    base_index_build_id: &str,
+    timestamp_unit: TimeUnit,
+    history_spec: serde_json::Value,
+    tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
+    stage_extra: F,
+) -> Result<VersionsManifest>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    for (name, table) in tables {
+        for (i, shard) in table.shards.iter().enumerate() {
+            ensure!(
+                table.shards[..i].iter().all(|prev| prev.shard != shard.shard),
+                "table {name} lists shard {} twice",
+                shard.shard
+            );
+            shard_meta(shard).with_context(|| format!("table {name}"))?;
+        }
+    }
+
+    let staging = create_versions_staging_dir(index_dir)?;
+    let mut jobs: Vec<(&str, &ShardVersionsInput)> = Vec::new();
+    for (name, table) in tables {
+        if !table.shards.is_empty() {
+            fs::create_dir_all(staging.path().join(name.to_lowercase()))?;
+        }
+        for shard in &table.shards {
+            jobs.push((name.as_str(), shard));
+        }
+    }
+    let metas: Vec<(&str, ShardVersionsMeta)> = jobs
+        .par_iter()
+        .map(|&(name, shard)| Ok((name, write_single_shard(staging.path(), name, shard)?)))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut table_metas: BTreeMap<String, TableVersionsMeta> = tables
+        .iter()
+        .map(|(name, table)| {
+            (
+                name.clone(),
+                TableVersionsMeta {
+                    changed_columns: table.changed_columns.clone(),
+                    shards: Vec::with_capacity(table.shards.len()),
+                },
+            )
+        })
+        .collect();
+    for (name, meta) in metas {
+        table_metas
+            .get_mut(name)
+            .expect("table exists")
+            .shards
+            .push(meta);
+    }
+    stage_extra(staging.path())?;
+    publish_staged_versions(
+        index_dir,
+        staging,
+        base_index_build_id,
+        timestamp_unit,
+        history_spec,
+        table_metas,
+        vocab,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -294,27 +431,6 @@ fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
         versioned_nodes,
         versions,
     })
-}
-
-fn write_shard(dir: &Path, shard: &ShardVersionsInput) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut bits = vec![0u8; usize::try_from(bitmap_len(shard.nodes))?];
-    let mut offsets = BufWriter::new(File::create(dir.join(OFFSETS_FILENAME))?);
-    let mut entries = BufWriter::new(File::create(dir.join(ENTRIES_FILENAME))?);
-    let mut start = 0u64;
-    offsets.write_all(&start.to_le_bytes())?;
-    for batch in &shard.batches {
-        for &(local, end) in &batch.entries {
-            bits[(local / 8) as usize] |= 1 << (local % 8);
-            offsets.write_all(&(start + end as u64).to_le_bytes())?;
-        }
-        entries.write_all(&batch.bytes)?;
-        start += batch.bytes.len() as u64;
-    }
-    offsets.flush()?;
-    entries.flush()?;
-    fs::write(dir.join(HAS_VERSIONS_FILENAME), bits)?;
-    Ok(())
 }
 
 pub(crate) struct IndexedBlobShard {

@@ -373,6 +373,7 @@ fn bidirectional_multi_hop_coalescing_fallthrough_and_base_immutability() -> Res
         &changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
     assert_eq!(report.status, VersionsStatus::Ok);
@@ -485,6 +486,7 @@ fn forward_only_fk_emits_no_reverse_sidecar() -> Result<()> {
         &changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
     let reader = fx.open()?;
@@ -578,6 +580,7 @@ fn multi_fk_to_same_dst_and_self_referential_fk() -> Result<()> {
         &spec,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
     assert_eq!(report.status, VersionsStatus::Ok);
@@ -696,6 +699,7 @@ fn forward_and_reverse_dest_sort_keys_match_base_csr_and_order_correctly() -> Re
         &changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
 
@@ -779,6 +783,7 @@ fn forward_and_reverse_dest_sort_keys_match_base_csr_and_order_correctly() -> Re
             &bad,
             &VersionsOptions {
                 allow_mutable_fkeys: true,
+                mem_budget_mb: None,
             },
         )
         .err()
@@ -802,6 +807,7 @@ fn orphan_historical_fk_target_maps_to_no_edge() -> Result<()> {
         &changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
 
@@ -874,6 +880,7 @@ fn negative_int64_and_string_primary_keys_resolve_accurately() -> Result<()> {
         &neg_changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
 
@@ -948,6 +955,7 @@ fn negative_int64_and_string_primary_keys_resolve_accurately() -> Result<()> {
         &str_changes,
         &VersionsOptions {
             allow_mutable_fkeys: true,
+            mem_budget_mb: None,
         },
     )?;
 
@@ -983,5 +991,339 @@ fn negative_int64_and_string_primary_keys_resolve_accurately() -> Result<()> {
         reverse_edges_at(&reader_s, srev, &sg_r, gb, 300, None)?,
         Some(vec![(u1, 0)])
     );
+    Ok(())
+}
+
+fn collect_tree_bytes(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut out = BTreeMap::new();
+    fn walk(base: &Path, cur: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) -> Result<()> {
+        for entry in fs::read_dir(cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, out)?;
+            } else {
+                let rel = path.strip_prefix(base)?.to_path_buf();
+                out.insert(rel, fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    if root.exists() {
+        walk(root, root, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn assert_no_temp_entries(index_dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(index_dir)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.starts_with(".versions-") && !name.starts_with(".edge-"),
+            "leftover temp/spill entry in {}: {name}",
+            index_dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn forced_lz4_spill_matches_unspilled_bit_exact_and_rolls_back_on_refusal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let n_groups = 40i64;
+    let n_tickets = 400i64;
+
+    let groups_path = dir.path().join("groups.parquet");
+    write_parquet(
+        &groups_path,
+        vec![
+            ("id", i64s(&(1..=n_groups).map(Some).collect::<Vec<_>>())),
+            (
+                "name",
+                Arc::new(StringArray::from_iter_values(
+                    (1..=n_groups).map(|g| format!("group-{g}")),
+                )),
+            ),
+        ],
+    )?;
+
+    let final_notes: Vec<String> = (1..=n_tickets)
+        .map(|t| format!("final-note-{t:04}-{}", "Z".repeat(480)))
+        .collect();
+    let final_tiers: Vec<String> = (1..=n_tickets)
+        .map(|t| format!("tier-{}", t % 5))
+        .collect();
+    let final_groups: Vec<Option<i64>> = (1..=n_tickets)
+        .map(|t| {
+            if t % 17 == 0 {
+                None
+            } else {
+                Some(((t * 7) % n_groups) + 1)
+            }
+        })
+        .collect();
+
+    let tickets_path = dir.path().join("tickets.parquet");
+    write_parquet(
+        &tickets_path,
+        vec![
+            ("id", i64s(&(1..=n_tickets).map(Some).collect::<Vec<_>>())),
+            ("group_id", i64s(&final_groups)),
+            (
+                "tier",
+                Arc::new(StringArray::from_iter_values(final_tiers.iter().map(String::as_str))),
+            ),
+            (
+                "notes",
+                Arc::new(StringArray::from_iter_values(final_notes.iter().map(String::as_str))),
+            ),
+            ("created_at", ts_secs(&vec![10; n_tickets as usize])),
+        ],
+    )?;
+
+    let config: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "versions_forced_spill",
+        "num_shards": 4,
+        "tables": [
+            {
+                "name": "groups",
+                "primary_key": "id",
+                "columns": [
+                    {"name": "id", "dtype": "int64"},
+                    {"name": "name", "dtype": "string"},
+                ],
+                "source": {"type": "parquet", "paths": [groups_path]},
+            },
+            {
+                "name": "tickets",
+                "primary_key": "id",
+                "create_time": "created_at",
+                "columns": [
+                    {"name": "id", "dtype": "int64"},
+                    {"name": "group_id", "dtype": "int64"},
+                    {"name": "tier", "dtype": "string", "semantic_type": "categorical"},
+                    {"name": "notes", "dtype": "string"},
+                    {"name": "created_at", "dtype": "timestamp"},
+                ],
+                "fkeys": [
+                    {"src_column": "group_id", "dst_table": "groups", "bidirectional": true}
+                ],
+                "source": {"type": "parquet", "paths": [tickets_path]},
+            },
+        ],
+    }))?;
+
+    let index_dir = dir.path().join("index");
+    let ingest_opts = IngestOptions {
+        col_stats: true,
+        ..IngestOptions::default()
+    };
+    ingest_with_stats_from_source(
+        config,
+        None,
+        index_dir.to_str().expect("utf-8 path"),
+        Dest::Local,
+        ingest_opts,
+        None,
+        Some("{}"),
+    )?;
+
+    // Build > 3.5 MiB of audit changes across 4 shards (multiple row groups, mutated FKs,
+    // categorical vocab, and long note payloads) so mem_budget_mb=Some(1) forces multi-bucket spill.
+    let mut keys: Vec<i64> = Vec::new();
+    let mut cols: Vec<String> = Vec::new();
+    let mut olds: Vec<Option<String>> = Vec::new();
+    let mut news: Vec<Option<String>> = Vec::new();
+    let mut times: Vec<i64> = Vec::new();
+
+    for t in 1..=n_tickets {
+        let g0 = Some((t % n_groups) + 1);
+        let g1 = if t % 11 == 0 { None } else { Some(((t * 3) % n_groups) + 1) };
+        let g2 = final_groups[(t - 1) as usize];
+
+        // 2 FK mutations
+        keys.push(t);
+        cols.push("group_id".into());
+        olds.push(g0.map(|v| v.to_string()));
+        news.push(g1.map(|v| v.to_string()));
+        times.push(100_000);
+
+        keys.push(t);
+        cols.push("group_id".into());
+        olds.push(g1.map(|v| v.to_string()));
+        news.push(g2.map(|v| v.to_string()));
+        times.push(200_000);
+
+        // 2 categorical tier mutations
+        keys.push(t);
+        cols.push("tier".into());
+        olds.push(Some(format!("hist-tier-{}", t % 7)));
+        news.push(Some(format!("mid-tier-{}", t % 6)));
+        times.push(100_000);
+
+        keys.push(t);
+        cols.push("tier".into());
+        olds.push(Some(format!("mid-tier-{}", t % 6)));
+        news.push(Some(final_tiers[(t - 1) as usize].clone()));
+        times.push(200_000);
+
+        // 4 large note mutations (~4 KiB per ticket => ~1.6 MiB raw, ~3.5 MiB with old+new)
+        let mut prev = format!("init-note-{t:04}-{}", "A".repeat(480));
+        for step in 1..=4 {
+            let next = if step == 4 {
+                final_notes[(t - 1) as usize].clone()
+            } else {
+                let ch = match step {
+                    1 => "B",
+                    2 => "C",
+                    _ => "D",
+                };
+                format!("step{step}-note-{t:04}-{}", ch.repeat(480))
+            };
+            keys.push(t);
+            cols.push("notes".into());
+            olds.push(Some(prev));
+            news.push(Some(next.clone()));
+            times.push((50 + step * 50) * 1_000);
+            prev = next;
+        }
+    }
+
+    let write_audit = |path: &Path,
+                       keys: &[i64],
+                       cols: &[String],
+                       olds: &[Option<String>],
+                       news: &[Option<String>],
+                       times: &[i64]|
+     -> Result<()> {
+        let mut writer: Option<ArrowWriter<fs::File>> = None;
+        let chunk_size = 512;
+        for start in (0..keys.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(keys.len());
+            let columns: Vec<(&str, ArrayRef, bool)> = vec![
+                ("key", Arc::new(Int64Array::from(keys[start..end].to_vec())), true),
+                (
+                    "column",
+                    Arc::new(StringArray::from_iter_values(cols[start..end].iter().map(String::as_str))),
+                    true,
+                ),
+                (
+                    "old_value",
+                    Arc::new(StringArray::from(
+                        olds[start..end].iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+                    )),
+                    true,
+                ),
+                (
+                    "new_value",
+                    Arc::new(StringArray::from(
+                        news[start..end].iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+                    )),
+                    true,
+                ),
+                (
+                    "changed_at",
+                    Arc::new(TimestampMillisecondArray::from(times[start..end].to_vec())),
+                    true,
+                ),
+            ];
+            let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
+            let w = match writer.as_mut() {
+                Some(w) => w,
+                None => writer.insert(ArrowWriter::try_new(
+                    fs::File::create(path)?,
+                    batch.schema(),
+                    None,
+                )?),
+            };
+            w.write(&batch)?;
+        }
+        if let Some(w) = writer {
+            w.close()?;
+        }
+        Ok(())
+    };
+
+    let audit_path = dir.path().join("audit.parquet");
+    write_audit(&audit_path, &keys, &cols, &olds, &news, &times)?;
+    let spec = HistorySpec::from_json(
+        &json!({ "tables": { "tickets": { "audit_log": audit_log_json(&audit_path) } } }).to_string(),
+    )?;
+
+    // Run 1: Unspilled (default 512 MiB budget).
+    let unspilled_report = build_versions_with_options(
+        &index_dir,
+        &spec,
+        &VersionsOptions {
+            allow_mutable_fkeys: true,
+            mem_budget_mb: None,
+        },
+    )?;
+    assert_eq!(unspilled_report.status, VersionsStatus::Ok);
+    assert_no_temp_entries(&index_dir)?;
+    verify_snapshot_integrity(&index_dir)?;
+    let unspilled_tree = collect_tree_bytes(&index_dir.join("versions"))?;
+    let unspilled_col_stats = fs::read(index_dir.join("col_stats.json"))?;
+    assert!(
+        unspilled_tree
+            .keys()
+            .any(|p| p.starts_with("_edges") && p.ends_with("manifest.json")),
+        "expected versions/_edges/manifest.json"
+    );
+
+    // Run 2: Forced multi-bucket LZ4 spill (1 MiB budget).
+    let spilled_report = build_versions_with_options(
+        &index_dir,
+        &spec,
+        &VersionsOptions {
+            allow_mutable_fkeys: true,
+            mem_budget_mb: Some(1),
+        },
+    )?;
+    assert_eq!(spilled_report, unspilled_report);
+    assert_no_temp_entries(&index_dir)?;
+    verify_snapshot_integrity(&index_dir)?;
+    let spilled_tree = collect_tree_bytes(&index_dir.join("versions"))?;
+    let spilled_col_stats = fs::read(index_dir.join("col_stats.json"))?;
+    assert_eq!(
+        spilled_tree, unspilled_tree,
+        "spilled versions/ and versions/_edges/ must be bit-exact with unspilled build"
+    );
+    assert_eq!(spilled_col_stats, unspilled_col_stats);
+
+    // Run 3: Refusal rollback under forced 1 MiB spill — corrupt final note of last ticket
+    // so Pass 1 spills cleanly and Pass 2 refuses with LAST_VALUE_MISMATCH.
+    let bad_audit_path = dir.path().join("bad_audit.parquet");
+    let mut bad_news = news;
+    let last_idx = bad_news.len() - 1;
+    bad_news[last_idx] = Some(format!("wrong-final-note-{}", "X".repeat(480)));
+    write_audit(&bad_audit_path, &keys, &cols, &olds, &bad_news, &times)?;
+    let bad_spec = HistorySpec::from_json(
+        &json!({ "tables": { "tickets": { "audit_log": audit_log_json(&bad_audit_path) } } })
+            .to_string(),
+    )?;
+
+    let err = build_versions_with_options(
+        &index_dir,
+        &bad_spec,
+        &VersionsOptions {
+            allow_mutable_fkeys: true,
+            mem_budget_mb: Some(1),
+        },
+    )
+    .expect_err("corrupted final value must refuse even under forced spill");
+    let gate_report = err.downcast::<VersionsGateError>()?.0;
+    assert_eq!(gate_report.status, VersionsStatus::Refused);
+    assert!(
+        gate_report.refusals.contains_key(reasons::LAST_VALUE_MISMATCH),
+        "expected LAST_VALUE_MISMATCH, got {:?}",
+        gate_report.refusals.keys().collect::<Vec<_>>()
+    );
+    // Existing versions/ and col_stats.json must remain untouched, with zero leftover temp/spill files!
+    assert_no_temp_entries(&index_dir)?;
+    assert_eq!(collect_tree_bytes(&index_dir.join("versions"))?, unspilled_tree);
+    assert_eq!(fs::read(index_dir.join("col_stats.json"))?, unspilled_col_stats);
+    verify_snapshot_integrity(&index_dir)?;
     Ok(())
 }

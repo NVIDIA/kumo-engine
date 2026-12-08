@@ -34,6 +34,7 @@ pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAud
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VersionsOptions {
     pub allow_mutable_fkeys: bool,
+    pub mem_budget_mb: Option<usize>,
 }
 
 pub mod reasons {

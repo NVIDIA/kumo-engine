@@ -1695,17 +1695,19 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
 }
 
 #[pyfunction]
-#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false))]
+#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false, mem_budget_mb=None))]
 fn build_versions(
     py: Python<'_>,
     index_dir: &str,
     history_json: &str,
     allow_mutable_fkeys: bool,
+    mem_budget_mb: Option<usize>,
 ) -> PyResult<String> {
     let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let options = diskgraph_ingest::versions::VersionsOptions {
         allow_mutable_fkeys,
+        mem_budget_mb,
     };
     let report = py
         .detach(|| {
@@ -1838,7 +1840,13 @@ fn ingest_with_history(
             let stats: String = wrap_pyfunction!(ingest, py)?
                 .call((config_json, output_dir), kwargs)?
                 .extract()?;
-            let versions = build_versions(py, output_dir, history_json, allow_mutable_fkeys)?;
+            let versions = build_versions(
+                py,
+                output_dir,
+                history_json,
+                allow_mutable_fkeys,
+                mem_budget_mb,
+            )?;
             Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
         }
         "event_table" => {
