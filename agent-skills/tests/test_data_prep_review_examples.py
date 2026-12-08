@@ -250,6 +250,34 @@ class DataPrepExamplesTest(unittest.TestCase):
                 self.assertEqual(tables, [('confirmed source', expected, {
                     'primary_key': 'customer_id', 'time_column': 'created_at'})])
 
+    def test_link_source_exclusion_stops_before_generation_without_mutating_graph(self):
+        code = block(REFERENCE / 'graph_construction.md',
+                     '#### Link-source exclusion check at the proposal gate')
+        namespace = {}
+        exec(compile(code, '<proposal metadata guard>', 'exec'), namespace)
+        for column in ['current_status', 'future_amount']:
+            with self.subTest(proposed_exclusion=column):
+                columns = {'customers': ['customer_id', column]}
+                links = [('customers', column, 'parent', 'parent_id')]
+                exclusions = {'customers': [column]}
+                with self.assertRaisesRegex(RuntimeError, 'stop for a user graph/query decision'):
+                    namespace['link_safe_columns'](columns, exclusions, links)
+                self.assertEqual(columns, {'customers': ['customer_id', column]})
+                self.assertEqual(links, [('customers', column, 'parent', 'parent_id')])
+                self.assertEqual(exclusions, {'customers': [column]})
+
+    def test_ordinary_exclusion_preserves_confirmed_link_source(self):
+        code = block(REFERENCE / 'graph_construction.md',
+                     '#### Link-source exclusion check at the proposal gate')
+        namespace = {}
+        exec(compile(code, '<proposal metadata guard>', 'exec'), namespace)
+        columns = {'customers': ['customer_id', 'current_status', 'created_at']}
+        links = [('customers', 'customer_id', 'parent', 'parent_id')]
+        selected = namespace['link_safe_columns'](columns, {'customers': ['current_status']}, links)
+        self.assertEqual(selected, {'customers': ['customer_id', 'created_at']})
+        self.assertEqual(columns['customers'], ['customer_id', 'current_status', 'created_at'])
+        self.assertEqual(links, [('customers', 'customer_id', 'parent', 'parent_id')])
+
     def test_complete_example_semantic_warning_stops_before_materialization(self):
         example = block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example')
         cell = 'response = ' + example.split('response = ', 1)[1].split('# 5.', 1)[0]

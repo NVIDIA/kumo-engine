@@ -208,9 +208,10 @@ for every included table and add an `Excluded columns` section to the proposal.
     current-value feature under `Excluded columns`, with the reason that adding history does
     not make today's value safe at past anchors. After confirmation, carry that exclusion into
     the table's explicit positional column list; do not silently restore it during generation.
-    This does not authorize dropping the query's target or any other query-required column.
-    If the current-value column is required by the query, keep it available and stop for a user
-    decision on the query or graph; do not silently drop it or proceed with conflicting rules.
+    This does not authorize dropping the query's target, any other query-required column, or
+    the source column of a confirmed link. If the current-value column serves any of those
+    roles, keep it available and stop for a user decision on the query or graph; do not silently
+    drop the column, remove its link, or proceed with conflicting leakage and graph requirements.
 - Separate the target column from columns derived from it; both rules apply at once.
   - The target column itself **always stays** in the positional column list. The query references
     it by name, so dropping it fails with a missing column.
@@ -226,6 +227,12 @@ for every included table and add an `Excluded columns` section to the proposal.
   later resolves it, return to this node with a revised proposal rather than proceeding.
 
 Tag each exclusion `[inferred]`, give the reason, and let the user correct it at this same gate.
+Before code generation, check **every proposed exclusion** against the source columns of all
+confirmed links, not only current-state exclusions. Keep a conflicting source column available
+in the selected positional columns and stop for a query/graph decision. Do not silently drop it,
+remove its confirmed link, or train despite the unresolved exclusion. Reconfirm any revised
+graph and exclusions before generation (`kumoai-reference/references/graph_construction.md`,
+*Link-source exclusion check at the proposal gate*).
 Carry the confirmed exclusion set into code generation: a table with any exclusion must be built
 with an explicit positional column list, because omitting it silently restores every source
 column.

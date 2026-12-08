@@ -318,7 +318,9 @@ Leakage causes to screen for:
   current-state attributes): without history, flag and ask; with its time-stamped history in
   the confirmed graph, propose excluding the current-value feature and carry the confirmed
   exclusion into the positional column list. Adding history does not make today's value safe.
-  A query-required column cannot be silently dropped; stop for the user's query/graph decision.
+  A query-required column or a confirmed link's source column cannot be silently dropped;
+  keep it available and stop for the user's query/graph decision. Never remove its link as an
+  implicit fix.
 - Training and holdout periods overlap or are ordered incorrectly.
 
 Fix the source timeline or drop the leaking field. Do not compensate with model tuning.
@@ -334,7 +336,8 @@ this to the user rather than proceeding.
 ### Current-state selection examples
 
 These are alternative **confirmed** proposals for a temporal query that does not reference
-`current_status`. The column list is the selected source columns, not a runtime filter.
+`current_status`, and where that column is not a confirmed link's source. The column list is
+the selected source columns, not a runtime filter.
 
 #### History present: confirmed exclusion
 
@@ -360,9 +363,33 @@ customers = kumo.Table.from_source_table(
 )
 ```
 
-If `current_status` is the target or any other query-required column, the history-present
-exclusion example is not applicable. Stop at the proposal for a query/graph decision; do not
-silently drop the query-required column or generate contradictory instructions.
+If `current_status` is the target, another query-required column, or a confirmed link's source
+column, the history-present exclusion example is not applicable. Keep the column available and
+stop at the proposal for a query/graph decision; do not silently drop it, remove the link or
+generate contradictory instructions.
+
+#### Link-source exclusion check at the proposal gate
+
+This metadata-only check precedes artifact generation. `columns` holds the selected columns
+before exclusions; `links` holds confirmed `(source, foreign_key, parent, primary_key)` tuples.
+First resolve any query-required-column conflicts above. The check covers current-state and
+all other exclusions; it never modifies the inputs or silently removes a link.
+
+```python
+def link_safe_columns(columns, exclusions, links):
+    conflicts = sorted({(source, fk) for source, fk, parent, pk in links
+                        if fk in exclusions.get(source, ())})
+    if conflicts:
+        raise RuntimeError(f'Keep confirmed link source columns {conflicts} available; '
+                           'stop for a user graph/query decision before code generation.')
+    return {table: [col for col in names if col not in exclusions.get(table, ())]
+            for table, names in columns.items()}
+```
+
+For example, proposing to exclude `customers.current_status` while confirming
+`customers.current_status -> statuses.status_id` must stop with the original columns and link
+unchanged, even when status history is in the graph. With no such conflict, use the returned
+confirmed column list positionally in `Table.from_source_table`, as in the examples above.
 
 ---
 

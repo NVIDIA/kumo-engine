@@ -202,6 +202,10 @@ For each table, place every candidate feature in time relative to that table's p
 Decide by semantic role, never by a fixed column-name list. Record every exclusion and its reason
 in the proposal. Where the role is genuinely ambiguous, do not invent one — show the column as an
 exclusion the user can overturn at the gate, rather than asking the user for column names.
+Before code generation, cross-check all proposed exclusions against confirmed link source
+columns. Keep a conflicting column available and stop for the user's graph/query decision;
+never silently remove the column or its link. This includes a current-value feature proposed
+for exclusion after its history is added to the graph.
 
 ## 6. Links
 
