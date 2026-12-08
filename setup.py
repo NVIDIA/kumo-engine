@@ -107,7 +107,7 @@ install_requires = major_dependencies + observability_requires + [
     # ImportError while computing BP column stats).
     "pyarrow>=18,<25",
     "kubernetes==24.2.0",
-    "filelock==4.2.1",
+    "filelock==4.3.0",
     # cryptography 50 clears CVE-2026-27459 (critical) and the cryptography
     # 38.x CVE set. The historical "newer cryptography rejects legacy-cipher
     # Snowflake keys" concern no longer reproduces: 50.0.0 loads DES3-,
