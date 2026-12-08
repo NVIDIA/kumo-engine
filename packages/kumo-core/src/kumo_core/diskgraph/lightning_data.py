@@ -34,7 +34,6 @@ from diskgraph.sampling_plan import SamplingPlan
 from torch._utils import ExceptionWrapper
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from kumo_core.diskgraph.hetero_batch import unpack_hetero_batch
 from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.diskgraph.runtime_adapter import (
     MapperBank,
@@ -444,7 +443,7 @@ class _WorkerPoolIterator(Iterator[Any]):
         if iterator is None:
             raise StopIteration
         try:
-            batch = unpack_hetero_batch(next(iterator).batch)
+            batch = next(iterator)
         except StopIteration:
             self.close('stop-iteration')
             raise
@@ -2556,7 +2555,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         # re-initializing CUDA in a worker; fork inherits via COW and never pickles.
         if loader_num_workers > 0:
             loader_kwargs["collate_fn"] = _PackedCollate(
-                loader_kwargs["collate_fn"])
+                loader_kwargs["collate_fn"], pin_memory=self.pin_memory)
             # multiprocessing_context is only valid with worker processes
             # (PyTorch errors if set when num_workers == 0).
             loader_kwargs['multiprocessing_context'] = 'fork'

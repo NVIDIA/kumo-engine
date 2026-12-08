@@ -4735,31 +4735,34 @@ def test_local_loader_packed_transport(
     assert dm.active_dataloader_worker_pids == ()
 
 
-def test_packed_decode_failure_closes_real_workers(
+def test_worker_iterator_returns_native_graph_without_decoding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Decoding errors retain managed iterator cleanup and the original error."""
+    """Managed iteration returns the same native graph that PyTorch delivered."""
     _install_packed_test_runtime(monkeypatch)
     dm = DiskgraphLightningDataModule(
-        _manifest(),
-        _mapper_bank(),
-        sampling_plan=SamplingPlan(),
-        train_batch_size=2,
-        eval_batch_size=2,
-        num_workers=1,
+        _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
+        train_batch_size=2, eval_batch_size=2, num_workers=1,
     )
     iterator = iter(dm.train_dataloader())
-    pids = dm.active_dataloader_worker_pids
+    raw_type = type(iterator._iterator)
+    original_next = raw_type.__next__
+    received: list[HeteroData] = []
 
-    def reject_decode(batch: object) -> object:
-        raise ValueError("decode sentinel")
+    def record_next(raw: object) -> HeteroData:
+        data = original_next(raw)
+        assert isinstance(data, HeteroData)
+        received.append(data)
+        return data
 
-    monkeypatch.setattr(dldm, "unpack_hetero_batch", reject_decode)
-    with pytest.raises(ValueError, match="decode sentinel"):
-        next(iterator)
-    assert iterator.fetched == 0
+    monkeypatch.setattr(raw_type, "__next__", record_next)
+    batch = next(iterator)
+    assert batch is received[0]
+    assert type(batch) is HeteroData
+    assert batch["User"].n_id.is_shared()
+    assert iterator.fetched == 1
+    dm.shutdown_dataloader_workers()
     assert dm.active_dataloader_worker_pids == ()
-    _assert_processes_gone(pids)
 
 
 @pytest.mark.filterwarnings("ignore:.*LeafSpec.*:FutureWarning")

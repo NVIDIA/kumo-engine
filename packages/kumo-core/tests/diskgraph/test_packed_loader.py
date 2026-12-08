@@ -1,32 +1,29 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Worker transport and dtype-level pinning for packed local batches."""
+"""Native HeteroData worker transport and storage-level pinning."""
 
 from __future__ import annotations
 
 import os
 import pickle
-from dataclasses import replace
+from typing import cast
 
 import pyarrow as pa
 import pytest
 import torch
-from kumo_core.diskgraph.hetero_batch import unpack_hetero_batch
-from kumo_core.diskgraph.packed_loader import (
-    _allocate_shared_buffers,
-    _PackedCollate,
-    _PackedLoaderBatch,
-)
+from kumo_core.diskgraph.packed_loader import _PackedCollate, _PinnableHeteroData
 from torch import Tensor
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torch.utils.data._utils.pin_memory import pin_memory
 from torch_frame import TensorFrame, stype
 from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 
 
-def _collate(rows: int) -> HeteroData:
+def _collate(rows: object) -> HeteroData:
+    """Build a graph from the scalar input used by an unbatched DataLoader."""
+    assert isinstance(rows, int)
     data = HeteroData()
     data.worker_pid = os.getpid()
     values = torch.arange(rows)
@@ -49,50 +46,57 @@ def _collate(rows: int) -> HeteroData:
     return data
 
 
-def test_collator_pickle_and_shared_allocation() -> None:
-    """Return shared dtype bases through a picklable collator."""
+def test_collator_pickles_and_returns_graph_directly() -> None:
+    """Return a native graph whose logical tensors share their dtype buffers."""
     collate = pickle.loads(pickle.dumps(_PackedCollate(_collate)))
-    envelope = collate(2)
-    assert len(envelope.batch.buffers) == 2
-    assert all(
-        buffer.numel() == 0 or buffer.is_shared() for buffer in envelope.batch.buffers
-    )
-    assert _allocate_shared_buffers(()) == ()
+    result = collate(2)
+    assert type(result) is HeteroData
+    assert result["node"].n_id.is_shared()
+    assert result["node"].tf.feat_dict[stype.numerical].is_shared()
+    assert result["node"].n_id is result["node"].alias
 
 
 @pytest.mark.parametrize("rows", [0, 3])
-def test_real_worker_preserves_arrow_aliases_and_ragged(rows: int) -> None:
-    """Retain encoded graph contents after real subprocess IPC."""
-    loader = DataLoader(
-        [rows],
+@pytest.mark.parametrize("pin", [False, True])
+def test_real_worker_preserves_graph_arrow_aliases_and_ragged(
+    rows: int, pin: bool
+) -> None:
+    """Use real subprocess pickling without a transport envelope or decoder."""
+    loader: DataLoader[int] = DataLoader(
+        cast(Dataset[int], [rows]),
         batch_size=None,
         num_workers=1,
-        collate_fn=_PackedCollate(_collate),
+        collate_fn=_PackedCollate(_collate, pin_memory=pin),
         multiprocessing_context="fork",
     )
-    # Exhausting the iterator also verifies normal PyTorch worker teardown.
     results = list(loader)
-    envelope = results[0]
-    assert isinstance(envelope, _PackedLoaderBatch)
-    assert all(
-        buffer.numel() == 0 or buffer.is_shared() for buffer in envelope.batch.buffers
-    )
-    data = unpack_hetero_batch(envelope.batch)
-    assert isinstance(data, HeteroData)
-    assert data.worker_pid != os.getpid()
-    assert data["node"].n_id is data["node"].alias
-    assert data["node"].pkey.equals(_collate(rows)["node"].pkey)
-    torch.testing.assert_close(data["node"].n_id, torch.arange(rows))
-    ragged = data["node"].tf.feat_dict[stype.multicategorical]
+    result = results[0]
+    assert isinstance(result, HeteroData)
+    assert isinstance(result, _PinnableHeteroData) is pin
+    assert result.worker_pid != os.getpid()
+    assert result["node"].n_id.is_shared()
+    assert result["node"].n_id is result["node"].alias
+    assert result["node"].pkey.equals(_collate(rows)["node"].pkey)
+    torch.testing.assert_close(result["node"].n_id, torch.arange(rows))
+    ragged = result["node"].tf.feat_dict[stype.multicategorical]
     assert ragged.num_rows == rows
+    assert ragged.values is result["node"].n_id
     torch.testing.assert_close(ragged.offset, torch.arange(rows + 1))
+    if pin:
+        assert all(store._parent() is result for store in result.stores)
 
 
-def test_pytorch_pins_dtype_bases_before_reconstruction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Pin each physical buffer once and reconstruct views of pinned storage."""
-    envelope = _PackedCollate(_collate)(3)
+def test_pytorch_pins_backing_storages_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin physical buffers after ordinary unpickling, preserving every alias."""
+    loader: DataLoader[int] = DataLoader(
+        cast(Dataset[int], [3]),
+        batch_size=None,
+        num_workers=1,
+        collate_fn=_PackedCollate(_collate, pin_memory=True),
+        multiprocessing_context="fork",
+    )
+    (result,) = loader
+    before = result["node"].n_id.clone()
     pinned_bases: list[Tensor] = []
 
     def fake_pin(tensor: Tensor) -> Tensor:
@@ -100,51 +104,84 @@ def test_pytorch_pins_dtype_bases_before_reconstruction(
         return tensor.clone()
 
     monkeypatch.setattr(Tensor, "pin_memory", fake_pin)
-    pinned = pin_memory(envelope)
-    assert isinstance(pinned, _PackedLoaderBatch)
-    assert pinned is not envelope
-    assert pinned.batch.metadata is envelope.batch.metadata
-    assert pinned.batch.layouts is envelope.batch.layouts
-    assert len(pinned_bases) == len(envelope.batch.buffers) == 2
-    assert all(
-        actual is expected
-        for actual, expected in zip(pinned_bases, envelope.batch.buffers, strict=True)
+    pinned = pin_memory(result)
+
+    assert pinned is result
+    assert len(pinned_bases) == 2
+    assert pinned["node"].n_id is pinned["node"].alias
+    assert (
+        pinned["node"].n_id
+        is pinned["node"].tf.feat_dict[stype.multicategorical].values
     )
-    data = unpack_hetero_batch(pinned.batch)
-    assert isinstance(data, HeteroData)
-    assert data["node"].n_id is data["node"].alias
-    assert data["node"].n_id.untyped_storage().data_ptr() in {
-        buffer.untyped_storage().data_ptr() for buffer in pinned.batch.buffers
+    assert pinned["node"].n_id.untyped_storage().nbytes() == pinned_bases[0].numel() * 8
+    torch.testing.assert_close(pinned["node"].n_id, before)
+    torch.testing.assert_close(
+        pinned["node"].tf.feat_dict[stype.multicategorical].offset, torch.arange(4)
+    )
+
+
+def test_pinning_covers_private_runtime_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep directional edges pinned and aliased when they are outside store items."""
+    graph = _collate(3)
+    store = graph["node", "links", "node"]
+    store.edge_index = torch.tensor([[0, 1], [1, 0]])
+    store._orig_edge_index = store.edge_index[:, :1]
+    graph.original = store._orig_edge_index
+    pinned: list[Tensor] = []
+
+    def fake_pin(tensor: Tensor) -> Tensor:
+        result = tensor.clone()
+        pinned.append(result)
+        return result
+
+    monkeypatch.setattr(Tensor, "pin_memory", fake_pin)
+    data = _PackedCollate[None](lambda _: graph, pin_memory=True)(None)
+    data.pin_memory()
+
+    assert len(pinned) == 2
+    assert data.original is data[store._key]._orig_edge_index
+    assert data.original.untyped_storage()._cdata in {
+        base.untyped_storage()._cdata for base in pinned
     }
+    torch.testing.assert_close(data.original, torch.tensor([[0], [1]]))
 
 
 def test_empty_graph() -> None:
-    """Handle tensor-free graphs through the packed transport."""
-
-    def empty_collate(batch: None) -> HeteroData:
-        return HeteroData()
-
-    empty = _PackedCollate(empty_collate)(None)
-    assert empty.batch.buffers == ()
-    assert isinstance(unpack_hetero_batch(empty.batch), HeteroData)
-
-
-def test_decode_preserves_validation_error() -> None:
-    """Propagate invalid packed layouts to the managed consumer."""
-    envelope = _PackedCollate(_collate)(2)
-    broken = _PackedLoaderBatch(replace(envelope.batch, buffers=()))
-    with pytest.raises(ValueError):
-        unpack_hetero_batch(broken.batch)
+    """Support graphs without tensors through both native and pinnable paths."""
+    for requested_pin in (False, True):
+        result = _PackedCollate[None](lambda _: HeteroData(), pin_memory=requested_pin)(
+            None
+        )
+        assert isinstance(result, HeteroData)
+        if requested_pin:
+            assert result.pin_memory() is result
 
 
 def test_shared_buffers_use_cpu_under_ambient_device() -> None:
-    """Keep worker allocations on shared CPU storage under another device."""
+    """Explicit CPU allocation survives a non-CPU ambient torch device."""
     graph = _collate(2)
-
     with torch.device("meta"):
-        envelope = _PackedCollate(lambda _: graph)(None)
-        result = unpack_hetero_batch(envelope.batch)
+        result = _PackedCollate[None](lambda _: graph)(None)
+    assert result["node"].n_id.device.type == "cpu"
+    assert result["node"].n_id.is_shared()
+    torch.testing.assert_close(result["node"].n_id, torch.arange(2))
 
-    assert all(buffer.device.type == "cpu" for buffer in envelope.batch.buffers)
-    assert all(buffer.is_shared() for buffer in envelope.batch.buffers)
-    torch.testing.assert_close(result["node"].n_id, graph["node"].n_id)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pinned allocator needs CUDA")
+def test_actual_pinned_storages_and_ragged_values() -> None:
+    """Exercise real pinned allocation when a compatible GPU is available."""
+    loader: DataLoader[int] = DataLoader(
+        cast(Dataset[int], [3]),
+        batch_size=None,
+        num_workers=1,
+        pin_memory=True,
+        collate_fn=_PackedCollate(_collate, pin_memory=True),
+        multiprocessing_context="fork",
+    )
+    (data,) = loader
+    assert data["node"].n_id.is_pinned()
+    assert data["node"].tf.feat_dict[stype.numerical].is_pinned()
+    assert data["node"].tf.feat_dict[stype.multicategorical].offset.is_pinned()
+    assert data["node"].alias is data["node"].n_id

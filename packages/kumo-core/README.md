@@ -72,51 +72,39 @@ Scores retain the input dtype, exclusions are applied on MPS, and query
 gradients are computed with PyTorch. This retrieval path does not establish
 support for the full training pipeline on MPS.
 
-## Heterogeneous batch representation
+## Heterogeneous batch tensor storage
 
-`kumo_core.diskgraph.hetero_batch` separates graph metadata from tensor storage.
-`describe_hetero_batch(data)` returns metadata and the original CPU tensors,
-without copying tensor values. A remote transport can carry these separately
-and rebuild containers with `restore_hetero_batch()`.
-
-For local IPC, `pack_hetero_batch()` copies tensors directly into one flat CPU
-buffer per dtype. `unpack_hetero_batch()` restores views without copying values:
+Worker-backed local loaders return `HeteroData` through normal PyG/PyTorch
+pickling. After runtime conversion and feature encoding, `coalesce_hetero_batch()`
+copies tensor values into one shared CPU buffer per dtype and replaces the
+graph's tensor leaves with views. The main process receives the graph directly;
+there is no separate metadata schema, layout catalog or graph reconstruction.
 
 ```python
-from kumo_core.diskgraph.hetero_batch import pack_hetero_batch, unpack_hetero_batch
+from kumo_core.diskgraph.hetero_batch import coalesce_hetero_batch
 
-packed = pack_hetero_batch(data)
-restored = unpack_hetero_batch(packed)
+data = coalesce_hetero_batch(data)
 ```
 
-An optional `allocate=requirements_to_buffers` callback receives ordered
-`BufferRequirement(dtype, elements)` records and returns flat CPU tensors in
-that order. It must supply writable tensors and may use shared-memory or oversized
-allocations. This module
-does not own a pool or release leases; the allocator's caller must prevent
-storage reuse while a consumer still reads it. Default allocations are ordinary
-CPU tensors. Local IPC should supply shared allocations to avoid an additional
-move into shared memory.
+Coalescing mutates the worker-owned graph in place. Repeated tensor references,
+shared feature containers, private runtime tensors such as `_orig_edge_index`,
+and Arrow metadata are preserved. Distinct source views become independent
+contiguous slices. Sparse, quantized, non-CPU, nested and gradient-requiring
+Torch tensors are rejected. Dictionaries, lists, tuples and TorchFrame feature
+containers are traversed; other metadata retains its native pickle behavior.
+The graph must stay read-only until asynchronous delivery completes. Tensor
+views own the backing storage, so there is no external catalog or buffer lease.
 
-Schema version 2 identifies logical tensors separately from physical buffer
-indices and element offsets. It preserves repeated tensor references, Arrow
-primary keys, global/node/edge attributes, TensorFrame targets and extra fields,
-and ragged, sequence and tokenized features. Distinct tensor views sharing an
-original allocation become independent contiguous slices. Sparse, quantized,
-non-CPU and gradient-requiring tensors are rejected.
+With `pin_memory=True`, the worker returns a `HeteroData` subclass with a pinning
+hook. It uses the same native pickling and graph attributes, then lets PyTorch's
+main-process pinning thread copy each backing storage once and rebind its views,
+including ragged offsets and original directional edges. This preserves aliases
+without pinning each logical tensor separately.
 
-Metadata dictionaries and lists are snapshotted. Arrow and NumPy metadata
-buffers retain their original owners and must remain read-only during delivery.
-This contract is not the version-1 format from the remote-sampling prototype.
-Local subprocess Diskgraph loaders always use this transport for training,
-validation, test and prediction. Workers sample and encode first, then copy into
-shared dtype buffers. The main process reconstructs `HeteroData` before model
-execution. With `pin_memory=True`, PyTorch pins each dtype buffer once before
-reconstruction. Zero-worker and explanation loaders keep their direct path.
-Device transfer behavior is unchanged.
-
-Remote transport integration, buffer pooling and direct encoder writes into
-destination buffers are separate changes.
+Training, validation, test and prediction loaders use coalescing when workers
+are enabled. Zero-worker and explanation loaders retain their direct path.
+Pinning remains opt-in. Direct encoder writes into shared buffers and buffer
+pooling are separate optimizations.
 
 ## Development and validation
 

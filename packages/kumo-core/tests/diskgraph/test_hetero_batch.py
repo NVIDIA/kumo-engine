@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import gc
 import pickle
-from dataclasses import FrozenInstanceError, replace
 from enum import Enum
 from typing import cast
 
@@ -15,13 +14,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import torch
-from kumo_core.diskgraph.hetero_batch import (
-    BufferRequirement,
-    describe_hetero_batch,
-    pack_hetero_batch,
-    restore_hetero_batch,
-    unpack_hetero_batch,
-)
+from kumo_core.diskgraph.hetero_batch import coalesce_hetero_batch
 from kumoapi.typing import Stype
 from torch import Tensor
 from torch_frame import TensorFrame, stype
@@ -171,40 +164,34 @@ def _single_tensor_graph() -> HeteroData:
     return graph
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_roundtrip_all_features_and_metadata(packed: bool) -> None:
-    """Keep every runtime feature, key, global attribute and empty store intact."""
-    graph = _graph()
-    if packed:
-        result = unpack_hetero_batch(pack_hetero_batch(graph))
-    else:
-        result = restore_hetero_batch(describe_hetero_batch(graph))
-    _assert_graph(result, graph)
+def test_native_graph_and_metadata_are_retained() -> None:
+    """Coalesce in place without reconstructing metadata or feature containers."""
+    data = _graph()
+    expected = _graph()
+    frame = data["entities"].tf
+    keys = data["entities"].pkey
+    description = data.description
+
+    result = coalesce_hetero_batch(data)
+
+    assert result is data
+    assert type(result) is HeteroData
+    assert result["entities"].tf is frame
+    assert result["entities"].pkey is keys
+    assert result.description is description
+    _assert_graph(result, expected)
     assert "tf" not in result["featureless"]
-    assert "pkey" not in result["featureless"]
-    assert result.description[_Stage.TRAIN] == ("train", [None, True, 3.5])
 
 
-def test_description_borrows_tensors_without_contiguous_copies() -> None:
-    """Metadata extraction retains original tensor objects and strided views."""
-    graph = _graph()
-    batch = describe_hetero_batch(graph)
-    assert batch.metadata.version == 2
-    assert any(value is graph["entities"].strided for value in batch.tensors)
-    assert len({id(value) for value in batch.tensors}) == len(batch.tensors)
-    assert not graph["entities"].strided.is_contiguous()
+def test_aliases_and_shared_feature_objects() -> None:
+    """Visit aliased ragged containers once and preserve all tensor identities."""
+    data = coalesce_hetero_batch(_graph())
 
-
-def test_tensor_identity_aliases_survive_packing() -> None:
-    """Mirrored LP/seed tensors are restored once and reused by all references."""
-    graph = _graph()
-    decoded = unpack_hetero_batch(pack_hetero_batch(graph))
-    assert decoded.shared is decoded["entities"].n_id
-    assert decoded.shared is decoded["entities"].alias
-    assert decoded.shared is decoded["entities"].tf.y
-    assert decoded["entities"].y.values is (
-        decoded["entities"].tf.feat_dict[Stype.multicategorical].values
-    )
+    assert data.shared is data["entities"].n_id
+    assert data.shared is data["entities"].alias
+    assert data.shared is data["entities"].tf.y
+    assert data["entities"].y is data["entities"].tf.feat_dict[Stype.multicategorical]
+    assert data["entities"].y.values.is_shared()
 
 
 @pytest.mark.parametrize(
@@ -219,429 +206,217 @@ def test_tensor_identity_aliases_survive_packing() -> None:
         torch.bfloat16,
         torch.float32,
         torch.float64,
+        torch.complex64,
     ],
 )
-def test_dtype_values_and_one_buffer_per_dtype(dtype: torch.dtype) -> None:
-    """Copy dense numeric and mask tensors without NumPy dtype coercion."""
-    graph = HeteroData()
-    graph["rows"].first = torch.tensor([[0, 1], [1, 0]], dtype=dtype)
-    graph["rows"].second = torch.tensor([1, 0], dtype=dtype)
-    packed = pack_hetero_batch(graph)
-    assert len(packed.buffers) == 1
-    assert packed.buffers[0].dtype == dtype
-    assert packed.buffers[0].numel() == 6
-    _assert_graph(unpack_hetero_batch(packed), graph)
+def test_one_shared_storage_per_dtype(dtype: torch.dtype) -> None:
+    """Store distinct logical tensors in non-overlapping slices of one buffer."""
+    data = HeteroData()
+    first = torch.tensor([[0, 1], [1, 0]], dtype=dtype)
+    second = torch.tensor([1, 0], dtype=dtype)
+    data["rows"].first, data["rows"].second = first, second
 
+    coalesce_hetero_batch(data)
 
-def test_distinct_views_are_read_only_value_preserving_inputs() -> None:
-    """Packing preserves values while normalizing distinct transposed views."""
-    graph = HeteroData()
-    base = torch.arange(12).reshape(3, 4)
-    graph["rows"].base = base
-    graph["rows"].transpose = base.T
-    graph["rows"].slice = base[:, ::2]
-    decoded = unpack_hetero_batch(pack_hetero_batch(graph))
-    _assert_graph(decoded, graph)
-    assert decoded["rows"].transpose.is_contiguous()
-    assert decoded["rows"].slice.is_contiguous()
-    torch.testing.assert_close(base, torch.arange(12).reshape(3, 4))
-
-
-def test_pack_copies_tensor_values_and_captures_container_metadata() -> None:
-    """Later source changes cannot alter packed tensors or nested list structure."""
-    graph = _single_tensor_graph()
-    graph["rows"].labels = ["first", {"split": ["train"]}]
-    expected = graph["rows"].x.clone()
-    packed = pack_hetero_batch(graph)
-    graph["rows"].x.fill_(99)
-    graph["rows"].labels[1]["split"].append("changed")
-    decoded = unpack_hetero_batch(packed)
-    torch.testing.assert_close(decoded["rows"].x, expected)
-    assert decoded["rows"].labels == ["first", {"split": ["train"]}]
-
-
-def test_unpacked_views_retain_buffer_owner_after_collection() -> None:
-    """Returned views stay valid after the envelope and source graph are freed."""
-    graph = _single_tensor_graph()
-    packed = pack_hetero_batch(graph)
-    decoded = unpack_hetero_batch(packed)
-    assert decoded["rows"].x.untyped_storage().data_ptr() == (
-        packed.buffers[0].untyped_storage().data_ptr()
+    actual = data["rows"]
+    assert actual.first.is_shared() and actual.second.is_shared()
+    assert (
+        actual.first.untyped_storage()._cdata == actual.second.untyped_storage()._cdata
     )
-    del graph, packed
+    assert actual.first.untyped_storage().nbytes() == 6 * first.element_size()
+    assert actual.second.storage_offset() == first.numel()
+    torch.testing.assert_close(actual.first, first)
+    torch.testing.assert_close(actual.second, second)
+    actual.first.fill_(0)
+    torch.testing.assert_close(actual.second, second)
+
+
+def test_strided_sources_are_copied_without_modification() -> None:
+    """Normalize distinct views while preserving values and the source allocation."""
+    data = HeteroData()
+    source = torch.arange(12).reshape(3, 4)
+    data["rows"].base = source
+    data["rows"].transpose = source.T
+    data["rows"].slice = source[:, ::2]
+
+    coalesce_hetero_batch(data)
+
+    torch.testing.assert_close(data["rows"].base, source)
+    torch.testing.assert_close(data["rows"].transpose, source.T)
+    torch.testing.assert_close(data["rows"].slice, source[:, ::2])
+    assert data["rows"].transpose.is_contiguous()
+    assert data["rows"].slice.is_contiguous()
+    data["rows"].base.fill_(99)
+    torch.testing.assert_close(source, torch.arange(12).reshape(3, 4))
+
+
+def test_empty_graph_scalar_and_empty_tensors() -> None:
+    """Handle tensor-free graphs and retain empty/scalar shapes and dtypes."""
+    data = HeteroData()
+    assert coalesce_hetero_batch(data) is data
+    data["rows"].scalar = torch.tensor(3)
+    data["rows"].empty = torch.empty(2, 0, 3)
+    data["rows"].empty_alias = data["rows"].empty
+    data["rows"].empty_bool = torch.empty(0, dtype=torch.bool)
+
+    coalesce_hetero_batch(data)
+
+    assert data["rows"].scalar.shape == ()
+    assert data["rows"].scalar.item() == 3
+    assert data["rows"].empty.shape == (2, 0, 3)
+    assert data["rows"].empty is data["rows"].empty_alias
+    assert data["rows"].empty_bool.dtype == torch.bool
+
+
+def test_views_own_storage_after_graph_collection() -> None:
+    """Keep tensor values alive without a catalog or external buffer owner."""
+    data = coalesce_hetero_batch(_single_tensor_graph())
+    tensor = data["rows"].x
+    del data
     gc.collect()
     torch.testing.assert_close(
-        decoded["rows"].x, torch.arange(6, dtype=torch.float32).reshape(2, 3)
+        tensor, torch.arange(6, dtype=torch.float32).reshape(2, 3)
     )
 
 
-def test_pickle_roundtrip_preserves_tensor_and_arrow_values() -> None:
-    """The envelope remains portable through ordinary trusted local IPC."""
-    graph = _graph()
-    serialized = pickle.dumps(pack_hetero_batch(graph), protocol=5)
-    decoded = unpack_hetero_batch(pickle.loads(serialized))
-    _assert_graph(decoded, graph)
-    assert decoded.shared is decoded["entities"].n_id
+def test_native_pickle_preserves_graph_values_and_aliases() -> None:
+    """Send the graph itself through native pickling, including Arrow metadata."""
+    data = coalesce_hetero_batch(_graph())
+
+    result = pickle.loads(pickle.dumps(data, protocol=5))
+
+    assert type(result) is HeteroData
+    _assert_graph(result, data)
+    assert result.shared is result["entities"].n_id
+    assert result.shared is result["entities"].tf.y
 
 
-def test_arrow_keys_are_not_materialized_or_float_coerced() -> None:
-    """Keep uint64/null keys and chunked strings in their Arrow representations."""
-    graph = _single_tensor_graph()
-    keys = pa.array([2**63 + 11, None], type=pa.uint64())
-    graph["rows"].pkey = keys
-    graph.strings = pa.chunked_array([["a"], [None]], type=pa.large_string())
-    decoded = unpack_hetero_batch(pack_hetero_batch(graph))
-    assert decoded["rows"].pkey.equals(keys)
-    assert decoded["rows"].pkey.buffers()[-1].address == keys.buffers()[-1].address
-    assert decoded.strings.equals(graph.strings)
+@pytest.mark.parametrize("empty", [False, True])
+def test_private_directional_edges_are_coalesced(empty: bool) -> None:
+    """Retain private runtime fields and their aliases through normal pickling."""
+    data = HeteroData()
+    store = data["node", "links", "node"]
+    store.edge_index = torch.tensor([[0, 1], [1, 0]])
+    original = torch.empty(2, 0, dtype=torch.long) if empty else store.edge_index[:, :1]
+    store._orig_edge_index = original
+    store._runtime_tensor = original
+    data.original_edges = original
+    object.__setattr__(data, "_private_original", original)
+
+    coalesce_hetero_batch(data)
+    result = pickle.loads(pickle.dumps(data))
+
+    torch.testing.assert_close(result[store._key]._orig_edge_index, original)
+    assert "_orig_edge_index" not in result[store._key]
+    assert result[store._key]._orig_edge_index is result.original_edges
+    assert result[store._key]._runtime_tensor is result.original_edges
+    assert result._private_original is result.original_edges
+    assert store._orig_edge_index.is_shared()
 
 
-def test_empty_graph_and_scalar_empty_tensors() -> None:
-    """Support empty graphs and zero-dimensional or zero-element tensor shapes."""
-    empty = pack_hetero_batch(HeteroData())
-    assert empty.buffers == ()
-    assert empty.layouts == ()
-    assert unpack_hetero_batch(empty).node_types == []
-    graph = HeteroData()
-    graph["rows"].scalar = torch.tensor(3, dtype=torch.int64)
-    graph["rows"].empty = torch.empty((2, 0, 3), dtype=torch.float32)
-    graph["rows"].empty_bool = torch.empty((0,), dtype=torch.bool)
-    _assert_graph(unpack_hetero_batch(pack_hetero_batch(graph)), graph)
+def test_ambient_device_does_not_change_cpu_buffers() -> None:
+    """Allocate shared CPU storage even under a different default device."""
+    data = _single_tensor_graph()
+    with torch.device("meta"):
+        coalesce_hetero_batch(data)
+    assert data["rows"].x.device.type == "cpu"
+    assert data["rows"].x.is_shared()
 
 
-def test_allocator_can_return_oversized_shared_buffers() -> None:
-    """Honor allocator capacities and leave unused prefixes/tails untouched."""
-    graph = _single_tensor_graph()
-    requests: list[tuple[BufferRequirement, ...]] = []
-    allocated: list[Tensor] = []
-
-    def allocate(requirements: tuple[BufferRequirement, ...]) -> tuple[Tensor, ...]:
-        requests.append(requirements)
-        for requirement in requirements:
-            allocated.append(
-                torch.full(
-                    (requirement.elements + 8,), 7, dtype=requirement.dtype
-                ).share_memory_()
-            )
-        return tuple(allocated)
-
-    packed = pack_hetero_batch(graph, allocate=allocate)
-    assert len(requests) == 1
-    assert len(requests[0]) == 1
-    assert requests[0][0] == BufferRequirement(torch.float32, 6)
-    assert packed.buffers[0] is allocated[0]
-    assert packed.buffers[0].is_shared()
-    torch.testing.assert_close(packed.buffers[0][6:], torch.full((8,), 7.0))
-    _assert_graph(unpack_hetero_batch(packed), graph)
+@pytest.mark.parametrize("kind", ["grad", "device", "sparse", "quantized", "nested"])
+def test_unsupported_tensors_fail_before_replacement(kind: str) -> None:
+    """Reject unsupported leaves without leaving earlier fields half-coalesced."""
+    tensors = {
+        "grad": lambda: torch.ones(2, requires_grad=True),
+        "device": lambda: torch.empty(2, device="meta"),
+        "sparse": lambda: torch.ones(2).to_sparse(),
+        "quantized": lambda: torch.quantize_per_tensor(
+            torch.ones(2), 1.0, 0, torch.qint8
+        ),
+        "nested": lambda: torch.nested.nested_tensor([torch.ones(1), torch.ones(2)]),
+    }
+    data = _single_tensor_graph()
+    source = data["rows"].x
+    data["rows"].bad = tensors[kind]()
+    with pytest.raises(ValueError, match="dense CPU"):
+        coalesce_hetero_batch(data)
+    assert data["rows"].x is source
+    assert not source.is_shared()
 
 
-@pytest.mark.parametrize("failure", ["count", "capacity", "dtype", "stride"])
-def test_invalid_allocator_buffers_rejected(failure: str) -> None:
-    """Reject allocator responses that cannot represent the requested tensors."""
+def test_cyclic_and_repeated_metadata_containers() -> None:
+    """Preserve native picklable cycles, including tuples through mutable children."""
+    data = _single_tensor_graph()
+    values: list[object] = []
+    pair = (values, data["rows"].x)
+    values.append(pair)
+    data.first = pair
+    data.second = pair
+    data["rows"].tf = TensorFrame({}, {}, num_rows=2)
+    data["rows"].tf.extra = {"frame": data["rows"].tf, "tensor": data["rows"].x}
 
-    def allocate(requirements: tuple[BufferRequirement, ...]) -> tuple[Tensor, ...]:
-        requirement = requirements[0]
-        if failure == "count":
-            return ()
-        if failure == "capacity":
-            return (torch.empty(requirement.elements - 1),)
-        if failure == "dtype":
-            return (torch.empty(requirement.elements, dtype=torch.int64),)
-        return (torch.empty(requirement.elements * 2)[::2],)
+    coalesce_hetero_batch(data)
 
-    with pytest.raises((TypeError, ValueError)):
-        pack_hetero_batch(_single_tensor_graph(), allocate=allocate)
-
-
-def test_allocator_must_not_overwrite_source_storage() -> None:
-    """Overlapping allocator storage fails before altering the input tensor."""
-    graph = _single_tensor_graph()
-    source = graph["rows"].x.clone()
-
-    def allocate(requirements: tuple[BufferRequirement, ...]) -> tuple[Tensor, ...]:
-        assert requirements[0].elements == 6
-        return (graph["rows"].x.reshape(-1),)
-
-    with pytest.raises(ValueError):
-        pack_hetero_batch(graph, allocate=allocate)
-    torch.testing.assert_close(graph["rows"].x, source)
+    assert data.first is data.second
+    assert data.first[0][0] is data.first
+    assert data.first[1] is data["rows"].x
+    assert data["rows"].tf.extra["frame"] is data["rows"].tf
+    assert data["rows"].tf.extra["tensor"] is data["rows"].x
 
 
-@pytest.mark.parametrize(
-    "tensor",
-    [
-        torch.ones(2, requires_grad=True),
-        torch.empty(2, device="meta"),
-        torch.sparse_coo_tensor([[0]], [1.0], size=(2,)),
-        torch.quantize_per_tensor(torch.ones(2), 1.0, 0, torch.qint8),
-    ],
-)
-def test_unsupported_source_tensors_rejected(tensor: Tensor) -> None:
-    """Fail explicitly for device, gradient, sparse or quantized source tensors."""
-    graph = HeteroData()
-    graph["rows"].x = tensor
-    with pytest.raises((TypeError, ValueError)):
-        pack_hetero_batch(graph)
-
-
-@pytest.mark.parametrize("failure", ["offset", "shape", "buffer", "dtype", "version"])
-def test_invalid_packed_layout_rejected(failure: str) -> None:
-    """Reject descriptors that cannot safely address the packed numeric buffers."""
-    packed = pack_hetero_batch(_single_tensor_graph())
-    layout = packed.layouts[0]
-    if failure == "version":
-        broken = replace(packed, metadata=replace(packed.metadata, version=999))
-    else:
-        if failure == "offset":
-            layout = replace(layout, offset=-1)
-        elif failure == "shape":
-            layout = replace(layout, shape=(7,))
-        elif failure == "buffer":
-            layout = replace(layout, buffer=len(packed.buffers))
-        else:
-            layout = replace(layout, dtype=torch.int64)
-        broken = replace(packed, layouts=(layout,))
-    with pytest.raises((TypeError, ValueError)):
-        unpack_hetero_batch(broken)
-
-
-def test_missing_layout_and_unused_buffer_rejected() -> None:
-    """Detect incomplete tensor descriptors and unexpected physical buffers."""
-    packed = pack_hetero_batch(_single_tensor_graph())
-    with pytest.raises((TypeError, ValueError)):
-        unpack_hetero_batch(replace(packed, layouts=()))
-    with pytest.raises((TypeError, ValueError)):
-        unpack_hetero_batch(replace(packed, buffers=packed.buffers + (torch.empty(1),)))
-
-
-def test_metadata_records_are_frozen() -> None:
-    """Reject accidental schema changes while a batch is being transferred."""
-    packed = pack_hetero_batch(_single_tensor_graph())
-    for record, attribute in (
-        (packed.metadata, "version"),
-        (packed.layouts[0], "offset"),
-    ):
-        with pytest.raises(FrozenInstanceError):
-            setattr(record, attribute, 3)
-
-
-def test_allocator_receives_variable_batch_capacities() -> None:
-    """Request current sizes on each call without assuming fixed graph shapes."""
-    observed: list[int] = []
-
-    def allocate(requirements: tuple[BufferRequirement, ...]) -> tuple[Tensor, ...]:
-        assert len(requirements) == 1
-        observed.append(requirements[0].elements)
-        return tuple(
-            torch.empty(requirement.elements + 2, dtype=requirement.dtype)
-            for requirement in requirements
-        )
-
-    for rows in (2, 5, 1):
-        graph = HeteroData()
-        graph["rows"].x = torch.arange(rows * 3, dtype=torch.float32).reshape(rows, 3)
-        packed = pack_hetero_batch(graph, allocate=allocate)
-        _assert_graph(unpack_hetero_batch(packed), graph)
-    assert observed == [6, 15, 3]
-
-
-@pytest.mark.parametrize("failure", ["decreasing", "dtype", "rank"])
-def test_invalid_nested_offsets_rejected(failure: str) -> None:
-    """Reject corrupt ragged offsets beyond the constructors' weak assertions."""
-    nested = MultiNestedTensor(
-        num_rows=2,
-        num_cols=1,
-        values=torch.tensor([1, 2]),
-        offset=torch.tensor([0, 2, 2]),
-    )
-    if failure == "decreasing":
-        nested.offset = torch.tensor([0, 3, 2])
-    elif failure == "dtype":
-        nested.offset = nested.offset.float()
-    else:
-        nested.values = nested.values.reshape(1, 2)
-    graph = HeteroData()
-    graph["rows"].y = nested
-    with pytest.raises((ValueError, TypeError)):
-        unpack_hetero_batch(pack_hetero_batch(graph))
-
-
-def test_invalid_embedding_offsets_rejected() -> None:
-    """Reject column offsets extending beyond the embedding's feature width."""
-    nested = MultiEmbeddingTensor(
-        num_rows=2,
-        num_cols=1,
-        values=torch.ones(2, 2),
-        offset=torch.tensor([0, 2]),
-    )
-    nested.offset = torch.tensor([0, 9])
-    graph = HeteroData()
-    graph["rows"].features = nested
-    with pytest.raises((ValueError, TypeError)):
-        unpack_hetero_batch(pack_hetero_batch(graph))
-
-
-def test_native_tokenized_feature_dictionary_roundtrip() -> None:
-    """Retain token IDs and attention masks under native TorchFrame enum keys."""
+def test_tokenized_features_preserve_shared_offsets() -> None:
+    """Coalesce token IDs and masks while keeping a shared offsets tensor."""
     offset = torch.tensor([0, 2, 3])
-    token_ids = MultiNestedTensor(
-        num_rows=2,
-        num_cols=1,
-        values=torch.tensor([7, 8, 9]),
-        offset=offset,
-    )
-    attention_mask = MultiNestedTensor(
-        num_rows=2,
-        num_cols=1,
-        values=torch.tensor([True, True, False]),
-        offset=offset,
-    )
-    graph = HeteroData()
-    graph["rows"].tf = TensorFrame(
-        {
-            stype.text_tokenized: {
-                "input_ids": token_ids,
-                "attention_mask": attention_mask,
-            }
-        },
+    ids = MultiNestedTensor(2, 1, torch.tensor([7, 8, 9]), offset)
+    mask = MultiNestedTensor(2, 1, torch.tensor([True, True, False]), offset)
+    data = HeteroData()
+    data["rows"].tf = TensorFrame(
+        {stype.text_tokenized: {"input_ids": ids, "attention_mask": mask}},
         {stype.text_tokenized: ["text"]},
         num_rows=2,
     )
-    decoded = unpack_hetero_batch(pack_hetero_batch(graph))
-    _assert_graph(decoded, graph)
-    key = next(iter(decoded["rows"].tf.feat_dict))
-    assert key is stype.text_tokenized
-    features = decoded["rows"].tf.feat_dict[key]
-    assert features["input_ids"].offset is features["attention_mask"].offset
 
+    coalesce_hetero_batch(data)
 
-@pytest.mark.parametrize("cycle", ["dict", "list", "frame"])
-def test_cyclic_metadata_rejected(cycle: str) -> None:
-    """Fail explicitly when extra attributes reference their containing objects."""
-    graph = _single_tensor_graph()
-    if cycle == "dict":
-        values: dict[str, object] = {}
-        values["self"] = values
-        graph["rows"].metadata = values
-    elif cycle == "list":
-        items: list[object] = []
-        items.append(items)
-        graph["rows"].metadata = items
-    else:
-        graph["rows"].tf = TensorFrame({}, {}, num_rows=2)
-        graph["rows"].tf.extra = {"self": graph["rows"].tf}
-    with pytest.raises(ValueError, match="Cyclic"):
-        pack_hetero_batch(graph)
-
-
-def test_global_attributes_cannot_mask_node_stores() -> None:
-    """Reject conflicting global/node names with a contract error."""
-    packed = pack_hetero_batch(_single_tensor_graph())
-    global_attributes = replace(packed.metadata.globals, items=(("rows", 3),))
-    metadata = replace(packed.metadata, globals=global_attributes)
-    with pytest.raises(ValueError):
-        unpack_hetero_batch(replace(packed, metadata=metadata))
-
-
-@pytest.mark.parametrize("failure", ["column_name", "feature_value"])
-def test_invalid_frame_fields_rejected(failure: str) -> None:
-    """Reject malformed feature metadata before TensorFrame attribute access."""
-    frame = TensorFrame(
-        {Stype.numerical: torch.ones(2, 1)},
-        {Stype.numerical: ["value"]},
-        num_rows=2,
-    )
-    if failure == "column_name":
-        frame.col_names_dict[Stype.numerical] = cast(list[str], [17])
-    else:
-        frame.feat_dict[Stype.numerical] = np.ones((2, 1))
-    graph = HeteroData()
-    graph["rows"].tf = frame
-    with pytest.raises((TypeError, ValueError)):
-        unpack_hetero_batch(pack_hetero_batch(graph))
+    assert ids.offset is mask.offset
+    assert ids.values.is_shared() and mask.values.is_shared()
+    torch.testing.assert_close(ids.values, torch.tensor([7, 8, 9]))
 
 
 @pytest.mark.parametrize("kind", ["nested", "embedding"])
-@pytest.mark.parametrize("empty_dimension", ["rows", "columns", "both"])
-def test_standard_empty_multitensor_slices_roundtrip(
-    kind: str,
-    empty_dimension: str,
-) -> None:
-    """Keep the rank-one empty values generated by standard multi-tensor slices."""
-    source: MultiNestedTensor | MultiEmbeddingTensor
-    if kind == "nested":
-        source = MultiNestedTensor(
-            num_rows=2,
-            num_cols=2,
-            values=torch.tensor([1, 2, 3]),
-            offset=torch.tensor([0, 1, 1, 3, 3]),
-        )
-    else:
-        source = MultiEmbeddingTensor.from_tensor_list(
-            [torch.ones(2, 2), torch.ones(2, 1)]
-        )
-    if empty_dimension in {"rows", "both"}:
+@pytest.mark.parametrize("dimension", ["rows", "columns", "both"])
+def test_empty_ragged_and_embedding_slices(kind: str, dimension: str) -> None:
+    """Preserve standard empty TorchFrame representations without decoding them."""
+    source = (
+        MultiNestedTensor(2, 2, torch.tensor([1, 2, 3]), torch.tensor([0, 1, 1, 3, 3]))
+        if kind == "nested"
+        else MultiEmbeddingTensor.from_tensor_list([torch.ones(2, 2), torch.ones(2, 1)])
+    )
+    if dimension in {"rows", "both"}:
         source = source.narrow(dim=0, start=0, length=0)
-    if empty_dimension in {"columns", "both"}:
+    if dimension in {"columns", "both"}:
         source = source.narrow(dim=1, start=0, length=0)
-    assert source.values.ndim == 1
+    data = HeteroData()
+    data["rows"].features = source
+
+    coalesce_hetero_batch(data)
+
+    assert data["rows"].features is source
     assert source.values.numel() == 0
-    graph = HeteroData()
-    graph["rows"].features = source
-    _assert_graph(unpack_hetero_batch(pack_hetero_batch(graph)), graph)
 
 
-def test_standard_empty_sequence_tensor_frame_roundtrip() -> None:
-    """Retain sequence column widths when row filtering produces an empty frame."""
-    source = MultiEmbeddingTensor.from_tensor_list(
-        [torch.ones(2, 2), torch.ones(2, 1)]
-    ).narrow(dim=0, start=0, length=0)
-    graph = HeteroData()
-    graph["rows"].tf = TensorFrame(
-        {Stype.sequence: source},
-        {Stype.sequence: ["first", "second"]},
-        num_rows=0,
-    )
-    _assert_graph(unpack_hetero_batch(pack_hetero_batch(graph)), graph)
+def test_reject_non_graph_collator_output() -> None:
+    """Fail in the worker when a runtime collator returns another value type."""
+    with pytest.raises(TypeError, match="HeteroData"):
+        coalesce_hetero_batch(cast(HeteroData, None))
 
 
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("empty", [False, True])
-def test_roundtrip_preserves_original_directional_edges(
-    packed: bool, empty: bool
-) -> None:
-    """Retain private directional edges separately from bidirectional edges."""
-    graph = HeteroData()
-    graph["node"].num_nodes = 2
-    edge_type = ("node", "links", "node")
-    store = graph[edge_type]
-    store.edge_index = torch.tensor([[0, 1], [1, 0]])
-    original = (
-        torch.empty((2, 0), dtype=torch.int64) if empty else store.edge_index[:, :1]
-    )
-    store._orig_edge_index = original
-    graph.original_edges = original
-    assert "_orig_edge_index" not in store
-
-    result = (
-        unpack_hetero_batch(pack_hetero_batch(graph))
-        if packed
-        else restore_hetero_batch(describe_hetero_batch(graph))
-    )
-
-    torch.testing.assert_close(result[edge_type].edge_index, store.edge_index)
-    torch.testing.assert_close(result[edge_type]._orig_edge_index, original)
-    assert "_orig_edge_index" not in result[edge_type]
-    assert result[edge_type]._orig_edge_index is result.original_edges
-
-
-def test_default_buffers_use_cpu_under_ambient_device() -> None:
-    """Pack CPU input even when the ambient allocation device is not CPU."""
-    graph = _single_tensor_graph()
-
-    with torch.device("meta"):
-        packed = pack_hetero_batch(graph)
-        result = unpack_hetero_batch(packed)
-
-    assert all(buffer.device.type == "cpu" for buffer in packed.buffers)
-    _assert_graph(result, graph)
+def test_non_tensor_metadata_uses_native_pickle_behavior() -> None:
+    """Keep opaque pickleable metadata without an allowlist or custom schema."""
+    data = _single_tensor_graph()
+    metadata = range(3)
+    data.extra_metadata = metadata
+    coalesce_hetero_batch(data)
+    assert data.extra_metadata is metadata
+    restored = pickle.loads(pickle.dumps(data))
+    assert restored.extra_metadata == metadata
