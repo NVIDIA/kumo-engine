@@ -140,7 +140,7 @@ See `docker/compose/README.md` for full details.
 | `kumo/kumo-backend-cpu` | `Dockerfile.kumo_backend_cpu` | REST (8000/8001), data + ML temporal workers, pool controller |
 | `kumo/kumo-backend-gpu` | `Dockerfile.kumo_backend_gpu` | Pool worker (spawns kumo-auto/kumo-pred GPU subprocesses) |
 | `kumo/kumo-ui` | `Dockerfile.ui` | React static build + nginx |
-| `temporalio/server:1.31.1`, `temporalio/admin-tools:1.31.1` | Upstream Temporal images | Defaults can be overridden during AMI bake |
+| `temporalio/server:1.31.6`, `temporalio/admin-tools:1.31.6` | Upstream Temporal images | Defaults can be overridden during AMI bake |
 | `prom/prometheus:v2.53.4` | Public | Metrics collection |
 | `jaegertracing/all-in-one:1.76.0` | Public | Trace collection |
 | `nginx:1.29.7` | Public | Reverse proxy / TLS termination |
@@ -176,8 +176,8 @@ temporal_visibility_db_name: temporal_visibility
 postgres_sslmode: verify-full
 postgres_sslrootcert: /opt/kumo/secrets/postgres-ca.pem
 # Optional for private mirrored images:
-temporal_server_image: registry.example.com/temporalio/server:1.31.1
-temporal_admin_tools_image: registry.example.com/temporalio/admin-tools:1.31.1
+temporal_server_image: registry.example.com/temporalio/server:1.31.6
+temporal_admin_tools_image: registry.example.com/temporalio/admin-tools:1.31.6
 ```
 
 For air-gapped builds that bake mirrored Temporal images into the AMI, pass the
@@ -185,8 +185,8 @@ same image names to Packer:
 
 ```bash
 packer build \
-  -var temporal_server_image=registry.example.com/temporalio/server:1.31.1 \
-  -var temporal_admin_tools_image=registry.example.com/temporalio/admin-tools:1.31.1 \
+  -var temporal_server_image=registry.example.com/temporalio/server:1.31.6 \
+  -var temporal_admin_tools_image=registry.example.com/temporalio/admin-tools:1.31.6 \
   -var kumo_image_tag=<commit-sha> \
   kumo-singlehost.pkr.hcl
 ```
