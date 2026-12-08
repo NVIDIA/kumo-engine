@@ -404,7 +404,12 @@ On a stage root, `LIST @DB.SCHEMA.STAGE/kumo/predictions/` names the same direct
 
 Both platforms monitor the evaluated rows exported to a table with `write_mode=WriteMode.APPEND` (required for both: it adds `PREDICTION_ID` and `BUNDLE_ID`, so the table keeps every evaluation); neither monitors link prediction, ranking, multilabel or forecasting outputs. The recipes below cover binary classification and regression; for multiclass, Snowflake needs string `CLASS` and `TARGET` columns (untested). They have no baseline table: drift against training comes from kumo's `score_drift` (`drift/*` on the prediction run), so Databricks drifts day over day and Snowflake reports realized quality only. Both recipes are untested until re-run without a baseline.
 
-**Databricks (Data Quality Monitoring, inference log).** Add `"databricks-sdk>=0.68"` to the `%pip install` that installs kumo-engine (see the [Quickstart](#databricks)). The classification monitor reads `TARGET_PRED`, so the run needs a threshold (passed or stored):
+**Databricks (Data Quality Monitoring, inference log).** The monitor calls need `databricks-sdk>=0.68`: add it to the `%pip install` that installs kumo-engine (see the [Quickstart](#databricks)).
+
+> [!NOTE]
+> On Runtime 17.3 LTS ML, this upgrades protobuf to 7.x, which the runtime's Feature Engineering client doesn't support, so `databricks.feature_engineering` fails to import in that notebook. To avoid that, run the `WorkspaceClient` calls in a separate notebook or job task that installs only `databricks-sdk>=0.68`.
+
+The classification monitor reads `TARGET_PRED`, so the run needs a threshold (passed or stored):
 
 ```python
 from databricks.sdk import WorkspaceClient
