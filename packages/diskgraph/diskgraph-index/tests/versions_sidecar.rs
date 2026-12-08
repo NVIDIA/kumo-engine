@@ -199,8 +199,8 @@ fn round_trip_version_lookup() {
             "timestamp_unit": "seconds",
             "history_spec": {"tables": {"Users": {}}},
             "tables": {"Users": {"changed_columns": ["name", "score"], "shards": [
-                {"shard": 0, "nodes": 10, "versioned_nodes": 1, "versions": 1},
-                {"shard": 1, "nodes": 8, "versioned_nodes": 1, "versions": 3}
+                {"shard": 0, "nodes": 10, "versioned_nodes": 1, "versions": 1, "min_changed_at": 50, "max_changed_at": 50},
+                {"shard": 1, "nodes": 8, "versioned_nodes": 1, "versions": 3, "min_changed_at": 100, "max_changed_at": 200}
             ]}}
         })
     );
@@ -807,4 +807,225 @@ fn row_at_handles_more_than_16_changed_columns() {
     out.clear();
     assert_eq!(sv.row_at(2, 5, &base_row, &decoder, &mut out).unwrap(), Some(2));
     assert_eq!(out, v0_row);
+}
+
+#[test]
+fn visit_versions_in_range_and_change_ticks_match_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let stored = table.stored();
+
+    // Node 0: unversioned.
+    // Node 1: 4 ticks [100, 200, 300, 400] (inline stack path).
+    // Node 2: 40 ticks [10, 20, ..., 400] (heap path > 32 ticks).
+    let ticks_1 = [100i64, 200, 300, 400];
+    let rows_1: Vec<Vec<u8>> = [1.0, 2.0, 3.0, 4.0]
+        .iter()
+        .map(|&s| table.row(Some("carol"), Some(s)))
+        .collect();
+    let series_1: Vec<(usize, Vec<u8>)> = rows_1
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i, r.clone()))
+        .collect();
+
+    let ticks_2: Vec<i64> = (1..=40).map(|i| i * 10).collect();
+    let rows_2: Vec<Vec<u8>> = (0..40)
+        .map(|i| table.row(Some("carol"), Some(100.0 + i as f64)))
+        .collect();
+    let series_2: Vec<(usize, Vec<u8>)> = rows_2
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i, r.clone()))
+        .collect();
+
+    let mut batch = EntryBatch::default();
+    table.push(&mut batch, 1, &ticks_1, &[(2, series_1)]).unwrap();
+    table.push(&mut batch, 2, &ticks_2, &[(2, series_2)]).unwrap();
+
+    write(dir.path(), &users(vec![shard(0, 10, vec![batch])])).unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let sv = versions["Users"].shard(0).unwrap();
+
+    let mut scratch = Vec::new();
+
+    // Unversioned node 0 yields (0, None, None, base) once for non-empty ranges, nothing for empty.
+    let mut visited_0 = Vec::new();
+    let cont = sv
+        .visit_versions_in_range(0, Some(50), 150, &stored, &table.decoder, &mut scratch, |v, vf, vt, row| {
+            visited_0.push((v, vf, vt, row.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+    assert!(cont);
+    assert_eq!(visited_0, vec![(0, None, None, stored.clone())]);
+
+    let mut visited_0_empty = Vec::new();
+    sv.visit_versions_in_range(0, Some(150), 150, &stored, &table.decoder, &mut scratch, |v, vf, vt, _| {
+        visited_0_empty.push((v, vf, vt));
+        Ok(true)
+    })
+    .unwrap();
+    assert!(visited_0_empty.is_empty());
+
+    let mut ticks_0 = Vec::new();
+    sv.change_ticks_in_range(0, None, 1000, &mut ticks_0).unwrap();
+    assert!(ticks_0.is_empty());
+
+    // Oracle check across boundary grid for both node 1 (inline) and node 2 (heap > 32 ticks).
+    let check_node = |local: u64, ticks: &[i64], old_rows: &[Vec<u8>]| {
+        let m = ticks.len();
+        let mut points: Vec<i64> = vec![-100, 0, 500];
+        for &t in ticks {
+            points.extend([t - 1, t, t + 1]);
+        }
+        points.sort_unstable();
+        points.dedup();
+
+        let lo_opts: Vec<Option<i64>> = std::iter::once(None)
+            .chain(points.iter().copied().map(Some))
+            .collect();
+
+        let mut scratch = Vec::new();
+        for &lo in &lo_opts {
+            for &hi in &points {
+                let mut got = Vec::new();
+                let cont = sv
+                    .visit_versions_in_range(
+                        local,
+                        lo,
+                        hi,
+                        &stored,
+                        &table.decoder,
+                        &mut scratch,
+                        |v, vf, vt, row| {
+                            got.push((v, vf, vt, row.to_vec()));
+                            Ok(true)
+                        },
+                    )
+                    .unwrap();
+                assert!(cont);
+
+                let mut want = Vec::new();
+                if lo.map_or(true, |l| l < hi) {
+                    let lo_inc = lo.map(|l| l + 1);
+                    // v = 0: [ticks[m-1], +inf)
+                    if ticks[m - 1] <= hi {
+                        want.push((0u32, Some(ticks[m - 1]), None, stored.clone()));
+                    }
+                    // v in 1..m: [ticks[m-1-v], ticks[m-v])
+                    for v in 1..m {
+                        let vf = ticks[m - 1 - v];
+                        let vt = ticks[m - v];
+                        if vf <= hi && lo_inc.map_or(true, |l| vt > l) {
+                            want.push((v as u32, Some(vf), Some(vt), old_rows[m - v].clone()));
+                        }
+                    }
+                    // v = m: (-inf, ticks[0])
+                    if lo_inc.map_or(true, |l| ticks[0] > l) {
+                        want.push((m as u32, None, Some(ticks[0]), old_rows[0].clone()));
+                    }
+                }
+                assert_eq!(got, want, "local={local} lo={lo:?} hi={hi}");
+
+                // change_ticks_in_range oracle (descending)
+                let mut got_ticks = Vec::new();
+                sv.change_ticks_in_range(local, lo, hi, &mut got_ticks)
+                    .unwrap();
+                let want_ticks: Vec<i64> = if lo.map_or(true, |l| l < hi) {
+                    ticks
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&t| t <= hi && lo.map_or(true, |l| t > l))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(got_ticks, want_ticks, "ticks local={local} lo={lo:?} hi={hi}");
+            }
+        }
+    };
+
+    check_node(1, &ticks_1, &rows_1);
+    check_node(2, &ticks_2, &rows_2);
+
+    // Verify early stop when on_version returns Ok(false).
+    let mut stopped_at = Vec::new();
+    let cont = sv
+        .visit_versions_in_range(1, None, 500, &stored, &table.decoder, &mut scratch, |v, _, _, _| {
+            stopped_at.push(v);
+            Ok(stopped_at.len() < 2)
+        })
+        .unwrap();
+    assert!(!cont);
+    assert_eq!(stopped_at, vec![0, 1]);
+}
+
+#[test]
+fn visit_versions_in_range_discrete_tick_boundary_and_sentinel_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let stored = table.stored();
+
+    // Node 0: interval [50, 101) (v=1) and [101, +inf) (v=0)
+    // Node 1: interval [50, 102) (v=1) and [102, +inf) (v=0)
+    // Node 2: includes i64::MIN and i64::MAX sentinels around tick 150
+    let mut batch = EntryBatch::default();
+    let r50 = table.row(Some("carol"), Some(50.0));
+    let r_old = table.row(Some("carol"), Some(10.0));
+    table
+        .push(
+            &mut batch,
+            0,
+            &[50, 101],
+            &[(2, vec![(0, r_old.clone()), (1, r50.clone())])],
+        )
+        .unwrap();
+    table
+        .push(
+            &mut batch,
+            1,
+            &[50, 102],
+            &[(2, vec![(0, r_old.clone()), (1, r50.clone())])],
+        )
+        .unwrap();
+    table
+        .push(
+            &mut batch,
+            2,
+            &[i64::MIN, 150, i64::MAX],
+            &[(2, vec![(0, r_old), (1, r50.clone()), (2, r50)])],
+        )
+        .unwrap();
+
+    write(dir.path(), &users(vec![shard(0, 10, vec![batch])])).unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let sv = versions["Users"].shard(0).unwrap();
+    let mut scratch = Vec::new();
+
+    // Window (100, 200] has earliest discrete tick 101:
+    // [50, 101) does NOT contain tick 101 -> NOT yielded (only v=0 [101, +inf)).
+    let mut v0 = Vec::new();
+    sv.visit_versions_in_range(0, Some(100), 200, &stored, &table.decoder, &mut scratch, |v, vf, vt, _| {
+        v0.push((v, vf, vt));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(v0, vec![(0, Some(101), None)]);
+
+    // [50, 102) DOES contain tick 101 -> IS yielded along with v=0 [102, +inf).
+    let mut v1 = Vec::new();
+    sv.visit_versions_in_range(1, Some(100), 200, &stored, &table.decoder, &mut scratch, |v, vf, vt, _| {
+        v1.push((v, vf, vt));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(v1, vec![(0, Some(102), None), (1, Some(50), Some(102))]);
+
+    // change_ticks_in_range filters both i64::MIN and i64::MAX sentinels.
+    let mut ticks = Vec::new();
+    sv.change_ticks_in_range(2, None, i64::MAX, &mut ticks)
+        .unwrap();
+    assert_eq!(ticks, vec![150]);
 }

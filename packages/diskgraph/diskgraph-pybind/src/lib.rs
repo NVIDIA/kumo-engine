@@ -1201,11 +1201,16 @@ impl SamplerEngine {
                     )
                 })?
                 .extract()?;
+            let anchor_time: Option<i64> = match dict.get_item("anchor_time")? {
+                Some(val) if !val.is_none() => Some(val.extract()?),
+                _ => None,
+            };
 
             req_batch.push(FeatureRequest {
                 node_type,
                 node_ids,
                 feature_names,
+                anchor_time,
             });
         }
 
@@ -1241,9 +1246,10 @@ impl SamplerEngine {
                         }
                     };
 
-                    if let Err(e) = engine.fetch_features_for_type(
+                    if let Err(e) = engine.fetch_features_for_type_at_time(
                         node_type_id,
                         &feature_req.node_ids,
+                        feature_req.anchor_time,
                         &feature_req.feature_names,
                         &mut handler,
                     ) {
@@ -2251,6 +2257,138 @@ fn validated_index_resume_progress(output_dir: &str) -> PyResult<Option<Vec<Stri
         .map_err(|e| DiskgraphCorruptionError::new_err(e.to_string()))
 }
 
+/// Read-only inspection of versioned tables and mutable foreign keys in an index.
+///
+/// Returns JSON `{"tables": {"<tbl>": {"changed_columns": [...], "mutable_fkeys": [...],
+/// "min_changed_at": <i64>?, "max_changed_at": <i64>?, "timestamp_unit": "<unit>"?}}}`.
+/// `min_changed_at`, `max_changed_at`, and `timestamp_unit` are omitted when no change
+/// timestamps are recorded for a table.
+/// If neither `versions/manifest.json` nor `versions/_edges/manifest.json` exists, returns
+/// `{"tables":{}}`.
+#[pyfunction]
+fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
+    use diskgraph_index::edge_versions::{
+        EdgeVersionDirection, EdgeVersionsManifest, EDGE_VERSIONS_DIR,
+        EDGE_VERSIONS_MANIFEST_FILENAME,
+    };
+    use diskgraph_index::versions::{VersionsManifest, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize, Default)]
+    struct TableInfo {
+        changed_columns: Vec<String>,
+        mutable_fkeys: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min_changed_at: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_changed_at: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp_unit: Option<diskgraph_core::time::TimeUnit>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Payload {
+        tables: BTreeMap<String, TableInfo>,
+    }
+
+    let root = std::path::Path::new(index_dir);
+    let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
+
+    let versions_manifest_path = root.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
+    match std::fs::read(&versions_manifest_path) {
+        Ok(bytes) => {
+            let manifest: VersionsManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                DiskgraphDataError::new_err(format!(
+                    "failed to parse {}: {e}",
+                    versions_manifest_path.display()
+                ))
+            })?;
+            let unit = manifest.timestamp_unit;
+            for (name, meta) in manifest.tables {
+                let entry = tables.entry(name).or_default();
+                entry.changed_columns = meta.changed_columns;
+                for shard in &meta.shards {
+                    if let Some(t) = shard.min_changed_at {
+                        entry.min_changed_at =
+                            Some(entry.min_changed_at.map_or(t, |v| v.min(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                    if let Some(t) = shard.max_changed_at {
+                        entry.max_changed_at =
+                            Some(entry.max_changed_at.map_or(t, |v| v.max(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DiskgraphSystemError::new_err(format!(
+                "failed to read {}: {err}",
+                versions_manifest_path.display()
+            )));
+        }
+    }
+
+    let edge_manifest_path = root
+        .join(VERSIONS_DIR)
+        .join(EDGE_VERSIONS_DIR)
+        .join(EDGE_VERSIONS_MANIFEST_FILENAME);
+    match std::fs::read(&edge_manifest_path) {
+        Ok(bytes) => {
+            let manifest: EdgeVersionsManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                DiskgraphDataError::new_err(format!(
+                    "failed to parse {}: {e}",
+                    edge_manifest_path.display()
+                ))
+            })?;
+            let unit = manifest.timestamp_unit;
+            for (rel_name, meta) in manifest.relations {
+                if meta.direction != EdgeVersionDirection::Forward {
+                    continue;
+                }
+                let src_prefix = format!("{}_", meta.src_type);
+                let dst_marker = format!("_to_{}_", meta.dst_type);
+                let fk_col = rel_name
+                    .strip_prefix(&src_prefix)
+                    .and_then(|rest| rest.split_once(&dst_marker).map(|(col, _)| col.to_string()))
+                    .filter(|col| !col.is_empty())
+                    .unwrap_or(rel_name);
+                let entry = tables.entry(meta.src_type).or_default();
+                if !entry.mutable_fkeys.contains(&fk_col) {
+                    entry.mutable_fkeys.push(fk_col);
+                }
+                for shard in &meta.shards {
+                    if let Some(t) = shard.min_changed_at {
+                        entry.min_changed_at =
+                            Some(entry.min_changed_at.map_or(t, |v| v.min(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                    if let Some(t) = shard.max_changed_at {
+                        entry.max_changed_at =
+                            Some(entry.max_changed_at.map_or(t, |v| v.max(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(DiskgraphSystemError::new_err(format!(
+                "failed to read {}: {err}",
+                edge_manifest_path.display()
+            )));
+        }
+    }
+
+    for info in tables.values_mut() {
+        info.mutable_fkeys.sort();
+    }
+
+    serde_json::to_string(&Payload { tables })
+        .map_err(|e| DiskgraphSystemError::new_err(format!("failed to serialize versioned_tables_info: {e}")))
+}
+
 #[pymodule]
 #[pyo3(name = "_c")]
 fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2289,6 +2427,7 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_versions, m)?)?;
     m.add_function(wrap_pyfunction!(materialize_event_tables, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_with_history, m)?)?;
+    m.add_function(wrap_pyfunction!(versioned_tables_info, m)?)?;
     m.add_function(wrap_pyfunction!(new_index_build_id, m)?)?;
     m.add_class::<ExportConfig>()?;
     m.add_class::<FkeyConfig>()?;
@@ -2386,5 +2525,92 @@ mod tests {
                 report
             );
         });
+    }
+
+    #[test]
+    fn versioned_tables_info_reads_node_and_edge_manifests() {
+        use super::versioned_tables_info;
+        use diskgraph_core::time::TimeUnit;
+        use diskgraph_index::edge_versions::{
+            write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+            RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION,
+        };
+        use diskgraph_index::versions::{
+            TableVersionsMeta, VersionsManifest, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Absent manifests -> empty tables object
+        let empty: serde_json::Value =
+            serde_json::from_str(&versioned_tables_info(dir.path().to_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(empty, serde_json::json!({"tables": {}}));
+
+        // Write node versions manifest + edge versions manifest
+        let versions_dir = dir.path().join(VERSIONS_DIR);
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        let vm = VersionsManifest {
+            format_version: 2,
+            base_index_build_id: "b1".into(),
+            timestamp_unit: TimeUnit::Seconds,
+            history_spec: serde_json::json!({}),
+            tables: BTreeMap::from([(
+                "tickets".into(),
+                TableVersionsMeta {
+                    changed_columns: vec!["score".into(), "priority".into()],
+                    shards: vec![],
+                },
+            )]),
+        };
+        std::fs::write(
+            versions_dir.join(VERSIONS_MANIFEST_FILENAME),
+            serde_json::to_vec(&vm).unwrap(),
+        )
+        .unwrap();
+
+        let em = EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: "b1".into(),
+            timestamp_unit: TimeUnit::Seconds,
+            relations: BTreeMap::from([
+                (
+                    "tickets_group_id_to_groups_group_id".into(),
+                    RelationEdgeVersionsMeta {
+                        direction: EdgeVersionDirection::Forward,
+                        src_type: "tickets".into(),
+                        dst_type: "groups".into(),
+                        has_sort_key: false,
+                        shards: vec![],
+                    },
+                ),
+                (
+                    "tickets_group_id_to_groups_group_id_reverse".into(),
+                    RelationEdgeVersionsMeta {
+                        direction: EdgeVersionDirection::Reverse,
+                        src_type: "groups".into(),
+                        dst_type: "tickets".into(),
+                        has_sort_key: true,
+                        shards: vec![],
+                    },
+                ),
+            ]),
+        };
+        write_edge_manifest(&versions_dir.join(EDGE_VERSIONS_DIR), &em).unwrap();
+
+        let got: serde_json::Value =
+            serde_json::from_str(&versioned_tables_info(dir.path().to_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "tables": {
+                    "tickets": {
+                        "changed_columns": ["score", "priority"],
+                        "mutable_fkeys": ["group_id"]
+                    }
+                }
+            })
+        );
     }
 }

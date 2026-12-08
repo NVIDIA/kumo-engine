@@ -311,9 +311,10 @@ impl SamplerGateway {
                         return;
                     }
                 };
-                if let Err(e) = sampler.fetch_features_for_type(
+                if let Err(e) = sampler.fetch_features_for_type_at_time(
                     node_type_id,
                     &feature_req.node_ids,
+                    feature_req.anchor_time,
                     &feature_req.feature_names,
                     &mut output,
                 ) {

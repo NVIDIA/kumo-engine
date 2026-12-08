@@ -305,6 +305,7 @@ fn generated_plan(split: SplitSpec<Seconds>) -> DiskGraphTTPlan<Seconds> {
         lp_resolution: Some(lp_resolution),
         lp_rhs_is_temporal: false,
         fact_pseudo_time: Some(fact_spec()),
+        history_semantics: Default::default(),
     }
 }
 

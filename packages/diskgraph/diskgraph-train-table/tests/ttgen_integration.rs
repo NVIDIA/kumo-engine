@@ -1003,6 +1003,7 @@ fn g1_plan(stages: Vec<Stage<Seconds>>) -> DiskGraphTTPlan<Seconds> {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -1032,6 +1033,7 @@ fn g1_temporal(stages: Vec<Stage<Seconds>>, timestamps: Vec<i64>) -> DiskGraphTT
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -1087,6 +1089,7 @@ fn related_column_plan(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -2411,6 +2414,7 @@ fn integ_entity_time_col() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let groups = execute_and_group(&plan, &index);
     // alice: orders at 1050,1100,1200,1300 all in [1000,1500) → 4. eve: 0 orders.
@@ -2454,6 +2458,7 @@ fn integ_entity_valid_to_col() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let groups = execute_and_group(&plan, &index);
     // Window [1500,6500). alice: 0 (orders<1500). bob: 2100,2200→2. carol: 1600→1. dave: 3100,3200,3300→3.
@@ -2806,6 +2811,7 @@ fn integ_entity_create_time_metadata_fallback() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let groups = execute_and_group(&plan, &index);
 
@@ -2889,6 +2895,7 @@ fn integ_entity_end_time_metadata_fallback() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let groups = execute_and_group(&plan, &index);
 
@@ -3597,6 +3604,7 @@ fn integ_timeunit_months_calendar() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let groups = execute_and_group(&plan, &index);
@@ -3668,6 +3676,7 @@ fn integ_timeunit_years_calendar() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let groups = execute_and_group(&plan, &index);
@@ -4156,6 +4165,7 @@ fn integ_lag_timesteps_entity_include_bit() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let (receiver, handle) = execute(&plan, &index).unwrap();
     let rows = read_output_rows_with_bit(receiver);
@@ -4322,6 +4332,7 @@ fn g1_link_temporal(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -4972,6 +4983,7 @@ fn g2_link_temporal(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -5001,6 +5013,7 @@ fn g2_link_static(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -5500,6 +5513,7 @@ fn g3_link_temporal(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -5529,6 +5543,7 @@ fn g3_link_static(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -5755,6 +5770,7 @@ fn integ_g3_lp_entity_filter() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let (receiver, handle) = execute(&plan, &index).unwrap();
     let rows = read_output_rows_array(receiver);
@@ -5999,6 +6015,7 @@ fn integ_bp_pass_through() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let (receiver, handle) = execute(&plan, &index).unwrap();
@@ -6050,6 +6067,7 @@ fn integ_bp_pass_through_entity_is_null_filter() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let (receiver, handle) = execute(&plan, &index).unwrap();
@@ -6096,6 +6114,7 @@ fn integ_bp_pass_through_entity_in_filter_excludes_nulls() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let (receiver, handle) = execute(&plan, &index).unwrap();
@@ -6131,6 +6150,7 @@ fn integ_bp_pseudo_time_injection() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let (receiver, handle) = execute(&plan, &index).unwrap();
@@ -6260,6 +6280,7 @@ fn integ_bp_forecasting_multiple_lags() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let (receiver, handle) = execute(&plan, &index).unwrap();
@@ -6367,6 +6388,7 @@ fn integ_forecasting_training_future_labels() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -6513,6 +6535,7 @@ fn integ_forecasting_split_stats_use_future_labels() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -6617,6 +6640,7 @@ fn integ_forecasting_split_outputs_drop_horizon_tail_rows() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -6876,6 +6900,7 @@ fn orphan_ld_plan(target_entity_table: Option<String>) -> DiskGraphTTPlan<Second
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -6993,6 +7018,7 @@ fn integ_non_listdistinct_ignores_target_entity_table() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let (receiver, handle) = execute(&plan, &index).unwrap();
     let rows = read_output_rows(receiver);
@@ -7050,6 +7076,7 @@ fn orphan_ld_plan_with_row_filter(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -7772,6 +7799,7 @@ fn temporal_orphan_ld_plan(
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -9338,6 +9366,7 @@ fn integ_pass_b_respects_include_mask_e2e() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -9521,6 +9550,7 @@ fn integ_tt_forecasting_target_extraction() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -10504,6 +10534,7 @@ fn integ_forecasting_empty_count_distinct_target_is_zero() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();

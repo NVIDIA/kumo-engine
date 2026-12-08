@@ -848,6 +848,7 @@ use diskgraph_core::tt_builder::{
             },
             lp_rhs_is_temporal: false,
             fact_pseudo_time: None,
+            history_semantics: Default::default(),
         }
     }
 

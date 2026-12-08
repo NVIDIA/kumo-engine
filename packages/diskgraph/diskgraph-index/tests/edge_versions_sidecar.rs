@@ -1427,3 +1427,353 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn forward_visit_in_range_and_change_ticks_match_oracle() {
+    for has_sort_key in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_dir = dir.path().join(if has_sort_key { "fwd_sk" } else { "fwd_nosk" });
+
+        // Local 1 has initial pre-history sentinel i64::MIN, a NULL_DST gap at [200, 300),
+        // and transitions at 100, 200, 300, 400. Local 0 is absent.
+        let times = vec![i64::MIN, 100, 200, 300, 400];
+        let dsts = vec![10, 20, NULL_DST, 30, 40];
+        let sort_keys = if has_sort_key {
+            vec![1000, 2000, 0, 3000, 4000]
+        } else {
+            vec![]
+        };
+
+        let mut writer = ForwardShardWriter::create(&shard_dir, 0, 4, has_sort_key).unwrap();
+        writer
+            .push(&ForwardEdgeEntry {
+                local: 1,
+                times: times.clone(),
+                dsts: dsts.clone(),
+                sort_keys: sort_keys.clone(),
+            })
+            .unwrap();
+        let meta = writer.finish().unwrap();
+        let reader =
+            ShardEdgeVersions::open(&shard_dir, &meta, EdgeVersionDirection::Forward, has_sort_key)
+                .unwrap();
+
+        // Absent node returns Ok(None) for forward_visit_in_range and pushes no change ticks.
+        assert_eq!(
+            reader
+                .forward_visit_in_range(0, None, 500, |_, _, _, _| Ok(true))
+                .unwrap(),
+            None
+        );
+        let mut absent_ticks = Vec::new();
+        reader
+            .forward_change_ticks_in_range(0, None, 500, &mut absent_ticks)
+            .unwrap();
+        assert!(absent_ticks.is_empty());
+
+        let points = [-10i64, 99, 100, 101, 199, 200, 201, 299, 300, 301, 399, 400, 401];
+        let lo_opts: Vec<Option<i64>> = std::iter::once(None)
+            .chain(points.iter().copied().map(Some))
+            .collect();
+
+        for &lo in &lo_opts {
+            for &hi in &points {
+                let mut got = Vec::new();
+                let present = reader
+                    .forward_visit_in_range(1, lo, hi, |ts, te, dst, sk| {
+                        got.push((ts, te, dst, sk));
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert_eq!(present, Some(()));
+
+                let mut want = Vec::new();
+                if lo.map_or(true, |l| l < hi) {
+                    let lo_inc = lo.map(|l| l + 1);
+                    for i in (0..times.len()).rev() {
+                        let ts = times[i];
+                        let te = times.get(i + 1).copied();
+                        if dsts[i] != NULL_DST
+                            && ts <= hi
+                            && lo_inc.map_or(true, |l| te.map_or(true, |e| e > l))
+                        {
+                            let sk = if has_sort_key { sort_keys[i] } else { 0 };
+                            want.push((ts, te, dsts[i], sk));
+                        }
+                    }
+                }
+                assert_eq!(got, want, "has_sort_key={has_sort_key} lo={lo:?} hi={hi}");
+
+                let mut got_ticks = Vec::new();
+                reader
+                    .forward_change_ticks_in_range(1, lo, hi, &mut got_ticks)
+                    .unwrap();
+                let want_ticks: Vec<i64> = if lo.map_or(true, |l| l < hi) {
+                    times
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&t| t != i64::MIN && t != i64::MAX && t <= hi && lo.map_or(true, |l| t > l))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    got_ticks, want_ticks,
+                    "ticks has_sort_key={has_sort_key} lo={lo:?} hi={hi}"
+                );
+            }
+        }
+
+        // Early exit on Ok(false) yields newest-first (descending)
+        let mut early = Vec::new();
+        reader
+            .forward_visit_in_range(1, None, 500, |_, _, dst, _| {
+                early.push(dst);
+                Ok(early.len() < 2)
+            })
+            .unwrap();
+        assert_eq!(early, vec![40, 30]);
+    }
+}
+
+#[test]
+fn reverse_visit_overlapping_matches_oracle_across_blocks() {
+    for has_sort_key in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_dir = dir.path().join(if has_sort_key { "rev_ov_sk" } else { "rev_ov_nosk" });
+
+        // 260 closed edges spanning 5 blocks + open edges (including bounce src_id=42).
+        let mut closed = Vec::new();
+        for i in 0..260usize {
+            let block = i / REV_BLOCK_SIZE;
+            let (t_start, t_end) = match block {
+                0 => (900 - (i as i64), 950 - (i as i64) / 2),
+                1 => (600 - ((i - 64) as i64), 640 - ((i - 64) as i64) / 3),
+                2 => (400 - ((i - 128) as i64), 700),
+                3 => (200 - ((i - 192) as i64), 220 - ((i - 192) as i64) / 4),
+                _ => (50 - ((i - 256) as i64), 80),
+            };
+            let sk = if has_sort_key {
+                (1000 - (i as u64) * 3) << 16
+            } else {
+                0
+            };
+            closed.push(ReverseEdgeInterval {
+                src_id: 1000 + i as u64,
+                t_start,
+                t_end,
+                sort_key: sk,
+            });
+        }
+        // Bounced node 42: closed [100, 300) AND open [600, MAX)
+        closed.push(ReverseEdgeInterval {
+            src_id: 42,
+            t_start: 100,
+            t_end: 300,
+            sort_key: if has_sort_key { 500 << 16 } else { 0 },
+        });
+        let mut open = vec![
+            ReverseEdgeInterval {
+                src_id: 42,
+                t_start: 600,
+                t_end: i64::MAX,
+                sort_key: if has_sort_key { 500 << 16 } else { 0 },
+            },
+            ReverseEdgeInterval {
+                src_id: 7,
+                t_start: 150,
+                t_end: i64::MAX,
+                sort_key: if has_sort_key { 900 << 16 } else { 0 },
+            },
+            ReverseEdgeInterval {
+                src_id: 8,
+                t_start: i64::MIN,
+                t_end: i64::MAX,
+                sort_key: if has_sort_key { 200 << 16 } else { 0 },
+            },
+        ];
+
+        if has_sort_key {
+            closed.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+            open.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+        } else {
+            closed.sort_by_key(|e| (Reverse(e.t_start), e.src_id));
+            open.sort_by_key(|e| (Reverse(e.t_start), e.src_id));
+        }
+
+        let mut writer = ReverseShardWriter::create(&shard_dir, 0, 8, has_sort_key).unwrap();
+        writer
+            .push(&ReverseEdgeEntry {
+                local: 3,
+                open: open.clone(),
+                closed: closed.clone(),
+            })
+            .unwrap();
+        let meta = writer.finish().unwrap();
+        let reader =
+            ShardEdgeVersions::open(&shard_dir, &meta, EdgeVersionDirection::Reverse, has_sort_key)
+                .unwrap();
+
+        let windows: &[(Option<i64>, i64)] = &[
+            (None, 50),
+            (None, 1000),
+            (Some(0), 1000),
+            (Some(100), 300),
+            (Some(299), 300),
+            (Some(300), 599),
+            (Some(300), 600),
+            (Some(500), 650),
+            (Some(650), 650), // empty
+            (Some(800), 700), // empty
+        ];
+
+        for &(lo, hi) in windows {
+            let mut got = Vec::new();
+            reader
+                .reverse_visit_overlapping(3, lo, hi, None, None, |src, sk, ts, te| {
+                    got.push((src, sk, ts, te));
+                    Ok(true)
+                })
+                .unwrap();
+
+            let mut want: Vec<ReverseEdgeInterval> = if lo.map_or(true, |l| l < hi) {
+                let lo_inc = lo.map(|l| l + 1);
+                open.iter()
+                    .copied()
+                    .filter(|e| e.t_start <= hi)
+                    .chain(closed.iter().copied().filter(|e| {
+                        e.t_start <= hi && lo_inc.map_or(true, |l| e.t_end > l)
+                    }))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if has_sort_key {
+                want.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+            } else {
+                want.sort_by_key(|e| (Reverse(e.t_start), e.src_id));
+            }
+            let want_tuples: Vec<(u64, u64, i64, i64)> = want
+                .into_iter()
+                .map(|e| (e.src_id, if has_sort_key { e.sort_key } else { 0 }, e.t_start, e.t_end))
+                .collect();
+            assert_eq!(got, want_tuples, "has_sort_key={has_sort_key} lo={lo:?} hi={hi}");
+
+            // Check limit=3
+            let mut limited = Vec::new();
+            reader
+                .reverse_visit_overlapping(3, lo, hi, None, Some(3), |src, sk, ts, te| {
+                    limited.push((src, sk, ts, te));
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(limited, want_tuples.iter().take(3).copied().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn edge_versions_discrete_tick_boundary_and_sentinel_filtering() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Forward: interval [50, 101) -> dst 10 (NOT active in (100, 200]),
+    //          interval [50, 102) -> dst 20 (active at tick 101 in (100, 200]).
+    let fwd_dir = dir.path().join("fwd_boundary");
+    let mut fw = ForwardShardWriter::create(&fwd_dir, 0, 4, false).unwrap();
+    fw.push(&ForwardEdgeEntry {
+        local: 0,
+        times: vec![50, 101],
+        dsts: vec![10, NULL_DST],
+        sort_keys: vec![],
+    })
+    .unwrap();
+    fw.push(&ForwardEdgeEntry {
+        local: 1,
+        times: vec![50, 102],
+        dsts: vec![20, NULL_DST],
+        sort_keys: vec![],
+    })
+    .unwrap();
+    fw.push(&ForwardEdgeEntry {
+        local: 2,
+        times: vec![i64::MIN, 150, i64::MAX],
+        dsts: vec![1, 2, 3],
+        sort_keys: vec![],
+    })
+    .unwrap();
+    let fmeta = fw.finish().unwrap();
+    let fr = ShardEdgeVersions::open(&fwd_dir, &fmeta, EdgeVersionDirection::Forward, false).unwrap();
+
+    let mut f0 = Vec::new();
+    fr.forward_visit_in_range(0, Some(100), 200, |_, _, dst, _| {
+        f0.push(dst);
+        Ok(true)
+    })
+    .unwrap();
+    assert!(f0.is_empty(), "[50, 101) must NOT overlap (100, 200]");
+
+    let mut f1 = Vec::new();
+    fr.forward_visit_in_range(1, Some(100), 200, |_, _, dst, _| {
+        f1.push(dst);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(f1, vec![20], "[50, 102) MUST overlap (100, 200] at tick 101");
+
+    let mut fticks = Vec::new();
+    fr.forward_change_ticks_in_range(2, None, i64::MAX, &mut fticks)
+        .unwrap();
+    assert_eq!(fticks, vec![150]);
+
+    // Reverse: closed [50, 101) -> src 10 (NOT yielded for (100, 200]),
+    //          closed [50, 102) -> src 20 (yielded for (100, 200]).
+    let rev_dir = dir.path().join("rev_boundary");
+    let mut rw = ReverseShardWriter::create(&rev_dir, 0, 2, true).unwrap();
+    let mut closed = vec![
+        ReverseEdgeInterval {
+            src_id: 10,
+            t_start: 50,
+            t_end: 101,
+            sort_key: 500,
+        },
+        ReverseEdgeInterval {
+            src_id: 20,
+            t_start: 50,
+            t_end: 102,
+            sort_key: 400,
+        },
+        ReverseEdgeInterval {
+            src_id: 30,
+            t_start: 50,
+            t_end: 150,
+            sort_key: 900,
+        },
+    ];
+    closed.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+    rw.push(&ReverseEdgeEntry {
+        local: 0,
+        open: vec![],
+        closed,
+    })
+    .unwrap();
+    let rmeta = rw.finish().unwrap();
+    let rr = ShardEdgeVersions::open(&rev_dir, &rmeta, EdgeVersionDirection::Reverse, true).unwrap();
+
+    let mut r_all = Vec::new();
+    rr.reverse_visit_overlapping(0, Some(100), 200, None, None, |src, _, _, _| {
+        r_all.push(src);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(r_all, vec![30, 20], "[50, 101) must NOT overlap (100, 200]");
+
+    // With max_sort_key = Some(600), src 30 (sk=900) is binary-searched past in O(log N).
+    let mut r_bounded = Vec::new();
+    rr.reverse_visit_overlapping_with_max_sk(0, Some(100), 200, None, Some(600), None, |src, _, _, _| {
+        r_bounded.push(src);
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(r_bounded, vec![20]);
+}

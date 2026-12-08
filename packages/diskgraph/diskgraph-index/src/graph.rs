@@ -1658,12 +1658,22 @@ impl TableReader {
         self.versions.as_ref()?.shard(index).cloned()
     }
 
+    pub fn shard_versions_ref(&self, index: usize) -> Option<&ShardVersions> {
+        self.versions.as_ref()?.shard(index).map(Arc::as_ref)
+    }
+
     pub fn edge_versions_for_relation(&self, rel_idx: usize) -> Option<&Arc<RelationEdgeVersions>> {
         self.edge_versions.get(rel_idx)?.as_ref()
     }
 
     pub fn has_edge_versions(&self) -> bool {
         self.edge_versions.iter().any(Option::is_some)
+    }
+
+    pub fn has_forward_edge_versions(&self) -> bool {
+        self.edge_versions.iter().flatten().any(|ev| {
+            ev.direction() == crate::edge_versions::EdgeVersionDirection::Forward
+        })
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {

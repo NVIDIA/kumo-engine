@@ -51,6 +51,10 @@ pub struct ShardVersionsMeta {
     pub nodes: u64,
     pub versioned_nodes: u64,
     pub versions: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_changed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_changed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +75,8 @@ pub struct EntryBatch {
     bytes: Vec<u8>,
     entries: Vec<(u64, usize)>,
     versions: u64,
+    min_tick: Option<i64>,
+    max_tick: Option<i64>,
 }
 
 impl EntryBatch {
@@ -118,6 +124,15 @@ impl EntryBatch {
         }
         self.entries.push((local, self.bytes.len()));
         self.versions += m as u64;
+        let mut real_ticks = ticks
+            .iter()
+            .copied()
+            .filter(|&t| t != i64::MIN && t != i64::MAX);
+        if let Some(first) = real_ticks.next() {
+            let last = real_ticks.next_back().unwrap_or(first);
+            self.min_tick = Some(self.min_tick.map_or(first, |v| v.min(first)));
+            self.max_tick = Some(self.max_tick.map_or(last, |v| v.max(last)));
+        }
         Ok(())
     }
 }
@@ -182,6 +197,8 @@ pub struct ShardVersionsWriter {
     next_local: u64,
     versioned_nodes: u64,
     versions: u64,
+    min_changed_at: Option<i64>,
+    max_changed_at: Option<i64>,
 }
 
 impl ShardVersionsWriter {
@@ -208,6 +225,8 @@ impl ShardVersionsWriter {
             next_local: 0,
             versioned_nodes: 0,
             versions: 0,
+            min_changed_at: None,
+            max_changed_at: None,
         })
     }
 
@@ -228,6 +247,12 @@ impl ShardVersionsWriter {
         self.offset += batch.bytes.len() as u64;
         self.versioned_nodes += batch.entries.len() as u64;
         self.versions += batch.versions;
+        if let Some(t) = batch.min_tick {
+            self.min_changed_at = Some(self.min_changed_at.map_or(t, |v| v.min(t)));
+        }
+        if let Some(t) = batch.max_tick {
+            self.max_changed_at = Some(self.max_changed_at.map_or(t, |v| v.max(t)));
+        }
         Ok(())
     }
 
@@ -246,6 +271,8 @@ impl ShardVersionsWriter {
             nodes: self.nodes,
             versioned_nodes: self.versioned_nodes,
             versions: self.versions,
+            min_changed_at: self.min_changed_at,
+            max_changed_at: self.max_changed_at,
         })
     }
 }
@@ -412,6 +439,8 @@ fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
     let mut next_local = 0;
     let mut versioned_nodes = 0;
     let mut versions = 0;
+    let mut min_changed_at: Option<i64> = None;
+    let mut max_changed_at: Option<i64> = None;
     for batch in &shard.batches {
         for &(local, _) in &batch.entries {
             ensure!(
@@ -424,12 +453,20 @@ fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
         }
         versioned_nodes += batch.entries.len() as u64;
         versions += batch.versions;
+        if let Some(t) = batch.min_tick {
+            min_changed_at = Some(min_changed_at.map_or(t, |v| v.min(t)));
+        }
+        if let Some(t) = batch.max_tick {
+            max_changed_at = Some(max_changed_at.map_or(t, |v| v.max(t)));
+        }
     }
     Ok(ShardVersionsMeta {
         shard: shard.shard,
         nodes: shard.nodes,
         versioned_nodes,
         versions,
+        min_changed_at,
+        max_changed_at,
     })
 }
 
@@ -629,6 +666,132 @@ impl ShardVersions {
         splice_series(decoder, entry, m, version, base, out)
             .with_context(|| format!("local id {local} has no readable version {version}"))?;
         Ok(Some(version))
+    }
+
+    /// Visit every version of `local` whose validity interval overlaps `(lo_exclusive, hi_inclusive]`,
+    /// ordered newest to oldest (`version = 0` first).
+    ///
+    /// - If `local` has no versions, yields `(0, None, None, base)` once (unless the range is empty).
+    /// - Otherwise parses the tick header once and splices only versions overlapping the range
+    ///   (using `base` directly without splicing for `version = 0`).
+    /// - Stops early and returns `Ok(false)` if `on_version` returns `Ok(false)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn visit_versions_in_range<F>(
+        &self,
+        local: u64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        base: &[u8],
+        decoder: &RowPackDecoder,
+        scratch: &mut Vec<u8>,
+        mut on_version: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(u32, Option<i64>, Option<i64>, &[u8]) -> Result<bool>,
+    {
+        let Some(mut entry) = self.entry(local)? else {
+            if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+                return Ok(true);
+            }
+            return on_version(0, None, None, base);
+        };
+        if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+            return Ok(true);
+        }
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, newest_tick) = read_head(&mut entry).with_context(context)?;
+        let m_usize = m as usize;
+
+        const INLINE_TICKS: usize = 32;
+        let mut inline_ticks = [0i64; INLINE_TICKS];
+        let mut heap_ticks = if m_usize > INLINE_TICKS {
+            vec![0i64; m_usize]
+        } else {
+            Vec::new()
+        };
+        let desc_ticks: &mut [i64] = if m_usize <= INLINE_TICKS {
+            &mut inline_ticks[..m_usize]
+        } else {
+            &mut heap_ticks[..]
+        };
+
+        desc_ticks[0] = newest_tick;
+        let mut tick = newest_tick;
+        for slot in desc_ticks.iter_mut().skip(1) {
+            tick = older_tick(&mut entry, tick).with_context(context)?;
+            *slot = tick;
+        }
+
+        let lo_inclusive = lo_exclusive.map(|l| l + 1);
+
+        // v = 0: [ticks[m-1], +inf) == [desc_ticks[0], +inf)
+        if desc_ticks[0] <= hi_inclusive && !on_version(0, Some(desc_ticks[0]), None, base)? {
+            return Ok(false);
+        }
+
+        // v in 1..m: [desc_ticks[v], desc_ticks[v - 1])
+        for v in 1..m_usize {
+            let valid_to = desc_ticks[v - 1];
+            if lo_inclusive.is_some_and(|l| valid_to <= l) {
+                return Ok(true);
+            }
+            let valid_from = desc_ticks[v];
+            if valid_from <= hi_inclusive {
+                scratch.clear();
+                splice_series(decoder, entry, m, v as u32, base, scratch)
+                    .with_context(|| format!("local id {local} has no readable version {v}"))?;
+                if !on_version(v as u32, Some(valid_from), Some(valid_to), scratch)? {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // v = m: (-inf, ticks[0]) == (-inf, desc_ticks[m - 1])
+        let oldest_tick = desc_ticks[m_usize - 1];
+        if lo_inclusive.map_or(true, |l| oldest_tick > l) {
+            scratch.clear();
+            splice_series(decoder, entry, m, m, base, scratch)
+                .with_context(|| format!("local id {local} has no readable version {m}"))?;
+            if !on_version(m, None, Some(oldest_tick), scratch)? {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Append all change ticks `t` of `local` in `(lo_exclusive, hi_inclusive]` in descending order
+    /// (excluding `i64::MIN` and `i64::MAX` sentinels).
+    pub fn change_ticks_in_range(
+        &self,
+        local: u64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        out: &mut Vec<i64>,
+    ) -> Result<()> {
+        let Some(mut entry) = self.entry(local)? else {
+            return Ok(());
+        };
+        if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+            return Ok(());
+        }
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, mut tick) = read_head(&mut entry).with_context(context)?;
+        for step in 0..m {
+            if step > 0 {
+                tick = older_tick(&mut entry, tick).with_context(context)?;
+            }
+            if tick == i64::MIN || tick == i64::MAX {
+                continue;
+            }
+            if lo_exclusive.is_some_and(|l| tick <= l) {
+                break;
+            }
+            if tick <= hi_inclusive {
+                out.push(tick);
+            }
+        }
+        Ok(())
     }
 
     pub fn row<'a>(

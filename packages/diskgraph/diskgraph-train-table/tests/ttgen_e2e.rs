@@ -506,6 +506,7 @@ fn anchored_node_plan(timestamps: Vec<i64>) -> DiskGraphTTPlan<Seconds> {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -536,6 +537,7 @@ fn array_lp_plan() -> DiskGraphTTPlan<Seconds> {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -799,6 +801,7 @@ fn e2e_custom_tt_passthrough_full_pipeline() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -1209,6 +1212,7 @@ fn e2e_include_mask_forces_unused_across_phases() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -1297,6 +1301,7 @@ fn e2e_custom_tt_manual_split_column_full_pipeline() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -1405,6 +1410,7 @@ fn e2e_custom_tt_manual_split_column_multi_part_full_pipeline() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();
@@ -1544,6 +1550,7 @@ fn e2e_multi_entity_multi_target_pipeline() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
 
     let out_dir = tempfile::tempdir().unwrap();

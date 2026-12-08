@@ -14,6 +14,7 @@ use diskgraph_index::graph::TableReader;
 use diskgraph_index::layout::RelationLayout;
 use diskgraph_index::versions::ShardVersions;
 use diskgraph_rowpack::{IngestedType, RowPackDecodeScratch, RowPackDecoder, ValueRef};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::errors::{TTGenError, TTGenResult};
@@ -56,7 +57,7 @@ pub(crate) fn edge_version_override(
     relation_idx: usize,
     src_node: u64,
     tau: Option<i64>,
-) -> TTGenResult<Option<(Arc<ShardEdgeVersions>, u64, i64)>> {
+) -> TTGenResult<Option<(&ShardEdgeVersions, u64, i64)>> {
     let Some(rel_ev) = src_table.edge_versions_for_relation(relation_idx) else {
         return Ok(None);
     };
@@ -75,7 +76,7 @@ pub(crate) fn edge_version_override(
     if !shard_ev.contains(local).map_err(sidecar_error)? {
         return Ok(None);
     }
-    Ok(Some((Arc::clone(shard_ev), local, tau)))
+    Ok(Some((shard_ev.as_ref(), local, tau)))
 }
 
 /// Point-in-time fallible edge iteration consulting the edge-versions sidecar
@@ -109,13 +110,26 @@ pub(crate) fn iter_edge_at_checked(
             }
             EdgeVersionDirection::Reverse => {
                 let mut entries = Vec::new();
+                let max_sk = sort_key_range.map(|(_, hi)| hi);
+                let lo_sk = sort_key_range.and_then(|(lo, _)| lo);
+                let has_sk = shard_ev.has_sort_key();
                 shard_ev
-                    .reverse_visit_at(local, tau, None, None, |dst_node, sort_key| {
-                        if in_range(sort_key) {
-                            entries.push(EdgeEntry { dst_node, sort_key });
-                        }
-                        Ok(true)
-                    })
+                    .reverse_visit_at_with_max_sk(
+                        local,
+                        tau,
+                        None,
+                        max_sk,
+                        Some(1),
+                        |dst_node, sort_key| {
+                            if has_sk && lo_sk.is_some_and(|l| sort_key <= l) {
+                                return Ok(true);
+                            }
+                            if in_range(sort_key) {
+                                entries.push(EdgeEntry { dst_node, sort_key });
+                            }
+                            Ok(false)
+                        },
+                    )
                     .map_err(sidecar_error)?;
                 Ok(entries)
             }
@@ -276,6 +290,359 @@ pub(crate) fn traverse_and_accumulate_at_checked<F: FnMut(u64, u64) -> TTGenResu
     }
 }
 
+/// Traversal for `HistorySemantics::FactTime`:
+/// - First hop: if reverse mutable FK in sidecar, scans intervals overlapping `(win_lo, win_hi]`,
+///   checks `sort_key_window`, decodes `fact_ts` from `edge.sort_key_decoder` (falling back to
+///   `win_hi`), and accepts iff `t_start <= fact_ts && fact_ts < t_end`. Otherwise traverses at
+///   `Some(win_hi)` and decodes `fact_ts`.
+/// - Subsequent hops: traversed at `Some(fact_ts)`.
+/// - Passes `(final_dst, final_sort_key, fact_ts)` to `callback`.
+pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<bool>>(
+    start: u64,
+    path: &[ResolvedEdge],
+    sort_key_window: Option<SortKeyWindow>,
+    win_lo: Option<i64>,
+    win_hi: i64,
+    callback: &mut F,
+) -> TTGenResult<bool> {
+    if path.is_empty() {
+        return Ok(true);
+    }
+    let edge = &path[0];
+    let in_sk_window = |sk: u64| match sort_key_window {
+        Some((lo, hi)) => sk <= hi && lo.is_none_or(|l| sk > l),
+        None => true,
+    };
+    let is_forward_mutable_fk = edge
+        .src_table
+        .edge_versions_for_relation(edge.relation_idx)
+        .is_some_and(|ev| ev.direction() == EdgeVersionDirection::Forward);
+    let decode_fact_ts = |dst_node: u64, sk: u64| {
+        if is_forward_mutable_fk {
+            return win_hi;
+        }
+        if let Some(col_idx) = edge.exact_fact_time_col_idx {
+            if let Some(ts) = read_column_i64(&edge.dst_table, dst_node, col_idx) {
+                return ts;
+            }
+        }
+        edge.sort_key_decoder
+            .as_ref()
+            .and_then(|dec| dec.decode(sk).0)
+            .unwrap_or(win_hi)
+    };
+
+    if let Some((shard_ev, local, _)) =
+        edge_version_override(&edge.src_table, edge.relation_idx, start, Some(win_hi))?
+    {
+        if shard_ev.direction() == EdgeVersionDirection::Reverse {
+            let mut stopped = false;
+            let mut cb_err: Option<TTGenError> = None;
+            let has_sk = shard_ev.has_sort_key();
+            let max_sk = sort_key_window.map(|(_, hi)| hi);
+            // Pass limit = Some(1) and return Ok(true) ONLY to stop early (early-exit or error).
+            shard_ev
+                .reverse_visit_overlapping_with_max_sk(
+                    local,
+                    win_lo,
+                    win_hi,
+                    None,
+                    max_sk,
+                    Some(1),
+                    |dst_node, sk, t_start, t_end| {
+                        if has_sk
+                            && sort_key_window
+                                .is_some_and(|(lo, _)| lo.is_some_and(|l| sk <= l))
+                        {
+                            return Ok(true);
+                        }
+                        if !in_sk_window(sk) {
+                            return Ok(false);
+                        }
+                        let fact_ts = decode_fact_ts(dst_node, sk);
+                        if !(t_start <= fact_ts && (t_end == i64::MAX || fact_ts < t_end)) {
+                            return Ok(false);
+                        }
+                        let res = if path.len() == 1 {
+                            callback(dst_node, sk, fact_ts)
+                        } else {
+                            traverse_and_accumulate_at_checked(
+                                dst_node,
+                                &path[1..],
+                                None,
+                                false,
+                                Some(fact_ts),
+                                &mut |final_dst, final_sk| callback(final_dst, final_sk, fact_ts),
+                            )
+                        };
+                        match res {
+                            Ok(true) => Ok(false),
+                            Ok(false) => {
+                                stopped = true;
+                                Ok(true)
+                            }
+                            Err(err) => {
+                                cb_err = Some(err);
+                                Ok(true)
+                            }
+                        }
+                    },
+                )
+                .map_err(sidecar_error)?;
+            if let Some(err) = cb_err {
+                return Err(err);
+            }
+            return Ok(!stopped);
+        }
+    }
+
+    let entries = iter_edge_at_checked(
+        &edge.src_table,
+        edge.relation_idx,
+        &edge.layout,
+        start,
+        sort_key_window,
+        Some(win_hi),
+    )?;
+    for entry in entries {
+        let fact_ts = decode_fact_ts(entry.dst_node, entry.sort_key);
+        let keep_going = if path.len() == 1 {
+            callback(entry.dst_node, entry.sort_key, fact_ts)?
+        } else {
+            traverse_and_accumulate_at_checked(
+                entry.dst_node,
+                &path[1..],
+                None,
+                false,
+                Some(fact_ts),
+                &mut |final_dst, final_sk| callback(final_dst, final_sk, fact_ts),
+            )?
+        };
+        if !keep_going {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Traversal for `HistorySemantics::AnytimeInWindow`:
+/// visits every edge overlapping `(win_lo, win_hi]` (filtered by `sort_key_window` on the first
+/// hop) and deduplicates bounced destination nodes per hop.
+pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResult<bool>>(
+    start: u64,
+    path: &[ResolvedEdge],
+    sort_key_window: Option<SortKeyWindow>,
+    is_first_hop: bool,
+    win_lo: Option<i64>,
+    win_hi: i64,
+    callback: &mut F,
+) -> TTGenResult<bool> {
+    if path.is_empty() {
+        return Ok(true);
+    }
+    let edge = &path[0];
+    let hop_window = if is_first_hop { sort_key_window } else { None };
+    let in_sk_window = |sk: u64| match hop_window {
+        Some((lo, hi)) => sk <= hi && lo.is_none_or(|l| sk > l),
+        None => true,
+    };
+
+    if let Some((shard_ev, local, _)) =
+        edge_version_override(&edge.src_table, edge.relation_idx, start, Some(win_hi))?
+    {
+        let mut seen = HashSet::new();
+        let mut stopped = false;
+        let mut cb_err: Option<TTGenError> = None;
+        match shard_ev.direction() {
+            EdgeVersionDirection::Reverse => {
+                let has_sk = shard_ev.has_sort_key();
+                let max_sk = hop_window.map(|(_, hi)| hi);
+                shard_ev
+                    .reverse_visit_overlapping_with_max_sk(
+                        local,
+                        win_lo,
+                        win_hi,
+                        None,
+                        max_sk,
+                        Some(1),
+                        |dst_node, sk, _, _| {
+                            if has_sk
+                                && hop_window.is_some_and(|(lo, _)| lo.is_some_and(|l| sk <= l))
+                            {
+                                return Ok(true);
+                            }
+                            if !in_sk_window(sk) || !seen.insert(dst_node) {
+                                return Ok(false);
+                            }
+                            let res = if path.len() == 1 {
+                                callback(dst_node, sk)
+                            } else {
+                                traverse_anytime_in_window_checked(
+                                    dst_node,
+                                    &path[1..],
+                                    sort_key_window,
+                                    false,
+                                    win_lo,
+                                    win_hi,
+                                    callback,
+                                )
+                            };
+                            match res {
+                                Ok(true) => Ok(false),
+                                Ok(false) => {
+                                    stopped = true;
+                                    Ok(true)
+                                }
+                                Err(err) => {
+                                    cb_err = Some(err);
+                                    Ok(true)
+                                }
+                            }
+                        },
+                    )
+                    .map_err(sidecar_error)?;
+            }
+            EdgeVersionDirection::Forward => {
+                shard_ev
+                    .forward_visit_in_range(local, win_lo, win_hi, |_, _, dst_node, sk| {
+                        if !in_sk_window(sk) || !seen.insert(dst_node) {
+                            return Ok(true);
+                        }
+                        let res = if path.len() == 1 {
+                            callback(dst_node, sk)
+                        } else {
+                            traverse_anytime_in_window_checked(
+                                dst_node,
+                                &path[1..],
+                                sort_key_window,
+                                false,
+                                win_lo,
+                                win_hi,
+                                callback,
+                            )
+                        };
+                        match res {
+                            Ok(true) => Ok(true),
+                            Ok(false) => {
+                                stopped = true;
+                                Ok(false)
+                            }
+                            Err(err) => {
+                                cb_err = Some(err);
+                                Ok(false)
+                            }
+                        }
+                    })
+                    .map_err(sidecar_error)?;
+            }
+        }
+        if let Some(err) = cb_err {
+            return Err(err);
+        }
+        return Ok(!stopped);
+    }
+
+    let entries = iter_edge_at_checked(
+        &edge.src_table,
+        edge.relation_idx,
+        &edge.layout,
+        start,
+        hop_window,
+        Some(win_hi),
+    )?;
+    for entry in entries {
+        let keep_going = if path.len() == 1 {
+            callback(entry.dst_node, entry.sort_key)?
+        } else {
+            traverse_anytime_in_window_checked(
+                entry.dst_node,
+                &path[1..],
+                sort_key_window,
+                false,
+                win_lo,
+                win_hi,
+                callback,
+            )?
+        };
+        if !keep_going {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Collect the deduplicated descending union of node-version change ticks and
+/// forward mutable-FK transition ticks for `(table, node_id)` in `(win_lo, win_hi]`.
+pub(crate) fn collect_virtual_version_ticks(
+    table: &TableReader,
+    node_id: u64,
+    win_lo: Option<i64>,
+    win_hi: i64,
+    out: &mut Vec<i64>,
+) -> TTGenResult<()> {
+    out.clear();
+    let Some((shard_idx, local)) = table.shard_for_node(node_id) else {
+        return Ok(());
+    };
+    if let Some(sv) = table.shard_versions_ref(shard_idx) {
+        sv.change_ticks_in_range(local, win_lo, win_hi, out)
+            .map_err(sidecar_error)?;
+    }
+    for rel_idx in 0..table.relations().len() {
+        if let Some(rel_ev) = table.edge_versions_for_relation(rel_idx) {
+            if rel_ev.direction() == EdgeVersionDirection::Forward {
+                if let Some(shard_ev) = rel_ev.shard(shard_idx) {
+                    shard_ev
+                        .forward_change_ticks_in_range(local, win_lo, win_hi, out)
+                        .map_err(sidecar_error)?;
+                }
+            }
+        }
+    }
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.dedup();
+    Ok(())
+}
+
+/// Read a node's rowpack bytes at cutoff `tau`, splicing from `ShardVersions`
+/// into `scratch` when `table.has_versions()` and an older version applies.
+pub(crate) fn read_versioned_row_at<'a>(
+    table: &'a TableReader,
+    node_id: u64,
+    tau: Option<i64>,
+    scratch: &'a mut Vec<u8>,
+) -> TTGenResult<Option<&'a [u8]>> {
+    let base = node_row(table, node_id);
+    if !table.has_versions() {
+        return Ok(base);
+    }
+    let Some(tau) = tau else {
+        return Ok(base);
+    };
+    let Some((shard_idx, local)) = table.shard_for_node(node_id) else {
+        return Ok(base);
+    };
+    let Some(shard_versions) = table.shard_versions_ref(shard_idx) else {
+        return Ok(base);
+    };
+    if !shard_versions.has_version(local).map_err(sidecar_error)? {
+        return Ok(base);
+    }
+    let (Some(base_bytes), Some(decoder)) = (base, table.node_data_decoder()) else {
+        return Err(sidecar_error(format!(
+            "node {node_id} has versions but no feature data"
+        )));
+    };
+    scratch.clear();
+    match shard_versions
+        .row_at(local, tau, base_bytes, decoder, scratch)
+        .map_err(sidecar_error)?
+    {
+        None | Some(0) => Ok(Some(base_bytes)),
+        Some(_) => Ok(Some(scratch.as_slice())),
+    }
+}
+
 // ─── Column value reading ────────────────────────────────────────────────────
 
 /// Read a single column value from a node's rowpack data.
@@ -301,7 +668,7 @@ pub fn node_row(table: &TableReader, node_id: u64) -> Option<&[u8]> {
 pub(crate) struct VersionedRow<'a> {
     base: &'a [u8],
     decoder: &'a RowPackDecoder,
-    shard: Arc<ShardVersions>,
+    shard: &'a ShardVersions,
     local: u64,
     spliced: Vec<u8>,
     spliced_version: u32,
@@ -315,7 +682,7 @@ impl<'a> VersionedRow<'a> {
     ) -> TTGenResult<Option<Self>> {
         let versions = table
             .shard_for_node(node_id)
-            .and_then(|(shard, local)| Some((table.shard_versions(shard)?, local)));
+            .and_then(|(shard, local)| Some((table.shard_versions_ref(shard)?, local)));
         let Some((shard, local)) = versions else {
             return Ok(None);
         };
@@ -423,6 +790,19 @@ pub fn read_column_value_nullable(
     }
 }
 
+/// Read a column as f64 from a row already fetched with [`node_row`] / [`read_versioned_row_at`].
+pub fn row_column_f64(
+    table: &TableReader,
+    row: Option<&[u8]>,
+    col_idx: usize,
+) -> Option<f64> {
+    row_column_number(table, row, col_idx).and_then(|v| match v {
+        Value::Int(i) => Some(i as f64),
+        Value::Float(f) => Some(f),
+        _ => None,
+    })
+}
+
 /// Read a column as f64 from a node's rowpack data.
 /// Returns `None` if the column is NULL or if the node data is missing,
 /// matching SQL/Spark NULL-skip semantics for aggregations.
@@ -431,12 +811,7 @@ pub fn read_column_f64(
     node_id: u64,
     col_idx: usize,
 ) -> Option<f64> {
-    read_column_number(table, node_id, col_idx)
-        .and_then(|v| match v {
-            Value::Int(i) => Some(i as f64),
-            Value::Float(f) => Some(f),
-            _ => None,
-        })
+    row_column_f64(table, node_row(table, node_id), col_idx)
 }
 
 /// Read a column as i64 from a node's rowpack data.

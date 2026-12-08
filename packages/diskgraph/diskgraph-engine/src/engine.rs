@@ -517,6 +517,13 @@ fn node_tau(anchors: &[Option<&[i64]>], node: &NodeRecord) -> Option<i64> {
 
 type AnchoredNodes<'a> = (&'a [NodeRecord], &'a [Option<&'a [i64]>]);
 
+#[derive(Clone, Copy)]
+enum FeatureAnchor<'a> {
+    None,
+    Uniform(i64),
+    PerNode(AnchoredNodes<'a>),
+}
+
 struct CompiledSamplingPlan {
     layers: Vec<CompiledLayerSpec>,
 }
@@ -1264,14 +1271,40 @@ impl DiskGraphEngine {
         feature_names: &[String],
         output: &mut impl OutputHandler,
     ) -> Result<()> {
-        self.fetch_features_for_type_at(node_type_id, node_ids, None, feature_names, output)
+        self.fetch_features_for_type_at(
+            node_type_id,
+            node_ids,
+            FeatureAnchor::None,
+            feature_names,
+            output,
+        )
+    }
+
+    /// Fetch features for `node_ids`, optionally anchored at a uniform PIT
+    /// timestamp `anchor_time` (in the index's timestamp unit).
+    ///
+    /// When `anchor_time` is `None`, reads of changed columns on versioned node
+    /// types fail closed identically to [`Self::fetch_features_for_type`].
+    pub fn fetch_features_for_type_at_time(
+        &self,
+        node_type_id: usize,
+        node_ids: &[u64],
+        anchor_time: Option<i64>,
+        feature_names: &[String],
+        output: &mut impl OutputHandler,
+    ) -> Result<()> {
+        let anchor = match anchor_time {
+            Some(tau) => FeatureAnchor::Uniform(tau),
+            None => FeatureAnchor::None,
+        };
+        self.fetch_features_for_type_at(node_type_id, node_ids, anchor, feature_names, output)
     }
 
     fn fetch_features_for_type_at(
         &self,
         node_type_id: usize,
         node_ids: &[u64],
-        anchored: Option<AnchoredNodes<'_>>,
+        anchored: FeatureAnchor<'_>,
         feature_names: &[String],
         output: &mut impl OutputHandler,
     ) -> Result<()> {
@@ -1387,7 +1420,7 @@ impl DiskGraphEngine {
         self.accumulate_features_from_ids_at(
             node_type_id,
             node_ids,
-            None,
+            FeatureAnchor::None,
             &col_indices,
             decoder,
             output,
@@ -1498,7 +1531,7 @@ impl DiskGraphEngine {
                 self.fetch_features_for_type_at(
                     *type_id,
                     &node_ids,
-                    Some((&type_state.nodes, &anchors)),
+                    FeatureAnchor::PerNode((&type_state.nodes, &anchors)),
                     feature_names,
                     &mut output,
                 )?;
@@ -2267,7 +2300,7 @@ impl DiskGraphEngine {
                 self.fetch_features_for_type_at(
                     *type_id,
                     &node_ids,
-                    Some((&type_state.nodes, &anchors)),
+                    FeatureAnchor::PerNode((&type_state.nodes, &anchors)),
                     feature_names,
                     &mut output,
                 )?;
@@ -2665,26 +2698,12 @@ impl DiskGraphEngine {
         &self,
         type_id: usize,
         node_ids: &[u64],
-        anchored: Option<AnchoredNodes<'_>>,
+        anchored: FeatureAnchor<'_>,
         col_indices: &[usize],
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
-        let (Some(versions), Some((nodes, anchors))) = (self.type_versions(type_id), anchored)
-        else {
-            let columns = &decoder.context().columns;
-            let changed = self.changed_columns.get(type_id);
-            let column = col_indices
-                .iter()
-                .map(|&i| &columns[i].name)
-                .find(|&name| changed.is_some_and(|changed| changed.contains(name)));
-            if let Some(column) = column {
-                return Err(EngineError::InvalidRequest(format!(
-                    "column `{column}` of node type `{}` changes over time, and this read has no \
-                     anchor time to pick its value",
-                    self.id_to_node_type[type_id]
-                )));
-            }
+        let Some(versions) = self.type_versions(type_id) else {
             return self.accumulate_features_from_ids_chunked(
                 type_id,
                 node_ids,
@@ -2696,45 +2715,106 @@ impl DiskGraphEngine {
         };
         let columns = &decoder.context().columns;
         let changed = self.changed_columns.get(type_id);
-        let touches_changed = col_indices
-            .iter()
-            .map(|&i| &columns[i].name)
-            .any(|name| changed.is_some_and(|changed| changed.contains(name)));
-        if !touches_changed {
-            for node in nodes.iter().take(node_ids.len()) {
-                self.require_node_tau(type_id, node_tau(anchors, node))?;
+        match anchored {
+            FeatureAnchor::None => {
+                let column = col_indices
+                    .iter()
+                    .map(|&i| &columns[i].name)
+                    .find(|&name| changed.is_some_and(|changed| changed.contains(name)));
+                if let Some(column) = column {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "column `{column}` of node type `{}` changes over time, and this read has no \
+                         anchor time to pick its value",
+                        self.id_to_node_type[type_id]
+                    )));
+                }
+                self.accumulate_features_from_ids_chunked(
+                    type_id,
+                    node_ids,
+                    |id| (id, 0),
+                    col_indices,
+                    decoder,
+                    output,
+                )
             }
-            return self.accumulate_features_from_ids_chunked(
-                type_id,
-                node_ids,
-                |id| (id, 0),
-                col_indices,
-                decoder,
-                output,
-            );
+            FeatureAnchor::Uniform(tau) => {
+                let touches_changed = col_indices
+                    .iter()
+                    .map(|&i| &columns[i].name)
+                    .any(|name| changed.is_some_and(|changed| changed.contains(name)));
+                if !touches_changed {
+                    return self.accumulate_features_from_ids_chunked(
+                        type_id,
+                        node_ids,
+                        |id| (id, 0),
+                        col_indices,
+                        decoder,
+                        output,
+                    );
+                }
+                let shards = &self.readers[type_id];
+                let keys = self.thread_pool.install(|| {
+                    node_ids
+                        .par_iter()
+                        .map(|&global_id| {
+                            let shard_idx = self.find_shard(shards, global_id)?;
+                            let local_id = global_id - shards[shard_idx].min_id;
+                            let sidecar = versions[shard_idx].as_deref();
+                            Ok((global_id, self.version_at(type_id, sidecar, local_id, Some(tau))?))
+                        })
+                        .collect::<Result<Vec<(u64, u32)>>>()
+                })?;
+                self.accumulate_features_from_ids_chunked(
+                    type_id,
+                    &keys,
+                    |key| key,
+                    col_indices,
+                    decoder,
+                    output,
+                )
+            }
+            FeatureAnchor::PerNode((nodes, anchors)) => {
+                let touches_changed = col_indices
+                    .iter()
+                    .map(|&i| &columns[i].name)
+                    .any(|name| changed.is_some_and(|changed| changed.contains(name)));
+                if !touches_changed {
+                    for node in nodes.iter().take(node_ids.len()) {
+                        self.require_node_tau(type_id, node_tau(anchors, node))?;
+                    }
+                    return self.accumulate_features_from_ids_chunked(
+                        type_id,
+                        node_ids,
+                        |id| (id, 0),
+                        col_indices,
+                        decoder,
+                        output,
+                    );
+                }
+                let shards = &self.readers[type_id];
+                let keys = self.thread_pool.install(|| {
+                    node_ids
+                        .par_iter()
+                        .enumerate()
+                        .map(|(pos, &global_id)| {
+                            let shard_idx = self.find_shard(shards, global_id)?;
+                            let local_id = global_id - shards[shard_idx].min_id;
+                            let tau = node_tau(anchors, &nodes[pos]);
+                            let sidecar = versions[shard_idx].as_deref();
+                            Ok((global_id, self.version_at(type_id, sidecar, local_id, tau)?))
+                        })
+                        .collect::<Result<Vec<(u64, u32)>>>()
+                })?;
+                self.accumulate_features_from_ids_chunked(
+                    type_id,
+                    &keys,
+                    |key| key,
+                    col_indices,
+                    decoder,
+                    output,
+                )
+            }
         }
-        let shards = &self.readers[type_id];
-        let keys = self.thread_pool.install(|| {
-            node_ids
-                .par_iter()
-                .enumerate()
-                .map(|(pos, &global_id)| {
-                    let shard_idx = self.find_shard(shards, global_id)?;
-                    let local_id = global_id - shards[shard_idx].min_id;
-                    let tau = node_tau(anchors, &nodes[pos]);
-                    let sidecar = versions[shard_idx].as_deref();
-                    Ok((global_id, self.version_at(type_id, sidecar, local_id, tau)?))
-                })
-                .collect::<Result<Vec<(u64, u32)>>>()
-        })?;
-        self.accumulate_features_from_ids_chunked(
-            type_id,
-            &keys,
-            |key| key,
-            col_indices,
-            decoder,
-            output,
-        )
     }
 
     /// Feature fetching in standalone mode. Multi-threaded to speedup feature

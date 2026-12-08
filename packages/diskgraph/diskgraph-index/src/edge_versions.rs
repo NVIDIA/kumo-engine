@@ -60,6 +60,10 @@ pub struct ShardEdgeVersionsMeta {
     pub nodes: u64,
     pub active_nodes: u64,
     pub entries: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_changed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_changed_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,8 @@ struct EdgeShardSink {
     active_nodes: u64,
     entries_count: u64,
     offset: u64,
+    min_changed_at: Option<i64>,
+    max_changed_at: Option<i64>,
 }
 
 impl EdgeShardSink {
@@ -153,7 +159,14 @@ impl EdgeShardSink {
             active_nodes: 0,
             entries_count: 0,
             offset: 0,
+            min_changed_at: None,
+            max_changed_at: None,
         })
+    }
+
+    fn record_time_bounds(&mut self, first: i64, last: i64) {
+        self.min_changed_at = Some(self.min_changed_at.map_or(first, |v| v.min(first)));
+        self.max_changed_at = Some(self.max_changed_at.map_or(last, |v| v.max(last)));
     }
 
     fn check_local(&self, local: u64, kind: &str) -> Result<()> {
@@ -194,6 +207,8 @@ impl EdgeShardSink {
             nodes: self.nodes,
             active_nodes: self.active_nodes,
             entries: self.entries_count,
+            min_changed_at: self.min_changed_at,
+            max_changed_at: self.max_changed_at,
         })
     }
 }
@@ -259,6 +274,15 @@ impl ForwardShardWriter {
             for &sk in &entry.sort_keys {
                 self.sink.entries.write_all(&sk.to_le_bytes())?;
             }
+        }
+        let mut real_times = entry
+            .times
+            .iter()
+            .copied()
+            .filter(|&t| t != i64::MIN && t != i64::MAX);
+        if let Some(first) = real_times.next() {
+            let last = real_times.next_back().unwrap_or(first);
+            self.sink.record_time_bounds(first, last);
         }
         let per_entry = if self.sink.has_sort_key { 24u64 } else { 16u64 };
         self.sink
@@ -428,6 +452,7 @@ pub struct ShardEdgeVersions {
 struct ReverseCandidate {
     src_id: u64,
     t_start: i64,
+    t_end: i64,
     sort_key: u64,
 }
 
@@ -444,7 +469,7 @@ struct OpenCursor<'a> {
     open_bytes: &'a [u8],
     open_count: usize,
     has_sort_key: bool,
-    tau: i64,
+    hi_inclusive: i64,
     idx: usize,
     current: Option<ReverseCandidate>,
 }
@@ -454,8 +479,9 @@ impl<'a> OpenCursor<'a> {
         open_bytes: &'a [u8],
         open_count: usize,
         has_sort_key: bool,
-        tau: i64,
+        hi_inclusive: i64,
         decoder: Option<&SortKeyDecoder>,
+        max_sort_key: Option<u64>,
     ) -> Self {
         let start = find_reverse_start(
             open_bytes,
@@ -463,14 +489,15 @@ impl<'a> OpenCursor<'a> {
             if has_sort_key { 24 } else { 16 },
             16,
             has_sort_key,
-            tau,
+            hi_inclusive,
             decoder,
+            max_sort_key,
         );
         let mut cursor = Self {
             open_bytes,
             open_count,
             has_sort_key,
-            tau,
+            hi_inclusive,
             idx: start,
             current: None,
         };
@@ -485,7 +512,7 @@ impl<'a> OpenCursor<'a> {
             let off = self.idx * rec_size;
             self.idx += 1;
             let t_start = read_i64(self.open_bytes, off + 8);
-            if t_start <= self.tau {
+            if t_start <= self.hi_inclusive {
                 let src_id = read_u64(self.open_bytes, off);
                 let sort_key = if self.has_sort_key {
                     read_u64(self.open_bytes, off + 16)
@@ -495,6 +522,7 @@ impl<'a> OpenCursor<'a> {
                 self.current = Some(ReverseCandidate {
                     src_id,
                     t_start,
+                    t_end: i64::MAX,
                     sort_key,
                 });
                 return;
@@ -508,20 +536,24 @@ struct ClosedCursor<'a> {
     closed_bytes: &'a [u8],
     closed_count: usize,
     has_sort_key: bool,
-    tau: i64,
+    lo_inclusive: Option<i64>,
+    hi_inclusive: i64,
     idx: usize,
     block_end: usize,
     current: Option<ReverseCandidate>,
 }
 
 impl<'a> ClosedCursor<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         block_bytes: &'a [u8],
         closed_bytes: &'a [u8],
         closed_count: usize,
         has_sort_key: bool,
-        tau: i64,
+        lo_inclusive: Option<i64>,
+        hi_inclusive: i64,
         decoder: Option<&SortKeyDecoder>,
+        max_sort_key: Option<u64>,
     ) -> Self {
         let start = find_reverse_start(
             closed_bytes,
@@ -529,15 +561,17 @@ impl<'a> ClosedCursor<'a> {
             if has_sort_key { 32 } else { 24 },
             24,
             has_sort_key,
-            tau,
+            hi_inclusive,
             decoder,
+            max_sort_key,
         );
         let mut cursor = Self {
             block_bytes,
             closed_bytes,
             closed_count,
             has_sort_key,
-            tau,
+            lo_inclusive,
+            hi_inclusive,
             idx: start,
             block_end: 0,
             current: None,
@@ -555,7 +589,9 @@ impl<'a> ClosedCursor<'a> {
                 let min_t_start = read_i64(self.block_bytes, b * 16);
                 let max_t_end = read_i64(self.block_bytes, b * 16 + 8);
                 let next_block_start = ((b + 1) * REV_BLOCK_SIZE).min(self.closed_count);
-                if max_t_end <= self.tau || min_t_start > self.tau {
+                if min_t_start > self.hi_inclusive
+                    || self.lo_inclusive.is_some_and(|l| max_t_end <= l)
+                {
                     self.idx = next_block_start;
                     self.block_end = next_block_start;
                     continue;
@@ -566,7 +602,7 @@ impl<'a> ClosedCursor<'a> {
             self.idx += 1;
             let t_start = read_i64(self.closed_bytes, off + 8);
             let t_end = read_i64(self.closed_bytes, off + 16);
-            if t_start <= self.tau && self.tau < t_end {
+            if t_start <= self.hi_inclusive && self.lo_inclusive.map_or(true, |l| t_end > l) {
                 let src_id = read_u64(self.closed_bytes, off);
                 let sort_key = if self.has_sort_key {
                     read_u64(self.closed_bytes, off + 24)
@@ -576,6 +612,7 @@ impl<'a> ClosedCursor<'a> {
                 self.current = Some(ReverseCandidate {
                     src_id,
                     t_start,
+                    t_end,
                     sort_key,
                 });
                 return;
@@ -584,6 +621,7 @@ impl<'a> ClosedCursor<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_reverse_start(
     bytes: &[u8],
     count: usize,
@@ -592,17 +630,20 @@ fn find_reverse_start(
     has_sort_key: bool,
     tau: i64,
     decoder: Option<&SortKeyDecoder>,
+    max_sort_key: Option<u64>,
 ) -> usize {
     if has_sort_key {
-        let Some(dec) = decoder else {
+        if max_sort_key.is_none() && decoder.is_none() {
             return 0;
-        };
+        }
         let mut lo = 0usize;
         let mut hi = count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let sort_key = read_u64(bytes, mid * rec_size + sort_key_off);
-            if dec.decode(sort_key).0.is_some_and(|ts| ts > tau) {
+            let skip = max_sort_key.is_some_and(|hi_sk| sort_key > hi_sk)
+                || decoder.is_some_and(|dec| dec.decode(sort_key).0.is_some_and(|ts| ts > tau));
+            if skip {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -664,21 +705,11 @@ impl ShardEdgeVersions {
         self.shard.blob(local)
     }
 
-    /// Look up the forward edge override for `local` at cutoff `tau`.
-    ///
-    /// - `Ok(None)` means `local` is NOT present in this sidecar (`!self.contains(local)?`),
-    ///   so the caller should fall through to the base CSR.
-    /// - `Ok(Some(None))` means `local` IS overridden in this sidecar and has no edge at `tau`
-    ///   (`NULL_DST` or `tau < times[0]`).
-    /// - `Ok(Some(Some((dst, sort_key))))` means `local` IS overridden and points to `(dst, sort_key)`.
-    pub fn forward_override_at(&self, local: u64, tau: i64) -> Result<Option<Option<(u64, u64)>>> {
-        ensure!(
-            self.direction == EdgeVersionDirection::Forward,
-            "forward_override_at called on reverse shard edge versions"
-        );
-        let Some(bytes) = self.blob(local)? else {
-            return Ok(None);
-        };
+    fn parse_forward_entry(
+        &self,
+        local: u64,
+        bytes: &[u8],
+    ) -> Result<(usize, usize, usize, usize)> {
         ensure!(
             bytes.len() >= 4,
             "local id {local} forward edge entry truncated"
@@ -694,10 +725,29 @@ impl ShardEdgeVersions {
             "local id {local} forward edge entry has {} bytes, expected {expected_len}",
             bytes.len()
         );
-
         let times_start = 4;
         let dsts_start = times_start + count * 8;
         let sort_keys_start = dsts_start + count * 8;
+        Ok((count, times_start, dsts_start, sort_keys_start))
+    }
+
+    /// Look up the forward edge override for `local` at cutoff `tau`.
+    ///
+    /// - `Ok(None)` means `local` is NOT present in this sidecar (`!self.contains(local)?`),
+    ///   so the caller should fall through to the base CSR.
+    /// - `Ok(Some(None))` means `local` IS overridden in this sidecar and has no edge at `tau`
+    ///   (`NULL_DST` or `tau < times[0]`).
+    /// - `Ok(Some(Some((dst, sort_key))))` means `local` IS overridden and points to `(dst, sort_key)`.
+    pub fn forward_override_at(&self, local: u64, tau: i64) -> Result<Option<Option<(u64, u64)>>> {
+        ensure!(
+            self.direction == EdgeVersionDirection::Forward,
+            "forward_override_at called on reverse shard edge versions"
+        );
+        let Some(bytes) = self.blob(local)? else {
+            return Ok(None);
+        };
+        let (count, times_start, dsts_start, sort_keys_start) =
+            self.parse_forward_entry(local, bytes)?;
         let times_bytes = &bytes[times_start..dsts_start];
 
         let mut lo = 0usize;
@@ -731,20 +781,118 @@ impl ShardEdgeVersions {
         Ok(self.forward_override_at(local, tau)?.flatten())
     }
 
-    pub fn reverse_visit_at<F>(
+    /// Visit every non-`NULL_DST` forward interval `[t_start, t_end)` of `local` overlapping
+    /// `(lo_exclusive, hi_inclusive]`, ordered newest-first (descending by `t_start`) to match
+    /// base CSR / `reverse_visit_overlapping` / `FIRST` & `LAST` semantics.
+    ///
+    /// - Returns `Ok(None)` if `local` is not present in this sidecar (`!self.contains(local)?`),
+    ///   so the caller can fall back to the base CSR.
+    /// - Otherwise invokes `on_edge(t_start, t_end_opt, dst_node, sort_key)` for each overlapping
+    ///   non-null interval, stopping early if `on_edge` returns `Ok(false)`, and returns `Ok(Some(()))`.
+    pub fn forward_visit_in_range<F>(
         &self,
         local: u64,
-        tau: i64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        mut on_edge: F,
+    ) -> Result<Option<()>>
+    where
+        F: FnMut(i64, Option<i64>, u64, u64) -> Result<bool>,
+    {
+        ensure!(
+            self.direction == EdgeVersionDirection::Forward,
+            "forward_visit_in_range called on reverse shard edge versions"
+        );
+        let Some(bytes) = self.blob(local)? else {
+            return Ok(None);
+        };
+        let (count, times_start, dsts_start, sort_keys_start) =
+            self.parse_forward_entry(local, bytes)?;
+        if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+            return Ok(Some(()));
+        }
+        let lo_inclusive = lo_exclusive.map(|l| l + 1);
+        for i in (0..count).rev() {
+            let t_start = read_i64(bytes, times_start + i * 8);
+            if t_start > hi_inclusive {
+                continue;
+            }
+            let t_end = if i + 1 < count {
+                Some(read_i64(bytes, times_start + (i + 1) * 8))
+            } else {
+                None
+            };
+            if lo_inclusive.is_some_and(|l| t_end.is_some_and(|e| e <= l)) {
+                break;
+            }
+            let dst = read_u64(bytes, dsts_start + i * 8);
+            if dst == NULL_DST {
+                continue;
+            }
+            let sort_key = if self.has_sort_key {
+                read_u64(bytes, sort_keys_start + i * 8)
+            } else {
+                0
+            };
+            if !on_edge(t_start, t_end, dst, sort_key)? {
+                break;
+            }
+        }
+        Ok(Some(()))
+    }
+
+    /// Append all forward FK transition ticks `t` of `local` in `(lo_exclusive, hi_inclusive]`
+    /// (excluding `i64::MIN` and `i64::MAX` sentinels).
+    pub fn forward_change_ticks_in_range(
+        &self,
+        local: u64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        out: &mut Vec<i64>,
+    ) -> Result<()> {
+        ensure!(
+            self.direction == EdgeVersionDirection::Forward,
+            "forward_change_ticks_in_range called on reverse shard edge versions"
+        );
+        let Some(bytes) = self.blob(local)? else {
+            return Ok(());
+        };
+        let (count, times_start, _, _) = self.parse_forward_entry(local, bytes)?;
+        if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+            return Ok(());
+        }
+        for i in (0..count).rev() {
+            let t = read_i64(bytes, times_start + i * 8);
+            if t == i64::MIN || t == i64::MAX {
+                continue;
+            }
+            if lo_exclusive.is_some_and(|l| t <= l) {
+                break;
+            }
+            if t <= hi_inclusive {
+                out.push(t);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_visit_merge<F>(
+        &self,
+        local: u64,
+        lo_inclusive: Option<i64>,
+        hi_inclusive: i64,
         decoder: Option<&SortKeyDecoder>,
+        max_sort_key: Option<u64>,
         limit: Option<usize>,
         mut on_edge: F,
     ) -> Result<()>
     where
-        F: FnMut(u64, u64) -> Result<bool>,
+        F: FnMut(u64, u64, i64, i64) -> Result<bool>,
     {
         ensure!(
             self.direction == EdgeVersionDirection::Reverse,
-            "reverse_visit_at called on forward shard edge versions"
+            "reverse_visit called on forward shard edge versions"
         );
         let Some(bytes) = self.blob(local)? else {
             return Ok(());
@@ -791,14 +939,23 @@ impl ShardEdgeVersions {
         let block_bytes = &bytes[blocks_start..closed_start];
         let closed_bytes = &bytes[closed_start..expected_len];
 
-        let mut open_cur = OpenCursor::new(open_bytes, open_count, self.has_sort_key, tau, decoder);
+        let mut open_cur = OpenCursor::new(
+            open_bytes,
+            open_count,
+            self.has_sort_key,
+            hi_inclusive,
+            decoder,
+            max_sort_key,
+        );
         let mut closed_cur = ClosedCursor::new(
             block_bytes,
             closed_bytes,
             closed_count,
             self.has_sort_key,
-            tau,
+            lo_inclusive,
+            hi_inclusive,
             decoder,
+            max_sort_key,
         );
 
         let mut emitted = 0usize;
@@ -815,7 +972,12 @@ impl ShardEdgeVersions {
                 (None, Some(c)) => (c, false),
                 (None, None) => break,
             };
-            if on_edge(candidate.src_id, candidate.sort_key)? {
+            if on_edge(
+                candidate.src_id,
+                candidate.sort_key,
+                candidate.t_start,
+                candidate.t_end,
+            )? {
                 emitted += 1;
                 if limit == Some(emitted) {
                     break;
@@ -828,6 +990,112 @@ impl ShardEdgeVersions {
             }
         }
         Ok(())
+    }
+
+    pub fn reverse_visit_at<F>(
+        &self,
+        local: u64,
+        tau: i64,
+        decoder: Option<&SortKeyDecoder>,
+        limit: Option<usize>,
+        mut on_edge: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) -> Result<bool>,
+    {
+        self.reverse_visit_merge(
+            local,
+            Some(tau),
+            tau,
+            decoder,
+            None,
+            limit,
+            |src_id, sort_key, _, _| on_edge(src_id, sort_key),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reverse_visit_at_with_max_sk<F>(
+        &self,
+        local: u64,
+        tau: i64,
+        decoder: Option<&SortKeyDecoder>,
+        max_sort_key: Option<u64>,
+        limit: Option<usize>,
+        mut on_edge: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64) -> Result<bool>,
+    {
+        self.reverse_visit_merge(
+            local,
+            Some(tau),
+            tau,
+            decoder,
+            max_sort_key,
+            limit,
+            |src_id, sort_key, _, _| on_edge(src_id, sort_key),
+        )
+    }
+
+    /// Visit every reverse edge interval `[t_start, t_end)` of `local` overlapping
+    /// `(lo_exclusive, hi_inclusive]`, passing `(src_id, sort_key, t_start, t_end)`
+    /// (`t_end == i64::MAX` for open intervals).
+    pub fn reverse_visit_overlapping<F>(
+        &self,
+        local: u64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        decoder: Option<&SortKeyDecoder>,
+        limit: Option<usize>,
+        on_edge: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64, i64, i64) -> Result<bool>,
+    {
+        self.reverse_visit_overlapping_with_max_sk(
+            local,
+            lo_exclusive,
+            hi_inclusive,
+            decoder,
+            None,
+            limit,
+            on_edge,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reverse_visit_overlapping_with_max_sk<F>(
+        &self,
+        local: u64,
+        lo_exclusive: Option<i64>,
+        hi_inclusive: i64,
+        decoder: Option<&SortKeyDecoder>,
+        max_sort_key: Option<u64>,
+        limit: Option<usize>,
+        on_edge: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u64, u64, i64, i64) -> Result<bool>,
+    {
+        ensure!(
+            self.direction == EdgeVersionDirection::Reverse,
+            "reverse_visit_overlapping called on forward shard edge versions"
+        );
+        if lo_exclusive.is_some_and(|l| l >= hi_inclusive) {
+            let _ = self.blob(local)?;
+            return Ok(());
+        }
+        let lo_inclusive = lo_exclusive.map(|l| l + 1);
+        self.reverse_visit_merge(
+            local,
+            lo_inclusive,
+            hi_inclusive,
+            decoder,
+            max_sort_key,
+            limit,
+            on_edge,
+        )
     }
 }
 
