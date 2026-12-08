@@ -4,8 +4,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -17,7 +17,10 @@ use diskgraph_core::time::TimeUnit;
 use diskgraph_rowpack::{RowAccess, RowAccessHints, RowAccessStats};
 use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 use parking_lot::Mutex;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
+    ParquetRecordBatchReaderBuilder,
+};
 use parquet::arrow::arrow_writer::ArrowWriter;
 use parquet::arrow::ProjectionMask;
 use parquet::basic::Compression;
@@ -50,13 +53,68 @@ const MERGE_BUF_BYTES: usize = 256 * 1024;
 const SPILL_READ_RAW_BUF_BYTES: usize = 128 * 1024;
 const SPILL_WRITE_BUF_BYTES: usize = 256 * 1024;
 const BUCKET_WRITE_BUF_BYTES: usize = 32 * 1024;
-const MAX_MERGE_FANIN: usize = 256;
+const MAX_OPEN_BUCKET_WRITERS: usize = 256;
+const PASS2_MAX_TOTAL_FDS: usize = 256;
+const MIN_MERGE_FANIN: usize = 2;
+const MAX_MERGE_FANIN_CAP: usize = 256;
+const LZ4_DECODER_WINDOW_BYTES: usize = 64 * 1024;
 const MAX_AUTO_BUCKETS: usize = 512;
 const TARGET_BUCKET_RAM_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TABLE_SUFFIX: &str = "__events";
 
+/// Wrapper around `lz4_flex::frame::FrameDecoder` that seamlessly reads concatenated LZ4 frames.
+/// `FrameDecoder::read` returns `Ok(0)` once at each frame's EndMark; this wrapper continues
+/// into the next frame until the underlying `BufRead` reaches true EOF.
+struct MultiFrameDecoder<R: BufRead>(FrameDecoder<R>);
+
+impl<R: BufRead> Read for MultiFrameDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.0.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pass2IoBudget {
+    merge_fanin: usize,
+    read_buf_bytes: usize,
+    read_raw_buf_bytes: usize,
+    write_buf_bytes: usize,
+}
+
+impl Pass2IoBudget {
+    fn from_budget(per_worker_budget: usize, pass2_workers: usize) -> Self {
+        let workers = pass2_workers.max(1);
+        let fd_cap = (PASS2_MAX_TOTAL_FDS.saturating_sub(workers) / (workers * 2))
+            .clamp(MIN_MERGE_FANIN, MAX_MERGE_FANIN_CAP);
+        let read_buf_bytes = (per_worker_budget / 64).clamp(8 * 1024, MERGE_BUF_BYTES);
+        let read_raw_buf_bytes =
+            (per_worker_budget / 128).clamp(8 * 1024, SPILL_READ_RAW_BUF_BYTES);
+        let write_buf_bytes = (per_worker_budget / 32).clamp(16 * 1024, SPILL_WRITE_BUF_BYTES);
+        let per_reader_bytes = read_buf_bytes + read_raw_buf_bytes + LZ4_DECODER_WINDOW_BYTES;
+        let ram_cap = (per_worker_budget / (2 * per_reader_bytes).max(1))
+            .clamp(MIN_MERGE_FANIN, MAX_MERGE_FANIN_CAP);
+        Self {
+            merge_fanin: fd_cap.min(ram_cap).max(MIN_MERGE_FANIN),
+            read_buf_bytes,
+            read_raw_buf_bytes,
+            write_buf_bytes,
+        }
+    }
+}
+
 type SpillWriter = FrameEncoder<BufWriter<File>>;
-type SpillReader = BufReader<FrameDecoder<BufReader<File>>>;
+type SpillReader = BufReader<MultiFrameDecoder<BufReader<File>>>;
 type BucketStreams = (Option<PathBuf>, Option<PathBuf>);
 
 fn open_spill_writer(path: &Path, buf_bytes: usize) -> io::Result<SpillWriter> {
@@ -66,19 +124,27 @@ fn open_spill_writer(path: &Path, buf_bytes: usize) -> io::Result<SpillWriter> {
     )))
 }
 
+fn append_spill_frame(path: &Path, chunk: &[u8]) -> Result<()> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let cap = BUCKET_WRITE_BUF_BYTES.min(chunk.len().max(4096));
+    let mut w = FrameEncoder::new(BufWriter::with_capacity(cap, file));
+    w.write_all(chunk)?;
+    finish_spill_writer(w)
+}
+
 fn finish_spill_writer(w: SpillWriter) -> Result<()> {
     let mut inner = w.finish().context("finish LZ4 spill frame")?;
     inner.flush()?;
     Ok(())
 }
 
-fn open_spill_reader(path: &Path) -> io::Result<SpillReader> {
+fn open_spill_reader(path: &Path, io_budget: Pass2IoBudget) -> io::Result<SpillReader> {
     Ok(BufReader::with_capacity(
-        MERGE_BUF_BYTES,
-        FrameDecoder::new(BufReader::with_capacity(
-            SPILL_READ_RAW_BUF_BYTES,
+        io_budget.read_buf_bytes,
+        MultiFrameDecoder(FrameDecoder::new(BufReader::with_capacity(
+            io_budget.read_raw_buf_bytes,
             File::open(path)?,
-        )),
+        ))),
     ))
 }
 
@@ -172,10 +238,18 @@ pub fn materialize_event_tables(
     options: &EventTableOptions,
 ) -> Result<MaterializedEventTables> {
     ensure!(!options.table_suffix.trim().is_empty(), "event table suffix cannot be empty");
+    ensure!(options.partitions != Some(0), "event table partitions must be >= 1");
+    ensure!(options.mem_budget_mb != Some(0), "event table mem_budget_mb must be >= 1");
     ensure!(config.timestamp_unit.is_index_clock(), "{:?} is not an index clock", config.timestamp_unit);
 
+    let workers = crate::effective_parallelism().clamp(2, 64);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+        .context("build event-table rayon thread pool")?;
+
     let mut gate_report = VersionsReport::new(String::new());
-    let (plans, audit_tasks) = prescan(config, spec, options, &mut gate_report)?;
+    let (plans, audit_tasks) = pool.install(|| prescan(config, spec, options, &mut gate_report))?;
     if gate_report.status == VersionsStatus::Refused {
         return Err(VersionsGateError(gate_report).into());
     }
@@ -186,17 +260,15 @@ pub fn materialize_event_tables(
         });
     }
 
-    let workers = crate::effective_parallelism().clamp(2, 64);
     let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
-    let mem_budget_bytes = options.mem_budget_mb.unwrap_or(512).max(1) * 1024 * 1024;
+    let mem_budget_bytes = options
+        .mem_budget_mb
+        .unwrap_or(512)
+        .saturating_mul(1024 * 1024);
     let base_buf_cap =
         (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
     let audit_buf_cap = (mem_budget_bytes / (2 * workers * num_buckets * plans.len().max(1)).max(1))
         .clamp(4 * 1024, 64 * 1024);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(workers)
-        .build()
-        .context("build event-table rayon thread pool")?;
 
     let stage_parent = output_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(stage_parent)
@@ -229,7 +301,7 @@ pub fn materialize_event_tables(
         return Err(VersionsGateError(gate_report).into());
     }
 
-    let max_p2 = workers.min(num_buckets).max(1);
+    let max_p2 = workers.min(num_buckets).clamp(1, PASS2_MAX_TOTAL_FDS / 5);
     let (pass2_workers, per_worker_budget) = if mem_budget_bytes < 16 * 1024 * 1024 {
         let pw = (mem_budget_bytes / (4 * 1024 * 1024)).clamp(1, max_p2);
         let budget = (mem_budget_bytes / pw).max(256 * 1024);
@@ -239,6 +311,7 @@ pub fn materialize_event_tables(
         let budget = (mem_budget_bytes / pw).max(16 * 1024 * 1024);
         (pw, budget)
     };
+    let io_budget = Pass2IoBudget::from_budget(per_worker_budget, pass2_workers);
     let explicit_partitions = options.partitions.is_some();
     let run_seq = AtomicU64::new(0);
 
@@ -247,7 +320,11 @@ pub fn materialize_event_tables(
     let mut staged_tables = Vec::new();
 
     for (t_idx, plan) in plans.iter().enumerate() {
-        let timeless_v0_ts = compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?;
+        let timeless_v0_ts = if plan.create_idx.is_none() {
+            compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?
+        } else {
+            0
+        };
         let table_spill = spill_dir.path().join(format!("t{t_idx}"));
         let stage_out = out_stage.path().join(&plan.event_table_name);
         let final_out = output_dir.join(&plan.event_table_name);
@@ -261,6 +338,7 @@ pub fn materialize_event_tables(
             timeless_v0_ts,
             base_state: options.base_state,
             per_worker_budget,
+            io_budget,
             explicit_partitions,
         };
         let bucket_inputs: Vec<Mutex<Option<BucketStreams>>> =
@@ -339,6 +417,10 @@ pub fn materialize_event_tables(
         return Err(VersionsGateError(gate_report).into());
     }
 
+    updated_config
+        .validate()
+        .context("validate rewritten GraphConfig for event_table mode")?;
+
     fs::create_dir_all(output_dir)
         .with_context(|| format!("create event tables output dir {}", output_dir.display()))?;
     for (staged, final_dir) in staged_tables {
@@ -348,7 +430,6 @@ pub fn materialize_event_tables(
         fs::rename(&staged, &final_dir)
             .with_context(|| format!("commit event table {} -> {}", staged.display(), final_dir.display()))?;
     }
-    updated_config.validate().context("validate rewritten GraphConfig for event_table mode")?;
 
     Ok(MaterializedEventTables {
         config: updated_config,
@@ -386,15 +467,27 @@ impl AuditCols {
     }
 }
 
+#[derive(Clone)]
+enum AuditTableRouting {
+    Fixed(usize),
+    All,
+    Scoped(Arc<HashMap<String, usize>>),
+}
+
 struct AuditRgTask {
     path: String,
+    metadata: ArrowReaderMetadata,
     rg_idx: usize,
     base_row_order: u64,
-    fixed_table_idx: Option<usize>,
+    routing: AuditTableRouting,
     cols: AuditCols,
 }
 
-struct BaseRgTask { path: String, rg_idx: usize }
+struct BaseRgTask {
+    path: String,
+    metadata: ArrowReaderMetadata,
+    rg_idx: usize,
+}
 
 struct TablePlan<'a> {
     table: &'a TableSpec,
@@ -417,17 +510,22 @@ struct TablePlan<'a> {
     base_tasks: Vec<BaseRgTask>,
 }
 
-fn open_rg_reader(path: &str, col_names: &[&str], rg_idx: usize) -> Result<ParquetRecordBatchReader> {
+fn open_rg_reader(
+    path: &str,
+    metadata: &ArrowReaderMetadata,
+    col_names: &[&str],
+    rg_idx: usize,
+) -> Result<ParquetRecordBatchReader> {
     let file = File::open(path).with_context(|| format!("open parquet {path}"))?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| format!("read parquet {path}"))?;
-    let schema = builder.schema();
+    let schema = metadata.schema();
     let mut roots: Vec<usize> = col_names
         .iter()
         .map(|n| schema.index_of(n).map_err(|_| anyhow!("parquet {path} has no column {n}")))
         .collect::<Result<_>>()?;
     roots.sort_unstable();
     roots.dedup();
-    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+    let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
+    let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone());
     Ok(builder.with_projection(mask).with_row_groups(vec![rg_idx]).build()?)
 }
 
@@ -435,18 +533,24 @@ fn inspect_audit_files(paths: &[String], cols: &AuditCols) -> Result<Vec<AuditRg
     let (mut tasks, mut base_row_order) = (Vec::new(), 0u64);
     let required = cols.required_names();
     for path in paths {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(
-            File::open(path).with_context(|| format!("open audit log {path}"))?,
-        )
-        .with_context(|| format!("read audit log {path}"))?;
-        let schema = builder.schema();
+        let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .with_context(|| format!("read audit log {path}"))?;
+        let schema = metadata.schema();
         for name in &required {
             schema.index_of(name).map_err(|_| anyhow!("audit log {path} has no column {name}"))?;
         }
-        for (rg_idx, rg) in builder.metadata().row_groups().iter().enumerate() {
+        for (rg_idx, rg) in metadata.metadata().row_groups().iter().enumerate() {
             let rows = rg.num_rows() as u64;
             if rows > 0 {
-                tasks.push(AuditRgTask { path: path.clone(), rg_idx, base_row_order, fixed_table_idx: None, cols: cols.clone() });
+                tasks.push(AuditRgTask {
+                    path: path.clone(),
+                    metadata: metadata.clone(),
+                    rg_idx,
+                    base_row_order,
+                    routing: AuditTableRouting::All,
+                    cols: cols.clone(),
+                });
                 base_row_order += rows;
             }
         }
@@ -459,7 +563,7 @@ type TableColCounts = BTreeMap<Option<String>, HashMap<Option<String>, u64>>;
 fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
     let mut proj = vec![task.cols.column.as_str()];
     if let Some(tc) = &task.cols.table_col { proj.push(tc.as_str()); }
-    let reader = open_rg_reader(&task.path, &proj, task.rg_idx)?;
+    let reader = open_rg_reader(&task.path, &task.metadata, &proj, task.rg_idx)?;
     let mut by_table: HashMap<String, (u64, HashMap<String, u64>)> = HashMap::new();
     let mut null_table: (u64, HashMap<String, u64>) = (0, HashMap::new());
     for batch in reader {
@@ -519,10 +623,12 @@ fn prescan<'a>(
         col_counts: HashMap<Option<String>, u64>,
         changed_at_col: String,
         raw_tasks: Vec<AuditRgTask>,
+        scoped_group: Option<usize>,
     }
 
     let mut discovered: Vec<Discovered<'a>> = Vec::new();
-    let mut shared_tasks: Vec<AuditRgTask> = Vec::new();
+    let mut unified_tasks: Vec<AuditRgTask> = Vec::new();
+    let mut scoped_groups: Vec<Vec<AuditRgTask>> = Vec::new();
 
     if let Some(unified) = &spec.audit_log {
         let cols = AuditCols::from_unified(unified);
@@ -547,7 +653,12 @@ fn prescan<'a>(
             };
             match check_table_spec(&name, config) {
                 Ok((table, pk_idx)) => discovered.push(Discovered {
-                    table, pk_idx, col_counts, changed_at_col: unified.changed_at.clone(), raw_tasks: Vec::new(),
+                    table,
+                    pk_idx,
+                    col_counts,
+                    changed_at_col: unified.changed_at.clone(),
+                    raw_tasks: Vec::new(),
+                    scoped_group: None,
                 }),
                 Err((reasons::UNKNOWN_TABLE, _)) if unified.ignore_unknown_tables => {}
                 Err((reason, detail)) => {
@@ -555,7 +666,7 @@ fn prescan<'a>(
                 }
             }
         }
-        shared_tasks = tasks;
+        unified_tasks = tasks;
     } else {
         let mut checked = Vec::new();
         for (name, history) in &spec.tables {
@@ -568,7 +679,7 @@ fn prescan<'a>(
             return Ok((Vec::new(), Vec::new()));
         }
         // Group entries sharing an identical AuditLogSpec with `table: Some(...)` so the shared
-        // file is scanned once (matching #594's gate.rs behavior).
+        // file is scanned once (matching gate.rs behavior).
         let mut grouped: Vec<(&AuditLogSpec, Vec<(&TableSpec, usize)>)> = Vec::new();
         for (table, pk_idx, audit) in checked {
             if audit.table.is_some() {
@@ -591,13 +702,19 @@ fn prescan<'a>(
                 }
             }
             if audit.table.is_some() {
+                let gid = scoped_groups.len();
+                scoped_groups.push(tasks);
                 for (table, pk_idx) in members {
                     let col_counts = by_table.remove(&Some(table.name.clone())).unwrap_or_default();
                     discovered.push(Discovered {
-                        table, pk_idx, col_counts, changed_at_col: audit.changed_at.clone(), raw_tasks: Vec::new(),
+                        table,
+                        pk_idx,
+                        col_counts,
+                        changed_at_col: audit.changed_at.clone(),
+                        raw_tasks: Vec::new(),
+                        scoped_group: Some(gid),
                     });
                 }
-                shared_tasks.extend(tasks);
             } else {
                 let (table, pk_idx) = members[0];
                 let mut col_counts: HashMap<Option<String>, u64> = HashMap::new();
@@ -605,7 +722,12 @@ fn prescan<'a>(
                     for (c, cnt) in cmap { *col_counts.entry(c).or_default() += cnt; }
                 }
                 discovered.push(Discovered {
-                    table, pk_idx, col_counts, changed_at_col: audit.changed_at.clone(), raw_tasks: tasks,
+                    table,
+                    pk_idx,
+                    col_counts,
+                    changed_at_col: audit.changed_at.clone(),
+                    raw_tasks: tasks,
+                    scoped_group: None,
                 });
             }
         }
@@ -613,6 +735,8 @@ fn prescan<'a>(
 
     let event_time_unit = clock_to_timestamp_unit(config.timestamp_unit);
     let (mut plans, mut all_audit_tasks) = (Vec::new(), Vec::new());
+    let mut group_allowed: Vec<HashMap<String, usize>> =
+        (0..scoped_groups.len()).map(|_| HashMap::new()).collect();
     for d in discovered {
         let event_table_name = format!("{}{}", d.table.name, options.table_suffix);
         ensure!(existing_ci.insert(event_table_name.to_lowercase()), "generated event table name '{event_table_name}' collides with an existing table in config");
@@ -643,13 +767,26 @@ fn prescan<'a>(
         let event_time_col = choose_event_time_column(d.table, d.pk_idx, &mut_col_indices, &d.changed_at_col);
         let t_idx = plans.len();
         plans.push(build_table_plan(d.table, d.pk_idx, event_table_name, event_time_col, event_time_unit, mut_col_indices)?);
+        if let Some(gid) = d.scoped_group {
+            group_allowed[gid].insert(d.table.name.clone(), t_idx);
+        }
         for mut task in d.raw_tasks {
-            task.fixed_table_idx = Some(t_idx);
+            task.routing = AuditTableRouting::Fixed(t_idx);
             all_audit_tasks.push(task);
         }
     }
     if !plans.is_empty() {
-        all_audit_tasks.extend(shared_tasks);
+        all_audit_tasks.extend(unified_tasks);
+        for (tasks, allowed) in scoped_groups.into_iter().zip(group_allowed) {
+            if allowed.is_empty() {
+                continue;
+            }
+            let routing = AuditTableRouting::Scoped(Arc::new(allowed));
+            for mut task in tasks {
+                task.routing = routing.clone();
+                all_audit_tasks.push(task);
+            }
+        }
     }
     Ok((plans, all_audit_tasks))
 }
@@ -672,26 +809,38 @@ fn build_table_plan<'a>(
     let mut decimal_meta = vec![None; mut_col_indices.len()];
     let mut base_tasks = Vec::new();
     for path in table.get_paths() {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(
-            File::open(path).with_context(|| format!("open base table {} parquet {path}", table.name))?,
-        ).with_context(|| format!("read base table {} parquet {path}", table.name))?;
-        let schema = builder.schema();
+        let file = File::open(path)
+            .with_context(|| format!("open base table {} parquet {path}", table.name))?;
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
+            .with_context(|| format!("read base table {} parquet {path}", table.name))?;
+        let schema = metadata.schema();
         let root_indices: Vec<usize> = proj_table_indices.iter().map(|&idx| {
             let col = &table.columns[idx];
             let src = col.source_name.as_deref().unwrap_or(&col.name);
             schema.index_of(src).with_context(|| format!("base table {} parquet {path} missing column '{src}'", table.name))
         }).collect::<Result<_>>()?;
         for (m_pos, &col_idx) in mut_col_indices.iter().enumerate() {
-            if decimal_meta[m_pos].is_none() {
-                let col_spec = &table.columns[col_idx];
+            let col_spec = &table.columns[col_idx];
+            if decimal_meta[m_pos].is_none()
+                && matches!(
+                    col_spec.ingested_dtype,
+                    IngestedType::Decimal128 | IngestedType::Decimal256
+                )
+            {
                 decimal_meta[m_pos] = match schema.field(root_indices[1 + m_pos]).data_type() {
                     DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => Some((*p, *s)),
                     _ => col_spec.precision.map(|p| (p as u8, col_spec.scale.unwrap_or(0) as i8)),
                 };
             }
         }
-        for (rg_idx, rg) in builder.metadata().row_groups().iter().enumerate() {
-            if rg.num_rows() > 0 { base_tasks.push(BaseRgTask { path: path.clone(), rg_idx }); }
+        for (rg_idx, rg) in metadata.metadata().row_groups().iter().enumerate() {
+            if rg.num_rows() > 0 {
+                base_tasks.push(BaseRgTask {
+                    path: path.clone(),
+                    metadata: metadata.clone(),
+                    rg_idx,
+                });
+            }
         }
     }
 
@@ -733,7 +882,7 @@ fn choose_num_buckets(
     workers: usize,
 ) -> usize {
     if let Some(p) = options.partitions {
-        return p.max(1);
+        return p;
     }
     let mut seen_paths: HashSet<&str> = HashSet::new();
     let mut total_bytes: u64 = 0;
@@ -760,18 +909,31 @@ fn choose_num_buckets(
 // Pass 1: Hash-Partitioned Streaming LZ4 Buckets (ZERO Pass-1 Sorting)
 // ---------------------------------------------------------------------------
 
+enum BucketWriterSlot {
+    Persistent(Option<Box<SpillWriter>>),
+    Append(bool),
+}
+
 struct SharedBucketStreams {
     dir: PathBuf,
     prefix: &'static str,
-    writers: Vec<Mutex<Option<SpillWriter>>>,
+    writers: Vec<Mutex<BucketWriterSlot>>,
 }
 
 impl SharedBucketStreams {
-    fn new(dir: PathBuf, prefix: &'static str, num_buckets: usize) -> Self {
+    fn new(dir: PathBuf, prefix: &'static str, num_buckets: usize, keep_open: bool) -> Self {
         Self {
             dir,
             prefix,
-            writers: (0..num_buckets).map(|_| Mutex::new(None)).collect(),
+            writers: (0..num_buckets)
+                .map(|_| {
+                    Mutex::new(if keep_open {
+                        BucketWriterSlot::Persistent(None)
+                    } else {
+                        BucketWriterSlot::Append(false)
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -784,26 +946,42 @@ impl SharedBucketStreams {
             return Ok(());
         }
         let mut guard = self.writers[bucket].lock();
-        let writer = match guard.as_mut() {
-            Some(w) => w,
-            None => {
-                let path = self.bucket_path(bucket);
-                guard.insert(open_spill_writer(&path, BUCKET_WRITE_BUF_BYTES)?)
+        match &mut *guard {
+            BucketWriterSlot::Persistent(slot) => {
+                let writer = match slot.as_deref_mut() {
+                    Some(w) => w,
+                    None => {
+                        let path = self.bucket_path(bucket);
+                        slot.insert(Box::new(open_spill_writer(&path, BUCKET_WRITE_BUF_BYTES)?))
+                    }
+                };
+                writer.write_all(chunk)?;
+                Ok(())
             }
-        };
-        writer.write_all(chunk)?;
-        Ok(())
+            BucketWriterSlot::Append(written) => {
+                let path = self.bucket_path(bucket);
+                append_spill_frame(&path, chunk)?;
+                *written = true;
+                Ok(())
+            }
+        }
     }
 
     fn finish(self) -> Result<Vec<Option<PathBuf>>> {
         let Self { dir, prefix, writers } = self;
         let mut paths = Vec::with_capacity(writers.len());
         for (b, mutex) in writers.into_iter().enumerate() {
-            if let Some(writer) = mutex.into_inner() {
-                finish_spill_writer(writer)?;
-                paths.push(Some(dir.join(format!("{prefix}-b{b:05}.bin"))));
-            } else {
-                paths.push(None);
+            match mutex.into_inner() {
+                BucketWriterSlot::Persistent(Some(writer)) => {
+                    finish_spill_writer(*writer)?;
+                    paths.push(Some(dir.join(format!("{prefix}-b{b:05}.bin"))));
+                }
+                BucketWriterSlot::Persistent(None) | BucketWriterSlot::Append(false) => {
+                    paths.push(None);
+                }
+                BucketWriterSlot::Append(true) => {
+                    paths.push(Some(dir.join(format!("{prefix}-b{b:05}.bin"))));
+                }
             }
         }
         Ok(paths)
@@ -836,8 +1014,16 @@ fn run_audit_pass(
 ) -> Result<AuditPassOut> {
     let table_name_to_idx: HashMap<&str, usize> = plans.iter().enumerate().map(|(i, p)| (p.table.name.as_str(), i)).collect();
     let num_tables = plans.len();
+    let keep_open = num_tables.saturating_mul(num_buckets) <= MAX_OPEN_BUCKET_WRITERS;
     let streams: Vec<SharedBucketStreams> = (0..num_tables)
-        .map(|t| SharedBucketStreams::new(spill_dir.join(format!("t{t}")), "audit", num_buckets))
+        .map(|t| {
+            SharedBucketStreams::new(
+                spill_dir.join(format!("t{t}")),
+                "audit",
+                num_buckets,
+                keep_open,
+            )
+        })
         .collect();
     let shared = Mutex::new((
         vec![None; num_tables],
@@ -862,7 +1048,7 @@ fn run_audit_pass(
         },
         |mut st, task| -> Result<AuditWorker> {
             let req = task.cols.required_names();
-            let reader = open_rg_reader(&task.path, &req, task.rg_idx)?;
+            let reader = open_rg_reader(&task.path, &task.metadata, &req, task.rg_idx)?;
             let mut row_order = task.base_row_order;
             for batch in reader {
                 let batch = batch.with_context(|| format!("read audit log {}", task.path))?;
@@ -873,18 +1059,31 @@ fn run_audit_pass(
                 let tbl_arr = task.cols.table_col.as_ref()
                     .map(|n| batch.column_by_name(n).cloned().ok_or_else(|| anyhow!("missing column {n}")))
                     .transpose()?;
-                if let Some(t_idx) = task.fixed_table_idx {
-                    st.accesses[t_idx].set_cols(&arrays);
-                } else {
-                    for acc in &mut st.accesses { acc.set_cols(&arrays); }
+                match &task.routing {
+                    AuditTableRouting::Fixed(t_idx) => st.accesses[*t_idx].set_cols(&arrays),
+                    AuditTableRouting::Scoped(map) => {
+                        for &t_idx in map.values() {
+                            st.accesses[t_idx].set_cols(&arrays);
+                        }
+                    }
+                    AuditTableRouting::All => {
+                        for acc in &mut st.accesses {
+                            acc.set_cols(&arrays);
+                        }
+                    }
                 }
 
                 for row in 0..batch.num_rows() {
                     let cur_order = row_order;
                     row_order += 1;
-                    let t_idx = match task.fixed_table_idx {
-                        Some(idx) => idx,
-                        None => {
+                    let t_idx = match &task.routing {
+                        AuditTableRouting::Fixed(idx) => *idx,
+                        AuditTableRouting::Scoped(map) => {
+                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
+                            let Some(&idx) = map.get(tname) else { continue };
+                            idx
+                        }
+                        AuditTableRouting::All => {
                             let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
                             let Some(&idx) = table_name_to_idx.get(tname) else { continue };
                             idx
@@ -998,7 +1197,12 @@ fn run_base_pass(
     let src_names: Vec<&str> = plan.proj_table_indices.iter()
         .map(|&idx| plan.table.columns[idx].source_name.as_deref().unwrap_or(&plan.table.columns[idx].name))
         .collect();
-    let streams = SharedBucketStreams::new(spill_dir.join(format!("t{t_idx}")), "base", num_buckets);
+    let streams = SharedBucketStreams::new(
+        spill_dir.join(format!("t{t_idx}")),
+        "base",
+        num_buckets,
+        num_buckets <= MAX_OPEN_BUCKET_WRITERS,
+    );
     let shared = Mutex::new((0u64, BTreeMap::<String, RefusalGroup>::new()));
 
     plan.base_tasks.par_iter().try_fold(
@@ -1011,7 +1215,7 @@ fn run_base_pass(
             values: Vec::with_capacity(plan.mut_col_indices.len()),
         },
         |mut st, task| -> Result<BaseWorker> {
-            let reader = open_rg_reader(&task.path, &src_names, task.rg_idx)?;
+            let reader = open_rg_reader(&task.path, &task.metadata, &src_names, task.rg_idx)?;
             for batch in reader {
                 let batch = batch.with_context(|| format!("read batch from {}", task.path))?;
                 let arrays: Vec<ArrayRef> = src_names.iter()
@@ -1132,10 +1336,15 @@ struct KWayMerge<T: SpillRecord> {
 }
 
 impl<T: SpillRecord> KWayMerge<T> {
-    fn open(paths: &[PathBuf], clock: TimeUnit, delete_on_drop: bool) -> Result<Self> {
+    fn open(
+        paths: &[PathBuf],
+        clock: TimeUnit,
+        io_budget: Pass2IoBudget,
+        delete_on_drop: bool,
+    ) -> Result<Self> {
         let (mut readers, mut heap) = (Vec::with_capacity(paths.len()), BinaryHeap::with_capacity(paths.len()));
         for (run_idx, p) in paths.iter().enumerate() {
-            let mut r = open_spill_reader(p)?;
+            let mut r = open_spill_reader(p, io_budget)?;
             if let Some(item) = T::read_bin(&mut r, clock)? { heap.push(HeapEntry { item, run_idx }); }
             readers.push(r);
         }
@@ -1206,10 +1415,12 @@ fn compact_runs<T: SpillRecord>(
     bucket: usize,
     run_seq: &AtomicU64,
     clock: TimeUnit,
+    io_budget: Pass2IoBudget,
 ) -> Result<Vec<PathBuf>> {
-    while runs.len() > MAX_MERGE_FANIN {
-        let mut next_round = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
-        for chunk in runs.chunks(MAX_MERGE_FANIN) {
+    let fanin = io_budget.merge_fanin.max(MIN_MERGE_FANIN);
+    while runs.len() > fanin {
+        let mut next_round = Vec::with_capacity(runs.len().div_ceil(fanin));
+        for chunk in runs.chunks(fanin) {
             if chunk.len() == 1 {
                 next_round.push(chunk[0].clone());
                 continue;
@@ -1217,8 +1428,8 @@ fn compact_runs<T: SpillRecord>(
             let seq = run_seq.fetch_add(1, AtomicOrdering::Relaxed);
             let out_path = spill_dir.join(format!("{tag}-merge-b{bucket:05}-r{seq:08}.bin"));
             {
-                let mut stream = KWayMerge::<T>::open(chunk, clock, false)?;
-                let mut w = open_spill_writer(&out_path, SPILL_WRITE_BUF_BYTES)?;
+                let mut stream = KWayMerge::<T>::open(chunk, clock, io_budget, false)?;
+                let mut w = open_spill_writer(&out_path, io_budget.write_buf_bytes)?;
                 while let Some(rec) = stream.next()? {
                     rec.write_bin(&mut w)?;
                 }
@@ -1240,11 +1451,12 @@ fn flush_sorted_run<T: SpillRecord>(
     tag: &str,
     bucket: usize,
     run_seq: &AtomicU64,
+    write_buf_bytes: usize,
 ) -> Result<PathBuf> {
     buf.sort_unstable_by(T::cmp_key);
     let seq = run_seq.fetch_add(1, AtomicOrdering::Relaxed);
     let path = spill_dir.join(format!("{tag}-sort-b{bucket:05}-r{seq:08}.bin"));
-    let mut w = open_spill_writer(&path, SPILL_WRITE_BUF_BYTES)?;
+    let mut w = open_spill_writer(&path, write_buf_bytes)?;
     for rec in buf.iter() {
         rec.write_bin(&mut w)?;
     }
@@ -1253,6 +1465,7 @@ fn flush_sorted_run<T: SpillRecord>(
     Ok(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_or_external_sort<T: SpillRecord>(
     stream_path: Option<PathBuf>,
     budget_bytes: usize,
@@ -1261,12 +1474,13 @@ fn load_or_external_sort<T: SpillRecord>(
     bucket: usize,
     run_seq: &AtomicU64,
     clock: TimeUnit,
+    io_budget: Pass2IoBudget,
 ) -> Result<(SortedStream<T>, usize)> {
     let Some(path) = stream_path else {
         return Ok((SortedStream::empty(), 0));
     };
 
-    let mut reader = open_spill_reader(&path)?;
+    let mut reader = open_spill_reader(&path, io_budget)?;
     let mut buf: Vec<T> = Vec::new();
     let mut buf_bytes = 0usize;
     let mut runs: Vec<PathBuf> = Vec::new();
@@ -1274,7 +1488,8 @@ fn load_or_external_sort<T: SpillRecord>(
     while let Some(rec) = T::read_bin(&mut reader, clock)? {
         let rec_bytes = rec.approx_bytes();
         if !buf.is_empty() && buf_bytes + rec_bytes > budget_bytes {
-            let run_path = flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq)?;
+            let run_path =
+                flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq, io_budget.write_buf_bytes)?;
             runs.push(run_path);
             buf_bytes = 0;
         }
@@ -1290,13 +1505,17 @@ fn load_or_external_sort<T: SpillRecord>(
     }
 
     if !buf.is_empty() {
-        let run_path = flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq)?;
+        let run_path =
+            flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq, io_budget.write_buf_bytes)?;
         runs.push(run_path);
     }
     drop(buf);
 
-    let runs = compact_runs::<T>(runs, spill_dir, tag, bucket, run_seq, clock)?;
-    Ok((SortedStream::External(KWayMerge::open(&runs, clock, true)?), 0))
+    let runs = compact_runs::<T>(runs, spill_dir, tag, bucket, run_seq, clock, io_budget)?;
+    Ok((
+        SortedStream::External(KWayMerge::open(&runs, clock, io_budget, true)?),
+        0,
+    ))
 }
 
 struct MergeCtx<'a> {
@@ -1309,6 +1528,7 @@ struct MergeCtx<'a> {
     timeless_v0_ts: i64,
     base_state: EventTableBaseState,
     per_worker_budget: usize,
+    io_budget: Pass2IoBudget,
     explicit_partitions: bool,
 }
 
@@ -1370,6 +1590,7 @@ struct Pass2Scratch {
     parse_accesses: Vec<RowAccess<'static>>,
     entity_audits: Vec<AuditRec>,
     parsed_news: Vec<CellValue>,
+    seen_last: Vec<bool>,
     seen_cell_time: HashSet<(u32, i128)>,
     refusals: BTreeMap<String, RefusalGroup>,
     versioned_nodes: u64,
@@ -1383,6 +1604,7 @@ impl Pass2Scratch {
                 .collect(),
             entity_audits: Vec::new(),
             parsed_news: Vec::new(),
+            seen_last: vec![false; plan.mut_specs.len()],
             seen_cell_time: HashSet::new(),
             refusals: BTreeMap::new(),
             versioned_nodes: 0,
@@ -1425,7 +1647,8 @@ fn parse_cell(
 fn verify_chain_val(
     parsed: &CellValue,
     expected: &CellValue,
-    label: &str,
+    reason: &str,
+    detail_prefix: &str,
     rec: &AuditRec,
     table_name: &str,
     pk_spec: &ColumnSpec,
@@ -1438,13 +1661,13 @@ fn verify_chain_val(
     let exp = crate::truncate_sample(&expected.display_short());
     record_refusal(
         refusals,
-        reasons::OLD_VALUE_MISMATCH,
+        reason,
         make_sample(
             table_name,
             Some(col_name),
             format_pk_bytes(&rec.pk_bytes, pk_spec),
             Some(changed_at_text(rec.raw_ts_ns)),
-            format!("{label}, {exp}"),
+            format!("{detail_prefix}{exp}"),
         ),
     );
     false
@@ -1514,7 +1737,7 @@ fn merge_join_bucket_into_shard(
     let pk_spec = &plan.table.columns[plan.pk_idx];
     let base_budget = (ctx.per_worker_budget / 2).max(128 * 1024);
     let (mut base_stream, base_ram) = load_or_external_sort::<BaseRec>(
-        base_path, base_budget, ctx.spill_dir, "base", bucket, ctx.run_seq, ctx.clock,
+        base_path, base_budget, ctx.spill_dir, "base", bucket, ctx.run_seq, ctx.clock, ctx.io_budget,
     )?;
     let audit_budget = ctx
         .per_worker_budget
@@ -1522,7 +1745,7 @@ fn merge_join_bucket_into_shard(
         .max(ctx.per_worker_budget / 2)
         .max(128 * 1024);
     let (mut audit_stream, _) = load_or_external_sort::<AuditRec>(
-        audit_path, audit_budget, ctx.spill_dir, "audit", bucket, ctx.run_seq, ctx.clock,
+        audit_path, audit_budget, ctx.spill_dir, "audit", bucket, ctx.run_seq, ctx.clock, ctx.io_budget,
     )?;
 
     while let Some(base) = base_stream.next()? {
@@ -1588,14 +1811,21 @@ fn merge_join_bucket_into_shard(
         // Verify chain & resolve v0 + parsed_news, then replay forward into ShardWriter.
         let mut current = match ctx.base_state {
             EventTableBaseState::Latest => {
-                let mut cur = base.values.clone();
+                let mut cur = base.values;
+                scratch.seen_last.fill(false);
                 for (idx, rec) in scratch.entity_audits.iter().enumerate().rev() {
                     let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
                     let spec = &plan.mut_specs[m];
                     let Some(p_new) = parse_cell(rec.new_value.as_deref(), "new_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) else {
                         fold_ok = false; break;
                     };
-                    if !verify_chain_val(&p_new, &cur[m], "new_value differs from the value after the change", rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) {
+                    let (reason, prefix) = if !scratch.seen_last[m] {
+                        scratch.seen_last[m] = true;
+                        (reasons::LAST_VALUE_MISMATCH, "the stored row has ")
+                    } else {
+                        (reasons::OLD_VALUE_MISMATCH, "new_value differs from the next change's old_value, ")
+                    };
+                    if !verify_chain_val(&p_new, &cur[m], reason, prefix, rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) {
                         fold_ok = false;
                     }
                     scratch.parsed_news[idx] = p_new;
@@ -1612,7 +1842,7 @@ fn merge_join_bucket_into_shard(
                     let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
                     let spec = &plan.mut_specs[m];
                     match parse_cell(rec.old_value.as_deref(), "old_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) {
-                        Some(p_old) if !verify_chain_val(&p_old, &cur[m], "old_value differs from the value before the change", rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) => fold_ok = false,
+                        Some(p_old) if !verify_chain_val(&p_old, &cur[m], reasons::OLD_VALUE_MISMATCH, "old_value differs from the value before the change, ", rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) => fold_ok = false,
                         None => fold_ok = false,
                         Some(_) => {}
                     }
@@ -1669,9 +1899,14 @@ fn build_event_table_spec(
     for (m_pos, spec) in plan.mut_specs.iter().enumerate() {
         let mut col = spec.clone();
         normalize_event_col(&mut col);
-        if let Some((p, s)) = plan.decimal_meta[m_pos] {
-            col.precision.get_or_insert(u32::from(p));
-            col.scale.get_or_insert(i32::from(s));
+        if matches!(
+            col.ingested_dtype,
+            IngestedType::Decimal128 | IngestedType::Decimal256
+        ) {
+            if let Some((p, s)) = plan.decimal_meta[m_pos] {
+                col.precision.get_or_insert(u32::from(p));
+                col.scale.get_or_insert(i32::from(s));
+            }
         }
         event_columns.push(col);
     }
@@ -1690,16 +1925,20 @@ fn build_event_table_spec(
     });
 
     for fk in &mut moved_fkeys {
-        for dir in [&mut fk.forward, &mut fk.reverse].into_iter().flatten() {
-            if let Some(ts) = &mut dir.time {
-                if ts.table == plan.table.name {
+        let rewrite_time = |dir: &mut Option<DirectionSpec>| {
+            if let Some(ts) = dir.as_mut().and_then(|d| d.time.as_mut()) {
+                if ts.table == plan.table.name
+                    && plan.table.create_time.as_deref() == Some(ts.column.as_str())
+                {
                     ts.table = plan.event_table_name.clone();
-                    if plan.table.create_time.as_deref() == Some(ts.column.as_str()) {
-                        ts.column = plan.event_time_col.clone();
-                        ts.unit = plan.event_time_unit.token().to_string();
-                    }
+                    ts.column = plan.event_time_col.clone();
+                    ts.unit = plan.event_time_unit.token().to_string();
                 }
             }
+        };
+        rewrite_time(&mut fk.reverse);
+        if fk.dst_table != plan.table.name {
+            rewrite_time(&mut fk.forward);
         }
     }
 
@@ -1727,6 +1966,14 @@ fn build_event_table_spec(
 fn normalize_event_col(col: &mut ColumnSpec) {
     col.source_name = None;
     col.source_dtype = None;
+    col.multicategorical_delimiter = None;
+    if !matches!(
+        col.ingested_dtype,
+        IngestedType::Decimal128 | IngestedType::Decimal256
+    ) {
+        col.precision = None;
+        col.scale = None;
+    }
     match col.ingested_dtype {
         IngestedType::Timestamp => { col.timestamp_format = None; col.timestamp_unit = Some(TimestampUnit::Nanos); }
         IngestedType::Date => { col.timestamp_format = None; col.timestamp_unit = None; }
@@ -1783,11 +2030,17 @@ mod tests {
     fn compact_runs_bounds_fanin_and_deletes_consumed_runs() -> Result<()> {
         let dir = TempDir::new()?;
         let seq = AtomicU64::new(0);
-        let total_runs = MAX_MERGE_FANIN * 2 + 5;
+        let io_budget = Pass2IoBudget {
+            merge_fanin: 8,
+            read_buf_bytes: 16 * 1024,
+            read_raw_buf_bytes: 8 * 1024,
+            write_buf_bytes: 32 * 1024,
+        };
+        let total_runs = io_budget.merge_fanin * 2 + 5;
         let mut initial_runs = Vec::with_capacity(total_runs);
         for r in 0..total_runs {
             let p = dir.path().join(format!("in-{r:04}.bin"));
-            let mut w = open_spill_writer(&p, SPILL_WRITE_BUF_BYTES)?;
+            let mut w = open_spill_writer(&p, io_budget.write_buf_bytes)?;
             let k = (total_runs - 1 - r) as u32;
             let rec = BaseRec {
                 pk_bytes: k.to_be_bytes().to_vec(),
@@ -1806,11 +2059,12 @@ mod tests {
             0,
             &seq,
             TimeUnit::Seconds,
+            io_budget,
         )?;
-        assert!(compacted.len() <= MAX_MERGE_FANIN);
-        assert!(initial_runs[..MAX_MERGE_FANIN * 2].iter().all(|p| !p.exists()));
+        assert!(compacted.len() <= io_budget.merge_fanin);
+        assert!(initial_runs[..io_budget.merge_fanin * 2].iter().all(|p| !p.exists()));
 
-        let mut stream = KWayMerge::<BaseRec>::open(&compacted, TimeUnit::Seconds, true)?;
+        let mut stream = KWayMerge::<BaseRec>::open(&compacted, TimeUnit::Seconds, io_budget, true)?;
         let mut got = Vec::new();
         while let Some(rec) = stream.next()? {
             let CellValue::Int64(k) = rec.pk_val else { panic!() };
@@ -1819,6 +2073,62 @@ mod tests {
         drop(stream);
         assert!(compacted.iter().all(|p| !p.exists()));
         assert_eq!(got, (0..total_runs as i64).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn pass2_io_budget_bounds_fds_and_scales_buffers_for_tight_mem() {
+        for (per_worker_budget, workers) in [
+            (1024 * 1024, 1),
+            (4 * 1024 * 1024, 2),
+            (16 * 1024 * 1024, 16),
+            (16 * 1024 * 1024, 51),
+            (64 * 1024 * 1024, 8),
+        ] {
+            let io = Pass2IoBudget::from_budget(per_worker_budget, workers);
+            assert!(io.merge_fanin >= MIN_MERGE_FANIN);
+            let max_total_fds = workers * (2 * io.merge_fanin + 1);
+            assert!(
+                max_total_fds <= PASS2_MAX_TOTAL_FDS,
+                "workers={workers} fanin={} -> {max_total_fds} FDs > {PASS2_MAX_TOTAL_FDS}",
+                io.merge_fanin
+            );
+        }
+        let tight = Pass2IoBudget::from_budget(1024 * 1024, 1);
+        assert!(tight.read_buf_bytes < MERGE_BUF_BYTES);
+        assert!(tight.read_raw_buf_bytes < SPILL_READ_RAW_BUF_BYTES);
+        assert!(tight.merge_fanin <= 16);
+    }
+
+    #[test]
+    fn shared_bucket_streams_append_mode_roundtrips_concatenated_lz4_frames() -> Result<()> {
+        let dir = TempDir::new()?;
+        let streams = SharedBucketStreams::new(dir.path().to_path_buf(), "audit", 4, false);
+        for round in 0..5u64 {
+            let mut chunk = Vec::new();
+            for i in 0..10u64 {
+                let id = round * 10 + i;
+                AuditRec::write_parts_bin(
+                    &mut chunk,
+                    &id.to_be_bytes(),
+                    0,
+                    i128::from(id + 1) * 1_000_000_000,
+                    id,
+                    Some("old"),
+                    Some("new"),
+                )?;
+            }
+            streams.write_chunk(1, &chunk)?;
+        }
+        let paths = streams.finish()?;
+        assert!(paths[0].is_none() && paths[1].is_some());
+        let io_budget = Pass2IoBudget::from_budget(1024 * 1024, 1);
+        let mut reader = open_spill_reader(paths[1].as_ref().unwrap(), io_budget)?;
+        let mut got = Vec::new();
+        while let Some(rec) = AuditRec::read_bin(&mut reader, TimeUnit::Seconds)? {
+            got.push(rec.row_order);
+        }
+        assert_eq!(got, (0..50u64).collect::<Vec<_>>());
         Ok(())
     }
 
@@ -1889,10 +2199,12 @@ mod tests {
             Ok(path)
         };
 
+        let io_budget = Pass2IoBudget::from_budget(1024 * 1024, 1);
+
         // Under budget -> InMem sorted stream, input stream deleted immediately.
         let p_inmem = write_stream("audit-inmem.bin", 64)?;
         let (mut s_inmem, used) = load_or_external_sort::<AuditRec>(
-            Some(p_inmem.clone()), 1024 * 1024, dir.path(), "audit", 0, &seq, TimeUnit::Seconds,
+            Some(p_inmem.clone()), 1024 * 1024, dir.path(), "audit", 0, &seq, TimeUnit::Seconds, io_budget,
         )?;
         assert!(matches!(s_inmem, SortedStream::InMem(_)));
         assert!(used > 0);
@@ -1904,7 +2216,7 @@ mod tests {
         // Over budget -> External KWayMerge stream, input deleted immediately, runs deleted on drop.
         let p_ext = write_stream("audit-ext.bin", 200)?;
         let (mut s_ext, used_ext) = load_or_external_sort::<AuditRec>(
-            Some(p_ext.clone()), 4 * 1024, dir.path(), "audit", 1, &seq, TimeUnit::Seconds,
+            Some(p_ext.clone()), 4 * 1024, dir.path(), "audit", 1, &seq, TimeUnit::Seconds, io_budget,
         )?;
         assert!(matches!(s_ext, SortedStream::External(_)));
         assert_eq!(used_ext, 0);

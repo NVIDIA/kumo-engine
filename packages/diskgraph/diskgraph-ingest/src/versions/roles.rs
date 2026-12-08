@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 
 use super::reasons;
-use crate::graph_config::{GraphConfig, TableSpec};
+use crate::graph_config::{FKeySpec, GraphConfig, TableSpec};
 
 pub(super) type ColumnRoles = HashMap<String, (&'static str, &'static str)>;
 
@@ -48,6 +48,19 @@ fn build_column_roles(
     if !allow_mutable_fkeys {
         let fkeys = table.fkeys.iter().map(|f| &f.src_column);
         add(fkeys.collect(), (reasons::FOREIGN_KEY, "a foreign key"));
+    } else {
+        let non_migratable = table
+            .fkeys
+            .iter()
+            .filter(|fk| fk_has_non_migratable_sort_key(table, fk))
+            .map(|fk| &fk.src_column);
+        add(
+            non_migratable.collect(),
+            (
+                reasons::FOREIGN_KEY,
+                "a foreign key with a non-migratable base sort key",
+            ),
+        );
     }
     add(
         table.create_time.iter().collect(),
@@ -58,10 +71,24 @@ fn build_column_roles(
         (reasons::END_TIME, "the end time"),
     );
     add(
+        table.weight.iter().collect(),
+        (reasons::EDGE_SORT_KEY, "the weight column"),
+    );
+    add(
         sort_keys.iter().collect(),
         (reasons::EDGE_SORT_KEY, "an edge sort key"),
     );
     Ok(roles)
+}
+
+fn fk_has_non_migratable_sort_key(table: &TableSpec, fk: &FKeySpec) -> bool {
+    [&fk.forward, &fk.reverse].into_iter().flatten().any(|dir| {
+        let bad_time = dir.time.as_ref().is_some_and(|ts| {
+            ts.table == table.name && table.create_time.as_deref() != Some(ts.column.as_str())
+        });
+        let bad_weight = dir.weight.as_ref().is_some_and(|w| w.table == table.name);
+        bad_time || bad_weight
+    })
 }
 
 fn sort_key_columns(

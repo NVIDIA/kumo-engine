@@ -325,7 +325,12 @@ pub(super) fn parse_audit_string(
         IngestedType::Int8Array | IngestedType::Int16Array | IngestedType::Int32Array | IngestedType::Int64Array => {
             parse_i64_list(s, &col.ingested_dtype).map(CellValue::Int64List).ok_or_else(bad)
         }
-        IngestedType::StringArray => parse_string_list(s).map(CellValue::Utf8List).ok_or_else(bad),
+        IngestedType::StringArray => {
+            let delim = col.multicategorical_delimiter.as_deref().unwrap_or(",");
+            parse_string_list(s, delim)
+                .map(CellValue::Utf8List)
+                .ok_or_else(bad)
+        }
         IngestedType::Bytes => Ok(CellValue::Binary(s.as_bytes().to_vec())),
         // Delegate complex string formats to RowAccess so parsing matches DiskGraph ingest.
         IngestedType::Date | IngestedType::Timestamp | IngestedType::Decimal128
@@ -398,7 +403,7 @@ fn parse_i64_list(s: &str, dtype: &IngestedType) -> Option<Vec<i64>> {
     }).collect()
 }
 
-fn parse_string_list(s: &str) -> Option<Vec<String>> {
+fn parse_string_list(s: &str, delim: &str) -> Option<Vec<String>> {
     let trimmed = s.trim();
     if trimmed.starts_with('[') && trimmed.ends_with(']') {
         if let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed) {
@@ -406,13 +411,29 @@ fn parse_string_list(s: &str) -> Option<Vec<String>> {
         }
     }
     let inner = strip_brackets(trimmed);
-    if inner.is_empty() { return Some(Vec::new()); }
-    Some(inner.split(',').map(|item| {
-        let t = item.trim();
-        t.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
-            .or_else(|| t.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(t).to_string()
-    }).collect())
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    if delim.is_empty() {
+        return Some(vec![inner.to_string()]);
+    }
+    Some(
+        inner
+            .split(delim)
+            .filter_map(|item| {
+                let t = item.trim();
+                if t.is_empty() {
+                    return None;
+                }
+                let unquoted = t
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| t.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                    .unwrap_or(t);
+                Some(unquoted.to_string())
+            })
+            .collect(),
+    )
 }
 
 enum ColumnBuilder {

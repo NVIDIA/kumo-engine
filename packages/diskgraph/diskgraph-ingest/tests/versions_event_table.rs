@@ -565,7 +565,8 @@ fn all_fail_closed_refusal_gates_leave_no_output_dir() -> Result<()> {
         ("edge_sort_key", "users", vec![(1, "sort_ts", Some("700"), Some("701"), 1_000)], EventTableBaseState::Latest, reasons::EDGE_SORT_KEY),
         ("not_after_create", "users", vec![(1, "name", Some("ann"), Some("anna"), 500)], EventTableBaseState::Latest, reasons::NOT_AFTER_CREATE_TIME),
         ("dup_cell_time", "users", vec![(1, "name", Some("ann"), Some("a1"), 1_000), (1, "name", Some("a1"), Some("anna"), 1_000)], EventTableBaseState::Latest, reasons::DUPLICATE_CELL_TIME),
-        ("mismatch_latest", "users", vec![(1, "name", Some("ann"), Some("wrong"), 1_000)], EventTableBaseState::Latest, reasons::OLD_VALUE_MISMATCH),
+        ("mismatch_latest", "users", vec![(1, "name", Some("ann"), Some("wrong"), 1_000)], EventTableBaseState::Latest, reasons::LAST_VALUE_MISMATCH),
+        ("midchain_mismatch_latest", "users", vec![(1, "name", Some("ann"), Some("mid_bad"), 1_000), (1, "name", Some("mid_ok"), Some("anna"), 2_000)], EventTableBaseState::Latest, reasons::OLD_VALUE_MISMATCH),
         ("mismatch_initial", "users", vec![(1, "name", Some("wrong"), Some("anna"), 1_000)], EventTableBaseState::Initial, reasons::OLD_VALUE_MISMATCH),
         ("unparsable_i8", "users", vec![(1, "age", Some("300"), Some("40"), 1_000)], EventTableBaseState::Latest, reasons::UNPARSABLE),
     ];
@@ -821,5 +822,227 @@ fn mutable_foreign_key_opt_in_migrates_fk_and_ingests() -> Result<()> {
     let reader = GraphIndexReader::open(&index_dir.join("index_metadata.json"), &index_dir)?;
     assert!(reader.metadata().edge_relations.iter().any(|r| r.src_type == "tickets__events" && r.dst_type == "groups"));
     assert!(reader.metadata().edge_relations.iter().any(|r| r.src_type == "tickets" && r.dst_type == "tickets__events"));
+    Ok(())
+}
+
+#[test]
+fn per_table_shared_log_routing_isolates_unrelated_tables() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (users_p, items_p, log_a, log_b) = (
+        dir.path().join("users.parquet"),
+        dir.path().join("items.parquet"),
+        dir.path().join("log_a.parquet"),
+        dir.path().join("log_b.parquet"),
+    );
+    write_parquet(&users_p, vec![("id", i64a(&[1])), ("name", stra(&["anna"]))])?;
+    write_parquet(&items_p, vec![("id", i64a(&[10])), ("price", f64a(&[25.0]))])?;
+    // log_a is mapped ONLY to `users`, but also contains a bogus row with tbl == "items".
+    write_parquet(&log_a, vec![
+        ("tbl", stra(&["users", "items"])),
+        ("row_key", i64a(&[1, 999])),
+        ("field", stra(&["name", "price"])),
+        ("before", stra(&["ann", "1.0"])),
+        ("after", stra(&["anna", "999.0"])),
+        ("at", tsa(&[1_000, 1_500])),
+    ])?;
+    write_parquet(&log_b, vec![
+        ("tbl", stra(&["items"])),
+        ("row_key", i64a(&[10])),
+        ("field", stra(&["price"])),
+        ("before", stra(&["10.0"])),
+        ("after", stra(&["25.0"])),
+        ("at", tsa(&[2_000])),
+    ])?;
+
+    let config: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "isolated_logs", "num_shards": 2,
+        "tables": [
+            {"name": "users", "primary_key": "id", "columns": [col_spec("id", "int64"), col_spec("name", "string")], "source": {"type": "parquet", "paths": [users_p.to_str().unwrap()]}},
+            {"name": "items", "primary_key": "id", "columns": [col_spec("id", "int64"), col_spec("price", "float64")], "source": {"type": "parquet", "paths": [items_p.to_str().unwrap()]}}
+        ]
+    }))?;
+    let spec = HistorySpec::from_json(&json!({
+        "tables": {
+            "users": {"audit_log": {"paths": [log_a.to_str().unwrap()], "table": "tbl", "key": "row_key", "column": "field", "old_value": "before", "new_value": "after", "changed_at": "at"}},
+            "items": {"audit_log": {"paths": [log_b.to_str().unwrap()], "table": "tbl", "key": "row_key", "column": "field", "old_value": "before", "new_value": "after", "changed_at": "at"}}
+        }
+    }).to_string())?;
+
+    let mat = materialize_event_tables(&config, &spec, &dir.path().join("out"), &EventTableOptions::default())?;
+    assert_eq!(mat.report.tables["users"].changes, 1);
+    assert_eq!(mat.report.tables["items"].changes, 1);
+    assert_eq!(mat.report.tables["items"].event_rows, 2);
+    Ok(())
+}
+
+#[test]
+fn decimal_backed_non_decimal_and_pipe_multicategorical_roundtrip() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (users_p, audit_p) = (dir.path().join("u.parquet"), dir.path().join("a.parquet"));
+    write_parquet(&users_p, vec![
+        ("id", i64a(&[1])),
+        ("amount", Arc::new(Decimal128Array::from(vec![Some(250_i128)]).with_precision_and_scale(10, 2)?)),
+        ("tags", stra(&["x|y"])),
+    ])?;
+    write_audit_s(&audit_p, &[
+        (1, "amount", Some("1.5"), Some("2.5"), 1_000),
+        (1, "tags", Some("a|b"), Some("x|y"), 1_000),
+    ])?;
+
+    let mut config: GraphConfig = serde_json::from_value(json!({
+        "dataset_name": "dec_and_multicat", "num_shards": 2,
+        "tables": [{
+            "name": "users", "primary_key": "id",
+            "columns": [
+                {"name": "id", "ingested_dtype": "int64"},
+                {"name": "amount", "ingested_dtype": "float64", "source_dtype": "Decimal128(10, 2)", "precision": 10, "scale": 2},
+                {"name": "tags", "ingested_dtype": "string", "semantic_type": "multicategorical", "multicategorical_delimiter": "|"}
+            ],
+            "source": {"type": "parquet", "paths": [users_p.to_str().unwrap()]}
+        }]
+    }))?;
+    config.normalize_multicat_pseudo_list();
+    config.validate()?;
+
+    let mat = materialize_event_tables(
+        &config, &audit_spec("users", &[&audit_p])?, &dir.path().join("ev"), &EventTableOptions::default(),
+    )?;
+    let ev = mat.config.tables.iter().find(|t| t.name == "users__events").unwrap();
+    let amount_col = ev.columns.iter().find(|c| c.name == "amount").unwrap();
+    assert_eq!((amount_col.precision, amount_col.scale), (None, None));
+    let tags_col = ev.columns.iter().find(|c| c.name == "tags").unwrap();
+    assert_eq!(tags_col.multicategorical_delimiter, None);
+
+    let b = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&mat.report.tables["users"].paths[0])?)?.build()?.next().unwrap()?;
+    let ts = b.column_by_name("at").unwrap().as_primitive::<TimestampSecondType>();
+    let tags = b.column_by_name("tags").unwrap().as_list::<i32>();
+    let strs = |r: usize| {
+        let a = tags.value(r);
+        (0..a.len()).map(|i| a.as_string::<i32>().value(i).to_string()).collect::<Vec<_>>()
+    };
+    let r0 = (0..b.num_rows()).find(|&i| ts.value(i) == 0).unwrap();
+    let r1 = (0..b.num_rows()).find(|&i| ts.value(i) == 1_000).unwrap();
+    assert_eq!((strs(r0), strs(r1)), (vec!["a".into(), "b".into()], vec!["x".into(), "y".into()]));
+
+    ingest_config(mat.config, &dir.path().join("idx"))?;
+    Ok(())
+}
+
+#[test]
+fn mutable_fk_safety_table_weight_and_self_fk_rewrite() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (groups_p, tickets_p) = (dir.path().join("groups.parquet"), dir.path().join("tickets.parquet"));
+    write_parquet(&groups_p, vec![("id", i64a(&[10, 20])), ("name", stra(&["A", "B"]))])?;
+    write_parquet(&tickets_p, vec![
+        ("id", i64a(&[1, 2])),
+        ("created_at", tsa(&[500, 600])),
+        ("updated_at", tsa(&[700, 800])),
+        ("w", f64a(&[1.0, 2.0])),
+        ("group_id", i64a(&[20, 10])),
+        ("parent_id", i64a(&[2, 1])),
+    ])?;
+
+    let audit_w = dir.path().join("a_w.parquet");
+    let audit_g = dir.path().join("a_g.parquet");
+    let audit_self = dir.path().join("a_self.parquet");
+    write_audit_s(&audit_w, &[(1, "w", Some("0.5"), Some("1.0"), 1_000)])?;
+    write_audit_s(&audit_g, &[(1, "group_id", Some("10"), Some("20"), 1_000)])?;
+    write_audit_s(&audit_self, &[(1, "parent_id", Some("1"), Some("2"), 1_000)])?;
+
+    let mk_cfg = |fkeys: Value, weight: Option<&str>| -> Result<GraphConfig> {
+        let mut tbl = json!({
+            "name": "tickets", "primary_key": "id", "create_time": "created_at",
+            "columns": [
+                col_spec("id", "int64"), col_spec("created_at", "timestamp"),
+                col_spec("updated_at", "timestamp"), col_spec("w", "float64"),
+                col_spec("group_id", "int64"), col_spec("parent_id", "int64")
+            ],
+            "fkeys": fkeys,
+            "source": {"type": "parquet", "paths": [tickets_p.to_str().unwrap()]}
+        });
+        if let Some(w) = weight { tbl["weight"] = json!(w); }
+        Ok(serde_json::from_value(json!({
+            "dataset_name": "fk_safety", "num_shards": 2,
+            "tables": [
+                {"name": "groups", "primary_key": "id", "columns": [col_spec("id", "int64"), col_spec("name", "string")], "source": {"type": "parquet", "paths": [groups_p.to_str().unwrap()]}},
+                tbl
+            ]
+        }))?)
+    };
+
+    let allow = EventTableOptions { allow_mutable_fkeys: true, ..Default::default() };
+
+    // 1. table.weight column is protected as immutable.
+    let err_w = materialize_event_tables(&mk_cfg(json!([]), Some("w"))?, &audit_spec("tickets", &[&audit_w])?, &dir.path().join("o_w"), &allow).unwrap_err();
+    assert!(err_w.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::EDGE_SORT_KEY));
+
+    // 2. Mutable FK whose DirectionSpec references a non-create_time base column is refused.
+    let bad_time_fk = json!([{
+        "src_column": "group_id", "dst_table": "groups",
+        "reverse": {"time": {"table": "tickets", "column": "updated_at", "unit": "s"}}
+    }]);
+    let err_t = materialize_event_tables(&mk_cfg(bad_time_fk, None)?, &audit_spec("tickets", &[&audit_g])?, &dir.path().join("o_t"), &allow).unwrap_err();
+    assert!(err_t.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::FOREIGN_KEY));
+
+    // 3. Mutable FK whose DirectionSpec references a base weight expression is refused.
+    let bad_weight_fk = json!([{
+        "src_column": "group_id", "dst_table": "groups",
+        "reverse": {"weight": {"table": "tickets", "expr": "w", "dtype": "float32"}}
+    }]);
+    let err_wt = materialize_event_tables(&mk_cfg(bad_weight_fk, None)?, &audit_spec("tickets", &[&audit_g])?, &dir.path().join("o_wt"), &allow).unwrap_err();
+    assert!(err_wt.downcast_ref::<VersionsGateError>().unwrap().0.refusals.contains_key(reasons::FOREIGN_KEY));
+
+    // 4. Self-FK keeps forward.time pointing to base table while rewriting reverse.time to event table.
+    let self_fk = json!([{
+        "src_column": "parent_id", "dst_table": "tickets",
+        "forward": {"time": {"table": "tickets", "column": "created_at", "unit": "s"}},
+        "reverse": {"time": {"table": "tickets", "column": "created_at", "unit": "s"}}
+    }]);
+    let mat = materialize_event_tables(&mk_cfg(self_fk, None)?, &audit_spec("tickets", &[&audit_self])?, &dir.path().join("o_self"), &allow)?;
+    let ev = mat.config.tables.iter().find(|t| t.name == "tickets__events").unwrap();
+    let moved = ev.fkeys.iter().find(|fk| fk.src_column == "parent_id").unwrap();
+    assert_eq!(
+        moved.forward.as_ref().and_then(|d| d.time.as_ref()).map(|t| (t.table.as_str(), t.column.as_str())),
+        Some(("tickets", "created_at"))
+    );
+    assert_eq!(
+        moved.reverse.as_ref().and_then(|d| d.time.as_ref()).map(|t| (t.table.as_str(), t.column.as_str())),
+        Some(("tickets__events", "at"))
+    );
+    ingest_config(mat.config, &dir.path().join("idx_self"))?;
+    Ok(())
+}
+
+#[test]
+fn option_validation_and_create_time_skips_timeless_v0_guard() -> Result<()> {
+    let dir = TempDir::new()?;
+    let (users_p, audit_p) = (dir.path().join("u.parquet"), dir.path().join("a.parquet"));
+    let floor = i64::from(i32::MIN) + 1;
+    write_parquet(&users_p, vec![
+        ("id", i64a(&[1])),
+        ("name", stra(&["anna"])),
+        ("signup_ts", tsa(&[floor - 1])),
+    ])?;
+    write_audit_s(&audit_p, &[(1, "name", Some("ann"), Some("anna"), floor)])?;
+    let cfg = table_cfg(
+        "users", "id", Some("signup_ts"), None,
+        &[("id", "int64"), ("name", "string"), ("signup_ts", "timestamp")], &users_p,
+    )?;
+    let spec = audit_spec("users", &[&audit_p])?;
+
+    for (label, opts) in [
+        ("zero_parts", EventTableOptions { partitions: Some(0), ..Default::default() }),
+        ("zero_mem", EventTableOptions { mem_budget_mb: Some(0), ..Default::default() }),
+        ("empty_suffix", EventTableOptions { table_suffix: "   ".into(), ..Default::default() }),
+    ] {
+        let out = dir.path().join(label);
+        assert!(materialize_event_tables(&cfg, &spec, &out, &opts).is_err(), "{label} should fail");
+        assert!(!out.exists(), "{label} should not create output_dir");
+    }
+
+    // With create_time present, audit tick at Seconds NaT floor succeeds (timeless v0 guard skipped).
+    let mat = materialize_event_tables(&cfg, &spec, &dir.path().join("ok_floor"), &EventTableOptions::default())?;
+    assert_eq!(mat.report.tables["users"].v0_timestamp, None);
+    assert_eq!(mat.report.tables["users"].event_rows, 2);
     Ok(())
 }

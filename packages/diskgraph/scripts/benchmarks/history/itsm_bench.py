@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """End-to-end multi-table ITSM Change-Failure-Prediction (CFP) history benchmark.
 
-Benchmarks `baseline`, `versions` (PR #594 sidecar on `--base-state latest`),
+Benchmarks `baseline`, `versions` (versions sidecar on `--base-state latest`),
 `event_table_ff`, and `event_table_ff_mutfk` across:
   1. Isolated-subprocess build (materialize + DiskGraph ingest, 50 ms Peak SSD poll).
   2. Point-in-time oracle verification (state transitions + 2-hop mutable FK traversal).

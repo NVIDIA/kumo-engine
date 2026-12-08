@@ -54,7 +54,7 @@ python sol.py --probe-hw --workload <data-dir>/synth_100k/workload_meta.json \
 ## 4. Multi-Table ITSM CFP Benchmark (21 Tables, Unified + Per-Table Audit)
 
 ```bash
-# Latest base state (compares baseline, #594 versions, event_table_ff, and mutable FKs):
+# Latest base state (compares baseline, versions sidecar, event_table_ff, and mutable FKs):
 python itsm_bench.py \
   --data-dir <data-dir>/itsm_scale10 --work-dir <work-dir>/itsm_latest \
   --scale 10 --base-state latest \

@@ -15,6 +15,7 @@ import pytest
 UNKNOWN_TABLE = "the index has no node table with this name"
 NEW_ROW = "a key with no base row: versions only change existing rows"
 OLD_VALUE_MISMATCH = "an old_value differs from the value before the change"
+LAST_VALUE_MISMATCH = "the last new_value differs from the stored row"
 SNAPSHOT_SPEC = "a snapshot history: build_versions reads only audit logs"
 ROLES = {"key": "row_key", "column": "field", "old_value": "before", "new_value": "after", "changed_at": "at"}
 
@@ -382,7 +383,14 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
     # Refusals raise DiskgraphDataError and leave no output dir.
     bad_specs = [
         (NEW_ROW, _write_history(tmp_path / "nr.parquet", [(99, "status", "a", "b", 1_000)])),
-        (OLD_VALUE_MISMATCH, _write_history(tmp_path / "mm.parquet", [(1, "status", "active", "wrong", 1_000)])),
+        (LAST_VALUE_MISMATCH, _write_history(tmp_path / "lmm.parquet", [(1, "status", "active", "wrong", 1_000)])),
+        (
+            OLD_VALUE_MISMATCH,
+            _write_history(
+                tmp_path / "omm.parquet",
+                [(1, "status", "active", "mid_bad", 1_000), (1, "status", "mid_ok", "closed", 2_000)],
+            ),
+        ),
         (SNAPSHOT_SPEC, json.dumps({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts"}}}})),
     ]
     for i, (reason, spec) in enumerate(bad_specs):
@@ -392,7 +400,7 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         assert reason in _refusal(err)[0]
         assert not out_p.exists()
 
-    # Invalid mode / base_state / mutable-FK combinations raise DiskgraphConfigError.
+    # Invalid mode / base_state / option combinations raise DiskgraphConfigError.
     with pytest.raises(diskgraph.DiskgraphConfigError, match="Unknown history mode"):
         diskgraph.ingest_with_history(cfg, dataset["history"], str(tmp_path / "bad_m"), mode="bogus")
     with pytest.raises(diskgraph.DiskgraphConfigError, match="base_state='latest'"):
@@ -403,8 +411,31 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
         diskgraph.ingest_with_history(
             cfg, dataset["history"], str(tmp_path / "bad_ver_fk"), mode="versions", allow_mutable_fkeys=True
         )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="event_tables_dir"):
+        diskgraph.ingest_with_history(
+            cfg, dataset["history"], str(tmp_path / "bad_ver_dir"), mode="versions", event_tables_dir=str(tmp_path / "ev_d")
+        )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="partitions"):
+        diskgraph.ingest_with_history(
+            cfg, dataset["history"], str(tmp_path / "bad_ver_p"), mode="versions", partitions=2
+        )
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="table_suffix"):
+        diskgraph.ingest_with_history(
+            cfg, dataset["history"], str(tmp_path / "bad_ver_s"), mode="versions", table_suffix="__hist"
+        )
     with pytest.raises(diskgraph.DiskgraphConfigError, match="unknown event table base_state"):
         diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_b"), base_state="bogus")
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="partitions must be >= 1"):
+        diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_p0"), partitions=0)
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="mem_budget_mb must be >= 1"):
+        diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_m0"), mem_budget_mb=0)
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="table_suffix cannot be empty"):
+        diskgraph.materialize_event_tables(cfg, dataset["history"], str(tmp_path / "bad_s0"), table_suffix="  ")
+
+    bad_cfg = json.loads(cfg)
+    bad_cfg["tables"][0]["primary_key"] = "missing_pk"
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="Invalid graph config"):
+        diskgraph.materialize_event_tables(json.dumps(bad_cfg), dataset["history"], str(tmp_path / "bad_cfg"))
 
 
 def test_mutable_foreign_key_end_to_end_pit_traversal(tmp_path):
