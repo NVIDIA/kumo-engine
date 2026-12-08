@@ -24,7 +24,7 @@ pub use event_table::{
     TempEventTables,
 };
 pub use fold::build_versions;
-pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory};
+pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory, GatedTable};
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
 
 pub mod reasons {
@@ -132,7 +132,7 @@ fn sample(
 ) -> RefusalSample {
     RefusalSample {
         table: spec.name.clone(),
-        column: Some(spec.columns[change.column_index].name.clone()),
+        column: Some(spec.columns[change.column_index as usize].name.clone()),
         key,
         changed_at: Some(changed_at_text(change.raw_changed_at)),
         detail,

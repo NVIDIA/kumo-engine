@@ -8,6 +8,7 @@ use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
+use diskgraph_rowpack::{read_varint, write_varint, CellRef, RowPackDecoder};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -19,7 +20,7 @@ use std::sync::Arc;
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
 pub const VOCAB_FILENAME: &str = "vocab.json";
-const VERSIONS_FORMAT_VERSION: u32 = 1;
+const VERSIONS_FORMAT_VERSION: u32 = 2;
 const HAS_VERSIONS_FILENAME: &str = "has_versions.bin";
 const OFFSETS_FILENAME: &str = "offsets.bin";
 const ENTRIES_FILENAME: &str = "versions.bin";
@@ -60,14 +61,58 @@ pub struct TableVersionsInput {
 pub struct ShardVersionsInput {
     pub shard: usize,
     pub nodes: u64,
-    pub entries: Vec<VersionEntry>,
+    pub batches: Vec<EntryBatch>,
 }
 
-#[derive(Debug, Clone)]
-pub struct VersionEntry {
-    pub local: u64,
-    pub times: Vec<i64>,
-    pub rows: Vec<Vec<u8>>,
+#[derive(Debug, Clone, Default)]
+pub struct EntryBatch {
+    bytes: Vec<u8>,
+    entries: Vec<(u64, usize)>,
+    versions: u64,
+}
+
+impl EntryBatch {
+    pub fn push(
+        &mut self,
+        decoder: &RowPackDecoder,
+        local: u64,
+        ticks: &[i64],
+        series: &[(usize, &[(usize, CellRef<'_>)])],
+    ) -> Result<()> {
+        let m = ticks.len();
+        ensure!(
+            ticks.windows(2).all(|pair| pair[0] < pair[1])
+                && !series.is_empty()
+                && series.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                && series.iter().all(|(_, changes)| {
+                    changes.windows(2).all(|pair| pair[0].0 < pair[1].0)
+                        && changes.last().is_some_and(|change| change.0 < m)
+                }),
+            "local id {local} needs strictly ascending ticks, and series in strictly ascending column order with strictly ascending tick indexes below {m}"
+        );
+        write_varint(m as u64, &mut self.bytes);
+        self.bytes.extend_from_slice(&ticks[m - 1].to_le_bytes());
+        for pair in ticks.windows(2).rev() {
+            write_varint(pair[1].abs_diff(pair[0]), &mut self.bytes);
+        }
+        write_varint(series.len() as u64, &mut self.bytes);
+        let mut cells = Vec::new();
+        for &(column, changes) in series {
+            write_varint(column as u64, &mut self.bytes);
+            let bits = self.bytes.len();
+            self.bytes.resize(bits + bitmap_len(m as u64) as usize, 0);
+            cells.clear();
+            for &(index, cell) in changes.iter().rev() {
+                let bit = m - 1 - index;
+                self.bytes[bits + bit / 8] |= 1 << (bit % 8);
+                cells.push(cell);
+            }
+            decoder.write_cells(column, &cells, &mut self.bytes)?;
+        }
+        self.entries.push((local, self.bytes.len()));
+        self.versions += m as u64;
+        Ok(())
+    }
 }
 
 fn shard_dir(versions_dir: &Path, table: &str, shard: usize) -> PathBuf {
@@ -180,26 +225,25 @@ fn exchange(a: &Path, b: &Path) -> std::io::Result<()> {
 
 fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
     let mut next_local = 0;
+    let mut versioned_nodes = 0;
     let mut versions = 0;
-    for entry in &shard.entries {
-        ensure!(
-            entry.local >= next_local
-                && entry.local < shard.nodes
-                && !entry.times.is_empty()
-                && entry.times.len() == entry.rows.len()
-                && entry.times.windows(2).all(|pair| pair[0] < pair[1]),
-            "shard {} local id {} needs an ascending id below {} nodes and one row per strictly ascending time",
-            shard.shard,
-            entry.local,
-            shard.nodes
-        );
-        next_local = entry.local + 1;
-        versions += entry.times.len() as u64;
+    for batch in &shard.batches {
+        for &(local, _) in &batch.entries {
+            ensure!(
+                local >= next_local && local < shard.nodes,
+                "shard {} local id {local} needs an ascending id below {} nodes",
+                shard.shard,
+                shard.nodes
+            );
+            next_local = local + 1;
+        }
+        versioned_nodes += batch.entries.len() as u64;
+        versions += batch.versions;
     }
     Ok(ShardVersionsMeta {
         shard: shard.shard,
         nodes: shard.nodes,
-        versioned_nodes: shard.entries.len() as u64,
+        versioned_nodes,
         versions,
     })
 }
@@ -208,27 +252,18 @@ fn write_shard(dir: &Path, shard: &ShardVersionsInput) -> Result<()> {
     fs::create_dir_all(dir)?;
     let mut bits = vec![0u8; usize::try_from(bitmap_len(shard.nodes))?];
     let mut offsets = BufWriter::new(File::create(dir.join(OFFSETS_FILENAME))?);
-    let mut entries = BufWriter::new(File::create(dir.join(ENTRIES_FILENAME))?);
-    let mut end = 0u64;
-    offsets.write_all(&end.to_le_bytes())?;
-    for entry in &shard.entries {
-        bits[(entry.local / 8) as usize] |= 1 << (entry.local % 8);
-        entries.write_all(&(entry.times.len() as u32).to_le_bytes())?;
-        for time in &entry.times {
-            entries.write_all(&time.to_le_bytes())?;
+    let mut entries = File::create(dir.join(ENTRIES_FILENAME))?;
+    let mut start = 0u64;
+    offsets.write_all(&start.to_le_bytes())?;
+    for batch in &shard.batches {
+        for &(local, end) in &batch.entries {
+            bits[(local / 8) as usize] |= 1 << (local % 8);
+            offsets.write_all(&(start + end as u64).to_le_bytes())?;
         }
-        for row in &entry.rows {
-            entries.write_all(&(row.len() as u32).to_le_bytes())?;
-        }
-        end += 4 + 12 * entry.times.len() as u64;
-        for row in &entry.rows {
-            entries.write_all(row)?;
-            end += row.len() as u64;
-        }
-        offsets.write_all(&end.to_le_bytes())?;
+        entries.write_all(&batch.bytes)?;
+        start += batch.bytes.len() as u64;
     }
     offsets.flush()?;
-    entries.flush()?;
     fs::write(dir.join(HAS_VERSIONS_FILENAME), bits)?;
     Ok(())
 }
@@ -240,8 +275,6 @@ pub struct ShardVersions {
     entries: Mmap,
     rank: Vec<u64>,
 }
-
-type Entry<'a> = (&'a [u8], &'a [u8], &'a [u8]);
 
 fn map_file(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -290,7 +323,7 @@ impl ShardVersions {
         })
     }
 
-    fn entry(&self, local: u64) -> Result<Option<Entry<'_>>> {
+    fn entry(&self, local: u64) -> Result<Option<&[u8]>> {
         ensure!(
             local < self.nodes,
             "local id {local} is out of range for {} nodes",
@@ -306,46 +339,117 @@ impl ShardVersions {
         let below = u64::from((word & ((1u64 << bit) - 1)).count_ones());
         let at = (self.rank[word_index] + below) as usize * 8;
         let start = le_u64(&self.offsets[at..at + 8]) as usize;
-        let bytes = &self.entries[start..le_u64(&self.offsets[at + 8..at + 16]) as usize];
-        let count = bytes.get(..4).map_or(0, le_u64);
-        let header = 4 + 12 * count;
-        ensure!(
-            count > 0 && header <= bytes.len() as u64,
-            "local id {local} has a version entry with a bad header"
-        );
-        let (times, lens) = bytes[4..header as usize].split_at(8 * count as usize);
-        let rows = &bytes[header as usize..];
-        let mut pairs = times.chunks_exact(8).zip(times.chunks_exact(8).skip(1));
-        ensure!(
-            lens.chunks_exact(4).map(le_u64).sum::<u64>() == rows.len() as u64
-                && pairs.all(|(a, b)| (le_u64(a) as i64) < (le_u64(b) as i64)),
-            "local id {local} has a version entry with bad row lengths or times that are not strictly ascending"
-        );
-        Ok(Some((times, lens, rows)))
+        Ok(Some(
+            &self.entries[start..le_u64(&self.offsets[at + 8..at + 16]) as usize],
+        ))
     }
 
     pub fn version_at(&self, local: u64, tau: i64) -> Result<u32> {
-        Ok(self.entry(local)?.map_or(0, |(times, _, _)| {
-            let visible = times
-                .chunks_exact(8)
-                .take_while(|time| le_u64(time) as i64 <= tau);
-            visible.count() as u32
-        }))
+        let Some(mut entry) = self.entry(local)? else {
+            return Ok(0);
+        };
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, mut tick) = read_head(&mut entry).with_context(context)?;
+        for version in 0..m {
+            if version > 0 {
+                tick = older_tick(&mut entry, tick).with_context(context)?;
+            }
+            if tick <= tau {
+                return Ok(version);
+            }
+        }
+        Ok(m)
     }
 
-    pub fn row(&self, local: u64, version: u32) -> Result<&[u8]> {
-        let (_, lens, rows) = self
+    pub fn row<'a>(
+        &self,
+        decoder: &RowPackDecoder,
+        local: u64,
+        version: u32,
+        stored: &'a [u8],
+        out: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        if version == 0 {
+            return Ok(stored);
+        }
+        let entry = self
             .entry(local)?
             .ok_or_else(|| anyhow!("local id {local} has no versions"))?;
-        let index = version as usize;
-        ensure!(
-            index >= 1 && index * 4 <= lens.len(),
-            "local id {local} has no version {version}"
-        );
-        let start: u64 = lens[..(index - 1) * 4].chunks_exact(4).map(le_u64).sum();
-        let len = le_u64(&lens[(index - 1) * 4..index * 4]);
-        Ok(&rows[start as usize..(start + len) as usize])
+        let start = out.len();
+        splice(decoder, entry, version, stored, out)
+            .with_context(|| format!("local id {local} has no readable version {version}"))?;
+        Ok(&out[start..])
     }
+}
+
+fn read_head(entry: &mut &[u8]) -> Result<(u32, i64)> {
+    let m = read_varint(entry)?;
+    ensure!(
+        (1..=u64::from(u32::MAX)).contains(&m),
+        "the entry has {m} ticks"
+    );
+    let last = entry
+        .get(..8)
+        .ok_or_else(|| anyhow!("the newest tick is cut off"))?;
+    let last = le_u64(last) as i64;
+    *entry = &entry[8..];
+    Ok((m as u32, last))
+}
+
+fn older_tick(entry: &mut &[u8], tick: i64) -> Result<i64> {
+    let back = read_varint(entry)?;
+    let older = tick.checked_sub_unsigned(back).filter(|_| back >= 1);
+    older.ok_or_else(|| anyhow!("tick gap {back} before tick {tick} is out of range"))
+}
+
+fn ones_below(bits: &[u8], end: usize) -> usize {
+    let whole: u32 = bits[..end / 8].iter().map(|byte| byte.count_ones()).sum();
+    let part = bits
+        .get(end / 8)
+        .map_or(0, |byte| byte & ((1 << (end % 8)) - 1));
+    (whole + part.count_ones()) as usize
+}
+
+fn splice(
+    decoder: &RowPackDecoder,
+    mut entry: &[u8],
+    version: u32,
+    stored: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let (m, mut tick) = read_head(&mut entry)?;
+    ensure!(version <= m, "the entry has {m} versions");
+    for _ in 1..m {
+        tick = older_tick(&mut entry, tick)?;
+    }
+    let k = read_varint(&mut entry)?;
+    ensure!(k >= 1, "the entry has no series");
+    let width = bitmap_len(u64::from(m)) as usize;
+    let mut cells = Vec::new();
+    let mut next = 0;
+    for _ in 0..k {
+        let column = read_varint(&mut entry)? as usize;
+        let bits = entry
+            .get(..width)
+            .ok_or_else(|| anyhow!("the tick bitmap of column {column} is cut off"))?;
+        entry = &entry[width..];
+        let count = ones_below(bits, m as usize);
+        ensure!(
+            column >= next && count >= 1 && count == ones_below(bits, 8 * width),
+            "column {column} is out of order or has a bad tick bitmap"
+        );
+        let index = ones_below(bits, version as usize).checked_sub(1);
+        let (cell, len) = decoder.block_cell(column, entry, count, index.unwrap_or(count))?;
+        cells.extend(cell.map(|cell| (column, cell)));
+        entry = &entry[len..];
+        next = column + 1;
+    }
+    ensure!(
+        entry.is_empty(),
+        "the entry has {} bytes after its last series",
+        entry.len()
+    );
+    decoder.splice_row(stored, &cells, out)
 }
 
 pub struct TableVersions {

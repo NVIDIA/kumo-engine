@@ -1854,12 +1854,12 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
     //    Instead, emit rows with entity_include_bit = false (needed for
     //    autoregressive lag features in the ML model).
-    let entity_rows = if plan.entity_table.has_versions() {
-        VersionedRow::new(&plan.entity_table, entity_node)?
+    let base = node_row(&plan.entity_table, entity_node);
+    let mut entity_rows = if plan.entity_table.has_versions() {
+        VersionedRow::new(&plan.entity_table, entity_node, base)?
     } else {
         None
     };
-    let base = node_row(&plan.entity_table, entity_node);
     let mut seed = entity_seed(plan, entity_node, base);
     if entity_rows.is_none() && !seed.include && plan.lag_timesteps <= 0 {
         return Ok(());
@@ -1881,7 +1881,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
             return Ok(());
         }
         let mut row = base;
-        if let Some(rows) = &entity_rows {
+        if let Some(rows) = &mut entity_rows {
             row = rows.row(rows.version(ts.raw())?)?;
             seed = entity_seed(plan, entity_node, row);
             if !seed.include && plan.lag_timesteps <= 0 {
@@ -1947,7 +1947,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     for &ts in timestamps.iter().take(last_valid).skip(first_valid) {
         let mut row = base;
         let mut label_cols = None;
-        if let Some(rows) = &entity_rows {
+        if let Some(rows) = &mut entity_rows {
             let version = rows.version(ts.raw())?;
             if version != seed_version {
                 seed = entity_seed(plan, entity_node, rows.row(version)?);

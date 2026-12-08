@@ -9,9 +9,11 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
+use diskgraph_core::time::TimeUnit;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
+use rayon::prelude::*;
 
-use super::audit::{cell_text, read_log, AuditTable};
+use super::audit::{ceil_ticks, cell_text, read_log, AuditTable};
 use super::spec::{AuditLogSpec, HistorySpec, TableHistory};
 use super::{reasons, sample, RefusalSample, TableCounts, VersionsReport};
 use crate::errors::VersionsGateError;
@@ -22,20 +24,40 @@ use crate::stats::{IngestReport, IngestStats};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
     pub node_id: u64,
-    pub shard: usize,
-    pub local: u64,
-    pub column_index: usize,
-    pub tick: i64,
     pub raw_changed_at: i128,
     pub row_order: u64,
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
+    pub old_value: u32,
+    pub new_value: u32,
+    pub column_index: u32,
+}
+
+const _: () = assert!(size_of::<CellChange>() == 48);
+
+pub(super) const NULL_VALUE: u32 = u32::MAX;
+
+impl CellChange {
+    pub fn tick(&self, clock: TimeUnit) -> i64 {
+        ceil_ticks(self.raw_changed_at, clock)
+            .expect("the gate keeps only times on the index clock")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatedTable {
+    pub changes: Vec<CellChange>,
+    pub values: Vec<Vec<Box<str>>>,
+}
+
+impl GatedTable {
+    pub fn text(&self, column: u32, id: u32) -> Option<&str> {
+        (id != NULL_VALUE).then(|| &*self.values[column as usize][id as usize])
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GatedHistory {
     pub report: VersionsReport,
-    pub changes: BTreeMap<String, Vec<CellChange>>,
+    pub tables: BTreeMap<String, GatedTable>,
 }
 
 pub(super) type Refusal = (&'static str, String);
@@ -66,7 +88,7 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
     }
-    let mut changes = BTreeMap::new();
+    let mut gated = BTreeMap::new();
     let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
@@ -93,23 +115,27 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
             };
             members.iter().map(table).collect::<Result<Vec<_>>>()
         };
-        let mut cells = vec![Vec::new(); members.len()];
-        read_log(audit, tables, &mut cells, &mut report)?;
-        for (&i, mut cells) in members.iter().zip(cells) {
-            let (name, table, pk_idx, _, reader) = &targets[i];
-            cells.sort_unstable_by_key(|c| (c.node_id, c.tick, c.raw_changed_at, c.row_order));
-            refuse_duplicate_cells(table, *pk_idx, reader, &cells, &mut report)?;
+        let mut logged = vec![GatedTable::default(); members.len()];
+        read_log(audit, tables, &mut logged, &mut report)?;
+        for (&i, mut table) in members.iter().zip(logged) {
+            let (name, spec, pk_idx, _, reader) = &targets[i];
+            let cells = &mut table.changes;
+            cells.par_sort_unstable_by_key(|c| (c.node_id, c.raw_changed_at, c.row_order));
+            refuse_duplicate_cells(spec, *pk_idx, reader, cells, &mut report)?;
             let nodes = cells.chunk_by(|a, b| a.node_id == b.node_id).count();
             let counts = TableCounts {
                 changes: cells.len() as u64,
                 nodes: nodes as u64,
             };
             report.tables.insert(name.to_string(), counts);
-            changes.insert(name.to_string(), cells);
+            gated.insert(name.to_string(), table);
         }
     }
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
-    Ok(GatedHistory { report, changes })
+    Ok(GatedHistory {
+        report,
+        tables: gated,
+    })
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
@@ -230,7 +256,11 @@ fn refuse_duplicate_cells(
     Ok(())
 }
 
-fn stored_key(reader: &TableReader, pk_idx: usize, node_id: u64) -> Result<Option<String>> {
+pub(super) fn stored_key(
+    reader: &TableReader,
+    pk_idx: usize,
+    node_id: u64,
+) -> Result<Option<String>> {
     let decoder = reader.node_data_decoder();
     let decoder = decoder.ok_or_else(|| anyhow!("node {node_id} has no row decoder"))?;
     let row = reader.edges_for_node(node_id)?.node_data()?;

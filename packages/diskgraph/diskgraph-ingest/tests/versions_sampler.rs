@@ -20,8 +20,9 @@ use diskgraph_engine::output::{InMemoryOutput, SamplingBatch, TaskBag};
 use diskgraph_engine::state::SamplingState;
 use diskgraph_index::graph::GraphIndexReader;
 use diskgraph_index::versions::{
-    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry,
+    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
 };
+use diskgraph_ingest::versions::{build_versions, HistorySpec};
 use diskgraph_ingest::{ingest, Dest, IngestOptions, ResolveColumnSpec, ResolveKind};
 use diskgraph_rowpack::{RowPackEncoder, RowPackScratch, ValueRef};
 use serde_json::json;
@@ -51,6 +52,71 @@ fn open(index: &Path) -> Result<GraphIndexReader> {
     GraphIndexReader::open(&index.join("index_metadata.json"), index)
 }
 
+fn write_tables(dir: &Path, latest: &[i64]) -> Result<()> {
+    let ids: Vec<i64> = (1..=6).collect();
+    let names = ["ann", "bob", "cy", "dee", "eve", "fay"];
+    let users = ids
+        .iter()
+        .zip(names)
+        .map(|(&id, name)| (id, name, id as f64));
+    write_rows(&dir.join("users.parquet"), users, latest)?;
+    let items = [(21, "pen", 0.5), (22, "cup", 1.5)];
+    write_rows(&dir.join("items.parquet"), items, latest)?;
+    let order_ids = Int64Array::from_iter_values(ids.iter().map(|id| id + 10));
+    let item_ids = Int64Array::from_iter_values(ids.iter().map(|id| 21 + id % 2));
+    write_parquet(
+        &dir.join("orders.parquet"),
+        vec![
+            ("id", Arc::new(order_ids) as ArrayRef),
+            ("user_id", Arc::new(Int64Array::from(ids))),
+            ("item_id", Arc::new(item_ids)),
+        ],
+    )
+}
+
+fn write_rows(
+    path: &Path,
+    rows: impl IntoIterator<Item = (i64, &'static str, f64)>,
+    latest: &[i64],
+) -> Result<()> {
+    let row = |(id, name, score): (i64, &'static str, f64)| match latest.contains(&id) {
+        true => (id, V2.0, V2.1),
+        false => (id, name, score),
+    };
+    let rows: Vec<_> = rows.into_iter().map(row).collect();
+    let ids = Int64Array::from_iter_values(rows.iter().map(|row| row.0));
+    let names = StringArray::from_iter_values(rows.iter().map(|row| row.1));
+    let scores = Float64Array::from_iter_values(rows.iter().map(|row| row.2));
+    write_parquet(
+        path,
+        vec![
+            ("id", Arc::new(ids) as ArrayRef),
+            ("name", Arc::new(names)),
+            ("score", Arc::new(scores)),
+        ],
+    )
+}
+
+fn stored_rows(reader: &GraphIndexReader) -> Result<Vec<(&'static str, u64, Row)>> {
+    let mut rows = Vec::new();
+    for name in ["users", "items"] {
+        let table = reader.table(name).unwrap();
+        let decoder = table.node_data_decoder().unwrap();
+        for offset in 0..table.node_count() {
+            let node = table.node_id_from_offset(offset).unwrap();
+            let data = table.edges_for_node(node)?.node_data()?.unwrap();
+            let row = decoder.decode_json(decoder.row_or_null(data))?;
+            let row = (
+                row["id"].as_i64().unwrap(),
+                row["name"].as_str().unwrap().to_string(),
+                row["score"].as_f64().unwrap(),
+            );
+            rows.push((name, node, row));
+        }
+    }
+    Ok(rows)
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     index: PathBuf,
@@ -68,35 +134,7 @@ impl Fixture {
         let users = dir.path().join("users.parquet");
         let orders = dir.path().join("orders.parquet");
         let items = dir.path().join("items.parquet");
-        let ids: Vec<i64> = (1..=6).collect();
-        let names = vec!["ann", "bob", "cy", "dee", "eve", "fay"];
-        let scores: Vec<f64> = ids.iter().map(|id| *id as f64).collect();
-        let order_ids = Int64Array::from_iter_values(ids.iter().map(|id| id + 10));
-        let item_ids = Int64Array::from_iter_values(ids.iter().map(|id| 21 + id % 2));
-        write_parquet(
-            &users,
-            vec![
-                ("id", Arc::new(Int64Array::from(ids.clone())) as ArrayRef),
-                ("name", Arc::new(StringArray::from(names))),
-                ("score", Arc::new(Float64Array::from(scores))),
-            ],
-        )?;
-        write_parquet(
-            &orders,
-            vec![
-                ("id", Arc::new(order_ids) as ArrayRef),
-                ("user_id", Arc::new(Int64Array::from(ids))),
-                ("item_id", Arc::new(item_ids)),
-            ],
-        )?;
-        write_parquet(
-            &items,
-            vec![
-                ("id", Arc::new(Int64Array::from(vec![21, 22])) as ArrayRef),
-                ("name", Arc::new(StringArray::from(vec!["pen", "cup"]))),
-                ("score", Arc::new(Float64Array::from(vec![0.5, 1.5]))),
-            ],
-        )?;
+        write_tables(dir.path(), &[])?;
         let columns = json!([
             {"name": "id", "ingested_dtype": "int64"},
             {"name": "name", "ingested_dtype": "string"},
@@ -136,15 +174,13 @@ impl Fixture {
         });
         let config_path = dir.path().join("config.json");
         fs::write(&config_path, serde_json::to_vec(&config)?)?;
-        let index = dir.path().join("index");
-        ingest(
-            &config_path,
-            index.to_str().unwrap(),
-            Dest::Local,
-            IngestOptions::default(),
-        )?;
-
-        let reader = open(&index)?;
+        let ingest_into = |name: &str| -> Result<PathBuf> {
+            let index = dir.path().join(name);
+            let options = IngestOptions::default();
+            ingest(&config_path, index.to_str().unwrap(), Dest::Local, options)?;
+            Ok(index)
+        };
+        let reader = open(&ingest_into("first")?)?;
         let users = reader.table("users").unwrap();
         let mut empty_before = false;
         let mut user = None;
@@ -157,22 +193,7 @@ impl Fixture {
             }
         }
         let user = user.expect("the users table needs an empty shard before a non-empty one");
-        let mut bases = Vec::new();
-        for name in ["users", "items"] {
-            let table = reader.table(name).unwrap();
-            let decoder = table.node_data_decoder().unwrap();
-            for offset in 0..table.node_count() {
-                let node = table.node_id_from_offset(offset).unwrap();
-                let data = table.edges_for_node(node)?.node_data()?.unwrap();
-                let row = decoder.decode_json(decoder.row_or_null(data))?;
-                let base = (
-                    row["id"].as_i64().unwrap(),
-                    row["name"].as_str().unwrap().to_string(),
-                    row["score"].as_f64().unwrap(),
-                );
-                bases.push((name, node, base));
-            }
-        }
+        let bases = stored_rows(&reader)?;
         let id_of = |node: u64| {
             let found = bases.iter().find(|(t, n, _)| *t == "users" && *n == node);
             found.unwrap().2 .0
@@ -188,11 +209,14 @@ impl Fixture {
         };
         let order = order_of(user)?;
         let other_order = order_of(other_user)?;
+        let item_id = 21 + id_of(user) % 2;
         let item = bases
             .iter()
-            .find(|(table, _, row)| *table == "items" && row.0 == 21 + id_of(user) % 2);
+            .find(|(table, _, row)| *table == "items" && row.0 == item_id);
         let item = item.unwrap().1;
-        Ok(Self {
+        write_tables(dir.path(), &[id_of(user), item_id])?;
+        let index = ingest_into("index")?;
+        let fx = Self {
             _dir: dir,
             index,
             user,
@@ -201,7 +225,13 @@ impl Fixture {
             other_order,
             item,
             bases,
-        })
+        };
+        let latest = |&(table, node, _): &(&'static str, u64, Row)| {
+            (table, node, fx.at(table, node, i64::MAX))
+        };
+        let latest: Vec<_> = fx.bases.iter().map(latest).collect();
+        assert_eq!(stored_rows(&open(&fx.index)?)?, latest);
+        Ok(fx)
     }
 
     fn base(&self, node: u64) -> Row {
@@ -244,12 +274,12 @@ impl Fixture {
         let mut tables = BTreeMap::new();
         for &(name, node) in nodes {
             let table = reader.table(name).unwrap();
-            let decoder = table.node_data_decoder().unwrap().clone();
-            let id = self.base_of(name, node).0;
+            let decoder = table.node_data_decoder().unwrap();
+            let (id, base_name, base_score) = self.base_of(name, node);
             let encoder = RowPackEncoder::new(decoder.context().clone())?;
             let mut scratch = RowPackScratch::new(decoder.context());
             let mut rows = Vec::new();
-            for (value, score) in [V1, V2] {
+            for (value, score) in [(base_name.as_str(), base_score), V1] {
                 let values = [
                     ValueRef::Int64(id),
                     ValueRef::String(value),
@@ -259,18 +289,22 @@ impl Fixture {
                 encoder.encode_row_into(&values, &mut row, &mut scratch)?;
                 rows.push(row);
             }
+            let mut cells = [Vec::new(), Vec::new()];
+            for (cells, row) in cells.iter_mut().zip(&rows) {
+                decoder.row_cells(row, &[1, 2], cells)?;
+            }
+            let names = [(0, cells[0][0]), (1, cells[1][0])];
+            let scores = [(0, cells[0][1]), (1, cells[1][1])];
             let (shard, local) = table.shard_for_node(node).unwrap();
+            let mut batch = EntryBatch::default();
+            batch.push(decoder, local, &times, &[(1, &names[..]), (2, &scores[..])])?;
             let (min_id, max_id) = table.shard_id_range(shard).unwrap();
             let versions = TableVersionsInput {
                 changed_columns: vec!["name".to_string(), "score".to_string()],
                 shards: vec![ShardVersionsInput {
                     shard,
                     nodes: max_id - min_id + 1,
-                    entries: vec![VersionEntry {
-                        local,
-                        times: times.to_vec(),
-                        rows,
-                    }],
+                    batches: vec![batch],
                 }],
             };
             tables.insert(name.to_string(), versions);
@@ -842,6 +876,78 @@ fn chunk_dedup_keeps_versions_apart() -> Result<()> {
 }
 
 #[test]
+fn built_history_reads_agree_on_every_path() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (id, base_name, base_score) = fx.base(fx.user);
+    let split = T1 + 1_000;
+    let scores = [base_score, V1.1, V2.1].map(|score| score.to_string());
+    let changes = [
+        ("name", base_name.as_str(), V1.0, T1),
+        ("score", scores[0].as_str(), scores[1].as_str(), split),
+        ("name", V1.0, V2.0, T2),
+        ("score", scores[1].as_str(), scores[2].as_str(), T2),
+    ];
+    let keys = Int64Array::from(vec![id; changes.len()]);
+    let columns = StringArray::from_iter_values(changes.map(|c| c.0));
+    let olds = StringArray::from_iter_values(changes.map(|c| c.1));
+    let news = StringArray::from_iter_values(changes.map(|c| c.2));
+    let times = TimestampSecondArray::from_iter_values(changes.map(|c| c.3));
+    let path = fx.index.with_file_name("audit.parquet");
+    write_parquet(
+        &path,
+        vec![
+            ("key", Arc::new(keys) as ArrayRef),
+            ("column_name", Arc::new(columns)),
+            ("old_value", Arc::new(olds)),
+            ("new_value", Arc::new(news)),
+            ("changed_at", Arc::new(times)),
+        ],
+    )?;
+    let audit_log = json!({
+        "paths": [path],
+        "key": "key",
+        "column": "column_name",
+        "old_value": "old_value",
+        "new_value": "new_value",
+        "changed_at": "changed_at",
+    });
+    let history = json!({"tables": {"users": {"audit_log": audit_log}}});
+    build_versions(&fx.index, &HistorySpec::from_json(&history.to_string())?)?;
+    let (_, engine) = fx.engine(1)?;
+    let states = [
+        (T2, V2.0, V2.1),
+        (split, V1.0, V1.1),
+        (T1, V1.0, base_score),
+        (i64::MIN, base_name.as_str(), base_score),
+    ];
+    let model = |tau: &i64| {
+        let (_, name, score) = states.iter().find(|(t, _, _)| tau >= t).unwrap();
+        (id, name.to_string(), *score)
+    };
+    let ticks = [T1, split, T2];
+    let mut anchors: Vec<i64> = ticks.iter().flat_map(|t| [t - 1, *t, t + 1]).collect();
+    anchors.extend([i64::MIN, i64::MAX]);
+    let expected: Vec<Row> = anchors.iter().map(model).collect();
+    let (users, orders) = (vec![fx.user; anchors.len()], vec![fx.order; anchors.len()]);
+    let anchors = Some(&anchors[..]);
+    for layers in [0, 1] {
+        let plan = plan(layers, TMR);
+        let rows = fused(&engine, "users", &users, anchors, plan.clone())?;
+        assert_eq!(rows, expected, "fused, {layers} layers");
+        for fused_fetch in [false, true] {
+            let (rows, _) = runtime(&engine, "users", &users, anchors, &plan, fused_fetch)?;
+            assert_eq!(rows, expected, "fused={fused_fetch} layers={layers}");
+        }
+    }
+    let to_users = named_plan(&relation(&engine, "orders", "users"), spec(1, TMR));
+    let rows = fused(&engine, "orders", &orders, anchors, to_users.clone())?;
+    assert_eq!(rows, expected, "fused leaves");
+    let (rows, _) = runtime(&engine, "orders", &orders, anchors, &to_users, false)?;
+    assert_eq!(rows, expected, "chunked leaves");
+    Ok(())
+}
+
+#[test]
 fn missing_anchor_refused_for_versioned_type() -> Result<()> {
     let fx = Fixture::new()?;
     fx.add_versions()?;
@@ -1022,7 +1128,7 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
     let (reader, engine) = fx.engine(2)?;
     assert!(engine.node_versions.iter().all(Vec::is_empty));
     let all = fx.users();
-    let bases: Vec<Row> = all.iter().map(|node| fx.base(*node)).collect();
+    let bases: Vec<Row> = all.iter().map(|n| fx.at("users", *n, i64::MAX)).collect();
     let modes = [
         SamplingMode::Uniform,
         SamplingMode::DeterministicUniform,
@@ -1052,7 +1158,8 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
     }
     let to_users = named_plan(&relation(&engine, "orders", "users"), spec(1, TMR));
     let seeds = [fx.order, fx.other_order, fx.order];
-    let expected = [fx.base(fx.user), fx.base(fx.other_user), fx.base(fx.user)];
+    let stored = fx.at("users", fx.user, i64::MAX);
+    let expected = [stored.clone(), fx.base(fx.other_user), stored.clone()];
     assert_eq!(
         fused(&engine, "orders", &seeds, None, to_users.clone())?,
         expected
@@ -1062,7 +1169,7 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
         expected
     );
     let ranged = node_range(&reader, &engine, &[fx.user, fx.other_user], T1)?;
-    assert_eq!(ranged, [fx.base(fx.user), fx.base(fx.other_user)]);
+    assert_eq!(ranged, [stored, fx.base(fx.other_user)]);
 
     let users = engine.node_type_to_id["users"];
     let mut output = InMemoryOutput::new();

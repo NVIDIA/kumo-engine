@@ -6,7 +6,7 @@ use anyhow::Result;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry,
+    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
 };
 use diskgraph_ingest::{ingest, Dest, IngestOptions};
 use diskgraph_rowpack::{RowPackEncoder, RowPackScratch, ValueRef};
@@ -123,17 +123,17 @@ fn versions_switch_at_change_time() -> Result<()> {
     assert_ne!(row, base);
 
     let (min_id, max_id) = users.shard_id_range(shard).unwrap();
-    let entries = vec![VersionEntry {
-        local,
-        times: vec![T1],
-        rows: vec![row.clone()],
-    }];
+    let mut cells = Vec::new();
+    decoder.row_cells(&row, &[1, 2], &mut cells)?;
+    let (name, score) = ([(0, cells[0])], [(0, cells[1])]);
+    let mut batch = EntryBatch::default();
+    batch.push(&decoder, local, &[T1], &[(1, &name[..]), (2, &score[..])])?;
     let table = TableVersionsInput {
         changed_columns: vec!["name".to_string(), "score".to_string()],
         shards: vec![ShardVersionsInput {
             shard,
             nodes: max_id - min_id + 1,
-            entries,
+            batches: vec![batch],
         }],
     };
     let build_id = reader.metadata().index_build_id.clone().unwrap();
@@ -147,14 +147,15 @@ fn versions_switch_at_change_time() -> Result<()> {
     let users = reader.table("users").unwrap();
     assert!(users.has_versions());
     assert_eq!(users.changed_columns(), ["name", "score"]);
-    assert_eq!(version_at(&users, target, T1 - 1)?, 0);
-    assert_eq!(version_at(&users, target, T1)?, 1);
-    assert_eq!(version_at(&users, target, i64::MAX)?, 1);
+    assert_eq!(version_at(&users, target, T1 - 1)?, 1);
+    assert_eq!(version_at(&users, target, T1)?, 0);
+    assert_eq!(version_at(&users, target, i64::MAX)?, 0);
     for other in [0, target - 1] {
-        assert_eq!(version_at(&users, other, T1)?, 0);
+        assert_eq!(version_at(&users, other, T1 - 1)?, 0);
     }
     let versions = users.shard_versions(shard).unwrap();
-    assert_eq!(versions.row(local, 1)?, &row[..]);
+    let mut out = Vec::new();
+    assert_eq!(versions.row(&decoder, local, 1, &base, &mut out)?, &row[..]);
     assert!(!reader.table("orders").unwrap().has_versions());
     Ok(())
 }

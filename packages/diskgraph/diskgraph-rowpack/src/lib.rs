@@ -28,6 +28,8 @@ mod tests_arrow_matrix;
 #[cfg(test)]
 mod tests_casting;
 #[cfg(test)]
+mod tests_cells;
+#[cfg(test)]
 mod tests_int_string_list;
 #[cfg(test)]
 mod tests_invalid_as_null;
@@ -625,7 +627,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-pub(crate) fn write_varint(mut value: u64, out: &mut Vec<u8>) {
+pub fn write_varint(mut value: u64, out: &mut Vec<u8>) {
     while value >= 0x80 {
         out.push((value as u8) | 0x80);
         value >>= 7;
@@ -641,7 +643,7 @@ fn write_varint_u128(mut value: u128, out: &mut Vec<u8>) {
     out.push(value as u8);
 }
 
-fn read_varint(input: &mut &[u8]) -> Result<u64> {
+pub fn read_varint(input: &mut &[u8]) -> Result<u64> {
     let mut value = 0u64;
     let mut shift = 0u32;
     let mut idx = 0usize;
@@ -5252,6 +5254,13 @@ fn estimate_bpe_bytes(samples: &[Vec<u8>], dict: &[Vec<u8>]) -> u64 {
     total
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellRef<'a> {
+    pub tag: u8,
+    pub bit: bool,
+    pub data: &'a [u8],
+}
+
 #[derive(Clone)]
 pub struct RowPackDecoder {
     ctx: RowPackContext,
@@ -5578,6 +5587,178 @@ impl RowPackDecoder {
         Err(anyhow!("rowpack column index out of range"))
     }
 
+    pub fn row_cells<'a>(
+        &self,
+        row: &'a [u8],
+        columns: &[usize],
+        out: &mut Vec<CellRef<'a>>,
+    ) -> Result<usize> {
+        self.check_cell_columns(columns.iter().copied())?;
+        let (tags, bits, mut data, bools) = self.row_sections(row)?;
+        out.clear();
+        let mut bool_idx = 0;
+        let mut next = 0;
+        for &column in columns {
+            for idx in next..=column {
+                let tag = tag_at(tags, idx);
+                let cell = self.next_cell(idx, tag, bits, &mut bool_idx, &mut data)?;
+                if idx == column {
+                    out.push(cell);
+                }
+            }
+            next = column + 1;
+        }
+        Ok(bools)
+    }
+
+    pub fn write_cells(
+        &self,
+        column: usize,
+        cells: &[CellRef<'_>],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        self.check_cell_columns([column])?;
+        let mut tags = BitWriterRef::new(out);
+        for cell in cells {
+            tags.write_bits(cell.tag, 2);
+        }
+        tags.finish();
+        if matches!(self.ctx.columns[column].encoding, ColumnEncoding::Bool) {
+            let mut bits = BitWriterRef::new(out);
+            for cell in cells.iter().filter(|cell| cell.tag != 0) {
+                bits.write_bits(u8::from(cell.bit), 1);
+            }
+            bits.finish();
+        }
+        for cell in cells {
+            out.extend_from_slice(cell.data);
+        }
+        Ok(())
+    }
+
+    pub fn block_cell<'a>(
+        &self,
+        column: usize,
+        block: &'a [u8],
+        count: usize,
+        index: usize,
+    ) -> Result<(Option<CellRef<'a>>, usize)> {
+        self.check_cell_columns([column])?;
+        let is_bool = matches!(self.ctx.columns[column].encoding, ColumnEncoding::Bool);
+        let (tags, bits, mut data, _) = split_sections(block, count, |_| is_bool)?;
+        let mut bool_idx = 0;
+        let mut found = None;
+        for i in 0..count {
+            let tag = tag_at(tags, i);
+            let cell = self.next_cell(column, tag, bits, &mut bool_idx, &mut data)?;
+            if i == index {
+                found = Some(cell);
+            }
+        }
+        Ok((found, block.len() - data.len()))
+    }
+
+    pub fn splice_row(
+        &self,
+        base: &[u8],
+        cells: &[(usize, CellRef<'_>)],
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if base.is_empty() {
+            return Err(anyhow!("rowpack splice base is empty"));
+        }
+        self.check_cell_columns(cells.iter().map(|(column, _)| *column))?;
+        if let Some((_, cell)) = cells.iter().find(|(_, cell)| cell.tag > 2) {
+            return Err(anyhow!("rowpack invalid tag {}", cell.tag));
+        }
+        let (tags, bits, mut data, _) = self.row_sections(base)?;
+        let start = out.len();
+        out.extend_from_slice(tags);
+        for &(column, cell) in cells {
+            let shift = (column % 4) * 2;
+            let byte = &mut out[start + column / 4];
+            *byte = (*byte & !(3 << shift)) | (cell.tag << shift);
+        }
+        let mut writer = BitWriterRef::new(out);
+        let mut bool_idx = 0;
+        let mut pending = cells.iter().peekable();
+        for (idx, col) in self.ctx.columns.iter().enumerate() {
+            let replaced = pending.next_if(|(column, _)| *column == idx);
+            if !matches!(col.encoding, ColumnEncoding::Bool) {
+                continue;
+            }
+            let tag = tag_at(tags, idx);
+            let bit = tag != 0 && bit_at(bits, bool_idx);
+            bool_idx += usize::from(tag != 0);
+            let (tag, bit) = replaced.map_or((tag, bit), |(_, cell)| (cell.tag, cell.bit));
+            if tag != 0 {
+                writer.write_bits(u8::from(bit), 1);
+            }
+        }
+        writer.finish();
+        let mut bool_idx = 0;
+        let mut next = 0;
+        for &(column, cell) in cells {
+            let run = data;
+            for idx in next..column {
+                let tag = tag_at(tags, idx);
+                self.next_cell(idx, tag, bits, &mut bool_idx, &mut data)?;
+            }
+            out.extend_from_slice(&run[..run.len() - data.len()]);
+            let tag = tag_at(tags, column);
+            self.next_cell(column, tag, bits, &mut bool_idx, &mut data)?;
+            out.extend_from_slice(cell.data);
+            next = column + 1;
+        }
+        out.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn check_cell_columns(&self, columns: impl IntoIterator<Item = usize>) -> Result<()> {
+        let mut next = 0;
+        for column in columns {
+            if column >= self.ctx.columns.len() {
+                return Err(anyhow!("rowpack column index out of range"));
+            }
+            if column < next {
+                return Err(anyhow!("rowpack cell columns out of order"));
+            }
+            next = column + 1;
+        }
+        Ok(())
+    }
+
+    fn row_sections<'a>(&self, row: &'a [u8]) -> Result<Sections<'a>> {
+        let columns = &self.ctx.columns;
+        let is_bool = |idx: usize| matches!(columns[idx].encoding, ColumnEncoding::Bool);
+        split_sections(row, columns.len(), is_bool)
+    }
+
+    fn next_cell<'a>(
+        &self,
+        column: usize,
+        tag: u8,
+        bits: &[u8],
+        bool_idx: &mut usize,
+        data: &mut &'a [u8],
+    ) -> Result<CellRef<'a>> {
+        let col = &self.ctx.columns[column];
+        let value = *data;
+        let mut bit = false;
+        if tag != 0 {
+            if matches!(col.encoding, ColumnEncoding::Bool) {
+                bit = bit_at(bits, *bool_idx);
+                *bool_idx += 1;
+            }
+            decode_value_skip(col, tag, data, self.dict_values[column].as_ref())?;
+        }
+        Ok(CellRef {
+            tag,
+            bit,
+            data: &value[..value.len() - data.len()],
+        })
+    }
+
     pub fn decode_row_to_builders(
         &self,
         row: &[u8],
@@ -5731,6 +5912,30 @@ impl RowPackDecoder {
             .project(&projection)
             .map_err(|e: arrow_schema::ArrowError| anyhow!(e))
     }
+}
+
+fn tag_at(tags: &[u8], idx: usize) -> u8 {
+    (tags[idx / 4] >> ((idx % 4) * 2)) & 3
+}
+
+fn bit_at(bits: &[u8], idx: usize) -> bool {
+    (bits[idx / 8] >> (idx % 8)) & 1 != 0
+}
+
+type Sections<'a> = (&'a [u8], &'a [u8], &'a [u8], usize);
+
+fn split_sections(
+    bytes: &[u8],
+    slots: usize,
+    is_bool: impl Fn(usize) -> bool,
+) -> Result<Sections<'_>> {
+    let truncated = || anyhow!("rowpack bitstream truncated");
+    let tags = bytes.get(..slots.div_ceil(4)).ok_or_else(truncated)?;
+    let with_bit = |&i: &usize| is_bool(i) && tag_at(tags, i) != 0;
+    let bools = (0..slots).filter(with_bit).count();
+    let end = tags.len() + bools.div_ceil(8);
+    let bits = bytes.get(tags.len()..end).ok_or_else(truncated)?;
+    Ok((tags, bits, &bytes[end..], bools))
 }
 
 #[inline]
