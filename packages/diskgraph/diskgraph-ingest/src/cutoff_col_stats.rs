@@ -204,7 +204,7 @@ fn add_to_file(
         }
         std::fs::write(&written, serde_json::to_vec(&stats)?)?;
     }
-    File::open(&written)?.sync_all()?;
+    File::options().write(true).open(&written)?.sync_all()?;
     std::fs::rename(&written, &path)?;
     Ok(())
 }
