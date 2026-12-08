@@ -202,10 +202,13 @@ def test_remote_training_batches_match_local_and_evaluation_stays_local(
         module.predict_dataloader,
     ):
         local = method()
-        assert not isinstance(local, RemoteDataLoader)
-        assert local.num_workers == 0
-        assert local.dataset.sampling_backend is None
-        assert isinstance(next(iter(local)), HeteroData)
+        try:
+            assert not isinstance(local, RemoteDataLoader)
+            assert local.num_workers == module.num_workers
+            assert cast(DiskgraphTaskBatchIterable, local.dataset).sampling_backend is None
+            assert isinstance(next(iter(local)), HeteroData)
+        finally:
+            module.shutdown_dataloader_workers()
     module.sampling_backend = replace(backend, engine_seed=43)
     try:
         with pytest.raises(SamplingContractError, match="seed differs"):
