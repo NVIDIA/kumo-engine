@@ -9,6 +9,7 @@
 
 use diskgraph_core::time::{convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::Value;
+use diskgraph_index::edge_versions::{EdgeVersionDirection, ShardEdgeVersions};
 use diskgraph_index::graph::TableReader;
 use diskgraph_index::layout::RelationLayout;
 use diskgraph_index::versions::ShardVersions;
@@ -44,19 +45,83 @@ pub fn iter_edge(
     src_node: u64,
     sort_key_range: Option<SortKeyWindow>,
 ) -> Vec<EdgeEntry> {
-    iter_edge_checked(src_table, relation_idx, layout, src_node, sort_key_range)
+    iter_edge_at_checked(src_table, relation_idx, layout, src_node, sort_key_range, None)
         .unwrap_or_default()
 }
 
-/// Fallible counterpart for callers that propagate reader failures.
-pub(crate) fn iter_edge_checked(
+/// If `src_node` has an override in the edge-versions sidecar for `relation_idx`,
+/// returns `Ok(Some((shard, local_id, tau)))`, failing closed if `tau` is missing.
+pub(crate) fn edge_version_override(
+    src_table: &TableReader,
+    relation_idx: usize,
+    src_node: u64,
+    tau: Option<i64>,
+) -> TTGenResult<Option<(Arc<ShardEdgeVersions>, u64, i64)>> {
+    let Some(rel_ev) = src_table.edge_versions_for_relation(relation_idx) else {
+        return Ok(None);
+    };
+    let (shard_idx, local) = src_table.shard_for_node(src_node).ok_or_else(|| {
+        TTGenError::SystemError(format!("node id {src_node} not in shard ranges"))
+    })?;
+    let Some(shard_ev) = rel_ev.shard(shard_idx) else {
+        return Ok(None);
+    };
+    if !shard_ev.contains(local).map_err(sidecar_error)? {
+        return Ok(None);
+    }
+    let tau = tau.ok_or_else(|| {
+        TTGenError::InvalidPlan(format!(
+            "mutable foreign-key relation on table '{}' requires an anchor timestamp",
+            src_table.node_type()
+        ))
+    })?;
+    Ok(Some((Arc::clone(shard_ev), local, tau)))
+}
+
+/// Point-in-time fallible edge iteration consulting the edge-versions sidecar
+/// when present and `src_node` is overridden.
+pub(crate) fn iter_edge_at_checked(
     src_table: &Arc<TableReader>,
     relation_idx: usize,
     layout: &RelationLayout,
     src_node: u64,
     sort_key_range: Option<SortKeyWindow>,
-) -> crate::errors::TTGenResult<Vec<EdgeEntry>> {
-    use crate::errors::TTGenError;
+    tau: Option<i64>,
+) -> TTGenResult<Vec<EdgeEntry>> {
+    if let Some((shard_ev, local, tau)) =
+        edge_version_override(src_table, relation_idx, src_node, tau)?
+    {
+        let in_range = |sk: u64| match sort_key_range {
+            Some((lo, hi)) => sk <= hi && lo.is_none_or(|lo| sk > lo),
+            None => true,
+        };
+        return match shard_ev.direction() {
+            EdgeVersionDirection::Forward => {
+                match shard_ev
+                    .forward_override_at(local, tau)
+                    .map_err(sidecar_error)?
+                {
+                    Some(Some((dst_node, sort_key))) if in_range(sort_key) => {
+                        Ok(vec![EdgeEntry { dst_node, sort_key }])
+                    }
+                    _ => Ok(Vec::new()),
+                }
+            }
+            EdgeVersionDirection::Reverse => {
+                let mut entries = Vec::new();
+                shard_ev
+                    .reverse_visit_at(local, tau, None, None, |dst_node, sort_key| {
+                        if in_range(sort_key) {
+                            entries.push(EdgeEntry { dst_node, sort_key });
+                        }
+                        Ok(true)
+                    })
+                    .map_err(sidecar_error)?;
+                Ok(entries)
+            }
+        };
+    }
+
     let view = src_table.edges_for_node(src_node)
         .map_err(|e| TTGenError::SystemError(e.to_string()))?;
     let segments = view.relation_segments()
@@ -146,38 +211,68 @@ pub fn traverse_and_accumulate<F: FnMut(u64, u64) -> bool>(
     is_first_hop: bool,
     callback: &mut F,
 ) -> bool {
+    traverse_and_accumulate_at_checked(
+        start,
+        path,
+        window,
+        is_first_hop,
+        None,
+        &mut |dst, sk| Ok(callback(dst, sk)),
+    )
+    .unwrap_or(true)
+}
+
+/// Fallible point-in-time traversal that threads `tau` through every hop and
+/// propagates edge-reader, sidecar, and callback failures instead of dropping edges.
+#[inline]
+pub(crate) fn traverse_and_accumulate_at_checked<F: FnMut(u64, u64) -> TTGenResult<bool>>(
+    start: u64,
+    path: &[ResolvedEdge],
+    window: Option<SortKeyWindow>,
+    is_first_hop: bool,
+    tau: Option<i64>,
+    callback: &mut F,
+) -> TTGenResult<bool> {
     if path.is_empty() {
-        return true;
+        return Ok(true);
     }
 
     let edge = &path[0];
     // Apply window only on the first hop (reverse FK with sort keys).
     let hop_window = if is_first_hop { window } else { None };
 
-    let entries = iter_edge(
+    let entries = iter_edge_at_checked(
         &edge.src_table,
         edge.relation_idx,
         &edge.layout,
         start,
         hop_window,
-    );
+        tau,
+    )?;
 
     if path.len() == 1 {
         // Last hop — deliver results to callback
         for entry in entries {
-            if !callback(entry.dst_node, entry.sort_key) {
-                return false; // early exit propagates up
+            if !callback(entry.dst_node, entry.sort_key)? {
+                return Ok(false); // early exit propagates up
             }
         }
-        true
+        Ok(true)
     } else {
         // Not last hop — recurse into remaining hops
         for entry in entries {
-            if !traverse_and_accumulate(entry.dst_node, &path[1..], window, false, callback) {
-                return false;
+            if !traverse_and_accumulate_at_checked(
+                entry.dst_node,
+                &path[1..],
+                window,
+                false,
+                tau,
+                callback,
+            )? {
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -224,7 +319,7 @@ impl<'a> VersionedRow<'a> {
         let Some((shard, local)) = versions else {
             return Ok(None);
         };
-        if shard.version_at(local, i64::MIN).map_err(sidecar_error)? == 0 {
+        if !shard.has_version(local).map_err(sidecar_error)? {
             return Ok(None);
         }
         let (Some(base), Some(decoder)) = (base, table.node_data_decoder()) else {
@@ -264,7 +359,7 @@ impl<'a> VersionedRow<'a> {
     }
 }
 
-fn sidecar_error(error: impl std::fmt::Display) -> TTGenError {
+pub(crate) fn sidecar_error(error: impl std::fmt::Display) -> TTGenError {
     TTGenError::SystemError(format!("versions sidecar: {error:#}"))
 }
 

@@ -859,3 +859,500 @@ fn reads_of_changed_columns_are_refused() {
         .collect();
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+fn write_edge_versions_for_products_and_orders(index: &Path) {
+    write_edge_versions(index, true);
+}
+
+fn write_edge_versions(index: &Path, include_users_to_orders: bool) {
+    use diskgraph_index::edge_versions::{
+        relation_shard_dir, write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+        ForwardEdgeEntry, ForwardShardWriter, RelationEdgeVersionsMeta, ReverseEdgeEntry,
+        ReverseEdgeInterval, ReverseShardWriter, EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION,
+    };
+    use diskgraph_index::versions::VERSIONS_DIR;
+
+    let reader = open_index(index);
+    let build_id = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+
+    // Locate the forward relation orders -> products (product_id) and reverse relation users -> orders.
+    let orders_to_products = reader
+        .metadata()
+        .edge_relations
+        .iter()
+        .find(|r| r.src_type == "orders" && r.dst_type == "products")
+        .expect("orders -> products relation")
+        .clone();
+    let users_to_orders = reader
+        .metadata()
+        .edge_relations
+        .iter()
+        .find(|r| r.src_type == "users" && r.dst_type == "orders")
+        .expect("users -> orders relation")
+        .clone();
+
+    let orders_table = reader.table("orders").unwrap();
+    let users_table = reader.table("users").unwrap();
+    let products_table = reader.table("products").unwrap();
+    let (orders_min, orders_max) = orders_table.shard_id_range(0).unwrap();
+    let orders_nodes = orders_max - orders_min + 1;
+    let (users_min, users_max) = users_table.shard_id_range(0).unwrap();
+    let users_nodes = users_max - users_min + 1;
+
+    // Resolve actual node ids for order_id == 0, product_id == 0 ("shoes"), product_id == 1 ("hats").
+    let order0 = (0..orders_table.node_count())
+        .map(|off| orders_table.node_id_from_offset(off).unwrap())
+        .find(|&n| base_values(&orders_table, n)["order_id"].as_i64() == Some(0))
+        .unwrap();
+    let prod_shoes = (0..products_table.node_count())
+        .map(|off| products_table.node_id_from_offset(off).unwrap())
+        .find(|&n| base_values(&products_table, n)["category"].as_str() == Some("shoes"))
+        .unwrap();
+    let prod_hats = (0..products_table.node_count())
+        .map(|off| products_table.node_id_from_offset(off).unwrap())
+        .find(|&n| base_values(&products_table, n)["category"].as_str() == Some("hats"))
+        .unwrap();
+    let (_, order0_local) = orders_table.shard_for_node(order0).unwrap();
+    let fwd_has_sk = orders_to_products.dest_sort_key_bits.is_some();
+    let rev_has_sk = users_to_orders.dest_sort_key_bits.is_some();
+    drop(reader);
+
+    let edges_root = index.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
+
+    // Order 0 initially pointed to prod_hats ("hats") at t=0, switched to prod_shoes ("shoes") at t=1500.
+    let fwd_dir = relation_shard_dir(&edges_root, &orders_to_products.name, 0);
+    let mut fwd = ForwardShardWriter::create(&fwd_dir, 0, orders_nodes, fwd_has_sk).unwrap();
+    fwd.push(&ForwardEdgeEntry {
+        local: order0_local,
+        times: vec![0, 1500],
+        dsts: vec![prod_hats, prod_shoes],
+        sort_keys: if fwd_has_sk { vec![0, 0] } else { vec![] },
+    })
+    .unwrap();
+    let fwd_meta = fwd.finish().unwrap();
+
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        orders_to_products.name.clone(),
+        RelationEdgeVersionsMeta {
+            direction: EdgeVersionDirection::Forward,
+            src_type: orders_to_products.src_type.clone(),
+            dst_type: orders_to_products.dst_type.clone(),
+            has_sort_key: fwd_has_sk,
+            shards: vec![fwd_meta],
+        },
+    );
+    if include_users_to_orders {
+        // Also mark users -> orders as versioned (reverse) so windowed aggregations over it are refused.
+        let rev_dir = relation_shard_dir(&edges_root, &users_to_orders.name, 0);
+        let mut rev = ReverseShardWriter::create(&rev_dir, 0, users_nodes, rev_has_sk).unwrap();
+        rev.push(&ReverseEdgeEntry {
+            local: 0,
+            open: vec![ReverseEdgeInterval {
+                src_id: order0,
+                t_start: 1200,
+                t_end: i64::MAX,
+                sort_key: 0,
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+        let rev_meta = rev.finish().unwrap();
+        relations.insert(
+            users_to_orders.name.clone(),
+            RelationEdgeVersionsMeta {
+                direction: EdgeVersionDirection::Reverse,
+                src_type: users_to_orders.src_type.clone(),
+                dst_type: users_to_orders.dst_type.clone(),
+                has_sort_key: rev_has_sk,
+                shards: vec![rev_meta],
+            },
+        );
+    }
+    write_edge_manifest(
+        &edges_root,
+        &EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: build_id,
+            timestamp_unit: clock,
+            relations,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn pit_remote_filter_and_column_traversal_over_mutable_forward_fk() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    // Notice: NO node versions on `orders` (entity_table.has_versions() == false),
+    // ONLY edge versions on orders -> products!
+    write_edge_versions_for_products_and_orders(&index);
+
+    // 1. PIT Column traversal over mutable forward FK: orders -> products.category
+    // Order 0 has "hats" at t=1000 and "shoes" at t=2000; other orders are unmutated.
+    let mut col_plan = order_plan(json!([{
+        "ops": [{
+            "column": {
+                "alias": "cat",
+                "table": "products",
+                "column": "category",
+                "path": [products_edge()],
+            }
+        }]
+    }]));
+    col_plan["target_stype"] = json!("categorical");
+    let rows = execute(&col_plan, &index, "TARGET1").unwrap();
+    assert!(rows.contains(&"0@1000=hats".to_string()), "{rows:?}");
+    assert!(rows.contains(&"0@2000=shoes".to_string()), "{rows:?}");
+    // Unmutated order 1 stays "shoes" at both anchors.
+    assert!(rows.contains(&"1@1000=shoes".to_string()), "{rows:?}");
+    assert!(rows.contains(&"1@2000=shoes".to_string()), "{rows:?}");
+
+    // 2. PIT Remote entity_filter on `orders` (which has NO node versions!):
+    // Filter category == "hats". Order 0 passes at t=1000 and is filtered out at t=2000!
+    // Unmutated orders 2 and 5 have product 1 ("hats") at both t=1000 and t=2000.
+    let mut filter_plan = order_plan(json!([{
+        "ops": [column("oid", "orders", "order_id")]
+    }]));
+    filter_plan["entity"]["filter"] =
+        compare(category(), "eq", json!({"constant": {"str": "hats"}}));
+    let filtered = execute(&filter_plan, &index, "TARGET1").unwrap();
+    assert_eq!(
+        filtered,
+        vec![
+            "0@1000=0",
+            "2@1000=2",
+            "2@2000=2",
+            "5@1000=5",
+            "5@2000=5",
+        ]
+    );
+}
+
+#[test]
+fn windowed_pql_and_side_paths_refuse_mutable_fk_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_edge_versions_for_products_and_orders(&index);
+
+    // Windowed Aggregate over mutable FK users -> orders must fail closed.
+    let err = execute(&base_plan(), &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
+        "unexpected error: {err}"
+    );
+
+    // Windowed HasEdges over mutable FK users -> orders must fail closed.
+    let has_edges_plan = plan_with(json!([{
+        "has_edges": {
+            "alias": "h",
+            "path": [orders_edge()],
+            "window": [0, 500],
+        }
+    }]));
+    let err = execute(&has_edges_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
+        "unexpected error: {err}"
+    );
+
+    // Non-temporal Aggregate over mutable FK must fail closed.
+    let mut non_temporal_agg = plan_with(json!([{
+        "aggregate": {
+            "alias": "cnt",
+            "path": [orders_edge()],
+            "func": "count",
+            "window": null,
+        }
+    }]));
+    non_temporal_agg["temporal"] = Json::Null;
+    let err = execute(&non_temporal_agg, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("mutable foreign-key relation"),
+        "unexpected error: {err}"
+    );
+
+    // Side paths: rhs_catalog, FactPseudoTime, batch_aggregate all fail closed.
+    let reader = open_index(&index);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let remote_filter: RowFilter = serde_json::from_value(compare(
+        category(),
+        "eq",
+        json!({"constant": {"str": "shoes"}}),
+    ))
+    .unwrap();
+    let catalog_err = rhs_catalog(&reader, "orders", Some(&remote_filter), &pool)
+        .err()
+        .expect("rhs_catalog must refuse mutable FK filter");
+    assert!(
+        catalog_err
+            .to_string()
+            .contains("mutable foreign-key relation"),
+        "unexpected catalog error: {catalog_err}"
+    );
+
+    let fact_err = pseudo_time(&reader, "product_id")
+        .err()
+        .expect("FactPseudoTime must refuse mutable FK relation");
+    assert!(
+        fact_err.to_string().contains("mutable foreign-key relation"),
+        "unexpected pseudo_time error: {fact_err}"
+    );
+
+    let frame_err = batch_aggregate::execute(&reader, "users", &[0], &[3000], &frame_query("amount"))
+        .err()
+        .expect("batch_aggregate must refuse mutable FK relation");
+    assert!(
+        frame_err.contains("mutable foreign-key relation"),
+        "unexpected frame error: {frame_err}"
+    );
+}
+
+#[test]
+fn non_temporal_and_windowed_row_filters_refuse_mutable_fk_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    // Only `orders -> products` is mutable; `users -> orders` is NOT versioned, so
+    // any refusal on `users -> orders` aggregations must come from `row_filter` itself.
+    write_edge_versions(&index, false);
+
+    let shoes = compare(category(), "eq", json!({"constant": {"str": "shoes"}}));
+
+    // 1. Non-temporal entity_filter over mutable FK must fail closed.
+    let mut non_temporal_entity_filter = order_plan(json!([{
+        "ops": [column("oid", "orders", "order_id")]
+    }]));
+    non_temporal_entity_filter["temporal"] = Json::Null;
+    non_temporal_entity_filter["entity"]["filter"] = shoes.clone();
+    let err = execute(&non_temporal_entity_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a non-temporal entity filter over mutable foreign-key relation"),
+        "unexpected non-temporal entity_filter error: {err}"
+    );
+
+    // 2. Non-temporal stage.filter (Remote) over mutable FK must fail closed.
+    let same_category = json!({"compare": {"alias": "a", "op": "eq", "rhs": category()}});
+    let mut non_temporal_stage_filter = order_plan(json!([
+        {"ops": [column("a", "orders", "order_id")], "filter": same_category},
+        {"ops": [column("t", "orders", "product_id")]},
+    ]));
+    non_temporal_stage_filter["temporal"] = Json::Null;
+    let err = execute(&non_temporal_stage_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a non-temporal stage filter over mutable foreign-key relation"),
+        "unexpected non-temporal stage.filter error: {err}"
+    );
+
+    // 3. Non-temporal Column op over mutable FK must fail closed.
+    let mut non_temporal_col = order_plan(json!([{
+        "ops": [{
+            "column": {
+                "alias": "cat",
+                "table": "products",
+                "column": "category",
+                "path": [products_edge()],
+            }
+        }]
+    }]));
+    non_temporal_col["temporal"] = Json::Null;
+    non_temporal_col["target_stype"] = json!("categorical");
+    let err = execute(&non_temporal_col, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a non-temporal column op over mutable foreign-key relation"),
+        "unexpected non-temporal Column error: {err}"
+    );
+
+    // 4. Non-temporal Aggregate row_filter over mutable FK (unversioned outer path) must fail closed.
+    let mut non_temporal_agg_filter = plan_with(json!([{
+        "aggregate": {
+            "alias": "cnt",
+            "path": [orders_edge()],
+            "func": "count",
+            "window": null,
+            "row_filter": shoes.clone(),
+        }
+    }]));
+    non_temporal_agg_filter["temporal"] = Json::Null;
+    let err = execute(&non_temporal_agg_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a non-temporal aggregation over mutable foreign-key relation"),
+        "unexpected non-temporal aggregate row_filter error: {err}"
+    );
+
+    // 5. Non-temporal HasEdges row_filter over mutable FK (unversioned outer path) must fail closed.
+    let mut non_temporal_he_filter = plan_with(json!([{
+        "has_edges": {
+            "alias": "h",
+            "path": [orders_edge()],
+            "window": null,
+            "row_filter": shoes.clone(),
+        }
+    }]));
+    non_temporal_he_filter["temporal"] = Json::Null;
+    let err = execute(&non_temporal_he_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a non-temporal aggregation over mutable foreign-key relation"),
+        "unexpected non-temporal has_edges row_filter error: {err}"
+    );
+
+    // 6. Windowed Aggregate row_filter over mutable FK (unversioned outer path) must fail closed.
+    let windowed_agg_filter = plan_with(json!([count_orders(shoes.clone())]));
+    let err = execute(&windowed_agg_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
+        "unexpected windowed aggregate row_filter error: {err}"
+    );
+
+    // 7. Windowed HasEdges row_filter over mutable FK (unversioned outer path) must fail closed.
+    let windowed_he_filter = plan_with(json!([{
+        "has_edges": {
+            "alias": "h",
+            "path": [orders_edge()],
+            "window": [0, 500],
+            "row_filter": shoes,
+        }
+    }]));
+    let err = execute(&windowed_he_filter, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
+        "unexpected windowed has_edges row_filter error: {err}"
+    );
+}
+
+#[test]
+fn corrupt_edge_version_sidecar_propagates_error_in_ttgen() {
+    use diskgraph_index::edge_versions::{relation_shard_dir, EDGE_VERSIONS_DIR};
+    use diskgraph_index::versions::VERSIONS_DIR;
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_edge_versions(&index, false);
+
+    let reader = open_index(&index);
+    let orders_to_products_name = reader
+        .metadata()
+        .edge_relations
+        .iter()
+        .find(|r| r.src_type == "orders" && r.dst_type == "products")
+        .expect("orders -> products relation")
+        .name
+        .clone();
+    drop(reader);
+
+    // Corrupt the entry count header in `entries.bin` so `open_index` succeeds
+    // while `forward_override_at` returns a corruption error.
+    let entries_path = relation_shard_dir(
+        &index.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR),
+        &orders_to_products_name,
+        0,
+    )
+    .join("entries.bin");
+    let mut bytes = fs::read(&entries_path).unwrap();
+    bytes[0..4].copy_from_slice(&999u32.to_le_bytes());
+    fs::write(&entries_path, &bytes).unwrap();
+
+    let hats = compare(category(), "eq", json!({"constant": {"str": "hats"}}));
+
+    // 1. Column op over corrupt mutable FK must return Err, not NULL.
+    let mut col_plan = order_plan(json!([{
+        "ops": [{
+            "column": {
+                "alias": "cat",
+                "table": "products",
+                "column": "category",
+                "path": [products_edge()],
+            }
+        }]
+    }]));
+    col_plan["target_stype"] = json!("categorical");
+    let err = execute(&col_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected column error: {err}"
+    );
+
+    // 2. entity_filter over corrupt mutable FK must return Err, not false.
+    let mut filter_plan = order_plan(json!([{
+        "ops": [column("oid", "orders", "order_id")]
+    }]));
+    filter_plan["entity"]["filter"] = hats.clone();
+    let err = execute(&filter_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected entity_filter error: {err}"
+    );
+
+    // 3. stage.filter over corrupt mutable FK must return Err, not false.
+    let same_category = json!({"compare": {"alias": "a", "op": "eq", "rhs": category()}});
+    let stage_filter_plan = order_plan(json!([
+        {"ops": [column("a", "orders", "order_id")], "filter": same_category},
+        {"ops": [column("t", "orders", "product_id")]},
+    ]));
+    let err = execute(&stage_filter_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected stage.filter error: {err}"
+    );
+
+    // 4. Unwindowed temporal Aggregate whose row_filter traverses corrupt mutable FK must return Err.
+    let agg_filter_plan = plan_with(json!([{
+        "aggregate": {
+            "alias": "cnt",
+            "path": [orders_edge()],
+            "func": "count",
+            "window": null,
+            "row_filter": hats.clone(),
+        }
+    }]));
+    let err = execute(&agg_filter_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected aggregate row_filter error: {err}"
+    );
+
+    // 5. Unwindowed temporal HasEdges whose row_filter traverses corrupt mutable FK must return Err.
+    let he_filter_plan = plan_with(json!([{
+        "has_edges": {
+            "alias": "h",
+            "path": [orders_edge()],
+            "window": null,
+            "row_filter": hats,
+        }
+    }]));
+    let err = execute(&he_filter_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected has_edges row_filter error: {err}"
+    );
+
+    // 6. Unwindowed temporal Aggregate whose path traverses corrupt mutable FK must return Err.
+    let agg_path_plan = order_plan(json!([{
+        "ops": [{
+            "aggregate": {
+                "alias": "cnt",
+                "path": [products_edge()],
+                "func": "count",
+                "window": null,
+            }
+        }]
+    }]));
+    let err = execute(&agg_path_plan, &index, "TARGET1").unwrap_err();
+    assert!(
+        err.to_string().contains("versions sidecar"),
+        "unexpected aggregate path error: {err}"
+    );
+}

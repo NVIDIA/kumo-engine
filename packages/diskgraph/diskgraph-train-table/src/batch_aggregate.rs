@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use crate::ttgen_executor::{execute_numeric_group, NumericAggregatePolicy, NumericRows};
 use crate::ttgen_resolve::{
-    refuse_changed_columns, refuse_changed_op, resolve_aggregate_input, resolve_named_path,
-    ResolvedEdge,
+    refuse_changed_columns, refuse_changed_op, refuse_versioned_edges,
+    refuse_versioned_filter_edges, resolve_aggregate_input, resolve_named_path, ResolvedEdge,
 };
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
@@ -85,6 +85,7 @@ impl PreparedFrame {
     fn new(reader: &GraphIndexReader, plan: &FramePlan, root: &str) -> Result<Self, String> {
         validate_frame_plan(plan, root)?;
         let path = frame_path(reader, plan, root)?;
+        refuse_versioned_edges(&path.0, "a temporal row query").map_err(|e| e.to_string())?;
         let table = reader.table(&path.1).ok_or("unknown frame destination")?;
         let primary_key = table.primary_key_map().map(|m| m.column.clone());
         let mut columns = plan.columns.clone();
@@ -562,6 +563,11 @@ fn relation_columns(
                 table.node_type()
             )
         })?;
+    if table.edge_versions_for_relation(relation_id).is_some() {
+        return Err(format!(
+            "cannot run a temporal row query over mutable foreign-key relation '{relation_name}' in v1"
+        ));
+    }
     let view = table
         .edges_for_node(node_id)
         .map_err(|error| error.to_string())?;
@@ -2331,6 +2337,12 @@ impl PreparedAggregatePlan {
                     let crate::ttgen_resolve::ResolvedOp::Aggregate(aggregate) = resolved else {
                         unreachable!()
                     };
+                    refuse_versioned_edges(&aggregate.path, "a temporal row query")
+                        .map_err(|e| e.to_string())?;
+                    if let Some(ref filter) = aggregate.row_filter {
+                        refuse_versioned_filter_edges(filter, "a temporal row query")
+                            .map_err(|e| e.to_string())?;
+                    }
                     let Op::RowAggregate { reduction, .. } = op else {
                         unreachable!()
                     };

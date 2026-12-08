@@ -547,6 +547,22 @@ fn gate_refuses_unparsable_changed_at() -> Result<()> {
 }
 
 #[test]
+fn gate_refuses_i64_max_changed_at() -> Result<()> {
+    let fx = Fixture::new()?;
+    let at = seconds(vec![Some(i64::MAX)]);
+    let path = fx.audit("audit.parquet", ints(&[1]), vec![Some("name")], at)?;
+    let report = refused(&fx.index, &audit_spec("users", &[path])?);
+    assert_refused(&report, reasons::UNPARSABLE, 1);
+    let sample = &report.refusals[reasons::UNPARSABLE].samples[0];
+    assert!(
+        sample.detail.contains("outside the index clock"),
+        "unexpected detail: {}",
+        sample.detail
+    );
+    Ok(())
+}
+
+#[test]
 fn gate_refuses_change_not_after_create_time() -> Result<()> {
     let fx = Fixture::new()?;
     let path = fx.changes(

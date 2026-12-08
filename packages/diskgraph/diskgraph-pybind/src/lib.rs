@@ -1695,11 +1695,22 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
 }
 
 #[pyfunction]
-fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
+#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false))]
+fn build_versions(
+    py: Python<'_>,
+    index_dir: &str,
+    history_json: &str,
+    allow_mutable_fkeys: bool,
+) -> PyResult<String> {
     let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
+    let options = diskgraph_ingest::versions::VersionsOptions {
+        allow_mutable_fkeys,
+    };
     let report = py
-        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, &spec))
+        .detach(|| {
+            diskgraph_ingest::versions::build_versions_with_options(index_dir, &spec, &options)
+        })
         .map_err(map_anyhow_err)?;
     serde_json::to_string(&report).map_err(map_py_err)
 }
@@ -1804,11 +1815,6 @@ fn ingest_with_history(
                     ));
                 }
             }
-            if allow_mutable_fkeys {
-                return Err(DiskgraphConfigError::new_err(
-                    "allow_mutable_fkeys=True is supported only in mode='event_table'",
-                ));
-            }
             if event_tables_dir.is_some() {
                 return Err(DiskgraphConfigError::new_err(
                     "event_tables_dir is supported only in mode='event_table'",
@@ -1832,7 +1838,7 @@ fn ingest_with_history(
             let stats: String = wrap_pyfunction!(ingest, py)?
                 .call((config_json, output_dir), kwargs)?
                 .extract()?;
-            let versions = build_versions(py, output_dir, history_json)?;
+            let versions = build_versions(py, output_dir, history_json, allow_mutable_fkeys)?;
             Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
         }
         "event_table" => {

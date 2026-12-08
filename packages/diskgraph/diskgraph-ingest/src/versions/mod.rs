@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod audit;
+mod edge_fold;
 mod event_table;
 mod event_types;
 mod fold;
@@ -23,9 +24,17 @@ pub use event_table::{
     EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
     TempEventTables,
 };
-pub use fold::build_versions;
-pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory, GatedTable};
+pub use fold::{build_versions, build_versions_with_options};
+pub use gate::{
+    precheck_history, read_and_gate, read_and_gate_with_options, CellChange, GatedHistory,
+    GatedTable,
+};
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VersionsOptions {
+    pub allow_mutable_fkeys: bool,
+}
 
 pub mod reasons {
     pub const SNAPSHOT_SPEC: &str = "a snapshot history: build_versions reads only audit logs";

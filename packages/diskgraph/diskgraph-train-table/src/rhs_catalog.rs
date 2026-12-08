@@ -14,7 +14,10 @@ use rayon::ThreadPool;
 
 use crate::errors::{TTGenError, TTGenResult};
 use crate::ttgen_filter::eval_row_filter_on_row;
-use crate::ttgen_resolve::{refuse_changed_filter, resolve_table_row_filter, ResolvedRowFilter};
+use crate::ttgen_resolve::{
+    refuse_changed_filter, refuse_versioned_filter_edges, resolve_table_row_filter,
+    ResolvedRowFilter,
+};
 
 const CHUNK_NODES: u64 = 1 << 16;
 
@@ -68,6 +71,7 @@ pub fn rhs_catalog(
         .transpose()?;
     if let Some(filter) = &filter {
         refuse_changed_filter(filter, Some(&table), None, "the RHS catalog filter")?;
+        refuse_versioned_filter_edges(filter, "the RHS catalog filter")?;
     }
     let ranges: Vec<(u64, u64)> = (0..table.shard_count())
         .filter_map(|shard| table.shard_id_range(shard))

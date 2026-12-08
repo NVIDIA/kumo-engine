@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::audit::{ceil_ticks, cell_text, read_log, AuditTable};
 use super::spec::{AuditLogSpec, HistorySpec, TableHistory};
-use super::{reasons, sample, RefusalSample, TableCounts, VersionsReport};
+use super::{reasons, sample, RefusalSample, TableCounts, VersionsOptions, VersionsReport};
 use crate::errors::VersionsGateError;
 use crate::graph_config::{read_persisted_config, GraphConfig, IngestedType, TableSpec};
 use crate::index_metadata::{read_index_metadata, INDEX_METADATA_FILENAME};
@@ -63,6 +63,22 @@ pub struct GatedHistory {
 pub(super) type Refusal = (&'static str, String);
 
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
+    read_and_gate_with_options(index_dir, spec, &VersionsOptions::default())
+}
+
+pub fn read_and_gate_with_options(
+    index_dir: &Path,
+    spec: &HistorySpec,
+    options: &VersionsOptions,
+) -> Result<GatedHistory> {
+    read_and_gate_internal(index_dir, spec, options).map(|(history, _, _)| history)
+}
+
+pub(super) fn read_and_gate_internal(
+    index_dir: &Path,
+    spec: &HistorySpec,
+    options: &VersionsOptions,
+) -> Result<(GatedHistory, GraphConfig, GraphIndexReader)> {
     ensure!(
         spec.audit_log.is_none(),
         "unified top-level audit_log is currently supported only in event_table mode"
@@ -89,7 +105,14 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
         }
     }
     let mut gated = BTreeMap::new();
-    let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
+    let mut names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
+    if options.allow_mutable_fkeys {
+        for (_, (table, _, _)) in &audits {
+            for fk in &table.fkeys {
+                names.insert(fk.dst_table.clone());
+            }
+        }
+    }
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
     let mut targets = Vec::new();
@@ -107,11 +130,19 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
             None => logs.push((audit, vec![i])),
         }
     }
+    let allow_mutable_fkeys = options.allow_mutable_fkeys;
     for (audit, members) in logs {
         let tables = || {
             let table = |&i: &usize| {
                 let (_, table, pk_idx, _, reader) = &targets[i];
-                AuditTable::new(table, *pk_idx, reader, &config, &metadata)
+                AuditTable::new(
+                    table,
+                    *pk_idx,
+                    reader,
+                    &config,
+                    &metadata,
+                    allow_mutable_fkeys,
+                )
             };
             members.iter().map(table).collect::<Result<Vec<_>>>()
         };
@@ -132,10 +163,14 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
         }
     }
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
-    Ok(GatedHistory {
-        report,
-        tables: gated,
-    })
+    Ok((
+        GatedHistory {
+            report,
+            tables: gated,
+        },
+        config,
+        index,
+    ))
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {

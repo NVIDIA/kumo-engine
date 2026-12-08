@@ -897,6 +897,131 @@ pub(crate) fn refuse_changed_op<U: UnitSystem>(
     }
 }
 
+pub(crate) fn refuse_versioned_edges(path: &[ResolvedEdge], site: &str) -> TTGenResult<()> {
+    for edge in path {
+        if edge
+            .src_table
+            .edge_versions_for_relation(edge.relation_idx)
+            .is_some()
+        {
+            let rel_name = edge
+                .src_table
+                .relations()
+                .get(edge.relation_idx)
+                .map(|rel| rel.name.as_str())
+                .unwrap_or("<unknown>");
+            return Err(TTGenError::InvalidPlan(format!(
+                "cannot run {site} over mutable foreign-key relation '{rel_name}' in v1"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_versioned_filter_edges(
+    filter: &ResolvedRowFilter,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            if let ResolvedRowFilterLhs::Remote { path, .. } = lhs {
+                refuse_versioned_edges(path, site)?;
+            }
+            if let ResolvedRowFilterRhs::Remote { path, .. } = rhs {
+                refuse_versioned_edges(path, site)?;
+            }
+            Ok(())
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_versioned_filter_edges(filter, site)),
+        ResolvedRowFilter::Not(filter) => refuse_versioned_filter_edges(filter, site),
+    }
+}
+
+fn path_uses_versioned_edges(path: &[ResolvedEdge]) -> bool {
+    path.iter()
+        .any(|edge| edge.src_table.edge_versions_for_relation(edge.relation_idx).is_some())
+}
+
+pub(crate) fn row_filter_uses_versioned_edges(filter: &ResolvedRowFilter) -> bool {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            let lhs_ev = matches!(lhs, ResolvedRowFilterLhs::Remote { path, .. } if path_uses_versioned_edges(path));
+            let rhs_ev = matches!(rhs, ResolvedRowFilterRhs::Remote { path, .. } if path_uses_versioned_edges(path));
+            lhs_ev || rhs_ev
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => {
+            filters.iter().any(row_filter_uses_versioned_edges)
+        }
+        ResolvedRowFilter::Not(filter) => row_filter_uses_versioned_edges(filter),
+    }
+}
+
+fn refuse_versioned_stage_filter_edges(
+    filter: &ResolvedStageFilter,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::Remote { path, .. },
+            ..
+        } => refuse_versioned_edges(path, site),
+        ResolvedStageFilter::Compare { .. } | ResolvedStageFilter::NonEmptyList { .. } => Ok(()),
+        ResolvedStageFilter::And(filters) | ResolvedStageFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_versioned_stage_filter_edges(filter, site)),
+        ResolvedStageFilter::Not(filter) => refuse_versioned_stage_filter_edges(filter, site),
+    }
+}
+
+fn refuse_versioned_op_edges<U: UnitSystem>(
+    op: &ResolvedOp<U>,
+    has_temporal: bool,
+    force_refuse: bool,
+) -> TTGenResult<()> {
+    match op {
+        ResolvedOp::Aggregate(ResolvedAggregate {
+            path,
+            window,
+            row_filter,
+            ..
+        })
+        | ResolvedOp::HasEdges(ResolvedHasEdges {
+            path,
+            window,
+            row_filter,
+            ..
+        }) => {
+            let site = if force_refuse || window.is_some() {
+                Some("a windowed aggregation")
+            } else if !has_temporal {
+                Some("a non-temporal aggregation")
+            } else {
+                None
+            };
+            if let Some(site) = site {
+                refuse_versioned_edges(path, site)?;
+                if let Some(filter) = row_filter {
+                    refuse_versioned_filter_edges(filter, site)?;
+                }
+            }
+            Ok(())
+        }
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. })
+        | ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            refuse_versioned_op_edges(target_op, has_temporal, true)
+        }
+        ResolvedOp::Column(col) => {
+            if force_refuse || !has_temporal {
+                refuse_versioned_edges(&col.path, "a non-temporal column op")?;
+            }
+            Ok(())
+        }
+        ResolvedOp::Compare(_) | ResolvedOp::LogicalOp(_) => Ok(()),
+    }
+}
+
 fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<()> {
     let entity = plan.entity_table.as_ref();
     let times: Vec<usize> = plan
@@ -907,14 +1032,21 @@ fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<
     refuse_changed_columns(entity, &times, "the entity time columns")?;
     if let Some(filter) = &plan.entity_filter {
         refuse_changed_filter(filter, None, None, "the entity filter")?;
+        if !plan.has_temporal {
+            refuse_versioned_filter_edges(filter, "a non-temporal entity filter")?;
+        }
     }
     let columns = Some((entity, plan.entity_col_indices.as_slice()));
     for stage in &plan.stages {
         for op in &stage.ops {
             refuse_changed_op(op, columns, &plan.label_aliases)?;
+            refuse_versioned_op_edges(op, plan.has_temporal, false)?;
         }
         if let Some(filter) = &stage.filter {
             refuse_changed_stage_filter(filter, columns)?;
+            if !plan.has_temporal {
+                refuse_versioned_stage_filter_edges(filter, "a non-temporal stage filter")?;
+            }
         }
     }
     Ok(())

@@ -27,12 +27,12 @@ use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 
 use super::gate::{GatedTable, Refusal, NULL_VALUE};
-use super::roles::{column_roles, ColumnRoles};
+use super::roles::{column_roles_with_fkeys, ColumnRoles};
 use super::spec::AuditLogSpec;
 use super::{changed_at_text, reasons, CellChange, RefusalSample, VersionsReport};
 use crate::graph_config::{GraphConfig, TableSpec};
 
-type Dictionary = gxhash::HashMap<Box<str>, u32>;
+type Dictionary = gxhash::HashMap<Box<str>, (u32, u64)>;
 
 struct Cell {
     node_id: u64,
@@ -54,14 +54,27 @@ struct TablePart {
 }
 
 impl TablePart {
-    fn merge(&mut self, part: TablePart) -> Result<()> {
-        let TablePart { changes, values } = part;
+    fn merge_into(mut self, mut other: TablePart) -> Result<Self> {
+        if other.changes.is_empty() {
+            return Ok(self);
+        }
+        if self.changes.is_empty() {
+            return Ok(other);
+        }
+        if other.changes.len() > self.changes.len() {
+            std::mem::swap(&mut self, &mut other);
+        }
+        let TablePart { changes, values } = other;
         self.values.resize_with(values.len(), Dictionary::default);
         let mut ids = Vec::with_capacity(values.len());
         for (all, part) in self.values.iter_mut().zip(values) {
-            let part_ids = by_id(part).into_iter().map(|text| intern_owned(all, text));
-            ids.push(part_ids.collect::<Result<Vec<_>>>()?);
+            let mut part_ids = vec![0u32; part.len()];
+            for (text, (old_id, pos)) in part {
+                part_ids[old_id as usize] = intern_owned(all, text, pos)?;
+            }
+            ids.push(part_ids);
         }
+        self.changes.reserve(changes.len());
         for mut change in changes {
             let ids = &ids[change.column_index as usize];
             for id in [&mut change.old_value, &mut change.new_value] {
@@ -71,7 +84,7 @@ impl TablePart {
             }
             self.changes.push(change);
         }
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -96,6 +109,7 @@ impl<'a> AuditTable<'a> {
         reader: &'a TableReader,
         config: &GraphConfig,
         metadata: &DatasetMetadata,
+        allow_mutable_fkeys: bool,
     ) -> Result<Self> {
         let mut hints = vec![RowAccessHints::default(); 5];
         hints[0] = crate::build_row_access_hints(table).swap_remove(pk_idx);
@@ -104,7 +118,7 @@ impl<'a> AuditTable<'a> {
             table,
             pk_idx,
             reader,
-            roles: column_roles(config, metadata, table)?,
+            roles: column_roles_with_fkeys(config, metadata, table, allow_mutable_fkeys)?,
             create_idx: table
                 .create_time
                 .as_ref()
@@ -144,12 +158,14 @@ impl<'a> AuditTable<'a> {
         match self.check(row, column)? {
             Ok(cell) => {
                 let values = &mut part.values[cell.column_index];
+                let old_pos = row_order << 1;
+                let new_pos = old_pos | 1;
                 let change = CellChange {
                     node_id: cell.node_id,
                     raw_changed_at: cell.raw,
                     row_order,
-                    old_value: intern(values, old_value)?,
-                    new_value: intern(values, new_value)?,
+                    old_value: intern(values, old_value, old_pos)?,
+                    new_value: intern(values, new_value, new_pos)?,
                     column_index: cell.column_index as u32,
                 };
                 part.changes.push(change);
@@ -283,31 +299,80 @@ pub(super) fn read_log<'a>(
             first_row += meta.num_rows() as u64;
         }
     }
-    let parts = groups
+    if groups.is_empty() {
+        return Ok(());
+    }
+
+    struct FoldAcc<'a> {
+        tables: Option<Vec<AuditTable<'a>>>,
+        parts: Vec<TablePart>,
+        report: VersionsReport,
+    }
+
+    let (logged, log_report) = groups
         .par_iter()
-        .map_init(tables, |tables, (path, metadata, group, first_row)| {
-            let tables = tables.as_mut().map_err(|error| anyhow!("{error:#}"))?;
-            let parts = tables.iter().map(AuditTable::part).collect();
-            let mut part = (parts, VersionsReport::new(String::new()));
-            let group = (metadata, *group, *first_row);
-            read_group(audit, path, group, tables, &mut part)?;
-            Ok(part)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut logged: Vec<TablePart> = gated.iter().map(|_| TablePart::default()).collect();
-    for (i, all) in logged.iter_mut().enumerate() {
-        all.changes
-            .reserve(parts.iter().map(|(part, _)| part[i].changes.len()).sum());
-    }
-    for (part, part_report) in parts {
-        for (all, part) in logged.iter_mut().zip(part) {
-            all.merge(part)?;
+        .fold(
+            || {
+                Ok(FoldAcc {
+                    tables: None,
+                    parts: Vec::new(),
+                    report: VersionsReport::new(String::new()),
+                })
+            },
+            |acc: Result<FoldAcc<'a>>, (path, metadata, group, first_row)| {
+                let mut acc = acc?;
+                let tables = match acc.tables.as_mut() {
+                    Some(tables) => tables,
+                    None => {
+                        let built = tables()?;
+                        acc.parts = built.iter().map(AuditTable::part).collect();
+                        acc.tables.insert(built)
+                    }
+                };
+                let mut pair = (std::mem::take(&mut acc.parts), acc.report);
+                let group = (metadata, *group, *first_row);
+                let res = read_group(audit, path, group, tables, &mut pair);
+                acc.parts = pair.0;
+                acc.report = pair.1;
+                res?;
+                Ok(acc)
+            },
+        )
+        .map(|acc| acc.map(|acc| (acc.parts, acc.report)))
+        .try_reduce(
+            || (Vec::new(), VersionsReport::new(String::new())),
+            |(mut left_parts, mut left_report), (right_parts, right_report)| {
+                left_report.merge(right_report);
+                if left_parts.is_empty() {
+                    return Ok((right_parts, left_report));
+                }
+                if right_parts.is_empty() {
+                    return Ok((left_parts, left_report));
+                }
+                let merged = left_parts
+                    .drain(..)
+                    .zip(right_parts)
+                    .map(|(a, b)| a.merge_into(b))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((merged, left_report))
+            },
+        )?;
+    report.merge(log_report);
+    for (table, mut all) in gated.iter_mut().zip(logged) {
+        let canonical = canonicalize_values(all.values);
+        if canonical.needs_remap {
+            all.changes.par_iter_mut().for_each(|change| {
+                let remap = &canonical.remaps[change.column_index as usize];
+                if change.old_value != NULL_VALUE {
+                    change.old_value = remap[change.old_value as usize];
+                }
+                if change.new_value != NULL_VALUE {
+                    change.new_value = remap[change.new_value as usize];
+                }
+            });
         }
-        report.merge(part_report);
-    }
-    for (table, all) in gated.iter_mut().zip(logged) {
         table.changes = all.changes;
-        table.values = all.values.into_iter().map(by_id).collect();
+        table.values = canonical.values;
     }
     Ok(())
 }
@@ -425,7 +490,9 @@ pub(super) fn timestamp_ns_at(access: &RowAccess<'_>, col: usize, row: usize) ->
 pub(super) fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     let tick = i128::from(clock.tick_nanos());
     let ticks = nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0);
-    i64::try_from(ticks).ok().filter(|&ticks| ticks != i64::MIN)
+    i64::try_from(ticks)
+        .ok()
+        .filter(|&ticks| ticks != i64::MIN && ticks != i64::MAX)
 }
 
 pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
@@ -448,29 +515,64 @@ pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     Ok(Some(text))
 }
 
-fn intern(values: &mut Dictionary, text: Option<&str>) -> Result<u32> {
+fn intern(values: &mut Dictionary, text: Option<&str>, pos: u64) -> Result<u32> {
     let Some(text) = text else {
         return Ok(NULL_VALUE);
     };
-    if let Some(&id) = values.get(text) {
+    if let Some(&mut (id, ref mut first)) = values.get_mut(text) {
+        if pos < *first {
+            *first = pos;
+        }
         return Ok(id);
     }
-    intern_owned(values, text.into())
+    intern_owned(values, text.into(), pos)
 }
 
-fn intern_owned(values: &mut Dictionary, text: Box<str>) -> Result<u32> {
+fn intern_owned(values: &mut Dictionary, text: Box<str>, pos: u64) -> Result<u32> {
     let next = u32::try_from(values.len())?;
-    let id = *values.entry(text).or_insert(next);
-    ensure!(id != NULL_VALUE, "over {NULL_VALUE} distinct values");
-    Ok(id)
+    let entry = values.entry(text).or_insert((next, pos));
+    if pos < entry.1 {
+        entry.1 = pos;
+    }
+    ensure!(entry.0 != NULL_VALUE, "over {NULL_VALUE} distinct values");
+    Ok(entry.0)
 }
 
-fn by_id(values: Dictionary) -> Vec<Box<str>> {
-    let mut texts = vec![Box::default(); values.len()];
-    for (text, id) in values {
-        texts[id as usize] = text;
+struct CanonicalValues {
+    values: Vec<Vec<Box<str>>>,
+    remaps: Vec<Vec<u32>>,
+    needs_remap: bool,
+}
+
+fn canonicalize_values(values: Vec<Dictionary>) -> CanonicalValues {
+    let mut texts_by_col = Vec::with_capacity(values.len());
+    let mut remaps = Vec::with_capacity(values.len());
+    let mut needs_remap = false;
+    for dict in values {
+        let len = dict.len();
+        let mut entries: Vec<(u64, u32, Box<str>)> = Vec::with_capacity(len);
+        for (text, (old_id, pos)) in dict {
+            entries.push((pos, old_id, text));
+        }
+        entries.sort_unstable_by_key(|&(pos, _, _)| pos);
+        let mut texts = Vec::with_capacity(len);
+        let mut remap = vec![0u32; len];
+        for (new_id, (_, old_id, text)) in entries.into_iter().enumerate() {
+            let new_id = new_id as u32;
+            if old_id != new_id {
+                needs_remap = true;
+            }
+            remap[old_id as usize] = new_id;
+            texts.push(text);
+        }
+        texts_by_col.push(texts);
+        remaps.push(remap);
     }
-    texts
+    CanonicalValues {
+        values: texts_by_col,
+        remaps,
+        needs_remap,
+    }
 }
 
 pub(super) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
@@ -494,6 +596,15 @@ mod tests {
         let min = i128::from(i64::MIN) * second;
         assert_eq!(ceil_ticks(min, unit), None);
         assert_eq!(ceil_ticks(min + second, unit), Some(i64::MIN + 1));
+    }
+
+    #[test]
+    fn ceil_ticks_leaves_i64_max_to_open_interval_sentinel() {
+        let (second, unit) = (1_000_000_000, TimeUnit::Seconds);
+        let max = i128::from(i64::MAX) * second;
+        assert_eq!(ceil_ticks(max, unit), None);
+        assert_eq!(ceil_ticks(max - second + 1, unit), None);
+        assert_eq!(ceil_ticks(max - second, unit), Some(i64::MAX - 1));
     }
 
     #[test]

@@ -12,13 +12,14 @@ use crate::graph_config::{FKeySpec, GraphConfig, TableSpec};
 
 pub(super) type ColumnRoles = HashMap<String, (&'static str, &'static str)>;
 
-pub(super) fn column_roles(
+pub(super) fn column_roles_with_fkeys(
     config: &GraphConfig,
     metadata: &DatasetMetadata,
     table: &TableSpec,
+    allow_mutable_fkeys: bool,
 ) -> Result<ColumnRoles> {
     let sort_keys = sort_key_columns(config, Some(metadata), table)?;
-    build_column_roles(table, &sort_keys, false)
+    build_column_roles(table, &sort_keys, allow_mutable_fkeys)
 }
 
 pub(super) fn config_column_roles(

@@ -14,6 +14,9 @@ use diskgraph_core::time::{convert_floor, convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::{
     is_seed_task_column, Value, FREQUENCY_COL, SPLIT_COL, WEIGHT_COL,
 };
+use diskgraph_index::edge_versions::{
+    EdgeVersionDirection, ShardEdgeVersions, EDGE_VERSIONS_DIR, EDGE_VERSIONS_MANIFEST_FILENAME,
+};
 use diskgraph_index::layout::RelationSegment;
 use diskgraph_index::reader::ShardReader;
 use diskgraph_index::versions::{ShardVersions, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
@@ -468,6 +471,7 @@ pub struct DiskGraphEngine {
     /// Smallest layer (in edges) whose per-seed dedup runs on the pool.
     pub parallel_commit_min_edges: usize,
     pub node_versions: Vec<Vec<Option<Arc<ShardVersions>>>>,
+    pub edge_versions: Vec<Option<Vec<Option<Arc<ShardEdgeVersions>>>>>,
     changed_columns: Vec<Vec<String>>,
 }
 
@@ -610,12 +614,37 @@ impl DiskGraphEngine {
             .iter()
             .map(|name| versions_map.remove(name).unwrap_or_default())
             .unzip();
+        let mut edge_versions: Vec<Option<Vec<Option<Arc<ShardEdgeVersions>>>>> =
+            vec![None; engine.id_to_rel_name.len()];
+        for (rel_id, rel) in merged.iter().enumerate() {
+            if let Some(rel_ev) = reader.edge_versions(&rel.name) {
+                let table = reader.table(&rel.src_type).ok_or_else(|| {
+                    EngineError::Internal(format!("reader missing src table {}", rel.src_type))
+                })?;
+                let mut shards = Vec::with_capacity(table.shard_count());
+                for s in 0..table.shard_count() {
+                    let (min_id, max_id) = table.shard_id_range(s).unwrap();
+                    if min_id > max_id {
+                        continue;
+                    }
+                    shards.push(rel_ev.shard(s).cloned());
+                }
+                if rel_id < edge_versions.len() {
+                    edge_versions[rel_id] = Some(shards);
+                }
+            }
+        }
+        engine.edge_versions = edge_versions;
         Ok(engine)
     }
 
     pub fn load(path: &Path, random_seed: Option<u64>, num_threads: Option<usize>) -> Result<Self> {
         let manifest = path.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
-        if manifest.try_exists()? {
+        let edge_manifest = path
+            .join(VERSIONS_DIR)
+            .join(EDGE_VERSIONS_DIR)
+            .join(EDGE_VERSIONS_MANIFEST_FILENAME);
+        if manifest.try_exists()? || edge_manifest.try_exists()? {
             return Err(EngineError::InvalidRequest(format!(
                 "index {} has a versions sidecar, which DiskGraphEngine::load does not read; \
                  open it with GraphIndexReader and DiskGraphEngine::from_reader",
@@ -899,6 +928,7 @@ impl DiskGraphEngine {
             }
         }
 
+        let edge_versions = vec![None; id_to_rel_name.len()];
         Self {
             readers,
             relation_info,
@@ -920,6 +950,7 @@ impl DiskGraphEngine {
             legacy_recording: false,
             parallel_commit_min_edges: 1 << 15,
             node_versions: Vec::new(),
+            edge_versions,
             changed_columns: Vec::new(),
         }
     }
@@ -938,6 +969,7 @@ impl DiskGraphEngine {
 
     fn has_versions(&self) -> bool {
         self.node_versions.iter().any(|shards| !shards.is_empty())
+            || self.edge_versions.iter().any(Option::is_some)
     }
 
     fn type_versions(&self, type_id: usize) -> Option<&[Option<Arc<ShardVersions>>]> {
@@ -947,6 +979,16 @@ impl DiskGraphEngine {
             .map(Vec::as_slice)
     }
 
+    fn require_node_tau(&self, type_id: usize, tau: Option<i64>) -> Result<i64> {
+        tau.ok_or_else(|| {
+            EngineError::InvalidRequest(format!(
+                "node type `{}` has versions, so each read of its rows needs the anchor time \
+                 of the node's root seed",
+                self.id_to_node_type[type_id]
+            ))
+        })
+    }
+
     fn version_at(
         &self,
         type_id: usize,
@@ -954,13 +996,7 @@ impl DiskGraphEngine {
         local_id: u64,
         tau: Option<i64>,
     ) -> Result<u32> {
-        let tau = tau.ok_or_else(|| {
-            EngineError::InvalidRequest(format!(
-                "node type `{}` has versions, so each read of its rows needs the anchor time \
-                 of the node's root seed",
-                self.id_to_node_type[type_id]
-            ))
-        })?;
+        let tau = self.require_node_tau(type_id, tau)?;
         sidecar.map_or(Ok(0), |sidecar| {
             sidecar
                 .version_at(local_id, tau)
@@ -982,22 +1018,30 @@ impl DiskGraphEngine {
         let Some(versions) = self.type_versions(type_id) else {
             return Ok(stored);
         };
-        let sidecar = versions[shard_idx].as_deref();
-        let version = self.version_at(type_id, sidecar, local_id, tau)?;
-        let Some(sidecar) = sidecar.filter(|_| version > 0) else {
+        let tau = self.require_node_tau(type_id, tau)?;
+        let Some(sidecar) = versions[shard_idx].as_deref() else {
             return Ok(stored);
         };
-        let stored = stored.ok_or_else(|| {
-            EngineError::DataCorruption(format!(
-                "local id {local_id} of node type `{}` has versions but no feature data",
-                self.id_to_node_type[type_id]
-            ))
-        })?;
+        let Some(stored) = stored else {
+            let version = sidecar
+                .version_at(local_id, tau)
+                .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?;
+            if version > 0 {
+                return Err(EngineError::DataCorruption(format!(
+                    "local id {local_id} of node type `{}` has versions but no feature data",
+                    self.id_to_node_type[type_id]
+                )));
+            }
+            return Ok(None);
+        };
         out.clear();
-        sidecar
-            .row(decoder, local_id, version, stored, out)
-            .map(Some)
-            .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))
+        match sidecar
+            .row_at(local_id, tau, stored, decoder, out)
+            .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?
+        {
+            None | Some(0) => Ok(Some(stored)),
+            Some(_) => Ok(Some(out.as_slice())),
+        }
     }
 
     pub fn get_type_name_mapping(&self) -> TypeNameMapping {
@@ -2277,6 +2321,13 @@ impl DiskGraphEngine {
                         spec.mode, self.id_to_rel_name[rel], self.id_to_node_type[dst]
                     )));
                 }
+                if let (Some(spec), Some(Some(_))) = (uniform, self.edge_versions.get(rel)) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "sampling mode {:?} does not read anchor times, so the engine refuses it \
+                         on versioned edge relation `{}`",
+                        spec.mode, self.id_to_rel_name[rel]
+                    )));
+                }
             }
             layers.push(CompiledLayerSpec {
                 fanouts,
@@ -2643,6 +2694,25 @@ impl DiskGraphEngine {
                 output,
             );
         };
+        let columns = &decoder.context().columns;
+        let changed = self.changed_columns.get(type_id);
+        let touches_changed = col_indices
+            .iter()
+            .map(|&i| &columns[i].name)
+            .any(|name| changed.is_some_and(|changed| changed.contains(name)));
+        if !touches_changed {
+            for node in nodes.iter().take(node_ids.len()) {
+                self.require_node_tau(type_id, node_tau(anchors, node))?;
+            }
+            return self.accumulate_features_from_ids_chunked(
+                type_id,
+                node_ids,
+                |id| (id, 0),
+                col_indices,
+                decoder,
+                output,
+            );
+        }
         let shards = &self.readers[type_id];
         let keys = self.thread_pool.install(|| {
             node_ids
@@ -2859,11 +2929,90 @@ impl DiskGraphEngine {
     }
 
 
+    #[allow(clippy::too_many_arguments)]
+    fn sample_versioned_relation_edges(
+        &self,
+        local_id: u64,
+        rel_id: usize,
+        tau: i64,
+        ev: &ShardEdgeVersions,
+        fanout_spec: &diskgraph_core::sampling::FanoutSpec,
+        cutoff: Option<&NodeCutoff<'_>>,
+        mut on_edge: impl FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        if fanout_spec.mode != SamplingMode::TemporalMostRecent {
+            warn!(
+                relation_id = rel_id,
+                mode = ?fanout_spec.mode,
+                "Unsupported sampling mode requested"
+            );
+            return Err(EngineError::InvalidRequest(format!(
+                "Sampling mode {:?} not supported",
+                fanout_spec.mode
+            )));
+        }
+        let k = fanout_spec.fanout as usize;
+        if k == 0 {
+            return Ok(());
+        }
+        let decoder = self
+            .decoders
+            .get(rel_id)
+            .and_then(|d: &Option<SortKeyDecoder>| d.as_ref());
+
+        let edge_visible = |dst_global_id: u64, sort_key: u64| -> bool {
+            if cutoff.is_some_and(|c| !c.visible(dst_global_id)) {
+                return false;
+            }
+            !(ev.has_sort_key()
+                && decoder.is_some_and(|dec| dec.decode(sort_key).0.is_some_and(|ts| ts > tau)))
+        };
+
+        match ev.direction() {
+            EdgeVersionDirection::Forward => {
+                if let Some(Some((dst_global_id, sort_key))) = ev
+                    .forward_override_at(local_id, tau)
+                    .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?
+                {
+                    if edge_visible(dst_global_id, sort_key) {
+                        on_edge(dst_global_id)?;
+                    }
+                }
+                Ok(())
+            }
+            EdgeVersionDirection::Reverse => {
+                let mut callback_err: Option<EngineError> = None;
+                let visit_res = ev.reverse_visit_at(
+                    local_id,
+                    tau,
+                    decoder,
+                    Some(k),
+                    |dst_global_id, sort_key| {
+                        if !edge_visible(dst_global_id, sort_key) {
+                            return Ok(false);
+                        }
+                        if let Err(err) = on_edge(dst_global_id) {
+                            callback_err = Some(err);
+                            return Err(anyhow::anyhow!("callback aborted"));
+                        }
+                        Ok(true)
+                    },
+                );
+                if let Some(err) = callback_err {
+                    return Err(err);
+                }
+                visit_res.map_err(|e| EngineError::DataCorruption(format!("{e:#}")))
+            }
+        }
+    }
+
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn sample_segment_edges(
         &self,
         node: &NodeRecord,
+        shard_idx: usize,
+        local_id: u64,
         rel_id: usize,
         segment: &RelationSegment<'_>,
         fanout_spec: &diskgraph_core::sampling::FanoutSpec,
@@ -2873,6 +3022,33 @@ impl DiskGraphEngine {
         cutoff: Option<&NodeCutoff<'_>>,
         mut on_edge: impl FnMut(u64) -> Result<()>,
     ) -> Result<()> {
+        let cutoff = cutoff.filter(|c| self.relation_info.get(rel_id) == Some(&c.type_id));
+        if let Some(Some(shards)) = self.edge_versions.get(rel_id) {
+            let tau = node_tau(anchors, node).ok_or_else(|| {
+                EngineError::InvalidRequest(format!(
+                    "edge relation `{}` has versions, so each read of its edges needs the anchor time \
+                     of the node's root seed",
+                    self.id_to_rel_name[rel_id]
+                ))
+            })?;
+            if let Some(ev) = shards.get(shard_idx).and_then(|shard| shard.as_deref()) {
+                if ev
+                    .contains(local_id)
+                    .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?
+                {
+                    return self.sample_versioned_relation_edges(
+                        local_id,
+                        rel_id,
+                        tau,
+                        ev,
+                        fanout_spec,
+                        cutoff,
+                        on_edge,
+                    );
+                }
+            }
+        }
+
         let edge_count = segment.count as usize;
         if edge_count == 0 {
             return Ok(());
@@ -2890,7 +3066,6 @@ impl DiskGraphEngine {
         {
             return Ok(());
         }
-        let cutoff = cutoff.filter(|c| self.relation_info.get(rel_id) == Some(&c.type_id));
 
         match fanout_spec.mode {
             SamplingMode::TemporalMostRecent => {
@@ -3214,6 +3389,8 @@ impl DiskGraphEngine {
                     self.process_node_relations(
                         layer_idx,
                         src_type_id,
+                        shard_idx,
+                        local_id,
                         &segments,
                         node,
                         layer_spec,
@@ -3254,10 +3431,10 @@ impl DiskGraphEngine {
                 .into_par_iter()
                 .zip(buffers.into_par_iter())
                 .enumerate()
-                .map(|(shard_idx, (mut shard_nodes, mut local_raw_edges))| {
+                .map(|(shard_idx, (mut shard_nodes, mut local_raw_edges))| -> Result<Vec<RawEdge>> {
                     local_raw_edges.clear();
                     if shard_nodes.is_empty() {
-                        return local_raw_edges;
+                        return Ok(local_raw_edges);
                     }
                     let shard = &shards[shard_idx];
 
@@ -3275,70 +3452,48 @@ impl DiskGraphEngine {
                     let mut key_scratch = Vec::with_capacity(128);
 
                     for node in shard_nodes {
+                        let local_id = node.global_id - shard.min_id;
                         // HUB DEDUPING
                         if last_id != Some(node.global_id) {
-                            let local_id = node.global_id - shard.min_id;
-                            if let Ok(edges_view) = shard.reader.edges_for_node(local_id) {
-                                current_segments = edges_view.relation_segments().unwrap_or_default();
-                            }
+                            let edges_view = shard
+                                .reader
+                                .edges_for_node(local_id)
+                                .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                            current_segments = edges_view
+                                .relation_segments()
+                                .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
                             last_id = Some(node.global_id);
                         }
 
-                        let type_local_map = self
-                            .local_to_merged_rel
-                            .get(src_type_id)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        for segment in &current_segments {
-                            let local_rel_id = segment.layout.relation_id as usize;
-                            // Translate this shard segment's LOCAL rel id to
-                            // the merged catalog's id before any downstream
-                            // indexing — `relation_info`, fanout lookups, and
-                            // the recorded edge's `rel_id` field are all
-                            // keyed on merged ids.
-                            let merged_rel_u16 = type_local_map
-                                .get(local_rel_id)
-                                .copied()
-                                .unwrap_or(u16::MAX);
-                            if merged_rel_u16 == u16::MAX {
-                                continue;
-                            }
-                            let rel_id = merged_rel_u16 as usize;
-                            let fanout_spec = layer_spec.fanouts.get(&rel_id).or(layer_spec.default_fanout.as_ref());
-
-                            if let Some(fanout_spec) = fanout_spec {
-                                let dst_type_id = *self.relation_info.get(rel_id).unwrap_or(&usize::MAX);
-                                if dst_type_id != usize::MAX {
-                                    let _ = self.sample_segment_edges(
-                                        node,
-                                        rel_id,
-                                        segment,
-                                        fanout_spec,
-                                        anchors,
-                                        &mut dst_scratch,
-                                        &mut key_scratch,
-                                        cutoff,
-                                        |dst_global_id| {
-                                            local_raw_edges.push(RawEdge {
-                                                src_local_id: node.local_id,
-                                                dst_global_id,
-                                                dst_type_id,
-                                                rel_id: rel_id as u16,
-                                                seed_index: node.seed_index,
-                                                seed_type_id: node.seed_type_id,
-                                                swap_edge_direction: request.flags.swap_edge_direction,
-                                            });
-                                            Ok(())
-                                        }
-                                    );
-                                }
-                            }
-                        }
+                        self.sample_node_segments(
+                            src_type_id,
+                            shard_idx,
+                            local_id,
+                            &current_segments,
+                            node,
+                            layer_spec,
+                            anchors,
+                            &mut dst_scratch,
+                            &mut key_scratch,
+                            cutoff,
+                            |rel_id, dst_type_id, dst_global_id| {
+                                local_raw_edges.push(RawEdge {
+                                    src_local_id: node.local_id,
+                                    dst_global_id,
+                                    dst_type_id,
+                                    rel_id: rel_id as u16,
+                                    seed_index: node.seed_index,
+                                    seed_type_id: node.seed_type_id,
+                                    swap_edge_direction: request.flags.swap_edge_direction,
+                                });
+                                Ok(())
+                            },
+                        )?;
                     }
-                    local_raw_edges
+                    Ok(local_raw_edges)
                 })
-                .collect()
-            );
+                .collect::<Result<Vec<Vec<RawEdge>>>>()
+            )?;
 
             if self.per_seed_recording(fused) {
                 self.commit_edges(layer_idx, &raw_edges_results, state, output)?;
@@ -3371,23 +3526,22 @@ impl DiskGraphEngine {
         Ok(())
     }
 
+    #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn process_node_relations(
+    fn sample_node_segments(
         &self,
-        layer_idx: usize,
         src_type_id: usize,
+        shard_idx: usize,
+        local_id: u64,
         segments: &[RelationSegment],
         node: &NodeRecord,
         layer_spec: &CompiledLayerSpec,
-        request: &BatchSamplingRequest,
         anchors: &[Option<&[i64]>],
-        state: &mut SamplingState,
-        output: &mut impl OutputHandler,
+        dst_scratch: &mut Vec<u64>,
+        key_scratch: &mut Vec<u64>,
         cutoff: Option<&NodeCutoff<'_>>,
+        mut on_edge: impl FnMut(usize, usize, u64) -> Result<()>,
     ) -> Result<()> {
-        let mut dst_scratch = std::mem::take(&mut state.dst_scratch);
-        let mut key_scratch = std::mem::take(&mut state.key_scratch);
-
         let type_local_map = self
             .local_to_merged_rel
             .get(src_type_id)
@@ -3395,7 +3549,8 @@ impl DiskGraphEngine {
             .unwrap_or(&[]);
         for segment in segments {
             let local_rel_id = segment.layout.relation_id as usize;
-            // Translate LOCAL → merged before any downstream indexing.
+            // Translate shard-local rel id to merged catalog id before indexing
+            // `relation_info`, fanouts, or recording edges.
             let merged_rel_u16 = type_local_map
                 .get(local_rel_id)
                 .copied()
@@ -3408,32 +3563,75 @@ impl DiskGraphEngine {
                 .fanouts
                 .get(&rel_id)
                 .or(layer_spec.default_fanout.as_ref());
-
             if let Some(fanout_spec) = fanout_spec {
                 let dst_type_id = *self.relation_info.get(rel_id).unwrap_or(&usize::MAX);
                 if dst_type_id != usize::MAX {
                     self.sample_segment_edges(
                         node,
+                        shard_idx,
+                        local_id,
                         rel_id,
                         segment,
                         fanout_spec,
                         anchors,
-                        &mut dst_scratch,
-                        &mut key_scratch,
+                        dst_scratch,
+                        key_scratch,
                         cutoff,
-                        |dst_global_id| {
-                            self.record_edge(
-                                layer_idx, node.local_id, node.seed_index, node.seed_type_id,
-                                dst_global_id, dst_type_id, rel_id as u16,
-                                request.flags.swap_edge_direction, state, output)
-                        }
+                        |dst_global_id| on_edge(rel_id, dst_type_id, dst_global_id),
                     )?;
                 }
             }
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_node_relations(
+        &self,
+        layer_idx: usize,
+        src_type_id: usize,
+        shard_idx: usize,
+        local_id: u64,
+        segments: &[RelationSegment],
+        node: &NodeRecord,
+        layer_spec: &CompiledLayerSpec,
+        request: &BatchSamplingRequest,
+        anchors: &[Option<&[i64]>],
+        state: &mut SamplingState,
+        output: &mut impl OutputHandler,
+        cutoff: Option<&NodeCutoff<'_>>,
+    ) -> Result<()> {
+        let mut dst_scratch = std::mem::take(&mut state.dst_scratch);
+        let mut key_scratch = std::mem::take(&mut state.key_scratch);
+        let result = self.sample_node_segments(
+            src_type_id,
+            shard_idx,
+            local_id,
+            segments,
+            node,
+            layer_spec,
+            anchors,
+            &mut dst_scratch,
+            &mut key_scratch,
+            cutoff,
+            |rel_id, dst_type_id, dst_global_id| {
+                self.record_edge(
+                    layer_idx,
+                    node.local_id,
+                    node.seed_index,
+                    node.seed_type_id,
+                    dst_global_id,
+                    dst_type_id,
+                    rel_id as u16,
+                    request.flags.swap_edge_direction,
+                    state,
+                    output,
+                )
+            },
+        );
         state.dst_scratch = dst_scratch;
         state.key_scratch = key_scratch;
-        Ok(())
+        result
     }
 
     /// Same result as `record_edge` per edge, deduplicated per seed.

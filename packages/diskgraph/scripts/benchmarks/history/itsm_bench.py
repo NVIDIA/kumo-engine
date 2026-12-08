@@ -5,9 +5,10 @@
 """End-to-end multi-table ITSM Change-Failure-Prediction (CFP) history benchmark.
 
 Benchmarks `baseline`, `versions` (versions sidecar on `--base-state latest`),
+`versions_mutfk` (sidecar + mutable FKs via `allow_mutable_fkeys=True`),
 `event_table_ff`, and `event_table_ff_mutfk` across:
   1. Isolated-subprocess build (materialize + DiskGraph ingest, 50 ms Peak SSD poll).
-  2. Point-in-time oracle verification (state transitions + 2-hop mutable FK traversal).
+  2. Point-in-time oracle verification (state transitions + forward/reverse mutable FK traversal).
   3. 3-hop CFP PyTorch HeteroGNN GPU/CPU training (optional cold NVMe + cgroup RAM cap).
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 ALL_MODES = [
     "baseline",
     "versions",
+    "versions_mutfk",
     "event_table_ff",
     "event_table_ff_mutfk",
 ]
@@ -102,7 +104,7 @@ def _build_cfp_plan(engine: Any, mode: str) -> tuple[dict[str, Any], list[str]]:
     rels = json.loads(engine.get_type_mapping())["edge_relations"]
     is_event = mode.startswith("event_table")
     is_mutfk = "mutfk" in mode
-    is_versions = mode == "versions"
+    is_versions = mode.startswith("versions")
     ev_fanout = 1
     non_temp_mode = "temporal_most_recent" if is_versions else "uniform"
 
@@ -123,7 +125,7 @@ def _build_cfp_plan(engine: Any, mode: str) -> tuple[dict[str, Any], list[str]]:
         if r:
             l0[r] = {"fanout": f, "mode": m, "absent_key_policy": "uniform_fallback"}
 
-    if is_mutfk:
+    if is_event and is_mutfk:
         for dst, sub in [("cmdb_ci", "cmdb_ci"), ("sys_user_group", "assignment_group")]:
             r = _find_rel(rels, "change_request__events", dst, sub)
             if r:
@@ -177,7 +179,35 @@ def _worker_build(args: argparse.Namespace) -> None:
         diskgraph.ingest(cfg_json, str(idx_dir))
     elif args.mode == "versions":
         hist_json = (data_dir / "history_per_table_non_fk.json").read_text(encoding="utf-8")
-        diskgraph.ingest_with_history(cfg_json, hist_json, str(idx_dir), mode="versions")
+        res = json.loads(diskgraph.ingest_with_history(cfg_json, hist_json, str(idx_dir), mode="versions"))
+        audited_tables = len(res.get("versions", {}).get("tables", {}))
+    elif args.mode == "versions_mutfk":
+        uni = json.loads((data_dir / "history_unified_full.json").read_text(encoding="utf-8"))["audit_log"]
+        meta_p = data_dir / "dataset_meta.json"
+        if meta_p.exists():
+            aud_tables = sorted(json.loads(meta_p.read_text(encoding="utf-8"))["sys_audit_full_by_table"].keys())
+        else:
+            aud_tables = sorted(
+                json.loads((data_dir / "history_per_table_non_fk.json").read_text(encoding="utf-8"))["tables"].keys()
+            )
+        per_tbl_spec = {
+            "audit_log": {
+                "paths": uni["paths"],
+                "table": uni["table_column"],
+                "key": uni["key"],
+                "column": uni["column"],
+                "old_value": uni["old_value"],
+                "new_value": uni["new_value"],
+                "changed_at": uni["changed_at"],
+            }
+        }
+        hist_json = json.dumps({"tables": {t: per_tbl_spec for t in aud_tables}})
+        res = json.loads(
+            diskgraph.ingest_with_history(
+                cfg_json, hist_json, str(idx_dir), mode="versions", allow_mutable_fkeys=True
+            )
+        )
+        audited_tables = len(res.get("versions", {}).get("tables", {}))
     elif args.mode.startswith("event_table"):
         is_mutfk = "mutfk" in args.mode
         hist_name = "history_unified_full.json" if is_mutfk else "history_unified_non_fk.json"
@@ -233,17 +263,16 @@ def _worker_oracle(args: argparse.Namespace) -> None:
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
-    if not args.mode.startswith("event_table"):
+    if not (args.mode.startswith("event_table") or args.mode.startswith("versions")):
         print(json.dumps({"skipped": True}))
         return
 
     data_dir = Path(args.data_dir)
     idx_dir = Path(args.mode_dir) / "index"
     eng = diskgraph.SamplerEngine(str(idx_dir))
-    rels = json.loads(eng.get_type_mapping())["edge_relations"]
-    ntypes = json.loads(eng.get_type_mapping())["node_types"]
-    cr_ev_rel = _find_rel(rels, "change_request", "change_request__events")
-    assert cr_ev_rel is not None
+    mapping = json.loads(eng.get_type_mapping())
+    rels = mapping["edge_relations"]
+    ntypes = mapping["node_types"]
 
     def sample_feats(seeds: dict[str, list[int]], plan: dict[str, Any], ts: dict[str, list[int]]) -> dict[str, pa.Table]:
         batches: dict[str, list[pa.RecordBatch]] = {}
@@ -256,6 +285,17 @@ def _worker_oracle(args: argparse.Namespace) -> None:
                 batches.setdefault(ntypes[ev["type_id"]], []).append(ev["batch"])
         return {k: pa.Table.from_batches(v) for k, v in batches.items()}
 
+    def sample_nodes(seeds: dict[str, list[int]], plan: dict[str, Any], ts: dict[str, list[int]]) -> dict[str, set[int]]:
+        nodes: dict[str, set[int]] = {}
+        for ev in eng.sample(
+            seeds, json.dumps(plan), fused=False,
+            seed_timestamps=ts, swap_edge_direction=False,
+            seed_timestamp_unit=diskgraph.TimeUnit.Seconds,
+        ):
+            if ev["type"] == "node":
+                nodes.setdefault(ntypes[ev["type_id"]], set()).update(ev["batch"]["id_b"].to_pylist())
+        return nodes
+
     audit = pq.read_table(
         data_dir / "sys_audit.parquet",
         columns=["tablename", "documentid", "fieldname", "oldvalue", "newvalue", "sys_created_on"],
@@ -263,9 +303,72 @@ def _worker_oracle(args: argparse.Namespace) -> None:
     cr_aud = audit.filter(pc.equal(audit["tablename"], "change_request"))
     st_aud = cr_aud.filter(pc.equal(cr_aud["fieldname"], "state"))
     st_ts_s = _to_seconds(st_aud["sys_created_on"])
+    n_st = min(50, st_aud.num_rows)
+
+    if args.mode.startswith("versions"):
+        plan_self: dict[str, Any] = {"layers": []}
+        st_ok = 0
+        for i in range(n_st):
+            doc_id = st_aud["documentid"][i].as_py()
+            old_v, new_v, ts_s = st_aud["oldvalue"][i].as_py(), st_aud["newvalue"][i].as_py(), int(st_ts_s[i])
+            nid = eng.lookup_node_ids("change_request", pa.array([doc_id], pa.string()))[0]
+            got_b = sample_feats({"change_request": [nid]}, plan_self, {"change_request": [ts_s - 1]})["change_request"]["state"][0].as_py()
+            got_a = sample_feats({"change_request": [nid]}, plan_self, {"change_request": [ts_s]})["change_request"]["state"][0].as_py()
+            if got_b == old_v and got_a == new_v:
+                st_ok += 1
+
+        out: dict[str, str] = {"state_exact": f"{st_ok}/{n_st}"}
+        if "mutfk" in args.mode:
+            ag_aud = cr_aud.filter(pc.equal(cr_aud["fieldname"], "assignment_group"))
+            ag_ts_s = _to_seconds(ag_aud["sys_created_on"])
+            cr_grp_rel = _find_rel(rels, "change_request", "sys_user_group", "assignment_group")
+            grp_cr_rel = _find_rel(rels, "sys_user_group", "change_request", "assignment_group")
+            assert cr_grp_rel is not None and grp_cr_rel is not None
+            plan_fwd = {
+                "layers": [{
+                    "fanouts": {cr_grp_rel: {"fanout": 1, "mode": "temporal_most_recent", "absent_key_policy": "uniform_fallback"}},
+                    "default_fanout": None,
+                }]
+            }
+            plan_rev = {
+                "layers": [{
+                    "fanouts": {grp_cr_rel: {"fanout": 100_000, "mode": "temporal_most_recent", "absent_key_policy": "uniform_fallback"}},
+                    "default_fanout": None,
+                }]
+            }
+            n_fk = min(50, ag_aud.num_rows)
+            fwd_ok = 0
+            rev_ok = 0
+            for i in range(n_fk):
+                doc_id = ag_aud["documentid"][i].as_py()
+                old_g, new_g, ts_s = ag_aud["oldvalue"][i].as_py(), ag_aud["newvalue"][i].as_py(), int(ag_ts_s[i])
+                cr_nid = eng.lookup_node_ids("change_request", pa.array([doc_id], pa.string()))[0]
+                g_b = sample_feats({"change_request": [cr_nid]}, plan_fwd, {"change_request": [ts_s - 1]})["sys_user_group"]["sys_id"][0].as_py()
+                g_a = sample_feats({"change_request": [cr_nid]}, plan_fwd, {"change_request": [ts_s]})["sys_user_group"]["sys_id"][0].as_py()
+                if g_b == old_g and g_a == new_g:
+                    fwd_ok += 1
+
+                old_g_nid, new_g_nid = eng.lookup_node_ids("sys_user_group", pa.array([old_g, new_g], pa.string()))
+                old_before = sample_nodes({"sys_user_group": [old_g_nid]}, plan_rev, {"sys_user_group": [ts_s - 1]}).get("change_request", set())
+                old_after = sample_nodes({"sys_user_group": [old_g_nid]}, plan_rev, {"sys_user_group": [ts_s]}).get("change_request", set())
+                new_before = sample_nodes({"sys_user_group": [new_g_nid]}, plan_rev, {"sys_user_group": [ts_s - 1]}).get("change_request", set())
+                new_after = sample_nodes({"sys_user_group": [new_g_nid]}, plan_rev, {"sys_user_group": [ts_s]}).get("change_request", set())
+                if (
+                    cr_nid in old_before
+                    and cr_nid not in old_after
+                    and cr_nid not in new_before
+                    and cr_nid in new_after
+                ):
+                    rev_ok += 1
+            out["mutfk_fwd_exact"] = f"{fwd_ok}/{n_fk}"
+            out["mutfk_rev_exact"] = f"{rev_ok}/{n_fk}"
+        print(json.dumps(out))
+        return
+
+    cr_ev_rel = _find_rel(rels, "change_request", "change_request__events")
+    assert cr_ev_rel is not None
 
     plan_1hop = {"layers": [{"fanouts": {cr_ev_rel: {"fanout": 1, "mode": "temporal_most_recent", "absent_key_policy": "reject_plan"}}, "default_fanout": None}]}
-    n_st = min(50, st_aud.num_rows)
     st_ok = 0
     for i in range(n_st):
         doc_id = st_aud["documentid"][i].as_py()
@@ -497,7 +600,7 @@ def main() -> None:
     ap.add_argument("--scale", type=int, default=1, help="Dataset scale if generating (1=550K/2M, 10=5.5M/20M)")
     ap.add_argument("--base-state", choices=["latest", "initial"], default="latest")
     ap.add_argument("--force-gen", action="store_true", help="Regenerate dataset even if data-dir exists")
-    ap.add_argument("--modes", default="baseline,versions,event_table_ff,event_table_ff_mutfk")
+    ap.add_argument("--modes", default="baseline,versions,versions_mutfk,event_table_ff,event_table_ff_mutfk")
     ap.add_argument("--mem-budget-mb", type=int, default=512)
     ap.add_argument("--memory-max", default=None, help="Optional cgroup v2 MemoryMax cap for training (e.g. 2G)")
     ap.add_argument("--cold-sampling", action="store_true", help="Drop index page cache before training")
@@ -553,9 +656,9 @@ def main() -> None:
     }
 
     for mode in modes:
-        if mode == "versions" and args.base_state != "latest":
-            print(f"[skip] versions requires --base-state latest (current: {args.base_state})", flush=True)
-            results["modes"][mode] = {"skipped": "versions requires --base-state latest"}
+        if mode.startswith("versions") and args.base_state != "latest":
+            print(f"[skip] {mode} requires --base-state latest (current: {args.base_state})", flush=True)
+            results["modes"][mode] = {"skipped": f"{mode} requires --base-state latest"}
             continue
 
         mode_dir = args.work_dir / mode
@@ -588,7 +691,8 @@ def main() -> None:
             ]
             o_res, _ = _run_subprocess(o_cmd)
             if not o_res.get("skipped"):
-                print(f"  oracle: state={o_res['state_exact']} mutfk_2hop={o_res['mutfk_2hop_exact']}", flush=True)
+                summary = " ".join(f"{k}={v}" for k, v in o_res.items())
+                print(f"  oracle: {summary}", flush=True)
 
         train_cmd = [
             sys.executable, str(Path(__file__).resolve()),

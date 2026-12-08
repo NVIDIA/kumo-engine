@@ -307,3 +307,73 @@ fn explain_refuses_index_with_versions() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn explain_refuses_index_with_edge_versions() -> Result<()> {
+    use diskgraph_index::edge_versions::{
+        relation_shard_dir, write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+        ForwardEdgeEntry, ForwardShardWriter, RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR,
+        EDGE_VERSIONS_FORMAT_VERSION,
+    };
+    use diskgraph_index::graph::GraphIndexReader;
+    use diskgraph_index::versions::VERSIONS_DIR;
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new()?;
+    let config = ingest_and_config(&tmp)?;
+    let index_path = tmp.path().join("index");
+    let reader = GraphIndexReader::open(&index_path.join("index_metadata.json"), &index_path)?;
+    let rel = reader
+        .metadata()
+        .edge_relations
+        .iter()
+        .find(|r| r.src_type == "users" && r.dst_type == "devices")
+        .expect("users -> devices relation")
+        .clone();
+    let users = reader.table("users").unwrap();
+    let (min_id, max_id) = users.shard_id_range(0).unwrap();
+    let nodes = max_id - min_id + 1;
+    let build_id = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+    let has_sort_key = rel.dest_sort_key_bits.is_some();
+    drop(reader);
+
+    let edges_root = index_path.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
+    let shard_dir = relation_shard_dir(&edges_root, &rel.name, 0);
+    let mut writer = ForwardShardWriter::create(&shard_dir, 0, nodes, has_sort_key)?;
+    writer.push(&ForwardEdgeEntry {
+        local: 0,
+        times: vec![1_000],
+        dsts: vec![0],
+        sort_keys: if has_sort_key { vec![0] } else { vec![] },
+    })?;
+    let shard_meta = writer.finish()?;
+
+    let mut relations = BTreeMap::new();
+    relations.insert(
+        rel.name.clone(),
+        RelationEdgeVersionsMeta {
+            direction: EdgeVersionDirection::Forward,
+            src_type: rel.src_type.clone(),
+            dst_type: rel.dst_type.clone(),
+            has_sort_key,
+            shards: vec![shard_meta],
+        },
+    );
+    write_edge_manifest(
+        &edges_root,
+        &EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: build_id,
+            timestamp_unit: clock,
+            relations,
+        },
+    )?;
+
+    let error = run(config).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("versions sidecar"),
+        "{error:#}"
+    );
+    Ok(())
+}

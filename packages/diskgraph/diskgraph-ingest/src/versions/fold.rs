@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::fs;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,10 +13,17 @@ use anyhow::{anyhow, ensure, Result};
 use arrow_array::types::{Decimal256Type, DecimalType, Float64Type};
 use arrow_array::{ArrayRef, ListArray, StringArray, TimestampNanosecondArray};
 use arrow_buffer::i256;
+use diskgraph_core::accumulators::{
+    HyperLogLog, LocalColumnCounts, MulticatInputKind, SharedColumnCounts,
+};
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
+use diskgraph_index::edge_versions::{
+    write_edge_manifest, EdgeVersionsManifest, RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR,
+    EDGE_VERSIONS_FORMAT_VERSION,
+};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput, VERSIONS_DIR,
+    write_versions_with_staging, EntryBatch, ShardVersionsInput, TableVersionsInput, VERSIONS_DIR,
 };
 use diskgraph_rowpack::{
     CellRef, ColumnEncoding, ColumnValueObserver, FloatListView, IngestedType, IntListView,
@@ -24,21 +32,22 @@ use diskgraph_rowpack::{
 };
 use half::f16;
 use rayon::prelude::*;
+use tempfile::TempDir;
 
-use super::gate::{stored_key, NULL_VALUE};
+use super::edge_fold;
+use super::gate::{read_and_gate_internal, stored_key, NULL_VALUE};
 use super::spec::HistorySpec;
-use super::{read_and_gate, reasons, sample, CellChange, GatedHistory, GatedTable, VersionsReport};
+use super::{
+    reasons, sample, CellChange, GatedHistory, GatedTable, VersionsOptions, VersionsReport,
+};
 use crate::col_stats::{
-    add_history_vocab, CategoryCountStrategy, ColumnVocab, FileColStats, HistoryVocab, StatSet,
+    add_history_vocab, bytes_hex, CategoryCountStrategy, ColumnVocab, HistoryVocab, StatSet,
     TableCategoryCounts,
 };
 use crate::consts::MAX_NODE_DATA_LEN;
 use crate::cutoff_col_stats::add_history_vocab_to_cutoff_files;
 use crate::errors::VersionsGateError;
-use crate::graph_config::{
-    read_persisted_config, ColumnSpec, GraphConfig, SemanticType, TableSpec,
-};
-use crate::index_metadata::INDEX_METADATA_FILENAME;
+use crate::graph_config::{ColumnSpec, GraphConfig, SemanticType, TableSpec};
 use crate::snapshot_mirror::relist_manifest_dir;
 
 type Nodes<'a> = Vec<(u64, &'a [CellChange])>;
@@ -47,6 +56,7 @@ type Encoded = std::result::Result<(u8, bool, Range<usize>), String>;
 type Found<'a> = std::result::Result<CellRef<'a>, &'a str>;
 
 const FOLD_CHUNK_NODES: usize = 1024;
+const DENSE_FREQ_LIMIT: usize = 65_536;
 const NULL_CELL: CellRef<'static> = CellRef {
     tag: 0,
     bit: false,
@@ -54,28 +64,55 @@ const NULL_CELL: CellRef<'static> = CellRef {
 };
 
 pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
-    let GatedHistory {
-        mut report,
-        tables: gated,
-    } = read_and_gate(index_dir, spec)?;
-    let config = read_persisted_config(index_dir)?;
-    let changed: Vec<_> = gated
-        .into_iter()
-        .filter(|(_, table)| !table.changes.is_empty())
-        .collect();
-    let names: HashSet<String> = changed.iter().map(|(name, _)| name.clone()).collect();
-    let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
-    let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
+    build_versions_with_options(index_dir, spec, &VersionsOptions::default())
+}
+
+pub fn build_versions_with_options(
+    index_dir: &Path,
+    spec: &HistorySpec,
+    options: &VersionsOptions,
+) -> Result<VersionsReport> {
+    let (
+        GatedHistory {
+            mut report,
+            tables: mut gated_tables,
+        },
+        config,
+        index,
+    ) = read_and_gate_internal(index_dir, spec, options)?;
     let clock = index.metadata().timestamp_unit;
     let mut tables = BTreeMap::new();
     let mut vocab = HistoryVocab::new();
-    for (name, gated) in changed {
-        let (table, columns) = fold_table(&index, &config, &name, gated, clock, &mut report)?;
+    let mut edge_staging: Option<TempDir> = None;
+    let mut edge_relations: BTreeMap<String, RelationEdgeVersionsMeta> = BTreeMap::new();
+
+    while let Some((name, gated)) = gated_tables.pop_first() {
+        if gated.changes.is_empty() {
+            continue;
+        }
+        let (table, columns, changed) =
+            fold_table(&index, &config, &name, &gated, clock, &mut report)?;
         if !columns.is_empty() {
             vocab.insert(name.clone(), columns);
         }
+        if options.allow_mutable_fkeys && report.refusals.is_empty() {
+            edge_fold::fold_table_edges(
+                &index,
+                &config,
+                &name,
+                &gated,
+                &changed,
+                clock,
+                index_dir,
+                &mut edge_staging,
+                &mut edge_relations,
+                &mut report,
+            )?;
+        }
         tables.insert(name, table);
+        drop(gated);
     }
+
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     let mut rewritten = add_history_vocab(index_dir, &vocab)?;
     rewritten.extend(add_history_vocab_to_cutoff_files(index_dir, &vocab)?);
@@ -83,19 +120,104 @@ pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsRe
     let history_spec = serde_json::to_value(spec)?;
     let build_id = &report.base_index_build_id;
     let vocab = serde_json::to_vec(&vocab)?;
-    write_versions(index_dir, build_id, clock, history_spec, &tables, &vocab)?;
+    let edge_manifest = (!edge_relations.is_empty()).then(|| EdgeVersionsManifest {
+        format_version: EDGE_VERSIONS_FORMAT_VERSION,
+        base_index_build_id: build_id.clone(),
+        timestamp_unit: clock,
+        relations: edge_relations,
+    });
+    write_versions_with_staging(
+        index_dir,
+        build_id,
+        clock,
+        history_spec,
+        &tables,
+        &vocab,
+        |staging_dir| {
+            if let (Some(temp), Some(manifest)) = (edge_staging, edge_manifest) {
+                let dst = staging_dir.join(EDGE_VERSIONS_DIR);
+                fs::rename(temp.path(), &dst)?;
+                let _ = temp.keep();
+                write_edge_manifest(&dst, &manifest)?;
+            }
+            Ok(())
+        },
+    )?;
     relist_manifest_dir(index_dir, VERSIONS_DIR, &[])?;
     Ok(report)
+}
+
+enum ColumnFreq {
+    None,
+    Dense(Vec<u64>),
+    Sparse(gxhash::HashMap<u32, u64>),
+}
+
+impl ColumnFreq {
+    fn for_column(tracked: bool, distinct: usize) -> Self {
+        if !tracked {
+            Self::None
+        } else if distinct <= DENSE_FREQ_LIMIT {
+            Self::Dense(vec![0; distinct])
+        } else {
+            Self::Sparse(gxhash::HashMap::default())
+        }
+    }
+
+    #[inline]
+    fn inc(&mut self, id: u32) {
+        match self {
+            Self::None => {}
+            Self::Dense(counts) => counts[id as usize] += 1,
+            Self::Sparse(counts) => *counts.entry(id).or_insert(0) += 1,
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        match (self, other) {
+            (Self::Dense(a), Self::Dense(b)) => {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x += y;
+                }
+            }
+            (Self::Sparse(a), Self::Sparse(b)) => {
+                for (id, count) in b {
+                    *a.entry(id).or_insert(0) += count;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_non_zero(&self, column: usize, out: &mut Vec<(usize, u32, u64)>) {
+        match self {
+            Self::None => {}
+            Self::Dense(counts) => {
+                for (id, &freq) in counts.iter().enumerate() {
+                    if freq > 0 {
+                        out.push((column, id as u32, freq));
+                    }
+                }
+            }
+            Self::Sparse(counts) => {
+                for (&id, &freq) in counts {
+                    if freq > 0 {
+                        out.push((column, id, freq));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn fold_table(
     index: &GraphIndexReader,
     config: &GraphConfig,
     name: &str,
-    gated: GatedTable,
+    gated: &GatedTable,
     clock: TimeUnit,
     report: &mut VersionsReport,
-) -> Result<(TableVersionsInput, BTreeMap<String, ColumnVocab>)> {
+) -> Result<(TableVersionsInput, BTreeMap<String, ColumnVocab>, Vec<bool>)> {
     let reader = index
         .table(name)
         .ok_or_else(|| anyhow!("the index has no node table {name}"))?;
@@ -130,6 +252,9 @@ fn fold_table(
         let (min_id, max_id) = reader
             .shard_id_range(shard)
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
+        if max_id < min_id {
+            continue;
+        }
         let start = changes.partition_point(|c| c.node_id < min_id);
         let end = changes.partition_point(|c| c.node_id <= max_id);
         if start >= end {
@@ -158,11 +283,8 @@ fn fold_table(
         _ => StatSet::default(),
     };
     let stat_sets: Vec<StatSet> = table.columns.iter().enumerate().map(stat_set).collect();
-    let counted = stat_sets.iter().any(|set| *set != StatSet::default());
-    let strategy = CategoryCountStrategy::Hybrid;
-    let new_counts = || Arc::new(TableCategoryCounts::new(strategy, &stat_sets, false));
-    let counts = counted.then(new_counts);
-    let history = counts.as_ref().map(|counts| (&stat_sets[..], counts));
+    let collects: Vec<bool> = stat_sets.iter().map(|&set| set != StatSet::default()).collect();
+    let counted = collects.iter().any(|&c| c);
     let values: Vec<(usize, u32)> = (0..width)
         .filter(|&column| changed[column])
         .flat_map(|column| {
@@ -184,30 +306,141 @@ fn fold_table(
     for (&(column, _), (canonical, text)) in values.iter().zip(encoded) {
         cells[column].push(canonical, text);
     }
-    let folded = chunks
+
+    struct FoldAcc<'a> {
+        fold: Option<TableFold<'a>>,
+        batches: Vec<(usize, EntryBatch)>,
+        report: VersionsReport,
+    }
+
+    let (batches, table_report, freqs) = chunks
         .par_iter()
-        .map_init(
-            || TableFold::new(&reader, table, decoder, &gated, &cells, clock, history),
-            |fold, &(input, nodes)| {
-                let fold = fold.as_mut().map_err(|error| anyhow!("{error:#}"))?;
-                let mut chunk_report = VersionsReport::new(String::new());
+        .fold(
+            || {
+                Ok(FoldAcc {
+                    fold: None,
+                    batches: Vec::new(),
+                    report: VersionsReport::new(String::new()),
+                })
+            },
+            |acc: Result<FoldAcc<'_>>, &(input, nodes)| {
+                let mut acc = acc?;
+                let fold = match acc.fold.as_mut() {
+                    Some(fold) => fold,
+                    None => acc.fold.insert(TableFold::new(
+                        &reader, table, decoder, gated, &cells, clock, &collects,
+                    )),
+                };
                 let mut batch = EntryBatch::default();
                 for &(local, changes) in nodes {
-                    fold.node(local, changes, &mut chunk_report, &mut batch)?;
+                    fold.node(local, changes, &mut acc.report, &mut batch)?;
                 }
-                if let Some((stats, _)) = &mut fold.history {
-                    stats.flush_categories();
-                }
-                Ok((input, batch, chunk_report))
+                acc.batches.push((input, batch));
+                Ok(acc)
             },
         )
-        .collect::<Result<Vec<_>>>()?;
-    for (input, batch, chunk_report) in folded {
+        .map(|acc| {
+            acc.map(|acc| {
+                let freqs = acc.fold.map(|fold| fold.freqs).unwrap_or_default();
+                (acc.batches, acc.report, freqs)
+            })
+        })
+        .try_reduce(
+            || (Vec::new(), VersionsReport::new(String::new()), Vec::new()),
+            |(mut left_batches, mut left_report, mut left_freqs),
+             (right_batches, right_report, right_freqs)| {
+                left_batches.extend(right_batches);
+                left_report.merge(right_report);
+                if left_freqs.is_empty() {
+                    left_freqs = right_freqs;
+                } else {
+                    for (a, b) in left_freqs.iter_mut().zip(right_freqs) {
+                        a.merge_from(b);
+                    }
+                }
+                Ok((left_batches, left_report, left_freqs))
+            },
+        )?;
+
+    for (input, batch) in batches {
         inputs[input].batches.push(batch);
-        report.merge(chunk_report);
     }
+    report.merge(table_report);
+
     let mut vocab = BTreeMap::new();
-    if let Some(counts) = counts {
+    if counted && report.refusals.is_empty() {
+        let mut observed_items = Vec::new();
+        for (col, col_freq) in freqs.iter().enumerate() {
+            col_freq.push_non_zero(col, &mut observed_items);
+        }
+        let counts = Arc::new(TableCategoryCounts::new(
+            CategoryCountStrategy::Hybrid,
+            &stat_sets,
+            false,
+        ));
+        if !observed_items.is_empty() {
+            struct WorkerVocabState {
+                encoder: RowEncoder,
+                nulls: Vec<bool>,
+                per_col: Vec<WorkerColumnVocab>,
+                scratch: LocalColumnCounts,
+            }
+
+            observed_items
+                .par_iter()
+                .fold(
+                    || -> Result<WorkerVocabState> {
+                        Ok(WorkerVocabState {
+                            encoder: RowEncoder::new(table, decoder)?,
+                            nulls: vec![true; width],
+                            per_col: (0..width)
+                                .map(|_| WorkerColumnVocab::default())
+                                .collect(),
+                            scratch: LocalColumnCounts::default(),
+                        })
+                    },
+                    |state, &(column, id, freq)| {
+                        let mut state = state?;
+                        let Some(col_shared) = counts.columns[column].as_deref() else {
+                            return Ok(state);
+                        };
+                        if col_shared.is_aborted() {
+                            return Ok(state);
+                        }
+                        let Some(semantic_type) = table.columns[column].semantic_type else {
+                            return Ok(state);
+                        };
+                        let multicat_kind = multicat_input_kind(&table.columns[column]);
+                        let value = gated.text(column as u32, id);
+                        state.encoder.set(column, value);
+                        state.nulls[column] = false;
+                        let local = &mut state.per_col[column];
+                        let mut observer = WeightedVocabObserver {
+                            target_col: column,
+                            semantic_type,
+                            multicat_kind,
+                            freq,
+                            local,
+                        };
+                        let res = state.encoder.encode(&state.nulls, &mut observer);
+                        state.nulls[column] = true;
+                        res?;
+                        if state.per_col[column].len() >= WORKER_VOCAB_FLUSH_THRESHOLD {
+                            state.per_col[column].flush(col_shared, &mut state.scratch);
+                        }
+                        Ok(state)
+                    },
+                )
+                .try_for_each(|state| -> Result<()> {
+                    let mut state = state?;
+                    for (column, local) in state.per_col.iter_mut().enumerate() {
+                        if let Some(col_shared) = counts.columns[column].as_deref() {
+                            local.flush(col_shared, &mut state.scratch);
+                        }
+                    }
+                    Ok(())
+                })?;
+        }
         let shared = || anyhow!("the history counts of table {name} are still shared");
         let counts = Arc::try_unwrap(counts).map_err(|_| shared())?;
         for (column, counts) in table.columns.iter().zip(counts.columns) {
@@ -233,7 +466,209 @@ fn fold_table(
         changed_columns,
         shards: inputs,
     };
-    Ok((input, vocab))
+    Ok((input, vocab, changed))
+}
+
+fn multicat_input_kind(column: &ColumnSpec) -> Option<MulticatInputKind> {
+    use crate::graph_config::IngestedType as ConfigIngestedType;
+    if column.semantic_type != Some(SemanticType::Multicategorical) {
+        return None;
+    }
+    match column.ingested_dtype {
+        ConfigIngestedType::String => Some(MulticatInputKind::SingleStringToken),
+        ConfigIngestedType::StringArray => Some(MulticatInputKind::StringArray),
+        ConfigIngestedType::Int8Array
+        | ConfigIngestedType::Int16Array
+        | ConfigIngestedType::Int32Array
+        | ConfigIngestedType::Int64Array => Some(MulticatInputKind::Int64Array),
+        ConfigIngestedType::Float16Array
+        | ConfigIngestedType::Float32Array
+        | ConfigIngestedType::Float64Array => Some(MulticatInputKind::FloatArray),
+        _ => None,
+    }
+}
+
+const WORKER_VOCAB_FLUSH_THRESHOLD: usize = 4096;
+
+#[derive(Default)]
+struct WorkerColumnVocab {
+    str_counts: gxhash::HashMap<String, u64>,
+    int_counts: gxhash::HashMap<i64, u64>,
+}
+
+impl WorkerColumnVocab {
+    #[inline]
+    fn len(&self) -> usize {
+        self.str_counts.len() + self.int_counts.len()
+    }
+
+    #[inline]
+    fn add_str(&mut self, value: &str, freq: u64) {
+        if let Some(count) = self.str_counts.get_mut(value) {
+            *count = count
+                .checked_add(freq)
+                .expect("history category occurrence count overflowed u64");
+        } else {
+            self.str_counts.insert(value.to_owned(), freq);
+        }
+    }
+
+    #[inline]
+    fn add_i64(&mut self, value: i64, freq: u64) {
+        let count = self.int_counts.entry(value).or_insert(0);
+        *count = count
+            .checked_add(freq)
+            .expect("history category occurrence count overflowed u64");
+    }
+
+    fn flush(&mut self, col_shared: &SharedColumnCounts, scratch: &mut LocalColumnCounts) {
+        if self.str_counts.is_empty() && self.int_counts.is_empty() {
+            return;
+        }
+        if col_shared.is_aborted() {
+            self.str_counts.clear();
+            self.int_counts.clear();
+            return;
+        }
+        scratch.clear();
+        for (value, freq) in self.str_counts.drain() {
+            let hash = HyperLogLog::hash_str(&value);
+            if scratch.counts.contains_key(&hash) {
+                col_shared.merge_local_batch(scratch);
+                scratch.clear();
+                if col_shared.is_aborted() {
+                    self.int_counts.clear();
+                    return;
+                }
+            }
+            scratch.counts.insert(hash, freq);
+            scratch.strings.insert(hash, value);
+        }
+        for (value, freq) in self.int_counts.drain() {
+            let hash = HyperLogLog::hash_i64(value);
+            if scratch.counts.contains_key(&hash) {
+                col_shared.merge_local_batch(scratch);
+                scratch.clear();
+                if col_shared.is_aborted() {
+                    return;
+                }
+            }
+            scratch.cache_admitted_i64(hash, value);
+            if let Some(count) = scratch.counts.get_mut(&hash) {
+                *count = freq;
+            }
+        }
+        if !scratch.is_empty() {
+            col_shared.merge_local_batch(scratch);
+            scratch.clear();
+        }
+    }
+}
+
+struct WeightedVocabObserver<'a> {
+    target_col: usize,
+    semantic_type: SemanticType,
+    multicat_kind: Option<MulticatInputKind>,
+    freq: u64,
+    local: &'a mut WorkerColumnVocab,
+}
+
+impl WeightedVocabObserver<'_> {
+    #[inline]
+    fn is_cat_or_id(&self) -> bool {
+        matches!(self.semantic_type, SemanticType::Categorical | SemanticType::Id)
+    }
+
+    #[inline]
+    fn add_str(&mut self, value: &str) {
+        self.local.add_str(value, self.freq);
+    }
+
+    #[inline]
+    fn add_i64(&mut self, value: i64) {
+        self.local.add_i64(value, self.freq);
+    }
+}
+
+impl ColumnValueObserver for WeightedVocabObserver<'_> {
+    fn observe_i64(&mut self, col_idx: usize, value: i64) {
+        if col_idx == self.target_col && self.is_cat_or_id() {
+            self.add_i64(value);
+        }
+    }
+
+    fn observe_u64(&mut self, col_idx: usize, value: u64) {
+        if col_idx != self.target_col || !self.is_cat_or_id() {
+            return;
+        }
+        match i64::try_from(value) {
+            Ok(v) => self.add_i64(v),
+            Err(_) => self.add_str(&value.to_string()),
+        }
+    }
+
+    fn observe_f64(&mut self, col_idx: usize, value: f64) {
+        if col_idx == self.target_col && self.is_cat_or_id() {
+            let canonical = if value == 0.0 { 0.0 } else { value };
+            self.add_str(&canonical.to_string());
+        }
+    }
+
+    fn observe_string(&mut self, col_idx: usize, value: &str) {
+        if col_idx != self.target_col {
+            return;
+        }
+        if self.multicat_kind == Some(MulticatInputKind::SingleStringToken) {
+            self.add_str(value.trim());
+        } else if self.is_cat_or_id() {
+            self.add_str(value);
+        }
+    }
+
+    fn observe_bytes(&mut self, col_idx: usize, value: &[u8]) {
+        if col_idx == self.target_col && self.is_cat_or_id() {
+            self.add_str(&bytes_hex(value));
+        }
+    }
+
+    fn observe_decimal(&mut self, col_idx: usize, _value: f64, text: &dyn Fn() -> String) {
+        if col_idx == self.target_col && self.is_cat_or_id() {
+            self.add_str(&text());
+        }
+    }
+
+    fn observe_timestamp(&mut self, col_idx: usize, secs: i64) {
+        if col_idx == self.target_col && self.is_cat_or_id() {
+            self.add_i64(secs);
+        }
+    }
+
+    fn observe_float_list(&mut self, col_idx: usize, view: &FloatListView) {
+        if col_idx == self.target_col && self.multicat_kind == Some(MulticatInputKind::FloatArray) {
+            view.for_each_non_null_f64(|f| {
+                if !f.is_nan() {
+                    self.add_str(&format!("{f}"));
+                }
+            });
+        }
+    }
+
+    fn observe_int64_list(&mut self, col_idx: usize, view: &IntListView) {
+        if col_idx == self.target_col && self.multicat_kind == Some(MulticatInputKind::Int64Array) {
+            view.for_each_i64(|n| self.add_i64(n));
+        }
+    }
+
+    fn observe_string_list(&mut self, col_idx: usize, view: &StringListView) {
+        if col_idx == self.target_col && self.multicat_kind == Some(MulticatInputKind::StringArray)
+        {
+            view.for_each_str(|s| self.add_str(s.trim()));
+        }
+    }
+
+    fn observe_null(&mut self, _: usize) {}
+    fn observe_beyond_clock(&mut self, _: usize) {}
+    fn observe_parse_failure(&mut self, _: usize) {}
 }
 
 #[derive(Default)]
@@ -297,13 +732,14 @@ struct TableFold<'a> {
     spec: &'a TableSpec,
     reader: &'a TableReader,
     decoder: &'a RowPackDecoder,
-    gated: &'a GatedTable,
     cells: &'a [ColumnCells],
     clock: TimeUnit,
-    encoder: RowEncoder,
     pk_idx: Option<usize>,
     scratch: RowPackDecodeScratch,
-    history: Option<(FileColStats, Vec<bool>)>,
+    collects: &'a [bool],
+    seen: Vec<bool>,
+    touched: Vec<usize>,
+    freqs: Vec<ColumnFreq>,
     slots: Vec<Slot<'a>>,
     columns: Vec<usize>,
     order: Vec<usize>,
@@ -311,8 +747,6 @@ struct TableFold<'a> {
     ticks: Vec<i64>,
     versions: Vec<i64>,
 }
-
-type History<'a> = Option<(&'a [StatSet], &'a Arc<TableCategoryCounts>)>;
 
 impl<'a> TableFold<'a> {
     fn new(
@@ -322,16 +756,19 @@ impl<'a> TableFold<'a> {
         gated: &'a GatedTable,
         cells: &'a [ColumnCells],
         clock: TimeUnit,
-        history: History<'_>,
-    ) -> Result<Self> {
+        collects: &'a [bool],
+    ) -> Self {
         let pk_idx = table
             .primary_key
             .as_ref()
             .and_then(|pk| table.columns.iter().position(|c| &c.name == pk));
-        let stats = |(sets, counts): (&[StatSet], &Arc<TableCategoryCounts>)| {
-            FileColStats::new_with_stat_sets(&table.columns, sets, Arc::clone(counts))
-        };
-        let history = history.map(stats).transpose()?;
+        let width = table.columns.len();
+        let freqs = (0..width)
+            .map(|c| {
+                let distinct = gated.values.get(c).map_or(0, Vec::len);
+                ColumnFreq::for_column(collects[c], distinct)
+            })
+            .collect();
         let slot = Slot {
             id: NULL_VALUE,
             last: 0,
@@ -340,24 +777,25 @@ impl<'a> TableFold<'a> {
             stored: NULL_CELL,
             pairs: Vec::new(),
         };
-        Ok(Self {
+        Self {
             spec: table,
             reader,
             decoder,
-            gated,
             cells,
             clock,
-            encoder: RowEncoder::new(table, decoder)?,
             pk_idx,
             scratch: RowPackDecodeScratch::default(),
-            history: history.map(|stats| (stats, vec![true; table.columns.len()])),
-            slots: vec![slot; table.columns.len()],
+            collects,
+            seen: vec![false; width],
+            touched: Vec::new(),
+            freqs,
+            slots: vec![slot; width],
             columns: Vec::new(),
             order: Vec::new(),
             found: Vec::new(),
             ticks: Vec::new(),
             versions: Vec::new(),
-        })
+        }
     }
 
     fn node(
@@ -429,7 +867,7 @@ impl<'a> TableFold<'a> {
             };
             let end = start + self.ticks[start..].partition_point(|&t| t == tick);
             let group = &changes[start..end];
-            self.observe(group)?;
+            self.observe(group);
             for change in group {
                 let slot = &mut self.slots[change.column_index as usize];
                 slot.before = slot.cur;
@@ -519,23 +957,23 @@ impl<'a> TableFold<'a> {
         len + now.div_ceil(8) - bools.div_ceil(8)
     }
 
-    fn observe(&mut self, group: &[CellChange]) -> Result<()> {
-        let Some((stats, skip)) = &mut self.history else {
-            return Ok(());
-        };
-        skip.fill(true);
+    #[inline]
+    fn observe(&mut self, group: &[CellChange]) {
         for change in group {
             let column = change.column_index as usize;
-            skip[column] = !stats.collects(column);
+            if !self.collects[column] || self.seen[column] {
+                continue;
+            }
+            self.seen[column] = true;
+            self.touched.push(column);
+            let id = self.slots[column].id;
+            if id != NULL_VALUE {
+                self.freqs[column].inc(id);
+            }
         }
-        if skip.iter().all(|&skip| skip) {
-            return Ok(());
+        for column in self.touched.drain(..) {
+            self.seen[column] = false;
         }
-        for (column, _) in skip.iter().enumerate().filter(|(_, skip)| !**skip) {
-            let value = self.gated.text(column as u32, self.slots[column].id);
-            self.encoder.set(column, value);
-        }
-        self.encoder.encode(skip, stats)
     }
 
     fn value(&mut self, row: &[u8], column: usize) -> String {
