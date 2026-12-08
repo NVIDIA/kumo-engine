@@ -4,7 +4,7 @@
 
 use std::fs::File;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Date32Type, Date64Type, TimestampMicrosecondType, TimestampMillisecondType,
@@ -25,19 +25,53 @@ use parquet::arrow::ProjectionMask;
 use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 
-use super::gate::Refusal;
+use super::gate::{GatedTable, Refusal, NULL_VALUE};
 use super::roles::{column_roles, ColumnRoles};
 use super::spec::AuditLogSpec;
 use super::{changed_at_text, reasons, CellChange, RefusalSample, VersionsReport};
 use crate::graph_config::{GraphConfig, TableSpec};
 
+type Dictionary = gxhash::HashMap<Box<str>, u32>;
+
 struct Cell {
     node_id: u64,
-    shard: usize,
-    local: u64,
     column_index: usize,
-    tick: i64,
     raw: i128,
+}
+
+#[derive(Default)]
+struct KeyMemo {
+    key: Option<Vec<u8>>,
+    node_id: Option<u64>,
+    base: Option<(bool, Option<i64>)>,
+}
+
+#[derive(Default)]
+struct TablePart {
+    changes: Vec<CellChange>,
+    values: Vec<Dictionary>,
+}
+
+impl TablePart {
+    fn merge(&mut self, part: TablePart) -> Result<()> {
+        let TablePart { changes, values } = part;
+        self.values.resize_with(values.len(), Dictionary::default);
+        let mut ids = Vec::with_capacity(values.len());
+        for (all, part) in self.values.iter_mut().zip(values) {
+            let part_ids = by_id(part).into_iter().map(|text| intern_owned(all, text));
+            ids.push(part_ids.collect::<Result<Vec<_>>>()?);
+        }
+        for mut change in changes {
+            let ids = &ids[change.column_index as usize];
+            for id in [&mut change.old_value, &mut change.new_value] {
+                if *id != NULL_VALUE {
+                    *id = ids[*id as usize];
+                }
+            }
+            self.changes.push(change);
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct AuditTable<'a> {
@@ -50,6 +84,7 @@ pub(super) struct AuditTable<'a> {
     clock: TimeUnit,
     access: RowAccess<'static>,
     buf: Vec<u8>,
+    memo: KeyMemo,
     scratch: RowPackDecodeScratch,
 }
 
@@ -77,44 +112,53 @@ impl<'a> AuditTable<'a> {
             access: RowAccess::new(hints, RowAccessStats::new(None))
                 .with_clock(TimeUnit::Nanoseconds),
             buf: Vec::new(),
+            memo: KeyMemo::default(),
             scratch: RowPackDecodeScratch::default(),
         })
+    }
+
+    fn part(&self) -> TablePart {
+        TablePart {
+            changes: Vec::new(),
+            values: vec![Dictionary::default(); self.table.columns.len()],
+        }
     }
 
     fn row(
         &mut self,
         row: usize,
         row_order: u64,
+        plain: &[ArrayRef],
         roles: &[&String; 5],
         report: &mut VersionsReport,
-        changes: &mut Vec<CellChange>,
+        part: &mut TablePart,
     ) -> Result<()> {
         self.access.set_row(row);
         let text = |role: usize| {
-            text_at(self.access.array(role)?, row)
-                .with_context(|| format!("audit log column {}", roles[role]))
+            text_at(&plain[role], row).with_context(|| format!("audit log column {}", roles[role]))
         };
         let column = text(2)?;
         let old_value = text(3)?;
         let new_value = text(4)?;
-        match self.check(row, column.as_deref())? {
-            Ok(cell) => changes.push(CellChange {
-                node_id: cell.node_id,
-                shard: cell.shard,
-                local: cell.local,
-                column_index: cell.column_index,
-                tick: cell.tick,
-                raw_changed_at: cell.raw,
-                row_order,
-                old_value,
-                new_value,
-            }),
+        match self.check(row, column)? {
+            Ok(cell) => {
+                let values = &mut part.values[cell.column_index];
+                let change = CellChange {
+                    node_id: cell.node_id,
+                    raw_changed_at: cell.raw,
+                    row_order,
+                    old_value: intern(values, old_value)?,
+                    new_value: intern(values, new_value)?,
+                    column_index: cell.column_index as u32,
+                };
+                part.changes.push(change);
+            }
             Err((reason, detail)) => {
                 let times = self.access.array(1)?;
                 let time = changed_at_nanos(&self.access, row).map(changed_at_text);
                 let sample = RefusalSample {
                     table: self.name.to_string(),
-                    column,
+                    column: column.map(str::to_string),
                     key: cell_text(self.access.array(0)?, row),
                     changed_at: time.or_else(|| cell_text(times, row)),
                     detail,
@@ -136,22 +180,27 @@ impl<'a> AuditTable<'a> {
         }
         let (table, reader) = (self.table, self.reader);
         let pk = &table.columns[self.pk_idx];
-        let key = crate::key_from_access_into_buf(
+        let parsed = crate::key_from_access_into_buf(
             &mut self.access,
             0,
             pk,
             &pk.ingested_dtype,
             &mut self.buf,
         )
-        .ok()
-        .and_then(|()| {
-            crate::read_key_from_buf_for_type(&mut self.buf.as_slice(), &pk.ingested_dtype).ok()
-        });
-        let Some(key) = key else {
-            let detail = format!("the key does not parse as {:?}", pk.ingested_dtype);
-            return refuse(reasons::UNPARSABLE, detail);
-        };
-        let Some(node_id) = reader.node_id_from_pk(&crate::mapping::to_index_key(&key))? else {
+        .is_ok();
+        if !parsed || self.memo.key.as_ref() != Some(&self.buf) {
+            let key = parsed.then(|| {
+                crate::read_key_from_buf_for_type(&mut self.buf.as_slice(), &pk.ingested_dtype)
+            });
+            let Some(Ok(key)) = key else {
+                let detail = format!("the key does not parse as {:?}", pk.ingested_dtype);
+                return refuse(reasons::UNPARSABLE, detail);
+            };
+            self.memo.node_id = reader.node_id_from_pk(&crate::mapping::to_index_key(&key))?;
+            self.memo.key.get_or_insert_default().clone_from(&self.buf);
+            self.memo.base = None;
+        }
+        let Some(node_id) = self.memo.node_id else {
             return refuse(reasons::NEW_ROW, "no base row has this key".into());
         };
         let Some(column) = column else {
@@ -172,26 +221,31 @@ impl<'a> AuditTable<'a> {
             let detail = "changed_at is outside the index clock".into();
             return refuse(reasons::UNPARSABLE, detail);
         };
-        let view = reader.edges_for_node(node_id)?;
-        let Some(base) = view.node_data()?.filter(|base| !base.is_empty()) else {
+        let (empty, create) = match self.memo.base {
+            Some(cached) => cached,
+            None => {
+                let view = reader.edges_for_node(node_id)?;
+                let base = view.node_data()?.filter(|base| !base.is_empty());
+                let create = match base {
+                    Some(base) => self.create_tick(base)?,
+                    None => None,
+                };
+                *self.memo.base.insert((base.is_none(), create))
+            }
+        };
+        if empty {
             let detail = format!("node {node_id} stores no row");
             return refuse(reasons::EMPTY_BASE_ROW, detail);
-        };
-        if let Some(create) = self.create_tick(base)? {
+        }
+        if let Some(create) = create {
             if tick <= create {
                 let detail = format!("change tick {tick} is not after create tick {create}");
                 return refuse(reasons::NOT_AFTER_CREATE_TIME, detail);
             }
         }
-        let (shard, local) = reader
-            .shard_for_node(node_id)
-            .ok_or_else(|| anyhow!("node {node_id} is outside the shards of {}", self.name))?;
         Ok(Ok(Cell {
             node_id,
-            shard,
-            local,
             column_index,
-            tick,
             raw,
         }))
     }
@@ -214,7 +268,7 @@ impl<'a> AuditTable<'a> {
 pub(super) fn read_log<'a>(
     audit: &AuditLogSpec,
     tables: impl Fn() -> Result<Vec<AuditTable<'a>>> + Sync + Send,
-    cells: &mut [Vec<CellChange>],
+    gated: &mut [GatedTable],
     report: &mut VersionsReport,
 ) -> Result<()> {
     let mut groups = Vec::new();
@@ -232,21 +286,27 @@ pub(super) fn read_log<'a>(
         .par_iter()
         .map_init(tables, |tables, (path, metadata, group, first_row)| {
             let tables = tables.as_mut().map_err(|error| anyhow!("{error:#}"))?;
-            let cells = vec![Vec::new(); tables.len()];
-            let mut part = (cells, VersionsReport::new(String::new()));
+            let parts = tables.iter().map(AuditTable::part).collect();
+            let mut part = (parts, VersionsReport::new(String::new()));
             let group = (metadata, *group, *first_row);
             read_group(audit, path, group, tables, &mut part)?;
             Ok(part)
         })
         .collect::<Result<Vec<_>>>()?;
-    for (i, all) in cells.iter_mut().enumerate() {
-        all.reserve(parts.iter().map(|(part, _)| part[i].len()).sum());
+    let mut logged: Vec<TablePart> = gated.iter().map(|_| TablePart::default()).collect();
+    for (i, all) in logged.iter_mut().enumerate() {
+        all.changes
+            .reserve(parts.iter().map(|(part, _)| part[i].changes.len()).sum());
     }
     for (part, part_report) in parts {
-        for (all, part) in cells.iter_mut().zip(part) {
-            all.extend(part);
+        for (all, part) in logged.iter_mut().zip(part) {
+            all.merge(part)?;
         }
         report.merge(part_report);
+    }
+    for (table, all) in gated.iter_mut().zip(logged) {
+        table.changes = all.changes;
+        table.values = all.values.into_iter().map(by_id).collect();
     }
     Ok(())
 }
@@ -256,7 +316,7 @@ fn read_group(
     path: &str,
     (metadata, group, mut row_order): (&ArrowReaderMetadata, usize, u64),
     tables: &mut [AuditTable<'_>],
-    (cells, report): &mut (Vec<Vec<CellChange>>, VersionsReport),
+    (parts, report): &mut (Vec<TablePart>, VersionsReport),
 ) -> Result<()> {
     let roles = [
         &audit.key,
@@ -281,18 +341,19 @@ fn read_group(
         for table in tables.iter_mut() {
             table.access.set_cols(&arrays);
         }
+        let plain = (0..arrays.len()).map(|role| tables[0].access.array(role).cloned());
+        let plain = plain.collect::<Result<Vec<_>>>()?;
         for row in 0..batch.num_rows() {
             let target = if audit.table.is_some() {
-                let name = text_at(tables[0].access.array(5)?, row)
+                let name = text_at(&plain[5], row)
                     .with_context(|| format!("audit log {path} table column"))?;
-                let name = name.as_deref();
                 tables.iter().position(|table| Some(table.name) == name)
             } else {
                 Some(0)
             };
             match target {
                 Some(i) => tables[i]
-                    .row(row, row_order, &roles, report, &mut cells[i])
+                    .row(row, row_order, &plain, &roles, report, &mut parts[i])
                     .with_context(|| format!("audit log {path}"))?,
                 None => report.skipped_rows += 1,
             }
@@ -344,7 +405,7 @@ fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
     Some(i128::from(value) * nanos)
 }
 
-fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
+pub(super) fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     let tick = i128::from(clock.tick_nanos());
     let ticks = nanos.div_euclid(tick) + i128::from(nanos.rem_euclid(tick) != 0);
     i64::try_from(ticks).ok().filter(|&ticks| ticks != i64::MIN)
@@ -354,7 +415,7 @@ fn is_null(array: &ArrayRef, row: usize) -> bool {
     array.is_null(row) || array.data_type() == &DataType::Null
 }
 
-fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
+fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     if is_null(array, row) {
         return Ok(None);
     }
@@ -367,12 +428,37 @@ fn text_at(array: &ArrayRef, row: usize) -> Result<Option<String>> {
     } else {
         bail!("expected strings, found {}", array.data_type());
     };
-    Ok(Some(text.to_string()))
+    Ok(Some(text))
+}
+
+fn intern(values: &mut Dictionary, text: Option<&str>) -> Result<u32> {
+    let Some(text) = text else {
+        return Ok(NULL_VALUE);
+    };
+    if let Some(&id) = values.get(text) {
+        return Ok(id);
+    }
+    intern_owned(values, text.into())
+}
+
+fn intern_owned(values: &mut Dictionary, text: Box<str>) -> Result<u32> {
+    let next = u32::try_from(values.len())?;
+    let id = *values.entry(text).or_insert(next);
+    ensure!(id != NULL_VALUE, "over {NULL_VALUE} distinct values");
+    Ok(id)
+}
+
+fn by_id(values: Dictionary) -> Vec<Box<str>> {
+    let mut texts = vec![Box::default(); values.len()];
+    for (text, id) in values {
+        texts[id as usize] = text;
+    }
+    texts
 }
 
 pub(super) fn cell_text(array: &ArrayRef, row: usize) -> Option<String> {
     if let Ok(text) = text_at(array, row) {
-        return text;
+        return text.map(str::to_string);
     }
     match crate::value_from_array(array, row).ok()? {
         JsonValue::Null => None,

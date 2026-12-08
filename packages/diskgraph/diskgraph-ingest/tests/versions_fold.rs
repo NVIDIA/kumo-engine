@@ -9,8 +9,8 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 use arrow_array::types::{Float64Type, Int32Type};
 use arrow_array::{
-    ArrayRef, DictionaryArray, Float64Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
+    ArrayRef, BooleanArray, DictionaryArray, Float64Array, Int64Array, ListArray, RecordBatch,
+    StringArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampSecondArray,
 };
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_ingest::col_stats::CategoryCountStrategy;
@@ -25,7 +25,7 @@ use diskgraph_ingest::versions::{
     build_versions, reasons, HistorySpec, VersionsGateError, VersionsReport, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
-use diskgraph_rowpack::{ColumnEncoding, StringEncoding};
+use diskgraph_rowpack::{ColumnEncoding, RowPackEncoder, RowPackScratch, StringEncoding, ValueRef};
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -189,15 +189,23 @@ fn node(table: &TableReader, key: &str) -> Result<u64> {
 
 fn bytes_at(table: &TableReader, node: u64, tau: i64) -> Result<Vec<u8>> {
     let (shard, local) = table.shard_for_node(node).expect("node in a shard");
-    if let Some(versions) = table.shard_versions(shard) {
-        let version = versions.version_at(local, tau)?;
-        if version > 0 {
-            return Ok(versions.row(local, version)?.to_vec());
-        }
-    }
     let row = table.edges_for_node(node)?.node_data()?;
-    row.map(<[u8]>::to_vec)
-        .ok_or_else(|| anyhow!("node {node} has no row"))
+    let row = row.ok_or_else(|| anyhow!("node {node} has no row"))?;
+    let Some(versions) = table.shard_versions(shard) else {
+        return Ok(row.to_vec());
+    };
+    let version = versions.version_at(local, tau)?;
+    let decoder = table.node_data_decoder().expect("rowpack rows");
+    let mut out = Vec::new();
+    let row = versions.row(decoder, local, version, row, &mut out)?;
+    Ok(row.to_vec())
+}
+
+fn version_at(table: &TableReader, key: &str, tau: i64) -> Result<u32> {
+    let id = node(table, key)?;
+    let (shard, local) = table.shard_for_node(id).expect("node in a shard");
+    let versions = table.shard_versions(shard);
+    versions.map_or(Ok(0), |versions| versions.version_at(local, tau))
 }
 
 fn row_at(table: &TableReader, node: u64, tau: i64) -> Result<Value> {
@@ -292,12 +300,102 @@ fn fold_merges_changes_in_one_tick() -> Result<()> {
     let (shard, local) = users.shard_for_node(three).expect("node in a shard");
     let versions = users.shard_versions(shard).expect("shard versions");
     assert_eq!(versions.version_at(local, 100)?, 1);
-    assert_eq!(versions.version_at(local, 101)?, 2);
-    assert_eq!(versions.version_at(local, i64::MAX)?, 2);
+    assert_eq!(versions.version_at(local, 101)?, 0);
+    assert_eq!(versions.version_at(local, i64::MAX)?, 0);
     let mut want = row_at(&users, three, 101)?;
     want["name"] = json!("cyd");
     want["score"] = json!(3.75);
     assert_eq!(row_at(&users, three, 100)?, want);
+    Ok(())
+}
+
+#[test]
+fn fold_writes_only_previous_values_of_changed_columns() -> Result<()> {
+    let fx = Fixture::users()?;
+    let rescored = [(2, "score", Some("2.5"), Some("1.5"), T1 * 1000)];
+    fx.build("users", &rescored)?;
+    let reader = fx.open()?;
+    let users = reader.table("users").expect("users table");
+    let decoder = users.node_data_decoder().expect("rowpack rows");
+    let two = node(&users, "2")?;
+    let (shard, _) = users.shard_for_node(two).expect("node in a shard");
+    let encoder = RowPackEncoder::new(decoder.context().clone())?;
+    let mut scratch = RowPackScratch::new(decoder.context());
+    let values = [
+        ValueRef::Null,
+        ValueRef::Null,
+        ValueRef::Float64(2.5),
+        ValueRef::Null,
+    ];
+    let mut old = Vec::new();
+    encoder.encode_row_into(&values, &mut old, &mut scratch)?;
+    let mut cells = Vec::new();
+    decoder.row_cells(&old, &[2], &mut cells)?;
+    let mut want = vec![1];
+    want.extend(T1.to_le_bytes());
+    want.extend([1, 2, 1]);
+    decoder.write_cells(2, &cells, &mut want)?;
+    let path = format!("versions/users/shard-{shard:05}/versions.bin");
+    assert_eq!(fs::read(fx.index.join(path))?, want);
+    Ok(())
+}
+
+#[test]
+fn fold_drops_changes_that_keep_the_value() -> Result<()> {
+    let fx = Fixture::with_options(vec![accounts_table("accounts")], stats_options())?;
+    let versioned = |fx: &Fixture| -> Result<(u64, u32, u32)> {
+        let manifest = read_json(&fx.index.join("versions/manifest.json"))?;
+        let shards = manifest["tables"]["accounts"]["shards"].as_array().cloned();
+        let shards = shards.ok_or_else(|| anyhow!("the manifest lists no shards"))?;
+        let nodes = shards.iter().map(|shard| &shard["versioned_nodes"]);
+        let nodes = nodes.filter_map(Value::as_u64);
+        let reader = fx.open()?;
+        let accounts = reader.table("accounts").expect("accounts table");
+        let one = version_at(&accounts, "1", i64::MIN)?;
+        Ok((nodes.sum(), one, version_at(&accounts, "2", i64::MIN)?))
+    };
+    let report = fx.build(
+        "accounts",
+        &[
+            (1, "tier", Some("gold"), Some("gold"), T1 * 1000),
+            (2, "tier", Some("bronze"), Some("gold"), T1 * 1000),
+        ],
+    )?;
+    let tables = serde_json::to_value(&report.tables)?;
+    assert_eq!(tables, json!({"accounts": {"changes": 2, "nodes": 2}}));
+    assert_eq!(versioned(&fx)?, (1, 0, 1));
+    let vocab = read_json(&fx.index.join("versions/vocab.json"))?;
+    let counts = json!([["bronze", 1], ["gold", 1]]);
+    assert_eq!(vocab["accounts"]["tier"]["counts"], counts);
+    fx.build(
+        "accounts",
+        &[
+            (1, "score", Some("1.0"), Some("1.00"), T1 * 1000),
+            (2, "tier", Some("bronze"), Some("gold"), T1 * 1000),
+        ],
+    )?;
+    assert_eq!(versioned(&fx)?, (1, 0, 1));
+    fx.build(
+        "accounts",
+        &[
+            (1, "tier", Some("gold"), Some("gold"), T1 * 1000),
+            (1, "score", Some("9.0"), Some("1.0"), T2 * 1000),
+            (3, "score", Some("9.0"), Some("3.0"), T1 * 1000),
+            (3, "tier", Some("silver"), Some("silver"), T2 * 1000),
+        ],
+    )?;
+    let manifest = read_json(&fx.index.join("versions/manifest.json"))?;
+    let shards = manifest["tables"]["accounts"]["shards"].as_array();
+    let shards = shards.ok_or_else(|| anyhow!("the manifest lists no shards"))?;
+    let versions = shards.iter().map(|shard| &shard["versions"]);
+    assert_eq!(versions.filter_map(Value::as_u64).sum::<u64>(), 2);
+    let reader = fx.open()?;
+    let accounts = reader.table("accounts").expect("accounts table");
+    for (key, wants) in [("1", [1, 1, 0]), ("3", [1, 0, 0])] {
+        for (tau, want) in [T1 - 1, T1, T2].into_iter().zip(wants) {
+            assert_eq!(version_at(&accounts, key, tau)?, want, "{key} at {tau}");
+        }
+    }
     Ok(())
 }
 
@@ -389,6 +487,27 @@ fn fold_refuses_old_values_that_differ_or_do_not_parse() -> Result<()> {
 }
 
 #[test]
+fn fold_names_the_value_before_the_change_in_old_value_refusals() -> Result<()> {
+    let fx = Fixture::users()?;
+    let report = fx.refused(
+        "users",
+        &[
+            (1, "score", Some("2.0"), Some("3.0"), T1 * 1000),
+            (1, "score", Some("4.0"), Some("1.0"), T2 * 1000),
+            (2, "name", Some("bob"), Some("bobby"), T1 * 1000),
+            (2, "name", None, Some("bob"), T2 * 1000),
+        ],
+    )?;
+    let samples = &report.refusals[reasons::OLD_VALUE_MISMATCH].samples;
+    for (key, before) in [("1", "3.0"), ("2", "bobby")] {
+        let sample = samples.iter().find(|s| s.key.as_deref() == Some(key));
+        let detail = &sample.expect("a sample for each node").detail;
+        assert!(detail.contains(before), "{detail}");
+    }
+    Ok(())
+}
+
+#[test]
 fn fold_refuses_values_outside_the_column_type() -> Result<()> {
     let mut config = vec![json!({"name": "id", "dtype": "int64"})];
     let ids = Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7]);
@@ -474,6 +593,46 @@ fn fold_matches_and_encodes_native_values() -> Result<()> {
     assert_eq!(row["vec"], json!([0.2]));
     for (column, native) in [("seen", "seen"), ("day", "day"), ("seen_text", "seen")] {
         assert_eq!(row[column], ingested[native], "{column}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fold_reads_values_that_match_only_through_the_text_cell() -> Result<()> {
+    let table = json!({
+        "name": "items",
+        "primary_key": "id",
+        "columns": [
+            {"name": "id", "dtype": "int64"},
+            {"name": "seen", "dtype": "timestamp"},
+        ],
+    });
+    let stored = ["2023-11-14T22:13:19.5Z", "2023-11-14T22:13:20.5Z"];
+    let columns = vec![
+        ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        ("seen", strings(stored.map(Some).to_vec())),
+    ];
+    let fx = Fixture::new(vec![(table, columns)])?;
+    let (s19, s20) = ("2023-11-14T22:13:19Z", "2023-11-14T22:13:20Z");
+    let (s21, s21_5) = ("2023-11-14T22:13:21Z", "2023-11-14T22:13:21.5Z");
+    fx.build(
+        "items",
+        &[
+            (1, "seen", Some(s20), Some(stored[0]), T1 * 1000),
+            (2, "seen", Some(s19), Some(s21), T1 * 1000),
+            (2, "seen", Some(s21_5), Some(stored[1]), T2 * 1000),
+        ],
+    )?;
+    let reader = fx.open()?;
+    let items = reader.table("items").expect("items table");
+    let reads = [
+        ("1", T1 - 1, "2023-11-14 22:13:20"),
+        ("1", T1, "2023-11-14 22:13:19"),
+        ("2", T1, "2023-11-14 22:13:21"),
+    ];
+    for (key, tau, seen) in reads {
+        let row = row_at(&items, node(&items, key)?, tau)?;
+        assert_eq!(row["seen"], json!(seen), "{key} at {tau}");
     }
     Ok(())
 }
@@ -621,6 +780,58 @@ fn fold_refuses_row_over_max_len() -> Result<()> {
         (Some("1970-01-01T00:01:40Z"), Some("the create-time row")),
     ];
     assert_eq!(rows, expected);
+    Ok(())
+}
+
+#[test]
+fn fold_counts_the_bool_section_in_the_row_length() -> Result<()> {
+    let table = json!({
+        "name": "flags",
+        "primary_key": "id",
+        "columns": [
+            {"name": "id", "dtype": "int64"},
+            {"name": "flag", "dtype": "bool"},
+            {"name": "name", "dtype": "string"},
+        ],
+    });
+    let columns = vec![
+        ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "flag",
+            Arc::new(BooleanArray::from(vec![None, Some(false)])),
+        ),
+        ("name", strings(vec![Some("ann"), Some("bob")])),
+    ];
+    let fx = Fixture::new(vec![(table, columns)])?;
+    let reader = fx.open()?;
+    let flags = reader.table("flags").expect("flags table");
+    let decoder = flags.node_data_decoder().expect("rowpack rows");
+    let encoder = RowPackEncoder::new(decoder.context().clone())?;
+    let mut scratch = RowPackScratch::new(decoder.context());
+    let mut len = |text: &str| -> Result<usize> {
+        let values = [
+            ValueRef::Int64(1),
+            ValueRef::Bool(true),
+            ValueRef::String(text),
+        ];
+        let mut row = Vec::new();
+        encoder.encode_row_into(&values, &mut row, &mut scratch)?;
+        Ok(row.len())
+    };
+    let guess = MAX_NODE_DATA_LEN - 64;
+    let long = "x".repeat(guess + MAX_NODE_DATA_LEN + 1 - len(&"x".repeat(guess))?);
+    assert_eq!(len(&long)?, MAX_NODE_DATA_LEN + 1);
+    let report = fx.refused(
+        "flags",
+        &[
+            (1, "flag", Some("true"), None, T1 * 1000),
+            (1, "name", Some(&long), Some("ann"), T1 * 1000),
+        ],
+    )?;
+    assert_eq!(counts(&report), [(reasons::ROW_TOO_LONG, 1)]);
+    let detail = &report.refusals[reasons::ROW_TOO_LONG].samples[0].detail;
+    let want = format!("the create-time row has {} bytes", MAX_NODE_DATA_LEN + 1);
+    assert_eq!(detail, &want);
     Ok(())
 }
 

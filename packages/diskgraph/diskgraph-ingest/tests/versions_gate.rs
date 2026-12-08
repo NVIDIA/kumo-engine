@@ -13,10 +13,11 @@ use arrow_array::{
     ArrayRef, Date32Array, DictionaryArray, Float64Array, Int64Array, NullArray, RecordBatch,
     StringArray, TimestampMillisecondArray, TimestampSecondArray,
 };
+use diskgraph_core::time::TimeUnit;
 use diskgraph_index::graph::GraphIndexReader;
 use diskgraph_ingest::graph_config::GraphConfig;
 use diskgraph_ingest::versions::{
-    read_and_gate, reasons, CellChange, HistorySpec, VersionsGateError, VersionsReport,
+    read_and_gate, reasons, CellChange, GatedTable, HistorySpec, VersionsGateError, VersionsReport,
     VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
@@ -38,12 +39,17 @@ struct Variant {
 struct Fixture {
     dir: TempDir,
     index: PathBuf,
+    group_rows: Option<usize>,
 }
 
-fn write_parquet(path: &Path, columns: Vec<(&str, ArrayRef)>) -> Result<()> {
+fn write_parquet(
+    path: &Path,
+    columns: Vec<(&str, ArrayRef)>,
+    group_rows: Option<usize>,
+) -> Result<()> {
     let columns = columns.into_iter().map(|(name, array)| (name, array, true));
     let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-    let groups = WriterProperties::builder().set_max_row_group_row_count(Some(1));
+    let groups = WriterProperties::builder().set_max_row_group_row_count(group_rows);
     let file = fs::File::create(path)?;
     let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(groups.build()))?;
     writer.write(&batch)?;
@@ -92,6 +98,7 @@ impl Fixture {
                 ("last_login", seconds(times(20))),
                 ("referrer_id", ints(&[1; 7])),
             ],
+            Some(1),
         )?;
         let orders = dir.path().join("orders.parquet");
         let order_times = vec![Some(3000), Some(3100), Some(3200), Some(3300)];
@@ -102,6 +109,7 @@ impl Fixture {
                 ("user_id", ints(&[1, 1, 2, 3])),
                 ("order_time", seconds(order_times)),
             ],
+            Some(1),
         )?;
         let mut users_columns = vec![
             column("id", "int64"),
@@ -165,7 +173,11 @@ impl Fixture {
         let index_path = index.to_str().expect("utf-8 path");
         let options = IngestOptions::default();
         ingest_with_stats_from_source(config, None, index_path, Dest::Local, options, None, None)?;
-        Ok(Self { dir, index })
+        Ok(Self {
+            dir,
+            index,
+            group_rows: Some(1),
+        })
     }
 
     fn changes(&self, name: &str, rows: &[(i64, &str, &str, &str, i64)]) -> Result<PathBuf> {
@@ -183,6 +195,7 @@ impl Fixture {
                 ("after", Arc::new(after)),
                 ("at", millis(rows.iter().map(|r| r.4).collect())),
             ],
+            self.group_rows,
         )?;
         Ok(path)
     }
@@ -205,6 +218,7 @@ impl Fixture {
                 ("after", Arc::new(StringArray::from(vec!["new"; rows]))),
                 ("at", at),
             ],
+            self.group_rows,
         )?;
         Ok(path)
     }
@@ -239,7 +253,7 @@ fn assert_refused(report: &VersionsReport, reason: &str, count: u64) {
     assert_eq!(counts, vec![(reason, count)], "{:#?}", report.refusals);
 }
 
-fn user_nodes(index: &Path) -> Result<HashMap<i64, (u64, usize, u64)>> {
+fn user_nodes(index: &Path) -> Result<HashMap<i64, u64>> {
     let reader = GraphIndexReader::open(&index.join("index_metadata.json"), index)?;
     let users = reader.table("users").expect("users table");
     let decoder = users.node_data_decoder().expect("users rows");
@@ -251,7 +265,7 @@ fn user_nodes(index: &Path) -> Result<HashMap<i64, (u64, usize, u64)>> {
             let view = users.edges_for_node(node)?;
             let row = view.node_data()?.expect("users store rows");
             match decoder.decode_column_value(row, 0, &mut scratch)? {
-                ValueRef::Int64(id) => nodes.insert(id, (node, shard, node - min)),
+                ValueRef::Int64(id) => nodes.insert(id, node),
                 _ => panic!("the users id column is not Int64"),
             };
         }
@@ -327,30 +341,39 @@ fn gate_accepts_feature_changes() -> Result<()> {
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[first, second])?)?;
 
+    let names = ["ann", "anna", "bob", "bobby"];
+    let scores = ["2.5", "3.0", "1.5", "2.0", "3.5"];
+    let texts = [&[][..], &names, &scores, &[]];
     let nodes = user_nodes(&fx.index)?;
-    let change = |key, column: &str, tick, at_ms: i64, row_order, old: &str, new: &str| {
-        let (node_id, shard, local) = nodes[&key];
+    let change = |key, column: &str, at_ms: i64, row_order, old: &str, new: &str| {
+        let column_index = if column == "name" { 1 } else { 2 };
+        let id = |text| {
+            let id = texts[column_index].iter().position(|&value| value == text);
+            id.expect("a value of this column") as u32
+        };
         CellChange {
-            node_id,
-            shard,
-            local,
-            column_index: if column == "name" { 1 } else { 2 },
-            tick,
+            node_id: nodes[&key],
             raw_changed_at: i128::from(at_ms) * 1_000_000,
             row_order,
-            old_value: Some(old.to_string()),
-            new_value: Some(new.to_string()),
+            old_value: id(old),
+            new_value: id(new),
+            column_index: column_index as u32,
         }
     };
     let mut expected = vec![
-        change(1, "score", 3000, 3_000_000, 3, "1.5", "2.0"),
-        change(1, "name", 4001, 4_000_500, 1, "ann", "anna"),
-        change(2, "score", 4500, 4_500_000, 4, "3.0", "3.5"),
-        change(2, "score", 5000, 5_000_000, 0, "2.5", "3.0"),
-        change(2, "name", 5000, 5_000_000, 2, "bob", "bobby"),
+        change(1, "score", 3_000_000, 3, "1.5", "2.0"),
+        change(1, "name", 4_000_500, 1, "ann", "anna"),
+        change(2, "score", 4_500_000, 4, "3.0", "3.5"),
+        change(2, "score", 5_000_000, 0, "2.5", "3.0"),
+        change(2, "name", 5_000_000, 2, "bob", "bobby"),
     ];
     expected.sort_by_key(|c| c.node_id);
-    assert_eq!(gated.changes, BTreeMap::from([("users".into(), expected)]));
+    let values = texts.map(|texts| texts.iter().map(|&text| text.into()).collect());
+    let users = GatedTable {
+        changes: expected,
+        values: values.to_vec(),
+    };
+    assert_eq!(gated.tables, BTreeMap::from([("users".into(), users)]));
 
     let metadata: Value = serde_json::from_slice(&fs::read(fx.index.join("index_metadata.json"))?)?;
     assert_eq!(
@@ -367,6 +390,34 @@ fn gate_accepts_feature_changes() -> Result<()> {
 }
 
 #[test]
+fn gate_records_and_values_do_not_depend_on_threads() -> Result<()> {
+    let fx = Fixture::new()?;
+    let texts: Vec<String> = (0..32).map(|i| i.to_string()).collect();
+    let mut rows = Vec::new();
+    for step in 0..2 {
+        for key in 1..=7 {
+            for (column, first) in [("name", key), ("score", key + 16)] {
+                let (old, new) = (&texts[first + step], &texts[first + step + 1]);
+                let at = 4_000_000 + 1000 * step as i64;
+                rows.push((key as i64, column, old.as_str(), new.as_str(), at));
+            }
+        }
+    }
+    let spec = audit_spec("users", &[fx.changes("audit.parquet", &rows)?])?;
+    let gate = |threads| -> Result<_> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()?;
+        pool.install(|| read_and_gate(&fx.index, &spec))
+    };
+    let one = gate(1)?;
+    let changes = &one.tables["users"].changes;
+    assert!(changes.is_sorted_by_key(|c| (c.node_id, c.raw_changed_at, c.row_order)));
+    assert_eq!(gate(8)?, one);
+    Ok(())
+}
+
+#[test]
 fn gate_rounds_changed_at_up() -> Result<()> {
     let fx = Fixture::new()?;
     let millis_file = fx.changes(
@@ -379,9 +430,10 @@ fn gate_rounds_changed_at_up() -> Result<()> {
     let date = Arc::new(Date32Array::from(vec![1]));
     let dates_file = fx.audit("dates.parquet", ints(&[3]), vec![Some("name")], date)?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[millis_file, dates_file])?)?;
-    let mut times: Vec<(i64, i128)> = gated.changes["users"]
+    let mut times: Vec<(i64, i128)> = gated.tables["users"]
+        .changes
         .iter()
-        .map(|c| (c.tick, c.raw_changed_at))
+        .map(|c| (c.tick(TimeUnit::Seconds), c.raw_changed_at))
         .collect();
     times.sort();
     assert_eq!(
@@ -414,11 +466,17 @@ fn gate_reads_dictionary_encoded_columns() -> Result<()> {
                 text(vec!["1970-01-01T02:00:00Z", "1970-01-01T03:00:00Z"]),
             ),
         ],
+        fx.group_rows,
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let mut cells: Vec<(usize, i64, Option<&str>)> = gated.changes["users"]
+    let users = &gated.tables["users"];
+    let mut cells: Vec<(u32, i64, Option<&str>)> = users
+        .changes
         .iter()
-        .map(|c| (c.column_index, c.tick, c.new_value.as_deref()))
+        .map(|c| {
+            let new_value = users.text(c.column_index, c.new_value);
+            (c.column_index, c.tick(TimeUnit::Seconds), new_value)
+        })
         .collect();
     cells.sort();
     assert_eq!(
@@ -440,6 +498,16 @@ fn gate_refuses_new_key() -> Result<()> {
     let samples = &report.refusals[reasons::NEW_ROW].samples;
     let keys: Vec<_> = samples.iter().map(|s| s.key.as_deref()).collect();
     assert_eq!(keys, ["94", "93", "92", "91", "90"].map(Some));
+
+    let fx = Fixture {
+        group_rows: None,
+        ..fx
+    };
+    let keys = Arc::new(Int64Array::from(vec![Some(90), Some(90), None]));
+    let at = millis(vec![4_000_000; 3]);
+    let path = fx.audit("repeated.parquet", keys, vec![Some("name"); 3], at)?;
+    let report = refused(&fx.index, &audit_spec("users", &[path])?);
+    assert_refused(&report, reasons::NEW_ROW, 3);
     Ok(())
 }
 
@@ -491,6 +559,22 @@ fn gate_refuses_change_not_after_create_time() -> Result<()> {
     )?;
     let report = refused(&fx.index, &audit_spec("users", &[path])?);
     assert_refused(&report, reasons::NOT_AFTER_CREATE_TIME, 2);
+
+    let fx = Fixture {
+        group_rows: None,
+        ..fx
+    };
+    let path = fx.changes(
+        "adjacent.parquet",
+        &[
+            (2, "name", "bob", "b", 1_100_001),
+            (1, "score", "1.5", "2", 1_000_001),
+            (1, "name", "ann", "a", 1_000_000),
+            (1, "score", "2", "2.5", 1_000_002),
+        ],
+    )?;
+    let report = refused(&fx.index, &audit_spec("users", &[path])?);
+    assert_refused(&report, reasons::NOT_AFTER_CREATE_TIME, 1);
     Ok(())
 }
 
@@ -572,11 +656,15 @@ fn gate_reads_null_typed_columns() -> Result<()> {
             ("after", Arc::new(StringArray::from(vec!["anna"]))),
             ("at", millis(vec![4_000_000])),
         ],
+        fx.group_rows,
     )?;
     let gated = read_and_gate(&fx.index, &audit_spec("users", &[path])?)?;
-    let cells: Vec<_> = gated.changes["users"]
+    let users = &gated.tables["users"];
+    let text = |c: &CellChange, id| users.text(c.column_index, id);
+    let cells: Vec<_> = users
+        .changes
         .iter()
-        .map(|c| (c.old_value.as_deref(), c.new_value.as_deref()))
+        .map(|c| (text(c, c.old_value), text(c, c.new_value)))
         .collect();
     assert_eq!(cells, vec![(None, Some("anna"))]);
 

@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -11,21 +12,22 @@ use anyhow::{anyhow, ensure, Result};
 use arrow_array::types::{Decimal256Type, DecimalType, Float64Type};
 use arrow_array::{ArrayRef, ListArray, StringArray, TimestampNanosecondArray};
 use arrow_buffer::i256;
-use diskgraph_core::time::Nanoseconds;
+use diskgraph_core::time::{Nanoseconds, TimeUnit};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry, VERSIONS_DIR,
+    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput, VERSIONS_DIR,
 };
 use diskgraph_rowpack::{
-    ColumnEncoding, ColumnValueObserver, FloatListView, IngestedType, IntListView, RowAccess,
-    RowAccessStats, RowPackDecodeScratch, RowPackDecoder, RowPackEncoder, StringListView,
+    CellRef, ColumnEncoding, ColumnValueObserver, FloatListView, IngestedType, IntListView,
+    RowAccess, RowAccessStats, RowPackDecodeScratch, RowPackDecoder, RowPackEncoder,
+    StringListView,
 };
 use half::f16;
 use rayon::prelude::*;
 
-use super::audit::cell_text;
+use super::gate::{stored_key, NULL_VALUE};
 use super::spec::HistorySpec;
-use super::{read_and_gate, reasons, sample, CellChange, GatedHistory, VersionsReport};
+use super::{read_and_gate, reasons, sample, CellChange, GatedHistory, GatedTable, VersionsReport};
 use crate::col_stats::{
     add_history_vocab, CategoryCountStrategy, ColumnVocab, FileColStats, HistoryVocab, StatSet,
     TableCategoryCounts,
@@ -39,35 +41,40 @@ use crate::graph_config::{
 use crate::index_metadata::INDEX_METADATA_FILENAME;
 use crate::snapshot_mirror::relist_manifest_dir;
 
-type NodesByShard<'a> = BTreeMap<usize, Vec<&'a [CellChange]>>;
+type Nodes<'a> = Vec<(u64, &'a [CellChange])>;
+type Owned = std::result::Result<(u8, bool, Vec<u8>), String>;
+type Encoded = std::result::Result<(u8, bool, Range<usize>), String>;
+type Found<'a> = std::result::Result<CellRef<'a>, &'a str>;
 
 const FOLD_CHUNK_NODES: usize = 1024;
+const NULL_CELL: CellRef<'static> = CellRef {
+    tag: 0,
+    bit: false,
+    data: &[],
+};
 
 pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
     let GatedHistory {
         mut report,
-        changes,
+        tables: gated,
     } = read_and_gate(index_dir, spec)?;
     let config = read_persisted_config(index_dir)?;
-    let mut nodes: BTreeMap<&str, NodesByShard> = BTreeMap::new();
-    for (table, changes) in &changes {
-        for node in changes.chunk_by(|a, b| a.node_id == b.node_id) {
-            let shards = nodes.entry(table).or_default();
-            shards.entry(node[0].shard).or_default().push(node);
-        }
-    }
-    let names: HashSet<String> = nodes.keys().map(|name| name.to_string()).collect();
+    let changed: Vec<_> = gated
+        .into_iter()
+        .filter(|(_, table)| !table.changes.is_empty())
+        .collect();
+    let names: HashSet<String> = changed.iter().map(|(name, _)| name.clone()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
     let clock = index.metadata().timestamp_unit;
     let mut tables = BTreeMap::new();
     let mut vocab = HistoryVocab::new();
-    for (name, shards) in nodes {
-        let (table, columns) = fold_table(&index, &config, name, shards, &mut report)?;
-        tables.insert(name.to_string(), table);
+    for (name, gated) in changed {
+        let (table, columns) = fold_table(&index, &config, &name, gated, clock, &mut report)?;
         if !columns.is_empty() {
-            vocab.insert(name.to_string(), columns);
+            vocab.insert(name.clone(), columns);
         }
+        tables.insert(name, table);
     }
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     let mut rewritten = add_history_vocab(index_dir, &vocab)?;
@@ -85,7 +92,8 @@ fn fold_table(
     index: &GraphIndexReader,
     config: &GraphConfig,
     name: &str,
-    shards: NodesByShard,
+    gated: GatedTable,
+    clock: TimeUnit,
     report: &mut VersionsReport,
 ) -> Result<(TableVersionsInput, BTreeMap<String, ColumnVocab>)> {
     let reader = index
@@ -96,29 +104,57 @@ fn fold_table(
         .iter()
         .find(|table| table.name == name)
         .ok_or_else(|| anyhow!("the config has no table {name}"))?;
-    let mut changed = BTreeSet::new();
-    let mut inputs = Vec::with_capacity(shards.len());
-    let mut chunks = Vec::new();
-    for (shard, nodes) in &shards {
-        changed.extend(nodes.iter().copied().flatten().map(|c| c.column_index));
+    let decoder = reader
+        .node_data_decoder()
+        .ok_or_else(|| anyhow!("table {name} stores no rows"))?;
+    let (changes, width) = (&gated.changes, table.columns.len());
+    let changed = changes
+        .par_iter()
+        .fold(
+            || vec![false; width],
+            |mut changed, change| {
+                changed[change.column_index as usize] = true;
+                changed
+            },
+        )
+        .reduce(
+            || vec![false; width],
+            |mut changed, other| {
+                changed.iter_mut().zip(other).for_each(|(a, b)| *a |= b);
+                changed
+            },
+        );
+    let mut inputs = Vec::new();
+    let mut shards: Vec<Nodes> = Vec::new();
+    for shard in 0..reader.shard_count() {
         let (min_id, max_id) = reader
-            .shard_id_range(*shard)
+            .shard_id_range(shard)
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
-        let input = inputs.len();
-        chunks.extend(nodes.chunks(FOLD_CHUNK_NODES).map(|c| (input, c)));
+        let start = changes.partition_point(|c| c.node_id < min_id);
+        let end = changes.partition_point(|c| c.node_id <= max_id);
+        if start >= end {
+            continue;
+        }
+        let nodes = changes[start..end].chunk_by(|a, b| a.node_id == b.node_id);
+        shards.push(nodes.map(|node| (node[0].node_id - min_id, node)).collect());
         inputs.push(ShardVersionsInput {
-            shard: *shard,
+            shard,
             nodes: max_id - min_id + 1,
-            entries: Vec::with_capacity(nodes.len()),
+            batches: Vec::new(),
         });
     }
+    let chunks: Vec<_> = shards
+        .iter()
+        .enumerate()
+        .flat_map(|(input, nodes)| nodes.chunks(FOLD_CHUNK_NODES).map(move |c| (input, c)))
+        .collect();
     let vocab_types = [
         SemanticType::Categorical,
         SemanticType::Id,
         SemanticType::Multicategorical,
     ];
     let stat_set = |(c, column): (usize, &ColumnSpec)| match column.semantic_type {
-        Some(stype) if changed.contains(&c) && vocab_types.contains(&stype) => Some(stype).into(),
+        Some(stype) if changed[c] && vocab_types.contains(&stype) => Some(stype).into(),
         _ => StatSet::default(),
     };
     let stat_sets: Vec<StatSet> = table.columns.iter().enumerate().map(stat_set).collect();
@@ -127,24 +163,47 @@ fn fold_table(
     let new_counts = || Arc::new(TableCategoryCounts::new(strategy, &stat_sets, false));
     let counts = counted.then(new_counts);
     let history = counts.as_ref().map(|counts| (&stat_sets[..], counts));
-    let folded = chunks
+    let values: Vec<(usize, u32)> = (0..width)
+        .filter(|&column| changed[column])
+        .flat_map(|column| {
+            let ids = 0..gated.values[column].len() as u32;
+            ids.chain([NULL_VALUE]).map(move |id| (column, id))
+        })
+        .collect();
+    let encoded = values
         .par_iter()
         .map_init(
-            || TableFold::new(&reader, table, history),
-            |fold, &(input, nodes)| {
-                let fold = fold.as_mut().map_err(|error| anyhow!("{error:#}"))?;
-                let mut chunk_report = VersionsReport::new(String::new());
-                let entries = nodes.iter().map(|node| fold.node(node, &mut chunk_report));
-                let entries = entries.collect::<Result<Vec<_>>>()?;
-                if let Some((stats, _)) = &mut fold.history {
-                    stats.flush_categories();
-                }
-                Ok((input, entries, chunk_report))
+            || RowEncoder::new(table, decoder).map(|encoder| (encoder, vec![true; width])),
+            |encoder, &(column, id)| {
+                let (encoder, nulls) = encoder.as_mut().map_err(|error| anyhow!("{error:#}"))?;
+                encoder.cells(decoder, nulls, column, gated.text(column as u32, id))
             },
         )
         .collect::<Result<Vec<_>>>()?;
-    for (input, entries, chunk_report) in folded {
-        inputs[input].entries.extend(entries);
+    let mut cells: Vec<ColumnCells> = (0..width).map(|_| ColumnCells::default()).collect();
+    for (&(column, _), (canonical, text)) in values.iter().zip(encoded) {
+        cells[column].push(canonical, text);
+    }
+    let folded = chunks
+        .par_iter()
+        .map_init(
+            || TableFold::new(&reader, table, decoder, &gated, &cells, clock, history),
+            |fold, &(input, nodes)| {
+                let fold = fold.as_mut().map_err(|error| anyhow!("{error:#}"))?;
+                let mut chunk_report = VersionsReport::new(String::new());
+                let mut batch = EntryBatch::default();
+                for &(local, changes) in nodes {
+                    fold.node(local, changes, &mut chunk_report, &mut batch)?;
+                }
+                if let Some((stats, _)) = &mut fold.history {
+                    stats.flush_categories();
+                }
+                Ok((input, batch, chunk_report))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
+    for (input, batch, chunk_report) in folded {
+        inputs[input].batches.push(batch);
         report.merge(chunk_report);
     }
     let mut vocab = BTreeMap::new();
@@ -167,8 +226,8 @@ fn fold_table(
             vocab.insert(column.name.clone(), entry);
         }
     }
-    let names = changed.iter().map(|&c| table.columns[c].name.clone());
-    let mut changed_columns: Vec<String> = names.collect();
+    let names = (0..width).filter(|&c| changed[c]);
+    let mut changed_columns: Vec<String> = names.map(|c| table.columns[c].name.clone()).collect();
     changed_columns.sort();
     let input = TableVersionsInput {
         changed_columns,
@@ -177,25 +236,94 @@ fn fold_table(
     Ok((input, vocab))
 }
 
+#[derive(Default)]
+struct ColumnCells {
+    bytes: Vec<u8>,
+    cells: Vec<(Encoded, Option<Encoded>)>,
+}
+
+impl ColumnCells {
+    fn push(&mut self, canonical: Owned, text: Option<Owned>) {
+        let canonical = self.keep(canonical);
+        let text = text.map(|text| self.keep(text));
+        self.cells.push((canonical, text));
+    }
+
+    fn keep(&mut self, cell: Owned) -> Encoded {
+        let (tag, bit, data) = cell?;
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&data);
+        Ok((tag, bit, start..self.bytes.len()))
+    }
+
+    fn holds(&self, id: u32, cell: CellRef<'_>) -> bool {
+        let (canonical, text) = self.get(id);
+        canonical == Ok(cell) || text == Some(Ok(cell))
+    }
+
+    fn get(&self, id: u32) -> (Found<'_>, Option<Found<'_>>) {
+        let index = match id {
+            NULL_VALUE => self.cells.len() - 1,
+            id => id as usize,
+        };
+        let (canonical, text) = &self.cells[index];
+        (
+            self.found(canonical),
+            text.as_ref().map(|text| self.found(text)),
+        )
+    }
+
+    fn found<'a>(&'a self, cell: &'a Encoded) -> Found<'a> {
+        let (tag, bit, data) = cell.as_ref().map_err(String::as_str)?;
+        Ok(CellRef {
+            tag: *tag,
+            bit: *bit,
+            data: &self.bytes[data.clone()],
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Slot<'a> {
+    id: u32,
+    last: usize,
+    cur: CellRef<'a>,
+    before: CellRef<'a>,
+    stored: CellRef<'a>,
+    pairs: Vec<(usize, CellRef<'a>)>,
+}
+
 struct TableFold<'a> {
     spec: &'a TableSpec,
     reader: &'a TableReader,
     decoder: &'a RowPackDecoder,
+    gated: &'a GatedTable,
+    cells: &'a [ColumnCells],
+    clock: TimeUnit,
     encoder: RowEncoder,
     pk_idx: Option<usize>,
-    columns: Vec<usize>,
     scratch: RowPackDecodeScratch,
     history: Option<(FileColStats, Vec<bool>)>,
+    slots: Vec<Slot<'a>>,
+    columns: Vec<usize>,
+    order: Vec<usize>,
+    found: Vec<CellRef<'a>>,
+    ticks: Vec<i64>,
+    versions: Vec<i64>,
 }
 
 type History<'a> = Option<(&'a [StatSet], &'a Arc<TableCategoryCounts>)>;
 
 impl<'a> TableFold<'a> {
-    fn new(reader: &'a TableReader, table: &'a TableSpec, history: History<'_>) -> Result<Self> {
-        let decoder = reader
-            .node_data_decoder()
-            .ok_or_else(|| anyhow!("table {} stores no rows", table.name))?;
-        let hints = crate::build_row_access_hints(table);
+    fn new(
+        reader: &'a TableReader,
+        table: &'a TableSpec,
+        decoder: &'a RowPackDecoder,
+        gated: &'a GatedTable,
+        cells: &'a [ColumnCells],
+        clock: TimeUnit,
+        history: History<'_>,
+    ) -> Result<Self> {
         let pk_idx = table
             .primary_key
             .as_ref()
@@ -204,177 +332,288 @@ impl<'a> TableFold<'a> {
             FileColStats::new_with_stat_sets(&table.columns, sets, Arc::clone(counts))
         };
         let history = history.map(stats).transpose()?;
+        let slot = Slot {
+            id: NULL_VALUE,
+            last: 0,
+            cur: NULL_CELL,
+            before: NULL_CELL,
+            stored: NULL_CELL,
+            pairs: Vec::new(),
+        };
         Ok(Self {
             spec: table,
             reader,
             decoder,
-            encoder: RowEncoder {
-                pack: RowPackEncoder::new(decoder.context().clone())?,
-                key_bufs: vec![Vec::new(); hints.len()],
-                access: RowAccess::new(hints, RowAccessStats::new(None))
-                    .with_clock(decoder.clock()),
-                tags: Vec::new(),
-                bools: Vec::new(),
-                data: Vec::new(),
-                halves: Vec::new(),
-            },
+            gated,
+            cells,
+            clock,
+            encoder: RowEncoder::new(table, decoder)?,
             pk_idx,
-            columns: (0..decoder.context().columns.len()).collect(),
             scratch: RowPackDecodeScratch::default(),
             history: history.map(|stats| (stats, vec![true; table.columns.len()])),
+            slots: vec![slot; table.columns.len()],
+            columns: Vec::new(),
+            order: Vec::new(),
+            found: Vec::new(),
+            ticks: Vec::new(),
+            versions: Vec::new(),
         })
     }
 
     fn node(
         &mut self,
+        local: u64,
         changes: &[CellChange],
         report: &mut VersionsReport,
-    ) -> Result<VersionEntry> {
-        let (first, spec) = (&changes[0], self.spec);
-        let (table, node_id) = (&spec.name, first.node_id);
-        let base = self.reader.edges_for_node(node_id)?.node_data()?;
-        let base = base.ok_or_else(|| anyhow!("table {table} node {node_id} stores no row"))?;
-        let batch = self.decoder.decode_batch_to_arrow(&[base], &self.columns)?;
-        let mut state = batch.columns().to_vec();
-        let mut current = self
-            .encode(&state, None)
-            .map_err(|detail| anyhow!("table {table} node {node_id}: base row: {detail}"))?;
-        ensure!(
-            current == base,
-            "table {table} node {node_id}: the base row does not encode back to its stored bytes"
-        );
-        let key = self.pk_idx.and_then(|idx| cell_text(&state[idx], 0));
+        batch: &mut EntryBatch,
+    ) -> Result<()> {
+        let (spec, reader, decoder, cells) = (self.spec, self.reader, self.decoder, self.cells);
+        let (first, pk_idx, clock) = (&changes[0], self.pk_idx, self.clock);
+        let node_id = first.node_id;
+        let base = reader.edges_for_node(node_id)?.node_data()?;
+        let base =
+            base.ok_or_else(|| anyhow!("table {} node {node_id} stores no row", spec.name))?;
         let refused = Cell::new(false);
-        let mut refuse = |reason, change, detail| {
+        let mut key = None;
+        let mut refuse = |reason, change, detail| -> Result<()> {
             refused.set(true);
-            report.refuse(reason, sample(spec, change, key.clone(), detail));
+            if key.is_none() {
+                let text = pk_idx.map(|idx| stored_key(reader, idx, node_id));
+                key = Some(text.transpose()?.flatten());
+            }
+            report.refuse(reason, sample(spec, change, key.clone().flatten(), detail));
+            Ok(())
         };
-        let mut entry = VersionEntry {
-            local: first.local,
-            times: Vec::new(),
-            rows: Vec::new(),
-        };
-        let mut columns = Vec::new();
-        let mut texts = vec![None; state.len()];
-        for change in changes {
-            let column = change.column_index;
-            if columns.contains(&column) {
+        self.columns.clear();
+        for (index, change) in changes.iter().enumerate() {
+            let column = change.column_index as usize;
+            self.slots[column].last = index;
+            if self.columns.contains(&column) {
                 continue;
             }
-            columns.push(column);
-            texts[column] = change.old_value.as_deref();
-            match self.set(&mut state, column, texts[column]) {
-                Ok(row) => current = row,
+            self.columns.push(column);
+            let slot = &mut self.slots[column];
+            slot.id = change.old_value;
+            slot.pairs.clear();
+            match cells[column].get(change.old_value).0 {
+                Ok(cell) => slot.cur = cell,
                 Err(detail) => {
-                    refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}"));
-                    return Ok(entry);
+                    refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}"))?;
+                    return Ok(());
                 }
             }
         }
-        let (mut time, mut at) = (i64::MIN, first);
-        let mut ticks = changes.chunk_by(|a, b| a.tick == b.tick);
+        self.order.clone_from(&self.columns);
+        self.order.sort_unstable();
+        let bools = decoder.row_cells(base, &self.order, &mut self.found)?;
+        for (&column, &cell) in self.order.iter().zip(&self.found) {
+            self.slots[column].stored = cell;
+        }
+        let ticks = changes.iter().map(|change| change.tick(clock));
+        self.ticks.clear();
+        self.ticks.extend(ticks);
+        self.versions.clear();
+        let (mut start, mut at) = (0, first);
         loop {
-            if current.len() > MAX_NODE_DATA_LEN {
-                let row = if entry.times.is_empty() {
+            let len = self.length(base.len(), bools);
+            if len > MAX_NODE_DATA_LEN {
+                let row = if start == 0 {
                     "the create-time row"
                 } else {
                     "the row"
                 };
-                let detail = format!("{row} has {} bytes", current.len());
-                refuse(reasons::ROW_TOO_LONG, at, detail);
+                refuse(reasons::ROW_TOO_LONG, at, format!("{row} has {len} bytes"))?;
             }
-            entry.times.push(time);
-            entry.rows.push(current.clone());
-            let Some(tick) = ticks.next() else {
+            let Some(&tick) = self.ticks.get(start) else {
                 break;
             };
-            self.observe(&state, tick)?;
-            for change in tick {
-                let column = change.column_index;
-                let old = change.old_value.as_deref();
-                if texts[column] != old {
-                    match self.old_row(&mut state, column, old, &current) {
-                        Err(detail) => {
-                            refuse(reasons::UNPARSABLE, change, format!("old_value: {detail}"))
+            let end = start + self.ticks[start..].partition_point(|&t| t == tick);
+            let group = &changes[start..end];
+            self.observe(group)?;
+            for change in group {
+                let slot = &mut self.slots[change.column_index as usize];
+                slot.before = slot.cur;
+            }
+            for change in group {
+                let column = change.column_index as usize;
+                let (id, current) = (self.slots[column].id, self.slots[column].cur);
+                if change.old_value != id && !cells[column].holds(change.old_value, current) {
+                    match cells[column].get(change.old_value) {
+                        (Err(detail), None) | (Err(_), Some(Err(detail))) => {
+                            let detail = format!("old_value: {detail}");
+                            refuse(reasons::UNPARSABLE, change, detail)?;
                         }
-                        Ok(row) if row != current => {
-                            let value = crate::truncate_sample(&self.value(&current, column));
+                        _ => {
+                            let mut row = Vec::new();
+                            decoder.splice_row(base, &[(column, current)], &mut row)?;
+                            let value = crate::truncate_sample(&self.value(&row, column));
                             let detail = format!(
                                 "old_value differs from the value before the change, {value}"
                             );
-                            refuse(reasons::OLD_VALUE_MISMATCH, change, detail);
+                            refuse(reasons::OLD_VALUE_MISMATCH, change, detail)?;
                         }
-                        Ok(_) => {}
                     }
                 }
-                texts[column] = change.new_value.as_deref();
-                match self.set(&mut state, column, texts[column]) {
-                    Ok(row) => current = row,
+                let slot = &mut self.slots[column];
+                slot.id = change.new_value;
+                match cells[column].get(change.new_value).0 {
+                    Ok(cell) => slot.cur = cell,
                     Err(detail) => {
-                        refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"));
-                        return Ok(entry);
+                        refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"))?;
+                        return Ok(());
                     }
                 }
             }
-            at = &tick[tick.len() - 1];
-            time = at.tick;
+            let mut stored = false;
+            for change in group {
+                let slot = &mut self.slots[change.column_index as usize];
+                let last_group = slot.last < end;
+                let after = if last_group { slot.stored } else { slot.cur };
+                if slot.before != after {
+                    slot.pairs.push((self.versions.len(), slot.before));
+                    slot.before = after;
+                    stored = true;
+                }
+            }
+            if stored {
+                self.versions.push(tick);
+            }
+            at = &group[group.len() - 1];
+            start = end;
         }
         if refused.get() {
-            return Ok(entry);
+            return Ok(());
         }
-        let mut stored = batch.columns().to_vec();
-        for &column in &columns {
-            let last = changes.iter().rev().find(|c| c.column_index == column);
-            let last = last.expect("each column comes from a change");
-            let row = self.old_row(&mut stored, column, last.new_value.as_deref(), base);
-            if row.as_deref() != Ok(base) {
-                let value = crate::truncate_sample(&self.value(base, column));
-                let detail = format!("the stored row has {value}");
-                refuse(reasons::LAST_VALUE_MISMATCH, last, detail);
-                break;
+        let slots = &self.slots;
+        let mut columns = self.columns.iter().copied();
+        let mismatch = columns.find(|&c| !cells[c].holds(slots[c].id, slots[c].stored));
+        if let Some(column) = mismatch {
+            let last = &changes[slots[column].last];
+            let value = crate::truncate_sample(&self.value(base, column));
+            let detail = format!("the stored row has {value}");
+            return refuse(reasons::LAST_VALUE_MISMATCH, last, detail);
+        }
+        if self.versions.is_empty() {
+            return Ok(());
+        }
+        let slots = &self.slots;
+        let series: Vec<_> = self
+            .order
+            .iter()
+            .filter(|&&column| !slots[column].pairs.is_empty())
+            .map(|&column| (column, &slots[column].pairs[..]))
+            .collect();
+        batch.push(decoder, local, &self.versions, &series)
+    }
+
+    fn length(&self, stored: usize, bools: usize) -> usize {
+        let columns = &self.decoder.context().columns;
+        let (mut len, mut now) = (stored, bools);
+        for &column in &self.order {
+            let slot = &self.slots[column];
+            len = len + slot.cur.data.len() - slot.stored.data.len();
+            if matches!(columns[column].encoding, ColumnEncoding::Bool) {
+                now = now + usize::from(slot.cur.tag != 0) - usize::from(slot.stored.tag != 0);
             }
         }
-        Ok(entry)
+        len + now.div_ceil(8) - bools.div_ceil(8)
     }
 
-    fn set(
-        &mut self,
-        state: &mut [ArrayRef],
-        column: usize,
-        value: Option<&str>,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let native = value.and_then(|value| self.native(state, column, value));
-        state[column] = native.unwrap_or_else(|| text(value));
-        self.encode(state, Some(column))
-    }
-
-    fn old_row(
-        &mut self,
-        state: &mut [ArrayRef],
-        column: usize,
-        old: Option<&str>,
-        current: &[u8],
-    ) -> std::result::Result<Vec<u8>, String> {
-        state[column] = text(old);
-        let row = self.encode(state, Some(column));
-        if row.as_deref() == Ok(current) {
-            return row;
-        }
-        let Some(native) = old.and_then(|old| self.native(state, column, old)) else {
-            return row;
+    fn observe(&mut self, group: &[CellChange]) -> Result<()> {
+        let Some((stats, skip)) = &mut self.history else {
+            return Ok(());
         };
-        state[column] = native;
-        self.encode(state, Some(column)).or(row)
+        skip.fill(true);
+        for change in group {
+            let column = change.column_index as usize;
+            skip[column] = !stats.collects(column);
+        }
+        if skip.iter().all(|&skip| skip) {
+            return Ok(());
+        }
+        for (column, _) in skip.iter().enumerate().filter(|(_, skip)| !**skip) {
+            let value = self.gated.text(column as u32, self.slots[column].id);
+            self.encoder.set(column, value);
+        }
+        self.encoder.encode(skip, stats)
     }
 
-    fn native(&mut self, state: &mut [ArrayRef], column: usize, value: &str) -> Option<ArrayRef> {
-        match self.decoder.context().columns[column].logical_type {
+    fn value(&mut self, row: &[u8], column: usize) -> String {
+        match self
+            .decoder
+            .decode_column_value(row, column, &mut self.scratch)
+        {
+            Ok(value) => format!("{value:?}"),
+            Err(error) => format!("{error:#}"),
+        }
+    }
+}
+
+struct RowEncoder {
+    pack: RowPackEncoder,
+    access: RowAccess<'static>,
+    key_bufs: Vec<Vec<u8>>,
+    state: Vec<ArrayRef>,
+    tags: Vec<u8>,
+    bools: Vec<u8>,
+    data: Vec<u8>,
+    halves: Vec<f16>,
+}
+
+impl RowEncoder {
+    fn new(table: &TableSpec, decoder: &RowPackDecoder) -> Result<Self> {
+        let hints = crate::build_row_access_hints(table);
+        Ok(Self {
+            pack: RowPackEncoder::new(decoder.context().clone())?,
+            key_bufs: vec![Vec::new(); hints.len()],
+            access: RowAccess::new(hints, RowAccessStats::new(None)).with_clock(decoder.clock()),
+            state: vec![text(None); decoder.context().columns.len()],
+            tags: Vec::new(),
+            bools: Vec::new(),
+            data: Vec::new(),
+            halves: Vec::new(),
+        })
+    }
+
+    fn encode(
+        &mut self,
+        null_columns: &[bool],
+        observer: &mut impl ColumnValueObserver,
+    ) -> Result<()> {
+        self.access.set_cols(&self.state);
+        self.access.set_row(0);
+        self.tags.clear();
+        self.bools.clear();
+        self.data.clear();
+        self.pack.encode_row_observed(
+            &mut self.access,
+            &mut self.tags,
+            &mut self.bools,
+            &mut self.data,
+            &mut self.halves,
+            &self.key_bufs,
+            None,
+            Some(null_columns),
+            observer,
+        )?;
+        Ok(())
+    }
+
+    fn set(&mut self, column: usize, value: Option<&str>) -> bool {
+        let native = value.and_then(|value| self.native(column, value));
+        let found = native.is_some();
+        self.state[column] = native.unwrap_or_else(|| text(value));
+        found
+    }
+
+    fn native(&mut self, column: usize, value: &str) -> Option<ArrayRef> {
+        match self.pack.context().columns[column].logical_type {
             IngestedType::Timestamp | IngestedType::Date => {
-                state[column] = text(Some(value));
-                let access = &mut self.encoder.access;
-                access.set_cols(state);
-                access.set_row(0);
-                let nanos = access.timestamp_in::<Nanoseconds>(column).ok().flatten()?;
+                self.state[column] = text(Some(value));
+                self.access.set_cols(&self.state);
+                self.access.set_row(0);
+                let nanos = self.access.timestamp_in::<Nanoseconds>(column);
+                let nanos = nanos.ok().flatten()?;
                 Some(Arc::new(TimestampNanosecondArray::from(vec![nanos])))
             }
             IngestedType::Float64Array => float64_list(value),
@@ -382,46 +621,51 @@ impl<'a> TableFold<'a> {
         }
     }
 
-    fn encode(
+    fn cells(
         &mut self,
-        state: &[ArrayRef],
-        changed: Option<usize>,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let mut failures = ParseFailures::default();
-        self.encoder
-            .encode(state, None, &mut failures)
-            .map_err(|error| format!("{error:#}"))?;
-        let columns = &self.decoder.context().columns;
-        let failed = failures.0.first().copied();
-        match failed.or_else(|| changed.filter(|&column| !self.fits(column))) {
-            Some(idx) => Err(format!(
-                "{} does not parse as {:?}",
-                columns[idx].name, columns[idx].logical_type
-            )),
-            None => {
-                let encoder = &self.encoder;
-                Ok([&encoder.tags[..], &encoder.bools, &encoder.data].concat())
-            }
+        decoder: &RowPackDecoder,
+        nulls: &mut [bool],
+        column: usize,
+        value: Option<&str>,
+    ) -> Result<(Owned, Option<Owned>)> {
+        let native = self.set(column, value);
+        let canonical = self.cell(decoder, nulls, column)?;
+        if !native {
+            return Ok((canonical, None));
         }
+        self.state[column] = text(value);
+        Ok((canonical, Some(self.cell(decoder, nulls, column)?)))
     }
 
-    fn observe(&mut self, state: &[ArrayRef], tick: &[CellChange]) -> Result<()> {
-        let Some((stats, skip)) = &mut self.history else {
-            return Ok(());
-        };
-        skip.fill(true);
-        for change in tick {
-            skip[change.column_index] = !stats.collects(change.column_index);
+    fn cell(
+        &mut self,
+        decoder: &RowPackDecoder,
+        nulls: &mut [bool],
+        column: usize,
+    ) -> Result<Owned> {
+        let mut failures = ParseFailures::default();
+        nulls[column] = false;
+        let encoded = self.encode(nulls, &mut failures);
+        nulls[column] = true;
+        if let Err(error) = encoded {
+            return Ok(Err(format!("{error:#}")));
         }
-        if skip.iter().all(|&skip| skip) {
-            return Ok(());
+        let columns = &self.pack.context().columns;
+        let failed = failures.0.first().copied();
+        if let Some(idx) = failed.or_else(|| Some(column).filter(|&column| !self.fits(column))) {
+            let (name, logical_type) = (&columns[idx].name, columns[idx].logical_type);
+            return Ok(Err(format!("{name} does not parse as {logical_type:?}")));
         }
-        self.encoder.encode(state, Some(skip), stats)
+        let row = [&self.tags[..], &self.bools, &self.data].concat();
+        let mut cells = Vec::with_capacity(1);
+        decoder.row_cells(&row, &[column], &mut cells)?;
+        let cell = cells[0];
+        Ok(Ok((cell.tag, cell.bit, cell.data.to_vec())))
     }
 
     fn fits(&self, column: usize) -> bool {
-        let access = &self.encoder.access;
-        let context = &self.decoder.context().columns[column];
+        let access = &self.access;
+        let context = &self.pack.context().columns[column];
         let precision = match context.encoding {
             ColumnEncoding::Decimal { precision, .. } => precision as u8,
             _ => 0,
@@ -449,53 +693,6 @@ impl<'a> TableFold<'a> {
             _ => Ok(None),
         };
         !matches!(fits, Ok(Some(false)))
-    }
-
-    fn value(&mut self, row: &[u8], column: usize) -> String {
-        match self
-            .decoder
-            .decode_column_value(row, column, &mut self.scratch)
-        {
-            Ok(value) => format!("{value:?}"),
-            Err(error) => format!("{error:#}"),
-        }
-    }
-}
-
-struct RowEncoder {
-    pack: RowPackEncoder,
-    access: RowAccess<'static>,
-    key_bufs: Vec<Vec<u8>>,
-    tags: Vec<u8>,
-    bools: Vec<u8>,
-    data: Vec<u8>,
-    halves: Vec<f16>,
-}
-
-impl RowEncoder {
-    fn encode(
-        &mut self,
-        state: &[ArrayRef],
-        null_columns: Option<&[bool]>,
-        observer: &mut impl ColumnValueObserver,
-    ) -> Result<()> {
-        self.access.set_cols(state);
-        self.access.set_row(0);
-        self.tags.clear();
-        self.bools.clear();
-        self.data.clear();
-        self.pack.encode_row_observed(
-            &mut self.access,
-            &mut self.tags,
-            &mut self.bools,
-            &mut self.data,
-            &mut self.halves,
-            &self.key_bufs,
-            None,
-            null_columns,
-            observer,
-        )?;
-        Ok(())
     }
 }
 

@@ -16,10 +16,10 @@ use diskgraph_core::time::Seconds;
 use diskgraph_core::tt_builder::{DiskGraphTTPlan, FactPseudoTimeSpec, RowFilter};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, ShardVersionsInput, TableVersionsInput, VersionEntry,
+    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
 };
 use diskgraph_ingest::{ingest, Dest, IngestOptions};
-use diskgraph_rowpack::{IngestedType, RowPackEncoder, RowPackScratch, ValueRef};
+use diskgraph_rowpack::{IngestedType, RowPackDecoder, RowPackEncoder, RowPackScratch, ValueRef};
 use diskgraph_train_table::batch_aggregate::{self, PreparedAggregatePlan};
 use diskgraph_train_table::errors::TTGenResult;
 use diskgraph_train_table::parquet_dataset::ordered_tt_dataset_parts;
@@ -30,7 +30,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value as Json};
 
-type Change<'a> = (u64, i64, &'a str, ValueRef<'a>);
+type Change<'a> = (u64, i64, &'a str, Json);
 
 const USER_COLUMNS: &[&str] = &["active", "tier", "cap", "seen"];
 
@@ -150,11 +150,16 @@ fn build_index(root: &Path, num_shards: usize) -> PathBuf {
     });
     let config_path = root.join("config.json");
     fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    ingest_index(root)
+}
+
+fn ingest_index(root: &Path) -> PathBuf {
     let index = root.join("index");
     let options = IngestOptions {
         parallel: false,
         ..Default::default()
     };
+    let config_path = root.join("config.json");
     ingest(&config_path, index.to_str().unwrap(), Dest::Local, options).unwrap();
     index
 }
@@ -174,15 +179,12 @@ fn base_values(table: &TableReader, node: u64) -> Json {
     decoder.decode_json(decoder.row_or_null(base)).unwrap()
 }
 
-fn edited_row(table: &TableReader, node: u64, column: &str, value: &ValueRef) -> Vec<u8> {
-    let decoder = table.node_data_decoder().unwrap();
-    let base = base_values(table, node);
+fn encode_row(decoder: &RowPackDecoder, json: &Json) -> Vec<u8> {
     let values: Vec<ValueRef> = decoder
         .context()
         .columns
         .iter()
-        .map(|spec| match (&base[&spec.name], spec.logical_type) {
-            _ if spec.name == column => value.clone(),
+        .map(|spec| match (&json[&spec.name], spec.logical_type) {
             (Json::Bool(flag), _) => ValueRef::Bool(*flag),
             (Json::String(text), _) => ValueRef::String(text),
             (Json::Number(number), IngestedType::Int64) => {
@@ -201,36 +203,96 @@ fn edited_row(table: &TableReader, node: u64, column: &str, value: &ValueRef) ->
     row
 }
 
+fn stored_rows(table: &TableReader) -> BTreeMap<u64, Json> {
+    (0..table.node_count())
+        .map(|offset| table.node_id_from_offset(offset).unwrap())
+        .map(|node| (node, base_values(table, node)))
+        .collect()
+}
+
+fn write_rows(path: &Path, decoder: &RowPackDecoder, rows: &[&Json]) {
+    let columns = decoder.context().columns.iter().map(|spec| {
+        let values = rows.iter().map(|row| &row[&spec.name]);
+        let array: ArrayRef = match spec.logical_type {
+            IngestedType::Bool => Arc::new(BooleanArray::from_iter(values.map(Json::as_bool))),
+            IngestedType::String => Arc::new(StringArray::from_iter(values.map(Json::as_str))),
+            IngestedType::Int64 => Arc::new(Int64Array::from_iter(values.map(Json::as_i64))),
+            _ => Arc::new(Float64Array::from_iter(values.map(Json::as_f64))),
+        };
+        (spec.name.as_str(), array)
+    });
+    write_parquet(path, columns.collect());
+}
+
 fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
     let reader = open_index(index);
-    let mut inputs = BTreeMap::new();
-    for (name, changed, changes) in tables {
+    let mut histories = Vec::new();
+    for (name, _, changes) in tables {
         let table = reader.table(name).unwrap();
-        let mut shards: Vec<ShardVersionsInput> = (0..table.shard_count())
-            .map(|shard| ShardVersionsInput {
+        let mut latest = stored_rows(&table);
+        let mut history: BTreeMap<u64, Vec<(i64, &str, Json)>> = BTreeMap::new();
+        for (node, time, column, value) in changes.iter() {
+            let cell = &mut latest.get_mut(node).unwrap()[*column];
+            let old = std::mem::replace(cell, value.clone());
+            let steps = history.entry(*node).or_default();
+            steps.push((*time, *column, old));
+        }
+        if !changes.is_empty() {
+            let rows: Vec<&Json> = latest.values().collect();
+            let path = index.with_file_name(format!("{name}.parquet"));
+            write_rows(&path, table.node_data_decoder().unwrap(), &rows);
+        }
+        histories.push((latest, history));
+    }
+    drop(reader);
+    ingest_index(index.parent().unwrap());
+    let reader = open_index(index);
+    let mut inputs = BTreeMap::new();
+    for ((name, changed, _), (latest, history)) in tables.iter().zip(&histories) {
+        let table = reader.table(name).unwrap();
+        assert_eq!(&stored_rows(&table), latest);
+        let decoder = table.node_data_decoder().unwrap();
+        let column_index = |column: &str| {
+            let columns = &decoder.context().columns;
+            columns.iter().position(|spec| spec.name == column).unwrap()
+        };
+        let mut batches = vec![EntryBatch::default(); table.shard_count()];
+        for (node, steps) in history {
+            let rows: Vec<(usize, Vec<u8>)> = steps
+                .iter()
+                .map(|(_, column, old)| {
+                    let mut values = latest[node].clone();
+                    values[*column] = old.clone();
+                    (column_index(column), encode_row(decoder, &values))
+                })
+                .collect();
+            let mut series: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+            for (tick, (column, row)) in rows.iter().enumerate() {
+                let mut cells = Vec::new();
+                decoder.row_cells(row, &[*column], &mut cells).unwrap();
+                series.entry(*column).or_default().push((tick, cells[0]));
+            }
+            let series: Vec<_> = series
+                .iter()
+                .map(|(column, pairs)| (*column, &pairs[..]))
+                .collect();
+            let ticks: Vec<i64> = steps.iter().map(|step| step.0).collect();
+            let (shard, local) = table.shard_for_node(*node).unwrap();
+            batches[shard]
+                .push(decoder, local, &ticks, &series)
+                .unwrap();
+        }
+        let shards = batches
+            .into_iter()
+            .enumerate()
+            .map(|(shard, batch)| ShardVersionsInput {
                 shard,
                 nodes: table
                     .shard_id_range(shard)
                     .map_or(0, |(first, last)| last + 1 - first),
-                entries: Vec::new(),
+                batches: vec![batch],
             })
             .collect();
-        for (node, time, column, value) in changes.iter() {
-            let (shard, local) = table.shard_for_node(*node).unwrap();
-            let row = edited_row(&table, *node, column, value);
-            let entries = &mut shards[shard].entries;
-            match entries.last_mut() {
-                Some(entry) if entry.local == local => {
-                    entry.times.push(*time);
-                    entry.rows.push(row);
-                }
-                _ => entries.push(VersionEntry {
-                    local,
-                    times: vec![*time],
-                    rows: vec![row],
-                }),
-            }
-        }
         let input = TableVersionsInput {
             changed_columns: changed.iter().map(|column| column.to_string()).collect(),
             shards,
@@ -245,10 +307,10 @@ fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
 
 fn user_changes() -> Vec<Change<'static>> {
     vec![
-        (0, 1500, "active", ValueRef::Bool(true)),
-        (1, 1500, "tier", ValueRef::String("gold")),
-        (1, 1800, "tier", ValueRef::String("platinum")),
-        (2, 1500, "cap", ValueRef::Float64(1.0)),
+        (0, 1500, "active", json!(true)),
+        (1, 1500, "tier", json!("gold")),
+        (1, 1800, "tier", json!("platinum")),
+        (2, 1500, "cap", json!(1.0)),
     ]
 }
 
@@ -514,6 +576,26 @@ fn entity_column_label_reads_latest_label_window_end() {
 }
 
 #[test]
+fn entity_after_last_change_reads_the_stored_row() {
+    let (_dir, index) = history_index();
+    let mut plan = plan_with(json!([column("tier", "users", "tier")]));
+    plan["temporal"]["timestamps"] = json!([1000, 1800, 2000]);
+    plan["entity"]["filter"] = active_filter();
+    plan["target_stype"] = json!("categorical");
+    let rows = [
+        "0@1800=bronze",
+        "0@2000=bronze",
+        "1@1000=bronze",
+        "1@1800=platinum",
+        "1@2000=platinum",
+        "2@1000=silver",
+        "2@1800=silver",
+        "2@2000=silver",
+    ];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), rows);
+}
+
+#[test]
 fn versioned_rows_on_a_later_shard() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_index(dir.path(), 2);
@@ -540,7 +622,7 @@ fn versioned_rows_on_a_later_shard() {
         .iter()
         .map(|(plan, column, _)| execute(plan, &index, column).unwrap())
         .collect();
-    let change = (node, 1500, "tier", ValueRef::String("gold"));
+    let change = (node, 1500, "tier", json!("gold"));
     write_sidecar(&index, &[("users", &["tier"], &[change])]);
     for ((plan, column, changed), before) in plans.iter().zip(before) {
         let after = execute(plan, &index, column).unwrap();

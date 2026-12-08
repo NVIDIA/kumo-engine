@@ -12,7 +12,7 @@ use diskgraph_core::tt_builder::Value;
 use diskgraph_index::graph::TableReader;
 use diskgraph_index::layout::RelationLayout;
 use diskgraph_index::versions::ShardVersions;
-use diskgraph_rowpack::{IngestedType, RowPackDecodeScratch, ValueRef};
+use diskgraph_rowpack::{IngestedType, RowPackDecodeScratch, RowPackDecoder, ValueRef};
 use std::sync::Arc;
 
 use crate::errors::{TTGenError, TTGenResult};
@@ -204,26 +204,41 @@ pub fn node_row(table: &TableReader, node_id: u64) -> Option<&[u8]> {
 }
 
 pub(crate) struct VersionedRow<'a> {
-    base: Option<&'a [u8]>,
+    base: &'a [u8],
+    decoder: &'a RowPackDecoder,
     shard: Arc<ShardVersions>,
     local: u64,
+    spliced: Vec<u8>,
+    spliced_version: u32,
 }
 
 impl<'a> VersionedRow<'a> {
-    pub fn new(table: &'a TableReader, node_id: u64) -> TTGenResult<Option<Self>> {
+    pub fn new(
+        table: &'a TableReader,
+        node_id: u64,
+        base: Option<&'a [u8]>,
+    ) -> TTGenResult<Option<Self>> {
         let versions = table
             .shard_for_node(node_id)
             .and_then(|(shard, local)| Some((table.shard_versions(shard)?, local)));
         let Some((shard, local)) = versions else {
             return Ok(None);
         };
-        if shard.version_at(local, i64::MAX).map_err(sidecar_error)? == 0 {
+        if shard.version_at(local, i64::MIN).map_err(sidecar_error)? == 0 {
             return Ok(None);
         }
+        let (Some(base), Some(decoder)) = (base, table.node_data_decoder()) else {
+            return Err(sidecar_error(format!(
+                "node {node_id} has versions but no feature data"
+            )));
+        };
         Ok(Some(Self {
-            base: node_row(table, node_id),
+            base,
+            decoder,
             shard,
             local,
+            spliced: Vec::new(),
+            spliced_version: 0,
         }))
     }
 
@@ -233,15 +248,19 @@ impl<'a> VersionedRow<'a> {
             .map_err(sidecar_error)
     }
 
-    pub fn row(&self, version: u32) -> TTGenResult<Option<&[u8]>> {
-        match version {
-            0 => Ok(self.base),
-            version => self
-                .shard
-                .row(self.local, version)
-                .map(Some)
-                .map_err(sidecar_error),
+    pub fn row(&mut self, version: u32) -> TTGenResult<Option<&[u8]>> {
+        if version == 0 {
+            return Ok(Some(self.base));
         }
+        if version != self.spliced_version {
+            let spliced = &mut self.spliced;
+            spliced.clear();
+            self.shard
+                .row(self.decoder, self.local, version, self.base, spliced)
+                .map_err(sidecar_error)?;
+            self.spliced_version = version;
+        }
+        Ok(Some(&self.spliced))
     }
 }
 

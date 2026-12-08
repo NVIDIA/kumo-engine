@@ -6,8 +6,12 @@ use anyhow::Result;
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
 use diskgraph_index::versions::{
-    write_versions, ShardVersions, ShardVersionsInput, TableVersions, TableVersionsInput,
-    VersionEntry, VersionsManifest,
+    write_versions, EntryBatch, ShardVersions, ShardVersionsInput, TableVersions,
+    TableVersionsInput, VersionsManifest,
+};
+use diskgraph_rowpack::{
+    CellRef, ColumnContext, ColumnEncoding, FloatStorage, IngestedType, RowPackContext,
+    RowPackDecoder, RowPackEncoder, RowPackScratch, StringEncoding, ValueRef,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -15,9 +19,99 @@ use std::fs;
 use std::path::Path;
 
 const BUILD: &str = "build-a";
-const A: &[u8] = &[0xA1, 0xA2];
-const B: &[u8] = &[0xB1, 0xB2, 0xB3];
-const C: &[u8] = &[0xC1];
+
+type Changes = Vec<(usize, Vec<u8>)>;
+
+struct Table {
+    encoder: RowPackEncoder,
+    decoder: RowPackDecoder,
+}
+
+impl Table {
+    fn new() -> Self {
+        let column = |name: &str, logical_type, encoding| ColumnContext {
+            name: name.to_string(),
+            logical_type,
+            encoding,
+        };
+        let int = ColumnEncoding::Int {
+            signed: true,
+            varint: true,
+            bits: 64,
+        };
+        let encoding = StringEncoding::Dict {
+            values: vec![b"carol".to_vec()],
+        };
+        let float = ColumnEncoding::Float {
+            storage: FloatStorage::F64,
+        };
+        let context = RowPackContext {
+            version: 3,
+            columns: vec![
+                column("id", IngestedType::Int64, int),
+                column(
+                    "name",
+                    IngestedType::String,
+                    ColumnEncoding::String { encoding },
+                ),
+                column("score", IngestedType::Float64, float),
+            ],
+            estimated_row_bytes: 0,
+        };
+        Self {
+            encoder: RowPackEncoder::new(context.clone()).unwrap(),
+            decoder: RowPackDecoder::new(context).unwrap(),
+        }
+    }
+
+    fn row(&self, name: Option<&str>, score: Option<f64>) -> Vec<u8> {
+        let values = [
+            ValueRef::Int64(7),
+            name.map_or(ValueRef::Null, ValueRef::String),
+            score.map_or(ValueRef::Null, ValueRef::Float64),
+        ];
+        let mut scratch = RowPackScratch::new(self.encoder.context());
+        let mut row = Vec::new();
+        self.encoder
+            .encode_row_into(&values, &mut row, &mut scratch)
+            .unwrap();
+        row
+    }
+
+    fn stored(&self) -> Vec<u8> {
+        self.row(Some("carol"), Some(2.5))
+    }
+
+    fn cell<'a>(&self, row: &'a [u8], column: usize) -> CellRef<'a> {
+        let mut cells = Vec::new();
+        self.decoder.row_cells(row, &[column], &mut cells).unwrap();
+        cells[0]
+    }
+
+    fn push(
+        &self,
+        batch: &mut EntryBatch,
+        local: u64,
+        ticks: &[i64],
+        series: &[(usize, Changes)],
+    ) -> Result<()> {
+        let cells: Vec<Vec<(usize, CellRef)>> = series
+            .iter()
+            .map(|(column, changes)| {
+                changes
+                    .iter()
+                    .map(|(index, row)| (*index, self.cell(row, *column)))
+                    .collect()
+            })
+            .collect();
+        let series: Vec<(usize, &[(usize, CellRef)])> = series
+            .iter()
+            .zip(&cells)
+            .map(|((column, _), cells)| (*column, &cells[..]))
+            .collect();
+        batch.push(&self.decoder, local, ticks, &series)
+    }
+}
 
 fn metadata(build: Option<&str>, clock: &str, shard_nodes: &[u64]) -> DatasetMetadata {
     let mut next = 0;
@@ -38,35 +132,37 @@ fn metadata(build: Option<&str>, clock: &str, shard_nodes: &[u64]) -> DatasetMet
     .unwrap()
 }
 
-fn entry(local: u64, times: &[i64], rows: &[&[u8]]) -> VersionEntry {
-    VersionEntry {
-        local,
-        times: times.to_vec(),
-        rows: rows.iter().map(|row| row.to_vec()).collect(),
-    }
-}
-
-fn shard(shard: usize, nodes: u64, entries: Vec<VersionEntry>) -> ShardVersionsInput {
+fn shard(shard: usize, nodes: u64, batches: Vec<EntryBatch>) -> ShardVersionsInput {
     ShardVersionsInput {
         shard,
         nodes,
-        entries,
+        batches,
     }
 }
 
 fn users(shards: Vec<ShardVersionsInput>) -> BTreeMap<String, TableVersionsInput> {
     let table = TableVersionsInput {
-        changed_columns: vec!["name".to_string()],
+        changed_columns: vec!["name".to_string(), "score".to_string()],
         shards,
     };
     BTreeMap::from([("Users".to_string(), table)])
 }
 
-fn two_shards() -> BTreeMap<String, TableVersionsInput> {
-    users(vec![
-        shard(0, 10, vec![entry(3, &[50], &[C])]),
-        shard(1, 8, vec![entry(3, &[100, 200], &[A, B])]),
-    ])
+fn two_shards(table: &Table) -> BTreeMap<String, TableVersionsInput> {
+    let mut first = EntryBatch::default();
+    let scores = vec![(0, table.row(None, Some(1.5)))];
+    table.push(&mut first, 3, &[50], &[(2, scores)]).unwrap();
+    let mut second = EntryBatch::default();
+    let names = vec![
+        (0, table.row(Some("a"), None)),
+        (2, table.row(Some("b"), None)),
+    ];
+    let scores = vec![(1, table.row(None, None))];
+    let series = [(1, names), (2, scores)];
+    table
+        .push(&mut second, 3, &[100, 150, 200], &series)
+        .unwrap();
+    users(vec![shard(0, 10, vec![first]), shard(1, 8, vec![second])])
 }
 
 fn write(dir: &Path, tables: &BTreeMap<String, TableVersionsInput>) -> Result<VersionsManifest> {
@@ -90,20 +186,21 @@ fn dir_names(dir: &Path) -> Vec<String> {
 #[test]
 fn round_trip_version_lookup() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &two_shards()).unwrap();
+    let table = Table::new();
+    write(dir.path(), &two_shards(&table)).unwrap();
     let versions_dir = dir.path().join("versions");
     let manifest_json: serde_json::Value =
         serde_json::from_slice(&fs::read(versions_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(
         manifest_json,
         json!({
-            "format_version": 1,
+            "format_version": 2,
             "base_index_build_id": BUILD,
             "timestamp_unit": "seconds",
             "history_spec": {"tables": {"Users": {}}},
-            "tables": {"Users": {"changed_columns": ["name"], "shards": [
+            "tables": {"Users": {"changed_columns": ["name", "score"], "shards": [
                 {"shard": 0, "nodes": 10, "versioned_nodes": 1, "versions": 1},
-                {"shard": 1, "nodes": 8, "versioned_nodes": 1, "versions": 2}
+                {"shard": 1, "nodes": 8, "versioned_nodes": 1, "versions": 3}
             ]}}
         })
     );
@@ -112,63 +209,169 @@ fn round_trip_version_lookup() {
         fs::read(shard_dir.join("has_versions.bin")).unwrap(),
         [0b0000_1000]
     );
-    let offsets = [0u64.to_le_bytes(), 33u64.to_le_bytes()].concat();
+    let offsets = [0u64.to_le_bytes(), 22u64.to_le_bytes()].concat();
     assert_eq!(fs::read(shard_dir.join("offsets.bin")).unwrap(), offsets);
-    let times = [100i64.to_le_bytes(), 200i64.to_le_bytes()].concat();
-    let lens = [2u32.to_le_bytes(), 3u32.to_le_bytes()].concat();
-    let entry_bytes = [&2u32.to_le_bytes()[..], &times, &lens, A, B].concat();
+    let entry_bytes = [
+        0x03, 0xC8, 0, 0, 0, 0, 0, 0, 0, 0x32, 0x32, 0x02, 0x01, 0x05, 0x0A, 0x01, 0x62, 0x01,
+        0x61, 0x02, 0x02, 0x00,
+    ];
     assert_eq!(
         fs::read(shard_dir.join("versions.bin")).unwrap(),
         entry_bytes
     );
 
     let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
-    let table = &versions["Users"];
-    assert_eq!(table.changed_columns(), ["name"]);
-    let second = table.shard(1).unwrap();
-    for (tau, want) in [(99, 0), (100, 1), (199, 1), (200, 2), (i64::MAX, 2)] {
+    let users = &versions["Users"];
+    assert_eq!(users.changed_columns(), ["name", "score"]);
+    let second = users.shard(1).unwrap();
+    let taus = [
+        (i64::MIN, 3),
+        (99, 3),
+        (100, 2),
+        (149, 2),
+        (150, 1),
+        (199, 1),
+        (200, 0),
+        (i64::MAX, 0),
+    ];
+    for (tau, want) in taus {
         assert_eq!(second.version_at(3, tau).unwrap(), want, "tau {tau}");
     }
-    assert_eq!(second.row(3, 1).unwrap(), A);
-    assert_eq!(second.row(3, 2).unwrap(), B);
+    let (decoder, stored) = (&table.decoder, table.stored());
+    let mut out = vec![9];
+    let row = second.row(decoder, 3, 0, &stored, &mut out).unwrap();
+    assert!(std::ptr::eq(row, &stored[..]));
+    for (version, name, score) in [(1, "b", Some(2.5)), (2, "b", None), (3, "a", None)] {
+        let fresh = table.row(Some(name), score);
+        let mut out = vec![9];
+        let row = second.row(decoder, 3, version, &stored, &mut out).unwrap();
+        assert_eq!(row, fresh, "version {version}");
+        assert_eq!(out, [&[9][..], &fresh].concat(), "version {version}");
+    }
     for tau in [i64::MIN, 0, 150, i64::MAX] {
         assert_eq!(second.version_at(7, tau).unwrap(), 0, "tau {tau}");
     }
-    assert!(second.row(7, 1).is_err());
-    assert!(second.row(3, 0).is_err());
-    assert!(second.row(3, 3).is_err());
-    let first = table.shard(0).unwrap();
-    assert_eq!(first.version_at(3, 49).unwrap(), 0);
-    assert_eq!(first.version_at(3, 50).unwrap(), 1);
-    assert_eq!(first.row(3, 1).unwrap(), C);
+    assert!(second.row(decoder, 7, 1, &stored, &mut out).is_err());
+    assert!(second.row(decoder, 3, 4, &stored, &mut out).is_err());
+    let first = users.shard(0).unwrap();
+    assert_eq!(first.version_at(3, 49).unwrap(), 1);
+    assert_eq!(first.version_at(3, 50).unwrap(), 0);
+    let old_score = table.row(Some("carol"), Some(1.5));
+    assert_eq!(
+        first.row(decoder, 3, 1, &stored, &mut out).unwrap(),
+        old_score
+    );
+}
+
+fn check_model(ticks: &[i64]) {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let m = ticks.len();
+    let name = |k: usize| match (k % 4, k % 5) {
+        (3, _) => None,
+        (_, 2) => Some("carol".to_string()),
+        _ => Some(format!("n{k}")),
+    };
+    let score = |k: usize| (k % 3 != 2).then_some(k as f64 / 4.0);
+    let mut states = vec![[0usize; 2]];
+    for j in 0..m {
+        let [n, s] = states[j];
+        states.push([
+            n + usize::from(j % 2 == 0),
+            s + usize::from(j % 2 == 1 || j % 3 == 0),
+        ]);
+    }
+    let rows: Vec<Vec<u8>> = states
+        .iter()
+        .map(|&[n, s]| table.row(name(n).as_deref(), score(s)))
+        .collect();
+    let series: Vec<(usize, Changes)> = [1, 2]
+        .into_iter()
+        .map(|column| {
+            let changed = (0..m).filter(|&j| states[j][column - 1] != states[j + 1][column - 1]);
+            (column, changed.map(|j| (j, rows[j].clone())).collect())
+        })
+        .collect();
+    let mut batch = EntryBatch::default();
+    table.push(&mut batch, 3, ticks, &series).unwrap();
+    write(dir.path(), &users(vec![shard(1, 8, vec![batch])])).unwrap();
+    let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
+    let shard = versions["Users"].shard(1).unwrap();
+    for tau in ticks.iter().flat_map(|&tick| [tick - 1, tick, tick + 1]) {
+        let want = ticks.iter().filter(|&&tick| tick > tau).count() as u32;
+        assert_eq!(shard.version_at(3, tau).unwrap(), want, "tau {tau}");
+    }
+    let mut out = Vec::new();
+    for version in 0..=m {
+        let row = shard.row(&table.decoder, 3, version as u32, &rows[m], &mut out);
+        assert_eq!(row.unwrap(), rows[m - version], "version {version}");
+    }
+    let past = shard.row(&table.decoder, 3, m as u32 + 1, &rows[m], &mut out);
+    assert!(past.is_err());
+}
+
+#[test]
+fn nine_ticks_across_the_whole_clock_read_like_a_model() {
+    let top = 1 << 40;
+    check_model(&[
+        i64::MIN + 1,
+        5,
+        6,
+        133,
+        261,
+        16_645,
+        top,
+        top + 1,
+        i64::MAX - 1,
+    ]);
+}
+
+#[test]
+fn seventy_ticks_read_like_a_model() {
+    let mut tick: i64 = -1 << 60;
+    let ticks: Vec<i64> = (0..70)
+        .map(|j| {
+            tick += 1 + (1 << (7 * (j % 9)));
+            tick
+        })
+        .collect();
+    check_model(&ticks);
 }
 
 #[test]
 fn rank_crosses_word_boundaries() {
     let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
     let versioned = [0u64, 63, 64, 127, 128];
-    let entries = versioned
-        .iter()
-        .map(|&local| entry(local, &[1000 + local as i64], &[&[local as u8][..]]))
-        .collect();
-    write(dir.path(), &users(vec![shard(0, 131, entries)])).unwrap();
+    let mut batches = vec![EntryBatch::default(), EntryBatch::default()];
+    for local in versioned {
+        let scores = vec![(0, table.row(None, Some(local as f64)))];
+        let batch = &mut batches[usize::from(local > 63)];
+        let tick = 1000 + local as i64;
+        table.push(batch, local, &[tick], &[(2, scores)]).unwrap();
+    }
+    let manifest = write(dir.path(), &users(vec![shard(0, 131, batches)])).unwrap();
+    assert_eq!(manifest.tables["Users"].shards[0].versions, 5);
     let metadata = metadata(Some(BUILD), "seconds", &[131]);
     let versions = TableVersions::load_all(dir.path(), &metadata).unwrap();
-    let table = &versions["Users"];
-    let shard = table.shard(0).unwrap();
+    let shard = versions["Users"].shard(0).unwrap();
+    let stored = table.stored();
+    let mut out = Vec::new();
     for local in versioned {
         let time = 1000 + local as i64;
         assert_eq!(
             shard.version_at(local, time - 1).unwrap(),
-            0,
+            1,
             "local {local}"
         );
-        assert_eq!(shard.version_at(local, time).unwrap(), 1, "local {local}");
-        assert_eq!(shard.row(local, 1).unwrap(), [local as u8], "local {local}");
+        assert_eq!(shard.version_at(local, time).unwrap(), 0, "local {local}");
+        let row = shard.row(&table.decoder, local, 1, &stored, &mut out);
+        let want = table.row(Some("carol"), Some(local as f64));
+        assert_eq!(row.unwrap(), want, "local {local}");
     }
     for local in [1, 62, 65, 126, 129, 130] {
         assert_eq!(
-            shard.version_at(local, i64::MAX).unwrap(),
+            shard.version_at(local, i64::MIN).unwrap(),
             0,
             "local {local}"
         );
@@ -187,22 +390,23 @@ fn load_absent_is_empty() {
 #[test]
 fn load_rejects_other_format_build_id_or_clock() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &two_shards()).unwrap();
+    write(dir.path(), &two_shards(&Table::new())).unwrap();
     let error = load(dir.path(), Some("build-b"), "seconds").err().unwrap();
     assert!(format!("{error:#}").contains("build-b"), "{error:#}");
     assert!(load(dir.path(), None, "seconds").is_err());
     assert!(load(dir.path(), Some(BUILD), "milliseconds").is_err());
     let manifest_path = dir.path().join("versions/manifest.json");
     let text = fs::read_to_string(&manifest_path).unwrap();
-    let newer = text.replace("\"format_version\": 1", "\"format_version\": 2");
-    fs::write(&manifest_path, newer).unwrap();
+    let older = text.replace("\"format_version\": 2", "\"format_version\": 1");
+    fs::write(&manifest_path, older).unwrap();
     assert!(load(dir.path(), Some(BUILD), "seconds").is_err());
 }
 
 #[test]
 fn open_rejects_bad_sizes() {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = write(dir.path(), &two_shards()).unwrap();
+    let table = Table::new();
+    let manifest = write(dir.path(), &two_shards(&table)).unwrap();
     let other_nodes = metadata(Some(BUILD), "seconds", &[10, 9]);
     assert!(TableVersions::load_all(dir.path(), &other_nodes).is_err());
     let meta = manifest.tables["Users"].shards[1];
@@ -222,37 +426,79 @@ fn open_rejects_bad_sizes() {
 
     let offsets_path = shard_dir.join("offsets.bin");
     let offsets = fs::read(&offsets_path).unwrap();
-    let short_end = [0u64.to_le_bytes(), 32u64.to_le_bytes()].concat();
+    let short_end = [0u64.to_le_bytes(), 21u64.to_le_bytes()].concat();
     fs::write(&offsets_path, short_end).unwrap();
     assert!(ShardVersions::open(&shard_dir, &meta).is_err());
     fs::write(&offsets_path, [&offsets[..], &offsets[8..]].concat()).unwrap();
     assert!(ShardVersions::open(&shard_dir, &meta).is_err());
-    fs::write(&offsets_path, &offsets).unwrap();
 
     let entries_path = shard_dir.join("versions.bin");
-    let entries = fs::read(&entries_path).unwrap();
-    let three = 3u32.to_le_bytes();
-    let swapped = [200i64.to_le_bytes(), 100i64.to_le_bytes()].concat();
-    for (at, bytes) in [(0, &three[..]), (20, &three[..]), (4, &swapped[..])] {
-        let mut bad = entries.clone();
-        bad[at..at + bytes.len()].copy_from_slice(bytes);
-        fs::write(&entries_path, bad).unwrap();
+    let entry = fs::read(&entries_path).unwrap();
+    let below_clock = [&entry[..1], &(i64::MIN + 10).to_le_bytes(), &entry[9..]].concat();
+    let header_cases = [
+        ("m = 0", [&[0][..], &entry[1..]].concat()),
+        (
+            "m above u32::MAX",
+            [&[0x83, 0x80, 0x80, 0x80, 0x10][..], &entry[1..]].concat(),
+        ),
+        ("a truncated tick", entry[..4].to_vec()),
+        ("back = 0", [&entry[..9], &[0], &entry[10..]].concat()),
+        ("a tick below i64::MIN", below_clock),
+        ("a truncated varint", [&entry[..9], &[0xB2]].concat()),
+    ];
+    let series_cases = [
+        ("k = 0", [&entry[..11], &[0]].concat()),
+        ("k too small", [&entry[..11], &[1], &entry[12..]].concat()),
+        (
+            "descending columns",
+            [&entry[..12], &entry[19..], &entry[12..19]].concat(),
+        ),
+        (
+            "an empty bitmap",
+            [&entry[..12], &[1, 0], &entry[19..]].concat(),
+        ),
+        (
+            "a bit set past m",
+            [&entry[..13], &[0x0D], &entry[14..]].concat(),
+        ),
+        ("a cut bitmap", entry[..20].to_vec()),
+        ("a block past the end", entry[..21].to_vec()),
+        ("a trailing byte", [&entry[..], &[0xFF]].concat()),
+    ];
+    let header_cases = header_cases.into_iter().map(|case| (case, true));
+    let series_cases = series_cases.into_iter().map(|case| (case, false));
+    let stored = table.stored();
+    for ((case, bytes), header) in header_cases.chain(series_cases) {
+        fs::write(&entries_path, &bytes).unwrap();
+        let ends = [0, bytes.len() as u64].map(u64::to_le_bytes).concat();
+        fs::write(&offsets_path, ends).unwrap();
         let shard = ShardVersions::open(&shard_dir, &meta).unwrap();
-        assert!(shard.version_at(3, 150).is_err(), "byte {at}");
-        assert!(shard.row(3, 1).is_err(), "byte {at}");
+        let version = shard.version_at(3, i64::MIN);
+        assert_eq!(version.is_err(), header, "{case}");
+        let mut out = Vec::new();
+        let row = shard.row(&table.decoder, 3, 1, &stored, &mut out);
+        assert!(row.is_err(), "{case}");
     }
 }
 
 #[test]
 fn open_rejects_bad_offsets() {
     let dir = tempfile::tempdir().unwrap();
-    let entries = vec![entry(3, &[100], &[A]), entry(5, &[200], &[B])];
-    let manifest = write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
+    let table = Table::new();
+    let mut batch = EntryBatch::default();
+    for (local, tick) in [(3, 100), (5, 200)] {
+        let scores = vec![(0, table.row(None, None))];
+        table
+            .push(&mut batch, local, &[tick], &[(2, scores)])
+            .unwrap();
+    }
+    let manifest = write(dir.path(), &users(vec![shard(1, 8, vec![batch])])).unwrap();
     let meta = manifest.tables["Users"].shards[0];
     let shard_dir = dir.path().join("versions/users/shard-00001");
     assert!(ShardVersions::open(&shard_dir, &meta).is_ok());
     let len = fs::metadata(shard_dir.join("versions.bin")).unwrap().len();
-    let second = 4 + 12 + A.len() as u64;
+    let ends = fs::read(shard_dir.join("offsets.bin")).unwrap();
+    let second = u64::from_le_bytes(ends[8..16].try_into().unwrap());
     for offsets in [[0, len + 7, len], [8, second, len]] {
         let bytes: Vec<u8> = offsets.iter().flat_map(|o| o.to_le_bytes()).collect();
         fs::write(shard_dir.join("offsets.bin"), bytes).unwrap();
@@ -267,7 +513,7 @@ fn open_rejects_bad_offsets() {
 #[test]
 fn open_maps_entries_for_random_reads() {
     let dir = tempfile::tempdir().unwrap();
-    let manifest = write(dir.path(), &two_shards()).unwrap();
+    let manifest = write(dir.path(), &two_shards(&Table::new())).unwrap();
     let shard_dir = dir.path().join("versions/users/shard-00001");
     let _shard = ShardVersions::open(&shard_dir, &manifest.tables["Users"].shards[1]).unwrap();
     let path = fs::canonicalize(shard_dir.join("versions.bin")).unwrap();
@@ -281,11 +527,16 @@ fn open_maps_entries_for_random_reads() {
 #[test]
 fn writer_swaps_in_new_dir() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &two_shards()).unwrap();
+    let table = Table::new();
+    write(dir.path(), &two_shards(&table)).unwrap();
     #[cfg(target_os = "linux")]
     let old = fs::File::open(dir.path().join("versions")).unwrap();
-    let entries = vec![entry(3, &[100], &[B]), entry(5, &[300], &[C])];
-    write(dir.path(), &users(vec![shard(1, 8, entries)])).unwrap();
+    let mut batch = EntryBatch::default();
+    let names = vec![(0, table.row(Some("b"), None))];
+    table.push(&mut batch, 3, &[100], &[(1, names)]).unwrap();
+    let scores = vec![(0, table.row(None, Some(4.0)))];
+    table.push(&mut batch, 5, &[300], &[(2, scores)]).unwrap();
+    write(dir.path(), &users(vec![shard(1, 8, vec![batch])])).unwrap();
     #[cfg(target_os = "linux")]
     {
         let fd = std::os::fd::AsRawFd::as_raw_fd(&old);
@@ -295,12 +546,16 @@ fn writer_swaps_in_new_dir() {
     }
 
     let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
-    let table = &versions["Users"];
-    assert!(table.shard(0).is_none());
-    let second = table.shard(1).unwrap();
-    assert_eq!(second.version_at(3, 250).unwrap(), 1);
-    assert_eq!(second.row(3, 1).unwrap(), B);
-    assert_eq!(second.row(5, 1).unwrap(), C);
+    let users = &versions["Users"];
+    assert!(users.shard(0).is_none());
+    let second = users.shard(1).unwrap();
+    assert_eq!(second.version_at(3, 99).unwrap(), 1);
+    let (decoder, stored) = (&table.decoder, table.stored());
+    let mut out = Vec::new();
+    let row = second.row(decoder, 3, 1, &stored, &mut out).unwrap();
+    assert_eq!(row, table.row(Some("b"), Some(2.5)));
+    let row = second.row(decoder, 5, 1, &stored, &mut out).unwrap();
+    assert_eq!(row, table.row(Some("carol"), Some(4.0)));
     let users_dir = dir.path().join("versions").join("users");
     assert_eq!(dir_names(&users_dir), ["shard-00001"]);
     assert_eq!(dir_names(dir.path()), ["versions"]);
@@ -309,25 +564,53 @@ fn writer_swaps_in_new_dir() {
 #[test]
 fn writer_rejects_bad_input() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), &two_shards()).unwrap();
-    let bad_inputs = [
-        ("local at nodes", vec![entry(8, &[1], &[A])]),
+    let table = Table::new();
+    write(dir.path(), &two_shards(&table)).unwrap();
+    let name = |index: usize, name: &str| (index, table.row(Some(name), None));
+    let bad_pushes: [(&str, &[i64], Vec<_>); 8] = [
+        ("no ticks", &[], vec![(1, vec![name(0, "a")])]),
+        ("ticks equal", &[200, 200], vec![(1, vec![name(0, "a")])]),
         (
-            "locals descending",
-            vec![entry(5, &[1], &[A]), entry(3, &[1], &[A])],
+            "ticks descending",
+            &[200, 100],
+            vec![(1, vec![name(0, "a")])],
         ),
+        ("no series", &[100], vec![]),
         (
-            "local repeated",
-            vec![entry(3, &[1], &[A]), entry(3, &[2], &[B])],
+            "column repeated",
+            &[100, 200],
+            vec![(1, vec![name(0, "a")]), (1, vec![name(1, "b")])],
         ),
-        ("times equal", vec![entry(3, &[200, 200], &[A, B])]),
-        ("times descending", vec![entry(3, &[200, 100], &[A, B])]),
-        ("fewer rows than times", vec![entry(3, &[100, 200], &[A])]),
-        ("no versions", vec![entry(3, &[], &[])]),
+        ("no changes", &[100], vec![(1, vec![])]),
+        (
+            "tick index repeated",
+            &[100, 200],
+            vec![(1, vec![name(0, "a"), name(0, "b")])],
+        ),
+        ("tick index at m", &[100], vec![(1, vec![name(1, "a")])]),
     ];
-    for (case, entries) in bad_inputs {
+    for (case, ticks, series) in bad_pushes {
+        let mut batch = EntryBatch::default();
+        assert!(table.push(&mut batch, 3, ticks, &series).is_err(), "{case}");
+    }
+    let batch = |locals: &[u64]| {
+        let mut batch = EntryBatch::default();
+        for &local in locals {
+            let names = vec![name(0, "a")];
+            table
+                .push(&mut batch, local, &[100], &[(1, names)])
+                .unwrap();
+        }
+        batch
+    };
+    let bad_locals = [
+        ("local at nodes", vec![batch(&[8])]),
+        ("locals descending", vec![batch(&[5]), batch(&[3])]),
+        ("local repeated", vec![batch(&[3, 3])]),
+    ];
+    for (case, batches) in bad_locals {
         assert!(
-            write(dir.path(), &users(vec![shard(1, 8, entries)])).is_err(),
+            write(dir.path(), &users(vec![shard(1, 8, batches)])).is_err(),
             "{case}"
         );
     }
@@ -335,6 +618,9 @@ fn writer_rejects_bad_input() {
     assert!(write(dir.path(), &repeated).is_err());
 
     let versions = load(dir.path(), Some(BUILD), "seconds").unwrap();
-    assert_eq!(versions["Users"].shard(0).unwrap().row(3, 1).unwrap(), C);
+    let first = versions["Users"].shard(0).unwrap();
+    let (stored, mut out) = (table.stored(), Vec::new());
+    let row = first.row(&table.decoder, 3, 1, &stored, &mut out);
+    assert_eq!(row.unwrap(), table.row(Some("carol"), Some(1.5)));
     assert_eq!(dir_names(dir.path()), ["versions"]);
 }

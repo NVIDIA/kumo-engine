@@ -513,20 +513,6 @@ fn node_tau(anchors: &[Option<&[i64]>], node: &NodeRecord) -> Option<i64> {
 
 type AnchoredNodes<'a> = (&'a [NodeRecord], &'a [Option<&'a [i64]>]);
 
-fn sidecar_row(
-    sidecar: Option<&ShardVersions>,
-    local_id: u64,
-    version: u32,
-) -> Result<Option<&[u8]>> {
-    match sidecar {
-        Some(sidecar) if version > 0 => sidecar
-            .row(local_id, version)
-            .map(Some)
-            .map_err(|e| EngineError::DataCorruption(format!("{e:#}"))),
-        _ => Ok(None),
-    }
-}
-
 struct CompiledSamplingPlan {
     layers: Vec<CompiledLayerSpec>,
 }
@@ -982,19 +968,36 @@ impl DiskGraphEngine {
         })
     }
 
-    fn versioned_row(
+    #[allow(clippy::too_many_arguments)]
+    fn versioned_row<'a>(
         &self,
         type_id: usize,
         shard_idx: usize,
         local_id: u64,
         tau: Option<i64>,
-    ) -> Result<Option<&[u8]>> {
+        decoder: &RowPackDecoder,
+        stored: Option<&'a [u8]>,
+        out: &'a mut Vec<u8>,
+    ) -> Result<Option<&'a [u8]>> {
         let Some(versions) = self.type_versions(type_id) else {
-            return Ok(None);
+            return Ok(stored);
         };
         let sidecar = versions[shard_idx].as_deref();
         let version = self.version_at(type_id, sidecar, local_id, tau)?;
-        sidecar_row(sidecar, local_id, version)
+        let Some(sidecar) = sidecar.filter(|_| version > 0) else {
+            return Ok(stored);
+        };
+        let stored = stored.ok_or_else(|| {
+            EngineError::DataCorruption(format!(
+                "local id {local_id} of node type `{}` has versions but no feature data",
+                self.id_to_node_type[type_id]
+            ))
+        })?;
+        out.clear();
+        sidecar
+            .row(decoder, local_id, version, stored, out)
+            .map(Some)
+            .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))
     }
 
     pub fn get_type_name_mapping(&self) -> TypeNameMapping {
@@ -2578,33 +2581,31 @@ impl DiskGraphEngine {
             .and_then(|d| d.as_ref())
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {}", type_id)))?;
 
+        let mut spliced = Vec::new();
         // No shard tracking/sorting for fused fetching to strictly preserve order
         for node in nodes {
             let shard_idx = self.find_shard(shards, node.global_id)?;
             let shard = &shards[shard_idx];
             let local_id = node.global_id - shard.min_id;
-            let row = self.versioned_row(type_id, shard_idx, local_id, node_tau(anchors, node))?;
-            if row.is_some() {
-                self.accumulate_features_from_data(
-                    type_id, type_state, scratch, decoder, row, output,
-                )?;
-                continue;
-            }
             let edges_view = shard
                 .reader
                 .edges_for_node(local_id)
                 .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
-
-            self.accumulate_features_from_data(
+            let stored = edges_view
+                .node_data()
+                .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+            let tau = node_tau(anchors, node);
+            let row = self.versioned_row(
                 type_id,
-                type_state,
-                scratch,
+                shard_idx,
+                local_id,
+                tau,
                 decoder,
-                edges_view
-                    .node_data()
-                    .map_err(|e| EngineError::DataCorruption(e.to_string()))?,
-                output,
+                stored,
+                &mut spliced,
             )?;
+
+            self.accumulate_features_from_data(type_id, type_state, scratch, decoder, row, output)?;
         }
         Ok(())
     }
@@ -2729,7 +2730,8 @@ impl DiskGraphEngine {
                 let unique_ids: Vec<K> = sorted_pairs.into_iter().map(|x| x.0).collect();
 
                 // 5. Fetch and Decode ONLY unique IDs
-                let mut raw_rows = Vec::with_capacity(unique_ids.len());
+                let mut rows = Vec::with_capacity(unique_ids.len());
+                let mut arena = Vec::new();
                 let mut last_shard_idx = 0;
 
                 for &key in &unique_ids {
@@ -2744,13 +2746,6 @@ impl DiskGraphEngine {
                     };
 
                     let local_id = global_id - shard.min_id;
-                    if version > 0 {
-                        let sidecar = self.node_versions[type_id][last_shard_idx].as_deref();
-                        if let Some(row) = sidecar_row(sidecar, local_id, version)? {
-                            raw_rows.push(decoder.row_or_null(row));
-                            continue;
-                        }
-                    }
                     let edges_view = shard
                         .reader
                         .edges_for_node(local_id)
@@ -2765,8 +2760,23 @@ impl DiskGraphEngine {
                                 global_id
                             ))
                         })?;
-                    raw_rows.push(decoder.row_or_null(data));
+                    if version > 0 {
+                        let sidecar = self.node_versions[type_id][last_shard_idx].as_deref();
+                        if let Some(sidecar) = sidecar {
+                            let start = arena.len();
+                            sidecar
+                                .row(decoder, local_id, version, data, &mut arena)
+                                .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?;
+                            rows.push(Err(start..arena.len()));
+                            continue;
+                        }
+                    }
+                    rows.push(Ok(decoder.row_or_null(data)));
                 }
+                let raw_rows: Vec<&[u8]> = rows
+                    .into_iter()
+                    .map(|row| row.unwrap_or_else(|range| &arena[range]))
+                    .collect();
 
                 let unique_batch = decoder
                     .decode_batch_to_arrow::<&[u8]>(&raw_rows, col_indices)
@@ -3145,6 +3155,7 @@ impl DiskGraphEngine {
 
         // Fused fetching path
         if fused {
+            let mut spliced = Vec::new();
             for (src_type_id, frontier) in work_queue {
                 if src_type_id >= self.readers.len() {
                     continue;
@@ -3176,9 +3187,15 @@ impl DiskGraphEngine {
                         .parse()
                         .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
                     let tau = node_tau(anchors, node);
-                    let node_data = self
-                        .versioned_row(src_type_id, shard_idx, local_id, tau)?
-                        .or(node_data);
+                    let node_data = self.versioned_row(
+                        src_type_id,
+                        shard_idx,
+                        local_id,
+                        tau,
+                        decoder,
+                        node_data,
+                        &mut spliced,
+                    )?;
 
                     // FETCH SOURCE FEATURES (Locality)
                     {
