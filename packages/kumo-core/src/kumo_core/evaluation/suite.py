@@ -514,6 +514,8 @@ class MetricStore(torch.nn.Module):
         # Pre-compute data-aware metric arguments:
         kwargs: dict[TrainingStage, dict[str, Any]] = defaultdict(dict)
         rhs_tf: TensorFrame | None = None
+        stage_anchors: dict[TrainingStage, int | None] = {}
+        rhs_tf_by_anchor: dict[int | None, Any] = {}
         for name in copy.copy(metrics):
             key = f'{name.split("@")[0]}@' if '@' in name else name
             key = re.sub(r"\[.*?\]", "", key)
@@ -571,8 +573,43 @@ class MetricStore(torch.nn.Module):
                 # NOTE This may be expensive to run :(
                 logger.info(f"Fetching '{table_name}' features with a "
                             f"mini-batch size of {batch_size}")
-                with feature_store.safe_batch_mode(batch_size=batch_size):
-                    rhs_tf = feature_store[table_name, 'tf', :]
+                from kumo_core.diskgraph.stores import (
+                    _normalize_anchor_ns,
+                    anchored_feature_store,
+                )
+                is_temporal_lp = (getattr(module, 'task_type', None)
+                                  == TaskType.TEMPORAL_LINK_PREDICTION)
+                stage_anchors: dict[TrainingStage, int | None] = {}
+                if is_temporal_lp:
+                    dm = module.datamodule
+                    fallback_anchor = None
+                    for attr in ('train_time', 'val_time', 'test_time'):
+                        cand = getattr(dm, attr, None)
+                        if cand is not None:
+                            fallback_anchor = _normalize_anchor_ns(cand)
+                            break
+                    for stg, attr in (
+                        (TrainingStage.TRAIN, 'train_time'),
+                        (TrainingStage.VAL, 'val_time'),
+                        (TrainingStage.TEST, 'test_time'),
+                    ):
+                        cand = getattr(dm, attr, None)
+                        stage_anchors[stg] = (
+                            _normalize_anchor_ns(cand)
+                            if cand is not None else fallback_anchor
+                        )
+                else:
+                    for stg in TrainingStage.list_stages():
+                        stage_anchors[stg] = None
+                rhs_tf_by_anchor: dict[int | None, Any] = {}
+                for anchor_ns in dict.fromkeys(stage_anchors.values()):
+                    with (
+                        feature_store.safe_batch_mode(batch_size=batch_size),
+                        anchored_feature_store(feature_store, anchor_ns),
+                    ):
+                        rhs_tf_by_anchor[anchor_ns] = feature_store[
+                            table_name, 'tf', :]
+                rhs_tf = next(iter(rhs_tf_by_anchor.values()))
 
             # Compute RHS category that is used as diversity measure:
             if (issubclass(metric_type.cls, LinkPredDiversity)
@@ -583,10 +620,12 @@ class MetricStore(torch.nn.Module):
                 if f'category_{col_name}' in kwargs[TrainingStage.TRAIN]:
                     continue
                 stype = Stype.categorical.value
-                index = rhs_tf.col_names_dict[stype].index(col_name)
-                category = rhs_tf.feat_dict[stype][:, index]
                 for stage in TrainingStage.list_stages():
-                    kwargs[stage][f'category_{col_name}'] = category
+                    stage_tf = rhs_tf_by_anchor.get(
+                        stage_anchors.get(stage), rhs_tf)
+                    index = stage_tf.col_names_dict[stype].index(col_name)
+                    kwargs[stage][f'category_{col_name}'] = (
+                        stage_tf.feat_dict[stype][:, index])
 
         for stage in TrainingStage.list_stages():
             metric_dict = {}

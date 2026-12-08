@@ -50,6 +50,7 @@ from kumo_core.explain.schemas import Subgraph as OldSubgraph
 from kumo_core.features.time import to_datetime
 from kumo_core.io import filesystem as fsutil
 from kumo_core.io.json import save_json
+from kumo_core.diskgraph.stores import anchored_feature_store
 from kumo_core.training.config import LinkPredModuleType
 
 if TYPE_CHECKING:
@@ -260,9 +261,21 @@ class SubgraphCollector(Explainer):
                          for value in self.formats)
         y_idx: Tensor | None = None
         y_batch: Tensor | None = None
+        rhs_anchor_ns: Any | None = None
         if need_fetch and self.task_type.is_link_pred:
             assert isinstance(module.entity_table_names, tuple | list)
+            lhs_name = module.entity_table_names[0]
             rhs_name = module.entity_table_names[1]
+            if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
+                seed_times = getattr(batch[lhs_name], 'seed_time', None)
+                if seed_times is not None and seed_times.numel() > 0:
+                    rhs_anchor_ns = int(seed_times.min().item())
+                elif stage == TrainingStage.PRED:
+                    rhs_anchor_ns = getattr(datamodule, 'predict_time', None)
+                elif stage == TrainingStage.TEST:
+                    rhs_anchor_ns = getattr(datamodule, 'test_time', None)
+                elif stage == TrainingStage.VAL:
+                    rhs_anchor_ns = getattr(datamodule, 'val_time', None)
             pred = step_output['target'].cpu()
             pred_idx, pred_inverse = pred.view(-1).unique(return_inverse=True)
 
@@ -282,7 +295,8 @@ class SubgraphCollector(Explainer):
                 index=rhs_idx.numpy())
 
             # Retrieve raw prediction RHS features ############################
-            tf = feature_store[rhs_name, 'tf', pred_idx]
+            with anchored_feature_store(feature_store, rhs_anchor_ns):
+                tf = feature_store[rhs_name, 'tf', pred_idx]
             pred_df = _tf_to_df(tf, rhs_name, feature_store)
             unsupported_feat_dict = getattr(tf, '_unsupported_feat_dict', {})
             for col_name, data in unsupported_feat_dict.items():
@@ -304,9 +318,11 @@ class SubgraphCollector(Explainer):
                     feature_store, graph_schema, module, rhs_index_map, pred,
                     pred_df)
             elif value == 'output':
-                self.format_output(  #
-                    module, seed_entities, step_output, stage, feature_store,
-                    rhs_index_map, pred, pred_df, y_idx, y_batch)
+                with anchored_feature_store(feature_store, rhs_anchor_ns):
+                    self.format_output(  #
+                        module, seed_entities, step_output, stage,
+                        feature_store, rhs_index_map, pred, pred_df, y_idx,
+                        y_batch)
             elif value == 'historical_items':
                 self.format_historical_items(  #
                     batch, seed_entities, df_dict, stage, feature_store)
@@ -1095,8 +1111,11 @@ class SubgraphCollector(Explainer):
                     if pd.isna(value):
                         value = None
 
-                    stype = feature_store.get_tensor_mapper(
-                        rhs_table_name, col_name).stype
+                    try:
+                        stype = feature_store.get_tensor_mapper(
+                            rhs_table_name, col_name).stype
+                    except KeyError:
+                        continue
                     col_data = ColumnData(
                         name=col_name,
                         value=value,

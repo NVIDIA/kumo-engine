@@ -209,3 +209,41 @@ def test_load_accepts_task_config_without_graph(
     assert {edge.to_tuple() for edge in loaded.sampler_kwargs.num_neighbors.values} == {
         ("orders", "user_id", "users")
     }
+
+
+def test_sampler_kwargs_roundtrips_double_underscore_table_names(
+    monkeypatch: pytest.MonkeyPatch,
+    task: ResolvedNumericalTask,
+) -> None:
+    """Tables with '__' (e.g. event tables like tickets__events) survive JSON round-trip."""
+    edge = ("tickets__events", "ticket_id", "tickets")
+    trainer = Trainer(
+        task,
+        root_dir="model",
+        encoder=HeteroTensorFrameEncoder(),
+        model=HeteroGNN(channels=8, num_mp_layers=1),
+        head=NodePredHead(),
+        sampler_kwargs={
+            "num_neighbors": {
+                "values": {edge: [4, 2]},
+                "default": [8, 4],
+            }
+        },
+    )
+    payload = to_json_dict(trainer.config())
+    config = from_json_dict(payload, TrainerConfig)
+    monkeypatch.setattr(
+        "kumo_core.train.trainer.load_json",
+        Mock(return_value=config),
+    )
+    task_config = TaskConfig(task_type=task.task_type, name=task.name)
+
+    loaded = Trainer.load(
+        task_config,
+        "model",
+        version=None,
+        infer_config_path=False,
+    )
+
+    assert {e.to_tuple() for e in loaded.sampler_kwargs.num_neighbors.values} == {edge}
+    assert loaded.sampler_kwargs.num_neighbors.default == [8, 4]

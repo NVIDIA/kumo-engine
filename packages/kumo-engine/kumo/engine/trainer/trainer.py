@@ -1373,6 +1373,7 @@ class Trainer:
             model_plan=model_plan,
             training_table_generation_plan=train_table.generation_plan,
             search=AutoMLSearchOptions(),
+            virtual_versions=snapshot.versioned_tables() or None,
         )
         if scoring_defaults is not None:
             scoring_defaults = normalized_scoring_defaults(
@@ -1794,9 +1795,14 @@ class Trainer:
             binary_classification_threshold = (
                 defaults.binary_classification_threshold)
         graph_config = snapshot.graph_config
+        virtual_versions = snapshot.versioned_tables() or None
         task_type = TaskType(
-            prediction_task_type(self._training_query, prediction_table.query,
-                                 graph_config))
+            prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
+                virtual_versions=virtual_versions,
+            ))
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
@@ -1806,7 +1812,11 @@ class Trainer:
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
         native_graph = normalize_graph(graph_config)
-        parsed = parse_and_validate_query(prediction_table.query, native_graph)
+        parsed = parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+            virtual_versions=virtual_versions,
+        )
         _reject_pairwise_candidates(training_result.artifact_paths,
                                     parsed.query, native_graph, task_type)
         if num_classes_to_return is None and parsed.query.top_k is None:

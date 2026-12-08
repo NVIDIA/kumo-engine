@@ -903,3 +903,34 @@ def test_visualize_table_cap_precedes_source_access(count):
             assert len(root.findall(
                 './{http://www.w3.org/2000/svg}g[@data-kumo-card]')) == 30
         backend.assert_not_called()
+
+
+def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
+    from kumo.engine.graph import _fingerprint_history_files
+
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+
+    with pytest.raises(ValueError, match='history_mode can only be set'):
+        graph.snapshot(history=None, history_mode='event_table')
+    with pytest.raises(ValueError, match='allow_mutable_fkeys=True requires history'):
+        graph.snapshot(history=None, allow_mutable_fkeys=True)
+    with pytest.raises(ValueError, match='mem_budget_mb can only be set'):
+        graph.snapshot(history=None, mem_budget_mb=64)
+    with pytest.raises(ValueError, match='mem_budget_mb must be a positive integer'):
+        graph.snapshot(history={'audit_log': {'paths': []}}, mem_budget_mb=0)
+    with pytest.raises(ValueError, match='mem_budget_mb must be a positive integer'):
+        graph.snapshot(history={'audit_log': {'paths': []}}, mem_budget_mb=True)
+
+    audit_file = tmp_path / 'audit.parquet'
+    audit_file.write_bytes(b'v1')
+    spec = {'tables': {'t': {'audit_log': {'paths': [str(audit_file)]}}}}
+    entries1, unknown1 = _fingerprint_history_files(spec)
+    assert not unknown1 and len(entries1) == 1
+    audit_file.write_bytes(b'v2-modified')
+    entries2, unknown2 = _fingerprint_history_files(spec)
+    assert not unknown2 and entries2 != entries1
+
+    remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
+    _, unknown_remote = _fingerprint_history_files(remote_spec)
+    assert unknown_remote is True

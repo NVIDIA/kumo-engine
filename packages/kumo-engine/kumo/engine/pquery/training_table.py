@@ -314,6 +314,7 @@ class TrainingTable:
             scratch_dir=str(run_dir),
             artifact_dir=str(run_dir),
             training_table_generation_plan=generation_plan,
+            virtual_versions=snapshot.versioned_tables() or None,
         )
         validate_training_source(rows_path, workflow.query, workflow.graph,
                                  spec)
@@ -440,7 +441,10 @@ def finish_generated(table: TrainingTable, snapshot: GraphSnapshot,
     if request.split_family in _RANDOM_SPLITS:
         seed = (request.split_config or {}).get('rnd_seed') or 0
     table = replace(table, id=_table_id(table, snapshot, seed, source_version,
-                                        custom=source_table is not None))
+                                        custom=source_table is not None,
+                                        history_semantics=getattr(
+                                            request, 'history_semantics',
+                                            'window_end')))
     _record_manifest(table, snapshot, request, seed, source_table=source_table,
                      started=None if settings is None else started)
     if settings is not None and settings.wants('training_table'):
@@ -456,20 +460,24 @@ def finish_generated(table: TrainingTable, snapshot: GraphSnapshot,
 
 def _table_id(table: TrainingTable, snapshot: GraphSnapshot,
               seed: Optional[int], source_version: Any, *,
-              custom: bool) -> str:
+              custom: bool,
+              history_semantics: str = 'window_end') -> str:
     from kumo_core.io.json import to_json_dict
 
     if custom and source_version is None:
         from kumo.engine._scratch import new_run_id
         return f'tt-{new_run_id()}'
     build = provenance.environment()
-    key = json.dumps([
+    key_parts: List[Any] = [
         snapshot.id, table.query,
         to_json_dict(table.generation_plan), seed,
         None if source_version is None else str(source_version),
         build.kumo_engine, build.build_commit, build.diskgraph,
         build.diskgraph_build_commit
-    ], sort_keys=True, default=str)
+    ]
+    if history_semantics != 'window_end':
+        key_parts.append(history_semantics)
+    key = json.dumps(key_parts, sort_keys=True, default=str)
     return f'tt-{hashlib.sha256(key.encode()).hexdigest()[:32]}'
 
 
