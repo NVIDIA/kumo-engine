@@ -565,7 +565,7 @@ fn relation_columns(
         })?;
     if table.edge_versions_for_relation(relation_id).is_some() {
         return Err(format!(
-            "cannot run a temporal row query over mutable foreign-key relation '{relation_name}' in v1"
+            "cannot run a temporal row query over mutable foreign-key relation '{relation_name}'"
         ));
     }
     let view = table

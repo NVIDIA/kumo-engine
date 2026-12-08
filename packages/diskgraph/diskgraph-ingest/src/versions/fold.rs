@@ -42,7 +42,8 @@ use super::edge_fold::{FkShardFoldResult, TableEdgeFoldState};
 use super::gate::{prepare_gate, refuse_duplicate_cells, stored_key, PreparedGate, NULL_VALUE};
 use super::spec::HistorySpec;
 use super::{
-    reasons, sample, CellChange, GatedTable, TableCounts, VersionsOptions, VersionsReport,
+    max_concurrent_shards_for_budget, reasons, sample, CellChange, GatedTable, TableCounts,
+    VersionsOptions, VersionsReport,
 };
 use crate::col_stats::{
     add_history_vocab, bytes_hex, CategoryCountStrategy, ColumnVocab, HistoryVocab, StatSet,
@@ -62,7 +63,6 @@ type Found<'a> = std::result::Result<CellRef<'a>, &'a str>;
 const FOLD_CHUNK_NODES: usize = 1024;
 const FOLD_WRITE_WINDOW_CHUNKS: usize = 16;
 const DENSE_FREQ_LIMIT: usize = 65_536;
-const MAX_CONCURRENT_SPILLED_SHARDS: usize = 4;
 const NULL_CELL: CellRef<'static> = CellRef {
     tag: 0,
     bit: false,
@@ -78,6 +78,7 @@ pub fn build_versions_with_options(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<VersionsReport> {
+    let mem_budget_bytes = versions_mem_budget_bytes(options)?;
     let PreparedGate {
         config,
         metadata,
@@ -87,7 +88,6 @@ pub fn build_versions_with_options(
         logs,
     } = prepare_gate(index_dir, spec, options)?;
     let clock = index.metadata().timestamp_unit;
-    let mem_budget_bytes = versions_mem_budget_bytes(options);
 
     // Pass 1: Stream Parquet audit row groups into shard-partitioned LZ4 spill buckets.
     let table_shards_and_cols: Vec<(usize, usize)> = targets
@@ -127,7 +127,6 @@ pub fn build_versions_with_options(
     let FinishedAuditSpill {
         table_buckets,
         table_changed,
-        any_spilled,
         _spill_dir,
     } = collector.finish_writing()?;
 
@@ -141,15 +140,7 @@ pub fn build_versions_with_options(
     let mut vocab = HistoryVocab::new();
     let mut edge_relations: BTreeMap<String, RelationEdgeVersionsMeta> = BTreeMap::new();
 
-    let max_concurrent_shards = if any_spilled {
-        if mem_budget_bytes <= 8 * 1024 * 1024 {
-            1
-        } else {
-            MAX_CONCURRENT_SPILLED_SHARDS
-        }
-    } else {
-        usize::MAX
-    };
+    let max_concurrent_shards = max_concurrent_shards_for_budget(mem_budget_bytes);
 
     for ((target, buckets), changed) in targets.iter().zip(table_buckets).zip(table_changed) {
         let table = &config.tables[target.table_idx];
@@ -341,18 +332,11 @@ fn fold_table_streaming(
         ))
     });
 
-    let no_refusals = report.refusals.is_empty() && fold_report.refusals.is_empty();
-    if let Some(staging) = staging_dir {
-        if no_refusals {
-            fs::create_dir_all(staging.join(name.to_lowercase()))?;
-        }
-    }
-
-    let mut table_edges = if options.allow_mutable_fkeys && no_refusals {
+    let mut table_edges = if options.allow_mutable_fkeys && !pass1_had_refusals {
         let edges_root = staging_dir
-            .expect("staging_dir exists when no refusals occurred")
+            .expect("staging_dir exists when no Pass 1 refusals occurred")
             .join(EDGE_VERSIONS_DIR);
-        Some(TableEdgeFoldState::new(
+        let state = TableEdgeFoldState::new(
             index,
             config,
             name,
@@ -361,10 +345,22 @@ fn fold_table_streaming(
             index_dir,
             edges_root,
             mem_budget_bytes,
-        )?)
+            fold_report,
+        )?;
+        if state.is_none() {
+            return Ok(());
+        }
+        state
     } else {
         None
     };
+
+    let no_refusals = report.refusals.is_empty() && fold_report.refusals.is_empty();
+    if let Some(staging) = staging_dir {
+        if no_refusals {
+            fs::create_dir_all(staging.join(name.to_lowercase()))?;
+        }
+    }
 
     let mut table_counts = TableCounts::default();
     let mut shard_metas: Vec<ShardVersionsMeta> = Vec::with_capacity(non_empty_shards.len());
@@ -441,7 +437,7 @@ fn fold_table_streaming(
             }
         }
         if let Some(edges) = table_edges {
-            edges.finish(edge_relations, fold_report)?;
+            edges.finish(edge_relations)?;
         }
         if fold_report.refusals.is_empty() {
             shard_metas.sort_by_key(|m| m.shard);

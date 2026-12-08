@@ -1408,8 +1408,17 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
         "unexpected staging dirs left behind: {entries:?}"
     );
 
-    // open_subset_without_versions must skip loading edge versions as well
+    // open_subset must load edge versions only for relations whose src_type is in the subset
     let subset = HashSet::from(["Orders".to_string()]);
+    let subset_reader = GraphIndexReader::open_subset(&meta_path, &index_root, &subset)?;
+    assert!(subset_reader.has_edge_versions());
+    assert!(subset_reader.edge_versions("Orders_user_id_Users").is_some());
+    assert!(subset_reader
+        .edge_versions("Users_rev_Orders_user_id")
+        .is_none());
+    assert!(subset_reader.table("Orders").unwrap().has_edge_versions());
+
+    // open_subset_without_versions must skip loading edge versions as well
     let no_ver_reader =
         GraphIndexReader::open_subset_without_versions(&meta_path, &index_root, &subset)?;
     assert!(!no_ver_reader.has_versions());

@@ -4,7 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -34,7 +34,9 @@ use rayon::prelude::*;
 use tempfile::TempDir;
 
 use super::gate::{table_sample, GatedTable, NULL_VALUE};
-use super::{reasons, CellChange, RefusalSample, VersionsReport};
+use super::{
+    max_concurrent_shards_for_budget, reasons, CellChange, MultiFrameDecoder, VersionsReport,
+};
 use crate::graph_config::{GraphConfig, IngestedType, TableSpec};
 use crate::{
     encode_timestamp_value, encode_weight_value, weight_width_bits, TimestampEncodingKind,
@@ -42,9 +44,8 @@ use crate::{
 };
 
 const PK_RESOLVE_CHUNK: usize = 4096;
-const REVERSE_SPILL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const LOCAL_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
-const MAX_CONCURRENT_SPILLED_SHARDS: usize = 8;
+const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Copy)]
 struct ReversePartitionRecord {
@@ -81,8 +82,8 @@ pub(super) struct TableEdgeFoldState<'a> {
     src_reader: Arc<TableReader>,
     edges_root: PathBuf,
     clock: TimeUnit,
+    mem_budget_bytes: usize,
     fks: Vec<FkEdgeFoldState<'a>>,
-    deferred_refusal: Option<(&'static str, RefusalSample)>,
 }
 
 impl<'a> TableEdgeFoldState<'a> {
@@ -96,7 +97,8 @@ impl<'a> TableEdgeFoldState<'a> {
         index_dir: &Path,
         edges_root: PathBuf,
         mem_budget_bytes: usize,
-    ) -> Result<Self> {
+        report: &mut VersionsReport,
+    ) -> Result<Option<Self>> {
         let src_table = config
             .tables
             .iter()
@@ -119,12 +121,12 @@ impl<'a> TableEdgeFoldState<'a> {
             })
             .count()
             .max(1);
-        let rev_budget = (mem_budget_bytes / rev_fk_count).clamp(1, REVERSE_SPILL_BUDGET_BYTES);
+        let rev_budget = ((mem_budget_bytes / 2).max(1) / rev_fk_count).max(1);
         let min_flush = (4 * 1024).min(rev_budget);
         let local_flush_threshold = (rev_budget / 4).clamp(min_flush, LOCAL_FLUSH_THRESHOLD_BYTES);
 
         let mut fks = Vec::new();
-        let mut deferred_refusal = None;
+        let mut any_refused = false;
         for fk in &src_table.fkeys {
             let Some(fk_col_idx) = src_table
                 .columns
@@ -142,43 +144,46 @@ impl<'a> TableEdgeFoldState<'a> {
                 .find(|t| t.name == fk.dst_table)
                 .ok_or_else(|| anyhow!("the config has no destination table {}", fk.dst_table))?;
             let Some(dst_reader) = index.table(&fk.dst_table) else {
-                deferred_refusal = Some((
+                report.refuse(
                     reasons::UNKNOWN_TABLE,
                     table_sample(
                         &fk.dst_table,
                         format!("the index has no node table {}", fk.dst_table),
                     ),
-                ));
-                break;
+                );
+                any_refused = true;
+                continue;
             };
             let dst_pk_name = dst_table.primary_key.as_deref().unwrap_or("id");
             let Some(dst_pk_idx) = dst_table.columns.iter().position(|c| c.name == dst_pk_name)
             else {
-                deferred_refusal = Some((
+                report.refuse(
                     reasons::NO_PK_MAP,
                     table_sample(
                         &dst_table.name,
                         format!("{} has no primary key column {dst_pk_name}", dst_table.name),
                     ),
-                ));
-                break;
+                );
+                any_refused = true;
+                continue;
             };
             if dst_reader.pk_map().is_none() {
-                deferred_refusal = Some((
+                report.refuse(
                     reasons::NO_PK_MAP,
                     table_sample(
                         &dst_table.name,
                         format!("{} has no primary-key map", dst_table.name),
                     ),
-                ));
-                break;
+                );
+                any_refused = true;
+                continue;
             }
             let dst_pk_col = &dst_table.columns[dst_pk_idx];
             if matches!(
                 dst_pk_col.ingested_dtype,
                 IngestedType::Float32 | IngestedType::Float64
             ) {
-                deferred_refusal = Some((
+                report.refuse(
                     reasons::FLOAT_PK,
                     table_sample(
                         &dst_table.name,
@@ -187,8 +192,12 @@ impl<'a> TableEdgeFoldState<'a> {
                             dst_pk_col.name, dst_pk_col.ingested_dtype
                         ),
                     ),
-                ));
-                break;
+                );
+                any_refused = true;
+                continue;
+            }
+            if any_refused {
+                continue;
             }
 
             let fwd_name = format!(
@@ -240,6 +249,7 @@ impl<'a> TableEdgeFoldState<'a> {
                     rev_has_sort_key,
                     index_dir,
                     rev_budget,
+                    local_flush_threshold,
                 )
             });
 
@@ -262,14 +272,18 @@ impl<'a> TableEdgeFoldState<'a> {
             });
         }
 
-        Ok(Self {
+        if any_refused {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
             src_table,
             src_reader,
             edges_root,
             clock,
+            mem_budget_bytes,
             fks,
-            deferred_refusal,
-        })
+        }))
     }
 
     pub(super) fn fold_src_shard(
@@ -280,7 +294,7 @@ impl<'a> TableEdgeFoldState<'a> {
         shard_gated: &GatedTable,
         shard_changed: &[bool],
     ) -> Result<Vec<FkShardFoldResult>> {
-        if self.fks.is_empty() || self.deferred_refusal.is_some() {
+        if self.fks.is_empty() {
             return Ok(Vec::new());
         }
         let nodes = max_id - min_id + 1;
@@ -473,18 +487,10 @@ impl<'a> TableEdgeFoldState<'a> {
     pub(super) fn finish(
         self,
         edge_relations: &mut BTreeMap<String, RelationEdgeVersionsMeta>,
-        report: &mut VersionsReport,
     ) -> Result<()> {
-        if !report.refusals.is_empty() {
-            return Ok(());
-        }
-        if let Some((reason, sample)) = self.deferred_refusal {
-            report.refuse(reason, sample);
-            return Ok(());
-        }
-
         let src_reader = &self.src_reader;
         let edges_root = &self.edges_root;
+        let batch_size = max_concurrent_shards_for_budget(self.mem_budget_bytes);
 
         for mut fk in self.fks {
             if fk.fwd_shards.is_empty() {
@@ -504,7 +510,6 @@ impl<'a> TableEdgeFoldState<'a> {
 
             if let (Some((rev_meta, rev_rel_idx)), Some(collector)) = (fk.rev_info, fk.collector) {
                 let (buckets, _spill_dir) = collector.finish_writing()?;
-                let any_spilled = buckets.iter().any(|b| b.spilled_count > 0);
                 let dst_reader = &fk.dst_reader;
                 let rev_name = fk.rev_name;
                 let rev_has_sort_key = fk.rev_has_sort_key;
@@ -597,11 +602,6 @@ impl<'a> TableEdgeFoldState<'a> {
                     };
 
                 let mut rev_shards: Vec<ShardEdgeVersionsMeta> = Vec::new();
-                let batch_size = if any_spilled {
-                    MAX_CONCURRENT_SPILLED_SHARDS
-                } else {
-                    usize::MAX
-                };
                 let mut non_empty = buckets
                     .into_iter()
                     .enumerate()
@@ -939,7 +939,6 @@ fn eval_weight_rowpack(
 
 struct ReverseBucket {
     mem: Vec<ReversePartitionRecord>,
-    spill_writer: Option<BufWriter<FrameEncoder<File>>>,
     spill_path: Option<PathBuf>,
     spilled_count: usize,
 }
@@ -948,7 +947,6 @@ impl ReverseBucket {
     fn new() -> Self {
         Self {
             mem: Vec::new(),
-            spill_writer: None,
             spill_path: None,
             spilled_count: 0,
         }
@@ -968,55 +966,52 @@ impl ReverseBucket {
         if self.mem.is_empty() {
             return Ok(0);
         }
-        if self.spill_writer.is_none() {
-            let path = {
-                let mut guard = spill_dir.lock();
-                let dir = match guard.as_ref() {
-                    Some(dir) => dir,
-                    None => guard.insert(
-                        tempfile::Builder::new()
-                            .prefix(".edge-rev-spill-")
-                            .tempdir_in(spill_parent)?,
-                    ),
+        let path = match &self.spill_path {
+            Some(path) => path.clone(),
+            None => {
+                let path = {
+                    let mut guard = spill_dir.lock();
+                    let dir = match guard.as_ref() {
+                        Some(dir) => dir,
+                        None => guard.insert(
+                            tempfile::Builder::new()
+                                .prefix(".edge-rev-spill-")
+                                .tempdir_in(spill_parent)?,
+                        ),
+                    };
+                    dir.path().join(format!("shard-{bucket_idx:05}.lz4"))
                 };
-                dir.path().join(format!("shard-{bucket_idx:05}.lz4"))
-            };
-            let file = File::create(&path)?;
-            self.spill_writer = Some(BufWriter::new(FrameEncoder::new(file)));
-            self.spill_path = Some(path);
-        }
-        let writer = self.spill_writer.as_mut().expect("spill_writer initialized");
+                self.spill_path = Some(path.clone());
+                path
+            }
+        };
         let drained = std::mem::take(&mut self.mem);
+        let freed = drained.len() * size_of::<ReversePartitionRecord>();
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let cap = SPILL_WRITE_BUF_BYTES.min(freed.max(4096));
+        let mut encoder = FrameEncoder::new(BufWriter::with_capacity(cap, file));
         for rec in &drained {
-            writer.write_all(&rec.dst_local.to_le_bytes())?;
-            writer.write_all(&rec.interval.src_id.to_le_bytes())?;
-            writer.write_all(&rec.interval.t_start.to_le_bytes())?;
-            writer.write_all(&rec.interval.t_end.to_le_bytes())?;
+            encoder.write_all(&rec.dst_local.to_le_bytes())?;
+            encoder.write_all(&rec.interval.src_id.to_le_bytes())?;
+            encoder.write_all(&rec.interval.t_start.to_le_bytes())?;
+            encoder.write_all(&rec.interval.t_end.to_le_bytes())?;
             if has_sort_key {
-                writer.write_all(&rec.interval.sort_key.to_le_bytes())?;
+                encoder.write_all(&rec.interval.sort_key.to_le_bytes())?;
             }
         }
-        let freed = drained.len() * size_of::<ReversePartitionRecord>();
+        let mut inner = encoder.finish()?;
+        inner.flush()?;
         self.spilled_count += drained.len();
         Ok(freed)
-    }
-
-    fn finish_writing(&mut self) -> Result<()> {
-        if let Some(mut writer) = self.spill_writer.take() {
-            writer.flush()?;
-            let encoder = writer
-                .into_inner()
-                .map_err(|e| anyhow!("flush reverse spill buffer: {}", e.error()))?;
-            encoder.finish()?;
-        }
-        Ok(())
     }
 
     fn into_records(self, has_sort_key: bool) -> Result<Vec<ReversePartitionRecord>> {
         let mut out = Vec::with_capacity(self.spilled_count + self.mem.len());
         if let Some(path) = &self.spill_path {
             let file = File::open(path)?;
-            let mut reader = BufReader::new(FrameDecoder::new(file));
+            let mut reader = BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(
+                file,
+            ))));
             let rec_size = if has_sort_key { 40usize } else { 32usize };
             let mut buf = [0u8; 40];
             for _ in 0..self.spilled_count {
@@ -1052,6 +1047,7 @@ struct ReverseBucketCollector {
     bucket_lens: Vec<AtomicUsize>,
     buffered_bytes: AtomicUsize,
     spill_budget_bytes: usize,
+    local_flush_threshold_recs: usize,
     has_sort_key: bool,
     spill_parent: PathBuf,
     spill_dir: Mutex<Option<TempDir>>,
@@ -1063,7 +1059,10 @@ impl ReverseBucketCollector {
         has_sort_key: bool,
         spill_parent: &Path,
         spill_budget_bytes: usize,
+        local_flush_threshold_bytes: usize,
     ) -> Self {
+        let local_flush_threshold_recs =
+            (local_flush_threshold_bytes / size_of::<ReversePartitionRecord>()).max(1);
         Self {
             buckets: (0..dst_shard_count)
                 .map(|_| Mutex::new(ReverseBucket::new()))
@@ -1073,6 +1072,7 @@ impl ReverseBucketCollector {
                 .collect(),
             buffered_bytes: AtomicUsize::new(0),
             spill_budget_bytes,
+            local_flush_threshold_recs,
             has_sort_key,
             spill_parent: spill_parent.to_path_buf(),
             spill_dir: Mutex::new(None),
@@ -1087,7 +1087,14 @@ impl ReverseBucketCollector {
             }
             let added = local.len() * size_of::<ReversePartitionRecord>();
             let mut bucket = self.buckets[dst_shard].lock();
-            bucket.mem.append(local);
+            if bucket.mem.is_empty() {
+                bucket.mem = std::mem::take(local);
+            } else {
+                bucket.mem.append(local);
+                if local.capacity() > self.local_flush_threshold_recs {
+                    local.shrink_to(0);
+                }
+            }
             self.bucket_lens[dst_shard].store(bucket.mem.len(), Ordering::Relaxed);
             // Update buffered_bytes while holding the bucket lock so a concurrent
             // spiller cannot subtract bytes before they are accounted for.
@@ -1135,9 +1142,7 @@ impl ReverseBucketCollector {
     fn finish_writing(self) -> Result<(Vec<ReverseBucket>, Option<TempDir>)> {
         let mut buckets = Vec::with_capacity(self.buckets.len());
         for mutex in self.buckets {
-            let mut bucket = mutex.into_inner();
-            bucket.finish_writing()?;
-            buckets.push(bucket);
+            buckets.push(mutex.into_inner());
         }
         let spill_dir = self.spill_dir.into_inner();
         Ok((buckets, spill_dir))
@@ -1165,7 +1170,13 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let rec_bytes = size_of::<ReversePartitionRecord>();
         // Budget holds 10 records; target after spill is 5 records.
-        let collector = ReverseBucketCollector::new_with_budget(3, true, tmp.path(), rec_bytes * 10);
+        let collector = ReverseBucketCollector::new_with_budget(
+            3,
+            true,
+            tmp.path(),
+            rec_bytes * 10,
+            rec_bytes * 4,
+        );
 
         let mut local = vec![Vec::new(); 3];
         // Bucket 0: 1 record, Bucket 1: 9 records (largest), Bucket 2: 2 records => total 12 > 10.
@@ -1205,6 +1216,70 @@ mod tests {
         expected.extend(200..209);
         expected.sort_unstable();
         assert_eq!(srcs, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_bucket_multi_flush_concatenated_frames_and_local_shrink() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let rec_bytes = size_of::<ReversePartitionRecord>();
+        let collector = ReverseBucketCollector::new_with_budget(
+            2,
+            true,
+            tmp.path(),
+            rec_bytes * 3,
+            rec_bytes * 2,
+        );
+
+        let mut local = vec![Vec::new(); 2];
+        let mut prev_len = 0u64;
+        for flush_idx in 0..4u64 {
+            local[0].reserve(16);
+            for j in 0..4u64 {
+                let src_id = flush_idx * 100 + j;
+                local[0].push(sample_record(j, src_id, (src_id + 1) as i64));
+            }
+            collector.flush_local(&mut local)?;
+            assert_eq!(local[0].capacity(), 0);
+            let bucket = collector.buckets[0].lock();
+            let path = bucket
+                .spill_path
+                .as_ref()
+                .expect("bucket 0 must spill on each flush");
+            let len = std::fs::metadata(path)?.len();
+            assert!(
+                len > prev_len,
+                "flush {flush_idx} must append a complete flushed LZ4 frame ({len} > {prev_len})"
+            );
+            prev_len = len;
+            assert_eq!(bucket.mem.capacity(), 0);
+        }
+
+        // Also test shrinking local capacity when appending to a non-empty bucket.
+        local[1].push(sample_record(0, 900, 901));
+        collector.flush_local(&mut local)?;
+        local[1].reserve(16);
+        local[1].push(sample_record(1, 901, 902));
+        collector.flush_local(&mut local)?;
+        assert_eq!(local[1].capacity(), 0);
+
+        let (mut buckets, _spill_dir) = collector.finish_writing()?;
+        let b0 = buckets.remove(0).into_records(true)?;
+        assert_eq!(b0.len(), 16);
+        for (idx, rec) in b0.iter().enumerate() {
+            let flush_idx = (idx / 4) as u64;
+            let j = (idx % 4) as u64;
+            let expected_src = flush_idx * 100 + j;
+            assert_eq!(rec.dst_local, j);
+            assert_eq!(rec.interval.src_id, expected_src);
+            assert_eq!(rec.interval.t_start, (expected_src + 1) as i64);
+            assert_eq!(rec.interval.sort_key, expected_src.wrapping_mul(7));
+        }
+
+        let b1 = buckets.remove(0).into_records(true)?;
+        assert_eq!(b1.len(), 2);
+        assert_eq!(b1[0].interval.src_id, 900);
+        assert_eq!(b1[1].interval.src_id, 901);
         Ok(())
     }
 }

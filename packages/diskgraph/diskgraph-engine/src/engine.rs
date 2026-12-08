@@ -618,9 +618,9 @@ impl DiskGraphEngine {
             vec![None; engine.id_to_rel_name.len()];
         for (rel_id, rel) in merged.iter().enumerate() {
             if let Some(rel_ev) = reader.edge_versions(&rel.name) {
-                let table = reader.table(&rel.src_type).ok_or_else(|| {
-                    EngineError::Internal(format!("reader missing src table {}", rel.src_type))
-                })?;
+                let Some(table) = reader.table(&rel.src_type) else {
+                    continue;
+                };
                 let mut shards = Vec::with_capacity(table.shard_count());
                 for s in 0..table.shard_count() {
                     let (min_id, max_id) = table.shard_id_range(s).unwrap();
@@ -2960,35 +2960,33 @@ impl DiskGraphEngine {
             .get(rel_id)
             .and_then(|d: &Option<SortKeyDecoder>| d.as_ref());
 
-        let edge_visible = |dst_global_id: u64, sort_key: u64| -> bool {
-            if cutoff.is_some_and(|c| !c.visible(dst_global_id)) {
-                return false;
-            }
-            !(ev.has_sort_key()
-                && decoder.is_some_and(|dec| dec.decode(sort_key).0.is_some_and(|ts| ts > tau)))
-        };
-
         match ev.direction() {
             EdgeVersionDirection::Forward => {
                 if let Some(Some((dst_global_id, sort_key))) = ev
                     .forward_override_at(local_id, tau)
                     .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?
                 {
-                    if edge_visible(dst_global_id, sort_key) {
+                    let visible = cutoff.is_none_or(|c| c.visible(dst_global_id))
+                        && !(ev.has_sort_key()
+                            && decoder
+                                .is_some_and(|dec| dec.decode(sort_key).0.is_some_and(|ts| ts > tau)));
+                    if visible {
                         on_edge(dst_global_id)?;
                     }
                 }
                 Ok(())
             }
             EdgeVersionDirection::Reverse => {
+                // `reverse_visit_at` already skips `ts > tau` via `find_reverse_start`,
+                // so only the optional destination node cutoff needs checking here.
                 let mut callback_err: Option<EngineError> = None;
                 let visit_res = ev.reverse_visit_at(
                     local_id,
                     tau,
                     decoder,
                     Some(k),
-                    |dst_global_id, sort_key| {
-                        if !edge_visible(dst_global_id, sort_key) {
+                    |dst_global_id, _sort_key| {
+                        if cutoff.is_some_and(|c| !c.visible(dst_global_id)) {
                             return Ok(false);
                         }
                         if let Err(err) = on_edge(dst_global_id) {

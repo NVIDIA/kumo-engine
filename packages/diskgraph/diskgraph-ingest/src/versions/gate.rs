@@ -145,6 +145,10 @@ pub(super) fn prepare_gate(
     options: &VersionsOptions,
 ) -> Result<PreparedGate> {
     ensure!(
+        options.mem_budget_mb != Some(0),
+        "mem_budget_mb must be >= 1"
+    );
+    ensure!(
         spec.audit_log.is_none(),
         "unified top-level audit_log is currently supported only in event_table mode"
     );

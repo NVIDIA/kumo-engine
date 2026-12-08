@@ -160,9 +160,10 @@ def test_versions_mutable_foreign_key_end_to_end_pit_traversal(tmp_path):
         ],
     })
 
-    # Default allow_mutable_fkeys=False refuses FK mutations in mode="versions".
+    # Default allow_mutable_fkeys=False refuses FK mutations in mode="versions"
+    # and guides callers to pass allow_mutable_fkeys=True.
     refused_idx = tmp_path / "ver_refused_idx"
-    with pytest.raises(diskgraph.DiskgraphDataError):
+    with pytest.raises(diskgraph.DiskgraphDataError, match="allow_mutable_fkeys=True"):
         diskgraph.ingest_with_history(cfg, hist, str(refused_idx), mode="versions")
     assert not (refused_idx / "versions").exists()
 
@@ -479,3 +480,15 @@ def test_build_versions_mem_budget_spill_pit_reads(tmp_path):
         nf_a, _, _ = _sample_all(engine, {"groups": [g_nid[1]]}, rev_plan, {"groups": [1_200]}, fused=True)
         assert nf_b.get("tickets", set()) == exp_before
         assert nf_a.get("tickets", set()) == exp_after
+
+    # mem_budget_mb=0 must be rejected with DiskgraphConfigError in both entrypoints.
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="mem_budget_mb must be >= 1"):
+        diskgraph.build_versions(str(idx_bv), hist, allow_mutable_fkeys=True, mem_budget_mb=0)
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="mem_budget_mb must be >= 1"):
+        diskgraph.ingest_with_history(
+            cfg, hist, str(tmp_path / "idx_m0"), mode="versions", allow_mutable_fkeys=True, mem_budget_mb=0
+        )
+
+    # Positional argument compatibility: build_versions(index_dir, history_json, allow_mutable_fkeys, mem_budget_mb)
+    rep_pos = json.loads(diskgraph.build_versions(str(idx_bv), hist, True, 1))
+    assert rep_pos == rep_unspilled

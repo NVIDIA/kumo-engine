@@ -60,6 +60,12 @@ pub(crate) fn edge_version_override(
     let Some(rel_ev) = src_table.edge_versions_for_relation(relation_idx) else {
         return Ok(None);
     };
+    let tau = tau.ok_or_else(|| {
+        TTGenError::InvalidPlan(format!(
+            "mutable foreign-key relation on table '{}' requires an anchor timestamp",
+            src_table.node_type()
+        ))
+    })?;
     let (shard_idx, local) = src_table.shard_for_node(src_node).ok_or_else(|| {
         TTGenError::SystemError(format!("node id {src_node} not in shard ranges"))
     })?;
@@ -69,12 +75,6 @@ pub(crate) fn edge_version_override(
     if !shard_ev.contains(local).map_err(sidecar_error)? {
         return Ok(None);
     }
-    let tau = tau.ok_or_else(|| {
-        TTGenError::InvalidPlan(format!(
-            "mutable foreign-key relation on table '{}' requires an anchor timestamp",
-            src_table.node_type()
-        ))
-    })?;
     Ok(Some((Arc::clone(shard_ev), local, tau)))
 }
 

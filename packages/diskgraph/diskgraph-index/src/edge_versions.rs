@@ -11,7 +11,7 @@ use diskgraph_core::sortkey::SortKeyDecoder;
 use diskgraph_core::time::TimeUnit;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -868,6 +868,14 @@ impl EdgeVersions {
         root: &Path,
         metadata: &DatasetMetadata,
     ) -> Result<HashMap<String, RelationEdgeVersions>> {
+        Self::load_filtered(root, metadata, None)
+    }
+
+    pub fn load_filtered(
+        root: &Path,
+        metadata: &DatasetMetadata,
+        only_tables: Option<&HashSet<String>>,
+    ) -> Result<HashMap<String, RelationEdgeVersions>> {
         let edges_root = root.join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
         let manifest_path = edges_root.join(EDGE_VERSIONS_MANIFEST_FILENAME);
         let bytes = match fs::read(&manifest_path) {
@@ -893,6 +901,11 @@ impl EdgeVersions {
 
         let mut relations = HashMap::new();
         for (rel_name, rel_meta) in manifest.relations {
+            if let Some(only) = only_tables {
+                if !only.contains(&rel_meta.src_type) {
+                    continue;
+                }
+            }
             let edge_rel = metadata
                 .edge_relations
                 .iter()

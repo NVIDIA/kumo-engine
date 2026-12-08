@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,19 +35,24 @@ use tempfile::TempDir;
 use super::gate::{GatedTable, Refusal, NULL_VALUE};
 use super::roles::{column_roles_with_fkeys, ColumnRoles};
 use super::spec::AuditLogSpec;
-use super::{changed_at_text, reasons, CellChange, RefusalSample, VersionsOptions, VersionsReport};
+use super::{
+    changed_at_text, reasons, CellChange, MultiFrameDecoder, RefusalSample, VersionsOptions,
+    VersionsReport,
+};
 use crate::graph_config::{GraphConfig, TableSpec};
 
 pub(super) const DEFAULT_VERSIONS_MEM_BUDGET_MB: usize = 512;
 const SPILL_RECORD_HEADER_BYTES: usize = 44;
 const SPILL_NULL_STR_LEN: u32 = u32::MAX;
+const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
 
-pub(super) fn versions_mem_budget_bytes(options: &VersionsOptions) -> usize {
-    options
-        .mem_budget_mb
-        .unwrap_or(DEFAULT_VERSIONS_MEM_BUDGET_MB)
-        .max(1)
-        .saturating_mul(1024 * 1024)
+pub(super) fn versions_mem_budget_bytes(options: &VersionsOptions) -> Result<usize> {
+    let mb = match options.mem_budget_mb {
+        Some(0) => bail!("mem_budget_mb must be >= 1"),
+        Some(mb) => mb,
+        None => DEFAULT_VERSIONS_MEM_BUDGET_MB,
+    };
+    Ok(mb.saturating_mul(1024 * 1024))
 }
 
 type Dictionary = gxhash::HashMap<Box<str>, (u32, u64)>;
@@ -118,6 +123,7 @@ pub(super) struct AuditTable<'a> {
     pk_idx: usize,
     reader: &'a TableReader,
     roles: ColumnRoles,
+    col_indices: gxhash::HashMap<&'a str, usize>,
     create_idx: Option<usize>,
     clock: TimeUnit,
     access: RowAccess<'static>,
@@ -137,12 +143,19 @@ impl<'a> AuditTable<'a> {
     ) -> Result<Self> {
         let mut hints = vec![RowAccessHints::default(); 5];
         hints[0] = crate::build_row_access_hints(table).swap_remove(pk_idx);
+        let col_indices = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.name.as_str(), idx))
+            .collect();
         Ok(Self {
             name: &table.name,
             table,
             pk_idx,
             reader,
             roles: column_roles_with_fkeys(config, metadata, table, allow_mutable_fkeys)?,
+            col_indices,
             create_idx: table
                 .create_time
                 .as_ref()
@@ -312,7 +325,7 @@ impl<'a> AuditTable<'a> {
         if let Some(&(reason, role)) = self.roles.get(column) {
             return refuse(reason, format!("{column} is {role} of table {}", self.name));
         }
-        let Some(column_index) = table.columns.iter().position(|c| c.name == column) else {
+        let Some(&column_index) = self.col_indices.get(column) else {
             let detail = format!("{} has no column {column}", self.name);
             return refuse(reasons::NEW_COLUMN, detail);
         };
@@ -387,7 +400,6 @@ fn collect_row_groups(
 
 pub(super) struct AuditShardBucket {
     mem: Vec<u8>,
-    spill_writer: Option<BufWriter<FrameEncoder<File>>>,
     spill_path: Option<PathBuf>,
     spilled_bytes: u64,
     record_count: u64,
@@ -397,7 +409,6 @@ impl AuditShardBucket {
     fn new() -> Self {
         Self {
             mem: Vec::new(),
-            spill_writer: None,
             spill_path: None,
             spilled_bytes: 0,
             record_count: 0,
@@ -417,40 +428,35 @@ impl AuditShardBucket {
         if self.mem.is_empty() {
             return Ok(0);
         }
-        if self.spill_writer.is_none() {
-            let path = {
-                let mut guard = spill_dir.lock();
-                let dir = match guard.as_ref() {
-                    Some(dir) => dir,
-                    None => guard.insert(
-                        tempfile::Builder::new()
-                            .prefix(".versions-audit-spill-")
-                            .tempdir_in(spill_parent)?,
-                    ),
+        let path = match &self.spill_path {
+            Some(path) => path.clone(),
+            None => {
+                let path = {
+                    let mut guard = spill_dir.lock();
+                    let dir = match guard.as_ref() {
+                        Some(dir) => dir,
+                        None => guard.insert(
+                            tempfile::Builder::new()
+                                .prefix(".versions-audit-spill-")
+                                .tempdir_in(spill_parent)?,
+                        ),
+                    };
+                    dir.path().join(format!("bucket-{bucket_idx:06}.lz4"))
                 };
-                dir.path().join(format!("bucket-{bucket_idx:06}.lz4"))
-            };
-            let file = File::create(&path)?;
-            self.spill_writer = Some(BufWriter::new(FrameEncoder::new(file)));
-            self.spill_path = Some(path);
-        }
-        let writer = self.spill_writer.as_mut().expect("spill_writer initialized");
+                self.spill_path = Some(path.clone());
+                path
+            }
+        };
         let drained = std::mem::take(&mut self.mem);
         let freed = drained.len();
-        writer.write_all(&drained)?;
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let cap = SPILL_WRITE_BUF_BYTES.min(freed.max(4096));
+        let mut encoder = FrameEncoder::new(BufWriter::with_capacity(cap, file));
+        encoder.write_all(&drained)?;
+        let mut inner = encoder.finish()?;
+        inner.flush()?;
         self.spilled_bytes += freed as u64;
         Ok(freed)
-    }
-
-    fn finish_writing(&mut self) -> Result<()> {
-        if let Some(mut writer) = self.spill_writer.take() {
-            writer.flush()?;
-            let encoder = writer
-                .into_inner()
-                .map_err(|e| anyhow!("flush audit spill buffer: {}", e.error()))?;
-            encoder.finish()?;
-        }
-        Ok(())
     }
 
     pub(super) fn into_gated_shard(self, num_cols: usize) -> Result<GatedTable> {
@@ -461,7 +467,9 @@ impl AuditShardBucket {
 
         if let Some(path) = &self.spill_path {
             let file = File::open(path)?;
-            let mut reader = BufReader::new(FrameDecoder::new(file));
+            let mut reader = BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(
+                file,
+            ))));
             decode_spill_records(&mut reader, &mut changes, &mut dicts, &mut str_buf)?;
             let _ = std::fs::remove_file(path);
         }
@@ -496,7 +504,6 @@ impl AuditShardBucket {
 pub(super) struct FinishedAuditSpill {
     pub table_buckets: Vec<Vec<AuditShardBucket>>,
     pub table_changed: Vec<Vec<bool>>,
-    pub any_spilled: bool,
     pub _spill_dir: Option<TempDir>,
 }
 
@@ -617,14 +624,8 @@ impl AuditSpillCollector {
 
     pub(super) fn finish_writing(self) -> Result<FinishedAuditSpill> {
         let mut all_buckets = Vec::with_capacity(self.buckets.len());
-        let mut any_spilled = false;
         for mutex in self.buckets {
-            let mut bucket = mutex.into_inner();
-            bucket.finish_writing()?;
-            if bucket.spilled_bytes > 0 {
-                any_spilled = true;
-            }
-            all_buckets.push(bucket);
+            all_buckets.push(mutex.into_inner());
         }
         let mut iter = all_buckets.into_iter();
         let mut table_buckets = Vec::with_capacity(self.shard_counts.len());
@@ -640,7 +641,6 @@ impl AuditSpillCollector {
         Ok(FinishedAuditSpill {
             table_buckets,
             table_changed,
-            any_spilled,
             _spill_dir: spill_dir,
         })
     }
@@ -1305,7 +1305,6 @@ mod tests {
         assert!(collector.buffered_bytes.load(Ordering::Acquire) <= 200);
 
         let finished = collector.finish_writing()?;
-        assert!(finished.any_spilled);
         let buckets = finished.table_buckets.into_iter().next().unwrap();
         assert_eq!(buckets[0].spilled_bytes, 0);
         assert!(buckets[1].spilled_bytes > 0);
@@ -1333,5 +1332,74 @@ mod tests {
         assert_eq!(g2.changes.len(), 2);
         assert_eq!(g2.text(1, g2.changes[1].new_value), Some("z"));
         Ok(())
+    }
+
+    #[test]
+    fn audit_spill_multi_flush_concatenated_frames_and_zero_idle_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        // Tiny budget forces multiple separate spill flushes to the same bucket.
+        let collector = AuditSpillCollector::new(&[(2, 2)], tmp.path(), 120);
+        let mut local = vec![(0usize, Vec::new(), 0u64), (1usize, Vec::new(), 0u64)];
+
+        let mut prev_len = 0u64;
+        for flush_idx in 0..4u64 {
+            for j in 0..3u64 {
+                let id = flush_idx * 10 + j;
+                append_spill_record(
+                    &mut local[0].1,
+                    id,
+                    1_000 + i128::from(id),
+                    id,
+                    (id % 2) as u32,
+                    Some("before_value_payload"),
+                    Some(&format!("after_{id}")),
+                )?;
+                local[0].2 += 1;
+            }
+            collector.flush_local(&mut local)?;
+            let bucket = collector.buckets[0].lock();
+            let path = bucket
+                .spill_path
+                .as_ref()
+                .expect("bucket 0 must spill on each flush");
+            let len = std::fs::metadata(path)?.len();
+            assert!(
+                len > prev_len,
+                "flush {flush_idx} must append a complete flushed LZ4 frame ({len} > {prev_len})"
+            );
+            prev_len = len;
+            assert_eq!(bucket.mem.capacity(), 0);
+        }
+
+        let finished = collector.finish_writing()?;
+        let mut buckets = finished.table_buckets.into_iter().next().unwrap();
+        assert!(buckets[0].spilled_bytes > 0);
+        let g0 = buckets.remove(0).into_gated_shard(2)?;
+        assert_eq!(g0.changes.len(), 12);
+        for (idx, ch) in g0.changes.iter().enumerate() {
+            let flush_idx = (idx / 3) as u64;
+            let j = (idx % 3) as u64;
+            let expected_id = flush_idx * 10 + j;
+            assert_eq!(ch.node_id, expected_id);
+            assert_eq!(
+                g0.text(ch.column_index, ch.old_value),
+                Some("before_value_payload")
+            );
+            assert_eq!(
+                g0.text(ch.column_index, ch.new_value),
+                Some(format!("after_{expected_id}").as_str())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn versions_mem_budget_rejects_zero() {
+        let err = versions_mem_budget_bytes(&VersionsOptions {
+            allow_mutable_fkeys: false,
+            mem_budget_mb: Some(0),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("mem_budget_mb must be >= 1"));
     }
 }

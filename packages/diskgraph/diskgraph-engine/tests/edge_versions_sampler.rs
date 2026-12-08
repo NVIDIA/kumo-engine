@@ -871,3 +871,25 @@ fn engine_load_refuses_edge_versioned_index() {
         "unexpected error: {err:?}"
     );
 }
+
+#[test]
+fn engine_from_reader_supports_open_subset_with_edge_versions() {
+    let fx = EdgeVersionsFixture::new();
+    let meta_path = fx.root.join("index_metadata.json");
+
+    for (keep_table, expected_rel, skipped_rel) in [
+        ("orders", "orders_to_users", "users_to_orders"),
+        ("users", "users_to_orders", "orders_to_users"),
+    ] {
+        let only = std::collections::HashSet::from([keep_table.to_string()]);
+        let subset_reader =
+            Arc::new(GraphIndexReader::open_subset(&meta_path, &fx.root, &only).unwrap());
+        assert!(subset_reader.edge_versions(expected_rel).is_some());
+        assert!(subset_reader.edge_versions(skipped_rel).is_none());
+
+        let engine = DiskGraphEngine::from_reader(Arc::clone(&subset_reader), Some(7), Some(1))
+            .expect("from_reader must succeed on open_subset with _edges sidecar");
+        assert!(engine.node_type_to_id.contains_key(keep_table));
+        assert_eq!(engine.node_type_to_id.len(), 1);
+    }
+}

@@ -911,7 +911,7 @@ pub(crate) fn refuse_versioned_edges(path: &[ResolvedEdge], site: &str) -> TTGen
                 .map(|rel| rel.name.as_str())
                 .unwrap_or("<unknown>");
             return Err(TTGenError::InvalidPlan(format!(
-                "cannot run {site} over mutable foreign-key relation '{rel_name}' in v1"
+                "cannot run {site} over mutable foreign-key relation '{rel_name}'"
             )));
         }
     }
@@ -978,7 +978,7 @@ fn refuse_versioned_stage_filter_edges(
 fn refuse_versioned_op_edges<U: UnitSystem>(
     op: &ResolvedOp<U>,
     has_temporal: bool,
-    force_refuse: bool,
+    forced_site: Option<&str>,
 ) -> TTGenResult<()> {
     match op {
         ResolvedOp::Aggregate(ResolvedAggregate {
@@ -993,13 +993,13 @@ fn refuse_versioned_op_edges<U: UnitSystem>(
             row_filter,
             ..
         }) => {
-            let site = if force_refuse || window.is_some() {
+            let site = forced_site.or(if window.is_some() {
                 Some("a windowed aggregation")
             } else if !has_temporal {
                 Some("a non-temporal aggregation")
             } else {
                 None
-            };
+            });
             if let Some(site) = site {
                 refuse_versioned_edges(path, site)?;
                 if let Some(filter) = row_filter {
@@ -1008,13 +1008,24 @@ fn refuse_versioned_op_edges<U: UnitSystem>(
             }
             Ok(())
         }
-        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. })
-        | ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
-            refuse_versioned_op_edges(target_op, has_temporal, true)
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. }) => {
+            refuse_versioned_op_edges(
+                target_op,
+                has_temporal,
+                Some(forced_site.unwrap_or("an autoregression target")),
+            )
+        }
+        ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            refuse_versioned_op_edges(
+                target_op,
+                has_temporal,
+                Some(forced_site.unwrap_or("a future-labels target")),
+            )
         }
         ResolvedOp::Column(col) => {
-            if force_refuse || !has_temporal {
-                refuse_versioned_edges(&col.path, "a non-temporal column op")?;
+            let site = forced_site.or((!has_temporal).then_some("a non-temporal column op"));
+            if let Some(site) = site {
+                refuse_versioned_edges(&col.path, site)?;
             }
             Ok(())
         }
@@ -1040,7 +1051,7 @@ fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<
     for stage in &plan.stages {
         for op in &stage.ops {
             refuse_changed_op(op, columns, &plan.label_aliases)?;
-            refuse_versioned_op_edges(op, plan.has_temporal, false)?;
+            refuse_versioned_op_edges(op, plan.has_temporal, None)?;
         }
         if let Some(filter) = &stage.filter {
             refuse_changed_stage_filter(filter, columns)?;

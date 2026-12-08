@@ -1356,3 +1356,57 @@ fn corrupt_edge_version_sidecar_propagates_error_in_ttgen() {
         "unexpected aggregate path error: {err}"
     );
 }
+
+#[test]
+fn autoregression_and_future_labels_ops_report_accurate_site() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    write_edge_versions(&index, false);
+
+    let agg_target = json!({
+        "aggregate": {
+            "alias": "cnt",
+            "path": [products_edge()],
+            "func": "count",
+            "window": null,
+        }
+    });
+
+    let ar_plan = order_plan(json!([{
+        "ops": [{
+            "autoregression": {
+                "alias": "ar_cnt",
+                "target_op": agg_target,
+                "lag_offsets": [-1000],
+            }
+        }]
+    }]));
+    let ar_err = execute(&ar_plan, &index, "TARGET1").unwrap_err().to_string();
+    assert!(
+        ar_err.contains("cannot run an autoregression target over mutable foreign-key relation"),
+        "unexpected autoregression error: {ar_err}"
+    );
+    assert!(
+        !ar_err.contains("in v1"),
+        "error should not mention internal v1: {ar_err}"
+    );
+
+    let fl_plan = order_plan(json!([{
+        "ops": [{
+            "future_labels": {
+                "alias": "fl_cnt",
+                "target_op": agg_target,
+                "future_offsets": [0],
+            }
+        }]
+    }]));
+    let fl_err = execute(&fl_plan, &index, "TARGET1").unwrap_err().to_string();
+    assert!(
+        fl_err.contains("cannot run a future-labels target over mutable foreign-key relation"),
+        "unexpected future_labels error: {fl_err}"
+    );
+    assert!(
+        !fl_err.contains("in v1"),
+        "error should not mention internal v1: {fl_err}"
+    );
+}

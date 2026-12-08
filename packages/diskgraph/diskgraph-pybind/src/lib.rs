@@ -1703,6 +1703,9 @@ fn build_versions(
     allow_mutable_fkeys: bool,
     mem_budget_mb: Option<usize>,
 ) -> PyResult<String> {
+    if mem_budget_mb == Some(0) {
+        return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+    }
     let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let options = diskgraph_ingest::versions::VersionsOptions {

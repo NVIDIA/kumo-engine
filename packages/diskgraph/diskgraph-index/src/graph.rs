@@ -1092,7 +1092,7 @@ impl GraphIndexReader {
             HashMap::new()
         };
         let edge_versions: HashMap<String, Arc<RelationEdgeVersions>> = if load_versions {
-            EdgeVersions::load_all(root, &metadata)?
+            EdgeVersions::load_filtered(root, &metadata, only_tables)?
                 .into_iter()
                 .map(|(name, rel)| (name, Arc::new(rel)))
                 .collect()
