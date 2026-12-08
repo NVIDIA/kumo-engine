@@ -144,7 +144,7 @@ services:
 
     # --- Temporal (Postgres persistence) ---
     temporal-schema:
-        image: ${TEMPORAL_ADMIN_TOOLS_IMAGE:-temporalio/admin-tools:1.31.1}
+        image: ${TEMPORAL_ADMIN_TOOLS_IMAGE:-temporalio/admin-tools:1.31.6}
         container_name: ${STACK:-kumo}-temporal-schema
         networks: [kumo]
         restart: "no"
@@ -225,7 +225,7 @@ services:
                   /etc/temporal/schema/postgresql/v12/visibility/versioned
 
     temporal:
-        image: ${TEMPORAL_SERVER_IMAGE:-temporalio/server:1.31.1}
+        image: ${TEMPORAL_SERVER_IMAGE:-temporalio/server:1.31.6}
         container_name: ${STACK:-kumo}-temporal
         networks: [kumo]
         restart: unless-stopped
@@ -263,7 +263,7 @@ services:
             start_period: 300s
 
     temporal-namespace:
-        image: ${TEMPORAL_ADMIN_TOOLS_IMAGE:-temporalio/admin-tools:1.31.1}
+        image: ${TEMPORAL_ADMIN_TOOLS_IMAGE:-temporalio/admin-tools:1.31.6}
         container_name: ${STACK:-kumo}-temporal-namespace
         networks: [kumo]
         restart: "no"

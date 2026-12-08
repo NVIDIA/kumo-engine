@@ -132,7 +132,7 @@ services:
 
     # --- Temporal (Postgres persistence) ---
     temporal-schema:
-        image: temporalio/admin-tools:1.31.1@sha256:0fa94393f6254dea05df1cdacb7a8ee95f6fb51a2ffbde0c6847a73037f788c7
+        image: temporalio/admin-tools:1.31.6@sha256:10ccabb5c28048ea4b7c09c1a42e3a74e13d6a13984058fa017eadfe637ef983
         logging: *default-logging
         depends_on:
             kumo-bootstrap:
@@ -202,7 +202,7 @@ services:
                   /etc/temporal/schema/postgresql/v12/visibility/versioned
 
     temporal:
-        image: temporalio/server:1.31.1@sha256:5728db90c9883f5b2a7b8ea0bcdfb84edbc9f6c14479cd3354957aa77d4b8bac
+        image: temporalio/server:1.31.6@sha256:360a1f7a00089b5fc724bf5d1351f192a258d584723d6afaf84a5f3166aaf4a9
         restart: unless-stopped
         logging: *default-logging
         depends_on:
@@ -229,7 +229,7 @@ services:
             test: ["CMD", "nc", "-z", "-w", "3", "localhost", "7233"]
 
     temporal-namespace:
-        image: temporalio/admin-tools:1.31.1@sha256:0fa94393f6254dea05df1cdacb7a8ee95f6fb51a2ffbde0c6847a73037f788c7
+        image: temporalio/admin-tools:1.31.6@sha256:10ccabb5c28048ea4b7c09c1a42e3a74e13d6a13984058fa017eadfe637ef983
         logging: *default-logging
         depends_on:
             temporal:
