@@ -24,13 +24,6 @@ pub(super) fn column_roles(
 pub(super) fn config_column_roles(
     config: &GraphConfig,
     table: &TableSpec,
-) -> Result<ColumnRoles> {
-    config_column_roles_with_fkeys(config, table, false)
-}
-
-pub(super) fn config_column_roles_with_fkeys(
-    config: &GraphConfig,
-    table: &TableSpec,
     allow_mutable_fkeys: bool,
 ) -> Result<ColumnRoles> {
     let sort_keys = sort_key_columns(config, None, table)?;

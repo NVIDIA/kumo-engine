@@ -26,12 +26,19 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use super::audit::{ceil_ticks, cell_text, changed_at_nanos, is_null, str_at, timestamp_ns_at};
-use super::event_types::*;
-use super::gate::{check_config, table_sample};
-use super::roles::{config_column_roles, config_column_roles_with_fkeys};
+use super::audit::{ceil_ticks, cell_text, changed_at_nanos, is_null, text_at, timestamp_ns_at};
+use super::event_types::{
+    build_event_schema, cell_values_equal, clock_to_timestamp_unit, compute_timeless_v0_timestamp,
+    floor_ticks, format_pk_bytes, parse_audit_string, read_cell_value, AuditRec, BaseRec,
+    CellValue, EventBatchBuilder,
+};
+use super::gate::{check_config, check_table_spec, table_sample};
+use super::roles::config_column_roles;
 use super::spec::{AuditLogSpec, HistorySpec, UnifiedAuditLogSpec};
-use super::{reasons, RefusalGroup, RefusalSample, TableCounts, VersionsReport, VersionsStatus};
+use super::{
+    changed_at_text, reasons, RefusalGroup, RefusalSample, TableCounts, VersionsReport,
+    VersionsStatus, SAMPLES,
+};
 use crate::errors::VersionsGateError;
 use crate::graph_config::{
     ColumnSpec, DataSource, DirectionSpec, FKeySpec, GraphConfig, IngestedType, SemanticType,
@@ -410,26 +417,6 @@ struct TablePlan<'a> {
     base_tasks: Vec<BaseRgTask>,
 }
 
-fn check_table_eligible<'a>(
-    name: &str,
-    config: &'a GraphConfig,
-) -> std::result::Result<(&'a TableSpec, usize), (&'static str, String)> {
-    let Some(table) = config.tables.iter().find(|t| t.name == name) else {
-        return Err((reasons::UNKNOWN_TABLE, format!("the config has no table {name}")));
-    };
-    if table.edge_table.is_some() {
-        return Err((reasons::EDGE_TABLE, format!("{name} is an edge table")));
-    }
-    let pk_idx = table.primary_key.as_ref()
-        .and_then(|pk| table.columns.iter().position(|c| &c.name == pk))
-        .ok_or_else(|| (reasons::NO_PK_MAP, format!("{name} has no primary key")))?;
-    let pk = &table.columns[pk_idx];
-    if matches!(pk.ingested_dtype, IngestedType::Float32 | IngestedType::Float64) {
-        return Err((reasons::FLOAT_PK, format!("primary key {} is {:?}", pk.name, pk.ingested_dtype)));
-    }
-    Ok((table, pk_idx))
-}
-
 fn open_rg_reader(path: &str, col_names: &[&str], rg_idx: usize) -> Result<ParquetRecordBatchReader> {
     let file = File::open(path).with_context(|| format!("open parquet {path}"))?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file).with_context(|| format!("read parquet {path}"))?;
@@ -480,8 +467,8 @@ fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
         let col_arr = batch.column_by_name(&task.cols.column).ok_or_else(|| anyhow!("missing {}", task.cols.column))?;
         let tbl_arr = task.cols.table_col.as_ref().map(|tc| batch.column_by_name(tc).ok_or_else(|| anyhow!("missing {tc}"))).transpose()?;
         for row in 0..batch.num_rows() {
-            let t_key = tbl_arr.map(|a| str_at(a, row)).transpose()?.flatten();
-            let c_key = str_at(col_arr, row).with_context(|| format!("audit log {} column {}", task.path, task.cols.column))?;
+            let t_key = tbl_arr.map(|a| text_at(a, row)).transpose()?.flatten();
+            let c_key = text_at(col_arr, row).with_context(|| format!("audit log {} column {}", task.path, task.cols.column))?;
             let (null_col_cnt, cmap) = match t_key {
                 None => &mut null_table,
                 Some(t) => {
@@ -558,7 +545,7 @@ fn prescan<'a>(
                 }
                 continue;
             };
-            match check_table_eligible(&name, config) {
+            match check_table_spec(&name, config) {
                 Ok((table, pk_idx)) => discovered.push(Discovered {
                     table, pk_idx, col_counts, changed_at_col: unified.changed_at.clone(), raw_tasks: Vec::new(),
                 }),
@@ -631,11 +618,7 @@ fn prescan<'a>(
         ensure!(existing_ci.insert(event_table_name.to_lowercase()), "generated event table name '{event_table_name}' collides with an existing table in config");
         ensure!(matches!(d.table.source, DataSource::Parquet { .. }), "event_table mode currently requires a local Parquet source for table '{}'", d.table.name);
 
-        let roles = if options.allow_mutable_fkeys {
-            config_column_roles_with_fkeys(config, d.table, true)?
-        } else {
-            config_column_roles(config, d.table)?
-        };
+        let roles = config_column_roles(config, d.table, options.allow_mutable_fkeys)?;
         let mut mut_set = BTreeSet::new();
         for (opt_col, &cnt) in &d.col_counts {
             let Some(col_name) = opt_col.as_deref() else {
@@ -902,7 +885,7 @@ fn run_audit_pass(
                     let t_idx = match task.fixed_table_idx {
                         Some(idx) => idx,
                         None => {
-                            let Some(tname) = tbl_arr.as_ref().and_then(|a| str_at(a, row).ok().flatten()) else { continue };
+                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
                             let Some(&idx) = table_name_to_idx.get(tname) else { continue };
                             idx
                         }
@@ -913,9 +896,9 @@ fn run_audit_pass(
                     let acc = &mut st.accesses[t_idx];
                     acc.set_row(row);
 
-                    let column = str_at(&arrays[2], row)?;
-                    let old_value = str_at(&arrays[3], row)?;
-                    let new_value = str_at(&arrays[4], row)?;
+                    let column = text_at(&arrays[2], row)?;
+                    let old_value = text_at(&arrays[3], row)?;
+                    let new_value = text_at(&arrays[4], row)?;
                     let key_text = || cell_text(&arrays[0], row);
                     let ts_text = || cell_text(&arrays[1], row);
 
@@ -1429,7 +1412,7 @@ fn parse_cell(
                     table_name,
                     Some(&col_spec.name),
                     format_pk_bytes(&rec.pk_bytes, pk_spec),
-                    Some(format_ns(rec.raw_ts_ns)),
+                    Some(changed_at_text(rec.raw_ts_ns)),
                     format!("{field_label}: {detail}"),
                 ),
             );
@@ -1460,7 +1443,7 @@ fn verify_chain_val(
             table_name,
             Some(col_name),
             format_pk_bytes(&rec.pk_bytes, pk_spec),
-            Some(format_ns(rec.raw_ts_ns)),
+            Some(changed_at_text(rec.raw_ts_ns)),
             format!("{label}, {exp}"),
         ),
     );
@@ -1579,13 +1562,13 @@ fn merge_join_bucket_into_shard(
                     } else {
                         "change timestamp is not after create_time".into()
                     };
-                    record_refusal(&mut scratch.refusals, reasons::NOT_AFTER_CREATE_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(format_ns(rec.raw_ts_ns)), detail));
+                    record_refusal(&mut scratch.refusals, reasons::NOT_AFTER_CREATE_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), detail));
                     entity_ok = false;
                     continue;
                 }
             }
             if !scratch.seen_cell_time.insert((rec.col_idx, rec.raw_ts_ns)) {
-                record_refusal(&mut scratch.refusals, reasons::DUPLICATE_CELL_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(format_ns(rec.raw_ts_ns)), "another change of this cell has the same changed_at".into()));
+                record_refusal(&mut scratch.refusals, reasons::DUPLICATE_CELL_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), "another change of this cell has the same changed_at".into()));
                 entity_ok = false;
             }
         }
@@ -1758,13 +1741,13 @@ fn make_sample(table: &str, column: Option<&str>, key: Option<String>, changed_a
 fn record_refusal(refusals: &mut BTreeMap<String, RefusalGroup>, reason: &str, sample: RefusalSample) {
     let group = refusals.entry(reason.to_string()).or_default();
     group.count += 1;
-    if group.samples.len() < 5 { group.samples.push(sample); }
+    if group.samples.len() < SAMPLES { group.samples.push(sample); }
 }
 
 fn record_new_row(refusals: &mut BTreeMap<String, RefusalGroup>, plan: &TablePlan<'_>, rec: &AuditRec) {
     let col = plan.col_idx_to_mut_pos.get(&(rec.col_idx as usize)).map(|&pos| plan.mut_specs[pos].name.as_str());
     let pk_spec = &plan.table.columns[plan.pk_idx];
-    record_refusal(refusals, reasons::NEW_ROW, make_sample(&plan.table.name, col, format_pk_bytes(&rec.pk_bytes, pk_spec), Some(format_ns(rec.raw_ts_ns)), "no base row has this key".into()));
+    record_refusal(refusals, reasons::NEW_ROW, make_sample(&plan.table.name, col, format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), "no base row has this key".into()));
 }
 
 fn refuse_n(report: &mut VersionsReport, reason: &str, count: u64, make: impl Fn() -> RefusalSample) {
@@ -1772,7 +1755,7 @@ fn refuse_n(report: &mut VersionsReport, reason: &str, count: u64, make: impl Fn
     report.status = VersionsStatus::Refused;
     let group = report.refusals.entry(reason.to_string()).or_default();
     group.count += count;
-    for _ in 0..5usize.saturating_sub(group.samples.len()).min(count as usize) { group.samples.push(make()); }
+    for _ in 0..SAMPLES.saturating_sub(group.samples.len()).min(count as usize) { group.samples.push(make()); }
 }
 
 fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<String, RefusalGroup>) {
@@ -1780,7 +1763,7 @@ fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<St
         let entry = dst.entry(reason).or_default();
         entry.count += group.count;
         for sample in group.samples {
-            if entry.samples.len() < 5 { entry.samples.push(sample); }
+            if entry.samples.len() < SAMPLES { entry.samples.push(sample); }
         }
     }
 }

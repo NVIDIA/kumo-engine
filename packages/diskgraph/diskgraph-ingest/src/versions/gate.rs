@@ -161,6 +161,14 @@ pub(super) fn check_config<'a>(
     let TableHistory::AuditLog(audit) = history else {
         return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
     };
+    let (table, pk_idx) = check_table_spec(name, config)?;
+    Ok((table, pk_idx, audit))
+}
+
+pub(super) fn check_table_spec<'a>(
+    name: &str,
+    config: &'a GraphConfig,
+) -> std::result::Result<(&'a TableSpec, usize), Refusal> {
     let Some(table) = config.tables.iter().find(|table| table.name == name) else {
         let detail = format!("the config has no table {name}");
         return Err((reasons::UNKNOWN_TABLE, detail));
@@ -179,7 +187,7 @@ pub(super) fn check_config<'a>(
         let detail = format!("primary key {} is {dtype:?}", pk.name);
         return Err((reasons::FLOAT_PK, detail));
     }
-    Ok((table, pk_idx, audit))
+    Ok((table, pk_idx))
 }
 
 fn check_table<'a>(

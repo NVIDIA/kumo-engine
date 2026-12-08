@@ -13,10 +13,10 @@ use arrow_array::builder::*;
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_buffer::i256;
 use arrow_schema::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
-use chrono::{DateTime, SecondsFormat};
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
 use diskgraph_rowpack::RowAccess;
 
+use super::changed_at_text;
 use crate::graph_config::{ColumnSpec, IngestedType, TableSpec, TimestampUnit};
 
 pub(super) fn clock_to_timestamp_unit(clock: TimeUnit) -> TimestampUnit {
@@ -51,13 +51,6 @@ pub(super) fn floor_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     i64::try_from(nanos.div_euclid(i128::from(clock.tick_nanos()))).ok()
 }
 
-pub(super) fn format_ns(nanos: i128) -> String {
-    i64::try_from(nanos.div_euclid(1_000_000_000))
-        .ok()
-        .and_then(|s| DateTime::from_timestamp(s, nanos.rem_euclid(1_000_000_000) as u32))
-        .map_or_else(|| format!("{nanos} ns"), |t| t.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-}
-
 fn decimal_ps(col: &ColumnSpec, decimal_meta: Option<(u8, i8)>, default_p: u32) -> (u8, i8) {
     decimal_meta.unwrap_or((
         col.precision.unwrap_or(default_p) as u8,
@@ -65,7 +58,7 @@ fn decimal_ps(col: &ColumnSpec, decimal_meta: Option<(u8, i8)>, default_p: u32) 
     ))
 }
 
-pub(super) fn arrow_data_type_for_column(col: &ColumnSpec, decimal_meta: Option<(u8, i8)>) -> DataType {
+fn arrow_data_type_for_column(col: &ColumnSpec, decimal_meta: Option<(u8, i8)>) -> DataType {
     let list_of = |dt| DataType::List(Arc::new(Field::new("item", dt, true)));
     match col.ingested_dtype {
         IngestedType::Int8 => DataType::Int8,
@@ -150,7 +143,7 @@ impl CellValue {
             Self::Utf8(v) => v.clone(),
             Self::Binary(v) => format!("bytes({})", v.len()),
             Self::Date32(v) => format!("date({v})"),
-            Self::TimestampNs(v) => format_ns(i128::from(*v)),
+            Self::TimestampNs(v) => changed_at_text(i128::from(*v)),
             Self::Decimal128(v) => v.to_string(),
             Self::Decimal256(v) => i256::from_le_bytes(*v).to_string(),
             Self::Float32List(v) => format!("{v:?}"),

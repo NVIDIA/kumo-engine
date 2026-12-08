@@ -304,7 +304,7 @@ def _w_full_build(p: dict[str, Any]) -> dict[str, Any]:
     if mode == "event_table":
         kw.update({"base_state": p["base_state"], "table_suffix": p["table_suffix"]})
     else:
-        kw["base_state"] = "initial"
+        kw["base_state"] = "latest"
     if p.get("mem_budget_mb") is not None:
         kw["mem_budget_mb"] = int(p["mem_budget_mb"])
     t0 = time.perf_counter()
@@ -530,9 +530,9 @@ def main(argv: list[str] | None = None) -> int:
     built: dict[str, Path] = {}
 
     for mode in modes:
-        if mode == "versions" and args.base_state == "latest":
-            reason = "versions currently requires --base-state initial"
-            print(f"[warn] skipping mode='versions' for --base-state latest ({reason})", file=sys.stderr, flush=True)
+        if mode == "versions" and args.base_state != "latest":
+            reason = "versions requires --base-state latest"
+            print(f"[warn] skipping mode='versions' for --base-state {args.base_state} ({reason})", file=sys.stderr, flush=True)
             results["modes"][mode] = {"skipped": True, "reason": reason}
             continue
         mdir = wdir / mode; mdir.mkdir(parents=True, exist_ok=True)

@@ -432,11 +432,7 @@ pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
     array.is_null(row) || array.data_type() == &DataType::Null
 }
 
-pub(super) fn str_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
-    text_at(array, row)
-}
-
-fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
+pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     if is_null(array, row) {
         return Ok(None);
     }

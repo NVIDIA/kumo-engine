@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -1392,8 +1391,7 @@ def verify_dataset(out_dir: Path) -> dict[str, Any]:
         self_eq = int(np.sum(pc.or_(pc.and_(pc.is_null(sb), pc.is_null(sn)), pc.fill_null(pc.equal(sb, sn), False)).to_numpy(zero_copy_only=False)))
 
         # Verify endpoint matches base table (last newvalue for latest, first oldvalue for initial).
-        base_state = json.loads((out_dir / "dataset_meta.json").read_text(encoding="utf-8")).get("base_state", "latest")
-        if base_state == "initial":
+        if meta_bs == "initial":
             is_end = ~same
             cmp_vals = sb
         else:
@@ -1431,7 +1429,7 @@ def main() -> None:
     ap.add_argument("--scale", type=int, default=1, help="Scale multiplier (1 = ~50K CRs / ~2M audit; 10 = ~500K CRs / ~20M audit)")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory")
     ap.add_argument("--seed", type=int, default=42, help="Random seed")
-    ap.add_argument("--base-state", choices=["latest", "initial"], default="latest", help="Base table state: latest (event_table default) or initial (compatible with versions sidecar)")
+    ap.add_argument("--base-state", choices=["latest", "initial"], default="latest", help="Base table state: latest (default; compatible with versions and event_table) or initial (event_table only)")
     ap.add_argument("--verify", action="store_true", help="Run full verification suite after generation")
     args = ap.parse_args()
 

@@ -1656,6 +1656,16 @@ pub fn ingest(
         .map_err(|e| DiskgraphSystemError::new_err(format!("Failed to serialize stats: {e}")))
 }
 
+fn parse_and_validate_config(config_json: &str) -> PyResult<diskgraph_ingest::GraphConfig> {
+    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
+    config.normalize_multicat_pseudo_list();
+    config
+        .validate()
+        .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
+    Ok(config)
+}
+
 fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::HistorySpec> {
     diskgraph_ingest::versions::HistorySpec::from_json(history_json)
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid history JSON: {e:#}")))
@@ -1685,12 +1695,7 @@ fn materialize_event_tables(
     mem_budget_mb: Option<usize>,
     allow_mutable_fkeys: bool,
 ) -> PyResult<String> {
-    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
-        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
-    config.normalize_multicat_pseudo_list();
-    config
-        .validate()
-        .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
+    let config = parse_and_validate_config(config_json)?;
     let spec = parse_history(history_json)?;
     let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(base_state)
         .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
@@ -1732,12 +1737,7 @@ fn materialize_event_tables(
     partitions=None,
     mem_budget_mb=None,
     allow_mutable_fkeys=false,
-    col_stats=true,
-    cat_count_strategy="hybrid",
-    output_dataplane_dir=None,
-    success_marker_content=None,
-    cutoff_col_stats=None,
-    index_build_id=None,
+    **kwargs
 ))]
 #[allow(clippy::too_many_arguments)]
 fn ingest_with_history(
@@ -1752,40 +1752,19 @@ fn ingest_with_history(
     partitions: Option<usize>,
     mem_budget_mb: Option<usize>,
     allow_mutable_fkeys: bool,
-    col_stats: bool,
-    cat_count_strategy: &str,
-    output_dataplane_dir: Option<&str>,
-    success_marker_content: Option<&str>,
-    cutoff_col_stats: Option<&str>,
-    index_build_id: Option<&str>,
+    kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<String> {
     if mode == "versions" {
-        for (name, present) in [
-            ("output_dataplane_dir", output_dataplane_dir.is_some()),
-            ("success_marker_content", success_marker_content.is_some()),
-        ] {
-            if present {
+        for name in ["output_dataplane_dir", "success_marker_content"] {
+            if kwargs.map_or(Ok(false), |kwargs| kwargs.contains(name))? {
                 return Err(DiskgraphConfigError::new_err(format!(
                     "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
                 )));
             }
         }
     }
-    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
-        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
-    config.normalize_multicat_pseudo_list();
-    config
-        .validate()
-        .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
+    let config = parse_and_validate_config(config_json)?;
     let spec = parse_history(history_json)?;
-
-    let ingest_kwargs = PyDict::new(py);
-    ingest_kwargs.set_item("col_stats", col_stats)?;
-    ingest_kwargs.set_item("cat_count_strategy", cat_count_strategy)?;
-    ingest_kwargs.set_item("output_dataplane_dir", output_dataplane_dir)?;
-    ingest_kwargs.set_item("success_marker_content", success_marker_content)?;
-    ingest_kwargs.set_item("cutoff_col_stats", cutoff_col_stats)?;
-    ingest_kwargs.set_item("index_build_id", index_build_id)?;
 
     match mode {
         "versions" => {
@@ -1804,7 +1783,7 @@ fn ingest_with_history(
             diskgraph_ingest::versions::precheck_history(&config, &spec)
                 .map_err(map_anyhow_err)?;
             let stats: String = wrap_pyfunction!(ingest, py)?
-                .call((config_json, output_dir), Some(&ingest_kwargs))?
+                .call((config_json, output_dir), kwargs)?
                 .extract()?;
             let versions = build_versions(py, output_dir, history_json)?;
             Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
@@ -1858,7 +1837,7 @@ fn ingest_with_history(
             let updated_config_json =
                 serde_json::to_string(&materialized.config).map_err(map_py_err)?;
             let stats: String = wrap_pyfunction!(ingest, py)?
-                .call((updated_config_json.as_str(), output_dir), Some(&ingest_kwargs))?
+                .call((updated_config_json.as_str(), output_dir), kwargs)?
                 .extract()?;
             let report_json = serde_json::to_string(&materialized.report).map_err(map_py_err)?;
             Ok(format!(
