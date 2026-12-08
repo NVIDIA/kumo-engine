@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -95,31 +96,35 @@ def _local_manifest(manifest: str, extension: Path) -> Path:
     return path
 
 
+def _sampler_for_table(restored: TrainingTable, spec: _SamplingSpec) -> _SamplerReplica:
+    """Bind a restored table to a native sampler on its owning node."""
+    if not isinstance(restored, TrainingTable) or restored._ingested_path is None:
+        raise TypeError("Remote sampling requires an ingested training table.")
+    path = _local_manifest(spec.runtime_manifest, restored._ingested_path)
+    native = json.loads(
+        (restored._ingested_path / "diskgraph_manifest.json").read_text()
+    )
+    snapshot = Path(native["graph_index_path"]) / "index_metadata.json"
+    return _SamplerReplica(
+        ReplicaConfig(
+            str(path),
+            str(snapshot),
+            sha256(snapshot.read_bytes()).hexdigest(),
+            sha256(path.read_bytes()).hexdigest(),
+            spec.engine_seed,
+            spec.num_threads,
+            spec.encoder,
+        )
+    )
+
+
 class _ClusterSampler:
     """Restore verified artifacts on the placed node, then sample and encode."""
 
     def __init__(
         self, cluster: ComputeClusterHandle, table: ArtifactHandle, spec: _SamplingSpec
     ) -> None:
-        restored = cluster.load(table)
-        if not isinstance(restored, TrainingTable) or restored._ingested_path is None:
-            raise TypeError("Remote sampling requires an ingested training table.")
-        path = _local_manifest(spec.runtime_manifest, restored._ingested_path)
-        native = json.loads(
-            (restored._ingested_path / "diskgraph_manifest.json").read_text()
-        )
-        snapshot = Path(native["graph_index_path"]) / "index_metadata.json"
-        self.sampler = _SamplerReplica(
-            ReplicaConfig(
-                str(path),
-                str(snapshot),
-                sha256(snapshot.read_bytes()).hexdigest(),
-                sha256(path.read_bytes()).hexdigest(),
-                spec.engine_seed,
-                spec.num_threads,
-                spec.encoder,
-            )
-        )
+        self.sampler = _sampler_for_table(cluster.load(table), spec)
 
     def ready(self) -> None:
         """Confirm that the verified node-local sampler is open."""
@@ -181,8 +186,9 @@ def sampling_context(
         Control while its training loader samples and encodes on remote nodes.
 
     Raises:
-        ValueError: No native extension or eligible sampling workers are available.
-        RuntimeError: Ray is unavailable or sampler startup fails.
+        ValueError: The native extension is missing or a backend is already attached.
+        RuntimeError: Ray is unavailable, sampler startup fails, or another fit owns
+            the preparation actor when no other sampling CPU is free.
     """
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
@@ -201,18 +207,32 @@ def sampling_context(
         and node["NodeID"] != driver
         and available.get(node["NodeID"], 0) > 0
     ]
-    if not nodes:
-        raise ValueError("No remote worker has an available CPU for sampling.")
     manifest = Path(datamodule.task_manifest.runtime_manifest_path).read_text()
     encoder = datamodule.remote_batch_encoder()
     task_digest = sha256(manifest.encode()).hexdigest()
     actors: list[SamplerActor] = []
     with ExitStack() as cleanup:
         cleanup.callback(_stop_samplers, actors, dict(nodes))
-        actor_class = ray.remote(_ClusterSampler)
+        replicas: list[SamplerActor] = []
+        if not nodes:
+            spec = _SamplingSpec(
+                manifest,
+                encoder,
+                datamodule.base_seed,
+                cluster.config.sampling_threads or 1,
+            )
+            producer = cluster.producer
+            owner = uuid.uuid4().hex
+            cleanup.callback(
+                lambda: ray.get(producer.stop_sampling.remote(owner), timeout=300)
+            )
+            ray.get(producer.start_sampling.remote(table, spec, owner), timeout=300)
+            replicas.append(cast(SamplerActor, producer))
+        actor_class = ray.remote(_ClusterSampler) if nodes else None
         for node, cpus in nodes:
             threads = cluster.config.sampling_threads or cpus
             spec = _SamplingSpec(manifest, encoder, datamodule.base_seed, threads)
+            assert actor_class is not None
             for _ in range(cpus):
                 actor = cast(
                     SamplerActor,
@@ -227,11 +247,11 @@ def sampling_context(
                     ).remote(cluster.handle, table, spec),
                 )
                 actors.append(actor)
-        ray.get([actor.ready.remote() for actor in actors], timeout=300)
+                replicas.append(actor)
+        ray.get([actor.ready.remote() for actor in replicas], timeout=300)
         datamodule.shutdown_dataloader_workers()
-        datamodule.num_workers = 0
         datamodule.sampling_backend = RayBackendConfig(
-            tuple(actors),
+            tuple(replicas),
             task_digest,
             datamodule.base_seed,
             cluster.config.sampling_threads,

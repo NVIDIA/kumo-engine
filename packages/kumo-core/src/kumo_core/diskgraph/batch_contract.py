@@ -93,8 +93,6 @@ class BatchRequest:
             raise SamplingContractError("feeder options cannot own a seed schedule")
         if len(self.seed_ids) > options.batch_size:
             raise SamplingContractError("request exceeds native batch size")
-        if options.neg_rhs_node_type and options.neg_rnd_seed is None:
-            raise SamplingContractError("remote negatives require neg_rnd_seed")
 
 
 HeteroBatchPayload = tuple[HeteroMetadata, list[TensorBuffer]]

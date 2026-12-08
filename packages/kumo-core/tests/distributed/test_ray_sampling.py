@@ -151,11 +151,7 @@ def test_response_does_not_echo_request() -> None:
         {"num_threads": 0},
         {"batch_ordinal": -1},
         {"seed_ids": (1, 2, 3)},
-        {
-            "options": SamplingOptions(
-                stage="train", batch_size=2, neg_rhs_node_type="rhs"
-            )
-        },
+        {"options": SamplingOptions(stage="train", batch_size=2, shuffle=True)},
     ],
 )
 def test_request_rejects_invalid_contract(changes: dict[str, object]) -> None:
@@ -689,3 +685,29 @@ def test_replica_rejects_wrong_sample_ids_before_encoding() -> None:
     with pytest.raises(SamplingContractError, match="membership/order"):
         replica.sample(request)
     encoder.assert_not_called()
+
+
+@pytest.mark.parametrize("negative_seed", [None, 0, 17])
+def test_default_engine_negatives_reach_native_sampler(
+    negative_seed: int | None,
+) -> None:
+    """Remote training accepts the same stochastic negative default as local."""
+    request = replace(
+        _request(),
+        options=SamplingOptions(
+            stage="train",
+            batch_size=2,
+            neg_rhs_node_type="rhs",
+            neg_amount_m=3,
+            neg_rnd_seed=negative_seed,
+        ),
+    )
+    request.validate()
+    context = MagicMock()
+    context.sample_request.return_value = _batch(request)
+    replica = object.__new__(_SamplerReplica)
+    replica.config, replica.index, replica.contexts = _config(), MagicMock(), []
+    replica.index.iter.return_value = context, 2
+    replica.sample(request)
+    replica.index.iter.assert_called_once_with(request.options)
+    assert request.options.neg_rnd_seed == negative_seed

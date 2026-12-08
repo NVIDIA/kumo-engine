@@ -2498,7 +2498,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         stages = (stage, ) if isinstance(stage, str) else tuple(stage)
         remote = is_train and self.sampling_backend is not None
         loader_num_workers = (
-            0 if self.sampling_backend is not None else self.num_workers
+            0 if remote else self.num_workers
         )
         capture_stage = self._explain_capture_stage
         capture_matches_stage = capture_stage in stages or (

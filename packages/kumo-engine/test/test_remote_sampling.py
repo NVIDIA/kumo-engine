@@ -136,7 +136,7 @@ def test_cluster_sampler_restores_before_opening_native_index(
 
 
 @pytest.mark.parametrize("threads", [None, 2])
-@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain", "capacity"])
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
 def test_sampling_context_placement_and_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -178,8 +178,8 @@ def test_sampling_context_placement_and_cleanup(
         "available_node_cpus",
         lambda: {
             "a" * 56: 8,
-            "b" * 56: 0 if failure == "capacity" else 2,
-            "c" * 56: 0 if failure == "capacity" else 3,
+            "b" * 56: 2,
+            "c" * 56: 3,
             "d" * 56: 0,
         },
     )
@@ -194,7 +194,7 @@ def test_sampling_context_placement_and_cleanup(
         with _sampling.sampling_context(cluster, table, module):
             assert module.sampling_backend.replicas == (actor,) * 5
             assert module.sampling_backend.num_threads == threads
-            assert module.num_workers == 0
+            assert module.num_workers == 4
             if failure == "drain":
                 module.shutdown_dataloader_workers.side_effect = RuntimeError(
                     "drain failed"
@@ -204,13 +204,6 @@ def test_sampling_context_placement_and_cleanup(
 
     if failure is None:
         run()
-    elif failure == "capacity":
-        with pytest.raises(ValueError, match="available CPU"):
-            run()
-        ray.remote.assert_not_called()
-        ray.kill.assert_not_called()
-        assert module.sampling_backend is None
-        return
     else:
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
             run()
@@ -279,7 +272,13 @@ def test_sampler_cleanup_allows_removed_nodes(monkeypatch: pytest.MonkeyPatch) -
 @pytest.mark.skipif(
     os.environ.get("KUMO_RAY_INTEGRATION") != "1", reason="opt-in local Ray fit"
 )
+@pytest.mark.parametrize(
+    "worker_cpus,model_module",
+    [((2, 1), None), ((1,), None), ((1,), "two_tower")],
+)
 def test_public_fit_uses_remote_sampling(
+    worker_cpus: tuple[int, ...],
+    model_module: str | None,
     unpublished_rows_and_feature_graph: tuple[
         kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
     ],
@@ -292,11 +291,45 @@ def test_public_fit_uses_remote_sampling(
     from ray.cluster_utils import Cluster
 
     _, rows, graph = unpublished_rows_and_feature_graph
+    if model_module == "two_tower":
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        from kumoapi.graph import Edge
+        from kumoapi.typing import Stype
+
+        source = tmp_path / "data"
+        events = pq.read_table(source / "events.parquet")
+        pq.write_table(
+            events.append_column("ITEM_ID", pa.array(np.arange(len(events)) % 20)),
+            source / "linked_events.parquet",
+        )
+        pq.write_table(pa.table({"ID": np.arange(20)}), source / "items.parquet")
+        connector = kumo.FileConnector(root_dir=str(source))
+        graph = kumo.Graph(
+            tables={
+                **graph._named_tables,
+                "items": kumo.Table.from_source_table(
+                    connector["items.parquet"], primary_key="ID"
+                ),
+                "events": kumo.Table.from_source_table(
+                    connector["linked_events.parquet"],
+                    primary_key="EID",
+                    time_column="TS",
+                )
+                .with_column("USER_ID", stype=Stype.ID)
+                .with_column("ITEM_ID", stype=Stype.ID),
+            },
+            edges=[
+                *graph.edges,
+                Edge(src_table="events", fkey="ITEM_ID", dst_table="items"),
+            ],
+        )
     previous_scratch = get_scratch_dir()
     topology = Cluster()
     topology.add_node(num_cpus=0, include_dashboard=False)
-    topology.add_node(num_cpus=2)
-    topology.add_node(num_cpus=1)
+    for cpus in worker_cpus:
+        topology.add_node(num_cpus=cpus)
     ray.init(address=topology.address, log_to_driver=False)
     original_iter = DiskgraphTaskBatchIterable.__iter__
     remote_epochs: list[tuple[SamplerActor, ...]] = []
@@ -318,7 +351,17 @@ def test_public_fit_uses_remote_sampling(
             ),
         )
         snapshot = graph.snapshot()
+        if model_module == "two_tower":
+            rows = kumo.PredictiveQuery(
+                graph=graph,
+                query=(
+                    "PREDICT LIST_DISTINCT(events.ITEM_ID, 0, 7, days) "
+                    "RANK TOP 10 FOR EACH users.ID"
+                ),
+            ).generate_training_table(snapshot)
         plan = ModelPlan()
+        if model_module is not None:
+            plan.model_architecture.module = model_module
         plan.training_job.disable_explain = True
         plan.training_job.num_experiments = 1
         plan.training_job.refit_trainval = True
@@ -327,15 +370,118 @@ def test_public_fit_uses_remote_sampling(
         plan.optimization.max_steps_per_epoch = 3
         trainer = kumo.Trainer(model_plan=plan, accelerator="cpu")
         trainer.fit(rows, snapshot=snapshot)
-        assert len(set(remote_epochs)) == 3
+        assert len(set(remote_epochs)) == (3 if sum(worker_cpus) > 1 else 1)
         assert trainer.result is not None and trainer.result.metrics
         for actors in remote_epochs:
-            assert len(actors) == 2
+            assert len(actors) == max(1, sum(worker_cpus) - 1)
             for actor in actors:
-                with pytest.raises(ray.exceptions.RayActorError):
+                expected = (
+                    ray.exceptions.RayActorError
+                    if sum(worker_cpus) > 1
+                    else ray.exceptions.RayTaskError
+                )
+                with pytest.raises(expected):
                     ray.get(actor.ready.remote(), timeout=30)
     finally:
         kumo.shutdown_compute_cluster()
         ray.shutdown()
         topology.shutdown()
         kumo.configure(scratch_dir=previous_scratch)
+
+
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+def test_producer_cpu_can_sample_without_another_reservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    """A single-CPU worker reuses its serial preparation actor during fit."""
+    manifest = tmp_path / "runtime.json"
+    manifest.write_text("{}")
+    module = Mock(sampling_backend=None, base_seed=42, num_workers=4)
+    module.task_manifest.runtime_manifest_path = str(manifest)
+    cluster = Mock(spec=ComputeCluster)
+    cluster.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
+    cluster.handle, cluster.producer = Mock(), Mock()
+    ray = Mock()
+    ray.get_runtime_context.return_value.get_node_id.return_value = "driver"
+    ray.nodes.return_value = [
+        {"NodeID": "driver", "Alive": True, "Resources": {"CPU": 0}},
+        {"NodeID": "worker", "Alive": True, "Resources": {"CPU": 1}},
+    ]
+    monkeypatch.setattr(_sampling, "get_ray", lambda **kwargs: ray)
+    monkeypatch.setattr(_sampling, "available_node_cpus", lambda: {"worker": 0})
+    table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
+
+    def get(value: object, **kwargs: object) -> object:
+        if (
+            failure == "startup"
+            and value is cluster.producer.start_sampling.remote.return_value
+        ):
+            raise TimeoutError("startup failed")
+        return value
+
+    ray.get.side_effect = get
+
+    def run() -> None:
+        with _sampling.sampling_context(cluster, table, module):
+            assert module.sampling_backend.replicas == (cluster.producer,)
+            assert module.num_workers == 4
+            cluster.producer.start_sampling.remote.assert_called_once()
+            assert (
+                cluster.producer.start_sampling.remote.call_args.args[1].num_threads
+                == 1
+            )
+            if failure == "fit":
+                raise RuntimeError("fit failed")
+            if failure == "drain":
+                module.shutdown_dataloader_workers.side_effect = RuntimeError(
+                    "drain failed"
+                )
+
+    if failure is None:
+        run()
+    else:
+        with pytest.raises((RuntimeError, TimeoutError), match=f"{failure} failed"):
+            run()
+    assert module.sampling_backend is None
+    cluster.producer.stop_sampling.remote.assert_called_once()
+    ray.remote.assert_not_called()
+    ray.kill.assert_not_called()
+
+
+def test_serial_producer_sampling_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A preparation actor releases a fit's native state without losing its CPU."""
+    from kumo.engine import _compute_cluster
+
+    producer = object.__new__(_compute_cluster._Producer)
+    producer._sampler = None
+    producer._sampling_owner = None
+    replica, sampler, restored = Mock(), Mock(), Mock()
+    monkeypatch.setattr(producer, "replica_for", Mock(return_value=replica))
+    ray = Mock()
+    ray.get.return_value = restored
+    monkeypatch.setattr(_compute_cluster, "get_ray", lambda: ray)
+    constructor = Mock(return_value=sampler)
+    monkeypatch.setattr(_sampling, "_sampler_for_table", constructor)
+    spec = _sampling._SamplingSpec("{}", Mock(), 42, 1)
+    table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
+    with pytest.raises(RuntimeError, match="no active sampler"):
+        producer.ready()
+    producer.start_sampling(table, spec, "fit")
+    constructor.assert_called_once_with(restored, spec)
+    with pytest.raises(RuntimeError, match="already sampling"):
+        producer.start_sampling(table, spec, "fit")
+    producer.ready()
+    request = Mock()
+    assert producer.sample(request) is sampler.sample.return_value
+    producer.drain()
+    sampler.ready.assert_called_once()
+    sampler.sample.assert_called_once_with(request)
+    sampler.drain.assert_called_once()
+    producer.stop_sampling("other-fit")
+    assert producer._sampler is sampler
+    producer.stop_sampling("fit")
+    producer.drain()
+    assert producer._sampler is None
+    with pytest.raises(RuntimeError, match="no active sampler"):
+        producer.sample(request)
+    ray.kill.assert_not_called()

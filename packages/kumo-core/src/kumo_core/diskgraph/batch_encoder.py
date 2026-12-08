@@ -4,8 +4,10 @@
 """Serializable actor-side configuration for the existing Python tensor encoder."""
 
 from dataclasses import dataclass
+from typing import cast
 
 from diskgraph.runtime_batch import RuntimeBatch
+from pandas import Index
 from torch_geometric.data import HeteroData
 
 from kumo_core.diskgraph.runtime_adapter import (
@@ -13,7 +15,9 @@ from kumo_core.diskgraph.runtime_adapter import (
     MapperBank,
     runtime_batch_to_hetero,
 )
+from kumo_core.embedding_models import _VocabularyModel
 from kumo_core.encoders.target.base import TargetEncoder
+from kumo_core.encoders.tensor_mapper import TextTensorMapper
 
 
 @dataclass(frozen=True)
@@ -67,3 +71,36 @@ class RuntimeBatchEncoder:
             bidirectional_output=self.bidirectional_output,
             attach_pkeys=False,
         )[0]
+
+    def __getstate__(self) -> dict[str, object]:
+        """Include built-in token vocabularies for actors without local model files.
+
+        Returns:
+            Fitted encoder state and token vocabularies, excluding vector weights.
+        """
+        state: dict[str, object] = dict(vars(self))
+        models: dict[int, _VocabularyModel] = {}
+        for columns in self.mapper_bank.values():
+            for mapper in columns.values():
+                if isinstance(mapper, TextTensorMapper):
+                    model = mapper.model
+                    if isinstance(model, _VocabularyModel):
+                        models[id(model)] = model
+        state["_text_vocabularies"] = tuple(
+            (model, model.vocabulary()) for model in models.values()
+        )
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        """Restore actor-local token caches before the first batch is encoded.
+
+        Args:
+            state: Fitted encoder state emitted by ``__getstate__``.
+        """
+        vocabularies = cast(
+            tuple[tuple[_VocabularyModel, Index], ...],
+            state.pop("_text_vocabularies", ()),
+        )
+        self.__dict__.update(state)
+        for model, vocabulary in vocabularies:
+            model._vocabulary = vocabulary

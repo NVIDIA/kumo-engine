@@ -151,7 +151,8 @@ With ComputeCluster configured, each fit and refit starts one sampler actor per
 available Ray CPU on each eligible remote node. Actors load the published native extension, bind the
 task manifest to node-local paths, and sample and encode batches using that
 trial's fitted feature and target encoders. The trainer receives encoded batches
-as workers finish. Actors are stopped on success and failure; Ray remains active.
+as workers finish. Fit-owned sampler actors stop on success and failure; Ray
+remains active.
 By default, a node with C whole available Ray CPUs runs C actors with C native
 threads each. Each actor reserves one Ray CPU; this intentionally allows C-squared
 native threads on that node. Available CPUs already exclude the producer's
@@ -159,9 +160,12 @@ retained CPU and other reservations. Set
 `ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to use two native threads per
 actor while retaining the same actor count. Thread count can affect native
 neighbor samples; use an explicit count when reproducing results across hardware
-or CPU-availability changes. Startup fails if no remote worker has an available CPU. Validation, test, prediction, and explanations remain
-local; graph artifacts remain available on the driver. Loaders in cluster-backed
-training runs use no subprocesses, including reloaded best-trial evaluation.
+or CPU-availability changes. When no other remote CPU is free, the serial
+preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
+sampler state and retains the preparation actor for subsequent operations.
+Validation, test, prediction, and explanations remain local; graph artifacts
+remain available on the driver. Only remote training loaders run without
+subprocesses; local evaluation loaders retain their configured worker count.
 
 On Databricks, initialize Ray on the intended compute before calling
 `kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native
@@ -169,7 +173,10 @@ builds on the driver and workers. A shared volume can hold the artifact root:
 `cfg = kumo.MLOps((databricks, "/Volumes/main/kumo/artifacts"), on_error="raise")`.
 After configuration, use the same snapshot, training-table, and `Trainer.fit()`
 calls above. The training wire currently supports numerical, categorical,
-timestamp, and multicategorical features; unsupported layouts fail explicitly.
+timestamp, multicategorical, and tokenized text features; unsupported layouts
+fail explicitly. Built-in text vocabularies accompany fitted encoders so samplers
+can tokenize without trainer-local model files or embedding vectors. Engine
+negatives retain native default randomness unless an explicit negative seed is set.
 CPU smoke validation at `3589706c21` passed on Databricks Runtime 17.3 LTS ML
 with three `i3.xlarge` workers and one `i3.xlarge` driver, using Ray 2.60.0 and
 Torch 2.7.0. It covered sampling and encoding on all three workers, both refits,

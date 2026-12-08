@@ -381,3 +381,31 @@ def test_remote_loader_requires_a_remote_dataset(
     source.sampling_backend = None
     with pytest.raises(ValueError, match="remote sampling backend"):
         RemoteDataLoader(source)
+
+
+@pytest.mark.parametrize("stage", ["val", "test", "predict"])
+def test_local_evaluation_preserves_worker_count(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    """Only remote training disables loader processes; local evaluation retains them."""
+    from kumo_core.diskgraph import lightning_data
+
+    module = Mock(sampling_backend=Mock(), num_workers=3)
+    module._explain_capture_stage = None
+    module._num_seeds_for_stages.return_value = 8
+    module._max_eval_batches.return_value = None
+    module._pseudo_time_options.return_value = None
+    module._seed_runtime_options.return_value = {}
+    module.runtime_options = {}
+    module.eval_loader_kwargs = {"batch_size": 2}
+    module.pin_memory = False
+    module.persistent_workers = True
+    module.prefetch_factor = 2
+    iterable, loader = Mock(), Mock()
+    monkeypatch.setattr(lightning_data, "DiskgraphTaskBatchIterable", iterable)
+    monkeypatch.setattr(lightning_data, "_WorkerPoolDataLoader", loader)
+    actual = lightning_data.DiskgraphLightningDataModule._make_dataloader(module, stage)
+    assert actual is loader.return_value
+    assert loader.call_args.kwargs["num_workers"] == 3
+    assert loader.call_args.kwargs["phase"] == stage
+    assert iterable.call_args.kwargs["sampling_backend"] is None

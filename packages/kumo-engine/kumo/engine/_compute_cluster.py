@@ -13,6 +13,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
+from kumo_core.diskgraph.ray_sampling import _SamplerReplica
 from kumo_core.ray_runtime import get_ray
 
 from kumo.engine._artifact_repository import (
@@ -104,6 +106,8 @@ class _Producer:
         self.pending: list[Any] = []
         self._notification_lock = threading.Lock()
         self.max_pending = 16
+        self._sampler: _SamplerReplica | None = None
+        self._sampling_owner: str | None = None
 
     def replica_for(self, node: str) -> Any:
         from ray.util.scheduling_strategies import (
@@ -269,8 +273,74 @@ class _Producer:
         table = self.rows.get(rows)
         if table is None:
             table = ArtifactRepository(self.settings).load(rows)
+        if not isinstance(table, TrainingTable):
+            raise TypeError("Native ingestion requires a training table.")
         artifact = self.ingest_table(table, local_snapshot, tt_id)
         return self._finish(artifact, targets)
+
+    def start_sampling(self, table: ArtifactHandle, spec: object, owner: str) -> None:
+        """Reuse this actor's reserved CPU for sampling when other CPUs are busy.
+
+        Args:
+            table: Published native extension selected by the fit.
+            spec: Serialized fitted encoder and native sampling configuration.
+            owner: Fit identity fencing cleanup after failed or timed-out startup.
+
+        Raises:
+            RuntimeError: Another fit already owns this serial sampler.
+            TypeError: The sampling configuration has an incompatible type.
+        """
+        from kumo.engine._sampling import _sampler_for_table, _SamplingSpec
+
+        if self._sampler is not None:
+            raise RuntimeError("The preparation CPU is already sampling another fit.")
+        if not isinstance(spec, _SamplingSpec):
+            raise TypeError("Expected a fit sampling configuration.")
+        ray = get_ray()
+        replica = self.replica_for(ray.get_runtime_context().get_node_id())
+        self._sampler = _sampler_for_table(ray.get(replica.load.remote(table)), spec)
+        self._sampling_owner = owner
+
+    def ready(self) -> None:
+        """Confirm that this producer has a fit-owned native sampler.
+
+        Raises:
+            RuntimeError: No fit currently owns a sampler on this actor.
+        """
+        if self._sampler is None:
+            raise RuntimeError("The preparation actor has no active sampler.")
+        self._sampler.ready()
+
+    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+        """Sample an explicit request serially using the existing CPU reservation.
+
+        Args:
+            request: Trainer-owned sampling request.
+
+        Returns:
+            Encoded CPU graph payload.
+
+        Raises:
+            RuntimeError: No fit currently owns a sampler on this actor.
+        """
+        if self._sampler is None:
+            raise RuntimeError("The preparation actor has no active sampler.")
+        return self._sampler.sample(request)
+
+    def drain(self) -> None:
+        """Fence earlier sampling calls on this serial preparation actor."""
+        if self._sampler is not None:
+            self._sampler.drain()
+
+    def stop_sampling(self, owner: str) -> None:
+        """Release this fit's sampler while retaining the preparation actor's CPU.
+
+        Args:
+            owner: Fit identity; stale cleanup leaves a different fit intact.
+        """
+        if self._sampling_owner == owner:
+            self._sampler = None
+            self._sampling_owner = None
 
     def shutdown(self) -> None:
         for actor in self.replicas.values():
@@ -446,7 +516,9 @@ class ComputeCluster:
         return self._coalesce(
             ("snapshot", graph.id, precision, record_sources),
             lambda producer, runtime: runtime.load(
-                get_ray().get(producer.snapshot.remote(graph, precision, record_sources))
+                get_ray().get(
+                    producer.snapshot.remote(graph, precision, record_sources)
+                )
             ),
         )
 
