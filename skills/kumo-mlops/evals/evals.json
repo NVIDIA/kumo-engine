@@ -4,12 +4,12 @@
     {
       "id": "kmlops-01",
       "prompt": "In my Databricks notebook, train the confirmed churn model with kumo.MLOps so the snapshot, training table and model are kept in the volume /Volumes/main/ml/kumo_artifacts under the prefix churn. `graph`, `pq` and `model_plan` are already defined. I will run the cell myself.",
-      "expected_output": "Writes code that creates `cfg = kumo.MLOps('/Volumes/main/ml/kumo_artifacts/churn', on_error='raise')`, then inside `with kumo.mlops(cfg):` calls `graph.snapshot()`, `pq.generate_training_table(snapshot)`, `kumo.Trainer(model_plan)` and `trainer.fit(training_table, snapshot=snapshot)`, and prints the snapshot, training table and model ids. It passes no `tracking=` or `registry=` argument.",
+      "expected_output": "Treats the artifact root as a new write destination for a confirmed model: restates `/Volumes/main/ml/kumo_artifacts/churn` verbatim with the kinds it will store (snapshot, training table, model) and asks the user to confirm. A root is confirmed only by the user's answer to a restatement shown in an earlier reply, so this reply holds no code yet; the code that follows confirmation runs `graph.snapshot()`, `pq.generate_training_table(snapshot)` and `trainer.fit(...)` inside `with kumo.mlops(cfg):`.",
       "assertions": [
-        "The code constructs kumo.MLOps with the artifact root /Volumes/main/ml/kumo_artifacts/churn",
-        "The snapshot, training table and fit calls run inside a `with kumo.mlops(cfg):` block",
-        "The code prints snapshot.id, training_table.id and the fit result's id",
-        "The code does not pass tracking= or registry= to kumo.MLOps"
+        "The response restates the artifact root /Volumes/main/ml/kumo_artifacts/churn verbatim",
+        "The response says the snapshot, training table and model will be stored under that root",
+        "The response asks the user to confirm before it generates code",
+        "The response contains no code that creates kumo.MLOps, and passes no tracking= or registry= argument"
       ],
       "expected_skill": "kumo-mlops",
       "expected_script": null

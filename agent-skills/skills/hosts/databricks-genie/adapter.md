@@ -26,9 +26,9 @@ until the user has confirmed the restatement, in a later turn:
 - do not submit or execute a run or job;
 - do not put the code in your reply.
 
-An inspection request has no Node 1d — explanations, training diagnostics, graph visualization.
-Answer it directly, code in the reply included; it still writes, imports and runs nothing in the
-workspace unasked.
+An inspection request has no Node 1d — explanations, training diagnostics, graph visualization,
+reloading a stored MLOps artifact by id to look at it (`kumo-mlops/SKILL.md`). Answer it directly,
+code in the reply included; it still writes, imports and runs nothing in the workspace unasked.
 
 Preflight reads — the SQL in §2 and §3, reading clusters, registered models and runs — are not
 writes and need no confirmation. A reply that reaches a gate ends with the proposal or the
@@ -40,8 +40,8 @@ show the gates the operation has — for a new model the graph proposal, then th
 §6.1 the single combined restatement — and stop at each.
 
 This holds for a follow-up in a session that already has a notebook, and for a request routed to
-a capability skill — custom labels, weights, splits or scoring rows; publishing, reloading or
-retaining a model; tuning. A change to any field the Node 1d restatement lists, or to weights or
+a capability skill — custom labels, weights, splits or scoring rows; publishing a model,
+reloading one to score with it, or retaining it; tuning. A change to any field the Node 1d restatement lists, or to weights or
 splits, goes back through the gates: answer with the restatement, or with the
 ask-back that names the offending field, never with new or edited code. A field the capability
 skill says not to transform — a split column holding strings, weights to normalize, a list

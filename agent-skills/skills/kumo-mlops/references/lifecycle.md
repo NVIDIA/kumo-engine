@@ -15,6 +15,9 @@ path lies inside that connector's root. Use the row for the active host
 | Snowflake CoCo | `(sf, '@<DB>.<SCHEMA>.<STAGE>/<prefix>')`, `sf` a `kumo.SnowflakeConnector` | an internal stage created with `ENCRYPTION = (TYPE = 'SNOWFLAKE_SSE')` |
 | Generic | a local or mounted path, `file://`, `s3://`, `gs://` or `abfss://` URI, or a `(connector, path)` pair | the bucket or container |
 
+The table is for choosing a root to write to. To read back an existing root, use it as the user
+gives it, on any host: a run stored under `s3://...` reloads from `s3://...`.
+
 A stage path as a bare string (`'@DB.SCHEMA.STAGE/...'`) is refused: a stage needs its connector.
 A client-side encrypted stage is refused when read (Source: shipped package
 (`kumo_snowflake.stage_fs`)); ask the user for a server-side encrypted stage rather than creating
@@ -25,6 +28,11 @@ root when it cannot write.
 ## Fit under MLOps
 
 `graph`, `pq` and `model_plan` are the ones confirmed at the gates; MLOps changes none of them.
+
+The block must contain `graph.snapshot()` and `pq.generate_training_table()` as well as `fit`.
+A snapshot or training table made before the block is not stored, and the model's lineage then
+stops at the model. In a notebook whose workflow takes the snapshot and builds the training table
+in earlier cells, those calls move into the MLOps cell; they are not repeated before it.
 
 ```python
 import kumo.engine as kumo
@@ -97,10 +105,12 @@ Under the root (Source: shipped package (`kumo.engine._mlops`, `kumo.engine.trai
 | Model bundle | `models/<model id>/` | `training_result.id` |
 | Prediction run | `predictions/<prediction id>/` | `prediction.id` |
 
-Each reloads from the same `cfg`, by the id the run reported. Take the id from the user or the
-earlier run's report. Do not pick the newest by listing the root.
+Each reloads by the id the run reported. Take the id from the user or the earlier run's report.
+Do not pick the newest by listing the root. To only read, build the config with `store=False`:
+it skips the write probe, so it writes nothing under the root.
 
 ```python
+cfg = kumo.MLOps(ARTIFACT_ROOT, store=False)   # the root the artifacts were stored under, verbatim
 snapshot = kumo.GraphSnapshot.load_from_connector(cfg, id=SNAPSHOT_ID)
 trainer = kumo.Trainer.load_from_connector(cfg, path=f'models/{MODEL_ID}')
 prediction = kumo.PredictionResult.load_from_connector(cfg, path=f'predictions/{PREDICTION_ID}')
