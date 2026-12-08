@@ -16,9 +16,9 @@ use arrow_schema::{DataType, Field};
 use diskgraph_core::sortkey::SortKeyEncoder;
 use diskgraph_core::time::{add_calendar_months, Abs, Dur, UnitSystem};
 use diskgraph_core::tt_builder::*;
-use diskgraph_index::graph::{GraphIndexReader, TableReader};
+use diskgraph_index::graph::{decode_create_time, GraphIndexReader, TableReader};
 use diskgraph_index::layout::RelationLayout;
-use diskgraph_rowpack::{IngestedType, RowPackContext};
+use diskgraph_rowpack::{IngestedType, RowPackContext, RowPackDecodeScratch};
 
 // Canonical output aliases for the forecasting autoregression ops. These must
 // match the Python-side constants in
@@ -47,6 +47,7 @@ pub struct ResolvedPlan<U: UnitSystem> {
     pub entity_table: Arc<TableReader>,
     pub entity_time_col_idx: Option<usize>,
     pub entity_valid_to_col_idx: Option<usize>,
+    entity_create_col_idx: Option<usize>,
     pub entity_filter: Option<ResolvedRowFilter>,
     /// Column indices into entity rowpack for columns referenced as EntityColumn
     /// in any filter RHS. Maps column name → rowpack column index.
@@ -463,6 +464,10 @@ pub fn resolve_plan<U: UnitSystem>(
             .expect("entity_ctx must be Some if find_col_idx_in_context succeeded");
         ingested_type_to_arrow(&ctx.columns[entity_pk_col_idx].logical_type)
     };
+    let entity_create_col_idx = entity_table
+        .temporal_col_indices()
+        .0
+        .filter(|_| entity_table.has_versions());
 
     // 4. Assign alias indices
     let mut alias_names = Vec::new();
@@ -683,6 +688,7 @@ pub fn resolve_plan<U: UnitSystem>(
         entity_table,
         entity_time_col_idx,
         entity_valid_to_col_idx,
+        entity_create_col_idx,
         entity_filter,
         entity_col_indices,
         timestamps,
@@ -941,6 +947,16 @@ impl<U: UnitSystem> ResolvedPlan<U> {
             .map(|(_, end)| end)
             .max()
             .unwrap_or(tau)
+    }
+
+    pub(crate) fn entity_create_time(&self, entity_node: u64) -> Option<Abs<U>> {
+        let column = self.entity_create_col_idx?;
+        let view = self.entity_table.edges_for_node(entity_node).ok()?;
+        let decoder = self.entity_table.node_data_decoder()?;
+        let row = view.node_data().ok()??;
+        let scratch = &mut RowPackDecodeScratch::default();
+        let created = decode_create_time(decoder, row, column, scratch).ok()?;
+        created.map(Abs::from_raw)
     }
 
     /// Convenience accessor: the primary (slot 0) ENTITY rowpack column index.

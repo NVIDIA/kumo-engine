@@ -6,21 +6,25 @@ use crate::builder::shard_node_count;
 use crate::graph::{sync_directory, sync_directory_chain, sync_file_len};
 use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
-use diskgraph_core::metadata::DatasetMetadata;
+use diskgraph_core::metadata::{DatasetMetadata, NodeTypeMetadata};
 use diskgraph_core::time::TimeUnit;
 use diskgraph_rowpack::{read_varint, write_varint, CellRef, RowPackDecoder};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
 pub const VOCAB_FILENAME: &str = "vocab.json";
+pub const APPEND_STAGING_PREFIX: &str = ".versions-append-";
 const VERSIONS_FORMAT_VERSION: u32 = 2;
+const FORWARD_FORMAT_VERSION: u32 = 2;
+const APPEND_DIR: &str = "append";
 const HAS_VERSIONS_FILENAME: &str = "has_versions.bin";
 const OFFSETS_FILENAME: &str = "offsets.bin";
 const ENTRIES_FILENAME: &str = "versions.bin";
@@ -39,7 +43,21 @@ pub struct VersionsManifest {
 #[serde(deny_unknown_fields)]
 pub struct TableVersionsMeta {
     pub changed_columns: Vec<String>,
+    pub history_end: Option<i64>,
     pub shards: Vec<ShardVersionsMeta>,
+}
+
+impl TableVersionsMeta {
+    pub fn check_history_end(&self, name: &str) -> Result<()> {
+        for meta in &self.shards {
+            ensure!(
+                self.history_end.is_some() || meta.versioned_nodes == 0,
+                "versions sidecar lists versioned nodes in shard {} of table {name} but no history_end; run build_versions again",
+                meta.shard
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +72,7 @@ pub struct ShardVersionsMeta {
 #[derive(Debug, Clone)]
 pub struct TableVersionsInput {
     pub changed_columns: Vec<String>,
+    pub history_end: Option<i64>,
     pub shards: Vec<ShardVersionsInput>,
 }
 
@@ -71,7 +90,18 @@ pub struct EntryBatch {
     versions: u64,
 }
 
+pub type EntryParts<'a> = (Vec<i64>, Vec<(usize, Vec<(usize, CellRef<'a>)>)>);
+
 impl EntryBatch {
+    pub fn push_entry(&mut self, local: u64, entry: &[u8]) -> Result<()> {
+        let mut head = entry;
+        let (m, _) = read_head(&mut head)?;
+        self.bytes.extend_from_slice(entry);
+        self.entries.push((local, self.bytes.len()));
+        self.versions += u64::from(m);
+        Ok(())
+    }
+
     pub fn push(
         &mut self,
         decoder: &RowPackDecoder,
@@ -115,7 +145,7 @@ impl EntryBatch {
     }
 }
 
-fn shard_dir(versions_dir: &Path, table: &str, shard: usize) -> PathBuf {
+pub fn shard_dir(versions_dir: &Path, table: &str, shard: usize) -> PathBuf {
     versions_dir
         .join(table.to_lowercase())
         .join(format!("shard-{shard:05}"))
@@ -131,14 +161,15 @@ fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-pub fn write_versions(
+fn stage(
     index_dir: &Path,
+    forward: bool,
     base_index_build_id: &str,
     timestamp_unit: TimeUnit,
     history_spec: serde_json::Value,
     tables: &BTreeMap<String, TableVersionsInput>,
     vocab: &[u8],
-) -> Result<VersionsManifest> {
+) -> Result<(tempfile::TempDir, VersionsManifest)> {
     let mut table_metas = BTreeMap::new();
     for (name, table) in tables {
         let mut shards: Vec<ShardVersionsMeta> = Vec::new();
@@ -152,12 +183,18 @@ pub fn write_versions(
         }
         let table_meta = TableVersionsMeta {
             changed_columns: table.changed_columns.clone(),
+            history_end: table.history_end,
             shards,
         };
         table_metas.insert(name.clone(), table_meta);
     }
+    let (prefix, format_version) = if forward {
+        (APPEND_STAGING_PREFIX, FORWARD_FORMAT_VERSION)
+    } else {
+        (".versions-new-", VERSIONS_FORMAT_VERSION)
+    };
     let manifest = VersionsManifest {
-        format_version: VERSIONS_FORMAT_VERSION,
+        format_version,
         base_index_build_id: base_index_build_id.to_string(),
         timestamp_unit,
         history_spec,
@@ -165,7 +202,7 @@ pub fn write_versions(
     };
 
     let staging = tempfile::Builder::new()
-        .prefix(".versions-new-")
+        .prefix(prefix)
         .tempdir_in(index_dir)?;
     for (name, table) in tables {
         for shard in &table.shards {
@@ -184,7 +221,26 @@ pub fn write_versions(
     fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
     sync_file_len(&manifest_path)?;
     sync_directory(staging.path())?;
+    Ok((staging, manifest))
+}
 
+pub fn write_versions(
+    index_dir: &Path,
+    base_index_build_id: &str,
+    timestamp_unit: TimeUnit,
+    history_spec: serde_json::Value,
+    tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
+) -> Result<VersionsManifest> {
+    let (staging, manifest) = stage(
+        index_dir,
+        false,
+        base_index_build_id,
+        timestamp_unit,
+        history_spec,
+        tables,
+        vocab,
+    )?;
     let target = index_dir.join(VERSIONS_DIR);
     #[cfg(target_os = "linux")]
     if exchange(staging.path(), &target).is_ok() {
@@ -209,6 +265,84 @@ pub fn write_versions(
     let _ = staging.keep();
     sync_directory(index_dir)?;
     Ok(manifest)
+}
+
+pub fn write_generation(
+    index_dir: &Path,
+    generation: u32,
+    base_index_build_id: &str,
+    timestamp_unit: TimeUnit,
+    history_spec: serde_json::Value,
+    tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
+) -> Result<VersionsManifest> {
+    let (staging, manifest) = stage(
+        index_dir,
+        true,
+        base_index_build_id,
+        timestamp_unit,
+        history_spec,
+        tables,
+        vocab,
+    )?;
+    let versions_dir = index_dir.join(VERSIONS_DIR);
+    let append = versions_dir.join(APPEND_DIR);
+    if !append.is_dir() {
+        fs::create_dir(&append)?;
+        sync_directory(&versions_dir)?;
+    }
+    let target = append.join(format!("{generation:06}"));
+    fs::rename(staging.path(), &target).with_context(|| format!("publish {}", target.display()))?;
+    let _ = staging.keep();
+    sync_directory(&append)?;
+    Ok(manifest)
+}
+
+pub fn generations(versions_dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
+    let dir = versions_dir.join(APPEND_DIR);
+    let listing = match fs::read_dir(&dir) {
+        Ok(listing) => listing,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context(format!("list {}", dir.display())),
+    };
+    let mut found = Vec::new();
+    for entry in listing {
+        let entry = entry.with_context(|| format!("list {}", dir.display()))?;
+        let name = entry.file_name();
+        let generation = name
+            .to_str()
+            .filter(|name| name.len() == 6 && name.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|name| name.parse::<u32>().ok());
+        found.extend(generation.map(|generation| (generation, entry.path())));
+    }
+    found.sort_unstable();
+    Ok(found)
+}
+
+pub fn current_generation(versions_dir: &Path) -> Result<Option<(u32, PathBuf)>> {
+    Ok(generations(versions_dir)?.pop())
+}
+
+pub fn read_manifest(dir: &Path, metadata: &DatasetMetadata) -> Result<Option<VersionsManifest>> {
+    let path = dir.join(VERSIONS_MANIFEST_FILENAME);
+    match fs::read(&path) {
+        Ok(bytes) => parse_manifest(&path, &bytes, VERSIONS_FORMAT_VERSION, metadata).map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context(format!("read {}", path.display())),
+    }
+}
+
+pub fn read_generation(
+    versions_dir: &Path,
+    metadata: &DatasetMetadata,
+) -> Result<Option<(u32, PathBuf, VersionsManifest)>> {
+    let Some((number, dir)) = current_generation(versions_dir)? else {
+        return Ok(None);
+    };
+    let path = dir.join(VERSIONS_MANIFEST_FILENAME);
+    let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    let manifest = parse_manifest(&path, &bytes, FORWARD_FORMAT_VERSION, metadata)?;
+    Ok(Some((number, dir, manifest)))
 }
 
 #[cfg(target_os = "linux")]
@@ -268,7 +402,7 @@ fn write_shard(dir: &Path, shard: &ShardVersionsInput) -> Result<()> {
     Ok(())
 }
 
-pub struct ShardVersions {
+struct ShardFile {
     nodes: u64,
     bits: Mmap,
     offsets: Mmap,
@@ -276,13 +410,19 @@ pub struct ShardVersions {
     rank: Vec<u64>,
 }
 
+pub struct ShardVersions {
+    first: Option<ShardFile>,
+    forward: Option<ShardFile>,
+    history_end: Option<i64>,
+}
+
 fn map_file(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     Ok(unsafe { Mmap::map(&file) }?)
 }
 
-impl ShardVersions {
-    pub fn open(dir: &Path, meta: &ShardVersionsMeta) -> Result<Self> {
+impl ShardFile {
+    fn open(dir: &Path, meta: &ShardVersionsMeta) -> Result<Self> {
         let bits = map_file(&dir.join(HAS_VERSIONS_FILENAME))?;
         let offsets = map_file(&dir.join(OFFSETS_FILENAME))?;
         let entries = map_file(&dir.join(ENTRIES_FILENAME))?;
@@ -343,40 +483,77 @@ impl ShardVersions {
             &self.entries[start..le_u64(&self.offsets[at + 8..at + 16]) as usize],
         ))
     }
+}
 
-    pub fn version_at(&self, local: u64, tau: i64) -> Result<u32> {
-        let Some(mut entry) = self.entry(local)? else {
+impl ShardVersions {
+    pub fn open_forward(dir: &Path, meta: &ShardVersionsMeta) -> Result<Self> {
+        Ok(Self {
+            first: None,
+            forward: Some(ShardFile::open(dir, meta)?),
+            history_end: None,
+        })
+    }
+
+    fn entry(&self, forward: bool, local: u64) -> Result<Option<&[u8]>> {
+        let part = if forward { &self.forward } else { &self.first };
+        part.as_ref().map_or(Ok(None), |part| part.entry(local))
+    }
+
+    pub fn entries(&self, locals: Range<u64>) -> impl Iterator<Item = (u64, &[u8])> + '_ {
+        let nodes = self.forward.as_ref().map_or(0, |part| part.nodes);
+        let locals = locals.start..locals.end.min(nodes);
+        locals.filter_map(move |local| self.entry(true, local).ok().flatten().map(|e| (local, e)))
+    }
+
+    pub fn entry_parts<'a>(
+        &'a self,
+        decoder: &RowPackDecoder,
+        local: u64,
+    ) -> Result<Option<EntryParts<'a>>> {
+        let Some(entry) = self.entry(true, local)? else {
+            return Ok(None);
+        };
+        let parts = parts(decoder, entry)
+            .with_context(|| format!("local id {local} has a bad version entry"))?;
+        Ok(Some(parts))
+    }
+
+    pub fn version_at(&self, local: u64, tau: i64) -> Result<i64> {
+        let forward = self.history_end.map_or(true, |end| tau >= end);
+        let Some(mut entry) = self.entry(forward, local)? else {
             return Ok(0);
         };
         let context = || format!("local id {local} has a bad version entry");
         let (m, mut tick) = read_head(&mut entry).with_context(context)?;
-        for version in 0..m {
-            if version > 0 {
+        let shift = if forward { i64::from(m) } else { 0 };
+        for after in 0..m {
+            if after > 0 {
                 tick = older_tick(&mut entry, tick).with_context(context)?;
             }
             if tick <= tau {
-                return Ok(version);
+                return Ok(i64::from(after) - shift);
             }
         }
-        Ok(m)
+        Ok(i64::from(m) - shift)
     }
 
     pub fn row<'a>(
         &self,
         decoder: &RowPackDecoder,
         local: u64,
-        version: u32,
+        version: i64,
         stored: &'a [u8],
         out: &'a mut Vec<u8>,
     ) -> Result<&'a [u8]> {
         if version == 0 {
             return Ok(stored);
         }
+        let forward = version < 0;
         let entry = self
-            .entry(local)?
+            .entry(forward, local)?
             .ok_or_else(|| anyhow!("local id {local} has no versions"))?;
         let start = out.len();
-        splice(decoder, entry, version, stored, out)
+        splice(decoder, entry, version.unsigned_abs(), forward, stored, out)
             .with_context(|| format!("local id {local} has no readable version {version}"))?;
         Ok(&out[start..])
     }
@@ -413,19 +590,65 @@ fn ones_below(bits: &[u8], end: usize) -> usize {
 fn splice(
     decoder: &RowPackDecoder,
     mut entry: &[u8],
-    version: u32,
+    version: u64,
+    forward: bool,
     stored: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let (m, mut tick) = read_head(&mut entry)?;
-    ensure!(version <= m, "the entry has {m} versions");
+    ensure!(version <= u64::from(m), "the entry has {m} versions");
+    let after = if forward {
+        u64::from(m) - version
+    } else {
+        version
+    };
     for _ in 1..m {
         tick = older_tick(&mut entry, tick)?;
     }
+    let mut cells = Vec::new();
+    read_series(entry, m as usize, |column, bits, count, block| {
+        let changes = ones_below(bits, after as usize);
+        let index = if forward {
+            changes
+        } else {
+            changes.checked_sub(1).unwrap_or(count)
+        };
+        let (cell, len) = decoder.block_cell(column, block, count, index)?;
+        cells.extend(cell.map(|cell| (column, cell)));
+        Ok(len)
+    })?;
+    decoder.splice_row(stored, &cells, out)
+}
+
+fn parts<'a>(decoder: &RowPackDecoder, mut entry: &'a [u8]) -> Result<EntryParts<'a>> {
+    let (m, mut tick) = read_head(&mut entry)?;
+    let mut ticks = vec![tick];
+    for _ in 1..m {
+        tick = older_tick(&mut entry, tick)?;
+        ticks.push(tick);
+    }
+    ticks.reverse();
+    let (m, mut series, mut cells) = (ticks.len(), Vec::new(), Vec::new());
+    read_series(entry, m, |column, bits, count, block| {
+        let len = decoder.block_cells(column, block, count, &mut cells)?;
+        let newest_first = (0..m).filter(|&bit| (bits[bit / 8] >> (bit % 8)) & 1 == 1);
+        let indexes = newest_first.map(|bit| m - 1 - bit);
+        let mut pairs: Vec<_> = indexes.zip(cells.iter().copied()).collect();
+        pairs.reverse();
+        series.push((column, pairs));
+        Ok(len)
+    })?;
+    Ok((ticks, series))
+}
+
+fn read_series<'a>(
+    mut entry: &'a [u8],
+    m: usize,
+    mut block: impl FnMut(usize, &'a [u8], usize, &'a [u8]) -> Result<usize>,
+) -> Result<()> {
     let k = read_varint(&mut entry)?;
     ensure!(k >= 1, "the entry has no series");
-    let width = bitmap_len(u64::from(m)) as usize;
-    let mut cells = Vec::new();
+    let width = bitmap_len(m as u64) as usize;
     let mut next = 0;
     for _ in 0..k {
         let column = read_varint(&mut entry)? as usize;
@@ -433,15 +656,12 @@ fn splice(
             .get(..width)
             .ok_or_else(|| anyhow!("the tick bitmap of column {column} is cut off"))?;
         entry = &entry[width..];
-        let count = ones_below(bits, m as usize);
+        let count = ones_below(bits, m);
         ensure!(
             column >= next && count >= 1 && count == ones_below(bits, 8 * width),
             "column {column} is out of order or has a bad tick bitmap"
         );
-        let index = ones_below(bits, version as usize).checked_sub(1);
-        let (cell, len) = decoder.block_cell(column, entry, count, index.unwrap_or(count))?;
-        cells.extend(cell.map(|cell| (column, cell)));
-        entry = &entry[len..];
+        entry = &entry[block(column, bits, count, entry)?..];
         next = column + 1;
     }
     ensure!(
@@ -449,7 +669,7 @@ fn splice(
         "the entry has {} bytes after its last series",
         entry.len()
     );
-    decoder.splice_row(stored, &cells, out)
+    Ok(())
 }
 
 pub struct TableVersions {
@@ -466,53 +686,110 @@ impl TableVersions {
         self.shards.get(index)?.as_ref()
     }
 
-    pub fn load_all(root: &Path, metadata: &DatasetMetadata) -> Result<HashMap<String, Self>> {
+    pub fn load_all(
+        root: &Path,
+        metadata: &DatasetMetadata,
+    ) -> Result<(HashMap<String, Self>, Option<u32>)> {
         let versions_dir = root.join(VERSIONS_DIR);
-        let path = versions_dir.join(VERSIONS_MANIFEST_FILENAME);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashMap::new()),
-            Err(error) => return Err(error).context(format!("read {}", path.display())),
+        let Some(manifest) = read_manifest(&versions_dir, metadata)? else {
+            return Ok((HashMap::new(), None));
         };
-        let manifest: VersionsManifest =
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
-        ensure!(
-            manifest.format_version == VERSIONS_FORMAT_VERSION
-                && metadata.index_build_id.as_deref() == Some(&*manifest.base_index_build_id)
-                && manifest.timestamp_unit == metadata.timestamp_unit,
-            "versions sidecar (format {}, index build {:?}, clock {:?}) does not match the index (format {VERSIONS_FORMAT_VERSION}, index build {:?}, clock {:?})",
-            manifest.format_version,
-            manifest.base_index_build_id,
-            manifest.timestamp_unit,
-            metadata.index_build_id,
-            metadata.timestamp_unit
-        );
+        let generation = read_generation(&versions_dir, metadata)?;
+        let mut names: BTreeSet<&String> = manifest.tables.keys().collect();
+        if let Some((_, _, generation)) = &generation {
+            names.extend(generation.tables.keys());
+        }
         let mut tables = HashMap::new();
-        for (name, table) in manifest.tables {
+        for name in names {
             let node_type = metadata
                 .node_types
                 .iter()
-                .find(|node_type| node_type.name == name)
+                .find(|node_type| node_type.name == *name)
                 .ok_or_else(|| anyhow!("versions sidecar names unknown table {name}"))?;
-            let mut shards = vec![None; node_type.shards.len()];
-            for meta in &table.shards {
-                let nodes = shard_node_count(node_type, meta.shard).ok();
-                ensure!(
-                    nodes == Some(meta.nodes) && shards[meta.shard].is_none(),
-                    "versions sidecar lists shard {} of table {name} twice or with {} nodes, but the index has {nodes:?}",
-                    meta.shard,
-                    meta.nodes
-                );
-                let dir = shard_dir(&versions_dir, &name, meta.shard);
-                let shard = ShardVersions::open(&dir, meta)?;
-                shards[meta.shard] = Some(Arc::new(shard));
+            let table = manifest.tables.get(name);
+            let history_end = table.and_then(|table| table.history_end);
+            let first = table.map(|table| (versions_dir.as_path(), table));
+            let first_shards = open_shards(node_type, name, first)?;
+            if let Some(table) = table {
+                table.check_history_end(name)?;
             }
+            let forward = generation.as_ref().and_then(|(_, dir, generation)| {
+                Some((dir.as_path(), generation.tables.get(name)?))
+            });
+            let forward_shards = open_shards(node_type, name, forward)?;
+            let mut changed_columns: Vec<String> = first
+                .into_iter()
+                .chain(forward)
+                .flat_map(|(_, table)| table.changed_columns.iter().cloned())
+                .collect();
+            changed_columns.sort();
+            changed_columns.dedup();
+            let shards = first_shards
+                .into_iter()
+                .zip(forward_shards)
+                .map(|(first, forward)| {
+                    let present = first.is_some() || forward.is_some();
+                    present.then(|| {
+                        Arc::new(ShardVersions {
+                            first,
+                            forward,
+                            history_end,
+                        })
+                    })
+                })
+                .collect();
             let versions = Self {
-                changed_columns: table.changed_columns,
+                changed_columns,
                 shards,
             };
-            tables.insert(name, versions);
+            tables.insert(name.clone(), versions);
         }
-        Ok(tables)
+        Ok((tables, generation.map(|(number, ..)| number)))
     }
+}
+
+fn parse_manifest(
+    path: &Path,
+    bytes: &[u8],
+    format: u32,
+    metadata: &DatasetMetadata,
+) -> Result<VersionsManifest> {
+    let manifest: VersionsManifest =
+        serde_json::from_slice(bytes).with_context(|| format!("parse {}", path.display()))?;
+    ensure!(
+        manifest.format_version == format
+            && metadata.index_build_id.as_deref() == Some(&*manifest.base_index_build_id)
+            && manifest.timestamp_unit == metadata.timestamp_unit,
+        "{} (format {}, index build {:?}, clock {:?}) does not match the index (format {format}, index build {:?}, clock {:?})",
+        path.display(),
+        manifest.format_version,
+        manifest.base_index_build_id,
+        manifest.timestamp_unit,
+        metadata.index_build_id,
+        metadata.timestamp_unit
+    );
+    Ok(manifest)
+}
+
+fn open_shards(
+    node_type: &NodeTypeMetadata,
+    name: &str,
+    source: Option<(&Path, &TableVersionsMeta)>,
+) -> Result<Vec<Option<ShardFile>>> {
+    let mut shards: Vec<Option<ShardFile>> = node_type.shards.iter().map(|_| None).collect();
+    let Some((dir, table)) = source else {
+        return Ok(shards);
+    };
+    for meta in &table.shards {
+        let nodes = shard_node_count(node_type, meta.shard).ok();
+        ensure!(
+            nodes == Some(meta.nodes) && shards[meta.shard].is_none(),
+            "{} lists shard {} of table {name} twice or with {} nodes, but the index has {nodes:?}",
+            dir.display(),
+            meta.shard,
+            meta.nodes
+        );
+        shards[meta.shard] = Some(ShardFile::open(&shard_dir(dir, name, meta.shard), meta)?);
+    }
+    Ok(shards)
 }

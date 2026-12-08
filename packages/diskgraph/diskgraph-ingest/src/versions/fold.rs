@@ -15,7 +15,8 @@ use arrow_buffer::i256;
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput, VERSIONS_DIR,
+    current_generation, write_versions, EntryBatch, ShardVersions, ShardVersionsInput,
+    TableVersionsInput, VERSIONS_DIR,
 };
 use diskgraph_rowpack::{
     CellRef, ColumnEncoding, ColumnValueObserver, FloatListView, IngestedType, IntListView,
@@ -25,6 +26,7 @@ use diskgraph_rowpack::{
 use half::f16;
 use rayon::prelude::*;
 
+use super::append::lock_versions;
 use super::gate::{stored_key, NULL_VALUE};
 use super::spec::HistorySpec;
 use super::{read_and_gate, reasons, sample, CellChange, GatedHistory, GatedTable, VersionsReport};
@@ -54,23 +56,35 @@ const NULL_CELL: CellRef<'static> = CellRef {
 };
 
 pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
+    let _lock = lock_versions(index_dir)?;
+    ensure!(
+        current_generation(&index_dir.join(VERSIONS_DIR))?.is_none(),
+        "{} has appended versions that build_versions cannot keep: build a new index instead",
+        index_dir.display()
+    );
     let GatedHistory {
         mut report,
         tables: gated,
     } = read_and_gate(index_dir, spec)?;
     let config = read_persisted_config(index_dir)?;
-    let changed: Vec<_> = gated
-        .into_iter()
-        .filter(|(_, table)| !table.changes.is_empty())
-        .collect();
-    let names: HashSet<String> = changed.iter().map(|(name, _)| name.clone()).collect();
+    let names: HashSet<String> = gated.keys().cloned().collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
-    let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
+    let index = GraphIndexReader::open_subset(&metadata_path, index_dir, &names)?;
     let clock = index.metadata().timestamp_unit;
+    let ticks = gated.values().filter_map(|table| table.newest_tick(clock));
+    let history_end = ticks.max();
     let mut tables = BTreeMap::new();
     let mut vocab = HistoryVocab::new();
-    for (name, gated) in changed {
-        let (table, columns) = fold_table(&index, &config, &name, gated, clock, &mut report)?;
+    for (name, gated) in gated {
+        let (table, columns) = fold_table(
+            &index,
+            &config,
+            &name,
+            gated,
+            history_end,
+            None,
+            &mut report,
+        )?;
         if !columns.is_empty() {
             vocab.insert(name.clone(), columns);
         }
@@ -79,21 +93,22 @@ pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsRe
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     let mut rewritten = add_history_vocab(index_dir, &vocab)?;
     rewritten.extend(add_history_vocab_to_cutoff_files(index_dir, &vocab)?);
-    relist_manifest_dir(index_dir, VERSIONS_DIR, &rewritten)?;
+    relist_manifest_dir(index_dir, VERSIONS_DIR, &rewritten, &[])?;
     let history_spec = serde_json::to_value(spec)?;
     let build_id = &report.base_index_build_id;
     let vocab = serde_json::to_vec(&vocab)?;
     write_versions(index_dir, build_id, clock, history_spec, &tables, &vocab)?;
-    relist_manifest_dir(index_dir, VERSIONS_DIR, &[])?;
+    relist_manifest_dir(index_dir, VERSIONS_DIR, &[], &[])?;
     Ok(report)
 }
 
-fn fold_table(
+pub(super) fn fold_table(
     index: &GraphIndexReader,
     config: &GraphConfig,
     name: &str,
     gated: GatedTable,
-    clock: TimeUnit,
+    history_end: Option<i64>,
+    generation: Option<&BTreeMap<usize, ShardVersions>>,
     report: &mut VersionsReport,
 ) -> Result<(TableVersionsInput, BTreeMap<String, ColumnVocab>)> {
     let reader = index
@@ -124,6 +139,7 @@ fn fold_table(
                 changed
             },
         );
+    let previous = |shard: usize| generation.and_then(|shards| shards.get(&shard));
     let mut inputs = Vec::new();
     let mut shards: Vec<Nodes> = Vec::new();
     for shard in 0..reader.shard_count() {
@@ -132,7 +148,7 @@ fn fold_table(
             .ok_or_else(|| anyhow!("table {name} has no shard {shard}"))?;
         let start = changes.partition_point(|c| c.node_id < min_id);
         let end = changes.partition_point(|c| c.node_id <= max_id);
-        if start >= end {
+        if start >= end && previous(shard).is_none() {
             continue;
         }
         let nodes = changes[start..end].chunk_by(|a, b| a.node_id == b.node_id);
@@ -143,11 +159,18 @@ fn fold_table(
             batches: Vec::new(),
         });
     }
-    let chunks: Vec<_> = shards
-        .iter()
-        .enumerate()
-        .flat_map(|(input, nodes)| nodes.chunks(FOLD_CHUNK_NODES).map(move |c| (input, c)))
-        .collect();
+    let mut units = Vec::new();
+    for (input, nodes) in shards.iter().enumerate() {
+        let (old, mut next) = (previous(inputs[input].shard), 0);
+        for chunk in nodes.chunks(FOLD_CHUNK_NODES) {
+            let end = chunk[chunk.len() - 1].0 + 1;
+            units.push((input, old, next..end, chunk));
+            next = end;
+        }
+        if old.is_some() {
+            units.push((input, old, next..inputs[input].nodes, &[]));
+        }
+    }
     let vocab_types = [
         SemanticType::Categorical,
         SemanticType::Id,
@@ -184,16 +207,21 @@ fn fold_table(
     for (&(column, _), (canonical, text)) in values.iter().zip(encoded) {
         cells[column].push(canonical, text);
     }
-    let folded = chunks
+    let clock = index.metadata().timestamp_unit;
+    let folded = units
         .par_iter()
         .map_init(
             || TableFold::new(&reader, table, decoder, &gated, &cells, clock, history),
-            |fold, &(input, nodes)| {
+            |fold, &(input, old, ref locals, nodes)| {
                 let fold = fold.as_mut().map_err(|error| anyhow!("{error:#}"))?;
                 let mut chunk_report = VersionsReport::new(String::new());
                 let mut batch = EntryBatch::default();
-                for &(local, changes) in nodes {
-                    fold.node(local, changes, &mut chunk_report, &mut batch)?;
+                if generation.is_some() {
+                    fold.append_nodes(old, locals.clone(), nodes, &mut chunk_report, &mut batch)?;
+                } else {
+                    for &(local, changes) in nodes {
+                        fold.node(local, changes, &mut chunk_report, &mut batch)?;
+                    }
                 }
                 if let Some((stats, _)) = &mut fold.history {
                     stats.flush_categories();
@@ -231,6 +259,7 @@ fn fold_table(
     changed_columns.sort();
     let input = TableVersionsInput {
         changed_columns,
+        history_end,
         shards: inputs,
     };
     Ok((input, vocab))
@@ -285,7 +314,7 @@ impl ColumnCells {
 
 #[derive(Clone)]
 struct Slot<'a> {
-    id: u32,
+    id: Option<u32>,
     last: usize,
     cur: CellRef<'a>,
     before: CellRef<'a>,
@@ -333,7 +362,7 @@ impl<'a> TableFold<'a> {
         };
         let history = history.map(stats).transpose()?;
         let slot = Slot {
-            id: NULL_VALUE,
+            id: None,
             last: 0,
             cur: NULL_CELL,
             before: NULL_CELL,
@@ -374,16 +403,7 @@ impl<'a> TableFold<'a> {
         let base =
             base.ok_or_else(|| anyhow!("table {} node {node_id} stores no row", spec.name))?;
         let refused = Cell::new(false);
-        let mut key = None;
-        let mut refuse = |reason, change, detail| -> Result<()> {
-            refused.set(true);
-            if key.is_none() {
-                let text = pk_idx.map(|idx| stored_key(reader, idx, node_id));
-                key = Some(text.transpose()?.flatten());
-            }
-            report.refuse(reason, sample(spec, change, key.clone().flatten(), detail));
-            Ok(())
-        };
+        let mut refuse = refusal(spec, reader, pk_idx, node_id, report, &refused);
         self.columns.clear();
         for (index, change) in changes.iter().enumerate() {
             let column = change.column_index as usize;
@@ -393,7 +413,7 @@ impl<'a> TableFold<'a> {
             }
             self.columns.push(column);
             let slot = &mut self.slots[column];
-            slot.id = change.old_value;
+            slot.id = Some(change.old_value);
             slot.pairs.clear();
             match cells[column].get(change.old_value).0 {
                 Ok(cell) => slot.cur = cell,
@@ -430,39 +450,8 @@ impl<'a> TableFold<'a> {
             let end = start + self.ticks[start..].partition_point(|&t| t == tick);
             let group = &changes[start..end];
             self.observe(group)?;
-            for change in group {
-                let slot = &mut self.slots[change.column_index as usize];
-                slot.before = slot.cur;
-            }
-            for change in group {
-                let column = change.column_index as usize;
-                let (id, current) = (self.slots[column].id, self.slots[column].cur);
-                if change.old_value != id && !cells[column].holds(change.old_value, current) {
-                    match cells[column].get(change.old_value) {
-                        (Err(detail), None) | (Err(_), Some(Err(detail))) => {
-                            let detail = format!("old_value: {detail}");
-                            refuse(reasons::UNPARSABLE, change, detail)?;
-                        }
-                        _ => {
-                            let mut row = Vec::new();
-                            decoder.splice_row(base, &[(column, current)], &mut row)?;
-                            let value = crate::truncate_sample(&self.value(&row, column));
-                            let detail = format!(
-                                "old_value differs from the value before the change, {value}"
-                            );
-                            refuse(reasons::OLD_VALUE_MISMATCH, change, detail)?;
-                        }
-                    }
-                }
-                let slot = &mut self.slots[column];
-                slot.id = change.new_value;
-                match cells[column].get(change.new_value).0 {
-                    Ok(cell) => slot.cur = cell,
-                    Err(detail) => {
-                        refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"))?;
-                        return Ok(());
-                    }
-                }
+            if !self.apply(base, group, &mut refuse)? {
+                return Ok(());
             }
             let mut stored = false;
             for change in group {
@@ -486,13 +475,154 @@ impl<'a> TableFold<'a> {
         }
         let slots = &self.slots;
         let mut columns = self.columns.iter().copied();
-        let mismatch = columns.find(|&c| !cells[c].holds(slots[c].id, slots[c].stored));
-        if let Some(column) = mismatch {
+        let held = |c: usize| {
+            let slot = &slots[c];
+            slot.id.is_some_and(|id| cells[c].holds(id, slot.stored))
+        };
+        if let Some(column) = columns.find(|&c| !held(c)) {
             let last = &changes[slots[column].last];
             let value = crate::truncate_sample(&self.value(base, column));
             let detail = format!("the stored row has {value}");
             return refuse(reasons::LAST_VALUE_MISMATCH, last, detail);
         }
+        self.push(local, batch)
+    }
+
+    fn append_nodes(
+        &mut self,
+        previous: Option<&'a ShardVersions>,
+        locals: Range<u64>,
+        nodes: &[(u64, &[CellChange])],
+        report: &mut VersionsReport,
+        batch: &mut EntryBatch,
+    ) -> Result<()> {
+        let old = previous.map(|shard| shard.entries(locals));
+        let mut old = old.into_iter().flatten().peekable();
+        for &(local, changes) in nodes {
+            while let Some((other, entry)) = old.next_if(|&(other, _)| other < local) {
+                batch.push_entry(other, entry)?;
+            }
+            old.next_if(|&(other, _)| other == local);
+            self.append_node(local, changes, previous, report, batch)?;
+        }
+        old.try_for_each(|(other, entry)| batch.push_entry(other, entry))
+    }
+
+    fn append_node(
+        &mut self,
+        local: u64,
+        changes: &[CellChange],
+        previous: Option<&'a ShardVersions>,
+        report: &mut VersionsReport,
+        batch: &mut EntryBatch,
+    ) -> Result<()> {
+        let (spec, reader, decoder, clock) = (self.spec, self.reader, self.decoder, self.clock);
+        let node_id = changes[0].node_id;
+        let base = reader.edges_for_node(node_id)?.node_data()?;
+        let base =
+            base.ok_or_else(|| anyhow!("table {} node {node_id} stores no row", spec.name))?;
+        let refused = Cell::new(false);
+        let mut refuse = refusal(spec, reader, self.pk_idx, node_id, report, &refused);
+        let parts = previous.map(|shard| shard.entry_parts(decoder, local));
+        let (old_ticks, series) = parts.transpose()?.flatten().unwrap_or_default();
+        let old_columns = series.iter().map(|(column, _)| *column);
+        let changed = changes.iter().map(|c| c.column_index as usize);
+        self.order.clear();
+        self.order.extend(old_columns.chain(changed));
+        self.order.sort_unstable();
+        self.order.dedup();
+        let bools = decoder.row_cells(base, &self.order, &mut self.found)?;
+        for (&column, &cell) in self.order.iter().zip(&self.found) {
+            let slot = &mut self.slots[column];
+            (slot.id, slot.cur, slot.stored) = (None, cell, cell);
+            slot.pairs.clear();
+        }
+        for (column, pairs) in series {
+            let slot = &mut self.slots[column];
+            slot.cur = pairs[pairs.len() - 1].1;
+            slot.pairs = pairs;
+        }
+        self.versions = old_ticks;
+        let ticks = changes.iter().map(|change| change.tick(clock));
+        self.ticks.clear();
+        self.ticks.extend(ticks);
+        let mut start = 0;
+        while let Some(&tick) = self.ticks.get(start) {
+            let end = start + self.ticks[start..].partition_point(|&t| t == tick);
+            let group = &changes[start..end];
+            if !self.apply(base, group, &mut refuse)? {
+                return Ok(());
+            }
+            self.observe(group)?;
+            let mut kept = false;
+            for change in group {
+                let slot = &mut self.slots[change.column_index as usize];
+                if slot.before != slot.cur {
+                    slot.pairs.push((self.versions.len(), slot.cur));
+                    slot.before = slot.cur;
+                    kept = true;
+                }
+            }
+            if kept {
+                self.versions.push(tick);
+                let len = self.length(base.len(), bools);
+                if len > MAX_NODE_DATA_LEN {
+                    let detail = format!("the row has {len} bytes");
+                    refuse(reasons::ROW_TOO_LONG, &group[group.len() - 1], detail)?;
+                }
+            }
+            start = end;
+        }
+        if refused.get() {
+            return Ok(());
+        }
+        self.push(local, batch)
+    }
+
+    fn apply(
+        &mut self,
+        base: &[u8],
+        group: &[CellChange],
+        refuse: &mut impl FnMut(&str, &CellChange, String) -> Result<()>,
+    ) -> Result<bool> {
+        let (decoder, cells) = (self.decoder, self.cells);
+        for change in group {
+            let slot = &mut self.slots[change.column_index as usize];
+            slot.before = slot.cur;
+        }
+        for change in group {
+            let column = change.column_index as usize;
+            let (id, current) = (self.slots[column].id, self.slots[column].cur);
+            if id != Some(change.old_value) && !cells[column].holds(change.old_value, current) {
+                match cells[column].get(change.old_value) {
+                    (Err(detail), None) | (Err(_), Some(Err(detail))) => {
+                        let detail = format!("old_value: {detail}");
+                        refuse(reasons::UNPARSABLE, change, detail)?;
+                    }
+                    _ => {
+                        let mut row = Vec::new();
+                        decoder.splice_row(base, &[(column, current)], &mut row)?;
+                        let value = crate::truncate_sample(&self.value(&row, column));
+                        let detail =
+                            format!("old_value differs from the value before the change, {value}");
+                        refuse(reasons::OLD_VALUE_MISMATCH, change, detail)?;
+                    }
+                }
+            }
+            let slot = &mut self.slots[column];
+            slot.id = Some(change.new_value);
+            match cells[column].get(change.new_value).0 {
+                Ok(cell) => slot.cur = cell,
+                Err(detail) => {
+                    refuse(reasons::UNPARSABLE, change, format!("new_value: {detail}"))?;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn push(&self, local: u64, batch: &mut EntryBatch) -> Result<()> {
         if self.versions.is_empty() {
             return Ok(());
         }
@@ -503,7 +633,7 @@ impl<'a> TableFold<'a> {
             .filter(|&&column| !slots[column].pairs.is_empty())
             .map(|&column| (column, &slots[column].pairs[..]))
             .collect();
-        batch.push(decoder, local, &self.versions, &series)
+        batch.push(self.decoder, local, &self.versions, &series)
     }
 
     fn length(&self, stored: usize, bools: usize) -> usize {
@@ -532,7 +662,8 @@ impl<'a> TableFold<'a> {
             return Ok(());
         }
         for (column, _) in skip.iter().enumerate().filter(|(_, skip)| !**skip) {
-            let value = self.gated.text(column as u32, self.slots[column].id);
+            let id = self.slots[column].id;
+            let value = id.and_then(|id| self.gated.text(column as u32, id));
             self.encoder.set(column, value);
         }
         self.encoder.encode(skip, stats)
@@ -546,6 +677,26 @@ impl<'a> TableFold<'a> {
             Ok(value) => format!("{value:?}"),
             Err(error) => format!("{error:#}"),
         }
+    }
+}
+
+fn refusal<'r>(
+    spec: &'r TableSpec,
+    reader: &'r TableReader,
+    pk_idx: Option<usize>,
+    node_id: u64,
+    report: &'r mut VersionsReport,
+    refused: &'r Cell<bool>,
+) -> impl FnMut(&str, &CellChange, String) -> Result<()> + 'r {
+    let mut key = None;
+    move |reason, change, detail| {
+        refused.set(true);
+        if key.is_none() {
+            let text = pk_idx.map(|idx| stored_key(reader, idx, node_id));
+            key = Some(text.transpose()?.flatten());
+        }
+        report.refuse(reason, sample(spec, change, key.clone().flatten(), detail));
+        Ok(())
     }
 }
 

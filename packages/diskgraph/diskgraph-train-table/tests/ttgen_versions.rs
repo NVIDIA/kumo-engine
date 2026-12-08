@@ -10,22 +10,24 @@ use std::sync::Arc;
 use arrow::util::display::array_value_to_string;
 use arrow_array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
-    TimestampNanosecondArray,
+    TimestampNanosecondArray, TimestampSecondArray,
 };
-use diskgraph_core::time::Seconds;
+use diskgraph_core::time::{Seconds, TimeUnit};
 use diskgraph_core::tt_builder::{DiskGraphTTPlan, FactPseudoTimeSpec, RowFilter};
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use diskgraph_index::versions::{
-    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
+    write_generation, write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
 };
+use diskgraph_ingest::versions::{append_versions, build_versions, HistorySpec};
 use diskgraph_ingest::{ingest, Dest, IngestOptions};
 use diskgraph_rowpack::{IngestedType, RowPackDecoder, RowPackEncoder, RowPackScratch, ValueRef};
 use diskgraph_train_table::batch_aggregate::{self, PreparedAggregatePlan};
+use diskgraph_train_table::custom_tt_row_errors::IngestOnError;
 use diskgraph_train_table::errors::TTGenResult;
 use diskgraph_train_table::parquet_dataset::ordered_tt_dataset_parts;
 use diskgraph_train_table::pseudo_time::FactPseudoTime;
 use diskgraph_train_table::rhs_catalog::rhs_catalog;
-use diskgraph_train_table::ttgen_executor::execute_tt_pass;
+use diskgraph_train_table::ttgen_executor::{execute_tt_pass_with_source, CustomTtSource};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value as Json};
@@ -247,62 +249,159 @@ fn write_sidecar(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
     drop(reader);
     ingest_index(index.parent().unwrap());
     let reader = open_index(index);
+    let times = tables.iter().flat_map(|(_, _, changes)| changes.iter());
+    let history_end = times.map(|change| change.1).max();
     let mut inputs = BTreeMap::new();
     for ((name, changed, _), (latest, history)) in tables.iter().zip(&histories) {
         let table = reader.table(name).unwrap();
         assert_eq!(&stored_rows(&table), latest);
-        let decoder = table.node_data_decoder().unwrap();
-        let column_index = |column: &str| {
-            let columns = &decoder.context().columns;
-            columns.iter().position(|spec| spec.name == column).unwrap()
-        };
-        let mut batches = vec![EntryBatch::default(); table.shard_count()];
-        for (node, steps) in history {
-            let rows: Vec<(usize, Vec<u8>)> = steps
-                .iter()
-                .map(|(_, column, old)| {
-                    let mut values = latest[node].clone();
-                    values[*column] = old.clone();
-                    (column_index(column), encode_row(decoder, &values))
-                })
-                .collect();
-            let mut series: BTreeMap<usize, Vec<_>> = BTreeMap::new();
-            for (tick, (column, row)) in rows.iter().enumerate() {
-                let mut cells = Vec::new();
-                decoder.row_cells(row, &[*column], &mut cells).unwrap();
-                series.entry(*column).or_default().push((tick, cells[0]));
-            }
-            let series: Vec<_> = series
-                .iter()
-                .map(|(column, pairs)| (*column, &pairs[..]))
-                .collect();
-            let ticks: Vec<i64> = steps.iter().map(|step| step.0).collect();
-            let (shard, local) = table.shard_for_node(*node).unwrap();
-            batches[shard]
-                .push(decoder, local, &ticks, &series)
-                .unwrap();
-        }
-        let shards = batches
-            .into_iter()
-            .enumerate()
-            .map(|(shard, batch)| ShardVersionsInput {
-                shard,
-                nodes: table
-                    .shard_id_range(shard)
-                    .map_or(0, |(first, last)| last + 1 - first),
-                batches: vec![batch],
-            })
-            .collect();
-        let input = TableVersionsInput {
-            changed_columns: changed.iter().map(|column| column.to_string()).collect(),
-            shards,
-        };
+        let input = table_input(&table, changed, history_end, latest, history);
         inputs.insert(name.to_string(), input);
     }
     let build = reader.metadata().index_build_id.clone().unwrap();
     let clock = reader.metadata().timestamp_unit;
     drop(reader);
     write_versions(index, &build, clock, json!({}), &inputs, b"{}").unwrap();
+}
+
+fn add_generation(index: &Path, tables: &[(&str, &[&str], &[Change])]) {
+    let reader = open_index(index);
+    let times = tables.iter().flat_map(|(_, _, changes)| changes.iter());
+    let history_end = times.map(|change| change.1).max();
+    let mut inputs = BTreeMap::new();
+    for (name, changed, changes) in tables {
+        let table = reader.table(name).unwrap();
+        let mut history: BTreeMap<u64, Vec<(i64, &str, Json)>> = BTreeMap::new();
+        for (node, time, column, value) in changes.iter() {
+            let steps = history.entry(*node).or_default();
+            steps.push((*time, *column, value.clone()));
+        }
+        let stored = stored_rows(&table);
+        let input = table_input(&table, changed, history_end, &stored, &history);
+        inputs.insert(name.to_string(), input);
+    }
+    let build = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+    drop(reader);
+    write_generation(index, 1, &build, clock, json!([]), &inputs, b"{}").unwrap();
+}
+
+fn table_input(
+    table: &TableReader,
+    changed: &[&str],
+    history_end: Option<i64>,
+    base: &BTreeMap<u64, Json>,
+    history: &BTreeMap<u64, Vec<(i64, &str, Json)>>,
+) -> TableVersionsInput {
+    let decoder = table.node_data_decoder().unwrap();
+    let column_index = |column: &str| {
+        let columns = &decoder.context().columns;
+        columns.iter().position(|spec| spec.name == column).unwrap()
+    };
+    let mut batches = vec![EntryBatch::default(); table.shard_count()];
+    for (node, steps) in history {
+        let rows: Vec<(usize, Vec<u8>)> = steps
+            .iter()
+            .map(|(_, column, value)| {
+                let mut values = base[node].clone();
+                values[*column] = value.clone();
+                (column_index(column), encode_row(decoder, &values))
+            })
+            .collect();
+        let mut series: BTreeMap<usize, Vec<_>> = BTreeMap::new();
+        for (tick, (column, row)) in rows.iter().enumerate() {
+            let mut cells = Vec::new();
+            decoder.row_cells(row, &[*column], &mut cells).unwrap();
+            series.entry(*column).or_default().push((tick, cells[0]));
+        }
+        let series: Vec<_> = series
+            .iter()
+            .map(|(column, pairs)| (*column, &pairs[..]))
+            .collect();
+        let ticks: Vec<i64> = steps.iter().map(|step| step.0).collect();
+        let (shard, local) = table.shard_for_node(*node).unwrap();
+        batches[shard]
+            .push(decoder, local, &ticks, &series)
+            .unwrap();
+    }
+    let shards = batches
+        .into_iter()
+        .enumerate()
+        .map(|(shard, batch)| ShardVersionsInput {
+            shard,
+            nodes: table
+                .shard_id_range(shard)
+                .map_or(0, |(first, last)| last + 1 - first),
+            batches: vec![batch],
+        })
+        .collect();
+    TableVersionsInput {
+        changed_columns: changed.iter().map(|column| column.to_string()).collect(),
+        history_end,
+        shards,
+    }
+}
+
+type Audit<'a> = (i64, &'a str, String, String, i64);
+
+fn audit_spec(path: &Path, rows: &[Audit]) -> HistorySpec {
+    let texts = |values: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(values)) };
+    let keys = Int64Array::from_iter_values(rows.iter().map(|row| row.0));
+    let names = texts(rows.iter().map(|row| row.1).collect());
+    let olds = texts(rows.iter().map(|row| row.2.as_str()).collect());
+    let news = texts(rows.iter().map(|row| row.3.as_str()).collect());
+    let times = TimestampSecondArray::from_iter_values(rows.iter().map(|row| row.4));
+    write_parquet(
+        path,
+        vec![
+            ("key", Arc::new(keys) as ArrayRef),
+            ("column_name", names),
+            ("old_value", olds),
+            ("new_value", news),
+            ("changed_at", Arc::new(times)),
+        ],
+    );
+    let log = json!({
+        "paths": [path], "key": "key", "column": "column_name", "old_value": "old_value",
+        "new_value": "new_value", "changed_at": "changed_at",
+    });
+    let spec = json!({"tables": {"users": {"audit_log": log}}});
+    HistorySpec::from_json(&spec.to_string()).unwrap()
+}
+
+fn audited_index(root: &Path, log: &[Change], cuts: &[i64]) -> PathBuf {
+    let index = build_index(root, 1);
+    let reader = open_index(&index);
+    let users = reader.table("users").unwrap();
+    let (mut latest, mut base) = (stored_rows(&users), stored_rows(&users));
+    let text = |value: &Json| match value {
+        Json::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    let mut audit = Vec::new();
+    for (node, time, column, value) in log {
+        let old = std::mem::replace(&mut latest.get_mut(node).unwrap()[*column], value.clone());
+        let key = latest[node]["user_id"].as_i64().unwrap();
+        audit.push((key, *column, text(&old), text(value), *time));
+        if *time <= cuts[0] {
+            base.get_mut(node).unwrap()[*column] = value.clone();
+        }
+    }
+    let rows: Vec<&Json> = base.values().collect();
+    let decoder = users.node_data_decoder().unwrap();
+    write_rows(&root.join("users.parquet"), decoder, &rows);
+    drop(reader);
+    ingest_index(root);
+    let spec = |number: usize, after: i64, cut: i64| {
+        let window = audit.iter().filter(|row| after < row.4 && row.4 <= cut);
+        let window: Vec<Audit> = window.cloned().collect();
+        audit_spec(&root.join(format!("audit{number}.parquet")), &window)
+    };
+    build_versions(&index, &spec(0, i64::MIN, cuts[0])).unwrap();
+    for (number, pair) in (1..).zip(cuts.windows(2)) {
+        append_versions(&index, &spec(number, pair[0], pair[1])).unwrap();
+    }
+    index
 }
 
 fn user_changes() -> Vec<Change<'static>> {
@@ -322,9 +421,18 @@ fn history_index() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn execute(plan: &Json, index: &Path, column: &str) -> TTGenResult<Vec<String>> {
+    execute_source(plan, index, column, None)
+}
+
+fn execute_source(
+    plan: &Json,
+    index: &Path,
+    column: &str,
+    source: Option<CustomTtSource>,
+) -> TTGenResult<Vec<String>> {
     let plan: DiskGraphTTPlan<Seconds> = serde_json::from_value(plan.clone()).unwrap();
     let out = tempfile::tempdir()?;
-    let output = execute_tt_pass(&plan, index, out.path())?;
+    let output = execute_tt_pass_with_source(&plan, index, out.path(), source)?;
     let mut rows = Vec::new();
     for part in ordered_tt_dataset_parts(&output.tt_parquet_path)? {
         for batch in ParquetRecordBatchReaderBuilder::try_new(fs::File::open(part)?)?.build()? {
@@ -596,6 +704,65 @@ fn entity_after_last_change_reads_the_stored_row() {
 }
 
 #[test]
+fn entity_reads_appended_states_for_seed_and_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_index(dir.path(), 1);
+    let tiers: Vec<Change> = vec![
+        (1, 1500, "tier", json!("gold")),
+        (1, 1800, "tier", json!("platinum")),
+    ];
+    write_sidecar(&index, &[("users", USER_COLUMNS, &tiers)]);
+    let appended: Vec<Change> = vec![
+        (0, 1900, "active", json!(true)),
+        (0, 2500, "cap", json!(0.5)),
+        (1, 1950, "active", json!(false)),
+    ];
+    add_generation(&index, &[("users", &["active", "cap"], &appended)]);
+    let under_cap = compare(
+        json!({"column": "amount"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
+    let mut plan = plan_with(json!([count_orders(under_cap)]));
+    plan["entity"]["filter"] = active_filter();
+    plan["temporal"]["timestamps"] = json!([1000, 1899, 1900, 1999, 2000]);
+    let rows = [
+        "0@1900=1", "0@1999=1", "0@2000=0", "1@1000=1", "1@1899=1", "1@1900=1", "2@1000=1",
+        "2@1899=1", "2@1900=1", "2@1999=1", "2@2000=1",
+    ];
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), rows);
+}
+
+#[test]
+fn appended_index_emits_the_rows_of_a_full_build() {
+    let log: Vec<Change> = vec![
+        (0, 1100, "active", json!(true)),
+        (2, 1500, "cap", json!(0.5)),
+        (0, 1700, "cap", json!(0.5)),
+        (0, 1750, "active", json!(false)),
+        (1, 1800, "active", json!(false)),
+        (0, 1900, "active", json!(true)),
+        (2, 2100, "cap", json!(2.0)),
+        (1, 2300, "active", json!(true)),
+    ];
+    let under_cap = compare(
+        json!({"column": "amount"}),
+        "lt",
+        json!({"entity_column": "cap"}),
+    );
+    let mut plan = plan_with(json!([count_orders(under_cap)]));
+    plan["entity"]["filter"] = active_filter();
+    let anchors: Vec<i64> = log.iter().flat_map(|c| [c.1 - 1, c.1, c.1 + 1]).collect();
+    plan["temporal"]["timestamps"] = json!(anchors);
+    let rows = |cuts: &[i64]| {
+        let dir = tempfile::tempdir().unwrap();
+        let index = audited_index(dir.path(), &log, cuts);
+        execute(&plan, &index, "TARGET1").unwrap()
+    };
+    assert_eq!(rows(&[1500, 1800, i64::MAX]), rows(&[i64::MAX]));
+}
+
+#[test]
 fn versioned_rows_on_a_later_shard() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_index(dir.path(), 2);
@@ -858,4 +1025,101 @@ fn reads_of_changed_columns_are_refused() {
         .filter(|(error, expected)| !error.contains(expected.as_str()))
         .collect();
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn add_user_times(root: &Path) -> PathBuf {
+    let path = root.join("users.parquet");
+    let mut batches = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = batches.next().unwrap().unwrap();
+    let schema = batch.schema();
+    let names = schema.fields().iter().map(|field| field.name().as_str());
+    let mut columns: Vec<(&str, ArrayRef)> = names.zip(batch.columns().iter().cloned()).collect();
+    let joined = TimestampSecondArray::from(vec![1500, 1500, 0]);
+    let visited = TimestampSecondArray::from(vec![None, Some(500), Some(1500)]);
+    columns.push(("joined", Arc::new(joined)));
+    columns.push(("visited", Arc::new(visited)));
+    write_parquet(&path, columns);
+    let config_path = root.join("config.json");
+    let mut config: Json = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    let users = &mut config["tables"][0];
+    users["create_time"] = json!("joined");
+    for name in ["joined", "visited"] {
+        let column = json!({"name": name, "ingested_dtype": "timestamp"});
+        users["columns"].as_array_mut().unwrap().push(column);
+    }
+    fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    ingest_index(root)
+}
+
+fn custom_source(path: &Path) -> Option<CustomTtSource> {
+    Some(CustomTtSource {
+        parquet_path: path.to_path_buf(),
+        input_timestamp_unit: TimeUnit::Seconds,
+        on_error: IngestOnError::Abort,
+        allow_negative_weight: false,
+        timestamp_reference: None,
+        target_window_end: None,
+    })
+}
+
+#[test]
+fn anchors_before_create_time_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    build_index(dir.path(), 1);
+    let index = add_user_times(dir.path());
+    let mut temporal = base_plan();
+    temporal["entity"]["time_col"] = json!("visited");
+    let mut fixed = plan_with(json!([column("tier", "users", "tier")]));
+    fixed["entity"]["time_col"] = json!("visited");
+    fixed["temporal"] = Json::Null;
+    fixed["target_stype"] = json!("categorical");
+    let mut custom = base_plan();
+    custom["temporal"] = Json::Null;
+    custom["stages"] = json!([]);
+    let anchored = dir.path().join("anchored.parquet");
+    let entities = Int64Array::from(vec![0, 0, 2]);
+    let times = TimestampSecondArray::from(vec![1000, 2000, 1000]);
+    write_parquet(
+        &anchored,
+        vec![
+            ("ENTITY1", Arc::new(entities) as ArrayRef),
+            ("TIMESTAMP", Arc::new(times)),
+            ("TARGET1", Arc::new(Float64Array::from(vec![1.0; 3]))),
+        ],
+    );
+    let unanchored = dir.path().join("unanchored.parquet");
+    write_parquet(
+        &unanchored,
+        vec![
+            ("ENTITY1", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
+            ("TARGET1", Arc::new(Float64Array::from(vec![1.0]))),
+        ],
+    );
+    let rows = || {
+        [
+            execute(&temporal, &index, "TARGET1").unwrap(),
+            execute(&fixed, &index, "TARGET1").unwrap(),
+            execute_source(&custom, &index, "ENTITY1", custom_source(&anchored)).unwrap(),
+        ]
+    };
+    let before = [
+        vec!["0@1000=1", "0@2000=1", "1@1000=1", "1@2000=1", "2@2000=1"],
+        vec!["1@500=bronze", "2@1500=silver"],
+        vec!["0@1000=0", "0@2000=0", "2@1000=2"],
+    ];
+    assert_eq!(rows(), before);
+    assert!(execute_source(&custom, &index, "ENTITY1", custom_source(&unanchored)).is_ok());
+    write_sidecar(&index, &[("users", &[], &[])]);
+    let after = [
+        vec!["0@2000=1", "1@2000=1", "2@2000=1"],
+        vec!["2@1500=silver"],
+        vec!["0@2000=0", "2@1000=2"],
+    ];
+    assert_eq!(rows(), after);
+    let error = execute_source(&custom, &index, "ENTITY1", custom_source(&unanchored));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("no TIMESTAMP column"), "{error}");
 }

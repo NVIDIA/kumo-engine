@@ -3863,13 +3863,40 @@ fn union_counts(
     (merged, capped)
 }
 
+pub(crate) fn merge_history_vocab(base: &mut HistoryVocab, vocab: HistoryVocab) {
+    for (table, columns) in vocab {
+        let merged = base.entry(table).or_default();
+        for (column, vocab) in columns {
+            match merged.get_mut(&column) {
+                Some(old) => {
+                    let counts = std::mem::take(&mut old.counts);
+                    let cap = MAX_CATEGORIES as usize;
+                    (old.counts, old.capped) = union_counts(counts, old.capped, &vocab, cap);
+                }
+                None => {
+                    merged.insert(column, vocab);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn read_vocab(path: &Path) -> anyhow::Result<HistoryVocab> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
 pub fn read_history_vocab(index_dir: &Path) -> anyhow::Result<Option<HistoryVocab>> {
-    use diskgraph_index::versions::{VERSIONS_DIR, VOCAB_FILENAME};
-    let path = index_dir.join(VERSIONS_DIR).join(VOCAB_FILENAME);
+    use diskgraph_index::versions::{current_generation, VERSIONS_DIR, VOCAB_FILENAME};
+    let versions_dir = index_dir.join(VERSIONS_DIR);
+    let path = versions_dir.join(VOCAB_FILENAME);
     if !path.is_file() {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_slice(&std::fs::read(&path)?)?))
+    let mut vocab = read_vocab(&path)?;
+    if let Some((_, generation)) = current_generation(&versions_dir)? {
+        merge_history_vocab(&mut vocab, read_vocab(&generation.join(VOCAB_FILENAME))?);
+    }
+    Ok(Some(vocab))
 }
 
 fn raw(text: String) -> anyhow::Result<Box<RawValue>> {

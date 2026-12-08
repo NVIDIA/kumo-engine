@@ -52,6 +52,11 @@ impl GatedTable {
     pub fn text(&self, column: u32, id: u32) -> Option<&str> {
         (id != NULL_VALUE).then(|| &*self.values[column as usize][id as usize])
     }
+
+    pub(super) fn newest_tick(&self, clock: TimeUnit) -> Option<i64> {
+        let newest = self.changes.par_iter().max_by_key(|c| c.raw_changed_at);
+        newest.map(|change| change.tick(clock))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +67,17 @@ pub struct GatedHistory {
 
 pub(super) type Refusal = (&'static str, String);
 
+pub(super) type Floors = BTreeMap<String, Option<i64>>;
+
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
+    gate_history(index_dir, spec, None)
+}
+
+pub(super) fn gate_history(
+    index_dir: &Path,
+    spec: &HistorySpec,
+    floors: Option<&Floors>,
+) -> Result<GatedHistory> {
     let config = read_persisted_config(index_dir)?;
     let metadata: DatasetMetadata = serde_json::from_str(&read_index_metadata(index_dir)?)?;
     let clock = metadata.timestamp_unit;
@@ -79,7 +94,7 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     let mut report = VersionsReport::new(build_id);
     let mut audits = Vec::new();
     for (name, history) in &spec.tables {
-        match check_table(name, history, &config, &ingest.stats) {
+        match check_table(name, history, &config, &ingest.stats, floors) {
             Ok(audit) => audits.push((name, audit)),
             Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
         }
@@ -87,7 +102,7 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     let mut gated = BTreeMap::new();
     let names: HashSet<String> = audits.iter().map(|(name, _)| (*name).clone()).collect();
     let metadata_path = index_dir.join(INDEX_METADATA_FILENAME);
-    let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
+    let index = GraphIndexReader::open_subset(&metadata_path, index_dir, &names)?;
     let mut targets = Vec::new();
     for (name, (table, pk_idx, audit)) in audits {
         match stored_table(&index, name, table) {
@@ -106,8 +121,9 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
     for (audit, members) in logs {
         let tables = || {
             let table = |&i: &usize| {
-                let (_, table, pk_idx, _, reader) = &targets[i];
-                AuditTable::new(table, *pk_idx, reader, &config, &metadata)
+                let (name, table, pk_idx, _, reader) = &targets[i];
+                let floor = floors.and_then(|floors| floors.get(*name).copied().flatten());
+                AuditTable::new(table, *pk_idx, reader, &config, &metadata, floor)
             };
             members.iter().map(table).collect::<Result<Vec<_>>>()
         };
@@ -179,6 +195,7 @@ fn check_table<'a>(
     history: &'a TableHistory,
     config: &'a GraphConfig,
     stats: &IngestStats,
+    floors: Option<&Floors>,
 ) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
     let checked = check_config(name, history, config)?;
     let oversized = stats.oversized_rows_counts.get(name).copied().unwrap_or(0);
@@ -195,6 +212,10 @@ fn check_table<'a>(
     if duplicates > 0 {
         let detail = format!("ingest_stats.json counts {duplicates} duplicate primary keys");
         return Err((reasons::DUPLICATE_PKS, detail));
+    }
+    if floors.is_some_and(|floors| !floors.contains_key(name)) {
+        let detail = format!("the first build_versions did not list table {name}");
+        return Err((reasons::NEW_HISTORY_TABLE, detail));
     }
     Ok(checked)
 }

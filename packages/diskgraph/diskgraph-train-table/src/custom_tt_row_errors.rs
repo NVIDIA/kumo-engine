@@ -76,6 +76,7 @@ pub enum RowFailureKind {
     UnknownEntity,
     NonCanonicalEntity,
     UnavailableTarget,
+    BeforeCreateTime,
 }
 
 impl RowFailureKind {
@@ -95,6 +96,7 @@ impl RowFailureKind {
             Self::UnknownEntity => "unknown_entity",
             Self::NonCanonicalEntity => "non_canonical_entity",
             Self::UnavailableTarget => "unavailable_target",
+            Self::BeforeCreateTime => "before_create_time",
         }
     }
 
@@ -114,6 +116,7 @@ impl RowFailureKind {
             Self::UnknownEntity => "entity key is absent from the graph",
             Self::NonCanonicalEntity => "entity node is not canonical",
             Self::UnavailableTarget => "target is absent or temporally invalid in the graph",
+            Self::BeforeCreateTime => "anchor timestamp is before the entity create time",
         }
     }
 
@@ -125,6 +128,7 @@ impl RowFailureKind {
                 | Self::UnknownEntity
                 | Self::NonCanonicalEntity
                 | Self::UnavailableTarget
+                | Self::BeforeCreateTime
         )
     }
 }
@@ -462,6 +466,7 @@ mod tests {
             UnknownEntity,
             NonCanonicalEntity,
             UnavailableTarget,
+            BeforeCreateTime,
         ] {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
         }

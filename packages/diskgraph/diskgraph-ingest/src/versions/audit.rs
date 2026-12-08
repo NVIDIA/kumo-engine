@@ -13,11 +13,9 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
 use diskgraph_core::metadata::DatasetMetadata;
-use diskgraph_core::time::{convert_trunc, TimeUnit};
-use diskgraph_index::graph::TableReader;
-use diskgraph_rowpack::{
-    RowAccess, RowAccessHints, RowAccessStats, RowPackDecodeScratch, ValueRef,
-};
+use diskgraph_core::time::TimeUnit;
+use diskgraph_index::graph::{decode_create_time, TableReader};
+use diskgraph_rowpack::{RowAccess, RowAccessHints, RowAccessStats, RowPackDecodeScratch};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
@@ -82,6 +80,7 @@ pub(super) struct AuditTable<'a> {
     roles: ColumnRoles,
     create_idx: Option<usize>,
     clock: TimeUnit,
+    floor: Option<i64>,
     access: RowAccess<'static>,
     buf: Vec<u8>,
     memo: KeyMemo,
@@ -95,6 +94,7 @@ impl<'a> AuditTable<'a> {
         reader: &'a TableReader,
         config: &GraphConfig,
         metadata: &DatasetMetadata,
+        floor: Option<i64>,
     ) -> Result<Self> {
         let mut hints = vec![RowAccessHints::default(); 5];
         hints[0] = crate::build_row_access_hints(table).swap_remove(pk_idx);
@@ -109,6 +109,7 @@ impl<'a> AuditTable<'a> {
                 .as_ref()
                 .and_then(|time| table.columns.iter().position(|c| &c.name == time)),
             clock: metadata.timestamp_unit,
+            floor,
             access: RowAccess::new(hints, RowAccessStats::new(None))
                 .with_clock(TimeUnit::Nanoseconds),
             buf: Vec::new(),
@@ -221,6 +222,10 @@ impl<'a> AuditTable<'a> {
             let detail = "changed_at is outside the index clock".into();
             return refuse(reasons::UNPARSABLE, detail);
         };
+        if let Some(floor) = self.floor.filter(|&floor| tick <= floor) {
+            let detail = format!("change tick {tick} is not after cutoff tick {floor}");
+            return refuse(reasons::NOT_AFTER_CUTOFF, detail);
+        }
         let (empty, create) = match self.memo.base {
             Some(cached) => cached,
             None => {
@@ -254,14 +259,7 @@ impl<'a> AuditTable<'a> {
         let (Some(idx), Some(decoder)) = (self.create_idx, self.reader.node_data_decoder()) else {
             return Ok(None);
         };
-        let value = decoder.decode_column_value(base, idx, &mut self.scratch)?;
-        Ok(match value {
-            ValueRef::Timestamp(ticks) => Some(ticks),
-            ValueRef::Date(days) => {
-                Some(convert_trunc(i64::from(days), TimeUnit::Days, self.clock))
-            }
-            _ => None,
-        })
+        decode_create_time(decoder, base, idx, &mut self.scratch)
     }
 }
 

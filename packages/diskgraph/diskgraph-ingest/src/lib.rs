@@ -96,6 +96,7 @@ use diskgraph_index::graph::{
     committed_shard_expected_nodes, index_shard_commit_path, shard_output_is_committed,
     GraphBuildProgress, GraphBuildStage, GraphDataSource, GraphIndexBuilder, GraphProgressSink,
 };
+use diskgraph_index::versions::{current_generation, VERSIONS_DIR};
 pub use diskgraph_limits::effective_parallelism;
 use diskgraph_limits::total_memory_bytes;
 use diskgraph_rowpack::{
@@ -2249,6 +2250,7 @@ mod tests_repopulate_helpers {
             parent_index_path: None,
             index_build_id: "test-build".into(),
             parent_index_build_id: None,
+            parent_versions_generation: None,
             resolve_columns: Vec::new(),
             cutoff_col_stats: None,
         }
@@ -3173,6 +3175,7 @@ struct IngestContext {
     parent_index_path: Option<PathBuf>,
     index_build_id: String,
     parent_index_build_id: Option<String>,
+    parent_versions_generation: Option<u32>,
     /// FK-free LP resolution columns (see [`crate::config::ResolveColumnSpec`]).
     /// When non-empty the encode phase resolves the listed columns' PK
     /// reference value(s) to graph node-ids and writes them as rowpack columns
@@ -7543,6 +7546,13 @@ impl IngestContext {
             .map(Self::read_parent_index_metadata_at)
             .transpose()?
             .and_then(|metadata| metadata.index_build_id);
+        let parent_versions_generation = options
+            .parent_index_path
+            .as_deref()
+            .map(|parent| current_generation(&parent.join(VERSIONS_DIR)))
+            .transpose()?
+            .flatten()
+            .map(|(number, _)| number);
         let index_mem_budget_bytes = options
             .index_mem_budget_bytes
             .or_else(default_index_mem_budget_bytes);
@@ -7796,6 +7806,7 @@ impl IngestContext {
             parent_index_path: options.parent_index_path,
             index_build_id,
             parent_index_build_id,
+            parent_versions_generation,
             resolve_columns: options.resolve_columns,
             cutoff_col_stats: options.cutoff_col_stats,
         })
@@ -12588,6 +12599,7 @@ impl IngestContext {
             dataset_name: self.source.dataset_name.clone(),
             index_build_id: Some(self.index_build_id.clone()),
             parent_index_build_id: self.parent_index_build_id.clone(),
+            parent_versions_generation: self.parent_versions_generation,
             node_types,
             edge_relations,
         };

@@ -90,7 +90,7 @@ fn open(index: &Path) -> Result<GraphIndexReader> {
     GraphIndexReader::open(&index.join("index_metadata.json"), index)
 }
 
-fn version_at(table: &TableReader, node: u64, tau: i64) -> Result<u32> {
+fn version_at(table: &TableReader, node: u64, tau: i64) -> Result<i64> {
     let (shard, local) = table.shard_for_node(node).unwrap();
     let versions = table.shard_versions(shard);
     versions.map_or(Ok(0), |versions| versions.version_at(local, tau))
@@ -130,6 +130,7 @@ fn versions_switch_at_change_time() -> Result<()> {
     batch.push(&decoder, local, &[T1], &[(1, &name[..]), (2, &score[..])])?;
     let table = TableVersionsInput {
         changed_columns: vec!["name".to_string(), "score".to_string()],
+        history_end: Some(T1),
         shards: vec![ShardVersionsInput {
             shard,
             nodes: max_id - min_id + 1,

@@ -252,4 +252,44 @@ def test_an_io_failure_is_a_system_error(users, tmp_path):
 
 
 def test_the_versions_functions_are_exported():
-    assert {"build_versions", "ingest_with_history"} <= set(diskgraph.__all__)
+    assert {"build_versions", "append_versions", "ingest_with_history"} <= set(diskgraph.__all__)
+
+
+def rows_at(index, tau):
+    seeds = list(range(len(NAMES)))
+    events = diskgraph.SamplerEngine(str(index)).sample(
+        {"users": seeds}, json.dumps({"layers": []}), fused=True,
+        seed_timestamps={"users": [tau] * len(seeds)},
+        seed_timestamp_unit=diskgraph.TimeUnit.Seconds)
+    rows = [row for e in events if e["type"] == "feature" for row in e["batch"].to_pylist()]
+    return {row["id"]: (row["name"], row["score"]) for row in rows}
+
+
+def test_append_versions_round_trip(index, tmp_path):
+    diskgraph.build_versions(str(index), history(tmp_path / "a.parquet", CHANGES))
+    later = [(1, "name", "annie", "ann", 3_000), (4, "score", "5.0", "6.0", 3_500)]
+    report = diskgraph.append_versions(str(index), history(tmp_path / "b.parquet", later))
+    assert json.loads(report) == {
+        "status": "ok",
+        "base_index_build_id": build_id(index),
+        "tables": {"users": {"changes": 2, "nodes": 2}},
+        "skipped_rows": 0,
+        "refusals": {},
+    }
+    generation = index / "versions" / "append" / "000001" / "manifest.json"
+    assert json.loads(generation.read_text())["tables"]["users"]["history_end"] == 3_500
+    assert manifest(index)["tables"]["users"]["history_end"] == 2_000
+    states = {1_999: ("anna", 5.0), 2_000: ("annie", 5.0), 3_000: ("ann", 5.0),
+              3_500: ("ann", 6.0)}
+    for tau, (name, score) in states.items():
+        rows = rows_at(index, tau)
+        assert (rows[1][0], rows[4][1]) == (name, score), tau
+    before = sidecar_files(index)
+    late = history(tmp_path / "c.parquet", [(2, "name", "bob", "bobby", 3_500)])
+    with pytest.raises(diskgraph.DiskgraphDataError) as error:
+        diskgraph.append_versions(str(index), late)
+    first, refused = refusal(error)
+    [(reason, group)] = refused["refusals"].items()
+    assert reason in first
+    assert (group["count"], group["samples"][0]["key"]) == (1, "2")
+    assert sidecar_files(index) == before
