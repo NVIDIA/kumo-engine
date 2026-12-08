@@ -14,12 +14,11 @@ import pytest
 import torch
 from diskgraph.sampling_options import SamplingOptions
 from diskgraph.sampling_plan import SamplingPlan
-from kumo_core.diskgraph import ray_sampling, remote_loader
+from kumo_core.diskgraph import ray_sampling
 from kumo_core.diskgraph.batch_contract import (
     BatchRequest,
     HeteroBatchPayload,
 )
-from kumo_core.diskgraph.hetero_wire import pack_python_hetero
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphTaskBatchIterable,
     RemoteDataLoader,
@@ -116,7 +115,7 @@ class _Transport:
         with self.changed:
             self.submitted.append(request)
             self.changed.notify_all()
-        return _Ref(pack_python_hetero(graph), request.batch_ordinal)
+        return _Ref(graph, request.batch_ordinal)
 
     def get(self, ref: _Ref, **_options: object) -> HeteroBatchPayload | None:
         if ref.value is not None:
@@ -176,22 +175,27 @@ def test_completion_order_and_refill_without_another_next(
     assert source.finalized.is_set()
 
 
-def test_reconstruction_retains_credit_until_delivery(
+def test_received_graph_retains_credit_until_delivery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Do not overrun the memory budget while the trainer reconstructs a graph."""
+    """Hold a prefetch credit until the trainer actually receives its graph."""
     transport = _Transport(monkeypatch)
     entered, release = Event(), Event()
-    unpack = remote_loader.unpack_python_hetero
-
-    def blocked_unpack(*payload: object) -> HeteroData:
-        entered.set()
-        assert release.wait(3)
-        return unpack(*cast(HeteroBatchPayload, payload))
-
-    monkeypatch.setattr(remote_loader, "unpack_python_hetero", blocked_unpack)
     with RemoteDataLoader(_Source(transport.config)) as loader:
         iterator = iter(loader)
+        active = loader._batch_dataset._remote_iterator
+        assert active is not None
+        get = active._ready.get
+
+        def blocked_get(
+            block: bool = True, timeout: float | None = None
+        ) -> HeteroData | Exception | None:
+            payload = get(block, timeout)
+            entered.set()
+            assert release.wait(3)
+            return payload
+
+        monkeypatch.setattr(active._ready, "get", blocked_get)
         results: list[HeteroData] = []
         consumer = Thread(target=lambda: results.append(next(iterator)))
         consumer.start()
@@ -238,7 +242,7 @@ def test_close_wakes_consumer_and_drains_before_epoch_replacement(
         assert len(list(loader)) == len(source)
 
 
-@pytest.mark.parametrize("where", ["receive", "decode", "schedule"])
+@pytest.mark.parametrize("where", ["receive", "deserialize", "schedule"])
 def test_failures_propagate_and_stop_receiver(
     monkeypatch: pytest.MonkeyPatch,
     where: str,
@@ -246,13 +250,13 @@ def test_failures_propagate_and_stop_receiver(
     """Forward errors to the trainer and release all owned actor requests."""
     transport = _Transport(monkeypatch)
     source = _Source(transport.config)
-    error = ValueError(f"{where} failed")
-    if where == "receive":
+    error = (
+        ray.exceptions.RaySystemError(ValueError(f"{where} failed"))
+        if where == "deserialize"
+        else ValueError(f"{where} failed")
+    )
+    if where in ("receive", "deserialize"):
         transport.failure = error
-    elif where == "decode":
-        monkeypatch.setattr(
-            remote_loader, "unpack_python_hetero", Mock(side_effect=error)
-        )
     else:
 
         def fail_schedule() -> Generator[BatchRequest, None, None]:
@@ -261,7 +265,7 @@ def test_failures_propagate_and_stop_receiver(
 
         monkeypatch.setattr(source, "iter_requests", fail_schedule)
     with RemoteDataLoader(source) as loader:
-        with pytest.raises(ValueError, match=f"{where} failed"):
+        with pytest.raises(type(error), match=f"{where} failed"):
             next(iter(loader))
         active = loader._batch_dataset._remote_iterator
         assert active is not None

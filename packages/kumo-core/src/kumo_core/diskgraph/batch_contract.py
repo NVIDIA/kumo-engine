@@ -8,10 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from diskgraph.sampling_options import SamplingOptions
+from torch_geometric.data import HeteroData
 
-from kumo_core.diskgraph.hetero_wire import HeteroMetadata, TensorBuffer
-
-WIRE_VERSION = 4
+WIRE_VERSION = 5
 SAMPLING_VERSION = 1
 
 
@@ -95,4 +94,4 @@ class BatchRequest:
             raise SamplingContractError("request exceeds native batch size")
 
 
-HeteroBatchPayload = tuple[HeteroMetadata, list[TensorBuffer]]
+HeteroBatchPayload = HeteroData

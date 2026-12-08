@@ -33,8 +33,8 @@ from kumo_core.diskgraph.batch_contract import (
     HeteroBatchPayload,
     SamplingContractError,
 )
-from kumo_core.diskgraph.hetero_wire import pack_python_hetero, unpack_python_hetero
 from kumo_core.ray_runtime import get_ray
+from kumo_core.ray_tensor_serialization import register_ray_tensor_serializer
 
 if TYPE_CHECKING:
     from ray import ObjectRef
@@ -238,6 +238,8 @@ class _SamplerPool:
         with self.lock:
             if self.closed:
                 raise SamplingUnavailableError("discarding cancelled sampling result")
+        if not isinstance(payload, HeteroData):
+            raise SamplingContractError("sampler did not return HeteroData")
         return payload
 
     def _finished(
@@ -291,6 +293,7 @@ class _SamplerReplica:
         from diskgraph import RuntimeIndex
 
         config.verify()
+        register_ray_tensor_serializer()
         self.config = config
         self.index = RuntimeIndex(
             config.manifest_path,
@@ -317,7 +320,7 @@ class _SamplerReplica:
         """Acknowledge that earlier sampling on this serial actor has exited."""
 
     def sample(self, request: BatchRequest) -> HeteroBatchPayload:
-        """Sample and encode a graph before returning metadata and NumPy buffers."""
+        """Sample and encode a CPU graph for Ray's registered tensor serializer."""
         if request.engine_seed != self.config.engine_seed or (
             request.num_threads is not None
             and request.num_threads != self.config.num_threads
@@ -344,8 +347,7 @@ class _SamplerReplica:
         )
         if not seed_ids.equals(pa.array(request.seed_ids, type=pa.uint64())):
             raise SamplingContractError("sample seed membership/order differs")
-        metadata, buffers = pack_python_hetero(self.config.batch_encoder(batch))
-        return metadata, buffers
+        return self.config.batch_encoder(batch)
 
 
 def start_sampling_replicas(
@@ -430,7 +432,7 @@ class RayRuntimeIndex:
         self.samplers = _SamplerPool(config)
 
     def iter(self, options: SamplingOptions) -> tuple[Iterator[HeteroData], int]:
-        """Receive actor-encoded graphs from typed metadata and NumPy buffers.
+        """Receive actor-encoded HeteroData directly from Ray.
 
         Args:
             options: DiskGraph sampling configuration and logical shard identity.
@@ -510,9 +512,9 @@ class RayRuntimeIndex:
 
     def _sample(self, request: BatchRequest) -> HeteroData:
         payload = self._receive(request)
-        if not isinstance(payload, tuple) or len(payload) != 2:
-            raise SamplingContractError("sampler did not return an encoded graph")
-        return unpack_python_hetero(*payload)
+        if not isinstance(payload, HeteroData):
+            raise SamplingContractError("sampler did not return HeteroData")
+        return payload
 
     def _receive(self, request: BatchRequest) -> HeteroBatchPayload:
         ray = get_ray()

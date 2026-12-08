@@ -158,10 +158,10 @@ threads each. Each actor reserves one Ray CPU; this intentionally allows C-squar
 native threads on that node. Available CPUs already exclude the producer's
 retained CPU and other reservations. Set
 `ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to use two native threads per
-actor while retaining the same actor count. Thread count can affect native
-neighbor samples; use an explicit count when reproducing results across hardware
-or CPU-availability changes. When no other remote CPU is free, the serial
-preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
+actor while retaining the same actor count. Use an explicit thread count for
+controlled performance comparisons. Seeded uniform neighbor sampling does not
+include thread count in its random seed. When no other remote CPU is free, the
+serial preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
 sampler state and retains the preparation actor for subsequent operations.
 Validation, test, prediction, and explanations remain local; graph artifacts
 remain available on the driver. Only remote training loaders run without
@@ -172,9 +172,11 @@ On Databricks, initialize Ray on the intended compute before calling
 builds on the driver and workers. A shared volume can hold the artifact root:
 `cfg = kumo.MLOps((databricks, "/Volumes/main/kumo/artifacts"), on_error="raise")`.
 After configuration, use the same snapshot, training-table, and `Trainer.fit()`
-calls above. The training wire currently supports numerical, categorical,
-timestamp, multicategorical, and tokenized text features; unsupported layouts
-fail explicitly. Built-in text vocabularies accompany fitted encoders so samplers
+calls above. Samplers return HeteroData directly through Ray. A registered tensor
+codec exposes each tensor's logical CPU bytes through NumPy, avoiding PyTorch
+storage pickling and graph packing. Received tensors must be treated as read-only;
+clone before in-place writes. Matching builds are required across the cluster.
+Built-in text vocabularies accompany fitted encoders so samplers
 can tokenize without trainer-local model files or embedding vectors. Engine
 negatives retain native default randomness unless an explicit negative seed is set.
 CPU smoke validation at `3589706c21` passed on Databricks Runtime 17.3 LTS ML

@@ -15,7 +15,6 @@ from diskgraph import DiskgraphConfigError
 from torch_geometric.data import HeteroData
 
 from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
-from kumo_core.diskgraph.hetero_wire import unpack_python_hetero
 from kumo_core.diskgraph.ray_sampling import (
     RayBackendConfig,
     SamplingUnavailableError,
@@ -64,7 +63,7 @@ class _RemoteIterator(Iterator[HeteroData]):
                     raise StopIteration
                 if isinstance(item, Exception):
                     raise item
-                batch = unpack_python_hetero(*item)
+                batch = item
                 with self._delivery_lock:
                     if self.closed:
                         raise StopIteration

@@ -168,10 +168,16 @@ def test_remote_training_batches_match_local_and_evaluation_stays_local(
         tuple(request.seed_ids): encoder(context.sample_request(list(request.seed_ids)))
         for request in requests
     }
-    with patch(
-        "kumo_core.diskgraph.lightning_data.runtime_batch_to_hetero",
-        side_effect=AssertionError("remote batches must not be re-encoded"),
-    ) as trainer_encode:
+    with (
+        patch(
+            "kumo_core.diskgraph.lightning_data.runtime_batch_to_hetero",
+            side_effect=AssertionError("remote batches must not be re-encoded"),
+        ) as trainer_encode,
+        patch(
+            "torch.storage._load_from_bytes",
+            side_effect=AssertionError("remote batches must use the tensor codec"),
+        ),
+    ):
         received = list(loader)
     trainer_encode.assert_not_called()
     assert len(received) == len(references)

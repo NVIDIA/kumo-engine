@@ -29,7 +29,6 @@ from kumo_core.diskgraph.batch_contract import (
     HeteroBatchPayload,
     SamplingContractError,
 )
-from kumo_core.diskgraph.hetero_wire import unpack_python_hetero
 from kumo_core.diskgraph.ray_sampling import (
     RayBackendConfig,
     RayRuntimeIndex,
@@ -41,10 +40,10 @@ from kumo_core.diskgraph.ray_sampling import (
     start_sampling_replicas,
     stop_sampling_replicas,
 )
+from torch_geometric.data import HeteroData
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
-    from torch_geometric.data import HeteroData
 
 
 def _request() -> BatchRequest:
@@ -114,7 +113,6 @@ def _batch(request: BatchRequest) -> RuntimeBatch:
 def _encode_batch(batch: RuntimeBatch) -> HeteroData:
     import torch
     from torch_frame import TensorFrame
-    from torch_geometric.data import HeteroData
 
     ids = batch.task.tt_stage_node_ids
     graph = HeteroData()
@@ -126,10 +124,7 @@ def _encode_batch(batch: RuntimeBatch) -> HeteroData:
 
 
 def _payload(request: BatchRequest) -> HeteroBatchPayload:
-    from kumo_core.diskgraph.hetero_wire import pack_python_hetero
-
-    metadata, arrays = pack_python_hetero(_encode_batch(_batch(request)))
-    return (metadata, arrays)
+    return _encode_batch(_batch(request))
 
 
 def test_response_does_not_echo_request() -> None:
@@ -138,7 +133,7 @@ def test_response_does_not_echo_request() -> None:
     request.validate()
     payload = _payload(request)
     assert not hasattr(payload, "request")
-    assert unpack_python_hetero(*payload)["nodes"].n_id.tolist() == [9, 14]
+    assert payload["nodes"].n_id.tolist() == [9, 14]
 
 
 @pytest.mark.parametrize(
@@ -188,11 +183,8 @@ def test_replica_reuses_context_without_advancing_it(threads: int | None) -> Non
     with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         one = replica.sample(request)
         two = replica.sample(request)
-    assert isinstance(one, tuple) and isinstance(two, tuple)
-    assert (
-        unpack_python_hetero(*one)["nodes"].n_id.tolist()
-        == unpack_python_hetero(*two)["nodes"].n_id.tolist()
-    )
+    assert isinstance(one, HeteroData) and isinstance(two, HeteroData)
+    assert one["nodes"].n_id.tolist() == two["nodes"].n_id.tolist()
     assert index.iter.call_count == 1
     assert context.sample_request.call_count == 2
     context.next_batch.assert_not_called()
@@ -513,12 +505,12 @@ def test_real_actor_tracking_and_encoded_delivery(ray_cluster: ModuleType) -> No
         with pytest.raises(SamplingUnavailableError, match="consume a result"):
             pool.submit(_request())
         second_actor = pool.pending[two]
-        received = unpack_python_hetero(*cast(HeteroBatchPayload, pool.get(two)))
+        received = cast(HeteroBatchPayload, pool.get(two))
         assert received["nodes"].n_id.tolist() == [9, 14]
         three = pool.submit(_request())
         assert pool.pending[three] == second_actor
-        unpack_python_hetero(*cast(HeteroBatchPayload, pool.get(one)))
-        unpack_python_hetero(*cast(HeteroBatchPayload, pool.get(three)))
+        cast(HeteroBatchPayload, pool.get(one))
+        cast(HeteroBatchPayload, pool.get(three))
         assert not pool.pending and len(pool.available) == 2
     finally:
         pool.close()
@@ -552,9 +544,7 @@ def test_direct_call_has_no_control_rpcs() -> None:
     config = RayBackendConfig((actor,), "task", 42, 2)
     with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         pool = _SamplerPool(config)
-        unpack_python_hetero(
-            *cast(HeteroBatchPayload, pool.get(pool.submit(_request())))
-        )
+        cast(HeteroBatchPayload, pool.get(pool.submit(_request())))
         pool.close()
     actor.sample.remote.assert_called_once_with(_request())
     ray.get.assert_called_once_with(ref, timeout=config.request_timeout)
@@ -619,9 +609,7 @@ def test_cancellation_drains_native_work_before_reuse(
         with pytest.raises(SamplingUnavailableError):
             pool.get(result)
         restarted = _SamplerPool(_backend((replica,)))
-        unpack_python_hetero(
-            *cast(HeteroBatchPayload, restarted.get(restarted.submit(_request())))
-        )
+        cast(HeteroBatchPayload, restarted.get(restarted.submit(_request())))
         restarted.close()
     finally:
         ray.get(gate.release.remote(), timeout=10)
