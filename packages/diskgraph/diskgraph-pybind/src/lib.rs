@@ -1661,14 +1661,35 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid history JSON: {e:#}")))
 }
 
-#[pyfunction]
-fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
+type VersionsRun = fn(
+    &std::path::Path,
+    &diskgraph_ingest::versions::HistorySpec,
+) -> anyhow::Result<diskgraph_ingest::versions::VersionsReport>;
+
+fn run_versions(
+    py: Python<'_>,
+    index_dir: &str,
+    history_json: &str,
+    run: VersionsRun,
+) -> PyResult<String> {
     let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let report = py
-        .detach(|| diskgraph_ingest::versions::build_versions(index_dir, &spec))
+        .detach(|| run(index_dir, &spec))
         .map_err(map_anyhow_err)?;
     serde_json::to_string(&report).map_err(map_py_err)
+}
+
+#[pyfunction]
+fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
+    let run = diskgraph_ingest::versions::build_versions;
+    run_versions(py, index_dir, history_json, run)
+}
+
+#[pyfunction]
+fn append_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResult<String> {
+    let run = diskgraph_ingest::versions::append_versions;
+    run_versions(py, index_dir, history_json, run)
 }
 
 #[pyfunction]
@@ -2074,6 +2095,7 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert_kumo_config, m)?)?;
     m.add_function(wrap_pyfunction!(ingest, m)?)?;
     m.add_function(wrap_pyfunction!(build_versions, m)?)?;
+    m.add_function(wrap_pyfunction!(append_versions, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_with_history, m)?)?;
     m.add_function(wrap_pyfunction!(new_index_build_id, m)?)?;
     m.add_class::<ExportConfig>()?;

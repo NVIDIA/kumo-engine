@@ -1006,6 +1006,7 @@ pub struct GraphIndexReader {
     /// One source of truth: the reader knows where its TT lives; callers
     /// don't have to thread the path through.
     tt_extension_root: Option<PathBuf>,
+    versions_generation: Option<u32>,
 }
 
 impl GraphIndexReader {
@@ -1026,21 +1027,7 @@ impl GraphIndexReader {
         root: &Path,
         only_tables: &std::collections::HashSet<String>,
     ) -> Result<Self> {
-        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), true)
-    }
-
-    pub fn open_subset_without_versions(
-        metadata_path: &Path,
-        root: &Path,
-        only_tables: &std::collections::HashSet<String>,
-    ) -> Result<Self> {
-        Self::open_impl(
-            read_index_metadata(metadata_path)?,
-            root,
-            &[],
-            Some(only_tables),
-            false,
-        )
+        Self::open_impl(read_index_metadata(metadata_path)?, root, &[], Some(only_tables), false)
     }
 
     /// Open an index but augment its `node_types` with the supplied
@@ -1084,10 +1071,10 @@ impl GraphIndexReader {
                 layout_node_types.push(ext.clone());
             }
         }
-        let mut versions = if load_versions {
+        let (mut versions, versions_generation) = if load_versions {
             TableVersions::load_all(root, &metadata)?
         } else {
-            HashMap::new()
+            (HashMap::new(), None)
         };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
@@ -1176,6 +1163,7 @@ impl GraphIndexReader {
             // `merge_extension_into` so sidecar lookups land in the right
             // place.
             tt_extension_root: None,
+            versions_generation,
         })
     }
 
@@ -1392,6 +1380,12 @@ fn merge_extension_into(
         return Err(invalid_extension(format!(
             "extension `{tt_id}` belongs to index build {:?}, not {:?}",
             ext_metadata.parent_index_build_id, reader.metadata.index_build_id,
+        )));
+    }
+    if ext_metadata.parent_versions_generation != reader.versions_generation {
+        return Err(invalid_extension(format!(
+            "extension `{tt_id}` was built on versions generation {:?}, not {:?}",
+            ext_metadata.parent_versions_generation, reader.versions_generation,
         )));
     }
     // Coordinated layout fix (read side): the extension's seed→parent edges
@@ -2020,6 +2014,16 @@ impl TableReader {
         )
         .unwrap_or(true) // on error, conservatively include
     }
+}
+
+pub fn decode_create_time(
+    decoder: &diskgraph_rowpack::RowPackDecoder,
+    row: &[u8],
+    column: usize,
+    scratch: &mut diskgraph_rowpack::RowPackDecodeScratch,
+) -> Result<Option<i64>> {
+    let value = decoder.decode_column_value(decoder.row_or_null(row), column, scratch)?;
+    Ok(temporal_value_in_clock(&value, decoder.clock()))
 }
 
 /// Convert a rowpack `ValueRef` representing a temporal column to the index clock.

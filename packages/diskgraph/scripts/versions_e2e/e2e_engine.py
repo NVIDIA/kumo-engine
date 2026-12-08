@@ -4,6 +4,7 @@
 
 import argparse
 import bisect
+import copy
 import json
 import os
 import random
@@ -25,7 +26,8 @@ DAY = gen_data.DAY
 UNIT_FACTOR = {"s": 1, "ms": 10**3, "us": 10**6, "ns": 10**9}
 CHUNK = 50_000
 RUNTIME_BATCH = 4096
-FAR_TAUS = (0, 2**62)
+FAR_TAUS = (2**62,)
+SPLIT_SLICES = 3
 LATE_OFFSET = 500 * DAY
 RANDOM_TAUS_PER_USER = 2
 GRID_STEP = 30 * DAY
@@ -133,7 +135,34 @@ def lookup(engine, table, count):
     return node_ids
 
 
-def setup(check, ctx, data_dir, index_dir):
+def split_history(ctx, data_dir):
+    ticks = sorted(change[0] for changes in ctx.oracle.changes.values() for change in changes)
+    cuts = [ticks[len(ticks) * k // SPLIT_SLICES] for k in range(1, SPLIT_SLICES)]
+    users = pq.read_table(data_dir / "users.parquet")
+    states = [ctx.oracle.state_at(user, cuts[0]) for user in users.column("user_id").to_pylist()]
+    for name in ("tier", "score", "status"):
+        values = pa.array([state[name] for state in states], type=users.schema.field(name).type)
+        users = users.set_column(users.schema.get_field_index(name), name, values)
+    pq.write_table(users, data_dir / "users_first.parquet")
+    config = copy.deepcopy(ctx.config)
+    config["tables"][0]["source"]["paths"] = [str(data_dir / "users_first.parquet")]
+    audit = pq.read_table(data_dir / "users_audit.parquet")
+    audit_ticks = [-(-micros // 1_000_000)
+                   for micros in audit.column("changed_at").cast(pa.int64()).to_pylist()]
+    slices = []
+    for number, (low, high) in enumerate(zip([None] + cuts, cuts + [None])):
+        keep = pa.array([(low is None or low < tick) and (high is None or tick <= high)
+                         for tick in audit_ticks])
+        part = audit.filter(keep)
+        path = data_dir / f"users_audit_{number}.parquet"
+        pq.write_table(part, path)
+        spec = copy.deepcopy(ctx.history)
+        spec["tables"]["users"]["audit_log"]["paths"] = [str(path)]
+        slices.append((spec, part.num_rows, len(set(part.column("user_id").to_pylist()))))
+    return config, slices
+
+
+def setup(check, ctx, data_dir, index_dir, split):
     config, history, oracle, signup, order_users, order_time = gen_data.make_dataset(data_dir)
     ctx.config, ctx.history, ctx.oracle = config, history, oracle
     ctx.signup = [int(s) for s in signup]
@@ -155,6 +184,9 @@ def setup(check, ctx, data_dir, index_dir):
         "orders": len(ctx.order_users),
     }
     ctx.anchors, ctx.picks = ttgen_anchors(ctx)
+    ctx.slices = [(history, ctx.fixture["changes"], ctx.fixture["changed_users"])]
+    if split:
+        config, ctx.slices = split_history(ctx, data_dir)
     if index_dir.exists():
         shutil.rmtree(index_dir)
     diskgraph.ingest(config_json=json.dumps(config), output_dir=str(index_dir))
@@ -170,11 +202,16 @@ def setup(check, ctx, data_dir, index_dir):
 
 
 def build_versions(check, ctx, index_dir):
-    ctx.report = json.loads(diskgraph.build_versions(str(index_dir), json.dumps(ctx.history)))
-    users = ctx.report.get("tables", {}).get("users", {})
-    check.expect(ctx.report.get("status"), "ok", field="status")
-    check.expect(users.get("nodes"), ctx.fixture["changed_users"], field="tables.users.nodes")
-    check.expect(users.get("changes"), ctx.fixture["changes"], field="tables.users.changes")
+    reports = []
+    for number, (spec, changes, nodes) in enumerate(ctx.slices):
+        run = diskgraph.append_versions if number else diskgraph.build_versions
+        report = json.loads(run(str(index_dir), json.dumps(spec)))
+        users = report.get("tables", {}).get("users", {})
+        check.expect(report.get("status"), "ok", field="status", slice=number)
+        check.expect(users.get("nodes"), nodes, field="tables.users.nodes", slice=number)
+        check.expect(users.get("changes"), changes, field="tables.users.changes", slice=number)
+        reports.append(report)
+    ctx.report = reports[0] if len(reports) == 1 else reports
     ctx.engine = diskgraph.SamplerEngine(str(index_dir), random_seed=0)
 
 
@@ -184,11 +221,11 @@ def user_pairs(ctx):
     pairs = []
     for user in sorted(ctx.oracle.base):
         signup = ctx.signup[user]
-        taus = {signup - 1, signup, signup + 1, signup + LATE_OFFSET}
+        taus = {signup, signup + 1, signup + LATE_OFFSET}
         for tick in {change[0] for change in ctx.oracle.changes.get(user, [])}:
             taus |= {tick - 1, tick, tick + 1}
         taus |= {rng.randint(low, high) for _ in range(RANDOM_TAUS_PER_USER)}
-        pairs += [(user, tau) for tau in sorted(taus)]
+        pairs += [(user, tau) for tau in sorted(taus) if tau >= signup]
     return pairs
 
 
@@ -302,6 +339,10 @@ def refusal_cases(ctx, plans):
     }
     cases["orders seeds, fwd_hop, fused, no seed_timestamps"] = (
         lambda engine: sample(engine, "orders", orders, None, plans["fwd_hop"], True))
+    early = [ctx.signup[user] - 1 for user in range(8)]
+    for fused in (True, False):
+        cases[f"users seeds before their create time, fused={fused}"] = (
+            lambda engine, fused=fused: sample(engine, "users", users, early, plans["0hop"], fused))
     uniform = {
         "uniform fanout": {"fanouts": {ctx.fwd: fanout("uniform", 3)}, "default_fanout": None},
         "deterministic_uniform fanout":
@@ -654,6 +695,7 @@ def main():
     parser.add_argument("--data", required=True)
     parser.add_argument("--work", required=True)
     parser.add_argument("--skip-ttgen", action="store_true")
+    parser.add_argument("--split", action="store_true")
     args = parser.parse_args()
     data_dir = Path(args.data).resolve()
     work_dir = Path(args.work).resolve()
@@ -661,7 +703,7 @@ def main():
     index_dir = work_dir / "engine_index"
     ctx = SimpleNamespace(fixture=None, report=None)
     run = Run(work_dir / "e2e_result.json", ctx, index_dir)
-    if run.check("setup", setup, ctx, data_dir, index_dir).error is None:
+    if run.check("setup", setup, ctx, data_dir, index_dir, args.split).error is None:
         plans = {
             "0hop": plan_json([]),
             "rev_hop": plan_json(
@@ -701,8 +743,9 @@ def main():
                     for fused in (False, True):
                         run.check(f"runtime_index.{'fused' if fused else 'nonfused'}",
                                   check_runtime_rows, ctx, fused)
-            run.check("ingest_with_history", check_ingest_with_history, ctx,
-                      work_dir / "history_index")
+            if not args.split:
+                run.check("ingest_with_history", check_ingest_with_history, ctx,
+                          work_dir / "history_index")
             far = [(ctx.user_node[user], tau, user, True)
                    for user in sorted(ctx.oracle.base) for tau in FAR_TAUS]
             for fused in (True, False):

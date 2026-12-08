@@ -166,6 +166,8 @@ pub struct DatasetMetadata {
     /// Exact base build used to create an extension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_index_build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_versions_generation: Option<u32>,
     #[serde(default)]
     pub timestamp_unit: TimeUnit,
     pub node_types: Vec<NodeTypeMetadata>,

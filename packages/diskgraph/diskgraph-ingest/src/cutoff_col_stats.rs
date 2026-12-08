@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::time::TimeUnit;
 use diskgraph_rowpack::{ColumnValueObserver, FloatListView, IntListView, StringListView};
 use serde::Deserialize;
@@ -210,11 +210,16 @@ fn add_to_file(
 }
 
 fn lock_dir(dir: &Path) -> Result<File> {
+    lock_file(&dir.join(".lock"))
+}
+
+pub(crate) fn lock_file(path: &Path) -> Result<File> {
     let lock = File::options()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(".lock"))?;
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     lock.lock()?;
     Ok(lock)
 }

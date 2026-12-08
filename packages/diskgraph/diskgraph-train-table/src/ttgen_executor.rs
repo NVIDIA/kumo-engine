@@ -1849,6 +1849,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         .entity_valid_to_col_idx
         .and_then(|idx| read_column_i64(&plan.entity_table, entity_node, idx))
         .map(Abs::<U>::from_raw);
+    let create_time = plan.entity_create_time(entity_node);
 
     // 3. Entity-level filter
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
@@ -1877,6 +1878,9 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
             (_, Some(t)) => t,
             (None, None) => default_ts,
         };
+        if create_time.is_some_and(|created| ts < created) {
+            return Ok(());
+        }
         if !plan.fits_clock(Abs::<U>::from_raw(0)) {
             return Ok(());
         }
@@ -1927,7 +1931,7 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     // Timestamps are sorted ascending. Point anchors (index-clock ticks).
     // Entity excluded if time_col > ts (strict >)
     // Entity excluded if valid_to_col < ts (strict <, i.e. LEQ boundary)
-    let first_valid = match time_col_val {
+    let first_valid = match time_col_val.max(create_time) {
         Some(t) => {
             // First ts where entity exists: ts >= time_col
             timestamps.partition_point(|ts| *ts < t)

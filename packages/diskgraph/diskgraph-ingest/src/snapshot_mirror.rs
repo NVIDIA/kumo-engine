@@ -543,6 +543,7 @@ pub(crate) fn relist_manifest_dir(
     root: &std::path::Path,
     dir: &str,
     rewritten: &[String],
+    skip: &[std::path::PathBuf],
 ) -> Result<()> {
     let mut files = match read_manifest(root) {
         Ok(manifest) => manifest.files,
@@ -560,7 +561,8 @@ pub(crate) fn relist_manifest_dir(
     if root.join(dir).is_dir() {
         crate::io::walk_local_files(root, &root.join(dir), &Default::default(), &mut found)?;
     }
-    for (rel_path, _, size_bytes) in found {
+    let skipped = |path: &std::path::Path| skip.iter().any(|dir| path.starts_with(dir));
+    for (rel_path, _, size_bytes) in found.into_iter().filter(|(_, path, _)| !skipped(path)) {
         files.push(ManifestEntry {
             rel_path,
             size_bytes,

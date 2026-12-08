@@ -20,7 +20,7 @@ use diskgraph_engine::output::{InMemoryOutput, SamplingBatch, TaskBag};
 use diskgraph_engine::state::SamplingState;
 use diskgraph_index::graph::GraphIndexReader;
 use diskgraph_index::versions::{
-    write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
+    write_generation, write_versions, EntryBatch, ShardVersionsInput, TableVersionsInput,
 };
 use diskgraph_ingest::versions::{build_versions, HistorySpec};
 use diskgraph_ingest::{ingest, Dest, IngestOptions, ResolveColumnSpec, ResolveKind};
@@ -33,8 +33,12 @@ use std::sync::Arc;
 
 const T1: i64 = 1_700_000_000;
 const T2: i64 = 1_800_000_000;
+const T3: i64 = 1_900_000_000;
+const T4: i64 = 2_000_000_000;
 const V1: (&str, f64) = ("restricted", 9.5);
 const V2: (&str, f64) = ("closed", 7.25);
+const V3: (&str, f64) = ("reopened", 3.5);
+const V4: (&str, f64) = ("archived", 0.25);
 const TMR: SamplingMode = SamplingMode::TemporalMostRecent;
 
 type Row = (i64, String, f64);
@@ -270,6 +274,14 @@ impl Fixture {
     }
 
     fn add_versions_at(&self, times: [i64; 2], nodes: &[(&str, u64)]) -> Result<()> {
+        self.write_sidecar(times, nodes, false)
+    }
+
+    fn add_generation_at(&self, times: [i64; 2], nodes: &[(&str, u64)]) -> Result<()> {
+        self.write_sidecar(times, nodes, true)
+    }
+
+    fn write_sidecar(&self, times: [i64; 2], nodes: &[(&str, u64)], forward: bool) -> Result<()> {
         let reader = open(&self.index)?;
         let mut tables = BTreeMap::new();
         for &(name, node) in nodes {
@@ -279,7 +291,12 @@ impl Fixture {
             let encoder = RowPackEncoder::new(decoder.context().clone())?;
             let mut scratch = RowPackScratch::new(decoder.context());
             let mut rows = Vec::new();
-            for (value, score) in [(base_name.as_str(), base_score), V1] {
+            let states = if forward {
+                [V3, V4]
+            } else {
+                [(base_name.as_str(), base_score), V1]
+            };
+            for (value, score) in states {
                 let values = [
                     ValueRef::Int64(id),
                     ValueRef::String(value),
@@ -301,6 +318,7 @@ impl Fixture {
             let (min_id, max_id) = table.shard_id_range(shard).unwrap();
             let versions = TableVersionsInput {
                 changed_columns: vec!["name".to_string(), "score".to_string()],
+                history_end: Some(times[1]),
                 shards: vec![ShardVersionsInput {
                     shard,
                     nodes: max_id - min_id + 1,
@@ -312,7 +330,11 @@ impl Fixture {
         let build_id = reader.metadata().index_build_id.clone().unwrap();
         let clock = reader.metadata().timestamp_unit;
         drop(reader);
-        write_versions(&self.index, &build_id, clock, json!({}), &tables, b"{}")?;
+        if forward {
+            write_generation(&self.index, 1, &build_id, clock, json!([]), &tables, b"{}")?;
+        } else {
+            write_versions(&self.index, &build_id, clock, json!({}), &tables, b"{}")?;
+        }
         Ok(())
     }
 
@@ -876,6 +898,32 @@ fn chunk_dedup_keeps_versions_apart() -> Result<()> {
 }
 
 #[test]
+fn chunk_dedup_keeps_appended_versions_apart() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions()?;
+    fx.add_generation_at([T3, T4], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(4)?;
+    let count = 5000;
+    let seeds = vec![fx.user; count];
+    let cycle = [(T2 - 1, V1), (T2, V2), (T3, V3), (T4, V4)];
+    let anchors: Vec<i64> = (0..count).map(|i| cycle[i % 4].0).collect();
+    let (rows, batches) = runtime(
+        &engine,
+        "users",
+        &seeds,
+        Some(&anchors[..]),
+        &plan(0, TMR),
+        false,
+    )?;
+    assert!(batches > 1, "{batches} feature batches");
+    assert_eq!(rows.len(), count);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row, &fx.version(cycle[i % 4].1), "instance {i}");
+    }
+    Ok(())
+}
+
+#[test]
 fn built_history_reads_agree_on_every_path() -> Result<()> {
     let fx = Fixture::new()?;
     let (id, base_name, base_score) = fx.base(fx.user);
@@ -1007,25 +1055,21 @@ fn missing_anchor_refused_for_versioned_type() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn stage_rows_use_seed_table_timestamps() -> Result<()> {
-    let fx = Fixture::new()?;
-    fx.add_versions()?;
-    let seeds_path = fx.index.with_file_name("train_seeds.parquet");
-    let times = vec![T1 - 1, T1, T2];
-    let item = fx.base_of("items", fx.item).0;
-    let targets = times.iter().map(|_| Some([Some(item)]));
+fn stage_engine(
+    index: &Path,
+    entity: &str,
+    target: &str,
+    rows: &[(i64, i64, i64)],
+) -> Result<(Arc<GraphIndexReader>, DiskGraphEngine)> {
+    let seeds_path = index.with_file_name("train_seeds.parquet");
+    let entities = Int64Array::from_iter_values(rows.iter().map(|row| row.0));
+    let times = TimestampSecondArray::from_iter_values(rows.iter().map(|row| row.1));
+    let targets = rows.iter().map(|row| Some([Some(row.2)]));
     write_parquet(
         &seeds_path,
         vec![
-            (
-                "ENTITY1",
-                Arc::new(Int64Array::from(vec![fx.base(fx.user).0; 3])) as ArrayRef,
-            ),
-            (
-                "TIMESTAMP",
-                Arc::new(TimestampSecondArray::from(times.clone())),
-            ),
+            ("ENTITY1", Arc::new(entities) as ArrayRef),
+            ("TIMESTAMP", Arc::new(times)),
             (
                 "TARGET1",
                 Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(targets)),
@@ -1048,7 +1092,7 @@ fn stage_rows_use_seed_table_timestamps() -> Result<()> {
             ]
         }]
     });
-    let config_path = fx.index.with_file_name("train_seeds.json");
+    let config_path = index.with_file_name("train_seeds.json");
     fs::write(&config_path, serde_json::to_vec(&config)?)?;
     let resolve = |src_col: &str, dst_table: &str, kind, node_id_col: &str| ResolveColumnSpec {
         table: "train_seeds".to_string(),
@@ -1058,18 +1102,29 @@ fn stage_rows_use_seed_table_timestamps() -> Result<()> {
         node_id_col: node_id_col.to_string(),
     };
     let options = IngestOptions {
-        parent_index_path: Some(fx.index.clone()),
+        parent_index_path: Some(index.to_path_buf()),
         resolve_columns: vec![
-            resolve("ENTITY1", "users", ResolveKind::Scalar, "entity_node_id"),
-            resolve("TARGET1", "items", ResolveKind::List, "target_node_ids"),
+            resolve("ENTITY1", entity, ResolveKind::Scalar, "entity_node_id"),
+            resolve("TARGET1", target, ResolveKind::List, "target_node_ids"),
         ],
         col_stats: false,
         ..IngestOptions::default()
     };
-    let output = fx.index.join("train_tables").join("tt");
+    let output = index.join("train_tables").join("tt");
     ingest(&config_path, output.to_str().unwrap(), Dest::Local, options)?;
-    let reader = Arc::new(GraphIndexReader::open_with_tt(&fx.index, "tt")?);
+    let reader = Arc::new(GraphIndexReader::open_with_tt(index, "tt")?);
     let engine = DiskGraphEngine::from_reader(reader.clone(), Some(7), Some(1))?;
+    Ok((reader, engine))
+}
+
+#[test]
+fn stage_rows_use_seed_table_timestamps() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions()?;
+    let times = vec![T1 - 1, T1, T2];
+    let (user, item) = (fx.base(fx.user).0, fx.base_of("items", fx.item).0);
+    let seeds: Vec<_> = times.iter().map(|&time| (user, time, item)).collect();
+    let (reader, engine) = stage_engine(&fx.index, "users", "items", &seeds)?;
     let negatives = NegativeSamplingSpec {
         rhs_node_type: "items".to_string(),
         amount_m: 2,
@@ -1175,5 +1230,356 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
     let mut output = InMemoryOutput::new();
     engine.fetch_features_for_type(users, &all, &[], &mut output)?;
     assert_eq!(rows(&output.feature_batches), bases);
+    Ok(())
+}
+
+const JOINED: i64 = 1_000;
+const LISTED: i64 = 3_000;
+const CHANGED: i64 = 4_000;
+const DRAFT: (&str, f64) = ("draft", -1.0);
+
+type Entity = (i64, &'static str, f64, i64);
+
+const PEOPLE: [Entity; 2] = [(1, "ann", 1.0, JOINED), (2, "bob", 2.0, 0)];
+const ITEMS: [Entity; 2] = [(21, "pen", 0.5, JOINED), (22, "cup", 1.5, LISTED)];
+const ORDERS: [(i64, i64, i64, i64); 3] =
+    [(11, 1, 22, 2_500), (12, 1, 22, 3_500), (13, 2, 21, 1_500)];
+
+fn entity(rows: &[Entity], id: i64) -> Entity {
+    *rows.iter().find(|row| row.0 == id).unwrap()
+}
+
+fn entity_at(rows: &[Entity], id: i64, tau: i64) -> Row {
+    let (_, name, score, _) = entity(rows, id);
+    match tau >= CHANGED {
+        true => (id, name.to_string(), score),
+        false => (id, DRAFT.0.to_string(), DRAFT.1),
+    }
+}
+
+struct CreatedFixture {
+    _dir: tempfile::TempDir,
+    index: PathBuf,
+    nodes: BTreeMap<(&'static str, i64), u64>,
+}
+
+impl CreatedFixture {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let path = |name: &str| dir.path().join(format!("{name}.parquet"));
+        for (name, time, rows) in [("people", "joined", PEOPLE), ("items", "listed", ITEMS)] {
+            let ids = Int64Array::from_iter_values(rows.map(|row| row.0));
+            let names = StringArray::from_iter_values(rows.map(|row| row.1));
+            let scores = Float64Array::from_iter_values(rows.map(|row| row.2));
+            let times = TimestampSecondArray::from_iter_values(rows.map(|row| row.3));
+            write_parquet(
+                &path(name),
+                vec![
+                    ("id", Arc::new(ids) as ArrayRef),
+                    ("name", Arc::new(names)),
+                    ("score", Arc::new(scores)),
+                    (time, Arc::new(times)),
+                ],
+            )?;
+        }
+        let ids = Int64Array::from_iter_values(ORDERS.map(|order| order.0));
+        let people = Int64Array::from_iter_values(ORDERS.map(|order| order.1));
+        let items = Int64Array::from_iter_values(ORDERS.map(|order| order.2));
+        let times = TimestampSecondArray::from_iter_values(ORDERS.map(|order| order.3));
+        write_parquet(
+            &path("orders"),
+            vec![
+                ("id", Arc::new(ids) as ArrayRef),
+                ("person_id", Arc::new(people)),
+                ("item_id", Arc::new(items)),
+                ("ts", Arc::new(times)),
+            ],
+        )?;
+        write_parquet(
+            &path("likes"),
+            vec![
+                ("person_id", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+                ("item_id", Arc::new(Int64Array::from(vec![21]))),
+                ("ts", Arc::new(TimestampSecondArray::from(vec![1_500]))),
+            ],
+        )?;
+        let time = |table: &str, column: &str| {
+            let time = json!({"table": table, "column": column, "unit": "s"});
+            json!({"time": time})
+        };
+        let table = |name: &str, created: &str| {
+            json!({
+                "name": name,
+                "source": {"type": "parquet", "paths": [path(name)]},
+                "primary_key": "id",
+                "create_time": created,
+                "columns": [
+                    {"name": "id", "ingested_dtype": "int64"},
+                    {"name": "name", "ingested_dtype": "string"},
+                    {"name": "score", "ingested_dtype": "float64"},
+                    {"name": created, "ingested_dtype": "timestamp"}
+                ]
+            })
+        };
+        let config = json!({
+            "dataset_name": "versions_create_time",
+            "num_shards": 1,
+            "tables": [
+                table("people", "joined"),
+                table("items", "listed"),
+                {
+                    "name": "orders",
+                    "source": {"type": "parquet", "paths": [path("orders")]},
+                    "primary_key": "id",
+                    "columns": [
+                        {"name": "id", "ingested_dtype": "int64"},
+                        {"name": "person_id", "ingested_dtype": "int64"},
+                        {"name": "item_id", "ingested_dtype": "int64"},
+                        {"name": "ts", "ingested_dtype": "timestamp"}
+                    ],
+                    "fkeys": [
+                        {
+                            "src_column": "person_id",
+                            "dst_table": "people",
+                            "forward": time("people", "joined")
+                        },
+                        {
+                            "src_column": "item_id",
+                            "dst_table": "items",
+                            "forward": time("items", "listed"),
+                            "reverse": time("orders", "ts")
+                        }
+                    ]
+                },
+                {
+                    "name": "likes",
+                    "source": {"type": "parquet", "paths": [path("likes")]},
+                    "edge_table": {
+                        "src_fk": {"edge_column": "person_id", "ref_table": "people"},
+                        "dst_fk": {"edge_column": "item_id", "ref_table": "items"},
+                        "forward": time("likes", "ts"),
+                        "reverse": time("likes", "ts")
+                    },
+                    "columns": [
+                        {"name": "person_id", "ingested_dtype": "int64"},
+                        {"name": "item_id", "ingested_dtype": "int64"},
+                        {"name": "ts", "ingested_dtype": "timestamp"}
+                    ]
+                }
+            ]
+        });
+        let config_path = dir.path().join("config.json");
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        let index = dir.path().join("index");
+        let options = IngestOptions::default();
+        ingest(&config_path, index.to_str().unwrap(), Dest::Local, options)?;
+        let reader = open(&index)?;
+        let mut nodes = BTreeMap::new();
+        for name in ["people", "items", "orders"] {
+            let table = reader.table(name).unwrap();
+            let decoder = table.node_data_decoder().unwrap();
+            for offset in 0..table.node_count() {
+                let node = table.node_id_from_offset(offset).unwrap();
+                let data = table.edges_for_node(node)?.node_data()?.unwrap();
+                let row = decoder.decode_json(decoder.row_or_null(data))?;
+                nodes.insert((name, row["id"].as_i64().unwrap()), node);
+            }
+        }
+        Ok(Self {
+            _dir: dir,
+            index,
+            nodes,
+        })
+    }
+
+    fn node(&self, table: &'static str, id: i64) -> u64 {
+        self.nodes[&(table, id)]
+    }
+
+    fn id(&self, table: &str, node: u64) -> i64 {
+        let mut rows = self.nodes.iter().filter(|(key, _)| key.0 == table);
+        rows.find(|(_, n)| **n == node).unwrap().0 .1
+    }
+
+    fn add_versions(&self) -> Result<()> {
+        let reader = open(&self.index)?;
+        let mut tables = BTreeMap::new();
+        for name in ["people", "items"] {
+            let table = reader.table(name).unwrap();
+            let decoder = table.node_data_decoder().unwrap();
+            let encoder = RowPackEncoder::new(decoder.context().clone())?;
+            let mut scratch = RowPackScratch::new(decoder.context());
+            let draft = [
+                ValueRef::Null,
+                ValueRef::String(DRAFT.0),
+                ValueRef::Float64(DRAFT.1),
+                ValueRef::Null,
+            ];
+            let mut row = Vec::new();
+            encoder.encode_row_into(&draft, &mut row, &mut scratch)?;
+            let mut cells = Vec::new();
+            decoder.row_cells(&row, &[1, 2], &mut cells)?;
+            let (names, scores) = ([(0, cells[0])], [(0, cells[1])]);
+            let series = [(1, &names[..]), (2, &scores[..])];
+            let mut batch = EntryBatch::default();
+            for offset in 0..table.node_count() {
+                let node = table.node_id_from_offset(offset).unwrap();
+                let (_, local) = table.shard_for_node(node).unwrap();
+                batch.push(decoder, local, &[CHANGED], &series)?;
+            }
+            let (min_id, max_id) = table.shard_id_range(0).unwrap();
+            let versions = TableVersionsInput {
+                changed_columns: vec!["name".to_string(), "score".to_string()],
+                history_end: Some(CHANGED),
+                shards: vec![ShardVersionsInput {
+                    shard: 0,
+                    nodes: max_id - min_id + 1,
+                    batches: vec![batch],
+                }],
+            };
+            tables.insert(name.to_string(), versions);
+        }
+        let orders = TableVersionsInput {
+            changed_columns: Vec::new(),
+            history_end: Some(CHANGED),
+            shards: Vec::new(),
+        };
+        tables.insert("orders".to_string(), orders);
+        let build_id = reader.metadata().index_build_id.clone().unwrap();
+        let clock = reader.metadata().timestamp_unit;
+        drop(reader);
+        write_versions(&self.index, &build_id, clock, json!({}), &tables, b"{}")?;
+        Ok(())
+    }
+
+    fn engine(&self) -> Result<(Arc<GraphIndexReader>, DiskGraphEngine)> {
+        let reader = Arc::new(open(&self.index)?);
+        let engine = DiskGraphEngine::from_reader(reader.clone(), Some(7), Some(1))?;
+        Ok((reader, engine))
+    }
+}
+
+#[test]
+fn seed_before_create_time_is_refused() -> Result<()> {
+    let fx = CreatedFixture::new()?;
+    let (_, unversioned) = fx.engine()?;
+    fx.add_versions()?;
+    let (_, engine) = fx.engine()?;
+    let seed = |root: &str, node: u64, tau: i64| {
+        let anchors = Some(&[tau][..]);
+        request(&engine, root, &[node], anchors, plan(0, TMR), true)
+    };
+    let ann = fx.node("people", 1);
+    let mut early = seed("people", ann, JOINED * 1_000 - 1);
+    early.seed_timestamp_unit = TimeUnit::Milliseconds;
+    let message = assert_refused(run(&engine, &early).map(|_| ()), "one tick before");
+    assert!(message.contains("create time"), "{message}");
+    run(&unversioned, &early)?;
+    run(&engine, &seed("orders", fx.node("orders", 11), i64::MIN))?;
+    let at = sample(&engine, &seed("people", ann, JOINED), "people")?;
+    assert_eq!(at, [entity_at(&PEOPLE, 1, JOINED)]);
+
+    let seeds = [(1, 2_000, 22), (1, 5_000, 22), (2, 1_500, 21), (2, 500, 21)];
+    let (reader, engine) = stage_engine(&fx.index, "people", "items", &seeds)?;
+    let negatives = NegativeSamplingSpec {
+        rhs_node_type: "items".to_string(),
+        amount_m: 2,
+        rnd_seed: Some(3),
+    };
+    let to_orders = named_plan(&relation(&engine, "items", "orders"), spec(4, TMR));
+    let batch = engine.sample_runtime_batch(
+        &reader,
+        "tt/train_seeds",
+        &[0, 1, 2, 3],
+        DatasetId::nil(),
+        &to_orders,
+        &flags(false),
+        Some(&negatives),
+        Some("people"),
+        Some("items"),
+        true,
+        None,
+        None,
+        None,
+    )?;
+    let task = &batch.task;
+    let anchors = task.seed_timestamps.clone().unwrap();
+    let listed = |node: u64| entity(&ITEMS, fx.id("items", node)).3;
+    let positives = task.lp_pos_rhs_global.iter().zip(&anchors);
+    let late: Vec<bool> = positives
+        .map(|(&node, &tau)| listed(node as u64) > tau)
+        .collect();
+    assert_eq!(task.lp_pos_mask, late);
+    assert_eq!(late.iter().filter(|&&masked| masked).count(), 2);
+    let first = anchors.iter().position(|&tau| tau == 500).unwrap();
+    assert_eq!(task.neg_mask[2 * first..2 * first + 2], [false, false]);
+    let main = &batch.graphs["main"];
+    let pairs = |table: &str| -> Vec<(u32, u64)> {
+        let seeds = main.batch_dict[table].iter().copied();
+        seeds.zip(main.node_ids[table].iter().copied()).collect()
+    };
+    let slots = pairs("items");
+    let tau = |(seed, node): (u32, u64)| {
+        let seed = seed as usize;
+        anchors[if seed < 4 { seed } else { (seed - 4) / 2 }].max(listed(node))
+    };
+    let items: Vec<Row> = slots
+        .iter()
+        .map(|&slot| entity_at(&ITEMS, fx.id("items", slot.1), tau(slot)))
+        .collect();
+    assert_eq!(rows(&batch.raw_features["items"].batches), items);
+    let mut expected = Vec::new();
+    for &(seed, node) in &slots {
+        let (item, until) = (fx.id("items", node), tau((seed, node)));
+        for (order, _, ordered, time) in ORDERS {
+            if ordered == item && time <= until {
+                expected.push((seed, fx.node("orders", order)));
+            }
+        }
+    }
+    let mut sampled = pairs("orders");
+    expected.sort_unstable();
+    sampled.sort_unstable();
+    assert_eq!(sampled, expected);
+    let people: Vec<Row> = task
+        .seed_node_ids
+        .iter()
+        .zip(&anchors)
+        .map(|(&node, &tau)| entity_at(&PEOPLE, fx.id("people", node), tau))
+        .collect();
+    assert_eq!(rows_by_seed(&batch, "people").0, people);
+    Ok(())
+}
+
+#[test]
+fn relation_not_ordered_by_create_time_is_refused() -> Result<()> {
+    let fx = CreatedFixture::new()?;
+    let (_, unversioned) = fx.engine()?;
+    fx.add_versions()?;
+    let (_, engine) = fx.engine()?;
+    let likes = relation(&engine, "people", "items");
+    let (people, orders) = ([fx.node("people", 1)], [fx.node("orders", 11)]);
+    let attempt = |engine: &DiskGraphEngine, root: &str, seeds: &[u64], hops: &SamplingPlan| {
+        let request = request(engine, root, seeds, Some(&[5_000][..]), hops.clone(), true);
+        run(engine, &request).map(|_| ())
+    };
+    let named = format!("relation `{likes}` into versioned node type `items`");
+    let to_items = named_plan(&likes, spec(2, TMR));
+    let refused = [
+        ("people", &people, to_items, named.as_str()),
+        ("orders", &orders, plan(2, TMR), "create time"),
+    ];
+    for (root, seeds, hops, expected) in &refused {
+        let message = assert_refused(attempt(&engine, root, *seeds, hops), root);
+        assert!(message.contains(*expected), "{message}");
+        attempt(&unversioned, root, *seeds, hops)?;
+    }
+    let allowed = [
+        ("orders", &orders, plan(1, TMR)),
+        ("people", &people, named_plan(&likes, spec(0, TMR))),
+    ];
+    for (root, seeds, hops) in &allowed {
+        attempt(&engine, root, *seeds, hops)?;
+    }
     Ok(())
 }

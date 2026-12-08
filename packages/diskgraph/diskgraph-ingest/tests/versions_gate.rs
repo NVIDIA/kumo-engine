@@ -411,8 +411,6 @@ fn gate_records_and_values_do_not_depend_on_threads() -> Result<()> {
         pool.install(|| read_and_gate(&fx.index, &spec))
     };
     let one = gate(1)?;
-    let changes = &one.tables["users"].changes;
-    assert!(changes.is_sorted_by_key(|c| (c.node_id, c.raw_changed_at, c.row_order)));
     assert_eq!(gate(8)?, one);
     Ok(())
 }

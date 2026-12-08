@@ -1069,6 +1069,13 @@ fn process_batch<U: UnitSystem, D: SplitDecider<U>>(
     // synthesize, for both train and predict; a present column is used as-is
     // (temporal tasks always carry a real TIMESTAMP, enforced by kumo).
     let ts_col_idx = schema.index_of(TIMESTAMP_COLUMN).ok();
+    if ts_col_idx.is_none() && plan.entity_table.has_versions() {
+        return Err(TTGenError::InvalidPlan(format!(
+            "custom-TT source has no {TIMESTAMP_COLUMN} column, but entity table '{}' has \
+             versions, so each row needs an anchor time at or after the entity's create time",
+            plan.entity_table.node_type()
+        )));
+    }
     let ts_arr = ts_col_idx.map(|idx| batch.column(idx).clone());
     let sentinel_ts: Abs<U> = plan
         .entity_table_spec
@@ -1312,6 +1319,11 @@ fn process_batch<U: UnitSystem, D: SplitDecider<U>>(
         };
         if !plan.entity_table.is_canonical_node(entity_node, &entity_pk) {
             record_filter(RowFailureKind::NonCanonicalEntity, entity_column(0))?;
+            continue;
+        }
+        let created = plan.entity_create_time(entity_node);
+        if created.is_some_and(|created| ts < created) {
+            record_filter(RowFailureKind::BeforeCreateTime, TIMESTAMP_COLUMN.into())?;
             continue;
         }
         let ts_ticks = ts.raw();

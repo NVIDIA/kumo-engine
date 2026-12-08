@@ -201,7 +201,7 @@ fn bytes_at(table: &TableReader, node: u64, tau: i64) -> Result<Vec<u8>> {
     Ok(row.to_vec())
 }
 
-fn version_at(table: &TableReader, key: &str, tau: i64) -> Result<u32> {
+fn version_at(table: &TableReader, key: &str, tau: i64) -> Result<i64> {
     let id = node(table, key)?;
     let (shard, local) = table.shard_for_node(id).expect("node in a shard");
     let versions = table.shard_versions(shard);
@@ -231,7 +231,8 @@ fn assert_manifest_lists_every_file(index: &Path) -> Result<()> {
     let stored = ManifestAccumulator::new();
     record_files(index, index, &stored)?;
     let mut files = stored.take();
-    files.retain(|file| ![MANIFEST_FILENAME, SUCCESS_MARKER_FILENAME].contains(&&*file.rel_path));
+    let unlisted = [MANIFEST_FILENAME, SUCCESS_MARKER_FILENAME, ".versions.lock"];
+    files.retain(|file| !unlisted.contains(&&*file.rel_path));
     let listed: Manifest = serde_json::from_slice(&fs::read(index.join(MANIFEST_FILENAME))?)?;
     assert_eq!(listed, Manifest::new(files));
     Ok(())
@@ -343,7 +344,7 @@ fn fold_writes_only_previous_values_of_changed_columns() -> Result<()> {
 #[test]
 fn fold_drops_changes_that_keep_the_value() -> Result<()> {
     let fx = Fixture::with_options(vec![accounts_table("accounts")], stats_options())?;
-    let versioned = |fx: &Fixture| -> Result<(u64, u32, u32)> {
+    let versioned = |fx: &Fixture| -> Result<(u64, i64, i64)> {
         let manifest = read_json(&fx.index.join("versions/manifest.json"))?;
         let shards = manifest["tables"]["accounts"]["shards"].as_array().cloned();
         let shards = shards.ok_or_else(|| anyhow!("the manifest lists no shards"))?;
@@ -656,6 +657,26 @@ fn fold_builds_two_tables_in_one_call() -> Result<()> {
     assert_eq!((&row["name"], &row["score"]), (&json!("anna"), &json!(1.0)));
     let row = row_at(&users, user, T1 - 1)?;
     assert_eq!((&row["name"], &row["score"]), (&json!("ann"), &json!(2.0)));
+    Ok(())
+}
+
+#[test]
+fn history_end_is_the_newest_accepted_tick() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("accounts"), users_table("users")])?;
+    let manifest = || read_json(&fx.index.join("versions/manifest.json"));
+    let changes = [
+        (1, "score", Some("2.0"), Some("1.0"), T1 * 1000),
+        (2, "name", Some("bob"), Some("bob"), 150_500),
+    ];
+    fx.build_tables(&[("accounts", &changes), ("users", &[])])?;
+    let tables = &manifest()?["tables"];
+    assert_eq!(tables["accounts"]["history_end"], json!(151));
+    let unchanged = json!({"changed_columns": [], "history_end": 151, "shards": []});
+    assert_eq!(tables["users"], unchanged);
+    fx.build_tables(&[("accounts", &[]), ("users", &[])])?;
+    let empty = json!({"changed_columns": [], "history_end": null, "shards": []});
+    let want = json!({"accounts": empty, "users": empty});
+    assert_eq!(manifest()?["tables"], want);
     Ok(())
 }
 

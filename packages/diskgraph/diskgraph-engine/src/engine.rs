@@ -14,6 +14,7 @@ use diskgraph_core::time::{convert_floor, convert_trunc, TimeUnit};
 use diskgraph_core::tt_builder::{
     is_seed_task_column, Value, FREQUENCY_COL, SPLIT_COL, WEIGHT_COL,
 };
+use diskgraph_index::graph::decode_create_time;
 use diskgraph_index::layout::RelationSegment;
 use diskgraph_index::reader::ShardReader;
 use diskgraph_index::versions::{ShardVersions, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
@@ -469,6 +470,8 @@ pub struct DiskGraphEngine {
     pub parallel_commit_min_edges: usize,
     pub node_versions: Vec<Vec<Option<Arc<ShardVersions>>>>,
     changed_columns: Vec<Vec<String>>,
+    create_columns: Vec<Option<usize>>,
+    unbounded_relations: Vec<bool>,
 }
 
 const NEW_NODE: u32 = u32::MAX;
@@ -513,6 +516,24 @@ fn node_tau(anchors: &[Option<&[i64]>], node: &NodeRecord) -> Option<i64> {
 
 type AnchoredNodes<'a> = (&'a [NodeRecord], &'a [Option<&'a [i64]>]);
 
+fn splice_version(
+    sidecar: Option<&ShardVersions>,
+    decoder: &RowPackDecoder,
+    local_id: u64,
+    version: i64,
+    stored: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    if version == 0 {
+        return Ok(false);
+    }
+    sidecar
+        .expect("a nonzero version comes from a sidecar")
+        .row(decoder, local_id, version, stored, out)
+        .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?;
+    Ok(true)
+}
+
 struct CompiledSamplingPlan {
     layers: Vec<CompiledLayerSpec>,
 }
@@ -543,6 +564,7 @@ impl DiskGraphEngine {
         let mut readers_map: HashMap<String, Vec<ShardHandle>> = HashMap::new();
         let mut node_decoders_map: HashMap<String, RowPackDecoder> = HashMap::new();
         let mut versions_map = HashMap::new();
+        let mut create_columns = HashMap::new();
 
         for name in &sorted_names {
             let table = reader.table(name).ok_or_else(|| {
@@ -567,6 +589,10 @@ impl DiskGraphEngine {
             }
             readers_map.insert(name.clone(), shards);
             versions_map.insert(name.clone(), (table.changed_columns().to_vec(), versions));
+            let create = table.create_time_col().zip(table.temporal_col_indices().0);
+            if let Some((column, index)) = create.filter(|_| table.has_versions()) {
+                create_columns.insert(name.clone(), (index, column.to_string()));
+            }
 
             if let Some(decoder) = table.node_data_decoder() {
                 node_decoders_map.insert(name.clone(), decoder.clone());
@@ -592,6 +618,17 @@ impl DiskGraphEngine {
                 }
             }
         }
+        let unbounded_relations = merged
+            .iter()
+            .map(|rel| {
+                let Some((_, column)) = create_columns.get(&rel.dst_type) else {
+                    return false;
+                };
+                let key = rel.dest_sort_key.as_ref();
+                let time = key.and_then(|key| key.timestamp.as_ref());
+                !time.is_some_and(|time| time.table == rel.dst_type && time.column == *column)
+            })
+            .collect();
 
         let timestamp_unit = reader.metadata().timestamp_unit;
 
@@ -610,6 +647,12 @@ impl DiskGraphEngine {
             .iter()
             .map(|name| versions_map.remove(name).unwrap_or_default())
             .unzip();
+        engine.create_columns = engine
+            .id_to_node_type
+            .iter()
+            .map(|name| create_columns.get(name).map(|(index, _)| *index))
+            .collect();
+        engine.unbounded_relations = unbounded_relations;
         Ok(engine)
     }
 
@@ -921,6 +964,8 @@ impl DiskGraphEngine {
             parallel_commit_min_edges: 1 << 15,
             node_versions: Vec::new(),
             changed_columns: Vec::new(),
+            create_columns: Vec::new(),
+            unbounded_relations: Vec::new(),
         }
     }
 
@@ -953,7 +998,7 @@ impl DiskGraphEngine {
         sidecar: Option<&ShardVersions>,
         local_id: u64,
         tau: Option<i64>,
-    ) -> Result<u32> {
+    ) -> Result<i64> {
         let tau = tau.ok_or_else(|| {
             EngineError::InvalidRequest(format!(
                 "node type `{}` has versions, so each read of its rows needs the anchor time \
@@ -984,9 +1029,6 @@ impl DiskGraphEngine {
         };
         let sidecar = versions[shard_idx].as_deref();
         let version = self.version_at(type_id, sidecar, local_id, tau)?;
-        let Some(sidecar) = sidecar.filter(|_| version > 0) else {
-            return Ok(stored);
-        };
         let stored = stored.ok_or_else(|| {
             EngineError::DataCorruption(format!(
                 "local id {local_id} of node type `{}` has versions but no feature data",
@@ -994,10 +1036,93 @@ impl DiskGraphEngine {
             ))
         })?;
         out.clear();
-        sidecar
-            .row(decoder, local_id, version, stored, out)
-            .map(Some)
-            .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))
+        let spliced = splice_version(sidecar, decoder, local_id, version, stored, out)?;
+        Ok(Some(if spliced { &out[..] } else { stored }))
+    }
+
+    fn create_time(
+        &self,
+        type_id: usize,
+        column: usize,
+        global_id: u64,
+        scratch: &mut RowPackDecodeScratch,
+    ) -> Result<Option<i64>> {
+        let shards = &self.readers[type_id];
+        let shard = &shards[self.find_shard(shards, global_id)?];
+        let view = shard
+            .reader
+            .edges_for_node(global_id - shard.min_id)
+            .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+        let stored = view
+            .node_data()
+            .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+        let (Some(stored), Some(decoder)) = (stored, self.node_decoders[type_id].as_deref()) else {
+            return Ok(None);
+        };
+        decode_create_time(decoder, stored, column, scratch)
+            .map_err(|e| EngineError::DataCorruption(e.to_string()))
+    }
+
+    fn refuse_seeds_before_create_time(
+        &self,
+        request: &BatchSamplingRequest,
+        scratch: &mut RowPackDecodeScratch,
+    ) -> Result<()> {
+        let Some(timestamps) = &request.seed_timestamps else {
+            return Ok(());
+        };
+        for (seed_type, seed_ids) in &request.seed_nodes {
+            let Some(&type_id) = self.node_type_to_id.get(seed_type) else {
+                continue;
+            };
+            let column = self.create_columns.get(type_id).copied().flatten();
+            let (Some(column), Some(anchors)) = (column, timestamps.get(seed_type)) else {
+                continue;
+            };
+            for (&global_id, &tau) in seed_ids.iter().zip(anchors) {
+                let created = self.create_time(type_id, column, global_id, scratch)?;
+                if let Some(created) = created.filter(|&created| created > tau) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "seed node {global_id} of versioned node type `{seed_type}` has create \
+                         time {created}, after its anchor time {tau}; a read of a versioned node \
+                         needs an anchor at or after its create time"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn anchor_added_seeds(
+        &self,
+        rhs_type: &str,
+        ids: &[u64],
+        anchors: &mut [i64],
+        mut positives: Option<&mut [bool]>,
+        negatives: &[bool],
+    ) -> Result<()> {
+        let type_id = self.node_type_to_id[rhs_type];
+        let Some(column) = self.create_columns.get(type_id).copied().flatten() else {
+            return Ok(());
+        };
+        let rooted = positives.as_ref().map_or(0, |mask| mask.len());
+        let first_negative = ids.len() - negatives.len();
+        let mut scratch = RowPackDecodeScratch::default();
+        for (slot, (&id, tau)) in ids.iter().zip(anchors.iter_mut()).enumerate() {
+            let accepted = slot.checked_sub(first_negative).map(|j| negatives[j]);
+            if slot >= rooted && accepted != Some(false) {
+                continue;
+            }
+            let created = self.create_time(type_id, column, id, &mut scratch)?;
+            let Some(created) = created.filter(|&created| created > *tau) else {
+                continue;
+            };
+            if let Some(mask) = positives.as_deref_mut().filter(|_| slot < rooted) {
+                mask[slot] = true;
+            }
+            *tau = created;
+        }
+        Ok(())
     }
 
     pub fn get_type_name_mapping(&self) -> TypeNameMapping {
@@ -1917,6 +2042,17 @@ impl DiskGraphEngine {
                 make_validator,
             )?;
         }
+        if let (Some(spec), Some(anchors)) = (negatives, request_seed_ts.as_mut()) {
+            if let Some(anchors) = anchors.get_mut(&spec.rhs_node_type) {
+                self.anchor_added_seeds(
+                    &spec.rhs_node_type,
+                    &seed_nodes[&spec.rhs_node_type],
+                    anchors,
+                    pair_from_array_mask.as_deref_mut(),
+                    &neg_mask,
+                )?;
+            }
+        }
 
         let request = BatchSamplingRequest {
             dataset_id,
@@ -2249,19 +2385,21 @@ impl DiskGraphEngine {
         Ok(runtime_batch)
     }
 
-    fn compile_plan(
-        &self,
-        plan: &diskgraph_core::sampling::SamplingPlan,
-    ) -> Result<CompiledSamplingPlan> {
-        let mut layers = Vec::with_capacity(plan.layers.len());
+    fn compile_plan(&self, request: &BatchSamplingRequest) -> Result<CompiledSamplingPlan> {
+        let mut layers = Vec::with_capacity(request.plan.layers.len());
+        let mut reached = vec![false; self.readers.len()];
+        for seed_type in request.seed_nodes.keys() {
+            reached[self.node_type_to_id[seed_type]] = true;
+        }
 
-        for layer in &plan.layers {
+        for layer in &request.plan.layers {
             let mut fanouts = HashMap::new();
             for (name, spec) in &layer.fanouts {
                 if let Some(&id) = self.rel_name_to_id.get(name) {
                     fanouts.insert(id, spec.clone());
                 }
             }
+            let mut next = vec![false; self.readers.len()];
             for (rel, &dst) in self.relation_info.iter().enumerate() {
                 let spec = fanouts.get(&rel).or(layer.default_fanout.as_ref());
                 let uniform = spec.filter(|spec| {
@@ -2277,7 +2415,20 @@ impl DiskGraphEngine {
                         spec.mode, self.id_to_rel_name[rel], self.id_to_node_type[dst]
                     )));
                 }
+                let src = self.relation_src_type[rel];
+                if spec.is_none_or(|spec| spec.fanout == 0) || reached.get(src) != Some(&true) {
+                    continue;
+                }
+                if self.unbounded_relations.get(rel) == Some(&true) {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "relation `{}` into versioned node type `{}` is not sorted by the create \
+                         time of that type, so it can reach a node before its create time",
+                        self.id_to_rel_name[rel], self.id_to_node_type[dst]
+                    )));
+                }
+                next[dst] = true;
             }
+            reached = next;
             layers.push(CompiledLayerSpec {
                 fanouts,
                 default_fanout: layer.default_fanout.clone(),
@@ -2359,6 +2510,7 @@ impl DiskGraphEngine {
         if request.seed_nodes.is_empty() {
             return Err(EngineError::InvalidRequest("no seed nodes provided".to_string()));
         }
+        self.refuse_seeds_before_create_time(request, &mut state.decode_scratch)?;
 
         debug!(
             dataset_id = %request.dataset_id,
@@ -2441,7 +2593,7 @@ impl DiskGraphEngine {
         }
 
         // 3. Process Layers (BFS)
-        let compiled_plan = self.compile_plan(&request.plan)?;
+        let compiled_plan = self.compile_plan(request)?;
         let anchors = self.anchors(request);
         for layer_idx in 0..request.plan.layers.len() {
             let hop_start = Instant::now();
@@ -2655,7 +2807,7 @@ impl DiskGraphEngine {
                     let sidecar = versions[shard_idx].as_deref();
                     Ok((global_id, self.version_at(type_id, sidecar, local_id, tau)?))
                 })
-                .collect::<Result<Vec<(u64, u32)>>>()
+                .collect::<Result<Vec<(u64, i64)>>>()
         })?;
         self.accumulate_features_from_ids_chunked(
             type_id,
@@ -2673,7 +2825,7 @@ impl DiskGraphEngine {
         &self,
         type_id: usize,
         node_ids: &[K],
-        row_key: impl Fn(K) -> (u64, u32) + Sync,
+        row_key: impl Fn(K) -> (u64, i64) + Sync,
         col_indices: &[usize],
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
@@ -2683,6 +2835,7 @@ impl DiskGraphEngine {
         }
 
         let shards = &self.readers[type_id];
+        let versions = self.type_versions(type_id);
 
         let num_nodes = node_ids.len();
         let num_cores = self.thread_pool.current_num_threads();
@@ -2760,18 +2913,13 @@ impl DiskGraphEngine {
                                 global_id
                             ))
                         })?;
-                    if version > 0 {
-                        let sidecar = self.node_versions[type_id][last_shard_idx].as_deref();
-                        if let Some(sidecar) = sidecar {
-                            let start = arena.len();
-                            sidecar
-                                .row(decoder, local_id, version, data, &mut arena)
-                                .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?;
-                            rows.push(Err(start..arena.len()));
-                            continue;
-                        }
+                    let sidecar = versions.and_then(|v| v[last_shard_idx].as_deref());
+                    let start = arena.len();
+                    if splice_version(sidecar, decoder, local_id, version, data, &mut arena)? {
+                        rows.push(Err(start..arena.len()));
+                    } else {
+                        rows.push(Ok(decoder.row_or_null(data)));
                     }
-                    rows.push(Ok(decoder.row_or_null(data)));
                 }
                 let raw_rows: Vec<&[u8]> = rows
                     .into_iter()

@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+mod append;
 mod audit;
 mod fold;
 mod gate;
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::graph_config::TableSpec;
 
 pub use crate::errors::VersionsGateError;
+pub use append::append_versions;
 pub use fold::build_versions;
 pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory, GatedTable};
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
@@ -28,6 +30,8 @@ pub mod reasons {
     pub const FLOAT_PK: &str = "a Float32 or Float64 primary key cannot be verified";
     pub const OVERSIZED_ROWS: &str = "the table has rows over the node-data limit";
     pub const DUPLICATE_PKS: &str = "the table has duplicate primary keys";
+    pub const NEW_HISTORY_TABLE: &str =
+        "a table that the first build_versions did not list: an append never adds a versioned table";
     pub const COLUMN_MISMATCH: &str = "the stored row columns differ from the config columns";
     pub const NEW_ROW: &str = "a key with no base row: versions only change existing rows";
     pub const NEW_COLUMN: &str = "a column not in the table: versions only change its columns";
@@ -38,6 +42,8 @@ pub mod reasons {
         "an end-time change deletes or restores the row, which versions never do";
     pub const EDGE_SORT_KEY: &str = "this column orders edges.bin, which versions never rewrite";
     pub const UNPARSABLE: &str = "a changed_at, key or value does not parse";
+    pub const NOT_AFTER_CUTOFF: &str =
+        "an appended change at or before the newest tick that the table's versions cover";
     pub const NOT_AFTER_CREATE_TIME: &str = "a change at or before the row's create time";
     pub const DUPLICATE_CELL_TIME: &str = "two changes of one cell at one changed_at";
     pub const EMPTY_BASE_ROW: &str = "the base row is empty";

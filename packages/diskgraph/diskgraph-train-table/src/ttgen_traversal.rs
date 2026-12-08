@@ -209,7 +209,7 @@ pub(crate) struct VersionedRow<'a> {
     shard: Arc<ShardVersions>,
     local: u64,
     spliced: Vec<u8>,
-    spliced_version: u32,
+    spliced_version: i64,
 }
 
 impl<'a> VersionedRow<'a> {
@@ -224,7 +224,9 @@ impl<'a> VersionedRow<'a> {
         let Some((shard, local)) = versions else {
             return Ok(None);
         };
-        if shard.version_at(local, i64::MIN).map_err(sidecar_error)? == 0 {
+        if shard.version_at(local, i64::MIN).map_err(sidecar_error)? == 0
+            && shard.version_at(local, i64::MAX).map_err(sidecar_error)? == 0
+        {
             return Ok(None);
         }
         let (Some(base), Some(decoder)) = (base, table.node_data_decoder()) else {
@@ -242,13 +244,13 @@ impl<'a> VersionedRow<'a> {
         }))
     }
 
-    pub fn version(&self, tau: i64) -> TTGenResult<u32> {
+    pub fn version(&self, tau: i64) -> TTGenResult<i64> {
         self.shard
             .version_at(self.local, tau)
             .map_err(sidecar_error)
     }
 
-    pub fn row(&mut self, version: u32) -> TTGenResult<Option<&[u8]>> {
+    pub fn row(&mut self, version: i64) -> TTGenResult<Option<&[u8]>> {
         if version == 0 {
             return Ok(Some(self.base));
         }
