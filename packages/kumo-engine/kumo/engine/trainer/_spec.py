@@ -45,6 +45,7 @@ class TrainingSpec:
     training_table_generation: Dict[str, Any]
     graph_config: Optional[Dict[str, Any]] = None
     timestamp_precision: str = 'seconds'
+    history_semantics: str = 'window_end'
 
 
 def write_training_spec(
@@ -56,11 +57,14 @@ def write_training_spec(
     training_table_generation: TrainingTableGenerationPlan,
     graph_config: Optional[Dict[str, Any]] = None,
     timestamp_precision: str = 'seconds',
+    history_semantics: str = 'window_end',
 ) -> None:
     r"""Write an integrity-covered training spec into a completed bundle."""
     from kumo_core.artifacts import add_bundle_file
     from kumo_core.io.json import to_json_dict
+    from kumo_core.pquery import validate_history_semantics
 
+    validate_history_semantics(history_semantics)
     spec = TrainingSpec(
         spec_version=SPEC_VERSION,
         predictive_query=predictive_query,
@@ -69,6 +73,7 @@ def write_training_spec(
         training_table_generation=to_json_dict(training_table_generation),
         graph_config=graph_config,
         timestamp_precision=timestamp_precision,
+        history_semantics=history_semantics,
     )
     spec_path = bundle_dir / SPEC_FILE
     atomic_write_bytes(
@@ -101,6 +106,10 @@ def read_training_spec(bundle_dir: Path) -> TrainingSpec:
             f"{bundle_dir} carries training-spec version "
             f"{data.get('spec_version')!r}, which this SDK reads only "
             f"version {SPEC_VERSION}.")
+    from kumo_core.pquery import validate_history_semantics
+
+    history_semantics = validate_history_semantics(
+        data.get('history_semantics', 'window_end'))
     return TrainingSpec(
         spec_version=data['spec_version'],
         predictive_query=data['predictive_query'],
@@ -109,6 +118,7 @@ def read_training_spec(bundle_dir: Path) -> TrainingSpec:
         training_table_generation=data['training_table_generation'],
         graph_config=data.get('graph_config'),
         timestamp_precision=data.get('timestamp_precision', 'seconds'),
+        history_semantics=history_semantics,
     )
 
 

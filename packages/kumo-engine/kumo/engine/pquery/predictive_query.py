@@ -367,6 +367,7 @@ class PredictiveQuery:
             staging_dir=Path(generated.staging_dir),
             required_stages=task_plan.task_dataset.required_stages,
             generation_plan=generation_plan,
+            history_semantics=history_semantics,
         )
         return finish_generated(table, snapshot, task_plan.train_table,
                                 mlops, started=started)
@@ -507,4 +508,5 @@ class PredictiveQuery:
             timestamps=request.timestamps,
             required_stages=request.task_dataset.required_stages,
             compiler_options=request.compiler_options,
+            history_semantics=history_semantics,
         )

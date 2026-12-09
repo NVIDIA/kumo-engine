@@ -1360,3 +1360,19 @@ def test_a_different_idless_export_cannot_replace_a_healthy_legacy_fallback(
     assert {name: (legacy / name).stat().st_ino for name in before[0]} == inodes
     assert _local_index(retained.id) == legacy
     assert graph.snapshot().index_path == legacy
+
+
+def test_export_load_preserves_event_table_graph_config_sidecar(
+        tmp_path, scratch, graph, exports):
+    snapshot = graph.snapshot()
+    sidecar_name = '_event_table_graph_config.json'
+    sidecar_payload = json.dumps(snapshot.graph_config, sort_keys=True).encode('utf-8')
+    (snapshot.index_path / sidecar_name).write_bytes(sidecar_payload)
+
+    location, exported = _export(snapshot, exports, tmp_path)
+    assert (_generation(exported) / sidecar_name).read_bytes() == sidecar_payload
+
+    shutil.rmtree(tmp_path / 'cpu')
+    scratch('gpu')
+    loaded = _load(exports, location, graph=graph)
+    assert (loaded.index_path / sidecar_name).read_bytes() == sidecar_payload

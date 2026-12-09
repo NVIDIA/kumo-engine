@@ -17,7 +17,13 @@ python packages/diskgraph/scripts/versions_e2e/e2e_kumo_engine.py
 The script creates a temporary synthetic dataset (`groups`, `products`,
 `tickets`, `orders`, and `tickets_audit`), runs both snapshot modes, verifies
 every query against an independent Python ground-truth oracle, and executes real
-PyTorch/Lightning training and batch prediction on both snapshots.
+PyTorch/Lightning training, batch prediction, post-prediction evaluation
+(`Trainer.evaluate`), model export/reload (`Trainer.export` / `Trainer.load` /
+`Trainer.load_from_connector`), snapshot export/reload (`GraphSnapshot.export` /
+`GraphSnapshot.load_from_connector`), audit-log cache invalidation, node & link
+prediction explainability (XAI), `ASSUMING` filters, `ManualSplit` on mutated
+columns, scalar aggregations (`AVG`/`MIN`/`MAX`/`COUNT_DISTINCT`/`FIRST`/`LAST`),
+and unmaterialized `PredictiveQuery(graph, ...)` flows on both snapshots.
 
 ## Mode Comparison
 

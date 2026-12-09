@@ -60,6 +60,7 @@ class TrainingTable:
     #: Effective generation settings carried forward into ``Trainer.fit``.
     generation_plan: TrainingTableGenerationPlan
     id: Optional[str] = field(default=None, compare=False)
+    history_semantics: str = 'window_end'
 
     @property
     def tt_id(self) -> str:

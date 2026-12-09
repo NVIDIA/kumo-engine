@@ -76,6 +76,7 @@ class PredictionTable:
     skipped_sample: Tuple[Any, ...] = ()
     skip_reason: Optional[str] = None
     skipped_dir: Optional[Path] = None
+    history_semantics: str = 'window_end'
 
     @property
     def requested_rows(self) -> int:

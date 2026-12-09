@@ -826,3 +826,42 @@ def test_mlops_registry_alias_is_checked_before_the_fit(tmp_path: Path,
                 str(tmp_path), tracking=_RegistryTracker(_AliasingSink()),
                 registry=ModelRegistryLocation('CHURN_GNN', alias='LATEST'),
                 store=False))
+
+
+@pytest.mark.parametrize('semantics', ['window_end', 'fact_time', 'anytime_in_window'])
+def test_training_spec_round_trips_history_semantics(tmp_path: Path,
+                                                     semantics: str) -> None:
+    from kumo.engine.trainer._spec import read_training_spec
+
+    bundle = _fake_published_bundle(tmp_path)
+    write_training_spec(
+        bundle,
+        predictive_query='PREDICT COUNT(*)',
+        model_plan=ModelPlan(),
+        snapshot_id='snap-123',
+        training_table_generation=_generation_plan(),
+        history_semantics=semantics,
+    )
+    spec = read_training_spec(bundle)
+    assert spec.history_semantics == semantics
+    loaded = Trainer.load(bundle)
+    assert loaded.history_semantics == semantics
+
+
+def test_training_spec_defaults_history_semantics_for_legacy_bundles(
+        tmp_path: Path) -> None:
+    from kumo.engine.trainer._spec import read_training_spec
+
+    bundle = _fake_published_bundle(tmp_path)
+    write_training_spec(
+        bundle,
+        predictive_query='PREDICT COUNT(*)',
+        model_plan=ModelPlan(),
+        snapshot_id='snap-123',
+        training_table_generation=_generation_plan(),
+    )
+    spec_path = bundle / SPEC_FILE
+    payload = json.loads(spec_path.read_text(encoding='utf-8'))
+    payload.pop('history_semantics', None)
+    spec_path.write_text(json.dumps(payload), encoding='utf-8')
+    assert read_training_spec(bundle).history_semantics == 'window_end'

@@ -29,11 +29,23 @@ ground-truth oracle, and both modes run real ``Trainer.fit()`` +
   7. Crisp user-facing refusal checks (mutable FK default refusal,
      ``anytime_in_window`` scalar agg on changed col, unanchored/static LP on
      versioned graphs, unanchored ``fetch_features`` on changed cols, and
-     ``event_table`` PQL limitations).
+     ``event_table`` PQL limitations)
+  8. Exhaustive ``kumo.engine`` workflows & PQL constructs across both modes:
+     ``ASSUMING`` filters, ``Trainer.evaluate()`` (including non-default
+     ``history_semantics="fact_time"``), ``Trainer.export()`` / ``load()`` /
+     ``load_from_connector()`` round-trips, ``GraphSnapshot.export()`` /
+     ``load_from_connector()`` into fresh scratch directories, audit-log file
+     mutation cache invalidation, node-prediction XAI, Semantics C
+     (``anytime_in_window``) training & prediction, ``AVG``/``MIN``/``MAX``/
+     ``COUNT_DISTINCT``/``FIRST``/``LAST`` over changed columns & mutable FKs,
+     ``ManualSplit`` on a changed column, and unmaterialized
+     ``PredictiveQuery(graph, ...)`` end-to-end flows.
 """
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
 import tempfile
 import time
@@ -43,6 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import diskgraph
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.dataset as ds
@@ -616,10 +629,11 @@ def slice_anchor(df: pd.DataFrame, anchor_sec: int) -> Dict[Any, Any]:
     return dict(zip(sub["ENTITY1"].tolist(), sub["TARGET1"].tolist()))
 
 
-def fit_and_predict(
+def fit_predict_detailed(
     snapshot: ke.GraphSnapshot,
     query: str,
     *,
+    pq_graph: Optional[ke.Graph | ke.GraphSnapshot] = None,
     tt_plan: Optional[TrainingTableGenerationPlan] = None,
     history_semantics: str = "window_end",
     pred_time: Optional[datetime] = None,
@@ -627,9 +641,9 @@ def fit_and_predict(
     max_epochs: int = 1,
     mutator: Optional[Callable[[ModelPlan], None]] = None,
     predict_kwargs: Optional[Dict[str, Any]] = None,
-) -> pd.DataFrame:
+) -> Tuple[pd.DataFrame, ke.Trainer, ke.PredictionResult, ke.TrainingResult]:
     """Run real PredictiveQuery -> generate_training_table -> Trainer.fit -> Trainer.predict."""
-    pq_obj = ke.PredictiveQuery(snapshot, query)
+    pq_obj = ke.PredictiveQuery(pq_graph if pq_graph is not None else snapshot, query)
     tt_kwargs: Dict[str, Any] = {"history_semantics": history_semantics}
     if tt_plan is not None:
         tt_kwargs["plan"] = tt_plan
@@ -705,7 +719,65 @@ def fit_and_predict(
             assert pred_df[col].notna().all(), (
                 f"Found NaN in {col} for query {query}:\n{pred_df.head()}"
             )
-    return pred_df
+    return pred_df, trainer, pred_res, fit_res
+
+
+def fit_and_predict(
+    snapshot: ke.GraphSnapshot,
+    query: str,
+    *,
+    pq_graph: Optional[ke.Graph | ke.GraphSnapshot] = None,
+    tt_plan: Optional[TrainingTableGenerationPlan] = None,
+    history_semantics: str = "window_end",
+    pred_time: Optional[datetime] = None,
+    disable_explain: bool = True,
+    max_epochs: int = 1,
+    mutator: Optional[Callable[[ModelPlan], None]] = None,
+    predict_kwargs: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    df, _, _, _ = fit_predict_detailed(
+        snapshot,
+        query,
+        pq_graph=pq_graph,
+        tt_plan=tt_plan,
+        history_semantics=history_semantics,
+        pred_time=pred_time,
+        disable_explain=disable_explain,
+        max_epochs=max_epochs,
+        mutator=mutator,
+        predict_kwargs=predict_kwargs,
+    )
+    return df
+
+
+def assert_predictions_close(
+    df_a: pd.DataFrame, df_b: pd.DataFrame, label: str
+) -> None:
+    """Assert two prediction DataFrames match identically (up to float tolerance)."""
+    assert list(df_a.columns) == list(df_b.columns), (
+        f"{label}: column mismatch {list(df_a.columns)} != {list(df_b.columns)}"
+    )
+    assert len(df_a) == len(df_b), (
+        f"{label}: row count mismatch {len(df_a)} != {len(df_b)}"
+    )
+    sort_cols = [
+        c
+        for c in ("ENTITY", "ANCHOR_TIMESTAMP", "TIMESTAMP", "created_at", "CLASS")
+        if c in df_a.columns
+    ]
+    a = df_a.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df_a.reset_index(drop=True)
+    b = df_b.sort_values(sort_cols).reset_index(drop=True) if sort_cols else df_b.reset_index(drop=True)
+    for col in a.columns:
+        if pd.api.types.is_numeric_dtype(a[col]) and not pd.api.types.is_bool_dtype(a[col]):
+            va = a[col].to_numpy(dtype=float, na_value=np.nan)
+            vb = b[col].to_numpy(dtype=float, na_value=np.nan)
+            assert np.allclose(va, vb, rtol=1e-5, atol=1e-5, equal_nan=True), (
+                f"{label}: numeric mismatch in column {col}:\n{va[:10]}\nvs\n{vb[:10]}"
+            )
+        else:
+            sa = a[col].where(a[col].notna(), None).tolist()
+            sb = b[col].where(b[col].notna(), None).tolist()
+            assert sa == sb, f"{label}: mismatch in column {col}: {sa[:10]} != {sb[:10]}"
 
 
 def main() -> int:
@@ -1258,7 +1330,7 @@ def main() -> int:
             "FOR EACH tickets.ticket_id "
             "WHERE tickets.status = 'open'"
         )
-        df_bin_v = fit_and_predict(
+        df_bin_v, trainer_bin_v, _, fit_res_bin_v = fit_predict_detailed(
             ver_snap, q_bin_v, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
@@ -1307,7 +1379,7 @@ def main() -> int:
         )
 
         # --- 3. REGRESSION (INCLUDING SEMANTICS A & B!) ---
-        df_reg_va = fit_and_predict(
+        df_reg_va, trainer_reg_va, _, fit_res_reg_va = fit_predict_detailed(
             ver_snap,
             q_v5,
             tt_plan=fit_plan,
@@ -1321,7 +1393,7 @@ def main() -> int:
             f"scored {len(df_reg_va)} groups (window_end)",
         )
 
-        df_reg_vb = fit_and_predict(
+        df_reg_vb, trainer_reg_vb, _, fit_res_reg_vb = fit_predict_detailed(
             ver_snap,
             q_v5,
             tt_plan=fit_plan,
@@ -1340,7 +1412,7 @@ def main() -> int:
             "FOR EACH tickets.ticket_id "
             "WHERE LAST(tickets__events.status, -INF, 0) = 'open'"
         )
-        df_reg_e = fit_and_predict(
+        df_reg_e, trainer_reg_e, _, fit_res_reg_e = fit_predict_detailed(
             ev_snap, q_reg_e, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
@@ -1560,7 +1632,7 @@ def main() -> int:
         )
 
         # --- 6. VIRTUAL tickets__versions / tickets__events TRAINING & PREDICTION ---
-        df_vv_reg = fit_and_predict(
+        df_vv_reg, trainer_vv_reg, _, fit_res_vv_reg = fit_predict_detailed(
             ver_snap, q_v6b, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
@@ -1588,7 +1660,7 @@ def main() -> int:
             "PREDICT COUNT(tickets__events.*, 0, 7, days) > 0 "
             "FOR EACH tickets.ticket_id"
         )
-        df_ev_bin = fit_and_predict(
+        df_ev_bin, trainer_ev_bin, _, fit_res_ev_bin = fit_predict_detailed(
             ev_snap, q_ev_bin, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
@@ -1751,6 +1823,687 @@ def main() -> int:
             "R2. Unanchored fetch_features refused; PIT ok",
             "PASS",
             f"unanchored refused; ticket {row_tid} PIT=({row_status},{row_score}) != latest=({latest_state['status']},{latest_state['score']})",
+        )
+
+        # =====================================================================
+        # PART 3: EXHAUSTIVE WORKFLOW & PQL COVERAGE (BOTH MODES)
+        # =====================================================================
+
+        # --- 1. ASSUMING (WHAT-IF STAGE FILTERS) + FIT + PREDICT ---
+        q_as_v1 = (
+            "PREDICT SUM(orders.amount, 0, 7, days) "
+            "FOR EACH tickets.ticket_id "
+            "WHERE tickets.status = 'open' "
+            "ASSUMING COUNT(orders.*, 0, 7, days) > 0"
+        )
+        tt_as_v1 = ke.PredictiveQuery(ver_snap, q_as_v1).generate_training_table(
+            ver_snap, plan=t_plan
+        )
+        got_as_v1 = {
+            int(k): float(v)
+            for k, v in slice_anchor(
+                read_tt_df(tt_as_v1.train_table_path), tau_sec
+            ).items()
+        }
+        exp_as_v1 = {}
+        for tid, init in fixture.initial_tickets.items():
+            if init["created_at"] > tau_sec:
+                continue
+            if fixture.state_at(tid, tau_sec)["status"] != "open":
+                continue
+            amts = [
+                float(o["amount"])
+                for o in fixture.orders
+                if o["ticket_id"] == tid and tau_sec < o["created_at"] <= win_hi_sec
+            ]
+            if amts:
+                exp_as_v1[tid] = sum(amts)
+        assert got_as_v1 == exp_as_v1, f"A1 mismatch: got={got_as_v1}, exp={exp_as_v1}"
+        assert len(got_as_v1) < len(expected_v1), (
+            "Expected ASSUMING to filter out open tickets with 0 orders"
+        )
+        df_as_v1 = fit_and_predict(
+            ver_snap, q_as_v1, tt_plan=fit_plan, pred_time=pred_anchor
+        )
+        record(
+            "versions",
+            "A1. ASSUMING filter oracle + fit+predict",
+            "PASS",
+            f"oracle matched ({len(got_as_v1)}/{len(expected_v1)} kept at tau); scored {len(df_as_v1)} tickets",
+        )
+
+        q_as_v2 = (
+            "PREDICT SUM(tickets.score, 0, 7, days) "
+            "FOR EACH groups.group_id "
+            "ASSUMING COUNT(tickets.*, 0, 7, days) > 0"
+        )
+        pq_as_v2 = ke.PredictiveQuery(ver_snap, q_as_v2)
+        for sem in ("window_end", "fact_time"):
+            tt_as_s = pq_as_v2.generate_training_table(
+                ver_snap, plan=t_plan, history_semantics=sem
+            )
+            got_as_s = {
+                int(k): float(v)
+                for k, v in slice_anchor(
+                    read_tt_df(tt_as_s.train_table_path), tau_sec
+                ).items()
+            }
+            exp_cnts, exp_sums = oracle_reverse_tickets(sem)
+            exp_as_s = {
+                gid: exp_sums[gid] for gid in fixture.groups if exp_cnts[gid] > 0
+            }
+            assert got_as_s == exp_as_s, (
+                f"A2 ({sem}) mismatch: got={got_as_s}, exp={exp_as_s}"
+            )
+            assert 30 not in got_as_s, "Expected Group 30 (count=0) to be excluded by ASSUMING"
+        df_as_v2 = fit_and_predict(
+            ver_snap, q_as_v2, tt_plan=fit_plan, pred_time=pred_anchor
+        )
+        record(
+            "versions",
+            "A2. ASSUMING mutable-FK oracle + fit+predict",
+            "PASS",
+            f"window_end & fact_time oracles matched (Group 30 excluded); scored {len(df_as_v2)} groups",
+        )
+
+        q_as_e = (
+            "PREDICT SUM(orders.amount, 0, 7, days) "
+            "FOR EACH tickets.ticket_id "
+            "WHERE LAST(tickets__events.status, -INF, 0) = 'open' "
+            "ASSUMING COUNT(orders.*, 0, 7, days) > 0"
+        )
+        tt_as_e = ke.PredictiveQuery(ev_snap, q_as_e).generate_training_table(
+            ev_snap, plan=t_plan
+        )
+        got_as_e = {
+            int(k): float(v)
+            for k, v in slice_anchor(
+                read_tt_df(tt_as_e.train_table_path), tau_sec
+            ).items()
+        }
+        assert got_as_e == exp_as_v1, f"A3 mismatch: got={got_as_e}, exp={exp_as_v1}"
+        df_as_e = fit_and_predict(
+            ev_snap, q_as_e, tt_plan=fit_plan, pred_time=pred_anchor
+        )
+        record(
+            "event_table",
+            "A3. ASSUMING filter oracle + fit+predict",
+            "PASS",
+            f"oracle matched ({len(got_as_e)} kept at tau); scored {len(df_as_e)} tickets",
+        )
+
+        # --- 2. Trainer.evaluate() (POST-PREDICTION GROUND-TRUTH MONITORING) ---
+        eval_anchor = day_dt(tau_day)
+
+        def _read_actuals_map(actuals_dir: Optional[str]) -> Dict[int, float]:
+            assert actuals_dir is not None, "Expected non-null actuals dir"
+            adf = ds.dataset(actuals_dir, format="parquet").to_table().to_pandas()
+            return {
+                int(k): float(v)
+                for k, v in zip(adf["ENTITY"].tolist(), adf["TARGET"].tolist())
+            }
+
+        assert trainer_reg_va.history_semantics == "window_end"
+        pred_eval_va = trainer_reg_va.predict(ver_snap, prediction_time=eval_anchor)
+        ev_res_va = trainer_reg_va.evaluate(pred_eval_va, labels_snapshot=ver_snap)
+        assert ev_res_va.matured is True, ev_res_va
+        assert ev_res_va.reasons == {}, ev_res_va.reasons
+        assert ev_res_va.labelled == len(fixture.groups), ev_res_va
+        assert ev_res_va.metrics and all(
+            v is not None and np.isfinite(v) for v in ev_res_va.metrics.values()
+        ), ev_res_va.metrics
+        _, exp_eval_va = oracle_reverse_tickets("window_end")
+        got_actuals_va = _read_actuals_map(ev_res_va.actuals)
+        assert got_actuals_va == exp_eval_va, (
+            f"M1 actuals mismatch: got={got_actuals_va}, exp={exp_eval_va}"
+        )
+        record(
+            "versions",
+            "M1. Trainer.evaluate() (window_end)",
+            "PASS",
+            f"matured=True, labelled={ev_res_va.labelled}, metrics={ {k: round(v, 3) for k, v in ev_res_va.metrics.items() if v is not None} }",
+        )
+
+        assert trainer_reg_vb.history_semantics == "fact_time"
+        pred_eval_vb = trainer_reg_vb.predict(ver_snap, prediction_time=eval_anchor)
+        ev_res_vb = trainer_reg_vb.evaluate(pred_eval_vb, labels_snapshot=ver_snap)
+        assert ev_res_vb.matured is True, ev_res_vb
+        assert ev_res_vb.reasons == {}, ev_res_vb.reasons
+        assert ev_res_vb.labelled == len(fixture.groups), ev_res_vb
+        assert ev_res_vb.metrics and all(
+            v is not None and np.isfinite(v) for v in ev_res_vb.metrics.values()
+        ), ev_res_vb.metrics
+        _, exp_eval_vb = oracle_reverse_tickets("fact_time")
+        got_actuals_vb = _read_actuals_map(ev_res_vb.actuals)
+        assert got_actuals_vb == exp_eval_vb, (
+            f"M2 actuals mismatch: got={got_actuals_vb}, exp={exp_eval_vb}"
+        )
+        assert got_actuals_vb != got_actuals_va, (
+            "Expected fact_time evaluation actuals to differ from window_end"
+        )
+        record(
+            "versions",
+            "M2. Trainer.evaluate() (fact_time)",
+            "PASS",
+            f"matured=True, fact_time actuals matched oracle != window_end, metrics={ {k: round(v, 3) for k, v in ev_res_vb.metrics.items() if v is not None} }",
+        )
+
+        pred_eval_e = trainer_reg_e.predict(ev_snap, prediction_time=eval_anchor)
+        ev_res_e = trainer_reg_e.evaluate(pred_eval_e, labels_snapshot=ev_snap)
+        assert ev_res_e.matured is True, ev_res_e
+        assert ev_res_e.reasons == {}, ev_res_e.reasons
+        assert ev_res_e.labelled == len(expected_v1), ev_res_e
+        assert ev_res_e.metrics and all(
+            v is not None and np.isfinite(v) for v in ev_res_e.metrics.values()
+        ), ev_res_e.metrics
+        exp_eval_e = {
+            tid: sum(
+                float(o["amount"])
+                for o in fixture.orders
+                if o["ticket_id"] == tid and tau_sec < o["created_at"] <= win_hi_sec
+            )
+            for tid in expected_v1
+        }
+        got_actuals_e = _read_actuals_map(ev_res_e.actuals)
+        assert got_actuals_e == exp_eval_e, (
+            f"M3 actuals mismatch: got={got_actuals_e}, exp={exp_eval_e}"
+        )
+        record(
+            "event_table",
+            "M3. Trainer.evaluate() (event_table)",
+            "PASS",
+            f"matured=True, labelled={ev_res_e.labelled}, metrics={ {k: round(v, 3) for k, v in ev_res_e.metrics.items() if v is not None} }",
+        )
+
+        # --- 3. Trainer.export() + Trainer.load() + load_from_connector() ROUND-TRIP ---
+        exports_dir = tmp / "exports"
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        exports_conn = ke.FileConnector(root_dir=str(exports_dir))
+
+        # S1: Base query (binary PIT filter) AND fact_time query (history_semantics preserved!)
+        trainer_bin_v.export(ke.ModelOutputConfig(exports_conn, path="models/ver_bin"))
+        loaded_bin_v_local = ke.Trainer.load(fit_res_bin_v.bundle_dir)
+        loaded_bin_v_conn = ke.Trainer.load_from_connector(
+            exports_conn, path="models/ver_bin"
+        )
+        for lbl, tr in (("load", loaded_bin_v_local), ("load_from_connector", loaded_bin_v_conn)):
+            df_rt = tr.predict(ver_snap, prediction_time=pred_anchor).frame
+            assert_predictions_close(df_bin_v, df_rt, f"S1 base ({lbl})")
+
+        trainer_reg_vb.export(ke.ModelOutputConfig(exports_conn, path="models/ver_fact_time"))
+        loaded_reg_vb_conn = ke.Trainer.load_from_connector(
+            exports_conn, path="models/ver_fact_time"
+        )
+        assert loaded_reg_vb_conn.history_semantics == "fact_time", (
+            f"Expected history_semantics='fact_time' after reload, got {loaded_reg_vb_conn.history_semantics!r}"
+        )
+        df_rt_vb = loaded_reg_vb_conn.predict(ver_snap, prediction_time=pred_anchor).frame
+        assert_predictions_close(df_reg_vb, df_rt_vb, "S1 fact_time (load_from_connector)")
+        ev_rt_vb = loaded_reg_vb_conn.evaluate(
+            loaded_reg_vb_conn.predict(ver_snap, prediction_time=eval_anchor),
+            labels_snapshot=ver_snap,
+        )
+        assert _read_actuals_map(ev_rt_vb.actuals) == exp_eval_vb
+        record(
+            "versions",
+            "S1. Trainer export/load round-trip (base+fact_time)",
+            "PASS",
+            "local load & FileConnector reload matched predictions & preserved history_semantics='fact_time'",
+        )
+
+        # S2: Virtual `tickets__versions` query round-trip
+        trainer_vv_reg.export(ke.ModelOutputConfig(exports_conn, path="models/ver_virtual"))
+        loaded_vv_local = ke.Trainer.load(fit_res_vv_reg.bundle_dir)
+        loaded_vv_conn = ke.Trainer.load_from_connector(
+            exports_conn, path="models/ver_virtual"
+        )
+        for lbl, tr in (("load", loaded_vv_local), ("load_from_connector", loaded_vv_conn)):
+            df_rt_vv = tr.predict(ver_snap, prediction_time=pred_anchor).frame
+            assert_predictions_close(df_vv_reg, df_rt_vv, f"S2 virtual ({lbl})")
+        record(
+            "versions",
+            "S2. Trainer export/load round-trip (tickets__versions)",
+            "PASS",
+            f"reloaded virtual tickets__versions model matched all {len(df_vv_reg)} predictions",
+        )
+
+        # S3: Event-table `tickets__events` (double-underscore edge keys -> SamplerKwargs round-trip!)
+        trainer_ev_bin.export(ke.ModelOutputConfig(exports_conn, path="models/ev_bin"))
+        loaded_ev_local = ke.Trainer.load(fit_res_ev_bin.bundle_dir)
+        loaded_ev_conn = ke.Trainer.load_from_connector(
+            exports_conn, path="models/ev_bin"
+        )
+        for lbl, tr in (("load", loaded_ev_local), ("load_from_connector", loaded_ev_conn)):
+            df_rt_ev = tr.predict(ev_snap, prediction_time=pred_anchor).frame
+            assert_predictions_close(df_ev_bin, df_rt_ev, f"S3 event_table ({lbl})")
+        record(
+            "event_table",
+            "S3. Trainer export/load round-trip (tickets__events)",
+            "PASS",
+            f"SamplerKwargs __events edge keys & predictions matched across {len(df_ev_bin)} rows",
+        )
+
+        # --- 4. GraphSnapshot.export() + GraphSnapshot.load_from_connector() ROUND-TRIP ---
+        ver_export_loc = ver_snap.export(ke.SnapshotOutputConfig(exports_conn, "snaps/ver"))
+        ev_export_loc = ev_snap.export(ke.SnapshotOutputConfig(exports_conn, "snaps/ev"))
+
+        fresh_scratch = tmp / "fresh_scratch"
+        ke.configure(scratch_dir=str(fresh_scratch))
+        try:
+            loaded_ver_snap = ke.GraphSnapshot.load_from_connector(
+                exports_conn, path=ver_export_loc, graph=graph
+            )
+            assert loaded_ver_snap.id == ver_snap.id
+            assert loaded_ver_snap.index_path.is_relative_to(fresh_scratch)
+            assert loaded_ver_snap.versioned_tables() == ver_snap.versioned_tables()
+            assert (loaded_ver_snap.index_path / "versions").is_dir()
+            assert (loaded_ver_snap.index_path / "versions" / "_edges").is_dir()
+            # PIT + mutable-FK A/B/C oracle queries on imported snapshot
+            tt_x1_v1 = ke.PredictiveQuery(loaded_ver_snap, q_v1).generate_training_table(
+                loaded_ver_snap, plan=t_plan
+            )
+            assert slice_anchor(read_tt_df(tt_x1_v1.train_table_path), tau_sec) == expected_v1
+            for sem in ("window_end", "fact_time", "anytime_in_window"):
+                tt_x1_sem = ke.PredictiveQuery(
+                    loaded_ver_snap, q_v4
+                ).generate_training_table(
+                    loaded_ver_snap, plan=t_plan, history_semantics=sem
+                )
+                got_x1_sem = {
+                    int(k): int(v)
+                    for k, v in slice_anchor(
+                        read_tt_df(tt_x1_sem.train_table_path), tau_sec
+                    ).items()
+                }
+                assert got_x1_sem == got_v4_by_sem[sem], f"X1 ({sem}) mismatch"
+            df_x1_pred = loaded_bin_v_conn.predict(
+                loaded_ver_snap, prediction_time=pred_anchor
+            ).frame
+            assert_predictions_close(df_bin_v, df_x1_pred, "X1 loaded_ver_snap predict")
+            record(
+                "versions",
+                "X1. GraphSnapshot export/load into fresh scratch",
+                "PASS",
+                "versions/ & versions/_edges/ survived; PIT + A/B/C oracles & predict matched",
+            )
+
+            loaded_ev_snap = ke.GraphSnapshot.load_from_connector(
+                exports_conn, path=ev_export_loc, graph=graph
+            )
+            assert loaded_ev_snap.id == ev_snap.id
+            assert loaded_ev_snap.index_path.is_relative_to(fresh_scratch)
+            assert loaded_ev_snap.graph_config == ev_snap.graph_config
+            assert any(
+                t["table_name"] == "tickets__events"
+                for t in loaded_ev_snap.graph_config["tables"]
+            )
+            assert (
+                loaded_ev_snap.index_path / "_event_table_graph_config.json"
+            ).is_file(), "Expected _event_table_graph_config.json to survive export/load"
+            reused_ev_snap = graph.snapshot(
+                history=fixture.history,
+                history_mode="event_table",
+                allow_mutable_fkeys=True,
+            )
+            assert reused_ev_snap.id == loaded_ev_snap.id
+            assert reused_ev_snap.index_path == loaded_ev_snap.index_path
+            tt_x2_e2 = ke.PredictiveQuery(loaded_ev_snap, q_e2).generate_training_table(
+                loaded_ev_snap, plan=t_plan
+            )
+            assert slice_anchor(read_tt_df(tt_x2_e2.train_table_path), tau_sec) == expected_v1
+            df_x2_pred = loaded_ev_conn.predict(
+                loaded_ev_snap, prediction_time=pred_anchor
+            ).frame
+            assert_predictions_close(df_ev_bin, df_x2_pred, "X2 loaded_ev_snap predict")
+            record(
+                "event_table",
+                "X2. GraphSnapshot export/load into fresh scratch",
+                "PASS",
+                "tickets__events schema & sidecar survived; cache reused & predict matched",
+            )
+        finally:
+            ke.configure(scratch_dir=str(scratch_dir))
+
+        # --- 5. AUDIT-LOG FILE MUTATION CACHE INVALIDATION ---
+        mut_data_dir = tmp / "mut_data"
+        shutil.copytree(fixture.data_dir, mut_data_dir)
+        mut_audit_path = mut_data_dir / "tickets_audit.parquet"
+        mut_conn = ke.FileConnector(root_dir=str(mut_data_dir))
+        mut_graph = ke.Graph(
+            tables={
+                "groups": ke.Table.from_source_table(
+                    mut_conn["groups.parquet"], primary_key="group_id", time_column="created_at"
+                ),
+                "products": ke.Table.from_source_table(
+                    mut_conn["products.parquet"], primary_key="product_id", time_column="created_at"
+                ),
+                "tickets": ke.Table.from_source_table(
+                    mut_conn["tickets.parquet"], primary_key="ticket_id", time_column="created_at"
+                ),
+                "orders": ke.Table.from_source_table(
+                    mut_conn["orders.parquet"], primary_key="order_id", time_column="created_at"
+                ),
+            },
+            edges=[
+                ke.Edge(src_table="tickets", fkey="group_id", dst_table="groups"),
+                ke.Edge(src_table="orders", fkey="ticket_id", dst_table="tickets"),
+                ke.Edge(src_table="orders", fkey="product_id", dst_table="products"),
+            ],
+        )
+        mut_history = {
+            "tables": {
+                "tickets": {
+                    "audit_log": {
+                        "paths": [str(mut_audit_path)],
+                        "key": "row_key",
+                        "column": "field",
+                        "old_value": "before",
+                        "new_value": "after",
+                        "changed_at": "at",
+                    }
+                }
+            }
+        }
+        snap1 = mut_graph.snapshot(
+            history=mut_history, history_mode="versions", allow_mutable_fkeys=True
+        )
+        tt_c1_before = ke.PredictiveQuery(snap1, q_v6b).generate_training_table(
+            snap1, plan=t_plan
+        )
+        got_c1_before = {
+            int(k): float(v)
+            for k, v in slice_anchor(
+                read_tt_df(tt_c1_before.train_table_path), tau_sec
+            ).items()
+            if pd.notna(v)
+        }
+        assert got_c1_before[6] == 95.0, got_c1_before
+
+        # Mutate ONLY tickets_audit.parquet (leave tickets.parquet untouched!):
+        # change T6's intermediate score peak from 95.0 -> 125.0 (day 18.5 after & day 20.5 before).
+        mut_changes: List[AuditChange] = []
+        changed_in = 0
+        changed_out = 0
+        for ch in fixture.changes:
+            if ch.ticket_id == 6 and ch.column == "score" and ch.new_value == "95.0":
+                mut_changes.append(
+                    AuditChange(ch.ticket_id, ch.column, ch.old_value, "125.0", ch.changed_at)
+                )
+                changed_in += 1
+            elif ch.ticket_id == 6 and ch.column == "score" and ch.old_value == "95.0":
+                mut_changes.append(
+                    AuditChange(ch.ticket_id, ch.column, "125.0", ch.new_value, ch.changed_at)
+                )
+                changed_out += 1
+            else:
+                mut_changes.append(ch)
+        assert changed_in == 1 and changed_out == 1
+        old_stat = mut_audit_path.stat()
+        pq.write_table(
+            pa.table(
+                {
+                    "row_key": pa.array([c.ticket_id for c in mut_changes], pa.int64()),
+                    "field": pa.array([c.column for c in mut_changes], pa.string()),
+                    "before": pa.array([c.old_value for c in mut_changes], pa.string()),
+                    "after": pa.array([c.new_value for c in mut_changes], pa.string()),
+                    "at": pa.array([c.changed_at for c in mut_changes], pa.timestamp("s")),
+                }
+            ),
+            mut_audit_path,
+        )
+        # Ensure mtime advances even on coarse-granularity filesystems.
+        new_mtime = max(time.time(), old_stat.st_mtime + 2.0)
+        os.utime(mut_audit_path, (new_mtime, new_mtime))
+
+        snap2 = mut_graph.snapshot(
+            history=mut_history, history_mode="versions", allow_mutable_fkeys=True
+        )
+        assert snap2.id != snap1.id, (
+            f"Expected cache invalidation after mutating audit log, got same id {snap1.id}"
+        )
+        tt_c1_after = ke.PredictiveQuery(snap2, q_v6b).generate_training_table(
+            snap2, plan=t_plan
+        )
+        got_c1_after = {
+            int(k): float(v)
+            for k, v in slice_anchor(
+                read_tt_df(tt_c1_after.train_table_path), tau_sec
+            ).items()
+            if pd.notna(v)
+        }
+        assert got_c1_after[6] == 125.0, (
+            f"Expected mutated peak score 125.0 for T6 on snap2, got {got_c1_after.get(6)}"
+        )
+        record(
+            "versions",
+            "C1. Audit-log file mutation cache invalidation",
+            "PASS",
+            f"snap1 != snap2 ({snap1.id.split('@')[1]} -> {snap2.id.split('@')[1]}); T6 peak 95.0 -> 125.0",
+        )
+
+        # --- 6. NODE-PRED XAI + SEMANTICS C FIT+PREDICT + AGGS + MANUALSPLIT + UNMATERIALIZED PQ ---
+        # XAI1 & XAI2: Node-prediction XAI on versioned entity table `tickets` in both modes!
+        df_xai_v = fit_and_predict(
+            ver_snap,
+            q_bin_v,
+            tt_plan=fit_plan,
+            pred_time=pred_anchor,
+            disable_explain=False,
+            predict_kwargs={"explanations": True},
+        )
+        record(
+            "versions",
+            "XAI1. Node-pred XAI on versioned tickets",
+            "PASS",
+            f"train samples+gradients & prediction explanations succeeded ({len(df_xai_v)} tickets)",
+        )
+
+        df_xai_e = fit_and_predict(
+            ev_snap,
+            q_bin_e,
+            tt_plan=fit_plan,
+            pred_time=pred_anchor,
+            disable_explain=False,
+            predict_kwargs={"explanations": True},
+        )
+        record(
+            "event_table",
+            "XAI2. Node-pred XAI on event_table tickets",
+            "PASS",
+            f"train samples+gradients & prediction explanations succeeded ({len(df_xai_e)} tickets)",
+        )
+
+        # SemC: Semantics C (`anytime_in_window`) oracle + real fit + predict!
+        q_semc = (
+            "PREDICT COUNT(tickets.* WHERE tickets.priority = 'P1', 0, 7, days) > 0 "
+            "FOR EACH groups.group_id"
+        )
+        tt_semc = ke.PredictiveQuery(ver_snap, q_semc).generate_training_table(
+            ver_snap, plan=t_plan, history_semantics="anytime_in_window"
+        )
+        got_semc = {
+            int(k): bool(v)
+            for k, v in slice_anchor(
+                read_tt_df(tt_semc.train_table_path), tau_sec
+            ).items()
+        }
+        # Independent Python oracle for `anytime_in_window` with row_filter `priority == 'P1'`:
+        exp_semc = {gid: False for gid in fixture.groups}
+        for tid, init in fixture.initial_tickets.items():
+            fact_ts = init["created_at"]
+            if not (tau_sec < fact_ts <= win_hi_sec):
+                continue
+            # Check if ticket was P1 at any point in (tau_sec, win_hi_sec]
+            ticks = [fact_ts] + fixture.version_ticks(tid, fact_ts, win_hi_sec)
+            was_p1 = any(fixture.state_at(tid, t)["priority"] == "P1" for t in ticks)
+            if not was_p1:
+                continue
+            for gid, t_start, t_end in fixture.group_intervals(tid):
+                if gid is None:
+                    continue
+                if t_start <= win_hi_sec and (t_end is None or t_end > tau_sec):
+                    exp_semc[gid] = True
+        assert got_semc == exp_semc, f"SemC mismatch: got={got_semc}, exp={exp_semc}"
+        assert got_semc[10] is True and got_semc[20] is True and got_semc[30] is False
+        df_semc = fit_and_predict(
+            ver_snap,
+            q_semc,
+            tt_plan=fit_plan,
+            history_semantics="anytime_in_window",
+            pred_time=pred_anchor,
+        )
+        record(
+            "versions",
+            "SemC. anytime_in_window oracle + fit+predict",
+            "PASS",
+            f"oracle matched (G10=True, G20=True, G30=False); scored {len(df_semc)} groups",
+        )
+
+        # AGG: AVG, MIN, MAX, COUNT_DISTINCT, FIRST, LAST over changed cols + mutable FKs!
+        def oracle_group_rows(
+            semantics: str,
+        ) -> Dict[int, List[Tuple[int, float, str]]]:
+            per_group: Dict[int, List[Tuple[int, float, str]]] = {
+                gid: [] for gid in fixture.groups
+            }
+            for tid, init in fixture.initial_tickets.items():
+                fact_ts = init["created_at"]
+                if not (tau_sec < fact_ts <= win_hi_sec):
+                    continue
+                eval_ts = win_hi_sec if semantics == "window_end" else fact_ts
+                st = fixture.state_at(tid, eval_ts)
+                gid = st["group_id"]
+                if gid is not None:
+                    per_group[gid].append((fact_ts, float(st["score"]), str(st["priority"])))
+            for rows_list in per_group.values():
+                rows_list.sort(key=lambda item: item[0])
+            return per_group
+
+        agg_queries = [
+            ("AVG", "PREDICT AVG(tickets.score, 0, 7, days) FOR EACH groups.group_id"),
+            ("MIN", "PREDICT MIN(tickets.score, 0, 7, days) FOR EACH groups.group_id"),
+            ("MAX", "PREDICT MAX(tickets.score, 0, 7, days) FOR EACH groups.group_id"),
+            ("COUNT_DISTINCT", "PREDICT COUNT_DISTINCT(tickets.priority, 0, 7, days) FOR EACH groups.group_id"),
+            ("FIRST", "PREDICT FIRST(tickets.score, 0, 7, days) FOR EACH groups.group_id"),
+            ("LAST", "PREDICT LAST(tickets.score, 0, 7, days) FOR EACH groups.group_id"),
+        ]
+        for sem in ("window_end", "fact_time"):
+            grouped = oracle_group_rows(sem)
+            for agg_name, agg_q in agg_queries:
+                tt_agg = ke.PredictiveQuery(ver_snap, agg_q).generate_training_table(
+                    ver_snap, plan=t_plan, history_semantics=sem
+                )
+                got_raw = slice_anchor(read_tt_df(tt_agg.train_table_path), tau_sec)
+                got_agg = {
+                    int(k): (int(v) if agg_name == "COUNT_DISTINCT" else float(v))
+                    for k, v in got_raw.items()
+                    if pd.notna(v)
+                }
+                exp_agg: Dict[int, Any] = {}
+                for gid, items in grouped.items():
+                    if agg_name == "COUNT_DISTINCT":
+                        exp_agg[gid] = len({prio for _, _, prio in items})
+                    elif not items:
+                        continue
+                    elif agg_name == "AVG":
+                        exp_agg[gid] = sum(sc for _, sc, _ in items) / len(items)
+                    elif agg_name == "MIN":
+                        exp_agg[gid] = min(sc for _, sc, _ in items)
+                    elif agg_name == "MAX":
+                        exp_agg[gid] = max(sc for _, sc, _ in items)
+                    elif agg_name == "FIRST":
+                        exp_agg[gid] = items[0][1]
+                    elif agg_name == "LAST":
+                        exp_agg[gid] = items[-1][1]
+                assert set(got_agg.keys()) == set(exp_agg.keys()), (
+                    f"AGG {agg_name} ({sem}) key mismatch: got={got_agg}, exp={exp_agg}"
+                )
+                for gid in exp_agg:
+                    if agg_name == "COUNT_DISTINCT":
+                        assert got_agg[gid] == exp_agg[gid], (
+                            f"AGG {agg_name} ({sem}) G{gid}: got={got_agg[gid]}, exp={exp_agg[gid]}"
+                        )
+                    else:
+                        assert np.isclose(got_agg[gid], exp_agg[gid], rtol=1e-6, atol=1e-6), (
+                            f"AGG {agg_name} ({sem}) G{gid}: got={got_agg[gid]}, exp={exp_agg[gid]}"
+                        )
+        record(
+            "versions",
+            "AGG. AVG/MIN/MAX/COUNT_DISTINCT/FIRST/LAST oracles",
+            "PASS",
+            "all 6 aggregations over changed cols + mutable FKs matched exact oracles (A & B)",
+        )
+
+        # MS1: ManualSplit on a changed column (`tickets.priority`) + PIT split check + fit + predict!
+        from kumo_core.training.export import read_spec, stage_parts
+
+        q_ms = "PREDICT COUNT(orders.*, 0, 7, days) > 0 FOR EACH tickets.ticket_id"
+        ms_plan = TrainingTableGenerationPlan(
+            timeframe_step=7,
+            split="ManualSplit(col='priority', train_value='P1', val_value='P2', test_value='P3')",
+        )
+        tt_ms = ke.PredictiveQuery(ver_snap, q_ms).generate_training_table(
+            ver_snap, plan=ms_plan
+        )
+        ms_parts = stage_parts(read_spec(str(tt_ms.staging_dir)))
+        stage_id_map = {0: ("train", "P1"), 1: ("val", "P2"), 2: ("test", "P3")}
+        assert set(stage_id_map.keys()) <= set(ms_parts.keys()), ms_parts.keys()
+        stage_frames: Dict[str, pd.DataFrame] = {}
+        t2_stages_seen = set()
+        for stage_id, (stg, exp_prio) in stage_id_map.items():
+            stg_files = [str(tt_ms.staging_dir / rel) for rel in ms_parts[stage_id]]
+            sdf = ds.dataset(stg_files, format="parquet").to_table().to_pandas()
+            assert len(sdf) > 0, f"Expected non-empty {stg} split for ManualSplit"
+            sdf["TIMESTAMP_SEC"] = (
+                pd.to_datetime(sdf["TIMESTAMP"], utc=True).astype("int64") // 10**9
+            )
+            stage_frames[stg] = sdf
+            # Verify PIT split routing on every stage row:
+            # every (tid, ts) in train/val/test must have PIT priority == P1/P2/P3!
+            for tid_val, ts_val in zip(
+                sdf["ENTITY1"].tolist(), sdf["TIMESTAMP_SEC"].tolist()
+            ):
+                pit_prio = fixture.state_at(int(tid_val), int(ts_val))["priority"]
+                assert pit_prio == exp_prio, (
+                    f"MS1 PIT mismatch: ticket {tid_val} at {ts_val} routed to {stg} "
+                    f"(expected {exp_prio}) but PIT priority={pit_prio}"
+                )
+                if int(tid_val) == 2:
+                    t2_stages_seen.add(stg)
+        assert {"val", "test"} <= t2_stages_seen, (
+            f"Expected mutated T2 (P2 -> P3 at day 25.5) to appear in both val & test, got {t2_stages_seen}"
+        )
+        df_ms = fit_and_predict(
+            ver_snap, q_ms, tt_plan=ms_plan, pred_time=pred_anchor
+        )
+        record(
+            "versions",
+            "MS1. ManualSplit on changed col (tickets.priority)",
+            "PASS",
+            f"PIT split verified ({ {k: len(v) for k, v in stage_frames.items()} }; T2 spans val->test); scored {len(df_ms)} tickets",
+        )
+
+        # UG1: Full unmaterialized PredictiveQuery(graph, ...) end-to-end fit + predict
+        #      for BOTH base query AND virtual `tickets__versions`!
+        df_ug_base = fit_and_predict(
+            ver_snap,
+            q_bin_v,
+            pq_graph=graph,
+            tt_plan=fit_plan,
+            pred_time=pred_anchor,
+        )
+        df_ug_virt = fit_and_predict(
+            ver_snap,
+            q_vv_bin,
+            pq_graph=graph,
+            tt_plan=fit_plan,
+            pred_time=pred_anchor,
+        )
+        record(
+            "versions",
+            "UG1. Unmaterialized PredictiveQuery(graph) fit+predict",
+            "PASS",
+            f"base ({len(df_ug_base)} rows) & virtual tickets__versions ({len(df_ug_virt)} rows) succeeded",
         )
 
     elapsed = time.monotonic() - t0
