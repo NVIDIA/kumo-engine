@@ -4,6 +4,11 @@
 """Ordered allocation, accounting and native-helper boundary controls."""
 
 import torch
+import os
+import shutil
+import subprocess
+from pathlib import Path
+import pytest
 from kumo_core.explain import record_relevance as rr
 from kumo_core.explain.ordered_affine import ordered_sum
 
@@ -53,3 +58,52 @@ def test_exact_max_tie_uses_first_captured_occurrence():
         operator_id="max",
     )
     assert result.inputs[0] != 0 and result.inputs[1] == 0 and result.inputs[2] == 0
+
+
+@pytest.fixture(scope="module", autouse=True)
+def reference_helper(tmp_path_factory):
+    if os.environ.get("KUMO_RELEVANCE_AFFINE_LIBRARY"):
+        yield
+        return
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("reference kernel tests require a C compiler")
+    source = Path(rr.__file__).with_name("ordered_affine.c")
+    library = tmp_path_factory.mktemp("ordered-affine") / "helper.so"
+    subprocess.run(
+        [
+            compiler,
+            "-O2",
+            "-fPIC",
+            "-shared",
+            "-fno-fast-math",
+            "-ffp-contract=off",
+            str(source),
+            "-o",
+            str(library),
+        ],
+        check=True,
+    )
+    os.environ["KUMO_RELEVANCE_AFFINE_LIBRARY"] = str(library)
+    try:
+        yield
+    finally:
+        os.environ.pop("KUMO_RELEVANCE_AFFINE_LIBRARY", None)
+
+
+def test_helper_keeps_cpu_storage_under_ambient_device():
+    weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.float64, device="cpu")
+    scale = torch.tensor([2.0, 3.0], dtype=torch.float64, device="cpu")
+    with torch.device("meta"):
+        result = ordered_sum(weight, scale)
+    assert result.device.type == "cpu"
+    torch.testing.assert_close(result, torch.tensor([11.0, 16.0], dtype=torch.float64))
+
+
+def test_helper_resolves_negative_views():
+    weight = torch.tensor([[1.0, 2.0]], dtype=torch.float64)
+    scale = torch.tensor([3.0], dtype=torch.float64)
+    torch.testing.assert_close(
+        ordered_sum(torch._neg_view(weight), scale),
+        torch.tensor([-3.0, -6.0], dtype=torch.float64),
+    )

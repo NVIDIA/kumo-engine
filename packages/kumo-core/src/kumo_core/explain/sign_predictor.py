@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Sign predictor: degree-two original-state extension of the unchanged C1 recurrence.
+"""Sign predictor: degree-two original-state removal recurrence.
 
 For the fixed family with shock t*dA at native aggregate-output coordinates
 (t = 1 original, t = 0 the native removed graph), C1 is u = F'(1-) and
@@ -14,8 +14,7 @@ at captured original primals: u' = J u, v' = J v - (1/2) H[u, u].  Retained
 max: lexicographic minimum of (u, v) over tied original winners.  See record_relevance.md.
 
 ``explain`` has C1's signature and accepts no model, score, label or scorer.
-``c1`` comes from the unchanged C1 ``explain``; C1 transport is therefore
-computed twice (disclosed in record_relevance.md and the summary timings).
+The first-order diagnostic pass is also computed separately.
 """
 
 from __future__ import annotations
@@ -274,7 +273,7 @@ def explain(
     variants=("c1", "sign_predictor"),
     complete=True,
 ):
-    """C1 (unchanged module) and Sign predictor raw-logit presence-effect estimates for every owner.
+    """C1 and Sign predictor raw-logit presence-effect estimates for every owner.
 
     Inputs are the captured trace and occurrence bookkeeping only.
     """

@@ -87,10 +87,3 @@ def test_sign_wrapper_preserves_zero_estimate_magnitude():
         pass
     else:
         raise AssertionError("accepted nonfinite estimate")
-
-
-if __name__ == "__main__":
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-            print(name, "PASS")

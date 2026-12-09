@@ -141,7 +141,7 @@ def test_ln_gelu_jet_matches_autograd_and_finite_differences():
             ht.ln_eps,
         )
     )
-    a0 = torch.randn(cases[0][1].shape, generator=g, dtype=F64)
+    _ = torch.randn(cases[0][1].shape, generator=g, dtype=F64)
     for fn, z, y, gamma, eps in cases:
         a = torch.randn(z.shape, generator=g, dtype=F64)
         b = torch.randn(z.shape, generator=g, dtype=F64)
@@ -171,20 +171,7 @@ def test_ln_gelu_jet_matches_autograd_and_finite_differences():
     assert worst < 1e-11, worst
     assert worst_fd < 1e-5, worst_fd
     assert worst_first == 0.0, worst_first
-    # Forward-over-forward torch.func.jvp disagrees with both oracles for LayerNorm in this
-    # local wheel, so it is recorded here rather than used as an oracle.
-    _, fof = jvp(lambda x: jvp(cases[0][0], (x,), (a0,))[1], (cases[0][1],), (a0,))
-    fof_error = float(
-        (fof - row_hessian_contraction(cases[0][0], cases[0][1], a0)).abs().max()
-    )
     assert all(6.0 < r < 10.0 for r in ratios), ratios
-    return dict(
-        max_abs_vs_double_backward=worst,
-        double_backward_vs_central_difference=worst_fd,
-        c1_first_order_bitwise=True,
-        fd_halving_ratios=ratios,
-        forward_over_forward_jvp_layernorm_error=fof_error,
-    )
 
 
 def test_affine_exact_c3_equals_c1_with_graph_coverage():
@@ -220,11 +207,6 @@ def test_affine_exact_c3_equals_c1_with_graph_coverage():
         coverage["empty"] += t1._empty_group_owners(cut, owners)
     assert worst < 1e-10, worst
     assert all(v > 0 for v in coverage.values()), coverage
-    return dict(
-        max_rel_error=worst,
-        sign_predictor_first_equals_c1_bitwise=exact_parity,
-        coverage=coverage,
-    )
 
 
 def test_returning_path_sibling_denominator_and_affine_max_ties():
@@ -301,7 +283,6 @@ def test_returning_path_sibling_denominator_and_affine_max_ties():
     out["affine_max_ties"] = {
         o: float(res.scores["sign_predictor"][n]) for n, o in enumerate(res.owners)
     }
-    return out
 
 
 def test_max_jet_double_ties_lexicographic_and_order_invariant():
@@ -340,7 +321,6 @@ def test_max_jet_double_ties_lexicographic_and_order_invariant():
         )
     empty = c3.max_jet2(u[:0], v[:0], torch.zeros(0, 2, dtype=torch.bool), pk[:0], 1)
     assert empty[0].abs().sum() == 0 and empty[1].abs().sum() == 0
-    return dict(u=expected_u.tolist(), v=expected_v.tolist(), permutations=len(results))
 
 
 def test_homotopy_taylor_coefficients_endpoints_and_cubic_failure():
@@ -395,14 +375,6 @@ def test_homotopy_taylor_coefficients_endpoints_and_cubic_failure():
     assert worst_fit < 1e-6, worst_fit
     assert switches_by_one_percent > 0  # documents the winner-switch failure mode
     assert worst_remainder > 1e-6  # nonlinear: degree-two truncation is not exact
-    return dict(
-        endpoint_max_abs=worst_end,
-        taylor_coefficient_max_rel=worst_fit,
-        max_abs_c3_remainder=worst_remainder,
-        owners_with_winner_switch_within_one_percent=switches_by_one_percent,
-        synthetic_sign_stats=stats,
-        note="illustrative only: random synthetic weights, not evidence of accuracy",
-    )
 
 
 def test_end_to_end_lexicographic_max_ties_match_taylor():
@@ -428,9 +400,6 @@ def test_end_to_end_lexicographic_max_ties_match_taylor():
             )
     assert lex_owners > 0
     assert worst < 1e-6, worst
-    return dict(
-        owners_with_u_tied_max_channels=lex_owners, taylor_coefficient_max_rel=worst
-    )
 
 
 def test_batch_size_invariance_and_float32_shape():
@@ -461,15 +430,6 @@ def test_batch_size_invariance_and_float32_shape():
     ) in runs.items():  # c1 equals the unchanged module at the same batch size
         base = nl.explain(trace, owners, protected, batch_size=bs, variants=("c1",))
         assert (base.scores["c1"] == res.scores["c1"]).all(), bs
-    return dict(
-        batch_max_abs=worst,
-        batch_bitwise=exact,
-        c1_unchanged_bitwise=True,
-        sign_predictor_first_vs_c1_max_abs=ref.summary[
-            "sign_predictor_first_vs_c1_max_abs"
-        ],
-        lex_v_channels=int(ref.diagnostics["sign_predictor_lex_v_channels"].sum()),
-    )
 
 
 def test_no_scorer_api_and_no_model_calls():
@@ -500,7 +460,6 @@ def test_no_scorer_api_and_no_model_calls():
         source = stream.read()
     for banned in ("layer_norm(", "gelu(", "capture_original(", "oracle", "homotopy"):
         assert banned not in source, banned
-    return dict(params=params)
 
 
 def test_refusals_nonfinite_and_zero_retention():
@@ -551,22 +510,3 @@ def test_refusals_nonfinite_and_zero_retention():
         {"x": -3.0, "y": 0.25, "z": 7.0}, res, variant="sign_predictor"
     )
     assert out == {"x": 3.0, "y": -0.25, "z": 0.0}
-    return dict(refusals=refusals, zero_retained=out)
-
-
-if __name__ == "__main__":
-    import json
-    import time
-
-    results = {}
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn) and fn.__module__ == "__main__":
-            t0 = time.monotonic()
-            out = fn()
-            results[name] = {
-                "passed": True,
-                "seconds": round(time.monotonic() - t0, 3),
-                "detail": out,
-            }
-            print(name, "PASS", flush=True)
-    print(json.dumps(results, indent=1, default=str))

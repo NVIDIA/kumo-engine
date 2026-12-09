@@ -263,7 +263,6 @@ def test_affine_sum_mean_gather_exact():
     assert worst < 1e-10, worst
     assert c2_errors > 0
     assert all(v > 0 for v in coverage.values()), coverage
-    return dict(max_rel_error=worst, c2_inexact=c2_errors, coverage=coverage)
 
 
 def _empty_group_owners(cut, owners):
@@ -302,7 +301,6 @@ def test_atomic_duplicates_differ_from_occurrence_sum():
             assert abs(atomic.scores["c1"][n] - truth[o]) < 1e-10 * (1 + abs(truth[o]))
             found += abs(single.scores["c1"].sum() - truth[o]) > 1e-8
     assert found > 0
-    return dict(duplicate_owners_where_occurrence_sum_is_wrong=found)
 
 
 def test_two_node_returning_path():
@@ -335,7 +333,6 @@ def test_two_node_returning_path():
     res = nl.explain(trace, owners, [("n", 0)])
     assert truth == -1.0 and res.scores["c1"][0] == -1.0 and res.scores["c2"][0] == 1.0
     assert res.diagnostics["c2_returning_rows"][0] > 0
-    return dict(truth=truth, c1=res.scores["c1"][0], c2=res.scores["c2"][0])
 
 
 def native_raw_n(module, cut):
@@ -377,7 +374,6 @@ def test_sibling_mean_denominator():
     res = nl.explain(trace, {"u=w": occ}, [("n", 0), ("n", 1)])
     assert abs(res.scores["c1"][0] - truth) < 1e-12 * (1 + abs(truth))
     assert abs(res.scores["c2"][0] - truth) > 1e-6
-    return dict(truth=truth, c1=res.scores["c1"][0], c2=res.scores["c2"][0])
 
 
 def test_negative_max_ties_min_rule_exact():
@@ -459,12 +455,6 @@ def test_negative_max_ties_min_rule_exact():
                 o,
                 variant,
             )
-    return dict(
-        truth=truth["c1"],
-        c1_min=res.scores["c1"][n],
-        c1_first=res.scores["c1_first_tie"][n],
-        census=census,
-    )
 
 
 def test_ln_gelu_head_derivatives_match_autograd():
@@ -500,7 +490,6 @@ def test_ln_gelu_head_derivatives_match_autograd():
     )
     head_err = float((dg @ ht.w2.T - ref).abs().max())
     assert worst < 1e-12 and head_err < 1e-12, (worst, head_err)
-    return dict(post_max_abs=worst, head_max_abs=head_err)
 
 
 def test_c2_equals_original_graph_adjoint():
@@ -560,7 +549,6 @@ def test_c2_equals_original_graph_adjoint():
                         total += float(lam[(i, t)][v] @ (lt.rel_w[e] @ da))
             worst = max(worst, abs(total - res.scores["c2"][n]) / (1 + abs(total)))
     assert worst < 1e-10, worst
-    return dict(max_rel_error=worst)
 
 
 def _red(kind, H):
@@ -683,7 +671,6 @@ def test_vectorized_matches_independent_reference():
                 ref = reference(trace, occ, mem, tie)
                 worst[v] = max(worst[v], abs(ref - res.scores[v][n]) / (1 + abs(ref)))
     assert max(worst.values()) < 1e-10, worst
-    return worst
 
 
 def test_float32_t3_shaped_capture_and_coverage():
@@ -699,17 +686,6 @@ def test_float32_t3_shaped_capture_and_coverage():
     res = nl.explain(trace, owners, protected)
     assert len(res.records()) == len(owners)
     assert all(res.summary["all_finite"].values())
-    truth = oracle(module, cut, owners)
-    agree = sum(
-        (res.scores["c1"][n] > 0) == (truth[o] > 0)
-        for n, o in enumerate(res.owners)
-        if truth[o] != 0
-    )
-    return dict(
-        owners=len(owners),
-        z_recon_rel=trace.checks["z_reconstruction_max_rel"],
-        synthetic_sign_agreement=f"{agree}/{len(owners)} (illustrative only, synthetic random weights)",
-    )
 
 
 def test_no_scorer_api_and_no_model_calls():
@@ -740,7 +716,6 @@ def test_no_scorer_api_and_no_model_calls():
         torch.nn.Module.__call__ = original_call
     for v in before.scores:
         assert (before.scores[v] == after.scores[v]).all()
-    return dict(params=params)
 
 
 def test_profile_refusals():
@@ -808,7 +783,6 @@ def test_profile_refusals():
             refusals.append((label, "ValueError"))
         else:
             raise AssertionError(label)
-    return refusals
 
 
 def test_magnitude_preserving_keeps_zero():
@@ -819,22 +793,3 @@ def test_magnitude_preserving_keeps_zero():
     )
     out = nl.magnitude_preserving({"x": -3.0, "y": 0.25, "z": 7.0}, res)
     assert out == {"x": 3.0, "y": -0.25, "z": 0.0}
-    return out
-
-
-if __name__ == "__main__":
-    import json
-    import time
-
-    results = {}
-    for name, fn in list(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            t0 = time.monotonic()
-            out = fn()
-            results[name] = {
-                "passed": True,
-                "seconds": round(time.monotonic() - t0, 3),
-                "detail": out,
-            }
-            print(name, "PASS", flush=True)
-    print(json.dumps(results, indent=1, default=str))

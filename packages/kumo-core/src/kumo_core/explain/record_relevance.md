@@ -30,6 +30,7 @@ Ownership identifies a physical record by snapshot, table, key kind and key, and
 The caller supplies verified identities and excludes the prediction seed and fixed context from removable owners.
 An encoded-record boundary alone does not establish ownership through upstream multi-record feature producers.
 The allocator retains bias/stabilizer accounting and reconstruction diagnostics.
+The existing numerical/categorical raw-source adapters are also retained with the current relevance code; the credit/fraud sign benchmarks use prepared encoded neighborhoods and do not validate those adapters.
 Do not equate its signed allocations with removal effects.
 
 `sign_predictor_capture.capture_original` captures the original GNN and head computation from a prepared encoded neighborhood.
