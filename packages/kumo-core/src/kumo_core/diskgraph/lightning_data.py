@@ -2555,7 +2555,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         # re-initializing CUDA in a worker; fork inherits via COW and never pickles.
         if loader_num_workers > 0:
             loader_kwargs["collate_fn"] = _PackedCollate(
-                loader_kwargs["collate_fn"], pin_memory=self.pin_memory)
+                loader_kwargs["collate_fn"])
             # multiprocessing_context is only valid with worker processes
             # (PyTorch errors if set when num_workers == 0).
             loader_kwargs['multiprocessing_context'] = 'fork'

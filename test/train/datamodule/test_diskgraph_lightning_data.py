@@ -44,7 +44,7 @@ from kumo_core.diskgraph.lightning_data import (
     DiskgraphValidRHS,
     _ShuffleStreamState,
 )
-from kumo_core.diskgraph.packed_loader import _PackedCollate
+from kumo_core.diskgraph.packed_loader import _PackedCollate, _PackedHeteroData
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.encoders.tensor_mapper import (
     CategoricalTensorMapper,
@@ -4761,7 +4761,7 @@ def test_worker_iterator_returns_native_graph_without_decoding(
     monkeypatch.setattr(raw_type, "__next__", record_next)
     batch = next(iterator)
     assert batch is received[0]
-    assert type(batch) is HeteroData
+    assert type(batch) is _PackedHeteroData
     assert batch["User"].n_id.is_shared()
     assert iterator.fetched == 1
     dm.shutdown_dataloader_workers()

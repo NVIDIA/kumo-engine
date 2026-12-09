@@ -18,7 +18,11 @@ import pyarrow as pa
 import pytest
 import torch
 from kumo_core.diskgraph import packed_loader
-from kumo_core.diskgraph.packed_loader import _PackedCollate, _PinnableHeteroData
+from kumo_core.diskgraph.packed_loader import (
+    _copy_packed_tensors,
+    _PackedCollate,
+    _PackedHeteroData,
+)
 from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data._utils.pin_memory import pin_memory
@@ -77,29 +81,26 @@ def test_collator_defers_packing_until_multiprocessing_serialization() -> None:
         coalesce.assert_not_called()
         result = _roundtrip(pending)
         coalesce.assert_called_once_with(pending.data)
-    assert type(result) is HeteroData
+    assert type(result) is _PackedHeteroData
     assert result["node"].n_id.is_shared()
     assert result["node"].tf.feat_dict[stype.numerical].is_shared()
     assert result["node"].n_id is result["node"].alias
 
 
 @pytest.mark.parametrize("rows", [0, 3])
-@pytest.mark.parametrize("pin", [False, True])
-def test_real_worker_preserves_graph_arrow_aliases_and_ragged(
-    rows: int, pin: bool
-) -> None:
+def test_real_worker_preserves_graph_arrow_aliases_and_ragged(rows: int) -> None:
     """Use real subprocess pickling without a transport envelope or decoder."""
     loader: DataLoader[int] = DataLoader(
         cast(Dataset[int], [rows]),
         batch_size=None,
         num_workers=1,
-        collate_fn=_PackedCollate(_collate, pin_memory=pin),
+        collate_fn=_PackedCollate(_collate),
         multiprocessing_context="fork",
     )
     results = list(loader)
     result = results[0]
     assert isinstance(result, HeteroData)
-    assert isinstance(result, _PinnableHeteroData) is pin
+    assert isinstance(result, _PackedHeteroData)
     assert result.worker_pid != os.getpid()
     assert result["node"].n_id.is_shared()
     assert result["node"].n_id is result["node"].alias
@@ -109,11 +110,16 @@ def test_real_worker_preserves_graph_arrow_aliases_and_ragged(
     assert ragged.num_rows == rows
     assert ragged.values is result["node"].n_id
     torch.testing.assert_close(ragged.offset, torch.arange(rows + 1))
-    if pin:
-        assert all(store._parent() is result for store in result.stores)
+    assert all(store._parent() is result for store in result.stores)
     assert result.original_edges is result["node", "links", "node"]._orig_edge_index
     torch.testing.assert_close(result.original_edges, _collate(rows).original_edges)
     if rows:
+        retained = _copy_packed_tensors(result["node"].n_id[:1], result)
+        assert (
+            retained.untyped_storage()._cdata
+            != result["node"].n_id.untyped_storage()._cdata
+        )
+        torch.testing.assert_close(retained, result["node"].n_id[:1])
         assert result["node"].n_id.untyped_storage()._cdata == (
             result["node", "links", "node"].edge_index.untyped_storage()._cdata
         )
@@ -125,7 +131,7 @@ def test_pytorch_pins_backing_storages_once(monkeypatch: pytest.MonkeyPatch) -> 
         cast(Dataset[int], [3]),
         batch_size=None,
         num_workers=1,
-        collate_fn=_PackedCollate(_collate, pin_memory=True),
+        collate_fn=_PackedCollate(_collate),
         multiprocessing_context="fork",
     )
     (result,) = loader
@@ -170,7 +176,7 @@ def test_pinning_covers_private_runtime_tensors(
         return result
 
     monkeypatch.setattr(Tensor, "pin_memory", fake_pin)
-    data = _roundtrip(_PackedCollate[None](lambda _: graph, pin_memory=True)(None))
+    data = _roundtrip(_PackedCollate[None](lambda _: graph)(None))
     data.pin_memory()
 
     assert len(pinned) == 2
@@ -182,14 +188,10 @@ def test_pinning_covers_private_runtime_tensors(
 
 
 def test_empty_graph() -> None:
-    """Support graphs without tensors through both native and pinnable paths."""
-    for requested_pin in (False, True):
-        result = _roundtrip(
-            _PackedCollate[None](lambda _: HeteroData(), pin_memory=requested_pin)(None)
-        )
-        assert isinstance(result, HeteroData)
-        if requested_pin:
-            assert result.pin_memory() is result
+    """Support an empty packed graph and its no-op pinning hook."""
+    result = _roundtrip(_PackedCollate[None](lambda _: HeteroData())(None))
+    assert isinstance(result, _PackedHeteroData)
+    assert result.pin_memory() is result
 
 
 def test_shared_buffers_use_cpu_under_ambient_device() -> None:
@@ -210,7 +212,7 @@ def test_actual_pinned_storages_and_ragged_values() -> None:
         batch_size=None,
         num_workers=1,
         pin_memory=True,
-        collate_fn=_PackedCollate(_collate, pin_memory=True),
+        collate_fn=_PackedCollate(_collate),
         multiprocessing_context="fork",
     )
     (data,) = loader
@@ -272,7 +274,7 @@ def test_variable_batches_keep_independent_shared_storages(workers: int) -> None
     results = list(loader)
     nonempty = []
     for size, result in zip(sizes, results, strict=True):
-        assert type(result) is HeteroData
+        assert type(result) is _PackedHeteroData
         torch.testing.assert_close(result["node"].n_id, torch.arange(size))
         if size:
             nonempty.append(result["node"].n_id)
@@ -329,7 +331,7 @@ def test_feeder_validation_error_reaches_reader_without_dropping_batch() -> None
             next(iterator)
         assert "DataLoader queue feeder" in str(exc.value)
         data = next(iterator)
-        assert type(data) is HeteroData
+        assert type(data) is _PackedHeteroData
         torch.testing.assert_close(data["node"].n_id, torch.arange(2))
         with pytest.raises(StopIteration):
             next(iterator)
