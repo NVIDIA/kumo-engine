@@ -608,6 +608,7 @@ Number of samples, padding samples included.
 class Provenance(
     events: Mapping[str, Any] = {},
     tokens: Mapping[str, TokenProvenance] = {},
+    nodes: Mapping[str, Mapping[str, Any]] = {},
 )
 ```
 
@@ -640,10 +641,30 @@ Included events come first, ordered by `row`. Events an engine never read,
 for example those beyond an `EventSpec` `limit`, are not listed.
 `tokens` holds `TokenProvenance` for each token input over events.
 
+`nodes` maps each graph input to one Arrow table per node table, with a
+row per node in the input's node order:
+
+- `index`: the node's index in `inputs[name]["nodes"][table]`.
+- `sample`: the sample that owns the node.
+- `key`: the source primary key in its declared Arrow type, or the
+  engine's row ID for a keyless table.
+- `hop`: the sampling hop that discovered the node, `0` for a seed.
+- `parent_table`, `parent_index`: the node it was discovered from.
+- `relation`, `direction`: the declared relation and traversal
+  direction (`forward` or `reverse`) of that discovering edge.
+- `path`: those `relation`/`direction` pairs from the seed to the
+  node, one per hop.
+
+Hops are discovery hops, not shortest-path distances. A node reached by
+several edges in its hop names the first. Only `topology="sampled"`
+records discovery, so under `"relations"` every column after `key` is
+null.
+
 **Parameters**
 
 - `events`: per event input, an Arrow table of source rows.
 - `tokens`: per token input, the field each token encodes.
+- `nodes`: per graph input and node table, an Arrow table of nodes.
 
 ### `TokenProvenance`
 
