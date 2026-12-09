@@ -4724,6 +4724,7 @@ def test_local_loader_packed_transport(
         train_batch_size=2,
         eval_batch_size=2,
         num_workers=workers,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     dm._pk_col_dict = {"User": "pk"}
     dm._time_col_dict = {}
@@ -4744,6 +4745,7 @@ def test_worker_iterator_returns_native_graph_without_decoding(
     dm = DiskgraphLightningDataModule(
         _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
         train_batch_size=2, eval_batch_size=2, num_workers=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     iterator = iter(dm.train_dataloader())
     raw_type = type(iterator._iterator)
@@ -4791,6 +4793,7 @@ def test_packed_lightning_train_validation_repeated_epochs(
         eval_batch_size=2,
         num_workers=1,
         persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     dm._pk_col_dict = {"User": "pk"}
     dm._time_col_dict = {}
@@ -4864,6 +4867,7 @@ def test_feeder_packing_error_closes_real_workers(
         _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
         train_batch_size=2, eval_batch_size=2, num_workers=1,
         pin_memory=pin_memory,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     iterator = iter(dm.train_dataloader())
     pids = dm.active_dataloader_worker_pids
