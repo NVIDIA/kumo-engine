@@ -305,9 +305,9 @@ kumo-pytorch splits anchors across ranks; moving batches to GPUs and running
 distributed training is up to your training loop.
 
 [Provenance](05-training-batches.md#tracing-inputs-to-source-rows) covers event inputs,
-the tokens built from them, and graph nodes. It doesn't trace entity values,
-aggregates, or derived or joined values. Node hops and paths need
-`topology="sampled"`. It is refused with columnar output
+the tokens built from them, and graph nodes. Entity values are described by the query that defines them, not by a list of
+the rows they reduce, and dated entity values aren't covered. Node hops and
+paths need `topology="sampled"`. It is refused with columnar output
 and with `retrieval_group_size > 1`. Events an engine never read, such as those
 past an `EventSpec` limit, aren't listed as excluded. DiskGraph applies
 `max_events` while reading, so with `output_format="model"` it lists no events

@@ -2721,6 +2721,7 @@ class PreparedBatchPlan:
             metadata["entity_ids"] = torch.tensor(entity_ids, dtype=torch.long)
         if provenance:
             metadata["provenance"] = self._provenance(
+                metadata,
                 rows,
                 field_slots,
                 {
@@ -2745,6 +2746,7 @@ class PreparedBatchPlan:
 
     def _provenance(
         self,
+        metadata: Mapping[str, Any],
         rows: Mapping[str, _Rows],
         field_slots: Mapping[str, Any],
         graphs: Mapping[str, Any],
@@ -2776,7 +2778,152 @@ class PreparedBatchPlan:
             for name, graph in graphs.items()
             if isinstance(graph, Mapping) and "nodes" in graph
         }
-        return Provenance(events=events, tokens=tokens, nodes=nodes)
+        return Provenance(
+            events=events, tokens=tokens, nodes=nodes, values=self._value_lineage(metadata)
+        )
+
+    def _value_lineage(self, metadata: Mapping[str, Any]) -> dict[str, Any]:
+        """The query behind each entity value an entity input reads."""
+        import pyarrow as pa
+
+        from kumo.pytorch.contract.sample import (
+            Aggregate,
+            Compare,
+            Constant,
+            Derived,
+            Field,
+            GroupBy,
+            destination_table,
+        )
+
+        schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
+        entity = self.sample.entity.table
+        pending = [
+            identity[1]
+            for name, prepared in self._prepared_inputs.items()
+            if isinstance(prepared.spec.source, EntitySource)
+            and isinstance(prepared.spec.representation, Fields)
+            for use in prepared.spec.representation.fields
+            for identity, _dtype, _cardinality in prepared.declarations[use.field]
+            if identity[0] == "entity"
+        ]
+        selected: dict[str, Any] = {}
+        while pending:
+            name = pending.pop(0)
+            declared = self.sample.entity_values.get(name)
+            if name in selected or declared is None:
+                continue
+            selected[name] = declared
+            if isinstance(declared, Derived):
+                pending.extend(declared.inputs)
+        scale = {"seconds": 1, "milliseconds": 10**3, "microseconds": 10**6, "nanoseconds": 10**9}[
+            metadata.get("timestamp_unit", "seconds")
+        ]
+        as_of = [int(value) for value in metadata["as_of_time"].tolist()]
+        entity_ids = metadata["entity_ids"]
+        entity_ids = (
+            entity_ids.tolist() if isinstance(entity_ids, torch.Tensor) else list(entity_ids)
+        )
+
+        def destination(path):
+            return None if schema is None else destination_table(schema, entity, path)
+
+        def describe(declared) -> dict[str, Any]:
+            row = {
+                "kind": type(declared).__name__.lower(),
+                "table": None,
+                "path": None,
+                "column": None,
+                "operation": None,
+                "filters": None,
+                "group_by": None,
+                "window": None,
+                "inputs": None,
+            }
+            if isinstance(declared, Field):
+                row.update(
+                    table=destination(declared.path),
+                    path=list(declared.path),
+                    column=declared.column,
+                    operation=declared.selection if declared.path else None,
+                )
+            elif isinstance(declared, Aggregate):
+                source, groups = declared.source, []
+                while isinstance(source, GroupBy):
+                    groups.append(list(source.keys))
+                    source = source.source
+                row.update(
+                    table=destination(source.path),
+                    path=list(source.path),
+                    column=declared.column,
+                    operation=declared.operation,
+                    filters=[
+                        f"{item.column} {item.operation} {item.value!r}"
+                        if item.operation not in {"is_null", "not_null"}
+                        else f"{item.column} {item.operation}"
+                        for item in source.filters
+                    ],
+                    group_by=[key for keys in reversed(groups) for key in keys] or None,
+                    window=source.time,
+                )
+            elif isinstance(declared, Compare):
+                inner = describe(declared.left)
+                row.update({key: value for key, value in inner.items() if key != "kind"})
+                row.update(
+                    operation=f"{declared.left.operation} {declared.operation} {declared.right!r}"
+                )
+            elif isinstance(declared, Derived):
+                row.update(operation=str(declared.operation), inputs=list(declared.inputs))
+            elif isinstance(declared, Constant):
+                row.update(kind="constant")
+            return row
+
+        result = {}
+        for name, declared in selected.items():
+            row = describe(declared)
+            window = row.pop("window")
+            own_row = row["kind"] == "field" and not row["path"]
+            result[name] = pa.table(
+                {
+                    "sample": pa.array(range(len(as_of)), type=pa.int64()),
+                    "kind": pa.array([row["kind"]] * len(as_of), type=pa.string()),
+                    "table": pa.array([row["table"]] * len(as_of), type=pa.string()),
+                    "path": pa.array([row["path"]] * len(as_of), type=pa.list_(pa.string())),
+                    "key": pa.array(
+                        entity_ids if own_row else [None] * len(as_of),
+                        type=None if own_row else pa.null(),
+                    ),
+                    "column": pa.array([row["column"]] * len(as_of), type=pa.string()),
+                    "operation": pa.array([row["operation"]] * len(as_of), type=pa.string()),
+                    "filters": pa.array([row["filters"]] * len(as_of), type=pa.list_(pa.string())),
+                    "group_by": pa.array(
+                        [row["group_by"]] * len(as_of), type=pa.list_(pa.string())
+                    ),
+                    "window_column": pa.array(
+                        [None if window is None else window.column] * len(as_of), type=pa.string()
+                    ),
+                    "start": pa.array(
+                        [
+                            None
+                            if window is None or window.start is None
+                            else time + window.start * scale
+                            for time in as_of
+                        ],
+                        type=pa.int64(),
+                    ),
+                    "stop": pa.array(
+                        [
+                            None
+                            if window is None or window.stop is None
+                            else time + window.stop * scale
+                            for time in as_of
+                        ],
+                        type=pa.int64(),
+                    ),
+                    "inputs": pa.array([row["inputs"]] * len(as_of), type=pa.list_(pa.string())),
+                }
+            )
+        return result
 
     def _provenance_keys(self) -> dict[str, Any]:
         """Each table's key Arrow type: its primary key's, or the engine row ID's."""
