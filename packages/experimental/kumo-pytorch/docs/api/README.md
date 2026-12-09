@@ -86,6 +86,8 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`Separate`](batches.md#separate) | `kumo.pytorch` | Keep fixed entity fields as independently named arrays. |
 | [`Batching`](batches.md#batching) | `kumo.pytorch` | Limits on samples and materialized token slots, independent of layout. |
 | [`Batch`](batches.md#batch) | `kumo.pytorch` | Named arrays and per-sample metadata supplied to model and loss code. |
+| [`Provenance`](batches.md#provenance) | `kumo.pytorch` | Source rows behind each event input, from `provenance=True`. |
+| [`TokenProvenance`](batches.md#tokenprovenance) | `kumo.pytorch` | The declared field each token of one token input encodes. |
 | [`ValueEncoding`](encodings.md#valueencoding) | `kumo.pytorch` | One of: `Raw`, `Vocabulary`, `ZScore`, `Buckets`, `Text`, `UseEncoding`. |
 | [`ScalarEncoding`](encodings.md#scalarencoding) | `kumo.pytorch` | One of: `Raw`, `Vocabulary`, `ZScore`, `Buckets`, `Text`. |
 | [`Raw`](encodings.md#raw) | `kumo.pytorch` | Preserve the sampled value's declared type, without casting. |

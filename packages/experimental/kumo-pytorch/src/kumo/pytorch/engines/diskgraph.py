@@ -1872,6 +1872,7 @@ class DiskGraphSource:
                     timestamp = timestamps[row]
                     if timestamp is None:
                         raise RuntimeError("event sequence row has no timestamp")
+                    key = primary_keys[row]
                     event = Event(
                         output.logical_name,
                         int(timestamp),
@@ -1885,6 +1886,7 @@ class DiskGraphSource:
                                 self.schema, spec.entity.table, output.spec.rows.path
                             ),
                         ),
+                        key=key.as_py() if hasattr(key, "as_py") else key,
                     )
                     events[anchor].append(
                         (
@@ -1951,12 +1953,18 @@ class DiskGraphSource:
     ) -> ModelSourceBatch:
         if isinstance(result, RuntimeHistory):
             sequences = {
-                item.name: (item.batch, item.offsets, item.timestamps) for item in result.sequences
+                item.name: (item.batch, item.offsets, item.timestamps, item.node_ids)
+                for item in result.sequences
             }
             aggregates = {item.name: item.values for item in result.aggregates}
         else:
             sequences = {
-                item["name"]: (item["batch"], item["offsets"], item["timestamps"])
+                item["name"]: (
+                    item["batch"],
+                    item["offsets"],
+                    item["timestamps"],
+                    item.get("node_ids"),
+                )
                 for item in result["sequences"]
             }
             aggregates = {item["name"]: item["values"] for item in result["aggregates"]}
@@ -1965,7 +1973,7 @@ class DiskGraphSource:
         row_targets: dict[str, ModelRowTarget] = {}
 
         for native_name, output in compiled.sequences.items():
-            batch, offsets, timestamps = sequences[native_name]
+            batch, offsets, timestamps, node_ids = sequences[native_name]
             table = destination_table(self.schema, spec.entity.table, output.spec.rows.path)
             fields = {}
             for name in _value_evaluation_order(output.spec.fields):
@@ -1976,7 +1984,16 @@ class DiskGraphSource:
                     else self._model_field(field, batch, offsets, timestamps, cutoffs, table)
                 )
             if output.kind == "event":
-                sequence = ModelSequence(offsets, timestamps, fields, output.order)
+                keys = (
+                    self._decode_decimal_array(
+                        table,
+                        output.primary_key,
+                        batch.column(batch.schema.get_field_index(output.primary_key)),
+                    )
+                    if output.primary_key in batch.schema.names
+                    else node_ids
+                )
+                sequence = ModelSequence(offsets, timestamps, fields, output.order, keys)
                 events.setdefault(output.logical_name, sequence)
                 ordered_events[output.logical_name, output.order] = sequence
             else:

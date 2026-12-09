@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from typing import Any, TypeAlias
 
@@ -34,9 +34,16 @@ class DatedValue:
 
 @dataclass(frozen=True)
 class Event:
+    """One source row; ``key`` is its primary key, or row ID for a keyless table.
+
+    ``key`` is provenance only: it never takes part in equality, so engines
+    whose keyless row IDs differ still build equal samples.
+    """
+
     source: str
     timestamp: int
     fields: tuple[FieldValue, ...]
+    key: Any = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,7 @@ class EntityHistory:
                         FieldValue(field["key"], field["value"], DType(**field["dtype"]))
                         for field in item["fields"]
                     ),
+                    key=item.get("key"),
                 )
                 for item in payload["events"]
             ),

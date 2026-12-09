@@ -771,7 +771,7 @@ class InMemorySampleBuilder:
                 events.append(
                     (
                         (timestamp, name, self._row_sort_key(row)),
-                        Event(name, timestamp, tuple(fields)),
+                        Event(name, timestamp, tuple(fields), key=self._identity(row)),
                     )
                 )
         return [event for _key, event in sorted(events, key=lambda item: item[0])]

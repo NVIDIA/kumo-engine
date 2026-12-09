@@ -46,8 +46,10 @@ from kumo.pytorch.contract.batch import (
     OccurrencesOf,
     Packed,
     Padded,
+    Provenance,
     Raw,
     StructuredTarget,
+    TokenProvenance,
     Tokens,
     UseEncoding,
 )
@@ -184,11 +186,26 @@ def _identity(*parts: str) -> str:
 
 
 @dataclass(frozen=True)
+class _RowOrigin:
+    """Every event row an input read, before its own limits, for provenance.
+
+    ``retained`` maps each retained row of the owning `_Rows` to its read row.
+    """
+
+    owners: np.ndarray
+    components: np.ndarray
+    keys: Any
+    times: Any
+    retained: np.ndarray
+
+
+@dataclass(frozen=True)
 class _Rows:
     boundaries: np.ndarray
     columns: Mapping[str, Any]
     sources: np.ndarray
     occurrence_times: Mapping[str, Any] = dataclass_field(default_factory=dict)
+    origin: _RowOrigin | None = None
 
     @property
     def size(self) -> int:
@@ -210,11 +227,37 @@ class _Rows:
                 name: pc.take(value, pa.array(indices))
                 for name, value in self.occurrence_times.items()
             },
+            origin=None
+            if self.origin is None
+            else replace(self.origin, retained=self.origin.retained[indices]),
         )
 
 
+def _concat_keys(parts: Sequence[Any]) -> Any:
+    """One key array; components keyed by different types fall back to strings."""
+    import pyarrow as pa
+
+    parts = [part.combine_chunks() if isinstance(part, pa.ChunkedArray) else part for part in parts]
+    if len({part.type for part in parts}) > 1:
+        parts = [part.cast(pa.string()) for part in parts]
+    return pa.concat_arrays(parts) if parts else pa.array([], type=pa.null())
+
+
+def _key_array(keys: Sequence[Any]) -> Any:
+    import pyarrow as pa
+
+    try:
+        return pa.array(keys)
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        return pa.array([None if key is None else str(key) for key in keys], type=pa.string())
+
+
 def _record_rows(
-    source: Any, values: Sequence[HistoryInput], declarations: Mapping[str, Any]
+    source: Any,
+    values: Sequence[HistoryInput],
+    declarations: Mapping[str, Any],
+    *,
+    provenance: bool = False,
 ) -> _Rows:
     import pyarrow as pa
 
@@ -222,7 +265,9 @@ def _record_rows(
     selected_times = []
     lengths = []
     sources = []
-    for value in values:
+    read: list[tuple[int, Any]] = []
+    retained: list[int] = []
+    for owner, value in enumerate(values):
         history = _history(value)
         if isinstance(source, EntitySource):
             rows = [
@@ -251,14 +296,22 @@ def _record_rows(
                 (event for event in events if event.source in source.events),
                 key=lambda event: (event.timestamp, source.events.index(event.source)),
             )
+            first = len(read)
+            if provenance:
+                read.extend((owner, event) for event in events)
+            span = range(len(events))
             if source.max_events is not None:
-                events = (
-                    events[-source.max_events :]
+                span = (
+                    span[-source.max_events :]
                     if source.keep == "last"
-                    else events[: source.max_events]
+                    else span[: source.max_events]
                 )
+                events = events[span.start : span.stop]
             if source.order == "descending":
                 events.reverse()
+                span = span[::-1]
+            if provenance:
+                retained.extend(first + index for index in span)
             rows = [(event.source, event.fields) for event in events]
         lengths.append(len(rows))
         for name, row in rows:
@@ -292,15 +345,53 @@ def _record_rows(
         occurrence_times[name] = pa.array(
             collected_times, type=pa.list_(pa.int64()) if repeated else pa.int64()
         )
+    origin = None
+    if provenance and isinstance(source, EventSource):
+        origin = _RowOrigin(
+            owners=np.asarray([owner for owner, _ in read], dtype=np.int64),
+            components=np.asarray([event.source for _, event in read], dtype=object),
+            keys=_key_array([event.key for _, event in read]),
+            times=pa.array([event.timestamp for _, event in read], type=pa.int64()),
+            retained=np.asarray(retained, dtype=np.int64),
+        )
     return _Rows(
         boundaries=offsets(lengths),
         columns=columns,
         sources=np.asarray(sources, dtype=object),
         occurrence_times=occurrence_times,
+        origin=origin,
     )
 
 
-def _model_rows(source: Any, values: ModelSourceBatch, declarations: Mapping[str, Any]) -> _Rows:
+def _model_origin(
+    sequences: Sequence[tuple[str, Any]], batch_size: int, retained: np.ndarray
+) -> _RowOrigin:
+    """Read rows of every component, concatenated in ``sequences`` order."""
+    import pyarrow as pa
+
+    owners, components, keys, times = [], [], [], []
+    for name, sequence in sequences:
+        counts = np.diff(sequence.offsets.to_numpy(zero_copy_only=False).astype(np.int64))
+        owners.append(np.repeat(np.arange(batch_size), counts))
+        components.append(np.full(len(sequence.timestamps), name, dtype=object))
+        keys.append(pa.nulls(len(sequence.timestamps)) if sequence.keys is None else sequence.keys)
+        times.append(sequence.timestamps.cast(pa.int64()))
+    return _RowOrigin(
+        owners=np.concatenate(owners) if owners else np.empty(0, dtype=np.int64),
+        components=np.concatenate(components) if components else np.empty(0, dtype=object),
+        keys=_concat_keys(keys),
+        times=pa.concat_arrays(times) if times else pa.array([], type=pa.int64()),
+        retained=np.asarray(retained, dtype=np.int64),
+    )
+
+
+def _model_rows(
+    source: Any,
+    values: ModelSourceBatch,
+    declarations: Mapping[str, Any],
+    *,
+    provenance: bool = False,
+) -> _Rows:
     import pyarrow as pa
     import pyarrow.compute as pc
 
@@ -347,6 +438,7 @@ def _model_rows(source: Any, values: ModelSourceBatch, declarations: Mapping[str
                     )
                 )
             counts = np.diff(boundaries)
+            take = np.arange(len(times))
             if source.max_events is not None and bool((counts > source.max_events).any()):
                 kept = np.minimum(counts, source.max_events)
                 starts = boundaries[:-1] + (
@@ -365,6 +457,7 @@ def _model_rows(source: Any, values: ModelSourceBatch, declarations: Mapping[str
                 boundaries=boundaries,
                 columns=columns,
                 sources=np.full(int(boundaries[-1]), name, dtype=object),
+                origin=_model_origin(sequences, values.batch_size, take) if provenance else None,
             )
     merge_key = (tuple(source.events), source.max_events, source.keep, source.order)
     premerged = getattr(values, "merged_events", {}).get(merge_key)
@@ -440,7 +533,12 @@ def _model_rows(source: Any, values: ModelSourceBatch, declarations: Mapping[str
             for component, item in sequences
         ]
         columns[name] = pc.take(pa.concat_arrays(parts), pa.array(order))
-    return _Rows(boundaries=bounds, columns=columns, sources=selected_sources)
+    return _Rows(
+        boundaries=bounds,
+        columns=columns,
+        sources=selected_sources,
+        origin=_model_origin(sequences, values.batch_size, order) if provenance else None,
+    )
 
 
 def _eligible(rows: _Rows, representation: Fields, declarations: Mapping[str, Any]) -> _Rows:
@@ -617,7 +715,12 @@ def _declarations(
 
 
 def _rows_for_inputs(
-    spec: BatchSpec, declarations: Any, values: Any, *, model: bool = False
+    spec: BatchSpec,
+    declarations: Any,
+    values: Any,
+    *,
+    model: bool = False,
+    provenance: bool = False,
 ) -> dict[str, _Rows]:
     result = {}
     # A follower projects the parent's retained rows. Include follower columns in
@@ -632,9 +735,9 @@ def _rows_for_inputs(
             if isinstance(follower.source, EventsOf) and follower.source.input == name:
                 fields_.update(declarations[follower_name])
         rows = (
-            _model_rows(value.source, values, fields_)
+            _model_rows(value.source, values, fields_, provenance=provenance)
             if model
-            else _record_rows(value.source, values, fields_)
+            else _record_rows(value.source, values, fields_, provenance=provenance)
         )
         result[name] = _eligible(rows, value.representation, fields_)
     for name, value in spec.inputs.items():
@@ -1339,6 +1442,62 @@ def _masked_layout(targets, boundaries, layout, *, source_indices=None):
             targets[name]["offsets"] = torch.from_numpy(boundaries.copy())
 
 
+def _event_provenance(rows: _Rows, tables: Mapping[str, tuple[str | None, Any]]) -> Any:
+    """One row per event read for a sample: retained events by row, then excluded."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    origin = rows.origin
+    lengths = np.diff(rows.boundaries)
+    excluded = np.setdiff1d(np.arange(len(origin.owners)), origin.retained)
+    excluded = excluded[
+        np.lexsort(
+            (
+                excluded,
+                origin.components[excluded].astype(str),
+                pa.array(origin.times).to_numpy(zero_copy_only=False)[excluded],
+                origin.owners[excluded],
+            )
+        )
+    ]
+    take = pa.array(np.concatenate((origin.retained, excluded)).astype(np.int64))
+    missing = np.zeros(len(excluded), dtype=np.int64)
+    hidden = np.concatenate((np.zeros(rows.size, dtype=bool), np.ones(len(excluded), dtype=bool)))
+    components = origin.components[take.to_numpy()]
+    keys = pc.take(origin.keys, take)
+    key_types = {tables.get(component, (None, None))[1] for component in set(components)}
+    if len(key_types) == 1 and None not in key_types and keys.type != next(iter(key_types)):
+        try:
+            keys = keys.cast(next(iter(key_types)))
+        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+            pass
+    return pa.table(
+        {
+            "sample": pa.array(
+                np.concatenate(
+                    (np.repeat(np.arange(len(lengths)), lengths), origin.owners[excluded])
+                ),
+                type=pa.int64(),
+            ),
+            "row": pa.array(np.concatenate((np.arange(rows.size), missing)), mask=hidden),
+            "position": pa.array(
+                np.concatenate(
+                    (np.arange(rows.size) - np.repeat(rows.boundaries[:-1], lengths), missing)
+                ),
+                mask=hidden,
+            ),
+            "component": pa.array(components.tolist(), type=pa.string()),
+            "table": pa.array(
+                [tables.get(component, (None, None))[0] for component in components],
+                type=pa.string(),
+            ),
+            "key": keys,
+            "time": pc.take(origin.times, take),
+            "excluded": pa.array(hidden),
+        }
+    )
+
+
 def _token_output(
     name: str,
     prepared: _PreparedInput,
@@ -1351,9 +1510,18 @@ def _token_output(
     packer=None,
     seed=0,
     epoch=0,
+    field_slots: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Encode one token input; ``field_slots`` receives its per-token field index."""
     group = prepared.spec.representation
     tokens = _token_rows(name, prepared, rows, state, model=model)
+
+    def record_slots(tokens: TokenRows, layout: Any) -> None:
+        if field_slots is not None:
+            field_slots[name] = layout_array(
+                torch.from_numpy(tokens.slots.copy()), tokens.boundaries, layout, fill=-1
+            )
+
     space_name = (
         group.row.id_space if isinstance(group.row, Composite) else group.fields[0].id_space
     )
@@ -1418,6 +1586,7 @@ def _token_output(
             answers["values"][~answers["valid"]] = -100
             targets[target_name] = answers
             tokens = tokens.select(indices, new_bounds)
+        record_slots(tokens, prepared.spec.layout)
         return tokens.output(
             prepared.spec.layout,
             pad=pad,
@@ -1427,6 +1596,7 @@ def _token_output(
     if isinstance(prepared.spec.source, EntitySource):
         tokens = tokens.select(np.arange(len(tokens.values)), tokens.boundaries[rows.boundaries])
         _masked_layout(targets, tokens.boundaries, prepared.spec.layout)
+        record_slots(tokens, prepared.spec.layout)
         return tokens.output(
             prepared.spec.layout,
             pad=pad,
@@ -1438,6 +1608,7 @@ def _token_output(
             prepared.spec.layout, pad=pad, field_ids=False
         ), targets
     layout = prepared.spec.layout
+    record_slots(tokens, layout.fields)
     result = tokens.output(
         layout.fields, pad=pad, field_ids=group.field_names is not None, field_pad=field_pad
     )
@@ -2257,6 +2428,7 @@ class PreparedBatchPlan:
         row_boundaries=None,
         skip_graphs=False,
         model_adapter=None,
+        provenance=False,
     ) -> Batch:
         # Native buffers and the requested encoding surface are independent:
         # inspectable output still permits Raw values without tensor encodings.
@@ -2266,7 +2438,8 @@ class PreparedBatchPlan:
             for name, value in self._prepared_inputs.items()
             if isinstance(value.spec.representation, Fields)
         }
-        rows = _rows_for_inputs(self.spec, declarations, values, model=model)
+        rows = _rows_for_inputs(self.spec, declarations, values, model=model, provenance=provenance)
+        field_slots: dict[str, Any] | None = {} if provenance else None
         for name, prepared in self._prepared_inputs.items():
             if isinstance(prepared.spec.source, OccurrencesOf):
                 rows[name] = _occurrence_rows(name, self._input_state, rows, values)
@@ -2355,6 +2528,7 @@ class PreparedBatchPlan:
                     packer=getattr(self._source, "pack_token_stream", None) if model else None,
                     seed=seed,
                     epoch=epoch,
+                    field_slots=field_slots,
                 )
                 targets.update(produced)
         if not self.inference:
@@ -2406,6 +2580,8 @@ class PreparedBatchPlan:
         )
         if all(type(value) is int and -(2**63) <= value < 2**63 for value in entity_ids):
             metadata["entity_ids"] = torch.tensor(entity_ids, dtype=torch.long)
+        if provenance:
+            metadata["provenance"] = self._provenance(rows, field_slots)
         if not model and self.sample.candidate_sets:
             metadata["candidate_entity_ids"] = {
                 name: tuple(
@@ -2419,6 +2595,76 @@ class PreparedBatchPlan:
         if row_boundaries is None:
             result, targets = kernel_metadata(result), kernel_metadata(targets)
         return Batch(inputs=result, targets=targets, metadata=metadata)
+
+    def _provenance(self, rows: Mapping[str, _Rows], field_slots: Mapping[str, Any]) -> Provenance:
+        tables = self._provenance_tables()
+        events = {
+            name: _event_provenance(rows[name], tables)
+            for name in self._prepared_inputs
+            if name in rows and rows[name].origin is not None
+        }
+        tokens = {
+            name: TokenProvenance(
+                field_slots=slots,
+                fields=tuple(
+                    use.field for use in self._prepared_inputs[name].spec.representation.fields
+                ),
+                columns=self._provenance_columns(name, tables),
+            )
+            for name, slots in field_slots.items()
+        }
+        return Provenance(events=events, tokens=tokens)
+
+    def _provenance_tables(self) -> dict[str, tuple[str | None, Any]]:
+        """Each event component's source table and primary-key Arrow type."""
+        from kumo.pytorch.contract.sample import destination_table
+
+        schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
+        result: dict[str, tuple[str | None, Any]] = {}
+        for specs in (self.sample.events, self.sample.current_events):
+            for component, event in specs.items():
+                table, key_type = None, None
+                if schema is not None:
+                    table = destination_table(schema, self.sample.entity.table, event.rows.path)
+                    definition = next(item for item in schema.tables if item.name == table)
+                    if definition.primary_key is not None:
+                        key_type = definition.columns[definition.primary_key].to_arrow()
+                result.setdefault(component, (table, key_type))
+        return result
+
+    def _provenance_columns(
+        self, name: str, tables: Mapping[str, tuple[str | None, Any]]
+    ) -> tuple[dict[str, str | None], ...]:
+        """For each field of a token input, its source column per event component."""
+        from kumo.pytorch.contract.sample import Field
+
+        prepared = self._prepared_inputs[name]
+        result = []
+        for use in prepared.spec.representation.fields:
+            columns: dict[str, str | None] = {}
+            for identity, _dtype, _cardinality in prepared.declarations[use.field]:
+                if identity[0] in {"events", "current_events"}:
+                    component = identity[1]
+                    specs = (
+                        self.sample.current_events
+                        if identity[0] == "current_events"
+                        else self.sample.events
+                    )
+                    declared = specs[component].fields.get(identity[2])
+                    table = tables.get(component, (None, None))[0]
+                elif identity[0] == "entity":
+                    component = "entity"
+                    declared = self.sample.entity_values.get(identity[1])
+                    table = self.sample.entity.table
+                else:
+                    continue
+                columns[component] = (
+                    f"{table}.{declared.column}"
+                    if isinstance(declared, Field) and not declared.path and table is not None
+                    else None
+                )
+            result.append(columns)
+        return tuple(result)
 
     def _input_length(self, value: HistoryInput, input_name: str | None) -> int:
         if input_name is None:
@@ -2510,6 +2756,7 @@ class PreparedBatchPlan:
         world_size=1,
         drop_last=None,
         output_format: Literal["inspectable", "model"] = "inspectable",
+        provenance: bool = False,
     ):
         """Encode ``values`` into batches under the frozen state; see `Task.batches`."""
         if output_format not in {"inspectable", "model"}:
@@ -2600,10 +2847,20 @@ class PreparedBatchPlan:
                     else self._source.build_model(self._model_sample, selected_requests)
                 )
                 batch = self._collate(
-                    source_values, epoch=epoch, seed=seed, model=True, requests=selected_requests
+                    source_values,
+                    epoch=epoch,
+                    seed=seed,
+                    model=True,
+                    requests=selected_requests,
+                    provenance=provenance,
                 )
             else:
-                batch = self._collate([built[index] for index in chunk], epoch=epoch, seed=seed)
+                batch = self._collate(
+                    [built[index] for index in chunk],
+                    epoch=epoch,
+                    seed=seed,
+                    provenance=provenance,
+                )
             self._last_batch_profile = {
                 "output_format": output_format,
                 "samples": len(chunk),

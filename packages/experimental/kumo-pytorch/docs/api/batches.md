@@ -599,3 +599,72 @@ Move every nested tensor to `device`; masks, offsets and Arrow values are kept.
 *property*
 
 Number of samples, padding samples included.
+
+### `Provenance`
+
+*class* · `kumo.pytorch.Provenance`
+
+```python
+class Provenance(
+    events: Mapping[str, Any] = {},
+    tokens: Mapping[str, TokenProvenance] = {},
+)
+```
+
+Source rows behind each event input, from `provenance=True`.
+
+Found in `Batch.metadata["provenance"]`, never in `inputs`, so a model
+cannot read it. `events` maps each event input to an Arrow table with one
+row per event read for a sample:
+
+- `sample`: the sample's index in the batch.
+- `row`: the event's batch-wide row index in the input, the value used by
+  `source_event_indices`, `owner` and `sequence.event_indices`;
+  null for an excluded event.
+- `position`: the event's position within its sample's history, in the
+  input's declared order; null for an excluded event.
+- `component`: the event declaration (`SampleSpec.events` name).
+- `table`: the source table.
+- `key`: the source primary key in its declared Arrow type, or, for a
+  keyless table, the engine's row ID. Keyless IDs are stable for one index
+  on one engine, not across engines. When the components of one input key
+  their tables with different types, keys are strings.
+- `time`: the event time, in `Batch.metadata["timestamp_unit"]`
+  (seconds when absent).
+- `excluded`: true for an event the engine returned but the input left
+  out under its `max_events`/`keep` limit or `missing="skip_event"`.
+
+Included events come first, ordered by `row`. Events an engine never read,
+for example those beyond an `EventSpec` `limit`, are not listed.
+`tokens` holds `TokenProvenance` for each token input over events.
+
+**Parameters**
+
+- `events`: per event input, an Arrow table of source rows.
+- `tokens`: per token input, the field each token encodes.
+
+### `TokenProvenance`
+
+*class* · `kumo.pytorch.TokenProvenance`
+
+```python
+class TokenProvenance(
+    field_slots: Any,
+    fields: tuple[str, ...],
+    columns: tuple[Mapping[str, str | None], ...],
+)
+```
+
+The declared field each token of one token input encodes.
+
+`field_slots` has the shape of the input's `value_ids`: the index into
+`fields` of the field a token encodes, or `-1` for padding, separators
+and other tokens that encode no field. With the input's existing
+`source_event_indices`, which give each token's `row` in
+`Provenance.events`, it names the source row and column of every token.
+
+**Parameters**
+
+- `field_slots`: per-token field index, laid out like `value_ids`.
+- `fields`: declared field names, in the input's field order.
+- `columns`: for each field, its source column per event component, as `{component: "table.column"}`; `None` for a derived or constant field.

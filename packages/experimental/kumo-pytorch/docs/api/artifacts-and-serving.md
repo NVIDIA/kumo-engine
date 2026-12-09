@@ -232,6 +232,7 @@ ServingAssembler.assemble(
     *,
     batch_size: int | None = None,
     seed: int = 0,
+    provenance: bool = False,
 ) -> list[Batch]
 ```
 
@@ -250,6 +251,7 @@ request whose entity (or candidate) has no row. A table or column
 - `rows`: table name to its rows for these requests, as row mappings or an Arrow table.
 - `batch_size`: samples per batch; defaults to all requests in one, which a token budget in the contract can still split.
 - `seed`: the seed batch inference used, for seeded graph sampling.
+- `provenance`: add `Provenance` naming the supplied row behind each event, by primary key or, for a keyless table, its index in `rows`.
 
 ### `ServingRowsSpec`
 

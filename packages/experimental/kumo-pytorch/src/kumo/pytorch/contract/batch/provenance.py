@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Source rows behind a batch's event inputs, returned only on request."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class TokenProvenance:
+    """The declared field each token of one token input encodes.
+
+    ``field_slots`` has the shape of the input's ``value_ids``: the index into
+    ``fields`` of the field a token encodes, or ``-1`` for padding, separators
+    and other tokens that encode no field. With the input's existing
+    ``source_event_indices``, which give each token's ``row`` in
+    `Provenance.events`, it names the source row and column of every token.
+
+    :param field_slots: per-token field index, laid out like ``value_ids``.
+    :param fields: declared field names, in the input's field order.
+    :param columns: for each field, its source column per event component, as
+        ``{component: "table.column"}``; ``None`` for a derived or constant
+        field.
+    """
+
+    field_slots: Any
+    fields: tuple[str, ...]
+    columns: tuple[Mapping[str, str | None], ...]
+
+
+@dataclass(frozen=True)
+class Provenance:
+    """Source rows behind each event input, from ``provenance=True``.
+
+    Found in ``Batch.metadata["provenance"]``, never in ``inputs``, so a model
+    cannot read it. ``events`` maps each event input to an Arrow table with one
+    row per event read for a sample:
+
+    - ``sample``: the sample's index in the batch.
+    - ``row``: the event's batch-wide row index in the input, the value used by
+      ``source_event_indices``, ``owner`` and ``sequence.event_indices``;
+      null for an excluded event.
+    - ``position``: the event's position within its sample's history, in the
+      input's declared order; null for an excluded event.
+    - ``component``: the event declaration (`SampleSpec.events` name).
+    - ``table``: the source table.
+    - ``key``: the source primary key in its declared Arrow type, or, for a
+      keyless table, the engine's row ID. Keyless IDs are stable for one index
+      on one engine, not across engines. When the components of one input key
+      their tables with different types, keys are strings.
+    - ``time``: the event time, in ``Batch.metadata["timestamp_unit"]``
+      (seconds when absent).
+    - ``excluded``: true for an event the engine returned but the input left
+      out under its ``max_events``/``keep`` limit or ``missing="skip_event"``.
+
+    Included events come first, ordered by ``row``. Events an engine never read,
+    for example those beyond an `EventSpec` ``limit``, are not listed.
+    ``tokens`` holds `TokenProvenance` for each token input over events.
+
+    :param events: per event input, an Arrow table of source rows.
+    :param tokens: per token input, the field each token encodes.
+    """
+
+    events: Mapping[str, Any] = field(default_factory=dict)
+    tokens: Mapping[str, TokenProvenance] = field(default_factory=dict)

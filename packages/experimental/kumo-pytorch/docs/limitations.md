@@ -304,6 +304,13 @@ different numbers of steps. Short-rank repetitions are marked in
 kumo-pytorch splits anchors across ranks; moving batches to GPUs and running
 distributed training is up to your training loop.
 
+[Provenance](05-training-batches.md#tracing-inputs-to-source-rows) covers event inputs
+and the tokens built from them. It doesn't trace entity values, aggregates,
+derived or joined values, or graph nodes. It is refused with columnar output
+and with `retrieval_group_size > 1`. Events an engine never read, such as those
+past an `EventSpec` limit or a DiskGraph read cap, aren't listed as excluded.
+Keyless row IDs differ between engines.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed
