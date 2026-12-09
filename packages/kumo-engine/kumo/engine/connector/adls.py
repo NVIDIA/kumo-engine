@@ -54,6 +54,11 @@ class ADLSConnector(Connector):
         self.prefix = getattr(target, 'prefix', None)
         self.endpoint_suffix = getattr(target, 'endpoint_suffix', None)
 
+        self._constructor_settings = {
+            'root_dir': root_dir,
+            'identity': self.identity,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.ADLS

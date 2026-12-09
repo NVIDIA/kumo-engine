@@ -289,9 +289,10 @@ class PredictiveQuery:
         `snapshot` of this query's graph. Mirrors the cloud SDK's
         `PredictiveQuery.generate_training_table`.
 
-        `Trainer.fit` consumes the returned `TrainingTable` directly. Its
-        generated artifacts, required split stages, and effective generation
-        settings are retained without keeping a graph-bound task plan.
+        The returned table contains generated rows and split metadata.
+        `Trainer.fit` ingests those rows against its selected snapshot and
+        builds per-fit task metadata. With ComputeCluster configured, that
+        ingestion runs on the remote producer. Every call generates rows anew.
 
         Args:
             snapshot: a snapshot of this query's graph to compile against.
@@ -305,6 +306,29 @@ class PredictiveQuery:
                 block), the table is also stored under the artifact root.
         """
         validate_history_semantics(history_semantics)
+        from kumo.engine._compute_cluster import compute_cluster
+
+        cluster = compute_cluster()
+        if cluster is not None:
+            return cluster.table(
+                self,
+                snapshot,
+                plan,
+                mlops,
+                history_semantics=history_semantics,
+            )
+        return self._generate_training_table(
+            snapshot, plan, mlops, history_semantics=history_semantics)
+
+    def _generate_training_table(
+        self,
+        snapshot: GraphSnapshot,
+        plan: Optional[TrainingTableGenerationPlan],
+        mlops: Optional[Any],
+        *,
+        history_semantics: str = 'window_end',
+    ) -> TrainingTable:
+        """Generate fresh rows, preserving the existing MLOps export behavior."""
         self._require_matching_snapshot(snapshot)
         for name in ('train_table_path_override', 'task_path_override'):
             if plan is not None and getattr(plan, name) is not None:
@@ -383,6 +407,27 @@ class PredictiveQuery:
                   validate_targets: bool = True,
                   purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING,
                   history_semantics: str = 'window_end') -> tuple:
+        workflow, task_plan = self._prepare_generation(
+            snapshot,
+            options,
+            run_dir,
+            timestamps=timestamps,
+            purpose=purpose,
+            history_semantics=history_semantics,
+        )
+        return workflow, task_plan, generate_train_table(
+            task_plan.train_table, validate_targets=validate_targets)
+
+    def _prepare_generation(
+            self,
+            snapshot: GraphSnapshot,
+            options: CoreGenerationPlan,
+            run_dir: Path,
+            *,
+            timestamps: tuple[int, ...] = (),
+            purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING,
+            history_semantics: str = 'window_end',
+    ) -> tuple:
         workflow = TrainingWorkflowRequest.from_spec(
             graph=snapshot.graph_config,
             predictive_query=self.query,
@@ -401,8 +446,7 @@ class PredictiveQuery:
         )
         with no_encoder_inference_warnings():
             task_plan = build_training_task_plan(workflow, purpose=purpose)
-        return workflow, task_plan, generate_train_table(
-            task_plan.train_table, validate_targets=validate_targets)
+        return workflow, task_plan
 
     @contextmanager
     def _label_parts(

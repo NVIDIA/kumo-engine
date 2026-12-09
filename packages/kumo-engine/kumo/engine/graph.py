@@ -43,9 +43,8 @@ letting two different data versions of the same graph build in parallel.
 `FileLock`, not `SoftFileLock`: it's a real OS-level advisory lock
 (`flock`/`LockFileEx`), so the kernel releases it even if a process
 crashes mid-build, unlike a lock-file-existence mutex, which would leave a
-stale lock behind. Deliberately not ported from the cloud SDK: its
-`Storage`/`ArtifactLocation`-backed durable restore/checkpoint layer (a
-remote/durable cache, e.g. a Snowflake stage) -- out of scope for now.
+stale lock behind. MLOps and optional Ray
+preparation share immutable publication through the private artifact repository.
 """
 
 import copy
@@ -80,6 +79,11 @@ from kumo_core.sources.identity import version_kind
 from kumoapi.graph import Edge
 from kumoapi.typing import TimestampPrecision, validate_timestamp_precision
 
+from kumo.engine._artifact_repository import (
+    ArtifactHandle,
+    ArtifactRepository,
+    Observer,
+)
 from kumo.engine._events import Event, EventEmitter
 from kumo.engine._manifest import (
     RECONSTRUCTED,
@@ -617,7 +621,7 @@ def _load_local(connector: Any, path: str, root: str,
         result = _loaded(store, handle)
         if result is not None and holds_export(Path(result.index_path),
                                                manifest):
-            return result
+            return result, manifest
         legacy = Path(store.staging_path(handle))
         target = Path(store.import_staging_path(handle))
         try:
@@ -628,7 +632,7 @@ def _load_local(connector: Any, path: str, root: str,
                     if existing is not None:
                         if not holds_export(Path(existing.index_path), manifest):
                             raise ValueError(f'Conflicting contents for index build {build_id}')
-                        return store.publish_import(handle, existing)
+                        return store.publish_import(handle, existing), manifest
                 elif target != legacy:
                     raise ValueError('An ID-less export cannot replace a retained legacy snapshot or checkpoint')
                 load_into(connector, path, root, manifest, target)
@@ -638,6 +642,7 @@ def _load_local(connector: Any, path: str, root: str,
                         or newer['snapshot_id'] != manifest['snapshot_id']):
                     raise
                 load_into(connector, path, newer_root, newer, target)
+                manifest = newer
             result = store.publish_import(handle, DiskgraphIngestResult.for_index(target))
         finally:
             if target != legacy:
@@ -646,7 +651,7 @@ def _load_local(connector: Any, path: str, root: str,
     if result is None:
         raise RuntimeError(f'The snapshot loaded from {path} did not pass '
                            'its integrity check.')
-    return result
+    return result, manifest
 
 
 def _snapshot_id(graph_key: str, data_version: str) -> str:
@@ -677,7 +682,8 @@ def _source_change(table: Table, recorded: Optional[SourceTableEntry],
     now = _current_source(table, record_sources)
     before = None if recorded is None else recorded.version
     current = None if now is None else now.version
-    known = (None not in (recorded, now, before, current)
+    known = (recorded is not None and now is not None
+             and before is not None and current is not None
              and {recorded.version_kind, now.version_kind} <= _COMPARABLE
              and _place(recorded) == _place(now))
     status = ('unknown' if not known else
@@ -724,6 +730,13 @@ class GraphSnapshot:
     graph_config: Dict[str, Any]
     record_sources: bool | None = field(default=None, compare=False)
     _version: str | None = field(default=None, compare=False, repr=False)
+    _artifact_handle: ArtifactHandle | None = field(
+        default=None, compare=False, repr=False)
+
+    @property
+    def artifact_handle(self) -> ArtifactHandle | None:
+        """Pinned reference for worker-local loading, if published."""
+        return self._artifact_handle
 
     @property
     def _graph_key(self) -> str:
@@ -791,11 +804,17 @@ class GraphSnapshot:
             report_other_graph(
                 f"Snapshot at {path} was taken of another graph.",
                 graph._graph_config, manifest['graph_config'], stacklevel=2)
-        result = _load_local(connector, path, root, manifest)
+        result, manifest = _load_local(connector, path, root, manifest)
         snapshot = cls(id=manifest['snapshot_id'],
                        index_path=Path(result.index_path),
                        _version=manifest['data_version'],
-                       graph_config=manifest['graph_config'])
+                       graph_config=manifest['graph_config'],
+                       _artifact_handle=ArtifactHandle(
+                           'snapshot', manifest['snapshot_id'],
+                           manifest['generation'], path))
+        provenance = snapshot.manifest
+        if provenance is not None:
+            snapshot = replace(snapshot, record_sources=provenance.record_sources)
         if graph is not None:
             snapshot._warn_changed_sources(graph, path)
         return snapshot
@@ -1105,6 +1124,23 @@ class Graph:
             allow_mutable_fkeys: whether to allow foreign-key mutations in
                 ``history``.
         """
+        from kumo.engine._compute_cluster import compute_cluster
+
+        cluster = compute_cluster()
+        if cluster is not None:
+            if callbacks:
+                raise ValueError(
+                    'Cluster snapshot progress uses storage notifications; '
+                    'callbacks are not supported.')
+            return cluster.snapshot(
+                self,
+                timestamp_precision,
+                record_sources,
+                mlops,
+                history=history,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+            )
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(
                 timestamp_precision,
@@ -1122,6 +1158,7 @@ class Graph:
             record_sources: bool,
             mlops: Optional[Any],
             callbacks: Sequence[Callable[[Event], None]],
+            observer: Optional[Observer] = None,
             *,
             history: Optional[Union[Dict[str, Any], str]] = None,
             history_mode: Literal['versions', 'event_table'] = 'versions',
@@ -1165,13 +1202,26 @@ class Graph:
         # mid-build -- a plain in-memory lock wouldn't coordinate across
         # processes, and a lock-file-existence mutex would leave a stale
         # lock behind after a crash.
-        from kumo.engine._mlops import resolve
+        from kumo.engine._mlops import raise_on_error, resolve
 
         settings = resolve(mlops)
         events = _SnapshotEvents(callbacks)
         events.emit('snapshot_started', params={
             'graph': graph_key, 'tables': list(self._named_tables)})
         with _lock(graph_key):
+            if (settings is not None and settings.wants('snapshot')
+                    and history_json is None):
+                try:
+                    cached = self._cached_snapshot(settings,
+                                                   timestamp_precision,
+                                                   record_sources)
+                except Exception as error:
+                    raise_on_error(settings, error, 'Graph.snapshot cache')
+                else:
+                    if cached is not None:
+                        events.emit('snapshot_ended', params={
+                            'snapshot_id': cached.id, 'reused': True})
+                        return cached
             snapshot = self._snapshot_no_lock(
                 graph_key,
                 persist_dir,
@@ -1184,14 +1234,44 @@ class Graph:
                 allow_mutable_fkeys=allow_mutable_fkeys,
             )
         if settings is not None and settings.wants('snapshot'):
-            from kumo.engine._mlops import raise_on_error
-            from kumo.engine._snapshot_io import store
-
             try:
-                store(snapshot, settings)
+                repo = ArtifactRepository(settings, observer)
+                snapshot = replace(
+                    snapshot, _artifact_handle=repo.publish_snapshot(snapshot))
             except Exception as error:
                 raise_on_error(settings, error, 'Graph.snapshot')
         return snapshot
+
+    def _cached_snapshot(self, settings: Any, timestamp_precision: TimestampPrecision,
+                         record_sources: bool) -> Optional[GraphSnapshot]:
+        from kumoapi.source_table import CustomSQLSourceTable
+
+        versions = {}
+        reusable = True
+        for alias, table in self._named_tables.items():
+            if isinstance(table.definition.source_table, CustomSQLSourceTable):
+                from kumo.engine._infer import infer_source_columns
+
+                infer_source_columns(table.connector, table.table_name,
+                                     sql=table.definition.source_table.sql)
+                reusable = False
+                continue
+            version = table.connector.source_backend.get_data_version(
+                table.connector, table.table_name)
+            if version_kind(version) == 'unknown':
+                reusable = False
+            versions[alias] = version
+        if not reusable:
+            return None
+        parts = [json.dumps(versions, sort_keys=True).encode()]
+        if timestamp_precision != 'seconds':
+            parts.append(timestamp_precision.encode())
+        if not record_sources:
+            parts.append(b'redacted')
+        version = fingerprint(*parts)
+        repo = ArtifactRepository(settings)
+        handle = repo.lookup('snapshot', _snapshot_id(self.id, version))
+        return None if handle is None else repo.load(handle)
 
     def _snapshot_no_lock(
             self, graph_key: str, persist_dir: Path,
@@ -1312,6 +1392,8 @@ class Graph:
                         'Graph.snapshot: building a new index; one or more '
                         'history paths could not be fingerprinted locally')
                     version_parts.append(new_run_id().encode())
+            if not record_sources:
+                version_parts.append(b'redacted')
             unknown = sorted(alias
                              for alias, version in table_data_versions.items()
                              if version_kind(version) == 'unknown')

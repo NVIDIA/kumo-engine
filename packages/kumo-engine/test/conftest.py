@@ -4,6 +4,8 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -121,6 +123,38 @@ def graph(tmp_path):
 
 
 @pytest.fixture
+def unpublished_rows_and_feature_graph(
+    graph: kumo.Graph, tmp_path: Path
+) -> tuple[kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph]:
+    """Generate local rows and a separate graph with an additional user feature."""
+    from kumo.engine._scratch import scoped_scratch_dir
+
+    with scoped_scratch_dir(tmp_path / "original"):
+        original = graph.snapshot()
+        rows = kumo.PredictiveQuery(
+            graph=graph,
+            query="PREDICT COUNT(events.*, 0, 7, days) > 0 FOR EACH users.ID",
+        ).generate_training_table(original)
+    source = tmp_path / "data"
+    users = pq.read_table(source / "users.parquet")
+    pq.write_table(
+        users.append_column("FEATURE", users.column("ID")),
+        source / "featured_users.parquet",
+    )
+    selected_graph = kumo.Graph(
+        tables={
+            **graph._named_tables,
+            "users": kumo.Table.from_source_table(
+                kumo.FileConnector(root_dir=str(source))["featured_users.parquet"],
+                primary_key="ID",
+            ),
+        },
+        edges=graph.edges,
+    )
+    return original, rows, selected_graph
+
+
+@pytest.fixture
 def snapshot(tmp_path):
     config = {
         'tables': [{
@@ -151,9 +185,8 @@ def snapshot(tmp_path):
     return GraphSnapshot('snapshot', tmp_path / 'index', config)
 
 
-@pytest.fixture(scope='module')
-def fitted(tmp_path_factory):
-    root = tmp_path_factory.mktemp('preflight')
+@contextmanager
+def _fit_tiny_graph(root):
     previous = get_scratch_dir()
     kumo.configure(scratch_dir=root / 'scratch')
     try:
@@ -197,6 +230,17 @@ def fitted(tmp_path_factory):
         yield trainer, pquery.generate_prediction_table(snapshot), snapshot
     finally:
         kumo.configure(scratch_dir=previous)
+
+
+@pytest.fixture(scope='module')
+def fit_tiny_graph():
+    return _fit_tiny_graph
+
+
+@pytest.fixture(scope='module')
+def fitted(tmp_path_factory, fit_tiny_graph):
+    with fit_tiny_graph(tmp_path_factory.mktemp('preflight')) as result:
+        yield result
 
 
 @pytest.fixture

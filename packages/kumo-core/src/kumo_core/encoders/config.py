@@ -3,15 +3,37 @@
 # SPDX-License-Identifier: Apache-2.0
 from collections.abc import Iterable
 from dataclasses import field
+from typing import Literal
 
+import pyarrow as pa
 from kumoapi.encoder import EncoderType
+from pydantic import model_validator
 from pydantic.dataclasses import dataclass
 
 
 @dataclass
 class TargetEncoderConfig:
+    """Fitted target configuration with an optional physical Arrow type alias."""
+
     col_name: str
     encoder: EncoderType
+    target_dtype: str | None = None
+
+    @property
+    def arrow_dtype(self) -> pa.DataType | None:
+        """Restore the saved scalar type; invalid aliases raise ValueError."""
+        return (
+            pa.type_for_alias(self.target_dtype)
+            if self.target_dtype is not None
+            else None
+        )
+
+    def record_dtype(self, dtype: pa.DataType) -> None:
+        """Save a scalar type alias, raising ValueError if it cannot round-trip."""
+        alias = str(dtype)
+        if pa.type_for_alias(alias) != dtype:
+            raise ValueError(f"Unsupported target dtype metadata: {dtype}")
+        self.target_dtype = alias
 
 
 @dataclass(repr=False)
@@ -21,6 +43,15 @@ class EncodersConfig:
 
     # The target encoder of the training table (optional):
     target: TargetEncoderConfig | None = None
+    schema_version: Literal[1, 2] = 2
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_schema_version(cls, value: object) -> object:
+        """Treat unversioned saved encoder metadata as version 1."""
+        if isinstance(value, dict) and "schema_version" not in value:
+            return {**value, "schema_version": 1}
+        return value
 
     def __getitem__(self, table_name: str) -> dict[str, EncoderType]:
         if table_name not in self.encoders:

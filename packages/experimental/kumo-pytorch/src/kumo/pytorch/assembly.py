@@ -1075,9 +1075,13 @@ def _field_ids(
     rows: _Rows,
     names: Mapping[Any, int],
     space: FittedSpace | None,
+    *,
+    _positions: np.ndarray | None = None,
 ) -> np.ndarray:
     pad = space.roles.get("pad", 0) if space is not None else 0
-    result = np.full(rows.size, pad, dtype=np.int64)
+    gather = _positions is not None and len(_positions) > rows.size
+    selected_sources = rows.sources if _positions is None or gather else rows.sources[_positions]
+    result = np.full(len(selected_sources), pad, dtype=np.int64)
     for identity, _dtype, _cardinality in prepared.declarations[field]:
         index = names[tuple(identity)]
         if space is not None:
@@ -1085,12 +1089,12 @@ def _field_ids(
                 index
             ]
         mask = (
-            rows.sources == identity[-2]
+            selected_sources == identity[-2]
             if identity[0] in {"events", "current_events"}
-            else np.ones(rows.size, dtype=bool)
+            else np.ones(len(selected_sources), dtype=bool)
         )
         result[mask] = index
-    return result
+    return result[_positions] if gather else result
 
 
 def _token_rows(
@@ -1134,14 +1138,18 @@ def _token_rows(
         [],
         [],
     )
+    row_numbers = np.arange(rows.size)
+    zero_positions = np.zeros(rows.size, dtype=np.int64)
+    zero_dated = np.zeros(rows.size, dtype=bool)
+    component_membership = {}
     for rank, use in enumerate(group.fields):
         column = rows.columns[use.field]
         binding = prepared.state[use.field]
         repeated = pa.types.is_list(column.type) or pa.types.is_large_list(column.type)
         row_ids = (
-            np.repeat(np.arange(rows.size), np.diff(column.offsets.to_numpy(zero_copy_only=False)))
+            np.repeat(row_numbers, np.diff(column.offsets.to_numpy(zero_copy_only=False)))
             if repeated
-            else np.arange(rows.size)
+            else row_numbers
         )
         occurrence_ids = (
             np.arange(len(row_ids))
@@ -1150,7 +1158,7 @@ def _token_rows(
                 np.diff(column.offsets.to_numpy(zero_copy_only=False)),
             )
             if repeated
-            else np.zeros(rows.size, dtype=np.int64)
+            else zero_positions
         )
         occurrence_times = rows.occurrence_times.get(use.field)
         if occurrence_times is not None:
@@ -1159,15 +1167,20 @@ def _token_rows(
             time_values = pc.fill_null(occurrence_times, 0).to_numpy(zero_copy_only=False)
         else:
             is_dated, time_values = (
-                np.zeros(len(row_ids), dtype=bool),
-                np.zeros(len(row_ids), dtype=np.int64),
+                zero_dated if len(row_ids) == rows.size else np.zeros(len(row_ids), dtype=bool),
+                zero_positions
+                if len(row_ids) == rows.size
+                else np.zeros(len(row_ids), dtype=np.int64),
             )
         encoded = _encoded_column(binding, column, model=model)
         scalar_valid = encoded["valid"].numpy()
         present = np.ones(len(row_ids), dtype=bool)
         declared = prepared.declarations[use.field]
         if declared[0][0][0] in {"events", "current_events"}:
-            present &= np.isin(rows.sources[row_ids], [item[0][-2] for item in declared])
+            components = tuple(item[0][-2] for item in declared)
+            if components not in component_membership:
+                component_membership[components] = np.isin(rows.sources, components)
+            present &= component_membership[components][row_ids]
         if group.row.missing == "error" and bool((present & ~scalar_valid).any()):
             raise ValueError(f"input {name!r}, field {use.field!r}: NULL under missing='error'")
         include = present & (scalar_valid if group.row.missing in {"omit", "skip_event"} else True)
@@ -1182,7 +1195,11 @@ def _token_rows(
             occurrence_ids = occurrence_ids[piece_ids]
             is_dated, time_values = is_dated[piece_ids], time_values[piece_ids]
         else:
-            field_positions = np.zeros(len(row_ids), dtype=np.int64)
+            field_positions = (
+                zero_positions
+                if len(row_ids) == rows.size
+                else np.zeros(len(row_ids), dtype=np.int64)
+            )
         row_ids = row_ids[include]
         owners.append(row_ids)
         ranks.append(np.full(len(row_ids), rank, dtype=np.int64))
@@ -1191,22 +1208,29 @@ def _token_rows(
         times.append(time_values[include])
         dated.append(is_dated[include])
         values.append(encoded["values"].numpy()[include])
-        slots.append(np.full(len(row_ids), rank, dtype=np.int64))
+        slots.append(ranks[-1])
         if group.field_names:
             field_space = state.spaces.get(group.field_space)
             ids = _field_ids(
-                prepared, use.field, rows, state.field_names[group.field_names], field_space
+                prepared,
+                use.field,
+                rows,
+                state.field_names[group.field_names],
+                field_space,
+                _positions=row_ids,
             )
-            keys.append(ids[row_ids])
+            keys.append(ids)
         else:
             keys.append(np.zeros(len(row_ids), dtype=np.int64))
     owners = np.concatenate(owners)
     ranks = np.concatenate(ranks)
-    order = np.lexsort((np.arange(len(owners)), ranks, owners))
     if group.row.occurrence_order == "chronological":
         order = np.lexsort(
             (np.arange(len(owners)), ranks, np.concatenate(times), np.concatenate(dated), owners)
         )
+    else:
+        # Concatenation already preserves field rank and each field's piece order.
+        order = np.argsort(owners, kind="stable")
     counts = np.bincount(owners, minlength=rows.size)
     boundaries = offsets(counts)
     if group.row.max_tokens is not None:
@@ -2230,6 +2254,9 @@ class PreparedBatchPlan:
         columnar=False,
         deduplicate_edges=False,
         encoding_model=None,
+        row_boundaries=None,
+        skip_graphs=False,
+        model_adapter=None,
     ) -> Batch:
         # Native buffers and the requested encoding surface are independent:
         # inspectable output still permits Raw values without tensor encodings.
@@ -2243,12 +2270,16 @@ class PreparedBatchPlan:
         for name, prepared in self._prepared_inputs.items():
             if isinstance(prepared.spec.source, OccurrencesOf):
                 rows[name] = _occurrence_rows(name, self._input_state, rows, values)
+        if row_boundaries is not None:
+            row_boundaries.update({name: rows_.boundaries for name, rows_ in rows.items()})
         entity_ids = (
             values.entity_ids if model else tuple(_history(value).entity_id for value in values)
         )
         result, targets = {}, {}
         for name, prepared in self._prepared_inputs.items():
             if isinstance(prepared.spec.representation, Graph):
+                if skip_graphs:
+                    continue
                 graph = SimpleNamespace(
                     source=prepared.spec.source.name,
                     node_fields=prepared.spec.representation.node_fields,
@@ -2289,6 +2320,25 @@ class PreparedBatchPlan:
                 result[name] = self._source.sample_graph(
                     self.sample, graph, prepared.state, roots, seed, epoch
                 )
+            elif (
+                model_adapter is not None
+                and not isinstance(prepared.spec.representation.row, Columns)
+                and not any(
+                    getattr(target, "input", None) == name for target in self.spec.targets.values()
+                )
+                and (
+                    adapted := model_adapter.encode_input(
+                        name,
+                        prepared.spec,
+                        lambda: _token_rows(
+                            name, prepared, rows[name], self._input_state, model=encoding_model
+                        ),
+                        rows[name].boundaries,
+                    )
+                )
+                is not NotImplemented
+            ):
+                result[name] = adapted
             elif isinstance(prepared.spec.representation.row, Columns):
                 result[name] = _column_output(
                     prepared, rows[name], model=encoding_model, state=self._input_state
@@ -2366,9 +2416,9 @@ class PreparedBatchPlan:
                 )
                 for name in self.sample.candidate_sets
             }
-        return Batch(
-            inputs=kernel_metadata(result), targets=kernel_metadata(targets), metadata=metadata
-        )
+        if row_boundaries is None:
+            result, targets = kernel_metadata(result), kernel_metadata(targets)
+        return Batch(inputs=result, targets=targets, metadata=metadata)
 
     def _input_length(self, value: HistoryInput, input_name: str | None) -> int:
         if input_name is None:

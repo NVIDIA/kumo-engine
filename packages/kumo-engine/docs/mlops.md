@@ -145,6 +145,34 @@ table = kumo.TrainingTable.load_from_connector(cfg, path=f"training_tables/{tabl
 
 `location=` loads the version an alias (or `version=`) names from the tracker's registry, one way on every platform. A loaded model is a `Trainer`; its `result` is the `TrainingResult` (`.id`, `.manifest`, `.metrics`, `.scoring_defaults`, `.holdout_df()`).
 
+Snapshots use the existing `kumo_snapshot.json` export format, including its
+native file manifest, checksums, provenance, and generation directory.
+Training tables are stored as labeled Parquet rows with a `SPLIT` column and
+provenance under `training_tables/<id>/`, just like explicit row exports.
+
+[Ray preparation](../README.md#prepare-artifacts-on-ray) preserves those public
+export formats. Every generation call produces rows anew; existing training-table
+objects remain reusable across fits. Ingestion remains part of `Trainer.fit()`.
+Without a cluster, fit ingests locally. With a cluster, fit requests ingestion on
+the producer and waits for validated native extensions on all targeted nodes.
+
+Driver validation/export and producer recovery reuse the existing row export
+under `training_tables/<id>/`; there is no separate cluster row bundle or second
+row upload. Rows are not broadcast to sampling nodes. Native extensions are stored
+separately under
+`native_training_tables/<fit-id>/` and bound to the snapshot selected by the fit.
+Only these native extension bundles use inventories. Existing snapshot exports and
+MLOps row exports retain their formats. Ingestion and transfer failures propagate
+regardless of the model-tracking `on_error` policy. Storage publication commits
+before all replica acknowledgements finish: a failed replication call can leave
+a valid committed artifact that a retry reuses. Abort notifications apply only
+to uncommitted publication attempts; replicas discard their abandoned staging
+files after active downloads stop.
+
+ComputeCluster assumes a trusted Ray cluster. The producer and its replicas share
+its configured MLOps connector and authentication. The loading handle asks the
+producer for a node-local replica, then loads artifacts directly from that replica.
+
 ## Train and register
 
 `fit` inside the block stores the bundle under `models/<id>/`, records the fit as one run (a child run per hyperparameter-search trial attempt on MLflow, `trial-<n>-attempt-<m>/` names inside the run on Snowflake), and registers the model as a new version of the registry location, moving its alias to it.
@@ -404,7 +432,12 @@ On a stage root, `LIST @DB.SCHEMA.STAGE/kumo/predictions/` names the same direct
 
 Both platforms monitor the evaluated rows exported to a table with `write_mode=WriteMode.APPEND` (required for both: it adds `PREDICTION_ID` and `BUNDLE_ID`, so the table keeps every evaluation); neither monitors link prediction, ranking, multilabel or forecasting outputs. The recipes below cover binary classification and regression; for multiclass, Snowflake needs string `CLASS` and `TARGET` columns (untested). They have no baseline table: drift against training comes from kumo's `score_drift` (`drift/*` on the prediction run), so Databricks drifts day over day and Snowflake reports realized quality only. Both recipes are untested until re-run without a baseline.
 
-**Databricks (Data Quality Monitoring, inference log; the `databricks` extra installs a databricks-sdk with this API).** The classification monitor reads `TARGET_PRED`, so the run needs a threshold (passed or stored):
+**Databricks (Data Quality Monitoring, inference log).** The monitor calls need `databricks-sdk>=0.68`: add it to the `%pip install` that installs kumo-engine (see the [Quickstart](#databricks)).
+
+> [!NOTE]
+> On Runtime 17.3 LTS ML, this upgrades protobuf to 7.x, which the runtime's Feature Engineering client doesn't support, so `databricks.feature_engineering` fails to import in that notebook. To avoid that, run the `WorkspaceClient` calls in a separate notebook or job task that installs only `databricks-sdk>=0.68`.
+
+The classification monitor reads `TARGET_PRED`, so the run needs a threshold (passed or stored):
 
 ```python
 from databricks.sdk import WorkspaceClient
@@ -478,7 +511,7 @@ snowflake = SnowflakeTracking(SnowflakeConnector(warehouse="<wh>", database="ML"
    - **SageMaker Unified Studio**: in an IAM-mode domain (tested), the project's MLflow page only lists servers connected to the project: Connect Tracking Server with its ARN. AWS documents Create MLflow Tracking Server and Create MLflow App on that page for other domains, deleted with the project (untested here).
    - **Anywhere**, with your own credentials: `aws sagemaker create-presigned-mlflow-tracking-server-url --tracking-server-name <name>` prints a one-time URL valid for 5 minutes; it needs `sagemaker:CreatePresignedMlflowTrackingServerUrl` and `sagemaker-mlflow:AccessUI`.
    - **MLflow App** instead of a server: `aws sagemaker create-mlflow-app --name <name> --artifact-store-uri s3://<bucket>/mlflow --role-arn <app role ARN>` (ready at `Created`, about 5 minutes); pass its ARN as the target. The UI: `aws sagemaker create-presigned-mlflow-app-url --arn <arn>` (needs `sagemaker:CreatePresignedMlflowAppUrl`), then pick the workspace `default`.
-5. In a SageMaker notebook, use a Python 3.11+ kernel with the wheel installed by path (`pip install --find-links <wheel dir> "<wheel dir>/<kumo_engine wheel>[mlflow,sagemaker,s3,text]" ipykernel ipywidgets`, then `python -m ipykernel install --user --name kumo-engine`); `SageMakerMLflow(arn)` uses the notebook's role. Notebook instances need the AL2023 platform (`notebook-al2023-v1`): the wheel needs glibc 2.34.
+5. In a SageMaker notebook, set up the kernel as described under [Install](#install) (SageMaker notebooks). `SageMakerMLflow(arn)` uses the notebook's role.
 
 ## Reference
 
@@ -487,7 +520,17 @@ snowflake = SnowflakeTracking(SnowflakeConnector(warehouse="<wh>", database="ML"
 - Install the engine wheel by path, `pip install "<wheel dir>/<kumo_engine wheel>[mlflow]"`. PyPI's `kumo-engine` is the 1.0.0 release, which predates the MLOps API, and a bare `kumo-engine[mlflow]` resolves to it over a dev wheel; with it installed, `kumo.MLOps` raises `AttributeError: module 'kumo.engine' has no attribute 'MLOps'` and `pip show kumo-engine` says 1.0.0. The wheel `scripts/build_wheel.sh` builds bundles kumo-core, kumo-api, kumo-pql, DiskGraph and the connector packages; with separately built wheels, add `--find-links <wheel dir>`.
 - **GPU:** on a plain GPU VM or SageMaker image, install a torch build that matches the NVIDIA driver first, e.g. `pip install --index-url https://download.pytorch.org/whl/cu126 "torch==2.12.*" torchvision`. PyPI's default torch is built for a recent CUDA (`torch.version.cuda`; CUDA 13 needs driver ≥ 580); cu126 runs on ≥ 525.60. With `accelerator="auto"`, a torch that cannot use the driver runs on CPU: check `torch.cuda.is_available()`.
 - **Databricks:** Runtime 17.3 LTS ML or later keeps its torch, torchvision and pyarrow (kumo-engine accepts pyarrow 16 through 24; a custom CA bundle for S3 needs 21 or later). On 16.4 LTS ML pip replaces torch and breaks torchvision. The parent folder of an experiment path must exist. Outside Databricks, registering in or loading from Unity Catalog also needs the extra for the cloud the workspace runs on: `s3` (AWS), `adls` (Azure) or `gcs` (GCP). Without it, the error names the missing client and the extra that installs it.
+- **SageMaker notebooks:** install the engine in a clean virtual environment with its own Jupyter kernel, so its dependencies don't conflict with the packages the image ships. Notebook instances need the `notebook-al2023-v2` platform (Python 3.12): the wheel needs glibc 2.34 and Python 3.11 or later. On a notebook instance only `/home/ec2-user/SageMaker` survives a stop, so the steps create the environment there; repeat step 3 after each start.
+
+  Set up interactive notebooks from a terminal.
+
+  1. Create a clean environment from Python 3.11 or later (check `python3 --version`): `python3 -m venv ~/SageMaker/kumo-engine-venv`.
+  2. On CPU instances, install PyTorch first with `~/SageMaker/kumo-engine-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.7,<3"` to avoid PyPI's large CUDA build. On GPU instances, install the driver-compatible build described above into the virtual environment. Then run `~/SageMaker/kumo-engine-venv/bin/python -m pip install --find-links "<wheel dir>" "<wheel dir>/<kumo_engine wheel>[sagemaker,text]" ipykernel ipywidgets`.
+  3. Run `~/SageMaker/kumo-engine-venv/bin/python -m ipykernel install --user --name kumo-engine --display-name "Kumo Engine"`, then select the **Kumo Engine** kernel in the notebook.
+
+  For notebook jobs, use `NotebookJobStep(initialization_script=..., kernel_name="kumo-engine")` with a SageMaker Distribution image (tested: 3.6.1 CPU). The job runs in its own container, so upload the wheel to S3 and have the initialization script download it and run steps 1–3. The job's execution role needs read access to the wheel's S3 path. Notebook jobs cannot restart the kernel, so put the installation in the initialization script.
 - **Disk:** `kumo.configure(scratch_dir=...)` holds snapshots, tables and bundles; Python's own temporary files (multiprocessing) follow `TMPDIR`, so point both at a large local disk.
+- **TensorBoard (optional):** when `tensorboard` is installed, training also writes per-epoch train and validation metrics, test metrics when a trial is evaluated on the test split, and the learning rate every 50 steps (`params/learning_rate`). Each trial's directory under `trainer.scratch_dir` has a `tensorboard` folder. View the logs with `tensorboard --logdir <trainer.scratch_dir>`, or in a notebook with `%load_ext tensorboard` and `%tensorboard --logdir <trainer.scratch_dir>`. Event files stay in the scratch directory. Exported bundles and MLflow runs omit them.
 - **MLflow:** the `mlflow` extra installs `mlflow-skinny` 3.5 or later (Databricks Runtime 17.3 ships 3.0.1, which `%pip` upgrades); a 3.x client works against SageMaker's MLflow 3.0 servers.
 - **SageMaker serving:** MLflow's stock serving containers cannot install kumo-engine; on SageMaker endpoints serve with `-m /opt/ml/model -p 8080`. GPU endpoints need a driver for CUDA 12.6 (set `InferenceAmiVersion`, e.g. `al2023-ami-sagemaker-inference-gpu-4-1`); batch transform takes JSON (`dataframe_split` plus `params`).
 

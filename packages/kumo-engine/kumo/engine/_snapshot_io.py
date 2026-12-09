@@ -15,10 +15,22 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from kumo_core.artifacts import PROVENANCE_FILE
 from pyarrow.fs import FileSystem
+
+if TYPE_CHECKING:
+    from kumo.engine._artifact_repository import Observer
 
 _FORMAT = 1
 _MANIFEST = 'kumo_snapshot.json'
@@ -205,30 +217,23 @@ def export_location(snapshot: Any, path: str) -> str:
     return f"{path.rstrip('/')}/{graph_key}/{data_version[:16]}"
 
 
-def store(snapshot: Any, settings: Any) -> None:
-    from kumo.engine._manifest import SnapshotManifest
-    from kumo.engine._mlops import snapshot_path
+def export(snapshot: Any, connector: Any, path: str,
+           observer: Optional['Observer'] = None) -> str:
+    """Export a snapshot and notify any active cluster replicas as files finish.
 
-    try:
-        settings.locate(Path(snapshot.index_path) / PROVENANCE_FILE,
-                        SnapshotManifest, snapshot_path(snapshot))
-        connector = settings.root.connector
-        path = settings.root.location('snapshots')
-        filesystem, root = _location(connector,
-                                     export_location(snapshot, path))
-        try:
-            marker = _read_json(filesystem, f'{root}/{_MANIFEST}')
-        except ValueError:
-            marker = None
-        if not (isinstance(marker, dict) and marker.get('format') == _FORMAT
-                and marker.get('snapshot_id') == snapshot.id):
-            export(snapshot, connector, path)
-    except Exception as error:
-        raise RuntimeError(f"Could not store snapshot {snapshot.id} under the "
-                           f"artifact root: {error}") from error
+    Args:
+        snapshot: Complete local native snapshot.
+        connector: Destination storage connector.
+        path: Parent directory for graph/version exports.
+        observer: Optional callback for completed publication events.
 
+    Returns:
+        Snapshot export location within the destination connector.
 
-def export(snapshot: Any, connector: Any, path: str) -> str:
+    Raises:
+        OSError: A payload or manifest cannot be published.
+        ValueError: Snapshot files or metadata are invalid.
+    """
     from diskgraph import snapshot_range_checksums
 
     from kumo.engine._provenance import environment
@@ -246,6 +251,11 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
     generation = uuid.uuid4().hex
     filesystem, root = _location(connector, location)
     base = f'{root}/{generation}'
+    from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
+
+    handle = ArtifactHandle('snapshot', snapshot.id, generation, location)
+    if observer is not None:
+        observer(ArtifactEvent('start', handle))
 
     def upload(client: FileSystem, name: str, stop: threading.Event) -> None:
         size = sizes[name]
@@ -258,37 +268,46 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
                     raise OSError(f'{source / name} changed while it was '
                                   'exported')
                 writer.write(chunk)
+        if observer is not None:
+            observer(ArtifactEvent('file', handle, name, size))
 
-    names = sorted(sizes, key=lambda name: -sizes[name])
-    with ThreadPoolExecutor(1) as pool:
-        checksums = pool.submit(snapshot_range_checksums, str(source),
-                                _RANGE_BYTES)
-        _transfer(connector, location, names,
-                  [sizes[name] for name in names], upload, 'export')
-        crc32 = checksums.result()
-    _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
-    _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
-    event_cfg = source / _EVENT_TABLE_GRAPH_CONFIG_FILE
-    if event_cfg.is_file():
-        _write(filesystem, f'{base}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
-               event_cfg.read_bytes())
-    marker = {
-        'format': _FORMAT,
-        'snapshot_id': snapshot.id,
-        'generation': generation,
-        'graph_key': graph_key,
-        'data_version': data_version,
-        'index_manifest': _fingerprint(index_manifest),
-        'graph_config': snapshot.graph_config,
-        'environment': environment().to_dict(),
-        'range_bytes': _RANGE_BYTES,
-        'crc32': crc32,
-    }
-    _commit(filesystem, root, generation, json.dumps(marker).encode())
+    try:
+        names = sorted(sizes, key=lambda name: -sizes[name])
+        with ThreadPoolExecutor(1) as pool:
+            checksums = pool.submit(snapshot_range_checksums, str(source),
+                                    _RANGE_BYTES)
+            _transfer(connector, location, names,
+                      [sizes[name] for name in names], upload, 'export')
+            crc32 = checksums.result()
+        _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
+        _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+        event_cfg = source / _EVENT_TABLE_GRAPH_CONFIG_FILE
+        if event_cfg.is_file():
+            _write(filesystem, f'{base}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+                   event_cfg.read_bytes())
+        marker = {
+            'format': _FORMAT,
+            'snapshot_id': snapshot.id,
+            'generation': generation,
+            'graph_key': graph_key,
+            'data_version': data_version,
+            'index_manifest': _fingerprint(index_manifest),
+            'graph_config': snapshot.graph_config,
+            'environment': environment().to_dict(),
+            'range_bytes': _RANGE_BYTES,
+            'crc32': crc32,
+        }
+        _commit(filesystem, root, generation, json.dumps(marker).encode())
+    except BaseException:
+        if observer is not None:
+            observer(ArtifactEvent('abort', handle))
+        raise
+    if observer is not None:
+        observer(ArtifactEvent('commit', handle))
     try:
         (source / _EXPORT_IDENTITY).write_text(export_identity(marker))
-    except OSError:
-        pass
+    except OSError as error:
+        logger.warning('Could not cache snapshot export identity: %s', error)
     return location
 
 

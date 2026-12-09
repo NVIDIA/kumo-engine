@@ -60,12 +60,12 @@ variable "docker_registry" {
 
 variable "temporal_server_image" {
   type    = string
-  default = "temporalio/server:1.31.1"
+  default = "temporalio/server:1.31.6"
 }
 
 variable "temporal_admin_tools_image" {
   type    = string
-  default = "temporalio/admin-tools:1.31.1"
+  default = "temporalio/admin-tools:1.31.6"
 }
 
 # AWS credentials for ECR access during build.

@@ -86,12 +86,12 @@ With pip, first choose a compatible PyTorch build from the
 then install the engine. For example, for CPU-only use:
 
 ```bash
-pip install "torch>=2.9,<2.13" --index-url https://download.pytorch.org/whl/cpu
+pip install "torch>=2.7,<3" --index-url https://download.pytorch.org/whl/cpu
 pip install "kumo-engine[pytorch]"
 ```
 
 For CUDA 13.0, use the `https://download.pytorch.org/whl/cu130` index instead.
-A compatible PyTorch already installed satisfies the engine's requirement.
+If the environment already has PyTorch 2.7 or later (Databricks Runtime ML, for example), skip the first step and keep it, along with its torchvision and torchaudio.
 With uv, select the build directly:
 
 ```bash
@@ -269,3 +269,33 @@ python -m pytest -q
 ```
 
 Tests that need DiskGraph skip if it can't be imported, and tests that need a GPU skip without one. Pass `--require-imports` to make a skip caused by a missing dependency fail instead. `python -m conformance --engine all` checks the [behavior guarantees](conformance/README.md) on both engines, `python -m pytest -m notebook` runs the example notebooks, and [e2e/README.md](e2e/README.md) explains the opt-in end-to-end runs.
+
+### Grouped native sequence retrieval
+
+`task.batches(output_format="model", retrieval_group_size=8)` can share native
+history retrieval and encoding across up to eight existing logical minibatches.
+Their anchor order, token budgets, shuffle, targets and optimizer-step boundaries
+stay unchanged. Fixed and native length-planned sequence batches can use padded
+or packed output. Large value buffers are shared by minibatch views; small offsets
+and provenance arrays are rebased as needed. Retaining views also retains their
+backing group, so consumers should keep their usual bounded lookahead.
+
+Grouping is an execution option, separate from fitted artifacts. It defaults to
+one and does not combine graph sampling: hybrid inputs keep a separate graph for
+each logical minibatch. Rank padding, inspection, graph-only and currently
+unsupported mixed-input planning cases keep their ordinary execution paths.
+
+An experimental `model_adapter` may implement
+`encode_input(name, input_spec, encode_tokens, sample_offsets)`. The zero-argument
+`encode_tokens` callable reuses this task's fitted encoder and returns its flat
+encoded token buffers; it does not refit or create a persistent token cache.
+Return `NotImplemented` to retain the default output. Adapter-owned sequence
+outputs used with grouping implement `slice_samples(start, stop)` to restore
+logical minibatches. Consume those outputs with their companion model adapter.
+Inputs producing masking/next-token targets retain the ordinary shared assembly.
+
+A compatible adapter may also implement `prepare_group(batch, sizes)`. It
+receives the assembled group and the original minibatch sizes in order. Return
+`NotImplemented` for the ordinary path or return the input mapping consumed by
+the companion adapter, with `slice_samples(start, stop)` on custom sequence
+values. Preserve minibatch-local shapes and any inputs referenced by targets.

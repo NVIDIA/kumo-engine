@@ -8,9 +8,12 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from kumo_core.train.autoregression import (
     AUTOREGRESSION_COL,
@@ -112,3 +115,120 @@ def iter_export_parts(
 
 def export_train_table(bundle_dir: str, output_dir: str) -> list[str]:
     return list(iter_export_parts(bundle_dir, output_dir))
+
+
+def bundle_metadata(bundle_dir: str) -> dict[str, str]:
+    """Capture native preparation metadata without copying row payloads.
+
+    Args:
+        bundle_dir: Prepared native training-table directory.
+
+    Returns:
+        Original JSON sidecar text, preserving its recorded checksums.
+
+    Raises:
+        OSError: Required ingest metadata or the native manifest cannot be read.
+    """
+    root = Path(bundle_dir)
+    names = (
+        INGEST_SPEC,
+        "manifest.json",
+        "stats.json",
+        "split_stats.json",
+        "train_table_col_stats.json",
+    )
+    return {
+        name: (root / name).read_text()
+        for name in names
+        if name in (INGEST_SPEC, "manifest.json") or (root / name).is_file()
+    }
+
+
+def restore_train_table(
+    parts: list[str],
+    filesystem: FileSystem,
+    output_dir: str,
+    metadata: Mapping[str, str],
+) -> None:
+    """Restore prepared rows and splits without graph-dependent processing.
+
+    Args:
+        parts: Exported split-labeled Parquet paths in stable order.
+        filesystem: Filesystem containing those paths.
+        output_dir: New local directory for the reconstructed native bundle.
+        metadata: Original native JSON sidecars from :func:`bundle_metadata`.
+
+    Raises:
+        ValueError: The export has inconsistent schemas, splits or row counts.
+        OSError: A required file cannot be read or written.
+    """
+    if INGEST_SPEC not in metadata or "manifest.json" not in metadata:
+        raise ValueError("Export lacks native preparation metadata.")
+    spec = json.loads(metadata[INGEST_SPEC])
+    manifest = json.loads(metadata["manifest.json"])
+    stages = spec.get("split_stages") or []
+    if not parts or not stages or any(s["key"] not in STAGE_SPLITS for s in stages):
+        raise ValueError("Export lacks prepared training-table stages.")
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=False)
+    schema = pq.read_schema(parts[0], filesystem=filesystem)
+    if SPLIT_COLUMN not in schema.names:
+        raise ValueError("Export lacks its SPLIT column.")
+    seed_schema = schema.remove(schema.get_field_index(SPLIT_COLUMN))
+    counts = {s["key"]: 0 for s in stages}
+    stage_paths = {key: f"{key}_seeds/part-00000.parquet" for key in counts}
+    with ExitStack() as stack:
+        writers = {}
+        for key, relative in stage_paths.items():
+            path = root / relative
+            path.parent.mkdir()
+            writers[key] = stack.enter_context(pq.ParquetWriter(path, seed_schema))
+        for part in parts:
+            with pq.ParquetFile(part, filesystem=filesystem) as source:
+                if source.schema_arrow != schema:
+                    raise ValueError("Exported training-table schemas do not match.")
+                for batch in source.iter_batches():
+                    split = batch.column(SPLIT_COLUMN)
+                    matched_rows = 0
+                    for key, writer in writers.items():
+                        selected = batch.filter(
+                            pc.call_function(
+                                "equal", [split, pa.scalar(STAGE_SPLITS[key])]
+                            )
+                        )
+                        if selected.num_rows:
+                            writer.write_batch(selected.select(seed_schema.names))
+                            counts[key] += selected.num_rows
+                            matched_rows += selected.num_rows
+                    if matched_rows != batch.num_rows:
+                        raise ValueError("Export contains invalid SPLIT values.")
+    dataset = root / "tt.parquet"
+    dataset.mkdir()
+    dataset_parts = []
+    dataset_bytes = 0
+    for index, stage in enumerate(stages):
+        key = stage["key"]
+        if counts[key] != stage["row_count"]:
+            raise ValueError(
+                f"Exported {key} row count does not match preparation metadata."
+            )
+        relative = stage_paths[key]
+        size = (root / relative).stat().st_size
+        dataset_bytes += size
+        entry = {"path": relative, "size_bytes": size, "row_count": counts[key]}
+        stage["parts"] = [relative]
+        stage["artifact_inventory"]["parts"] = [entry]
+        dataset_relative = f"tt.parquet/part-{index:05d}.parquet"
+        os.link(root / relative, root / dataset_relative)
+        dataset_parts.append({**entry, "path": dataset_relative})
+    manifest["row_count"] = sum(counts.values())
+    manifest["train_table"].update(
+        row_count=manifest["row_count"],
+        size_bytes=dataset_bytes,
+        parts=dataset_parts,
+    )
+    for name, content in metadata.items():
+        if name not in (INGEST_SPEC, "manifest.json"):
+            (root / name).write_text(content)
+    (root / INGEST_SPEC).write_text(json.dumps(spec))
+    (root / "manifest.json").write_text(json.dumps(manifest))

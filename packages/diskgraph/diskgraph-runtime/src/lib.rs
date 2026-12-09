@@ -1839,6 +1839,39 @@ impl RuntimeBatchIterator {
         ).map_err(RuntimeError::from)
     }
 
+    /// Retrieve history for several existing logical minibatches together.
+    /// Graph sampling keeps its original per-minibatch calls and seed order.
+    pub fn sample_history_group(
+        &self,
+        batches: &[Vec<u64>],
+    ) -> Result<(RuntimeBatch, Vec<RuntimeBatch>)> {
+        let ids: Vec<_> = batches.iter().flatten().copied().collect();
+        if ids.is_empty() {
+            return Err(RuntimeError::config("history group cannot be empty"));
+        }
+        let sampled = self.engine.sample_runtime_batch(
+            self.reader.as_ref(), &self.stage_table_catalog_key, &ids,
+            diskgraph_core::dataset::DatasetId::nil(), &SamplingPlan { layers: Vec::new() }, &self.flags,
+            None, self.entity_node_type.as_deref(), None, self.use_seed_timestamps, None,
+            self.pseudo_time.as_ref().map(PseudoTimeSeed::filter),
+            Some(Arc::clone(&self.feature_projection)),
+        ).map_err(RuntimeError::from)?;
+        let mut group = RuntimeBatch::from(sampled);
+        if let Some(history) = &self.history {
+            history.execute(&mut group)?;
+        }
+        let graphs = if self.plan.layers.is_empty() && self.neighborhoods.is_empty() {
+            Vec::new()
+        } else {
+            batches.iter().map(|ids| {
+                let mut batch = RuntimeBatch::from(self.sample_request_output(ids)?);
+                self.add_neighborhoods(&mut batch)?;
+                Ok(batch)
+            }).collect::<Result<Vec<_>>>()?
+        };
+        Ok((group, graphs))
+    }
+
     /// Select the next logical batch without touching graph features or adjacency.
     pub fn next_seed_ids(&mut self) -> Result<Option<Vec<u64>>> {
         self.seeds.next_seed_ids()

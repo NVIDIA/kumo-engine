@@ -268,14 +268,14 @@ def test_record_sources_false_keeps_table_names_only(make_snapshot,
     assert redacted.record_sources is False
 
     full = make_snapshot(record_sources=True)
-    assert full == redacted
+    assert full.id != redacted.id
     assert full.record_sources is True
     assert full.manifest.parents.source_tables['ents'].location == str(
         (tmp_path / 'data' / 'ents.parquet').resolve())
-    assert full.manifest.created_at == redacted.manifest.created_at
+    assert redacted.manifest.record_sources is False
 
 
-def test_toggling_record_sources_keeps_unknown_parent_fields(make_snapshot):
+def test_redaction_does_not_rewrite_existing_provenance(make_snapshot):
     written = make_snapshot(30).index_path / PROVENANCE_FILE
     data = json.loads(written.read_text())
     data['parents']['future'] = {'kept': True}
@@ -283,4 +283,5 @@ def test_toggling_record_sources_keeps_unknown_parent_fields(make_snapshot):
 
     redacted = make_snapshot(record_sources=False)
     assert redacted.manifest.record_sources is False
-    assert redacted.manifest.parents.extra == {'future': {'kept': True}}
+    assert json.loads(written.read_text()) == data
+    assert redacted.index_path != written.parent
