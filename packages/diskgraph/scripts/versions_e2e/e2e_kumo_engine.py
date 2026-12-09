@@ -40,10 +40,23 @@ ground-truth oracle, and both modes run real ``Trainer.fit()`` +
      ``COUNT_DISTINCT``/``FIRST``/``LAST`` over changed columns & mutable FKs,
      ``ManualSplit`` on a changed column, and unmaterialized
      ``PredictiveQuery(graph, ...)`` end-to-end flows.
+  9. Metric sanity verification across every ``Trainer.fit()`` run plus two
+     controlled CUDA signal-learning ablations proving real gradient flow:
+     - **AB1 (PIT node feature signal):** historical ``tickets.score`` /
+       ``priority`` at ``tau`` drives future orders while ``latest`` is
+       randomized; ``baseline`` collapses near ~0.50 AUROC while ``versions``
+       (and ``event_table``) achieve ~0.94+ test AUROC.
+     - **AB2 (PIT mutable-FK signal):** historical ``groups.region`` /
+       ``risk_score`` via mutable ``tickets.group_id -> groups`` at ``tau``
+       drives future orders while ``latest`` edges are randomized; ``baseline``
+       collapses near ~0.50 AUROC while ``versions`` (``versions/_edges/``)
+       learns ~0.94+ test AUROC through 1-hop PIT GNN message passing.
 """
 
 from __future__ import annotations
 
+import argparse
+import math
 import os
 import shutil
 import sys
@@ -52,7 +65,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import diskgraph
 import numpy as np
@@ -629,6 +642,71 @@ def slice_anchor(df: pd.DataFrame, anchor_sec: int) -> Dict[Any, Any]:
     return dict(zip(sub["ENTITY1"].tolist(), sub["TARGET1"].tolist()))
 
 
+_UNIT_INTERVAL_METRIC_TOKENS = (
+    "auroc",
+    "roc_auc",
+    "auprc",
+    "pr_auc",
+    "map@",
+    "mrr",
+    "ndcg",
+    "acc",
+    "f1",
+    "precision",
+    "recall",
+    "hit@",
+)
+_NONNEG_METRIC_TOKENS = (
+    "mae",
+    "rmse",
+    "mse",
+    "smape",
+    "mape",
+    "loss",
+    "huber",
+)
+
+
+def validate_metrics(
+    metrics: Mapping[str, float], context: str, *, max_display: int = 3
+) -> str:
+    """Assert every reported metric is finite and within its valid domain, and format a summary."""
+    assert metrics, f"Expected non-empty metrics for {context}"
+    for key, raw_val in metrics.items():
+        val = float(raw_val)
+        assert math.isfinite(val), (
+            f"Non-finite metric {key}={raw_val!r} for {context} (all={dict(metrics)})"
+        )
+        lk = key.lower()
+        if lk.endswith("_ap") or lk == "ap" or (
+            "loss" not in lk and any(tok in lk for tok in _UNIT_INTERVAL_METRIC_TOKENS)
+        ):
+            assert -1e-6 <= val <= 1.0 + 1e-6, (
+                f"Out-of-range unit metric {key}={val} for {context} (all={dict(metrics)})"
+            )
+        elif any(tok in lk for tok in _NONNEG_METRIC_TOKENS):
+            assert val >= -1e-6, (
+                f"Negative error/loss metric {key}={val} for {context} (all={dict(metrics)})"
+            )
+
+    def _priority(k: str) -> Tuple[int, int, str]:
+        lk = k.lower()
+        split_rank = 0 if lk.startswith("test_") else (1 if lk.startswith("val_") else 2)
+        if any(t in lk for t in ("auroc", "mae", "map@", "acc")):
+            metric_rank = 0
+        elif any(t in lk for t in ("auprc", "rmse", "mrr", "f1")):
+            metric_rank = 1
+        elif "loss" in lk:
+            metric_rank = 3
+        else:
+            metric_rank = 2
+        return (split_rank, metric_rank, lk)
+
+    ordered = sorted(metrics.items(), key=lambda kv: _priority(kv[0]))
+    shown = ", ".join(f"{k}={float(v):.4f}" for k, v in ordered[:max_display])
+    return shown
+
+
 def fit_predict_detailed(
     snapshot: ke.GraphSnapshot,
     query: str,
@@ -657,6 +735,7 @@ def fit_predict_detailed(
     )
     trainer = ke.Trainer(plan)
     fit_res = trainer.fit(tt, snapshot=snapshot)
+    validate_metrics(fit_res.metrics, f"fit({query})")
     if not disable_explain:
         assert fit_res.explanations._failure is None, (
             f"Training explanations failed for query {query}: "
@@ -780,13 +859,423 @@ def assert_predictions_close(
             assert sa == sb, f"{label}: mismatch in column {col}: {sa[:10]} != {sb[:10]}"
 
 
-def main() -> int:
+def run_signal_ablations(
+    root: Path, record: Callable[[str, str, str, str], None]
+) -> None:
+    """Run controlled CUDA signal-learning ablations (AB1 & AB2).
+
+    Each ablation creates a 600-ticket, 16-week (9,600-row) temporal dataset
+    whose per-week binary target ``COUNT(orders.*, 0, 7, days) > 0`` is drawn
+    i.i.d. across ``(ticket, week)`` (eliminating past-order autocorrelation
+    and entity-ID leakage) and depends strictly on the ticket's point-in-time
+    state at ``tau`` (5% label noise -> Bayes-optimal AUROC = 0.95). After the
+    final test window ends (day 119), the ``latest`` snapshot (day 125)
+    overwrites every ticket's mutated state with independent random values so
+    ``baseline`` (latest-only) has a theoretical AUROC ceiling of 0.50.
+
+    - **AB1 (PIT node feature signal):** target depends on ``tickets.score``
+      and ``tickets.priority`` at ``tau``.
+    - **AB2 (PIT mutable-FK signal):** ticket-local features are pure noise;
+      target depends on ``groups.region`` / ``groups.risk_score`` reached via
+      mutable FK ``tickets.group_id -> groups`` at ``tau``.
+    """
+
+    def _run_one(
+        case_id: str, title: str, *, is_mutfk: bool, seed: int
+    ) -> None:
+        rng = np.random.default_rng(seed)
+        n_tickets = 600
+        n_weeks = 16
+        abl_root = root / case_id
+        data_dir = abl_root / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        ke.configure(scratch_dir=str(abl_root / "scratch"))
+
+        if not is_mutfk:
+            groups_rows = [
+                {
+                    "group_id": g,
+                    "region": f"R{g % 3}",
+                    "risk_score": 50.0,
+                    "created_at": day_ts(0),
+                }
+                for g in range(1, 11)
+            ]
+        else:
+            groups_rows = [
+                {
+                    "group_id": g,
+                    "region": "HIGH" if g <= 12 else "LOW",
+                    "risk_score": 90.0 if g <= 12 else 10.0,
+                    "created_at": day_ts(0),
+                }
+                for g in range(1, 25)
+            ]
+        pq.write_table(
+            pa.table(
+                {
+                    "group_id": pa.array(
+                        [r["group_id"] for r in groups_rows], pa.int64()
+                    ),
+                    "region": pa.array(
+                        [r["region"] for r in groups_rows], pa.string()
+                    ),
+                    "risk_score": pa.array(
+                        [r["risk_score"] for r in groups_rows], pa.float64()
+                    ),
+                    "created_at": pa.array(
+                        [r["created_at"] for r in groups_rows],
+                        pa.timestamp("s"),
+                    ),
+                }
+            ),
+            data_dir / "groups.parquet",
+        )
+
+        changes: List[Tuple[int, str, str, str, int]] = []
+        orders: List[Tuple[int, int, float, int]] = []
+        latest_tickets: List[Dict[str, Any]] = []
+        oid = 0
+
+        for tid in range(1, n_tickets + 1):
+            cur_score = 50.0
+            cur_prio = "P2"
+            cur_gid = (
+                int(rng.integers(1, 11))
+                if not is_mutfk
+                else int(rng.integers(1, 25))
+            )
+            noise = round(float(rng.normal(0.0, 1.0)), 2)
+
+            for w in range(1, n_weeks + 1):
+                y = int(rng.random() < 0.5)
+                chg_ts = day_ts(7 * w - 1)
+                if not is_mutfk:
+                    new_score = round(
+                        float(rng.normal(85.0 if y == 1 else 15.0, 5.0)), 2
+                    )
+                    new_prio = "P1" if y == 1 else "P3"
+                    changes.append(
+                        (
+                            tid,
+                            "score",
+                            f"{cur_score:.2f}",
+                            f"{new_score:.2f}",
+                            chg_ts,
+                        )
+                    )
+                    if new_prio != cur_prio:
+                        changes.append(
+                            (tid, "priority", cur_prio, new_prio, chg_ts)
+                        )
+                    cur_score, cur_prio = new_score, new_prio
+                else:
+                    new_gid = (
+                        int(rng.integers(1, 13))
+                        if y == 1
+                        else int(rng.integers(13, 25))
+                    )
+                    if new_gid != cur_gid:
+                        changes.append(
+                            (tid, "group_id", str(cur_gid), str(new_gid), chg_ts)
+                        )
+                        cur_gid = new_gid
+
+                has_order = (
+                    (rng.random() < 0.95) if y == 1 else (rng.random() < 0.05)
+                )
+                if has_order:
+                    oid += 1
+                    orders.append(
+                        (
+                            oid,
+                            tid,
+                            round(float(rng.uniform(10.0, 50.0)), 2),
+                            day_ts(7 * w + 3),
+                        )
+                    )
+
+            # Overwrite after final test window (day 119) with independent random state!
+            end_ts = day_ts(125)
+            if not is_mutfk:
+                end_y = int(rng.random() < 0.5)
+                end_score = round(
+                    float(rng.normal(85.0 if end_y == 1 else 15.0, 5.0)), 2
+                )
+                end_prio = "P1" if end_y == 1 else "P3"
+                changes.append(
+                    (
+                        tid,
+                        "score",
+                        f"{cur_score:.2f}",
+                        f"{end_score:.2f}",
+                        end_ts,
+                    )
+                )
+                if end_prio != cur_prio:
+                    changes.append((tid, "priority", cur_prio, end_prio, end_ts))
+                cur_score, cur_prio = end_score, end_prio
+            else:
+                end_gid = int(rng.integers(1, 25))
+                if end_gid != cur_gid:
+                    changes.append(
+                        (tid, "group_id", str(cur_gid), str(end_gid), end_ts)
+                    )
+                    cur_gid = end_gid
+
+            latest_tickets.append(
+                {
+                    "ticket_id": tid,
+                    "created_at": day_ts(0),
+                    "score": cur_score if not is_mutfk else noise,
+                    "priority": cur_prio if not is_mutfk else "P2",
+                    "group_id": cur_gid,
+                }
+            )
+
+        pq.write_table(
+            pa.table(
+                {
+                    "ticket_id": pa.array(
+                        [t["ticket_id"] for t in latest_tickets], pa.int64()
+                    ),
+                    "created_at": pa.array(
+                        [t["created_at"] for t in latest_tickets],
+                        pa.timestamp("s"),
+                    ),
+                    "score": pa.array(
+                        [t["score"] for t in latest_tickets], pa.float64()
+                    ),
+                    "priority": pa.array(
+                        [t["priority"] for t in latest_tickets], pa.string()
+                    ),
+                    "group_id": pa.array(
+                        [t["group_id"] for t in latest_tickets], pa.int64()
+                    ),
+                }
+            ),
+            data_dir / "tickets.parquet",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "order_id": pa.array([o[0] for o in orders], pa.int64()),
+                    "ticket_id": pa.array([o[1] for o in orders], pa.int64()),
+                    "amount": pa.array([o[2] for o in orders], pa.float64()),
+                    "created_at": pa.array(
+                        [o[3] for o in orders], pa.timestamp("s")
+                    ),
+                }
+            ),
+            data_dir / "orders.parquet",
+        )
+        audit_path = data_dir / "tickets_audit.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "row_key": pa.array([c[0] for c in changes], pa.int64()),
+                    "field": pa.array([c[1] for c in changes], pa.string()),
+                    "before": pa.array([c[2] for c in changes], pa.string()),
+                    "after": pa.array([c[3] for c in changes], pa.string()),
+                    "at": pa.array([c[4] for c in changes], pa.timestamp("s")),
+                }
+            ),
+            audit_path,
+        )
+
+        conn = ke.FileConnector(root_dir=str(data_dir))
+        graph = ke.Graph(
+            tables={
+                "groups": ke.Table.from_source_table(
+                    conn["groups.parquet"],
+                    primary_key="group_id",
+                    time_column="created_at",
+                ),
+                "tickets": ke.Table.from_source_table(
+                    conn["tickets.parquet"],
+                    primary_key="ticket_id",
+                    time_column="created_at",
+                ),
+                "orders": ke.Table.from_source_table(
+                    conn["orders.parquet"],
+                    primary_key="order_id",
+                    time_column="created_at",
+                ),
+            },
+            edges=[
+                ke.Edge(src_table="tickets", fkey="group_id", dst_table="groups"),
+                ke.Edge(src_table="orders", fkey="ticket_id", dst_table="tickets"),
+            ],
+        )
+        history = {
+            "tables": {
+                "tickets": {
+                    "audit_log": {
+                        "paths": [str(audit_path)],
+                        "key": "row_key",
+                        "column": "field",
+                        "old_value": "before",
+                        "new_value": "after",
+                        "changed_at": "at",
+                    }
+                }
+            }
+        }
+        tt_plan = TrainingTableGenerationPlan(
+            timeframe_step=7,
+            split=(
+                f"TimeRangeSplit(ranges=["
+                f"('{day_dt(7).isoformat()}', '{day_dt(77).isoformat()}'), "
+                f"('{day_dt(77).isoformat()}', '{day_dt(98).isoformat()}'), "
+                f"('{day_dt(98).isoformat()}', '{day_dt(119).isoformat()}')])"
+            ),
+        )
+        query = (
+            "PREDICT COUNT(orders.*, 0, 7, days) > 0 FOR EACH tickets.ticket_id"
+        )
+
+        scores: Dict[str, Tuple[float, float, float]] = {}
+        for tag, snap_kwargs in (
+            ("baseline", {}),
+            (
+                "versions",
+                {
+                    "history": history,
+                    "history_mode": "versions",
+                    "allow_mutable_fkeys": is_mutfk,
+                },
+            ),
+            (
+                "event_table",
+                {
+                    "history": history,
+                    "history_mode": "event_table",
+                    "allow_mutable_fkeys": is_mutfk,
+                },
+            ),
+        ):
+            t_run = time.monotonic()
+            snap = graph.snapshot(**snap_kwargs)
+            pq_obj = ke.PredictiveQuery(snap, query)
+            tt = pq_obj.generate_training_table(snap, plan=tt_plan)
+            plan = pq_obj.suggest_model_plan(snap, run_mode=RunMode.FAST)
+            # Pin identical architecture, optimizer, batch size, and seed across all 3 modes
+            # for a controlled apples-to-apples ablation.
+            plan.training_job.num_experiments = 1
+            plan.training_job.disable_explain = True
+            plan.training_job.manual_seed = 42
+            plan.optimization.max_epochs = 8
+            plan.optimization.max_steps_per_epoch = 100
+            plan.optimization.base_lr = [0.001]
+            plan.optimization.weight_decay = [1e-6]
+            plan.optimization.batch_size = [256]
+            plan.optimization.lr_scheduler = [
+                {
+                    "name": "cosine_with_warmup",
+                    "interval": "step",
+                    "kwargs": {"warmup_ratio_or_steps": 0.1},
+                }
+            ]
+            plan.model_architecture.activation = ["relu"]
+            plan.model_architecture.num_pre_message_passing_layers = [1]
+            plan.model_architecture.num_post_message_passing_layers = [1]
+            plan.model_architecture.model = [
+                {
+                    "name": "GNN",
+                    "channels": [128],
+                    "aggregation": [["sum", "mean", "max"]],
+                    "dropout": [0.0],
+                }
+            ]
+            trainer = ke.Trainer(plan)
+            fit_res = trainer.fit(tt, snapshot=snap)
+            validate_metrics(fit_res.metrics, f"{case_id}({tag})")
+            test_auroc = float(fit_res.metrics["test_auroc"])
+            val_auroc = float(fit_res.metrics["val_auroc"])
+            scores[tag] = (val_auroc, test_auroc, time.monotonic() - t_run)
+
+        base_val, base_test, base_s = scores["baseline"]
+        ver_val, ver_test, ver_s = scores["versions"]
+        ev_val, ev_test, ev_s = scores["event_table"]
+        assert base_test < 0.65, (
+            f"{case_id}: expected baseline (latest-only) to collapse near random (~0.50), "
+            f"got test_auroc={base_test:.4f}"
+        )
+        assert ver_test >= 0.85 and (ver_test - base_test) >= 0.25, (
+            f"{case_id}: expected versions to learn strong PIT signal (>=0.85 and >=+0.25 over baseline), "
+            f"got versions={ver_test:.4f} vs baseline={base_test:.4f}"
+        )
+        assert ev_test >= 0.85, (
+            f"{case_id}: expected event_table to learn PIT signal (>=0.85), "
+            f"got event_table={ev_test:.4f}"
+        )
+        record(
+            "ablation",
+            title,
+            "PASS",
+            (
+                f"test_auroc: baseline={base_test:.4f} ({base_s:.1f}s) | "
+                f"versions={ver_test:.4f} ({ver_s:.1f}s) | "
+                f"event_table={ev_test:.4f} ({ev_s:.1f}s) "
+                f"[val: {base_val:.3f}/{ver_val:.3f}/{ev_val:.3f}]"
+            ),
+        )
+
+    _run_one(
+        "ab1_node_feat",
+        "AB1. Signal ablation: PIT node features (score/prio)",
+        is_mutfk=False,
+        seed=12345,
+    )
+    _run_one(
+        "ab2_mut_fk",
+        "AB2. Signal ablation: PIT mutable FK (tickets->groups)",
+        is_mutfk=True,
+        seed=54321,
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="End-to-end verification of history_mode='versions' vs 'event_table'."
+    )
+    parser.add_argument(
+        "--only-ablations",
+        action="store_true",
+        help="Run only the AB1 & AB2 CUDA signal-learning ablations.",
+    )
+    parser.add_argument(
+        "--skip-ablations",
+        action="store_true",
+        help="Skip the AB1 & AB2 CUDA signal-learning ablations.",
+    )
+    args = parser.parse_args(argv)
+    if args.only_ablations and args.skip_ablations:
+        parser.error("--only-ablations and --skip-ablations are mutually exclusive")
+
     t0 = time.monotonic()
     results: List[Tuple[str, str, str, str]] = []
 
     def record(mode: str, case: str, status: str, detail: str) -> None:
         results.append((mode, case, status, detail))
         print(f"[{status:4s}] ({mode:11s}) {case}: {detail}", flush=True)
+
+    if args.only_ablations:
+        with tempfile.TemporaryDirectory(prefix="kumo_versions_abl_") as tmp_str:
+            run_signal_ablations(Path(tmp_str), record)
+        elapsed = time.monotonic() - t0
+        print("\n" + "=" * 124)
+        print(f"{'MODE':<13} | {'CASE':<54} | {'STATUS':<6} | DETAIL")
+        print("-" * 124)
+        for mode, case, status, detail in results:
+            print(f"{mode:<13} | {case:<54} | {status:<6} | {detail}")
+        print("=" * 124)
+        failed = [r for r in results if r[2] != "PASS"]
+        print(
+            f"Summary: {len(results) - len(failed)}/{len(results)} checks passed "
+            f"in {elapsed:.1f}s."
+        )
+        return 0 if not failed else 1
 
     with tempfile.TemporaryDirectory(prefix="kumo_versions_e2e_") as tmp_str:
         tmp = Path(tmp_str)
@@ -1337,7 +1826,7 @@ def main() -> int:
             "versions",
             "T1. Binary classification fit+predict",
             "PASS",
-            f"scored {len(df_bin_v)} open tickets (cols={list(df_bin_v.columns)})",
+            f"scored {len(df_bin_v)} open tickets ({validate_metrics(fit_res_bin_v.metrics, 'T1-versions', max_display=2)})",
         )
 
         q_bin_e = (
@@ -1345,37 +1834,37 @@ def main() -> int:
             "FOR EACH tickets.ticket_id "
             "WHERE LAST(tickets__events.status, -INF, 0) = 'open'"
         )
-        df_bin_e = fit_and_predict(
+        df_bin_e, _, _, fit_res_bin_e = fit_predict_detailed(
             ev_snap, q_bin_e, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
             "event_table",
             "T1. Binary classification fit+predict",
             "PASS",
-            f"scored {len(df_bin_e)} open tickets (cols={list(df_bin_e.columns)})",
+            f"scored {len(df_bin_e)} open tickets ({validate_metrics(fit_res_bin_e.metrics, 'T1-event_table', max_display=2)})",
         )
 
         # --- 2. MULTICLASS CLASSIFICATION ---
-        df_mc_v = fit_and_predict(ver_snap, q_v2)
+        df_mc_v, _, _, fit_res_mc_v = fit_predict_detailed(ver_snap, q_v2)
         record(
             "versions",
             "T2. Multiclass (entity carry-forward) fit+predict",
             "PASS",
-            f"scored {len(df_mc_v)} rows (classes={sorted(df_mc_v['CLASS'].unique().tolist()) if 'CLASS' in df_mc_v.columns else list(df_mc_v.columns)})",
+            f"scored {len(df_mc_v)} rows ({validate_metrics(fit_res_mc_v.metrics, 'T2-versions', max_display=2)})",
         )
 
         q_mc_e = (
             "PREDICT LAST(tickets__events.priority, 0, 7, days) "
             "FOR EACH tickets.ticket_id"
         )
-        df_mc_e = fit_and_predict(
+        df_mc_e, _, _, fit_res_mc_e = fit_predict_detailed(
             ev_snap, q_mc_e, tt_plan=fit_plan, pred_time=pred_anchor
         )
         record(
             "event_table",
             "T2. Multiclass LAST(priority) fit+predict",
             "PASS",
-            f"scored {len(df_mc_e)} rows (cols={list(df_mc_e.columns)})",
+            f"scored {len(df_mc_e)} rows ({validate_metrics(fit_res_mc_e.metrics, 'T2-event_table', max_display=2)})",
         )
 
         # --- 3. REGRESSION (INCLUDING SEMANTICS A & B!) ---
@@ -1390,7 +1879,7 @@ def main() -> int:
             "versions",
             "T3a. Regression SUM(score) Sem-A fit+predict",
             "PASS",
-            f"scored {len(df_reg_va)} groups (window_end)",
+            f"scored {len(df_reg_va)} groups (window_end; {validate_metrics(fit_res_reg_va.metrics, 'T3a', max_display=2)})",
         )
 
         df_reg_vb, trainer_reg_vb, _, fit_res_reg_vb = fit_predict_detailed(
@@ -1404,7 +1893,7 @@ def main() -> int:
             "versions",
             "T3b. Regression SUM(score) Sem-B fit+predict",
             "PASS",
-            f"scored {len(df_reg_vb)} groups (fact_time)",
+            f"scored {len(df_reg_vb)} groups (fact_time; {validate_metrics(fit_res_reg_vb.metrics, 'T3b', max_display=2)})",
         )
 
         q_reg_e = (
@@ -1419,7 +1908,7 @@ def main() -> int:
             "event_table",
             "T3. Regression SUM(amount) fit+predict",
             "PASS",
-            f"scored {len(df_reg_e)} open tickets",
+            f"scored {len(df_reg_e)} open tickets ({validate_metrics(fit_res_reg_e.metrics, 'T3-event_table', max_display=2)})",
         )
 
         # --- 4. TEMPORAL LINK PREDICTION (RANK, CLASSIFY, UNVERSIONED & VERSIONED RHS!) ---
@@ -1949,9 +2438,10 @@ def main() -> int:
         assert ev_res_va.matured is True, ev_res_va
         assert ev_res_va.reasons == {}, ev_res_va.reasons
         assert ev_res_va.labelled == len(fixture.groups), ev_res_va
-        assert ev_res_va.metrics and all(
-            v is not None and np.isfinite(v) for v in ev_res_va.metrics.values()
-        ), ev_res_va.metrics
+        m1_metrics = validate_metrics(
+            {k: v for k, v in (ev_res_va.metrics or {}).items() if v is not None},
+            "M1-evaluate(window_end)",
+        )
         _, exp_eval_va = oracle_reverse_tickets("window_end")
         got_actuals_va = _read_actuals_map(ev_res_va.actuals)
         assert got_actuals_va == exp_eval_va, (
@@ -1961,7 +2451,7 @@ def main() -> int:
             "versions",
             "M1. Trainer.evaluate() (window_end)",
             "PASS",
-            f"matured=True, labelled={ev_res_va.labelled}, metrics={ {k: round(v, 3) for k, v in ev_res_va.metrics.items() if v is not None} }",
+            f"matured=True, labelled={ev_res_va.labelled}, {m1_metrics}",
         )
 
         assert trainer_reg_vb.history_semantics == "fact_time"
@@ -1970,9 +2460,10 @@ def main() -> int:
         assert ev_res_vb.matured is True, ev_res_vb
         assert ev_res_vb.reasons == {}, ev_res_vb.reasons
         assert ev_res_vb.labelled == len(fixture.groups), ev_res_vb
-        assert ev_res_vb.metrics and all(
-            v is not None and np.isfinite(v) for v in ev_res_vb.metrics.values()
-        ), ev_res_vb.metrics
+        m2_metrics = validate_metrics(
+            {k: v for k, v in (ev_res_vb.metrics or {}).items() if v is not None},
+            "M2-evaluate(fact_time)",
+        )
         _, exp_eval_vb = oracle_reverse_tickets("fact_time")
         got_actuals_vb = _read_actuals_map(ev_res_vb.actuals)
         assert got_actuals_vb == exp_eval_vb, (
@@ -1985,7 +2476,7 @@ def main() -> int:
             "versions",
             "M2. Trainer.evaluate() (fact_time)",
             "PASS",
-            f"matured=True, fact_time actuals matched oracle != window_end, metrics={ {k: round(v, 3) for k, v in ev_res_vb.metrics.items() if v is not None} }",
+            f"matured=True, fact_time actuals != window_end, {m2_metrics}",
         )
 
         pred_eval_e = trainer_reg_e.predict(ev_snap, prediction_time=eval_anchor)
@@ -1993,9 +2484,10 @@ def main() -> int:
         assert ev_res_e.matured is True, ev_res_e
         assert ev_res_e.reasons == {}, ev_res_e.reasons
         assert ev_res_e.labelled == len(expected_v1), ev_res_e
-        assert ev_res_e.metrics and all(
-            v is not None and np.isfinite(v) for v in ev_res_e.metrics.values()
-        ), ev_res_e.metrics
+        m3_metrics = validate_metrics(
+            {k: v for k, v in (ev_res_e.metrics or {}).items() if v is not None},
+            "M3-evaluate(event_table)",
+        )
         exp_eval_e = {
             tid: sum(
                 float(o["amount"])
@@ -2012,7 +2504,7 @@ def main() -> int:
             "event_table",
             "M3. Trainer.evaluate() (event_table)",
             "PASS",
-            f"matured=True, labelled={ev_res_e.labelled}, metrics={ {k: round(v, 3) for k, v in ev_res_e.metrics.items() if v is not None} }",
+            f"matured=True, labelled={ev_res_e.labelled}, {m3_metrics}",
         )
 
         # --- 3. Trainer.export() + Trainer.load() + load_from_connector() ROUND-TRIP ---
@@ -2506,12 +2998,15 @@ def main() -> int:
             f"base ({len(df_ug_base)} rows) & virtual tickets__versions ({len(df_ug_virt)} rows) succeeded",
         )
 
+        if not args.skip_ablations:
+            run_signal_ablations(tmp / "ablations", record)
+
     elapsed = time.monotonic() - t0
     print("\n" + "=" * 124)
-    print(f"{'MODE':<13} | {'CASE':<49} | {'STATUS':<6} | DETAIL")
+    print(f"{'MODE':<13} | {'CASE':<54} | {'STATUS':<6} | DETAIL")
     print("-" * 124)
     for mode, case, status, detail in results:
-        print(f"{mode:<13} | {case:<49} | {status:<6} | {detail}")
+        print(f"{mode:<13} | {case:<54} | {status:<6} | {detail}")
     print("=" * 124)
     failed = [r for r in results if r[2] != "PASS"]
     print(

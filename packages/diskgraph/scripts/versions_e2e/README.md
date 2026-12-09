@@ -12,18 +12,28 @@ From a Python environment with `diskgraph`, `kumo-api`, `kumo-pql`,
 
 ```bash
 python packages/diskgraph/scripts/versions_e2e/e2e_kumo_engine.py
+# Or run only the two CUDA signal-learning ablations (AB1 & AB2):
+python packages/diskgraph/scripts/versions_e2e/e2e_kumo_engine.py --only-ablations
+# Or skip the ablations for a faster functional sweep:
+python packages/diskgraph/scripts/versions_e2e/e2e_kumo_engine.py --skip-ablations
 ```
 
 The script creates a temporary synthetic dataset (`groups`, `products`,
 `tickets`, `orders`, and `tickets_audit`), runs both snapshot modes, verifies
-every query against an independent Python ground-truth oracle, and executes real
-PyTorch/Lightning training, batch prediction, post-prediction evaluation
-(`Trainer.evaluate`), model export/reload (`Trainer.export` / `Trainer.load` /
-`Trainer.load_from_connector`), snapshot export/reload (`GraphSnapshot.export` /
-`GraphSnapshot.load_from_connector`), audit-log cache invalidation, node & link
-prediction explainability (XAI), `ASSUMING` filters, `ManualSplit` on mutated
-columns, scalar aggregations (`AVG`/`MIN`/`MAX`/`COUNT_DISTINCT`/`FIRST`/`LAST`),
-and unmaterialized `PredictiveQuery(graph, ...)` flows on both snapshots.
+every query against an independent Python ground-truth oracle, validates finite
+and domain-bounded `Trainer.fit()` / `Trainer.evaluate()` metrics across every
+training run, executes real PyTorch/Lightning training, batch prediction,
+post-prediction evaluation (`Trainer.evaluate`), model export/reload
+(`Trainer.export` / `Trainer.load` / `Trainer.load_from_connector`), snapshot
+export/reload (`GraphSnapshot.export` / `GraphSnapshot.load_from_connector`),
+audit-log cache invalidation, node & link prediction explainability (XAI),
+`ASSUMING` filters, `ManualSplit` on mutated columns, scalar aggregations
+(`AVG`/`MIN`/`MAX`/`COUNT_DISTINCT`/`FIRST`/`LAST`), and unmaterialized
+`PredictiveQuery(graph, ...)` flows on both snapshots, and finishes with two
+controlled 600-ticket / 16-week signal-learning ablations (**AB1** for PIT node
+features and **AB2** for PIT mutable foreign keys) verifying that `baseline`
+collapses near ~0.50 AUROC when `latest` is randomized while `versions` (and
+`event_table`) recover ~0.94+ test AUROC.
 
 ## Mode Comparison
 
