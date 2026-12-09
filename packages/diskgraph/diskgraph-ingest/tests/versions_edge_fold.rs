@@ -565,6 +565,7 @@ fn forward_and_reverse_dest_sort_keys_match_base_csr_and_order_correctly() -> Re
     ] {
         assert_eq!(reverse_edges_at(&reader, REV_REL, &groups_r, dst, tau, Some(&rev_dec))?, Some(want.to_vec()));
     }
+    drop(reader);
 
     // Mutating sort key column itself must still be refused
     let err = fx

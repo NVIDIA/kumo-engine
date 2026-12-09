@@ -546,6 +546,7 @@ fn manifest_validation_rejects_mismatches() {
     let fwd_ev = &loaded[FWD_REL];
     assert_eq!((fwd_ev.src_type(), fwd_ev.dst_type(), fwd_ev.direction(), fwd_ev.has_sort_key()), ("Orders", "Users", EdgeVersionDirection::Forward, false));
     assert_eq!(fwd_ev.shard(0).unwrap().forward_at(1, 100).unwrap(), Some((3, 0)));
+    drop(loaded);
 
     for bad_meta in [
         make_metadata(Some("other-build"), "seconds", &[10], &[8], false, true, false),
@@ -702,6 +703,7 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
     assert!(users_tbl.has_versions() && users_tbl.has_edge_versions());
     let mut out = Vec::new();
     assert_eq!(users_tbl.shard_versions(0).unwrap().row(&decoder, 1, 1, &base_user_row, &mut out)?, encode_user("v1"));
+    drop(reader1);
 
     // Atomic generation 2 swap replaces both node and edge versions
     publish("v2", 3)?;
