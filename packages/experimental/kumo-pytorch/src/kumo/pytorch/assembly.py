@@ -734,10 +734,12 @@ def _rows_for_inputs(
         for follower_name, follower in spec.inputs.items():
             if isinstance(follower.source, EventsOf) and follower.source.input == name:
                 fields_.update(declarations[follower_name])
+        # The default call keeps the builders' original signature.
+        traced = {"provenance": True} if provenance else {}
         rows = (
-            _model_rows(value.source, values, fields_, provenance=provenance)
+            _model_rows(value.source, values, fields_, **traced)
             if model
-            else _record_rows(value.source, values, fields_, provenance=provenance)
+            else _record_rows(value.source, values, fields_, **traced)
         )
         result[name] = _eligible(rows, value.representation, fields_)
     for name, value in spec.inputs.items():
