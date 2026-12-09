@@ -277,6 +277,10 @@ def explain(
 
     Inputs are the captured trace and occurrence bookkeeping only.
     """
+    owner_occurrences = {
+        owner: tuple(rows) for owner, rows in owner_occurrences.items()
+    }
+    protected_occurrences = tuple(protected_occurrences)
     started = time.monotonic()
     if "sign_predictor" not in variants or any(
         v not in (*C1_VARIANTS, "sign_predictor") for v in variants

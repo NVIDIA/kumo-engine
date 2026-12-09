@@ -107,3 +107,13 @@ def test_helper_resolves_negative_views():
         ordered_sum(torch._neg_view(weight), scale),
         torch.tensor([-3.0, -6.0], dtype=torch.float64),
     )
+
+
+@pytest.mark.parametrize("transpose", [0.5, 1, "yes", None])
+def test_helper_rejects_non_boolean_direction(transpose):
+    with pytest.raises(ValueError, match="transpose must be a bool"):
+        ordered_sum(
+            torch.ones(2, 3, dtype=torch.float64),
+            torch.ones(3, dtype=torch.float64),
+            transpose=transpose,
+        )

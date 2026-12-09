@@ -35,6 +35,8 @@ def _accumulator():
 
 
 def ordered_sum(weight, scale, transpose=False):
+    if type(transpose) is not bool:
+        raise ValueError("transpose must be a bool")
     if (
         not isinstance(weight, torch.Tensor)
         or not isinstance(scale, torch.Tensor)

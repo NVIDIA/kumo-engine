@@ -510,3 +510,15 @@ def test_refusals_nonfinite_and_zero_retention():
         {"x": -3.0, "y": 0.25, "z": 7.0}, res, variant="sign_predictor"
     )
     assert out == {"x": 3.0, "y": -0.25, "z": 0.0}
+
+
+def test_owner_iterators_preserve_second_order_masks():
+    torch.set_num_threads(1)
+    prof = t1.profile(5, ("sum", "mean"), "identity", F64)
+    module = t1.make_module(5, prof.aggr, "identity", F64, 0)
+    cut, owners, protected = t1.random_sample(5, F64, 100)
+    trace, _ = nl.capture_original(module, cut, profile=prof)
+    expected = c3.explain(trace, owners, protected)
+    actual = c3.explain(trace, {k: iter(v) for k, v in owners.items()}, iter(protected))
+    assert actual.owners == expected.owners
+    assert (actual.scores["sign_predictor"] == expected.scores["sign_predictor"]).all()
