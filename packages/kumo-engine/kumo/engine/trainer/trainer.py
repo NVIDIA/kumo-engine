@@ -1383,7 +1383,8 @@ class Trainer:
             search=AutoMLSearchOptions(),
             history_semantics=getattr(train_table, 'history_semantics',
                                       'window_end'),
-            virtual_versions=snapshot.versioned_tables() or None,
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         if scoring_defaults is not None:
             scoring_defaults = normalized_scoring_defaults(
@@ -1814,13 +1815,19 @@ class Trainer:
             binary_classification_threshold = (
                 defaults.binary_classification_threshold)
         graph_config = snapshot.graph_config
-        virtual_versions = snapshot.versioned_tables() or None
+        versioned_tables_fn = getattr(snapshot, 'versioned_tables', None)
+        virtual_versions = (versioned_tables_fn() or None
+                            if callable(versioned_tables_fn) else None)
         task_type = TaskType(
             prediction_task_type(
                 self._training_query,
                 prediction_table.query,
                 graph_config,
                 virtual_versions=virtual_versions,
+            ) if virtual_versions else prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
             ))
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
@@ -1831,11 +1838,14 @@ class Trainer:
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
         native_graph = normalize_graph(graph_config)
-        parsed = parse_and_validate_query(
+        parsed = (parse_and_validate_query(
             prediction_table.query,
             native_graph,
             virtual_versions=virtual_versions,
-        )
+        ) if virtual_versions else parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+        ))
         _reject_pairwise_candidates(training_result.artifact_paths,
                                     parsed.query, native_graph, task_type)
         if num_classes_to_return is None and parsed.query.top_k is None:

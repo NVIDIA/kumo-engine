@@ -315,7 +315,8 @@ class TrainingTable:
             scratch_dir=str(run_dir),
             artifact_dir=str(run_dir),
             training_table_generation_plan=generation_plan,
-            virtual_versions=snapshot.versioned_tables() or None,
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         validate_training_source(rows_path, workflow.query, workflow.graph,
                                  spec)

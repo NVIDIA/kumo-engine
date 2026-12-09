@@ -141,11 +141,13 @@ class PredictiveQuery:
             if isinstance(self.graph, GraphSnapshot)
             else None
         )
-        return parse_and_validate_query(
-            self.query,
-            self._native_graph,
-            virtual_versions=virtual_versions or None,
-        )
+        if virtual_versions:
+            return parse_and_validate_query(
+                self.query,
+                self._native_graph,
+                virtual_versions=virtual_versions,
+            )
+        return parse_and_validate_query(self.query, self._native_graph)
 
     @property
     def _native_graph(self) -> NativeGraph:
@@ -170,12 +172,16 @@ class PredictiveQuery:
         if not isinstance(self.graph, GraphSnapshot):
             # Preserve metadata-resolution validation on unmaterialized graphs.
             _ = self.graph.native_graph
-        virtual_versions = snapshot.versioned_tables()
-        return parse_and_validate_query(
-            self.query,
-            snapshot._native_graph,
-            virtual_versions=virtual_versions or None,
-        )
+        versioned_tables_fn = getattr(snapshot, 'versioned_tables', None)
+        virtual_versions = (versioned_tables_fn()
+                            if callable(versioned_tables_fn) else None)
+        if virtual_versions:
+            return parse_and_validate_query(
+                self.query,
+                snapshot._native_graph,
+                virtual_versions=virtual_versions,
+            )
+        return parse_and_validate_query(self.query, snapshot._native_graph)
 
     def _require_matching_snapshot(self, snapshot: GraphSnapshot) -> None:
         if isinstance(self.graph, GraphSnapshot):
@@ -390,7 +396,8 @@ class PredictiveQuery:
             training_table_generation_plan=options,
             timestamps=timestamps,
             history_semantics=history_semantics,
-            virtual_versions=snapshot.versioned_tables() or None,
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         with no_encoder_inference_warnings():
             task_plan = build_training_task_plan(workflow, purpose=purpose)
