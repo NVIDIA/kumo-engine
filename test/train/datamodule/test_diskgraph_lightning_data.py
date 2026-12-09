@@ -26,6 +26,9 @@ import pytorch_lightning as pl
 import torch
 from diskgraph.runtime_batch import (
     RuntimeBatch,
+    RuntimeEdge,
+    RuntimeEdgeCounts,
+    RuntimeEdgeType,
     RuntimeFeatureBlock,
     RuntimeGraph,
     RuntimeTask,
@@ -52,6 +55,7 @@ from kumo_core.encoders.tensor_mapper import (
     TensorMapper,
 )
 from torch.utils.data import DataLoader, IterableDataset
+from torch_frame import TensorFrame
 from torch_geometric.data import HeteroData
 
 
@@ -4709,7 +4713,7 @@ def _install_packed_test_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("phase", ["train", "val", "test", "predict"])
-@pytest.mark.parametrize("workers", [0, 1])
+@pytest.mark.parametrize("workers", [0, 1, 2])
 def test_local_loader_packed_transport(
     monkeypatch: pytest.MonkeyPatch,
     phase: str,
@@ -4769,8 +4773,10 @@ def test_worker_iterator_returns_native_graph_without_decoding(
 
 
 @pytest.mark.filterwarnings("ignore:.*LeafSpec.*:FutureWarning")
+@pytest.mark.parametrize("workers", [1, 2])
 def test_packed_lightning_train_validation_repeated_epochs(
     monkeypatch: pytest.MonkeyPatch,
+    workers: int,
 ) -> None:
     """Exercise actual DataModule collators with worker IPC across two epochs."""
     _install_packed_test_runtime(monkeypatch)
@@ -4791,7 +4797,7 @@ def test_packed_lightning_train_validation_repeated_epochs(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=2,
-        num_workers=1,
+        num_workers=workers,
         persistent_workers=True,
         target_encoder=NumericalTargetEncoder(0, 1),
     )
@@ -4810,7 +4816,7 @@ def test_packed_lightning_train_validation_repeated_epochs(
     )
     trainer.fit(model, datamodule=dm)
     assert set(model.step_epochs) == {0, 1}
-    assert model.validation_batches == 2
+    assert model.validation_batches == 2 * workers
     assert dm.active_dataloader_worker_pids == ()
 
 
@@ -4858,21 +4864,207 @@ def test_feeder_packing_error_closes_real_workers(
     """Deferred packing failures reach the phase owner and close its worker pool."""
     _install_packed_test_runtime(monkeypatch)
 
-    def reject_packing(batch: HeteroData) -> HeteroData:
-        assert threading.current_thread().name == 'QueueFeederThread'
-        raise RuntimeError('feeder allocation sentinel')
+    def reject_packing(
+        batch: HeteroData,
+        *,
+        shared_memory_limit: int | None = None,
+    ) -> HeteroData:
+        assert shared_memory_limit is not None
+        assert threading.current_thread().name == "QueueFeederThread"
+        raise RuntimeError("feeder allocation sentinel")
 
-    monkeypatch.setattr(packed_loader, 'coalesce_hetero_batch', reject_packing)
+    monkeypatch.setattr(packed_loader, "coalesce_hetero_batch", reject_packing)
     dm = DiskgraphLightningDataModule(
-        _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
-        train_batch_size=2, eval_batch_size=2, num_workers=1,
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=1,
         pin_memory=pin_memory,
         target_encoder=NumericalTargetEncoder(0, 1),
     )
     iterator = iter(dm.train_dataloader())
     pids = dm.active_dataloader_worker_pids
-    with pytest.raises(RuntimeError, match='feeder allocation sentinel'):
+    with pytest.raises(RuntimeError, match="feeder allocation sentinel"):
         next(iterator)
     assert iterator.fetched == 0
     assert dm.active_dataloader_worker_pids == ()
     _assert_processes_gone(pids)
+
+
+def test_shared_memory_budget_failure_closes_real_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oversized packed batch reaches the reader and closes both workers."""
+    _install_packed_test_runtime(monkeypatch)
+    monkeypatch.setattr(packed_loader, "_dev_shm_bytes", lambda: 0)
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=2,
+        prefetch_factor=4,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    iterator = iter(dm.train_dataloader())
+    pids = dm.active_dataloader_worker_pids
+    assert len(pids) == 2
+
+    with pytest.raises(RuntimeError, match="shared memory.*0-byte budget"):
+        next(iterator)
+
+    assert iterator.fetched == 0
+    assert dm.active_dataloader_worker_pids == ()
+    _assert_processes_gone(pids)
+
+
+def test_shared_memory_budget_refreshes_when_pool_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reused loader objects observe current free SHM on each new worker pool."""
+    _install_packed_test_runtime(monkeypatch)
+    free_bytes = [1024**3]
+    monkeypatch.setattr(packed_loader, "_dev_shm_bytes", lambda: free_bytes[0])
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=2,
+        prefetch_factor=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    loader = dm.train_dataloader()
+    free_bytes[0] = 2 * 1024**3
+    for _ in range(2):
+        iterator = iter(loader)
+        assert isinstance(loader.collate_fn, _PackedCollate)
+        assert loader.collate_fn.shared_memory_limit == (free_bytes[0] * 9 // 10) // 8
+        list(iterator)
+        assert dm.active_dataloader_worker_pids == ()
+        free_bytes[0] //= 2
+
+
+@pytest.mark.parametrize("phase", ["train", "val", "test", "predict"])
+def test_two_worker_datamodule_matches_direct_batches(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Compare every public field and private directional tensor after real IPC."""
+    _install_packed_test_runtime(monkeypatch)
+    original_runtime = _runtime_batch
+    relation = RuntimeEdgeType("User", "follows", "User")
+
+    def rich_batch(input_ids: list[int] | None = None) -> RuntimeBatch:
+        batch = original_runtime(input_ids)
+        ids = batch.task.input_ids.to_pylist()
+        batch.task.seed_timestamps = pa.array([1000 + value for value in ids])
+        batch.graphs["main"].edge_index_dict = [
+            RuntimeEdge(
+                relation,
+                pa.array([0], type=pa.uint64()),
+                pa.array([1], type=pa.uint64()),
+            )
+        ]
+        batch.graphs["main"].num_sampled_edges_dict = [
+            RuntimeEdgeCounts(relation, pa.array([1], type=pa.uint64()))
+        ]
+        batch.raw_features["User"].record_batches = [
+            pa.record_batch(
+                {
+                    "pk": [f"user-{value}" for value in ids],
+                    "age": [20.0 + value for value in ids],
+                }
+            )
+        ]
+        return batch
+
+    def sharded_iter(
+        runtime: object,
+        options: SamplingOptions,
+    ) -> tuple[_FakeTaskIterator, int]:
+        ids = [
+            [2 * value, 2 * value + 1]
+            for value in range(options.worker_id, 4, options.num_workers)
+        ]
+        return _FakeTaskIterator(batch_input_ids=ids), 8
+
+    monkeypatch.setattr(sys.modules[__name__], "_runtime_batch", rich_batch)
+    monkeypatch.setattr(vars(sys.modules["diskgraph"])["RuntimeIndex"], "iter", sharded_iter)
+    monkeypatch.setattr(
+        DiskgraphTaskManifest,
+        "stage_counts",
+        property(
+            lambda manifest: {stage: 8 for stage in ("train", "val", "test", "predict")}
+        ),
+    )
+    results = []
+    for workers in (0, 2):
+        dm = DiskgraphLightningDataModule(
+            _manifest(),
+            _mapper_bank(),
+            sampling_plan=SamplingPlan(),
+            train_batch_size=2,
+            eval_batch_size=2,
+            num_workers=workers,
+            shuffle_train=False,
+            bidirectional_output=True,
+            target_encoder=NumericalTargetEncoder(0, 1),
+        )
+        dm._pk_col_dict = {"User": "pk"}
+        dm._time_col_dict = {}
+        loader = getattr(dm, f"{phase}_dataloader")()
+        iterator = iter(loader)
+        assert len(dm.active_dataloader_worker_pids) == workers
+        batches = list(iterator)
+        assert len(batches) == 4
+        assert dm.active_dataloader_worker_pids == ()
+        assert all(
+            isinstance(batch, _PackedHeteroData) is (workers == 2) for batch in batches
+        )
+        results.append(
+            sorted(batches, key=lambda batch: batch["User"].input_id.tolist())
+        )
+
+    direct, packed = results
+    assert [batch["User"].input_id.tolist() for batch in packed] == [
+        [10, 11],
+        [12, 13],
+        [14, 15],
+        [16, 17],
+    ]
+    for expected, actual in zip(direct, packed, strict=True):
+        assert actual.metadata() == expected.metadata()
+        assert actual["User", "follows", "User"].edge_index.shape == (2, 2)
+        assert actual["User", "follows", "User"]._orig_edge_index.shape == (2, 1)
+        for expected_store, actual_store in zip(
+            expected.stores, actual.stores, strict=True
+        ):
+            assert set(actual_store.keys()) == set(expected_store.keys())
+            for field, value in expected_store.items():
+                other = actual_store[field]
+                if isinstance(value, TensorFrame):
+                    assert other.col_names_dict == value.col_names_dict
+                    assert other.num_rows == value.num_rows
+                    torch.testing.assert_close(other.feat_dict, value.feat_dict)
+                elif isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(other, value)
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    assert other.equals(value)
+                else:
+                    assert other == value
+            expected_private = {
+                key: value
+                for key, value in vars(expected_store).items()
+                if isinstance(value, torch.Tensor)
+            }
+            actual_private = {
+                key: value
+                for key, value in vars(actual_store).items()
+                if isinstance(value, torch.Tensor)
+            }
+            torch.testing.assert_close(actual_private, expected_private)

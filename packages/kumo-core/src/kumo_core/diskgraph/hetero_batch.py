@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import mmap
 from collections import defaultdict
 from collections.abc import Callable
 
@@ -14,6 +15,8 @@ from torch_frame import TensorFrame
 from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.data import HeteroData
 from torch_geometric.data.storage import BaseStorage
+
+from kumo_core.training.config import _dev_shm_bytes
 
 _TENSOR_CONTAINERS = (
     HeteroData,
@@ -65,7 +68,11 @@ def _map_tensors(data: HeteroData, transform: Callable[[Tensor], Tensor]) -> Non
     visit(data)
 
 
-def coalesce_hetero_batch(data: HeteroData) -> HeteroData:
+def coalesce_hetero_batch(
+    data: HeteroData,
+    *,
+    shared_memory_limit: int | None = None,
+) -> HeteroData:
     """Replace graph tensors in place with views of shared CPU dtype buffers.
 
     Tensor values are copied once into one buffer per dtype. Repeated tensor
@@ -76,6 +83,8 @@ def coalesce_hetero_batch(data: HeteroData) -> HeteroData:
 
     Args:
         data: Worker-owned graph whose tensor leaves are dense CPU tensors.
+        shared_memory_limit: Optional per-batch shared-memory budget in bytes,
+            accounting for the loader's prefetched and consumer-held batches.
 
     Returns:
         The same graph, with tensors owning their shared backing storage.
@@ -83,10 +92,15 @@ def coalesce_hetero_batch(data: HeteroData) -> HeteroData:
     Raises:
         TypeError: If data is not a HeteroData graph.
         ValueError: If a tensor is non-CPU, sparse, nested, quantized, or requires
-            gradients. Validation finishes before tensor references are replaced.
+            gradients, or the budget is negative. Validation finishes before
+            tensor references are replaced.
+        RuntimeError: If packed allocations exceed the per-batch budget or
+            currently available shared memory. Budget checks precede allocation.
     """
     if not isinstance(data, HeteroData):
         raise TypeError("Expected a HeteroData graph")
+    if shared_memory_limit is not None and shared_memory_limit < 0:
+        raise ValueError("Shared-memory budget must be nonnegative")
     groups: dict[torch.dtype, list[Tensor]] = defaultdict(list)
 
     def collect(tensor: Tensor) -> Tensor:
@@ -104,9 +118,38 @@ def coalesce_hetero_batch(data: HeteroData) -> HeteroData:
         return tensor
 
     _map_tensors(data, collect)
+    element_counts = {
+        dtype: sum(tensor.numel() for tensor in tensors)
+        for dtype, tensors in groups.items()
+    }
+    if shared_memory_limit is not None:
+        # Round each allocation separately and allow a page for allocator metadata.
+        required = sum(
+            (
+                (elements * groups[dtype][0].element_size() + mmap.PAGESIZE - 1)
+                // mmap.PAGESIZE
+                + 1
+            )
+            * mmap.PAGESIZE
+            for dtype, elements in element_counts.items()
+        )
+        available = _dev_shm_bytes()
+        limit = (
+            shared_memory_limit
+            if available is None
+            else min(shared_memory_limit, available)
+        )
+        if required > limit:
+            raise RuntimeError(
+                f"Packed batch requires {required} bytes of shared memory, "
+                f"exceeding its {limit}-byte budget. The budget accounts for "
+                "workers, prefetch, consumer-held batches, and SHM headroom. "
+                "Reduce batch size, num_workers or prefetch_factor, or increase "
+                "/dev/shm (--shm-size)."
+            )
     replacements: dict[int, Tensor] = {}
     for dtype, tensors in groups.items():
-        elements = sum(tensor.numel() for tensor in tensors)
+        elements = element_counts[dtype]
         buffer = torch.empty(0, dtype=dtype, device="cpu")
         # Sharing a full private allocation would copy its unused contents first.
         storage = torch.UntypedStorage._new_shared(

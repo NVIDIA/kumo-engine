@@ -948,6 +948,10 @@ class _WorkerPoolDataLoader(DataLoader):
         # processes. In particular, reject unsupported mid-epoch validation
         # without first doubling the process/memory footprint.
         self._worker_pool_registry.ensure_can_start(self._worker_pool_phase)
+        if self.num_workers > 0 and isinstance(self.collate_fn, _PackedCollate):
+            self.collate_fn = self.collate_fn.with_shared_memory_budget(
+                self.num_workers, self.prefetch_factor or 2
+            )
         try:
             iterator = super().__iter__()
         except BaseException:
