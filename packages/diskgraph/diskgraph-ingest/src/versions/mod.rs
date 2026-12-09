@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod audit;
+mod edge_fold;
 mod event_table;
 mod event_types;
 mod fold;
@@ -11,11 +12,46 @@ mod roles;
 mod spec;
 
 use std::collections::BTreeMap;
+use std::io::{self, BufRead, Read};
 
 use chrono::{DateTime, SecondsFormat};
+use lz4_flex::frame::FrameDecoder;
 use serde::{Deserialize, Serialize};
 
 use crate::graph_config::TableSpec;
+
+/// Wrapper around `lz4_flex::frame::FrameDecoder` that seamlessly reads concatenated LZ4 frames.
+/// `FrameDecoder::read` returns `Ok(0)` once at each frame's EndMark; this wrapper continues
+/// into the next frame until the underlying `BufRead` reaches true EOF.
+pub(super) struct MultiFrameDecoder<R: BufRead>(pub(super) FrameDecoder<R>);
+
+impl<R: BufRead> Read for MultiFrameDecoder<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.0.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.0.get_mut().fill_buf()?.is_empty() {
+                return Ok(0);
+            }
+        }
+    }
+}
+
+/// Bound Pass 2 concurrent shard folding from `mem_budget_bytes` regardless of
+/// whether Pass 1 spilled, so near-budget datasets do not fan out across all
+/// shards simultaneously.
+pub(super) fn max_concurrent_shards_for_budget(mem_budget_bytes: usize) -> usize {
+    if mem_budget_bytes <= 8 * 1024 * 1024 {
+        1
+    } else {
+        (mem_budget_bytes / (128 * 1024 * 1024)).clamp(2, 8)
+    }
+}
 
 pub use crate::errors::VersionsGateError;
 pub use event_table::{
@@ -23,9 +59,18 @@ pub use event_table::{
     EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
     TempEventTables,
 };
-pub use fold::build_versions;
-pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory, GatedTable};
+pub use fold::{build_versions, build_versions_with_options};
+pub use gate::{
+    precheck_history, read_and_gate, read_and_gate_with_options, CellChange, GatedHistory,
+    GatedTable,
+};
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VersionsOptions {
+    pub allow_mutable_fkeys: bool,
+    pub mem_budget_mb: Option<usize>,
+}
 
 pub mod reasons {
     pub const SNAPSHOT_SPEC: &str = "a snapshot history: build_versions reads only audit logs";
@@ -39,7 +84,8 @@ pub mod reasons {
     pub const NEW_ROW: &str = "a key with no base row: versions only change existing rows";
     pub const NEW_COLUMN: &str = "a column not in the table: versions only change its columns";
     pub const PRIMARY_KEY: &str = "a primary-key change makes a new row, which versions never add";
-    pub const FOREIGN_KEY: &str = "a foreign-key change moves edges, which versions never rewrite";
+    pub const FOREIGN_KEY: &str =
+        "a foreign-key change moves edges; pass allow_mutable_fkeys=True to enable mutable FK versioning";
     pub const CREATE_TIME: &str = "a create-time change moves the row's start and its edge order";
     pub const END_TIME: &str =
         "an end-time change deletes or restores the row, which versions never do";

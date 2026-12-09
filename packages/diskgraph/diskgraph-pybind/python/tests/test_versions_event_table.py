@@ -296,7 +296,6 @@ def test_materialize_api_col_stats_and_errors(dataset, tmp_path):
     config_err_cases = [
         (diskgraph.ingest_with_history, {"mode": "bogus"}, "Unknown history mode"),
         (diskgraph.ingest_with_history, {"mode": "versions", "base_state": "initial"}, "base_state='latest'"),
-        (diskgraph.ingest_with_history, {"mode": "versions", "allow_mutable_fkeys": True}, "allow_mutable_fkeys"),
         (diskgraph.ingest_with_history, {"mode": "versions", "event_tables_dir": str(tmp_path / "ev_d")}, "event_tables_dir"),
         (diskgraph.ingest_with_history, {"mode": "versions", "partitions": 2}, "partitions"),
         (diskgraph.ingest_with_history, {"mode": "versions", "table_suffix": "__hist"}, "table_suffix"),

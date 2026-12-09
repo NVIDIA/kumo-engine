@@ -3,19 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::builder::shard_node_count;
-use crate::graph::{sync_directory, sync_directory_chain, sync_file_len};
+use crate::graph::{sync_directory, sync_file_len};
 use crate::reader::advise_random;
 use anyhow::{anyhow, ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::TimeUnit;
 use diskgraph_rowpack::{read_varint, write_varint, CellRef, RowPackDecoder};
 use memmap2::Mmap;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tempfile::TempDir;
 
 pub const VERSIONS_DIR: &str = "versions";
 pub const VERSIONS_MANIFEST_FILENAME: &str = "manifest.json";
@@ -96,7 +98,12 @@ impl EntryBatch {
             write_varint(pair[1].abs_diff(pair[0]), &mut self.bytes);
         }
         write_varint(series.len() as u64, &mut self.bytes);
-        let mut cells = Vec::new();
+        let max_changes = series
+            .iter()
+            .map(|(_, changes)| changes.len())
+            .max()
+            .unwrap_or(0);
+        let mut cells = Vec::with_capacity(max_changes);
         for &(column, changes) in series {
             write_varint(column as u64, &mut self.bytes);
             let bits = self.bytes.len();
@@ -121,14 +128,22 @@ fn shard_dir(versions_dir: &Path, table: &str, shard: usize) -> PathBuf {
         .join(format!("shard-{shard:05}"))
 }
 
-fn bitmap_len(nodes: u64) -> u64 {
+pub(crate) fn bitmap_len(nodes: u64) -> u64 {
     nodes / 8 + u64::from(nodes % 8 != 0)
 }
 
-fn le_u64(bytes: &[u8]) -> u64 {
+#[inline]
+pub(crate) fn le_u64(bytes: &[u8]) -> u64 {
     let mut word = [0u8; 8];
     word[..bytes.len()].copy_from_slice(bytes);
     u64::from_le_bytes(word)
+}
+
+pub(crate) fn sync_shard_files(dir: &Path, files: &[&str]) -> Result<()> {
+    for file in files {
+        sync_file_len(&dir.join(file))?;
+    }
+    sync_directory(dir)
 }
 
 pub fn write_versions(
@@ -139,22 +154,136 @@ pub fn write_versions(
     tables: &BTreeMap<String, TableVersionsInput>,
     vocab: &[u8],
 ) -> Result<VersionsManifest> {
-    let mut table_metas = BTreeMap::new();
-    for (name, table) in tables {
-        let mut shards: Vec<ShardVersionsMeta> = Vec::new();
-        for shard in &table.shards {
+    write_versions_with_staging(
+        index_dir,
+        base_index_build_id,
+        timestamp_unit,
+        history_spec,
+        tables,
+        vocab,
+        |_| Ok(()),
+    )
+}
+
+pub fn create_versions_staging_dir(index_dir: &Path) -> Result<TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(".versions-new-")
+        .tempdir_in(index_dir)?)
+}
+
+pub struct ShardVersionsWriter {
+    dir: PathBuf,
+    shard: usize,
+    nodes: u64,
+    bits: Vec<u8>,
+    offsets: BufWriter<File>,
+    entries: BufWriter<File>,
+    offset: u64,
+    next_local: u64,
+    versioned_nodes: u64,
+    versions: u64,
+}
+
+impl ShardVersionsWriter {
+    pub fn create(
+        staging_dir: &Path,
+        table_name: &str,
+        shard: usize,
+        nodes: u64,
+    ) -> Result<Self> {
+        let dir = shard_dir(staging_dir, table_name, shard);
+        fs::create_dir_all(&dir)?;
+        let bits = vec![0u8; usize::try_from(bitmap_len(nodes))?];
+        let mut offsets = BufWriter::new(File::create(dir.join(OFFSETS_FILENAME))?);
+        let entries = BufWriter::new(File::create(dir.join(ENTRIES_FILENAME))?);
+        offsets.write_all(&0u64.to_le_bytes())?;
+        Ok(Self {
+            dir,
+            shard,
+            nodes,
+            bits,
+            offsets,
+            entries,
+            offset: 0,
+            next_local: 0,
+            versioned_nodes: 0,
+            versions: 0,
+        })
+    }
+
+    pub fn push_batch(&mut self, batch: &EntryBatch) -> Result<()> {
+        for &(local, end) in &batch.entries {
             ensure!(
-                shards.iter().all(|meta| meta.shard != shard.shard),
-                "table {name} lists shard {} twice",
-                shard.shard
+                local >= self.next_local && local < self.nodes,
+                "shard {} local id {local} needs an ascending id below {} nodes",
+                self.shard,
+                self.nodes
             );
-            shards.push(shard_meta(shard).with_context(|| format!("table {name}"))?);
+            self.bits[(local / 8) as usize] |= 1 << (local % 8);
+            self.offsets
+                .write_all(&(self.offset + end as u64).to_le_bytes())?;
+            self.next_local = local + 1;
         }
-        let table_meta = TableVersionsMeta {
-            changed_columns: table.changed_columns.clone(),
-            shards,
-        };
-        table_metas.insert(name.clone(), table_meta);
+        self.entries.write_all(&batch.bytes)?;
+        self.offset += batch.bytes.len() as u64;
+        self.versioned_nodes += batch.entries.len() as u64;
+        self.versions += batch.versions;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<ShardVersionsMeta> {
+        self.offsets.flush()?;
+        self.entries.flush()?;
+        drop(self.offsets);
+        drop(self.entries);
+        fs::write(self.dir.join(HAS_VERSIONS_FILENAME), &self.bits)?;
+        sync_shard_files(
+            &self.dir,
+            &[OFFSETS_FILENAME, ENTRIES_FILENAME, HAS_VERSIONS_FILENAME],
+        )?;
+        Ok(ShardVersionsMeta {
+            shard: self.shard,
+            nodes: self.nodes,
+            versioned_nodes: self.versioned_nodes,
+            versions: self.versions,
+        })
+    }
+}
+
+pub fn write_single_shard(
+    staging_dir: &Path,
+    table_name: &str,
+    shard: &ShardVersionsInput,
+) -> Result<ShardVersionsMeta> {
+    let mut writer = ShardVersionsWriter::create(staging_dir, table_name, shard.shard, shard.nodes)?;
+    for batch in &shard.batches {
+        writer
+            .push_batch(batch)
+            .with_context(|| format!("table {table_name}"))?;
+    }
+    writer.finish()
+}
+
+pub fn publish_staged_versions(
+    index_dir: &Path,
+    staging: TempDir,
+    base_index_build_id: &str,
+    timestamp_unit: TimeUnit,
+    history_spec: serde_json::Value,
+    table_metas: BTreeMap<String, TableVersionsMeta>,
+    vocab: &[u8],
+) -> Result<VersionsManifest> {
+    for (name, table) in &table_metas {
+        for (i, meta) in table.shards.iter().enumerate() {
+            ensure!(
+                table.shards[..i].iter().all(|prev| prev.shard != meta.shard),
+                "table {name} lists shard {} twice",
+                meta.shard
+            );
+        }
+        if !table.shards.is_empty() {
+            sync_directory(&staging.path().join(name.to_lowercase()))?;
+        }
     }
     let manifest = VersionsManifest {
         format_version: VERSIONS_FORMAT_VERSION,
@@ -164,19 +293,6 @@ pub fn write_versions(
         tables: table_metas,
     };
 
-    let staging = tempfile::Builder::new()
-        .prefix(".versions-new-")
-        .tempdir_in(index_dir)?;
-    for (name, table) in tables {
-        for shard in &table.shards {
-            let dir = shard_dir(staging.path(), name, shard.shard);
-            write_shard(&dir, shard)?;
-            for file in [OFFSETS_FILENAME, ENTRIES_FILENAME, HAS_VERSIONS_FILENAME] {
-                sync_file_len(&dir.join(file))?;
-            }
-            sync_directory_chain(&dir, staging.path())?;
-        }
-    }
     let vocab_path = staging.path().join(VOCAB_FILENAME);
     fs::write(&vocab_path, vocab)?;
     sync_file_len(&vocab_path)?;
@@ -209,6 +325,75 @@ pub fn write_versions(
     let _ = staging.keep();
     sync_directory(index_dir)?;
     Ok(manifest)
+}
+
+pub fn write_versions_with_staging<F>(
+    index_dir: &Path,
+    base_index_build_id: &str,
+    timestamp_unit: TimeUnit,
+    history_spec: serde_json::Value,
+    tables: &BTreeMap<String, TableVersionsInput>,
+    vocab: &[u8],
+    stage_extra: F,
+) -> Result<VersionsManifest>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
+    for (name, table) in tables {
+        for (i, shard) in table.shards.iter().enumerate() {
+            ensure!(
+                table.shards[..i].iter().all(|prev| prev.shard != shard.shard),
+                "table {name} lists shard {} twice",
+                shard.shard
+            );
+            shard_meta(shard).with_context(|| format!("table {name}"))?;
+        }
+    }
+
+    let staging = create_versions_staging_dir(index_dir)?;
+    let mut jobs: Vec<(&str, &ShardVersionsInput)> = Vec::new();
+    for (name, table) in tables {
+        if !table.shards.is_empty() {
+            fs::create_dir_all(staging.path().join(name.to_lowercase()))?;
+        }
+        for shard in &table.shards {
+            jobs.push((name.as_str(), shard));
+        }
+    }
+    let metas: Vec<(&str, ShardVersionsMeta)> = jobs
+        .par_iter()
+        .map(|&(name, shard)| Ok((name, write_single_shard(staging.path(), name, shard)?)))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut table_metas: BTreeMap<String, TableVersionsMeta> = tables
+        .iter()
+        .map(|(name, table)| {
+            (
+                name.clone(),
+                TableVersionsMeta {
+                    changed_columns: table.changed_columns.clone(),
+                    shards: Vec::with_capacity(table.shards.len()),
+                },
+            )
+        })
+        .collect();
+    for (name, meta) in metas {
+        table_metas
+            .get_mut(name)
+            .expect("table exists")
+            .shards
+            .push(meta);
+    }
+    stage_extra(staging.path())?;
+    publish_staged_versions(
+        index_dir,
+        staging,
+        base_index_build_id,
+        timestamp_unit,
+        history_spec,
+        table_metas,
+        vocab,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -248,27 +433,7 @@ fn shard_meta(shard: &ShardVersionsInput) -> Result<ShardVersionsMeta> {
     })
 }
 
-fn write_shard(dir: &Path, shard: &ShardVersionsInput) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    let mut bits = vec![0u8; usize::try_from(bitmap_len(shard.nodes))?];
-    let mut offsets = BufWriter::new(File::create(dir.join(OFFSETS_FILENAME))?);
-    let mut entries = File::create(dir.join(ENTRIES_FILENAME))?;
-    let mut start = 0u64;
-    offsets.write_all(&start.to_le_bytes())?;
-    for batch in &shard.batches {
-        for &(local, end) in &batch.entries {
-            bits[(local / 8) as usize] |= 1 << (local % 8);
-            offsets.write_all(&(start + end as u64).to_le_bytes())?;
-        }
-        entries.write_all(&batch.bytes)?;
-        start += batch.bytes.len() as u64;
-    }
-    offsets.flush()?;
-    fs::write(dir.join(HAS_VERSIONS_FILENAME), bits)?;
-    Ok(())
-}
-
-pub struct ShardVersions {
+pub(crate) struct IndexedBlobShard {
     nodes: u64,
     bits: Mmap,
     offsets: Mmap,
@@ -276,46 +441,75 @@ pub struct ShardVersions {
     rank: Vec<u64>,
 }
 
-fn map_file(path: &Path) -> Result<Mmap> {
+pub(crate) fn map_file(path: &Path) -> Result<Mmap> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     Ok(unsafe { Mmap::map(&file) }?)
 }
 
-impl ShardVersions {
-    pub fn open(dir: &Path, meta: &ShardVersionsMeta) -> Result<Self> {
-        let bits = map_file(&dir.join(HAS_VERSIONS_FILENAME))?;
-        let offsets = map_file(&dir.join(OFFSETS_FILENAME))?;
-        let entries = map_file(&dir.join(ENTRIES_FILENAME))?;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_rank_and_validate_offsets(
+    dir: &Path,
+    bits: &[u8],
+    offsets: &[u8],
+    entries_len: usize,
+    entries_file: &str,
+    nodes: u64,
+    expected_active: u64,
+    active_label: &str,
+) -> Result<Vec<u64>> {
+    let mut rank = Vec::with_capacity(bits.len() / 8 + 1);
+    let mut set = 0u64;
+    for word in bits.chunks(8) {
+        rank.push(set);
+        set += u64::from(le_u64(word).count_ones());
+    }
+    ensure!(
+        bits.len() as u64 == bitmap_len(nodes)
+            && set == expected_active
+            && offsets.len() as u64 == (set + 1) * 8,
+        "{} has {} bitmap bytes, {set} bits set and {} offset bytes for {nodes} nodes and {expected_active} {active_label}",
+        dir.display(),
+        bits.len(),
+        offsets.len(),
+    );
+    let last = offsets
+        .chunks_exact(8)
+        .map(le_u64)
+        .try_fold(0, |end, offset| (offset >= end).then_some(offset));
+    ensure!(
+        le_u64(&offsets[..8]) == 0 && last == Some(entries_len as u64),
+        "{} has offsets that do not ascend from 0 to the {entries_len} bytes of {entries_file}",
+        dir.display(),
+    );
+    Ok(rank)
+}
+
+impl IndexedBlobShard {
+    pub(crate) fn open(
+        dir: &Path,
+        bits_file: &str,
+        offsets_file: &str,
+        entries_file: &str,
+        nodes: u64,
+        expected_active: u64,
+        active_label: &str,
+    ) -> Result<Self> {
+        let bits = map_file(&dir.join(bits_file))?;
+        let offsets = map_file(&dir.join(offsets_file))?;
+        let entries = map_file(&dir.join(entries_file))?;
         advise_random(&entries);
-        let mut rank = Vec::with_capacity(bits.len() / 8 + 1);
-        let mut set = 0u64;
-        for word in bits.chunks(8) {
-            rank.push(set);
-            set += u64::from(le_u64(word).count_ones());
-        }
-        ensure!(
-            bits.len() as u64 == bitmap_len(meta.nodes)
-                && set == meta.versioned_nodes
-                && offsets.len() as u64 == (set + 1) * 8,
-            "{} has {} bitmap bytes, {set} bits set and {} offset bytes for {} nodes and {} versioned nodes",
-            dir.display(),
-            bits.len(),
-            offsets.len(),
-            meta.nodes,
-            meta.versioned_nodes
-        );
-        let last = offsets
-            .chunks_exact(8)
-            .map(le_u64)
-            .try_fold(0, |end, offset| (offset >= end).then_some(offset));
-        ensure!(
-            le_u64(&offsets[..8]) == 0 && last == Some(entries.len() as u64),
-            "{} has offsets that do not ascend from 0 to the {} bytes of {ENTRIES_FILENAME}",
-            dir.display(),
-            entries.len()
-        );
+        let rank = build_rank_and_validate_offsets(
+            dir,
+            &bits,
+            &offsets,
+            entries.len(),
+            entries_file,
+            nodes,
+            expected_active,
+            active_label,
+        )?;
         Ok(Self {
-            nodes: meta.nodes,
+            nodes,
             bits,
             offsets,
             entries,
@@ -323,7 +517,17 @@ impl ShardVersions {
         })
     }
 
-    fn entry(&self, local: u64) -> Result<Option<&[u8]>> {
+    pub(crate) fn contains(&self, local: u64) -> Result<bool> {
+        ensure!(
+            local < self.nodes,
+            "local id {local} is out of range for {} nodes",
+            self.nodes
+        );
+        let byte = self.bits[(local / 8) as usize];
+        Ok((byte >> (local % 8)) & 1 != 0)
+    }
+
+    pub(crate) fn blob(&self, local: u64) -> Result<Option<&[u8]>> {
         ensure!(
             local < self.nodes,
             "local id {local} is out of range for {} nodes",
@@ -339,9 +543,35 @@ impl ShardVersions {
         let below = u64::from((word & ((1u64 << bit) - 1)).count_ones());
         let at = (self.rank[word_index] + below) as usize * 8;
         let start = le_u64(&self.offsets[at..at + 8]) as usize;
-        Ok(Some(
-            &self.entries[start..le_u64(&self.offsets[at + 8..at + 16]) as usize],
-        ))
+        let end = le_u64(&self.offsets[at + 8..at + 16]) as usize;
+        Ok(Some(&self.entries[start..end]))
+    }
+}
+
+pub struct ShardVersions {
+    shard: IndexedBlobShard,
+}
+
+impl ShardVersions {
+    pub fn open(dir: &Path, meta: &ShardVersionsMeta) -> Result<Self> {
+        let shard = IndexedBlobShard::open(
+            dir,
+            HAS_VERSIONS_FILENAME,
+            OFFSETS_FILENAME,
+            ENTRIES_FILENAME,
+            meta.nodes,
+            meta.versioned_nodes,
+            "versioned nodes",
+        )?;
+        Ok(Self { shard })
+    }
+
+    pub fn has_version(&self, local: u64) -> Result<bool> {
+        self.shard.contains(local)
+    }
+
+    fn entry(&self, local: u64) -> Result<Option<&[u8]>> {
+        self.shard.blob(local)
     }
 
     pub fn version_at(&self, local: u64, tau: i64) -> Result<u32> {
@@ -359,6 +589,46 @@ impl ShardVersions {
             }
         }
         Ok(m)
+    }
+
+    /// Single-lookup version resolution + row splice at cutoff `tau`.
+    ///
+    /// - Returns `Ok(None)` if `local` has no versions (caller uses `base`, `out` untouched).
+    /// - Returns `Ok(Some(0))` if `tau >= newest_tick` (caller uses `base`, `out` untouched).
+    /// - Returns `Ok(Some(version))` with `version > 0` after appending the spliced rowpack bytes
+    ///   for `version` to `out`.
+    pub fn row_at(
+        &self,
+        local: u64,
+        tau: i64,
+        base: &[u8],
+        decoder: &RowPackDecoder,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<u32>> {
+        let Some(mut entry) = self.entry(local)? else {
+            return Ok(None);
+        };
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, mut tick) = read_head(&mut entry).with_context(context)?;
+        if tick <= tau {
+            return Ok(Some(0));
+        }
+        let mut version = m;
+        let mut deltas_read = m - 1;
+        for step in 1..m {
+            tick = older_tick(&mut entry, tick).with_context(context)?;
+            if tick <= tau {
+                version = step;
+                deltas_read = step;
+                break;
+            }
+        }
+        for _ in deltas_read + 1..m {
+            tick = older_tick(&mut entry, tick).with_context(context)?;
+        }
+        splice_series(decoder, entry, m, version, base, out)
+            .with_context(|| format!("local id {local} has no readable version {version}"))?;
+        Ok(Some(version))
     }
 
     pub fn row<'a>(
@@ -422,10 +692,45 @@ fn splice(
     for _ in 1..m {
         tick = older_tick(&mut entry, tick)?;
     }
+    splice_series(decoder, entry, m, version, stored, out)
+}
+
+fn splice_series(
+    decoder: &RowPackDecoder,
+    mut entry: &[u8],
+    m: u32,
+    version: u32,
+    stored: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    const INLINE_CELLS: usize = 16;
+    const EMPTY_CELL: (usize, CellRef<'static>) = (
+        0,
+        CellRef {
+            tag: 0,
+            bit: false,
+            data: &[],
+        },
+    );
+
     let k = read_varint(&mut entry)?;
-    ensure!(k >= 1, "the entry has no series");
+    let max_cols = decoder.context().columns.len() as u64;
+    ensure!(
+        k >= 1 && k <= max_cols,
+        "the entry has {k} series for {max_cols} columns"
+    );
+    let k = k as usize;
     let width = bitmap_len(u64::from(m)) as usize;
-    let mut cells = Vec::new();
+    let rem = (m as usize) % 8;
+
+    let mut inline = [EMPTY_CELL; INLINE_CELLS];
+    let mut inline_len = 0usize;
+    let mut heap: Vec<(usize, CellRef<'_>)> = if k > INLINE_CELLS {
+        Vec::with_capacity(k)
+    } else {
+        Vec::new()
+    };
+
     let mut next = 0;
     for _ in 0..k {
         let column = read_varint(&mut entry)? as usize;
@@ -434,13 +739,21 @@ fn splice(
             .ok_or_else(|| anyhow!("the tick bitmap of column {column} is cut off"))?;
         entry = &entry[width..];
         let count = ones_below(bits, m as usize);
+        let trailing_zero = rem == 0 || (bits[width - 1] >> rem) == 0;
         ensure!(
-            column >= next && count >= 1 && count == ones_below(bits, 8 * width),
+            column >= next && count >= 1 && trailing_zero,
             "column {column} is out of order or has a bad tick bitmap"
         );
         let index = ones_below(bits, version as usize).checked_sub(1);
         let (cell, len) = decoder.block_cell(column, entry, count, index.unwrap_or(count))?;
-        cells.extend(cell.map(|cell| (column, cell)));
+        if let Some(cell) = cell {
+            if k <= INLINE_CELLS {
+                inline[inline_len] = (column, cell);
+                inline_len += 1;
+            } else {
+                heap.push((column, cell));
+            }
+        }
         entry = &entry[len..];
         next = column + 1;
     }
@@ -449,7 +762,12 @@ fn splice(
         "the entry has {} bytes after its last series",
         entry.len()
     );
-    decoder.splice_row(stored, &cells, out)
+    let cells = if k <= INLINE_CELLS {
+        &inline[..inline_len]
+    } else {
+        &heap[..]
+    };
+    decoder.splice_row(stored, cells, out)
 }
 
 pub struct TableVersions {

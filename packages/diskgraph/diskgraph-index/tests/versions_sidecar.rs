@@ -300,6 +300,20 @@ fn check_model(ticks: &[i64]) {
     for tau in ticks.iter().flat_map(|&tick| [tick - 1, tick, tick + 1]) {
         let want = ticks.iter().filter(|&&tick| tick > tau).count() as u32;
         assert_eq!(shard.version_at(3, tau).unwrap(), want, "tau {tau}");
+        let mut row_at_out = Vec::new();
+        let got = shard
+            .row_at(3, tau, &rows[m], &table.decoder, &mut row_at_out)
+            .unwrap();
+        assert_eq!(got, Some(want), "row_at version tau {tau}");
+        if want == 0 {
+            assert!(row_at_out.is_empty(), "row_at tau {tau} should not write");
+        } else {
+            assert_eq!(
+                row_at_out,
+                rows[m - want as usize],
+                "row_at bytes tau {tau}"
+            );
+        }
     }
     let mut out = Vec::new();
     for version in 0..=m {
@@ -478,6 +492,9 @@ fn open_rejects_bad_sizes() {
         let mut out = Vec::new();
         let row = shard.row(&table.decoder, 3, 1, &stored, &mut out);
         assert!(row.is_err(), "{case}");
+        let mut out2 = Vec::new();
+        let row_at = shard.row_at(3, i64::MIN, &stored, &table.decoder, &mut out2);
+        assert!(row_at.is_err(), "row_at {case}");
     }
 }
 
@@ -623,4 +640,171 @@ fn writer_rejects_bad_input() {
     let row = first.row(&table.decoder, 3, 1, &stored, &mut out);
     assert_eq!(row.unwrap(), table.row(Some("carol"), Some(1.5)));
     assert_eq!(dir_names(dir.path()), ["versions"]);
+}
+
+#[test]
+fn has_version_and_row_at_single_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = Table::new();
+    let versioned = [0u64, 63, 64, 127, 128];
+    let mut batches = vec![EntryBatch::default(), EntryBatch::default()];
+    for local in versioned {
+        let names = vec![
+            (0, table.row(Some("a"), None)),
+            (2, table.row(Some("b"), None)),
+        ];
+        let scores = vec![(1, table.row(None, Some(local as f64)))];
+        let batch = &mut batches[usize::from(local > 63)];
+        let base_t = 1000 + local as i64 * 100;
+        table
+            .push(
+                batch,
+                local,
+                &[base_t, base_t + 25, base_t + 50],
+                &[(1, names), (2, scores)],
+            )
+            .unwrap();
+    }
+    write(dir.path(), &users(vec![shard(0, 131, batches)])).unwrap();
+    let metadata = metadata(Some(BUILD), "seconds", &[131]);
+    let versions = TableVersions::load_all(dir.path(), &metadata).unwrap();
+    let shard = versions["Users"].shard(0).unwrap();
+    let stored = table.stored();
+
+    // has_version() across all 131 locals + word boundaries + out of range
+    for local in 0..131u64 {
+        assert_eq!(
+            shard.has_version(local).unwrap(),
+            versioned.contains(&local),
+            "local {local}"
+        );
+    }
+    assert!(shard.has_version(131).is_err());
+
+    // Unversioned nodes: row_at returns Ok(None) and leaves out untouched
+    for local in [1u64, 62, 65, 126, 129, 130] {
+        let mut out = vec![0xAA];
+        assert_eq!(
+            shard
+                .row_at(local, i64::MIN, &stored, &table.decoder, &mut out)
+                .unwrap(),
+            None
+        );
+        assert_eq!(out, [0xAA]);
+    }
+    assert!(shard
+        .row_at(131, 0, &stored, &table.decoder, &mut Vec::new())
+        .is_err());
+
+    // Versioned nodes: row_at matches (version_at, row) for every boundary tau
+    for local in versioned {
+        let base_t = 1000 + local as i64 * 100;
+        for tau in [
+            i64::MIN,
+            base_t - 1,
+            base_t,
+            base_t + 24,
+            base_t + 25,
+            base_t + 49,
+            base_t + 50,
+            i64::MAX,
+        ] {
+            let expected_v = shard.version_at(local, tau).unwrap();
+            let mut out = vec![0x55];
+            let got_v = shard
+                .row_at(local, tau, &stored, &table.decoder, &mut out)
+                .unwrap();
+            assert_eq!(got_v, Some(expected_v), "local {local} tau {tau}");
+            if expected_v == 0 {
+                assert_eq!(out, [0x55], "version 0 must not write to out");
+            } else {
+                let mut ref_out = Vec::new();
+                let expected_row = shard
+                    .row(&table.decoder, local, expected_v, &stored, &mut ref_out)
+                    .unwrap();
+                assert_eq!(&out[1..], expected_row, "local {local} tau {tau}");
+                assert_eq!(out[0], 0x55);
+            }
+        }
+    }
+}
+
+#[test]
+fn row_at_handles_more_than_16_changed_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let num_cols = 20usize;
+    let columns: Vec<ColumnContext> = (0..num_cols)
+        .map(|i| ColumnContext {
+            name: format!("c{i}"),
+            logical_type: IngestedType::Int64,
+            encoding: ColumnEncoding::Int {
+                signed: true,
+                varint: true,
+                bits: 64,
+            },
+        })
+        .collect();
+    let ctx = RowPackContext {
+        version: 3,
+        columns,
+        estimated_row_bytes: 0,
+    };
+    let encoder = RowPackEncoder::new(ctx.clone()).unwrap();
+    let decoder = RowPackDecoder::new(ctx).unwrap();
+
+    let encode_row = |offset: i64| -> Vec<u8> {
+        let vals: Vec<ValueRef<'_>> = (0..num_cols)
+            .map(|i| ValueRef::Int64(offset + i as i64))
+            .collect();
+        let mut scratch = RowPackScratch::new(encoder.context());
+        let mut buf = Vec::new();
+        encoder.encode_row_into(&vals, &mut buf, &mut scratch).unwrap();
+        buf
+    };
+
+    let v0_row = encode_row(100);
+    let v1_row = encode_row(200);
+    let base_row = encode_row(300);
+
+    let col_ids: Vec<usize> = (0..num_cols).collect();
+    let mut v0_cells = Vec::new();
+    let mut v1_cells = Vec::new();
+    decoder.row_cells(&v0_row, &col_ids, &mut v0_cells).unwrap();
+    decoder.row_cells(&v1_row, &col_ids, &mut v1_cells).unwrap();
+
+    let per_col: Vec<Vec<(usize, CellRef<'_>)>> = (0..num_cols)
+        .map(|c| vec![(0, v0_cells[c]), (1, v1_cells[c])])
+        .collect();
+    let series: Vec<(usize, &[(usize, CellRef<'_>)])> = per_col
+        .iter()
+        .enumerate()
+        .map(|(c, v)| (c, v.as_slice()))
+        .collect();
+
+    let mut batch = EntryBatch::default();
+    batch.push(&decoder, 2, &[10, 20], &series).unwrap();
+    let changed_columns: Vec<String> = (0..num_cols).map(|i| format!("c{i}")).collect();
+    let tables = BTreeMap::from([(
+        "Users".to_string(),
+        TableVersionsInput {
+            changed_columns,
+            shards: vec![shard(0, 4, vec![batch])],
+        },
+    )]);
+    write(dir.path(), &tables).unwrap();
+
+    let meta = metadata(Some(BUILD), "seconds", &[4]);
+    let versions = TableVersions::load_all(dir.path(), &meta).unwrap();
+    let sv = versions["Users"].shard(0).unwrap();
+
+    let mut out = Vec::new();
+    assert_eq!(sv.row_at(2, 20, &base_row, &decoder, &mut out).unwrap(), Some(0));
+    assert!(out.is_empty());
+
+    assert_eq!(sv.row_at(2, 15, &base_row, &decoder, &mut out).unwrap(), Some(1));
+    assert_eq!(out, v1_row);
+
+    out.clear();
+    assert_eq!(sv.row_at(2, 5, &base_row, &decoder, &mut out).unwrap(), Some(2));
+    assert_eq!(out, v0_row);
 }

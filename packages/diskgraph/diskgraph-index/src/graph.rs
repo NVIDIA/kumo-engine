@@ -6,6 +6,7 @@ use crate::builder::{
     compute_relation_layouts, estimate_edge_record_bytes, shard_node_count, BuildStats,
     EdgeBufferPool, MemoryBudget, ShardBuildParams, ShardBuilder,
 };
+use crate::edge_versions::{EdgeVersions, RelationEdgeVersions};
 use crate::layout::{
     OffsetFileHeader, RelationLayout, EDGES_FILENAME, LAYOUT_VERSION, OFFSETS_FILENAME,
 };
@@ -982,6 +983,7 @@ impl<'a> crate::builder::ProgressSink for ShardProgressAdapter<'a> {
 pub struct GraphIndexReader {
     metadata: DatasetMetadata,
     tables: HashMap<String, Arc<TableReader>>,
+    edge_versions: HashMap<String, Arc<RelationEdgeVersions>>,
     /// Per-column semantic types loaded from `diskgraph_config.json` at index
     /// root. Empty when the file is absent (legacy indexes pre-#28400
     /// follow-up). Used by TT-gen resolver to dispatch per-token observation
@@ -1089,6 +1091,14 @@ impl GraphIndexReader {
         } else {
             HashMap::new()
         };
+        let edge_versions: HashMap<String, Arc<RelationEdgeVersions>> = if load_versions {
+            EdgeVersions::load_filtered(root, &metadata, only_tables)?
+                .into_iter()
+                .map(|(name, rel)| (name, Arc::new(rel)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         for node_type in &metadata.node_types {
             if let Some(only) = only_tables {
                 if !only.contains(&node_type.name) {
@@ -1146,6 +1156,10 @@ impl GraphIndexReader {
                 }
                 None => None,
             };
+            let relation_edge_versions: Vec<Option<Arc<RelationEdgeVersions>>> = relations
+                .iter()
+                .map(|rel| edge_versions.get(&rel.name).cloned())
+                .collect();
             let table = TableReader::new(
                 node_type,
                 relations,
@@ -1156,6 +1170,7 @@ impl GraphIndexReader {
                 node_type.primary_key_map.clone(),
                 pk_map,
                 versions.remove(&node_type.name),
+                relation_edge_versions,
             )?;
             tables.insert(node_type.name.clone(), Arc::new(table));
         }
@@ -1169,6 +1184,7 @@ impl GraphIndexReader {
         Ok(Self {
             metadata,
             tables,
+            edge_versions,
             column_semantic_types,
             merged_edge_relations,
             // `open` / `open_with_external_node_types` produce a reader over
@@ -1177,6 +1193,22 @@ impl GraphIndexReader {
             // place.
             tt_extension_root: None,
         })
+    }
+
+    pub fn edge_versions(&self, rel_name: &str) -> Option<&Arc<RelationEdgeVersions>> {
+        self.edge_versions.get(rel_name)
+    }
+
+    pub fn all_edge_versions(&self) -> &HashMap<String, Arc<RelationEdgeVersions>> {
+        &self.edge_versions
+    }
+
+    pub fn has_edge_versions(&self) -> bool {
+        !self.edge_versions.is_empty()
+    }
+
+    pub fn has_versions(&self) -> bool {
+        !self.edge_versions.is_empty() || self.tables.values().any(|table| table.has_versions())
     }
 
     /// Edge relations across parent + every loaded extension. Extension
@@ -1503,6 +1535,7 @@ pub struct TableReader {
     create_time_col: Option<String>,
     end_time_col: Option<String>,
     versions: Option<TableVersions>,
+    edge_versions: Vec<Option<Arc<RelationEdgeVersions>>>,
 }
 
 impl TableReader {
@@ -1517,6 +1550,7 @@ impl TableReader {
         primary_key_map: Option<PrimaryKeyMap>,
         pk_map: Option<PkHashTable>,
         versions: Option<TableVersions>,
+        edge_versions: Vec<Option<Arc<RelationEdgeVersions>>>,
     ) -> Result<Self> {
         let mut shard_offsets = Vec::with_capacity(node_type.shards.len());
         let mut offset = 0u64;
@@ -1541,6 +1575,7 @@ impl TableReader {
             create_time_col: node_type.create_time_col.clone(),
             end_time_col: node_type.end_time_col.clone(),
             versions,
+            edge_versions,
         })
     }
 
@@ -1621,6 +1656,14 @@ impl TableReader {
 
     pub fn shard_versions(&self, index: usize) -> Option<Arc<ShardVersions>> {
         self.versions.as_ref()?.shard(index).cloned()
+    }
+
+    pub fn edge_versions_for_relation(&self, rel_idx: usize) -> Option<&Arc<RelationEdgeVersions>> {
+        self.edge_versions.get(rel_idx)?.as_ref()
+    }
+
+    pub fn has_edge_versions(&self) -> bool {
+        self.edge_versions.iter().any(Option::is_some)
     }
 
     pub fn edges_for_node(&self, node_id: u64) -> Result<crate::layout::EdgeListView<'_>> {

@@ -6887,8 +6887,8 @@ pub(crate) enum WeightEncodingKind {
 }
 
 #[derive(Clone, Debug)]
-struct WeightEncodingSpec {
-    dtype: WeightEncodingKind,
+pub(crate) struct WeightEncodingSpec {
+    pub(crate) dtype: WeightEncodingKind,
 }
 
 /// Convert TimeSpec from config to internal encoding spec.
@@ -7029,7 +7029,7 @@ fn timestamp_width_bits(kind: &TimestampEncodingKind) -> u8 {
     }
 }
 
-fn weight_width_bits(kind: &WeightEncodingKind) -> u8 {
+pub(crate) fn weight_width_bits(kind: &WeightEncodingKind) -> u8 {
     match kind {
         WeightEncodingKind::Byte => 8,
         WeightEncodingKind::UInt16 => 16,
@@ -7293,7 +7293,7 @@ fn ordered_f16_bits(value: f32) -> u16 {
     }
 }
 
-fn encode_weight_value(value: Option<f64>, encoding: &WeightEncodingSpec) -> u64 {
+pub(crate) fn encode_weight_value(value: Option<f64>, encoding: &WeightEncodingSpec) -> u64 {
     let val = value.unwrap_or(0.0);
     if !val.is_finite() {
         return 0;

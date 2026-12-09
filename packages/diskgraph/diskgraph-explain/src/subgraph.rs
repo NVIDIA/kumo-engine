@@ -82,7 +82,7 @@ pub struct SubgraphExtractor {
 impl SubgraphExtractor {
     pub fn new(reader: GraphIndexReader, config: &ExplainConfig) -> Result<Self> {
         ensure!(
-            !reader.tables().iter().any(|table| table.has_versions()),
+            !reader.has_versions(),
             "the index has a versions sidecar, which the explainer does not read"
         );
         let reader = Arc::new(reader);

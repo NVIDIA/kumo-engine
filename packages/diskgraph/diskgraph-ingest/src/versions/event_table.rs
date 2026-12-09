@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -39,8 +39,8 @@ use super::gate::{check_config, check_table_spec, table_sample};
 use super::roles::config_column_roles;
 use super::spec::{AuditLogSpec, HistorySpec, UnifiedAuditLogSpec};
 use super::{
-    changed_at_text, reasons, RefusalGroup, RefusalSample, TableCounts, VersionsReport,
-    VersionsStatus, SAMPLES,
+    changed_at_text, reasons, MultiFrameDecoder, RefusalGroup, RefusalSample, TableCounts,
+    VersionsReport, VersionsStatus, SAMPLES,
 };
 use crate::errors::VersionsGateError;
 use crate::graph_config::{
@@ -61,28 +61,6 @@ const LZ4_DECODER_WINDOW_BYTES: usize = 64 * 1024;
 const MAX_AUTO_BUCKETS: usize = 512;
 const TARGET_BUCKET_RAM_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_TABLE_SUFFIX: &str = "__events";
-
-/// Wrapper around `lz4_flex::frame::FrameDecoder` that seamlessly reads concatenated LZ4 frames.
-/// `FrameDecoder::read` returns `Ok(0)` once at each frame's EndMark; this wrapper continues
-/// into the next frame until the underlying `BufRead` reaches true EOF.
-struct MultiFrameDecoder<R: BufRead>(FrameDecoder<R>);
-
-impl<R: BufRead> Read for MultiFrameDecoder<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let n = self.0.read(buf)?;
-            if n > 0 {
-                return Ok(n);
-            }
-            if self.0.get_mut().fill_buf()?.is_empty() {
-                return Ok(0);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Pass2IoBudget {

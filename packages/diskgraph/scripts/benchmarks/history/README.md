@@ -17,7 +17,7 @@ Workload generator, isolated-subprocess benchmark runner, GPU GNN training worke
 | `train_gpu.py` | CUDA/CPU PyTorch `HeteroGNN` worker with vectorized Arrow featurization, H2D transfers, and `torch.cuda.synchronize()` step/data-vs-compute timing. |
 | `sol.py` | Analytical Speed-of-Light model for Storage, Build (1T/MT), and Cold-NVMe Sampling with optional `--probe-hw`. |
 | `gen_itsm_cfp.py` | Vectorized 21-table / 37-FK enterprise ITSM Change-Failure-Prediction (CFP) generator with unified & per-table `sys_audit` (`--base-state latest\|initial`). |
-| `itsm_bench.py` | End-to-end multi-table ITSM CFP benchmark comparing `baseline`, `versions`, `event_table_ff`, and `event_table_ff_mutfk` with 3-hop HeteroGNN GPU training and optional cgroup RAM cap. |
+| `itsm_bench.py` | End-to-end multi-table ITSM CFP benchmark comparing `baseline`, `versions`, `versions_mutfk`, `event_table_ff`, and `event_table_ff_mutfk` with 3-hop HeteroGNN GPU training and optional cgroup RAM cap. |
 
 ## 1. Generate Workload
 
@@ -54,11 +54,11 @@ python sol.py --probe-hw --workload <data-dir>/synth_100k/workload_meta.json \
 ## 4. Multi-Table ITSM CFP Benchmark (21 Tables, Unified + Per-Table Audit)
 
 ```bash
-# Latest base state (compares baseline, versions sidecar, event_table_ff, and mutable FKs):
+# Latest base state (compares baseline, versions sidecar, versions_mutfk, event_table_ff, and event_table_ff_mutfk):
 python itsm_bench.py \
   --data-dir <data-dir>/itsm_scale10 --work-dir <work-dir>/itsm_latest \
   --scale 10 --base-state latest \
-  --modes baseline,versions,event_table_ff,event_table_ff_mutfk \
+  --modes baseline,versions,versions_mutfk,event_table_ff,event_table_ff_mutfk \
   --cold-sampling --memory-max 2G --epochs 3 --steps-per-epoch 100 --verify-oracle
 ```
 
