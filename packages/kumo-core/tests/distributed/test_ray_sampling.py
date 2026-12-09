@@ -346,7 +346,7 @@ def test_request_lookahead_does_not_start_sampling(
     schedule.next_seed_ids.side_effect = [[9, 14], [17], None]
     with (
         patch(
-            "kumo_core.diskgraph.seed_schedule.make_seed_schedule",
+            "diskgraph.seed_schedule.make_seed_schedule",
             return_value=(schedule, 3),
         ) as make_schedule,
         patch.object(client, "_sample") as sample,

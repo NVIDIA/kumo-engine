@@ -277,6 +277,7 @@ test_requires = [
     "pytest-mock",
     "pytest-timeout",
     "pytest-split",
+    "ray>=2.40,<3",
     "coverage",
     "pytorch-frame==0.3.0",
     "pytorch-lightning==2.6.6",

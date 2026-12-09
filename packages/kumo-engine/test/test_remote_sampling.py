@@ -4,7 +4,6 @@
 """SDK sampling placement, artifact rebinding, and fit lifecycle regression tests."""
 
 import json
-import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -397,9 +396,6 @@ def test_failed_producer_release_only_retires_its_own_producer(
         cluster.producer.stop_sampling.remote.assert_not_called()
 
 
-@pytest.mark.skipif(
-    os.environ.get("KUMO_RAY_INTEGRATION") != "1", reason="opt-in local Ray fit"
-)
 @pytest.mark.parametrize(
     "worker_cpus,model_module",
     [((2, 1), None), ((1,), None), ((1,), "two_tower")],
@@ -455,9 +451,11 @@ def test_public_fit_uses_remote_sampling(
         )
     previous_scratch = get_scratch_dir()
     topology = Cluster()
-    topology.add_node(num_cpus=0, include_dashboard=False)
+    topology.add_node(
+        num_cpus=0, include_dashboard=False, object_store_memory=100 * 1024**2
+    )
     for cpus in worker_cpus:
-        topology.add_node(num_cpus=cpus)
+        topology.add_node(num_cpus=cpus, object_store_memory=100 * 1024**2)
     ray.init(address=topology.address, log_to_driver=False)
     original_iter = DiskgraphTaskBatchIterable.__iter__
     pools: set[tuple[SamplerActor, ...]] = set()

@@ -468,7 +468,7 @@ class RayRuntimeIndex:
         Raises:
             SamplingContractError: If inherited through fork or metadata differs.
         """
-        from kumo_core.diskgraph.seed_schedule import make_seed_schedule
+        from diskgraph.seed_schedule import make_seed_schedule
 
         if self.pid != os.getpid():
             raise SamplingContractError(

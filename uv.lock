@@ -3054,6 +3054,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytorch-frame" },
     { name = "pytorch-lightning" },
+    { name = "ray" },
     { name = "yapf" },
 ]
 drawing = [
@@ -3124,6 +3125,7 @@ test = [
     { name = "pytest-timeout" },
     { name = "pytorch-frame" },
     { name = "pytorch-lightning" },
+    { name = "ray" },
 ]
 tracing = [
     { name = "opentelemetry-api" },
@@ -3282,6 +3284,8 @@ requires-dist = [
     { name = "pytorch-lightning", marker = "extra == 'dev'", specifier = "==2.6.6" },
     { name = "pytorch-lightning", marker = "extra == 'test'", specifier = "==2.6.6" },
     { name = "pyyaml", specifier = "==6.0.2" },
+    { name = "ray", marker = "extra == 'dev'", specifier = ">=2.40,<3" },
+    { name = "ray", marker = "extra == 'test'", specifier = ">=2.40,<3" },
     { name = "readerwriterlock", marker = "extra == 'full'", specifier = "==1.0.9" },
     { name = "readerwriterlock", marker = "extra == 'rest'", specifier = "==1.0.9" },
     { name = "requests", specifier = "==2.33.1" },

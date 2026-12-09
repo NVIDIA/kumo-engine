@@ -218,11 +218,12 @@ cluster. For subsequent Ray tasks, pass `cluster.handle` and
 that joined after publication. Call `kumo.shutdown_compute_cluster()` to stop
 owned actors and clear configuration. Ray and stored artifacts are retained.
 
-The opt-in smoke test starts a local Ray cluster with multiple logical nodes:
+The integration tests start a local Ray cluster with multiple logical nodes.
+Ray is included in the repository test dependencies and installed by `uv sync`:
 
 ```bash
-KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
-KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_remote_sampling.py
+.venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+.venv/bin/python -m pytest packages/kumo-engine/test/test_remote_sampling.py
 ```
 
 ## Next Steps

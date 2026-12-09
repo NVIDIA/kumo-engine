@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cluster configuration, routing, request coalescing, and Ray integration."""
 
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -190,10 +189,6 @@ def test_no_driver_fallback_on_single_node(
         )
 
 
-@pytest.mark.skipif(
-    os.environ.get("KUMO_RAY_INTEGRATION") != "1",
-    reason="opt-in local multi-node Ray smoke test",
-)
 def test_multinode_native_preparation(
     unpublished_rows_and_feature_graph: tuple[
         kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
@@ -208,9 +203,11 @@ def test_multinode_native_preparation(
 
     original_snapshot, local_rows, graph = unpublished_rows_and_feature_graph
     topology = Cluster()
-    topology.add_node(num_cpus=0, include_dashboard=False)
-    busy_node = topology.add_node(num_cpus=1)
-    topology.add_node(num_cpus=1)
+    topology.add_node(
+        num_cpus=0, include_dashboard=False, object_store_memory=100 * 1024**2
+    )
+    busy_node = topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
+    topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
     ray.init(address=topology.address, log_to_driver=False)
     previous_scratch = get_scratch_dir()
 
@@ -338,7 +335,7 @@ def test_multinode_native_preparation(
         assert ingested.artifact_handle.kind == "ingested_training_table"
         assert ingested._ingested_path.is_dir()
         before = {node["NodeID"] for node in ray.nodes() if node["Alive"]}
-        topology.add_node(num_cpus=1)
+        topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
         topology.wait_for_nodes()
         node = next(
             node["NodeID"]

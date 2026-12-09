@@ -57,8 +57,10 @@ adapters. Manifest digests stay directly in replica/backend configuration and
 are not repeated in batch requests. Local manifests are verified during initialization.
 `BatchRequest.validate()` checks validity and returns `None`.
 
-`seed_schedule.py` builds the native seed schedule using only task metadata and
-seed sidecars. Remote training schedules never open graph adjacency/features. Omitted RNG
+`diskgraph.seed_schedule.make_seed_schedule()` delegates to the native
+`SeedSchedule.from_manifest()` factory. Rust resolves task metadata, shard ranges,
+RHS domains, stage identities, and seed sidecars; local iteration shares the
+weighted-sidecar and stage-identity rules. Remote training schedules never open graph adjacency/features. Omitted RNG
 seeds inherit the backend engine seed; explicit `None` and zero preserve native
 semantics. Sharding, epoch, shuffle, selection, and weighted scheduling stay on
 the trainer and are reset in actor-side options. Options are shallow frozen:
@@ -239,7 +241,11 @@ runtime. The launcher releases the snapshot lease after actor shutdown.
 
 ## Focused validation
 
-With the matching native build, Ray extra, and CPU Torch runtime installed:
+Repository `uv sync --extra test --extra cpu` installs the locked Ray dependency.
+The package CI jobs run real Ray preparation, fit/predict, core transport, and
+native integration tests by default; no environment flag enables them. Ray
+remains optional for application installations. With the matching native build
+and CPU Torch runtime installed:
 
 ```bash
 cd packages/kumo-core
@@ -264,3 +270,12 @@ epochs, cancellation, and retrying a failed drain. A native integration test
 compares encoded batches and runs a two-epoch CPU Lightning fit with early limits.
 Only local Ray clusters start. Artifact distribution, Rust feature encoding, and
 native Rust decoding are excluded.
+
+## Performance evidence
+
+An earlier 16-worker Databricks Runtime 19 / bundled Ray 2.37 comparison measured
+89.05 batches/s with the tensor codec and 87.04 with packed wire on the frozen
+139 GB fraud graph. This measures sampling, encoding, transfer, and trainer CPU
+batch receipt. It establishes comparable batch-delivery throughput; GPU transfer,
+model computation, and GPU-fit speedup were not measured. Batch-delivery throughput
+is the accepted performance scope; these results predate the two-thread default.

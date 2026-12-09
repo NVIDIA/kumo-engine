@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Parallel replica transfers preserve deduplication and atomic finalization."""
 
-import os
 import threading
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -211,10 +210,6 @@ def test_streaming_and_finalization_share_file_locks(
         ).read_bytes()
 
 
-@pytest.mark.skipif(
-    os.environ.get("KUMO_RAY_INTEGRATION") != "1",
-    reason="opt-in Ray receiver concurrency test",
-)
 def test_ray_replica_receives_files_in_parallel(
     published: tuple[ArtifactRepository, ArtifactHandle, Path],
     tmp_path: Path,
@@ -262,7 +257,12 @@ def test_ray_replica_receives_files_in_parallel(
             """Return peak and current file-transfer counts."""
             return self.maximum, self.active
 
-    ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
+    ray.init(
+        num_cpus=1,
+        include_dashboard=False,
+        log_to_driver=False,
+        object_store_memory=100 * 1024**2,
+    )
     producer = object.__new__(clusters._Producer)
     producer.settings = repo.settings
     producer.scratch = str(tmp_path / "ray-replica")
