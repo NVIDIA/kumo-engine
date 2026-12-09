@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod audit;
+mod event_table;
+mod event_types;
 mod fold;
 mod gate;
 mod roles;
@@ -16,9 +18,14 @@ use serde::{Deserialize, Serialize};
 use crate::graph_config::TableSpec;
 
 pub use crate::errors::VersionsGateError;
+pub use event_table::{
+    materialize_event_tables, materialize_event_tables_in_temp, EventTableBaseState,
+    EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
+    TempEventTables,
+};
 pub use fold::build_versions;
 pub use gate::{precheck_history, read_and_gate, CellChange, GatedHistory, GatedTable};
-pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory};
+pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
 
 pub mod reasons {
     pub const SNAPSHOT_SPEC: &str = "a snapshot history: build_versions reads only audit logs";

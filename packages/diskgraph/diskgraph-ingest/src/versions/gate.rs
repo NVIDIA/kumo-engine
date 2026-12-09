@@ -63,6 +63,10 @@ pub struct GatedHistory {
 pub(super) type Refusal = (&'static str, String);
 
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
+    ensure!(
+        spec.audit_log.is_none(),
+        "unified top-level audit_log is currently supported only in event_table mode"
+    );
     let config = read_persisted_config(index_dir)?;
     let metadata: DatasetMetadata = serde_json::from_str(&read_index_metadata(index_dir)?)?;
     let clock = metadata.timestamp_unit;
@@ -135,6 +139,10 @@ pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistor
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
+    ensure!(
+        spec.audit_log.is_none(),
+        "unified top-level audit_log is currently supported only in event_table mode"
+    );
     let mut report = VersionsReport::new(String::new());
     for (name, history) in &spec.tables {
         if let Err((reason, detail)) = check_config(name, history, config) {
@@ -145,7 +153,7 @@ pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> 
     Ok(())
 }
 
-fn check_config<'a>(
+pub(super) fn check_config<'a>(
     name: &str,
     history: &'a TableHistory,
     config: &'a GraphConfig,
@@ -153,6 +161,14 @@ fn check_config<'a>(
     let TableHistory::AuditLog(audit) = history else {
         return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
     };
+    let (table, pk_idx) = check_table_spec(name, config)?;
+    Ok((table, pk_idx, audit))
+}
+
+pub(super) fn check_table_spec<'a>(
+    name: &str,
+    config: &'a GraphConfig,
+) -> std::result::Result<(&'a TableSpec, usize), Refusal> {
     let Some(table) = config.tables.iter().find(|table| table.name == name) else {
         let detail = format!("the config has no table {name}");
         return Err((reasons::UNKNOWN_TABLE, detail));
@@ -171,7 +187,7 @@ fn check_config<'a>(
         let detail = format!("primary key {} is {dtype:?}", pk.name);
         return Err((reasons::FLOAT_PK, detail));
     }
-    Ok((table, pk_idx, audit))
+    Ok((table, pk_idx))
 }
 
 fn check_table<'a>(
@@ -261,7 +277,7 @@ pub(super) fn stored_key(
     Ok(cell_text(batch.column(0), 0))
 }
 
-fn table_sample(table: &str, detail: String) -> RefusalSample {
+pub(super) fn table_sample(table: &str, detail: String) -> RefusalSample {
     RefusalSample {
         table: table.to_string(),
         column: None,

@@ -168,6 +168,7 @@ pub(crate) fn map_py_err<E: std::fmt::Display>(err: E) -> PyErr {
         || msg_lower.contains("invalid downsampling config")
         || msg_lower.contains("invalid kumo config json")
         || msg_lower.contains("invalid config json")
+        || msg_lower.contains("invalid graph config")
         || msg_lower.contains("unknown cat_count_strategy")
         || msg_lower.contains("unsupported time unit")
         || msg_lower.contains("unknown node type")
@@ -1656,6 +1657,38 @@ pub fn ingest(
         .map_err(|e| DiskgraphSystemError::new_err(format!("Failed to serialize stats: {e}")))
 }
 
+fn parse_and_validate_config(
+    config_json: &str,
+    validation_context: &str,
+) -> PyResult<diskgraph_ingest::GraphConfig> {
+    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
+    config.normalize_multicat_pseudo_list();
+    config
+        .validate()
+        .map_err(|e| map_anyhow_err(e.context(validation_context.to_string())))?;
+    Ok(config)
+}
+
+fn validate_event_table_options(
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+) -> PyResult<()> {
+    if table_suffix.trim().is_empty() {
+        return Err(DiskgraphConfigError::new_err(
+            "table_suffix cannot be empty",
+        ));
+    }
+    if partitions == Some(0) {
+        return Err(DiskgraphConfigError::new_err("partitions must be >= 1"));
+    }
+    if mem_budget_mb == Some(0) {
+        return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+    }
+    Ok(())
+}
+
 fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::HistorySpec> {
     diskgraph_ingest::versions::HistorySpec::from_json(history_json)
         .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid history JSON: {e:#}")))
@@ -1672,34 +1705,197 @@ fn build_versions(py: Python<'_>, index_dir: &str, history_json: &str) -> PyResu
 }
 
 #[pyfunction]
-#[pyo3(signature = (config_json, history_json, output_dir, **kwargs))]
+#[pyo3(signature = (config_json, history_json, output_dir, *, base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None, allow_mutable_fkeys=false))]
+#[allow(clippy::too_many_arguments)]
+fn materialize_event_tables(
+    py: Python<'_>,
+    config_json: &str,
+    history_json: &str,
+    output_dir: &str,
+    base_state: &str,
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
+) -> PyResult<String> {
+    let config = parse_and_validate_config(config_json, "Invalid graph config")?;
+    let spec = parse_history(history_json)?;
+    let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(base_state)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+    validate_event_table_options(table_suffix, partitions, mem_budget_mb)?;
+    let options = diskgraph_ingest::versions::EventTableOptions {
+        base_state,
+        table_suffix: table_suffix.to_string(),
+        partitions,
+        mem_budget_mb,
+        allow_mutable_fkeys,
+    };
+    let output_dir = std::path::PathBuf::from(output_dir);
+    let materialized = py
+        .detach(|| {
+            diskgraph_ingest::versions::materialize_event_tables(
+                &config,
+                &spec,
+                &output_dir,
+                &options,
+            )
+        })
+        .map_err(map_anyhow_err)?;
+    serde_json::to_string(&serde_json::json!({
+        "config": materialized.config,
+        "report": materialized.report,
+    }))
+    .map_err(map_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    config_json,
+    history_json,
+    output_dir,
+    *,
+    mode="versions",
+    base_state=None,
+    event_tables_dir=None,
+    table_suffix="__events",
+    partitions=None,
+    mem_budget_mb=None,
+    allow_mutable_fkeys=false,
+    **kwargs
+))]
+#[allow(clippy::too_many_arguments)]
 fn ingest_with_history(
     py: Python<'_>,
     config_json: &str,
     history_json: &str,
     output_dir: &str,
+    mode: &str,
+    base_state: Option<&str>,
+    event_tables_dir: Option<&str>,
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<String> {
-    for name in ["output_dataplane_dir", "success_marker_content"] {
-        if kwargs.map_or(Ok(false), |kwargs| kwargs.contains(name))? {
-            return Err(DiskgraphConfigError::new_err(format!(
-                "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
-            )));
+    if mode == "versions" {
+        for name in ["output_dataplane_dir", "success_marker_content"] {
+            if kwargs.map_or(Ok(false), |kwargs| kwargs.contains(name))? {
+                return Err(DiskgraphConfigError::new_err(format!(
+                    "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
+                )));
+            }
         }
     }
-    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
-        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
-    config.normalize_multicat_pseudo_list();
-    config
-        .validate()
-        .map_err(|e| map_anyhow_err(e.context("Ingest failed")))?;
-    diskgraph_ingest::versions::precheck_history(&config, &parse_history(history_json)?)
-        .map_err(map_anyhow_err)?;
-    let stats: String = wrap_pyfunction!(ingest, py)?
-        .call((config_json, output_dir), kwargs)?
-        .extract()?;
-    let versions = build_versions(py, output_dir, history_json)?;
-    Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
+    let validation_ctx = if mode == "versions" {
+        "Ingest failed"
+    } else {
+        "Invalid graph config"
+    };
+    let config = parse_and_validate_config(config_json, validation_ctx)?;
+    let spec = parse_history(history_json)?;
+
+    match mode {
+        "versions" => {
+            if let Some(state) = base_state {
+                if state != "latest" {
+                    return Err(DiskgraphConfigError::new_err(
+                        "mode='versions' supports only base_state='latest'",
+                    ));
+                }
+            }
+            if allow_mutable_fkeys {
+                return Err(DiskgraphConfigError::new_err(
+                    "allow_mutable_fkeys=True is supported only in mode='event_table'",
+                ));
+            }
+            if event_tables_dir.is_some() {
+                return Err(DiskgraphConfigError::new_err(
+                    "event_tables_dir is supported only in mode='event_table'",
+                ));
+            }
+            if partitions.is_some() {
+                return Err(DiskgraphConfigError::new_err(
+                    "partitions is supported only in mode='event_table'",
+                ));
+            }
+            if table_suffix != "__events" {
+                return Err(DiskgraphConfigError::new_err(
+                    "table_suffix is supported only in mode='event_table'",
+                ));
+            }
+            if mem_budget_mb == Some(0) {
+                return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+            }
+            diskgraph_ingest::versions::precheck_history(&config, &spec)
+                .map_err(map_anyhow_err)?;
+            let stats: String = wrap_pyfunction!(ingest, py)?
+                .call((config_json, output_dir), kwargs)?
+                .extract()?;
+            let versions = build_versions(py, output_dir, history_json)?;
+            Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
+        }
+        "event_table" => {
+            let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(
+                base_state.unwrap_or("latest"),
+            )
+            .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+            validate_event_table_options(table_suffix, partitions, mem_budget_mb)?;
+            let options = diskgraph_ingest::versions::EventTableOptions {
+                base_state,
+                table_suffix: table_suffix.to_string(),
+                partitions,
+                mem_budget_mb,
+                allow_mutable_fkeys,
+            };
+            let out_path = std::path::Path::new(output_dir);
+            let _temp_guard: Option<diskgraph_ingest::versions::TempEventTables>;
+            let materialized = match event_tables_dir {
+                Some(dir) => {
+                    _temp_guard = None;
+                    let dir = std::path::PathBuf::from(dir);
+                    py.detach(|| {
+                        diskgraph_ingest::versions::materialize_event_tables(
+                            &config,
+                            &spec,
+                            &dir,
+                            &options,
+                        )
+                    })
+                    .map_err(map_anyhow_err)?
+                }
+                None => {
+                    let parent = out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf();
+                    let temp = py
+                        .detach(|| {
+                            diskgraph_ingest::versions::materialize_event_tables_in_temp(
+                                &config, &spec, &parent, &options,
+                            )
+                        })
+                        .map_err(map_anyhow_err)?;
+                    let mat = temp.materialized.clone();
+                    _temp_guard = Some(temp);
+                    mat
+                }
+            };
+            let updated_config_json =
+                serde_json::to_string(&materialized.config).map_err(map_py_err)?;
+            let stats: String = wrap_pyfunction!(ingest, py)?
+                .call((updated_config_json.as_str(), output_dir), kwargs)?
+                .extract()?;
+            let report_json = serde_json::to_string(&materialized.report).map_err(map_py_err)?;
+            Ok(format!(
+                r#"{{"ingest":{stats},"event_tables":{report_json},"config":{updated_config_json}}}"#
+            ))
+        }
+        other => Err(DiskgraphConfigError::new_err(format!(
+            "Unknown history mode '{other}' (expected 'versions' or 'event_table')"
+        ))),
+    }
 }
 
 #[pyfunction]
@@ -2074,6 +2270,7 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert_kumo_config, m)?)?;
     m.add_function(wrap_pyfunction!(ingest, m)?)?;
     m.add_function(wrap_pyfunction!(build_versions, m)?)?;
+    m.add_function(wrap_pyfunction!(materialize_event_tables, m)?)?;
     m.add_function(wrap_pyfunction!(ingest_with_history, m)?)?;
     m.add_function(wrap_pyfunction!(new_index_build_id, m)?)?;
     m.add_class::<ExportConfig>()?;

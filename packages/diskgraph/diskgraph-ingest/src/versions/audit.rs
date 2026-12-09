@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use arrow_array::cast::AsArray;
@@ -10,7 +11,7 @@ use arrow_array::types::{
     Date32Type, Date64Type, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType,
 };
-use arrow_array::{Array, ArrayRef};
+use arrow_array::{Array, ArrayRef, StringArray};
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_core::time::{convert_trunc, TimeUnit};
@@ -363,9 +364,13 @@ fn read_group(
     Ok(())
 }
 
-fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
-    let times = access.array(1).ok()?;
-    if times.is_null(row) {
+pub(super) fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
+    timestamp_ns_at(access, 1, row)
+}
+
+pub(super) fn timestamp_ns_at(access: &RowAccess<'_>, col: usize, row: usize) -> Option<i128> {
+    let times = access.array(col).ok()?;
+    if is_null(times, row) {
         return None;
     }
     let (value, nanos) = match times.data_type() {
@@ -399,7 +404,19 @@ fn changed_at_nanos(access: &RowAccess<'_>, row: usize) -> Option<i128> {
             times.as_primitive_opt::<Date64Type>()?.value(row),
             1_000_000,
         ),
-        DataType::Utf8 | DataType::LargeUtf8 => (access.get_timestamp(1).ok()??, 1),
+        DataType::Utf8 | DataType::LargeUtf8 => (access.get_timestamp(col).ok()??, 1),
+        DataType::Utf8View => {
+            let text = times.as_string_view_opt()?.value(row);
+            let mut single = RowAccess::new(
+                vec![RowAccessHints::default()],
+                RowAccessStats::new(None),
+            )
+            .with_clock(TimeUnit::Nanoseconds);
+            let arr: [ArrayRef; 1] = [Arc::new(StringArray::from_iter_values([text]))];
+            single.set_cols(&arr);
+            single.set_row(0);
+            (single.get_timestamp(0).ok()??, 1)
+        }
         _ => return None,
     };
     Some(i128::from(value) * nanos)
@@ -411,11 +428,11 @@ pub(super) fn ceil_ticks(nanos: i128, clock: TimeUnit) -> Option<i64> {
     i64::try_from(ticks).ok().filter(|&ticks| ticks != i64::MIN)
 }
 
-fn is_null(array: &ArrayRef, row: usize) -> bool {
+pub(super) fn is_null(array: &ArrayRef, row: usize) -> bool {
     array.is_null(row) || array.data_type() == &DataType::Null
 }
 
-fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
+pub(super) fn text_at(array: &ArrayRef, row: usize) -> Result<Option<&str>> {
     if is_null(array, row) {
         return Ok(None);
     }
