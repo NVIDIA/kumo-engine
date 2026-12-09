@@ -138,6 +138,10 @@ See the [training and batch prediction explanations guide](https://github.com/NV
 
 `kumo.pytorch` builds point-in-time-correct batches from your tables, using the same DiskGraph engine, for a PyTorch model you write yourself. Install it with `pip install "kumo-engine[pytorch]"`. Its API can change in any release without deprecation warnings. See the [kumo-pytorch README](https://github.com/NVIDIA/kumo-engine/blob/main/packages/experimental/kumo-pytorch/README.md).
 
+### Track Mutable Tables (Temporal History)
+
+If your tables have mutable attributes or foreign keys, pass an audit log to `graph.snapshot(history=..., history_mode="versions" | "event_table")` for leakage-free point-in-time sampling and training-table generation. See the [Temporal History guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/temporal-history.md).
+
 ### Run in Production
 
 For run tracking, model versioning, and drift monitoring with MLflow, Databricks, SageMaker, or Snowflake, see the [MLOps guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/mlops.md).

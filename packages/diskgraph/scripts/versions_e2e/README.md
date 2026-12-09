@@ -37,12 +37,14 @@ collapses near ~0.50 AUROC when `latest` is randomized while `versions` (and
 
 ## Mode Comparison
 
+See the [Temporal History guide](../../../kumo-engine/docs/temporal-history.md) for full API and semantics documentation.
+
 | Aspect | `history_mode="versions"` | `history_mode="event_table"` |
 | --- | --- | --- |
-| Schema | Preserves base tables unchanged; stores cell & mutable-FK history in an on-disk `versions/` sidecar. | Moves mutated columns and mutable FKs off base table `T` into a materialized child table `T__events`. |
-| Original PQL | Works unchanged with point-in-time (PIT) filtering, state carry-forward, and 1-hop mutable-FK joins. | Fails validation wherever queries reference moved columns on `T`. |
-| Entity-state targets | Unchanged entities carry forward their PIT value (`PREDICT tickets.priority`). | `LAST(T__events.col, 0, W, days)` yields `NULL` for unchanged entities; `(-INF, W)` is disallowed in target aggregations. |
-| Mutable FKs (`allow_mutable_fkeys=True`) | Supports 1-hop PIT filters and reverse windowed aggregations under explicit Semantics A / B / C. | 2-hop filters through `T__events` fail join validation; reverse counts over `T__events` count event rows rather than distinct entities. |
+| Schema | Preserves base tables unchanged; stores cell & mutable-FK history in on-disk `versions/` and `versions/_edges/` sidecars. | Moves mutated columns and mutable FKs off base table `T` into a materialized child table `T__events`. |
+| Original PQL | Works unchanged with point-in-time (PIT) filtering, state carry-forward, and 1-hop mutable-FK joins. | Queries on moved columns must be rewritten against `T__events`. |
+| Entity-state & FK targets | Unchanged entities carry forward their PIT value (`PREDICT tickets.priority`). | Rewrite with carry-forward `LAST(T__events.col, -INF, W, days)` (and `LAST(T__events.<fk>, -INF, W, days)` for moved FKs); `(0, W)` yields `NULL` for unchanged entities. |
+| Mutable FKs (`allow_mutable_fkeys=True`) | Supports 1-hop PIT filters and entity-level reverse aggregations under explicit Semantics A / B / C. | 2-hop filters through `T__events` fail join validation; reverse aggregations over `T__events` count audit-event rows rather than entity-level A / B / C membership. |
 | Change-trajectory queries | Read-only virtual `T__versions` view (`changed_at` + row columns) validated for PQL only; never added to GNN sampling. | Direct queries against physical `T__events`. |
 
 ## History Semantics (`history_semantics`)

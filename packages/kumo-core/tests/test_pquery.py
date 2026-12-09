@@ -1991,3 +1991,35 @@ def test_task_window_is_the_whole_target_range(pql):
         target.end, target.unit)
     assert options["unix_step_size"] == compute_unix_step(
         target.end - target.start, target.unit)
+
+
+def test_open_start_last_target_time_range():
+    from kumoapi.pquery.AST.date_offset_range import DateOffsetRange
+    from kumoapi.typing import TimeUnit
+    from pandas import Timedelta, Timestamp
+
+    from kumo_core.training.timestamps import default_target_time_range
+
+    bounds = [(Timestamp("2025-01-01"), Timestamp("2025-03-01"))]
+    target_range = DateOffsetRange(None, 7, TimeUnit.DAYS)
+
+    start, end, buf = default_target_time_range(
+        bounds,
+        target_range=target_range,
+        entity_filter_range=None,
+        target_filter_range=None,
+    )
+    assert start == Timestamp("2025-01-01")
+    assert end == Timestamp("2025-03-01")
+    assert buf is None
+
+    entity_range = DateOffsetRange(-14, 0, TimeUnit.DAYS)
+    start_f, end_f, buf_f = default_target_time_range(
+        bounds,
+        target_range=target_range,
+        entity_filter_range=entity_range,
+        target_filter_range=None,
+    )
+    assert start_f == Timestamp("2025-01-15")
+    assert end_f == Timestamp("2025-03-01")
+    assert buf_f == Timedelta(days=14)

@@ -965,28 +965,40 @@ def main(argv: Optional[List[str]] = None) -> int:
         got_e3a = tt_anchor_map(ev_snap, q_e3a, tau_sec, plan=t_plan)
         t2_val = got_e3a.get(2)
         assert (t2_val is None or pd.isna(t2_val)) and got_e3a.get(6) == "P2"
-        expect_error(
-            lambda: ke.PredictiveQuery(
-                ev_snap, "PREDICT LAST(tickets__events.priority, -INF, 7, days) FOR EACH tickets.ticket_id"
-            ).validate(),
-            PredictiveQueryPlanError, "inf", "negative", "start", "time range",
+        q_e3b = (
+            "PREDICT LAST(tickets__events.priority, -INF, 7, days) FOR EACH tickets.ticket_id "
+            "WHERE LAST(tickets__events.status, -INF, 0) = 'open'"
         )
+        got_e3b = tt_anchor_map(ev_snap, q_e3b, tau_sec, plan=t_plan)
+        exp_e3b = {
+            tid: fixture.state_at(tid, win_hi_sec)["priority"]
+            for tid, init in fixture.initial_tickets.items()
+            if init["created_at"] <= tau_sec
+            and fixture.state_at(tid, tau_sec)["status"] == "open"
+            and fixture.state_at(tid, win_hi_sec)["priority"] is not None
+        }
+        assert got_e3b == exp_e3b and got_e3b[2] == "P2" and all(pd.notna(v) for v in got_e3b.values())
         record(
-            "event_table", "3. LAST(priority) NULL gap & -INF error", "PASS",
-            f"unchanged T2 -> {t2_val!r} (no carry-forward); (-INF, 7) rejected cleanly",
+            "event_table", "3. LAST(priority, -INF, 7) carry-forward", "PASS",
+            f"(0, 7) T2 -> {t2_val!r}; (-INF, 7) matches PIT oracle ({len(got_e3b)} tickets, T2={got_e3b[2]!r})",
         )
 
         join_msg = expect_error(
             lambda: ke.PredictiveQuery(ev_snap, q_v3).validate(),
             PredictiveQueryPlanError, "join", "path", "groups", "connect", "reach",
         )[:60]
-        fk_msg = expect_error(
-            lambda: ke.PredictiveQuery(
-                ev_snap, "PREDICT LAST(tickets__events.group_id, 0, 7, days) FOR EACH tickets.ticket_id"
-            ).validate(),
-            PredictiveQueryPlanError, "foreign", "fkey", "id", "group_id", "stype",
-        )[:60]
-        record("event_table", "4. 2-hop FK filter & FK target rejected", "PASS", f"join: {join_msg!r} | fk: {fk_msg!r}")
+        q_e4_fk = "PREDICT LAST(tickets__events.group_id, -INF, 7, days) FOR EACH tickets.ticket_id"
+        got_e4_fk = tt_anchor_map(ev_snap, q_e4_fk, tau_sec, plan=t_plan, cast=int)
+        exp_e4_fk = {
+            tid: int(fixture.state_at(tid, win_hi_sec)["group_id"])
+            for tid, t in fixture.initial_tickets.items()
+            if t["created_at"] <= tau_sec and fixture.state_at(tid, win_hi_sec)["group_id"] is not None
+        }
+        assert got_e4_fk == exp_e4_fk
+        record(
+            "event_table", "4. LAST(group_id) FK target works; 2-hop filter rejected", "PASS",
+            f"LAST(group_id) matched {len(got_e4_fk)} tickets | 2-hop join: {join_msg!r}",
+        )
 
         q_e5 = "PREDICT COUNT(tickets__events.*, 0, 7, days) FOR EACH groups.group_id"
         got_e5_all = tt_anchor_map(ev_snap, q_e5, tau_sec, plan=t_plan, cast=int)
@@ -1017,7 +1029,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "PREDICT COUNT(orders.*, 0, 7, days) > 0 FOR EACH tickets.ticket_id "
             "WHERE LAST(tickets__events.status, -INF, 0) = 'open'"
         )
-        q_mc_e = "PREDICT LAST(tickets__events.priority, 0, 7, days) FOR EACH tickets.ticket_id"
+        q_mc_e = "PREDICT LAST(tickets__events.priority, -INF, 7, days) FOR EACH tickets.ticket_id"
+        q_mc_e_fk = "PREDICT LAST(tickets__events.group_id, -INF, 7, days) FOR EACH tickets.ticket_id"
         q_reg_e = (
             "PREDICT SUM(orders.amount, 0, 7, days) FOR EACH tickets.ticket_id "
             "WHERE LAST(tickets__events.status, -INF, 0) = 'open'"
@@ -1039,7 +1052,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ("bin_v", "versions", "T1. Binary classification fit+predict", ver_snap, q_bin_v, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
             ("bin_e", "event_table", "T1. Binary classification fit+predict", ev_snap, q_bin_e, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
             ("mc_v", "versions", "T2. Multiclass (entity carry-forward) fit+predict", ver_snap, q_v2, {}, None),
-            ("mc_e", "event_table", "T2. Multiclass LAST(priority) fit+predict", ev_snap, q_mc_e, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
+            ("mc_e", "event_table", "T2a. Multiclass LAST(priority, -INF, 7) fit+predict", ev_snap, q_mc_e, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
+            ("mc_e_fk", "event_table", "T2b. Multiclass LAST(group_id, -INF, 7) FK fit+predict", ev_snap, q_mc_e_fk, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
             ("reg_va", "versions", "T3a. Regression SUM(score) Sem-A fit+predict", ver_snap, q_v5, {"tt_plan": fit_plan, "history_semantics": "window_end", "pred_time": pred_anchor}, None),
             ("reg_vb", "versions", "T3b. Regression SUM(score) Sem-B fit+predict", ver_snap, q_v5, {"tt_plan": fit_plan, "history_semantics": "fact_time", "pred_time": pred_anchor}, None),
             ("reg_e", "event_table", "T3. Regression SUM(amount) fit+predict", ev_snap, q_reg_e, {"tt_plan": fit_plan, "pred_time": pred_anchor}, None),
