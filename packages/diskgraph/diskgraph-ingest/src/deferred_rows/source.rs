@@ -3,11 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Source positions follow accepted rows through the ordinary parallel node writer.
-//! Replay Parquet in chunks and attach values in each shard’s original node order.
+//! Reopen those source row groups and encode chunks with byte boundaries.
 use super::*;
-use rayon::prelude::*;
-
-mod coordinated;
 
 pub(crate) fn origin_path(root: &Path, table: &str, shard: usize) -> PathBuf {
     root.join("_tmp/deferred_origin")
@@ -52,21 +49,21 @@ pub(crate) fn batch_start(batch: &RecordBatch, starts: &HashMap<String, u32>) ->
     Ok(base)
 }
 
-struct Group {
-    start: u32,
+pub(super) struct Group {
+    pub(super) start: u32,
     path: Arc<String>,
     metadata: ArrowReaderMetadata,
     index: usize,
-    rows: usize,
+    pub(super) rows: usize,
 }
 
-struct Payloads {
-    start: u32,
-    ends: Vec<u32>,
-    data: Vec<u8>,
+pub(super) struct Payloads {
+    pub(super) start: u32,
+    pub(super) ends: Vec<u32>,
+    pub(super) data: Vec<u8>,
 }
 
-fn encode_group(
+pub(super) fn encode_group(
     group: &Group,
     table: &TableSpec,
     clock: TimeUnit,
@@ -147,14 +144,7 @@ fn encode_group(
     Ok(())
 }
 
-pub(super) fn attach_table(
-    ctx: &IngestContext,
-    root: &Path,
-    table: &TableSpec,
-    encoder: &RowPackEncoder,
-    dir: &Path,
-    layouts: &[RelationLayout],
-) -> Result<()> {
+pub(super) fn row_groups(table: &TableSpec) -> Result<Vec<Group>> {
     let mut groups = Vec::new();
     let mut start = 0u32;
     for file in parquet_inputs(table) {
@@ -175,6 +165,14 @@ pub(super) fn attach_table(
             }
         }
     }
+    Ok(groups)
+}
+
+pub(super) fn encoding_keys(
+    ctx: &IngestContext,
+    table: &TableSpec,
+    encoder: &RowPackEncoder,
+) -> Result<Vec<(usize, IngestedType)>> {
     let mut keyspecs = Vec::new();
     if let Some(name) = &table.primary_key {
         let idx = column_index(table, name)?;
@@ -203,5 +201,5 @@ pub(super) fn attach_table(
                 | diskgraph_rowpack::IngestedType::Ip
         )
     });
-    coordinated::write_table(ctx, root, table, encoder, dir, layouts, &groups, &keyspecs)
+    Ok(keyspecs)
 }

@@ -8,8 +8,9 @@ use diskgraph_index::builder::{compute_relation_layouts, select_delta_bytes, Off
 use diskgraph_index::layout::{OffsetFileHeader, RelationLayout, LAYOUT_VERSION};
 use std::io::BufReader;
 
-mod parallel;
-pub(super) use parallel::{batch_start, origin_path, source_starts};
+mod source;
+mod writer;
+pub(super) use source::{batch_start, origin_path, source_starts};
 
 pub(super) fn validate(source: &GraphConfig, options: &IngestOptions) -> Result<()> {
     ensure!(
@@ -276,7 +277,7 @@ pub(super) fn attach(ctx: &IngestContext, root: &Path, meta: &DatasetMetadata) -
             .cloned()
             .collect();
         let layouts = compute_relation_layouts(&relations, &meta.node_types)?;
-        parallel::attach_table(ctx, root, table, &encoder, &dir, &layouts)?;
+        writer::attach_table(ctx, root, table, &encoder, &dir, &layouts)?;
     }
     Ok(())
 }

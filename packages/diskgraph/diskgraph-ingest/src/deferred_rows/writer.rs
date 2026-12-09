@@ -2,7 +2,9 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::source::{encode_group, encoding_keys, row_groups, Payloads};
 use super::*;
+use rayon::prelude::*;
 use std::sync::mpsc::sync_channel;
 
 const CHUNK_ROWS: usize = 131_072;
@@ -56,17 +58,16 @@ impl Writer {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_table(
+pub(super) fn attach_table(
     ctx: &IngestContext,
     root: &Path,
     table: &TableSpec,
     encoder: &RowPackEncoder,
     dir: &Path,
     layouts: &[RelationLayout],
-    groups: &[Group],
-    keys: &[(usize, IngestedType)],
 ) -> Result<()> {
+    let groups = row_groups(table)?;
+    let keyspecs = encoding_keys(ctx, table, encoder)?;
     let started = std::time::Instant::now();
     let mut starts = Vec::new();
     let mut owners = Vec::new();
@@ -176,7 +177,7 @@ pub(super) fn write_table(
                             table,
                             ctx.source.timestamp_unit,
                             encoder,
-                            keys,
+                            &keyspecs,
                             CHUNK_ROWS,
                             |chunk| {
                                 tx.send(chunk)
