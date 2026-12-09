@@ -323,10 +323,18 @@ def test_partial_feature_columns_preserve_available_mappers(
     )
 
 
+def _fusion_rhs() -> RHSEmbedding:
+    return RHSEmbedding(
+        emb_mode=RHSEmbeddingMode.FUSION,
+        num_nodes=6,
+        embedding_dim=4,
+        encoder_dict={"value": Numerical(na_strategy=NAStrategy.ZERO)},
+    )
+
+
 def test_anchored_feature_read_forwards_anchor_time(
     store: DiskgraphFeatureStore,
 ) -> None:
-    """at_anchor forwards anchor_time in index units and restores on exit."""
     engine = Mock()
     engine.fetch_features.return_value = [
         {"type": "feature", "batch": pa.record_batch({"value": [4.0, 1.0]})}
@@ -339,22 +347,15 @@ def test_anchored_feature_read_forwards_anchor_time(
     assert store._anchor_time_ns is None
     store["items", "tf", torch.tensor([4, 1])]
 
-    first_req = engine.fetch_features.call_args_list[0].args[0][0]
-    second_req = engine.fetch_features.call_args_list[1].args[0][0]
-    assert first_req["anchor_time"] == anchor_sec
-    assert "anchor_time" not in second_req
+    reqs = [call.args[0][0] for call in engine.fetch_features.call_args_list]
+    assert reqs[0]["anchor_time"] == anchor_sec
+    assert "anchor_time" not in reqs[1]
 
 
 def test_rhs_feature_prefetch_refetches_when_anchor_changes(
     store: DiskgraphFeatureStore,
 ) -> None:
-    """RHSEmbedding refetches cached features when the PIT anchor advances."""
-    model = RHSEmbedding(
-        emb_mode=RHSEmbeddingMode.FUSION,
-        num_nodes=6,
-        embedding_dim=4,
-        encoder_dict={"value": Numerical(na_strategy=NAStrategy.ZERO)},
-    )
+    model = _fusion_rhs()
     engine = Mock()
     engine.fetch_features.side_effect = [
         [{"type": "feature", "batch": pa.record_batch({"value": [1.0] * 6})}],
@@ -364,21 +365,17 @@ def test_rhs_feature_prefetch_refetches_when_anchor_changes(
 
     with store.at_anchor(100 * 1_000_000_000):
         model.fetch_feats(store, "items")
-        model.fetch_feats(store, "items")  # same anchor -> cached
+        model.fetch_feats(store, "items")
     with store.at_anchor(200 * 1_000_000_000):
-        model.fetch_feats(store, "items")  # new anchor -> refetched
+        model.fetch_feats(store, "items")
 
-    assert engine.fetch_features.call_count == 2
-    assert engine.fetch_features.call_args_list[0].args[0][0]["anchor_time"] == 100
-    assert engine.fetch_features.call_args_list[1].args[0][0]["anchor_time"] == 200
+    assert [c.args[0][0]["anchor_time"] for c in engine.fetch_features.call_args_list] == [100, 200]
 
 
 def test_anchored_feature_store_thread_and_pickle_safety(
     store: DiskgraphFeatureStore,
     tmp_path,
 ) -> None:
-    """Anchors are isolated per thread/context, never pickled, and validate inputs."""
-    import pickle
     import threading
 
     seen: dict[str, int | None] = {}
@@ -389,67 +386,44 @@ def test_anchored_feature_store_thread_and_pickle_safety(
             barrier.wait()
             seen[name] = store.current_anchor_ns()
 
-    t1 = threading.Thread(target=worker, args=("t1", 111_000_000_000))
-    t2 = threading.Thread(target=worker, args=("t2", 222_000_000_000))
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
+    threads = [
+        threading.Thread(target=worker, args=("t1", 111_000_000_000)),
+        threading.Thread(target=worker, args=("t2", 222_000_000_000)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
     assert seen == {"t1": 111_000_000_000, "t2": 222_000_000_000}
     assert store.current_anchor_ns() is None
 
-    # Active anchor is not captured by pickling.
     with store.at_anchor(333_000_000_000):
-        state = store.__getstate__()
-        assert "_anchor_time_ns" not in state
-        restored = pickle.loads(pickle.dumps(store))
-        assert restored.current_anchor_ns() is None
+        assert "_anchor_time_ns" not in store.__getstate__()
+        assert pickle.loads(pickle.dumps(store)).current_anchor_ns() is None
 
-    # Multi-value tensor anchor with distinct timestamps fails closed.
     with pytest.raises(ValueError, match="single anchor timestamp"):
         with store.at_anchor(torch.tensor([100, 200])):
             pass
-    # Repeated identical values are accepted.
     with store.at_anchor(torch.tensor([500, 500])):
         assert store.current_anchor_ns() == 500
 
-    # Strict timestamp_unit lookup supports minutes and rejects unknown units.
-    import json
+    def _unit_store(name: str, unit: str) -> DiskgraphFeatureStore:
+        d = tmp_path / name
+        d.mkdir()
+        (d / "index_metadata.json").write_text(json.dumps({"timestamp_unit": unit}))
+        return DiskgraphFeatureStore(
+            str(d), store._table_schema_dict, store._diskgraph_num_nodes, store._entity_table_names
+        )
 
-    meta_dir = tmp_path / "idx_min"
-    meta_dir.mkdir()
-    (meta_dir / "index_metadata.json").write_text(json.dumps({"timestamp_unit": "minutes"}))
-    store_min = DiskgraphFeatureStore(
-        str(meta_dir),
-        store._table_schema_dict,
-        store._diskgraph_num_nodes,
-        store._entity_table_names,
-    )
-    assert store_min._get_ns_per_index_unit() == 60_000_000_000
-
-    bad_dir = tmp_path / "idx_bad"
-    bad_dir.mkdir()
-    (bad_dir / "index_metadata.json").write_text(json.dumps({"timestamp_unit": "fortnights"}))
-    store_bad = DiskgraphFeatureStore(
-        str(bad_dir),
-        store._table_schema_dict,
-        store._diskgraph_num_nodes,
-        store._entity_table_names,
-    )
+    assert _unit_store("idx_min", "minutes")._get_ns_per_index_unit() == 60_000_000_000
     with pytest.raises(ValueError, match="Unsupported DiskGraph timestamp_unit"):
-        store_bad._get_ns_per_index_unit()
+        _unit_store("idx_bad", "fortnights")._get_ns_per_index_unit()
 
 
 def test_rhs_embedding_forward_invalidates_stale_anchor_cache(
     store: DiskgraphFeatureStore,
 ) -> None:
-    """forward() never serves stale TRAIN-anchored _feats under a new PRED anchor."""
-    model = RHSEmbedding(
-        emb_mode=RHSEmbeddingMode.FUSION,
-        num_nodes=6,
-        embedding_dim=4,
-        encoder_dict={"value": Numerical(na_strategy=NAStrategy.ZERO)},
-    )
+    model = _fusion_rhs()
     engine = Mock()
     engine.fetch_features.side_effect = [
         [{"type": "feature", "batch": pa.record_batch({"value": [1.0] * 6})}],
@@ -462,12 +436,10 @@ def test_rhs_embedding_forward_invalidates_stale_anchor_cache(
     with store.at_anchor(200 * 1_000_000_000), torch.no_grad():
         out = model(torch.tensor([0, 1]), feature_store=store, table_name="items")
     assert out.shape == (2, 4)
-    assert engine.fetch_features.call_count == 2
-    assert engine.fetch_features.call_args_list[1].args[0][0]["anchor_time"] == 200
+    assert [c.args[0][0]["anchor_time"] for c in engine.fetch_features.call_args_list] == [100, 200]
 
 
 def test_sampler_kwargs_edge_key_roundtrip() -> None:
-    """SamplerKwargs preserves leading/trailing '_' and qualified '__events' keys."""
     from kumo_core.io.json import from_json_dict, to_json_dict
     from kumo_core.training.config import SamplerKwargs, _KUMO_EDGE_KEY, _unglue_edge_type_key
     from torch_geometric.sampler.base import NumNeighbors
@@ -476,13 +448,10 @@ def test_sampler_kwargs_edge_key_roundtrip() -> None:
         f"ds.tickets__events{_KUMO_EDGE_KEY}rel{_KUMO_EDGE_KEY}ds.groups"
     ) == ("ds.tickets__events", "rel", "ds.groups")
 
-    edge_trailing = ("src_", "rel", "_dst")
-    edge_dunder = ("tickets__events", "rev_fk", "tickets")
-    cfg = SamplerKwargs(num_neighbors=NumNeighbors({edge_trailing: [4], edge_dunder: [8]}))
+    edges = [("src_", "rel", "_dst"), ("tickets__events", "rev_fk", "tickets")]
+    cfg = SamplerKwargs(num_neighbors=NumNeighbors({edges[0]: [4], edges[1]: [8]}))
     dumped = to_json_dict(cfg)
-    assert f"src_{_KUMO_EDGE_KEY}rel{_KUMO_EDGE_KEY}_dst" in dumped["num_neighbors"]["values"]
-    assert f"tickets__events{_KUMO_EDGE_KEY}rev_fk{_KUMO_EDGE_KEY}tickets" in dumped["num_neighbors"]["values"]
-    restored = from_json_dict(dumped, SamplerKwargs)
-    resolved = restored.num_neighbors.get_values([edge_trailing, edge_dunder])
-    assert resolved[edge_trailing] == [4]
-    assert resolved[edge_dunder] == [8]
+    for src, rel, dst in edges:
+        assert f"{src}{_KUMO_EDGE_KEY}{rel}{_KUMO_EDGE_KEY}{dst}" in dumped["num_neighbors"]["values"]
+    resolved = from_json_dict(dumped, SamplerKwargs).num_neighbors.get_values(edges)
+    assert resolved == {edges[0]: [4], edges[1]: [8]}

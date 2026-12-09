@@ -1271,8 +1271,6 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
     );
 }
 
-// ─── Ticket #42 / Group A → Group B Oracle Suite (Semantics A, B, C & T__versions) ───
-
 fn build_tickets_groups_index(root: &Path) -> PathBuf {
     use diskgraph_core::sortkey::SortKeyEncoder;
     use diskgraph_index::edge_versions::{
@@ -1283,26 +1281,7 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
     use diskgraph_index::versions::write_versions_with_staging;
     use std::cmp::Reverse;
 
-    let groups_path = root.join("groups.parquet");
-    let tickets_path = root.join("tickets.parquet");
-
-    // Final (current) state at t = +inf:
-    //   groups:
-    //     0 (Group A): region = "AMER"  (was "EMEA" before t = 600)
-    //     1 (Group B): region = "APAC"  (always "APAC")
-    //   tickets:
-    //     42: created_at=100, group_id=1 (A on [100,500), B on [500,+inf)),
-    //         score=100.0 (10 on (-inf,300), 50 on [300,700), 100 on [700,+inf)),
-    //         priority="P3" ("P2" on (-inf,300), "P1" on [300,700), "P3" on [700,+inf)),
-    //         weight=1.0 (unchanged)
-    //     43: created_at=150, group_id=0 (bounced: A on [150,300), B on [300,600), A on [600,+inf)),
-    //         score=20.0 (unchanged),
-    //         priority="P1" ("P2" on (-inf,400), "P1" on [400,+inf)),
-    //         weight=2.0 (unchanged)
-    //     44: created_at=600, group_id=1 (always B, unmutated FK!),
-    //         score=5.0 (unchanged),
-    //         priority="P3" (unchanged),
-    //         weight=3.0 (unchanged)
+    let (groups_path, tickets_path) = (root.join("groups.parquet"), root.join("tickets.parquet"));
     write_parquet(
         &groups_path,
         vec![
@@ -1323,37 +1302,27 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
     );
 
     let cols = |specs: &[(&str, &str)]| -> Json {
-        specs
-            .iter()
-            .map(|(n, d)| json!({"name": n, "ingested_dtype": d}))
-            .collect()
+        specs.iter().map(|(n, d)| json!({"name": n, "ingested_dtype": d})).collect()
     };
     let ticket_time = json!({
-        "table": "tickets", "column": "created_at",
-        "bitwidth": 16, "anchor_time": 0, "unit": "s"
+        "table": "tickets", "column": "created_at", "bitwidth": 16, "anchor_time": 0, "unit": "s"
     });
     let config = json!({
         "dataset_name": "tickets_groups_versions",
         "num_shards": 1,
         "tables": [
             {
-                "name": "groups",
-                "source": {"type": "parquet", "paths": [groups_path]},
-                "primary_key": "group_id",
-                "columns": cols(&[("group_id", "int64"), ("region", "string")]),
+                "name": "groups", "source": {"type": "parquet", "paths": [groups_path]},
+                "primary_key": "group_id", "columns": cols(&[("group_id", "int64"), ("region", "string")]),
             },
             {
-                "name": "tickets",
-                "source": {"type": "parquet", "paths": [tickets_path]},
+                "name": "tickets", "source": {"type": "parquet", "paths": [tickets_path]},
                 "primary_key": "ticket_id",
                 "columns": cols(&[
-                    ("ticket_id", "int64"), ("group_id", "int64"),
-                    ("score", "float64"), ("priority", "string"),
-                    ("weight", "float64"), ("created_at", "int64"),
+                    ("ticket_id", "int64"), ("group_id", "int64"), ("score", "float64"),
+                    ("priority", "string"), ("weight", "float64"), ("created_at", "int64"),
                 ]),
-                "fkeys": [
-                    {"src_column": "group_id", "dst_table": "groups", "reverse": {"time": ticket_time}},
-                ],
+                "fkeys": [{"src_column": "group_id", "dst_table": "groups", "reverse": {"time": ticket_time}}],
             },
         ],
     });
@@ -1372,25 +1341,20 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
             .find(|&n| base_values(tbl, n)[pk_col].as_i64() == Some(pk_val))
             .unwrap()
     };
-    let g_a = node_by_pk(&groups_tbl, "group_id", 0);
-    let g_b = node_by_pk(&groups_tbl, "group_id", 1);
-    let t_42 = node_by_pk(&tickets_tbl, "ticket_id", 42);
-    let t_43 = node_by_pk(&tickets_tbl, "ticket_id", 43);
-    let t_44 = node_by_pk(&tickets_tbl, "ticket_id", 44);
+    let (g_a, g_b) = (node_by_pk(&groups_tbl, "group_id", 0), node_by_pk(&groups_tbl, "group_id", 1));
+    let (t_42, t_43, t_44) = (
+        node_by_pk(&tickets_tbl, "ticket_id", 42),
+        node_by_pk(&tickets_tbl, "ticket_id", 43),
+        node_by_pk(&tickets_tbl, "ticket_id", 44),
+    );
 
-    // Helper to build node-version TableVersionsInput for a table.
     let build_node_versions = |tbl: &TableReader,
                                changed_cols: &[&str],
                                changes: &[(u64, i64, &str, Json)]|
      -> TableVersionsInput {
         let decoder = tbl.node_data_decoder().unwrap();
         let col_idx = |name: &str| {
-            decoder
-                .context()
-                .columns
-                .iter()
-                .position(|c| c.name == name)
-                .unwrap()
+            decoder.context().columns.iter().position(|c| c.name == name).unwrap()
         };
         let mut by_node: BTreeMap<u64, Vec<(i64, &str, Json)>> = BTreeMap::new();
         for &(n, tick, col, ref val) in changes {
@@ -1401,7 +1365,6 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
             let mut ticks: Vec<i64> = list.iter().map(|(t, _, _)| *t).collect();
             ticks.sort_unstable();
             ticks.dedup();
-            // State after each tick working backwards from base.
             let mut after = base_values(tbl, node);
             let mut rows_before: Vec<Vec<u8>> = Vec::new();
             let mut per_col: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
@@ -1414,37 +1377,33 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
                         touched.push(col_idx(col));
                     }
                 }
-                let row_id = rows_before.len();
+                let rid = rows_before.len();
                 rows_before.push(encode_row(decoder, &before));
                 for c in touched {
-                    per_col.entry(c).or_default().push((rev_idx, row_id));
+                    per_col.entry(c).or_default().push((rev_idx, rid));
                 }
                 after = before;
             }
-            let mut cells_by_row: Vec<Vec<(usize, diskgraph_rowpack::CellRef<'_>)>> = Vec::new();
             let all_cols: Vec<usize> = per_col.keys().copied().collect();
-            for row in &rows_before {
-                let mut cells = Vec::new();
-                decoder.row_cells(row, &all_cols, &mut cells).unwrap();
-                cells_by_row.push(all_cols.iter().copied().zip(cells).collect());
-            }
-            let mut series_owned: Vec<(usize, Vec<(usize, diskgraph_rowpack::CellRef<'_>)>)> =
-                Vec::new();
-            for (c, mut entries) in per_col {
-                entries.sort_by_key(|&(ti, _)| ti);
-                let vec = entries
-                    .into_iter()
-                    .map(|(ti, rid)| {
-                        let cell = cells_by_row[rid]
-                            .iter()
-                            .find(|(ci, _)| *ci == c)
-                            .unwrap()
-                            .1;
-                        (ti, cell)
-                    })
-                    .collect();
-                series_owned.push((c, vec));
-            }
+            let cells_by_row: Vec<Vec<(usize, diskgraph_rowpack::CellRef<'_>)>> = rows_before
+                .iter()
+                .map(|row| {
+                    let mut cells = Vec::new();
+                    decoder.row_cells(row, &all_cols, &mut cells).unwrap();
+                    all_cols.iter().copied().zip(cells).collect()
+                })
+                .collect();
+            let series_owned: Vec<(usize, Vec<(usize, diskgraph_rowpack::CellRef<'_>)>)> = per_col
+                .into_iter()
+                .map(|(c, mut entries)| {
+                    entries.sort_by_key(|&(ti, _)| ti);
+                    let v = entries
+                        .into_iter()
+                        .map(|(ti, rid)| (ti, cells_by_row[rid].iter().find(|(ci, _)| *ci == c).unwrap().1))
+                        .collect();
+                    (c, v)
+                })
+                .collect();
             let series_refs: Vec<(usize, &[(usize, diskgraph_rowpack::CellRef<'_>)])> =
                 series_owned.iter().map(|(c, v)| (*c, v.as_slice())).collect();
             let (_, local) = tbl.shard_for_node(node).unwrap();
@@ -1452,328 +1411,165 @@ fn build_tickets_groups_index(root: &Path) -> PathBuf {
         }
         TableVersionsInput {
             changed_columns: changed_cols.iter().map(|s| s.to_string()).collect(),
-            shards: vec![ShardVersionsInput {
-                shard: 0,
-                nodes: tbl.node_count(),
-                batches: vec![batch],
-            }],
+            shards: vec![ShardVersionsInput { shard: 0, nodes: tbl.node_count(), batches: vec![batch] }],
         }
     };
 
-    let group_versions = build_node_versions(
-        &groups_tbl,
-        &["region"],
-        &[(g_a, 600, "region", json!("EMEA"))],
-    );
-    let ticket_versions = build_node_versions(
-        &tickets_tbl,
-        &["score", "priority"],
-        &[
-            // Ticket 42: score 10 -> 50 @ 300 -> 100 @ 700; priority P2 -> P1 @ 300 -> P3 @ 700
-            (t_42, 700, "score", json!(50.0)),
-            (t_42, 700, "priority", json!("P1")),
-            (t_42, 300, "score", json!(10.0)),
-            (t_42, 300, "priority", json!("P2")),
-            // Ticket 43: priority P2 -> P1 @ 400
-            (t_43, 400, "priority", json!("P2")),
-        ],
-    );
-
     let tables = BTreeMap::from([
-        ("groups".to_string(), group_versions),
-        ("tickets".to_string(), ticket_versions),
+        ("groups".into(), build_node_versions(&groups_tbl, &["region"], &[(g_a, 600, "region", json!("EMEA"))])),
+        ("tickets".into(), build_node_versions(&tickets_tbl, &["score", "priority"], &[
+            (t_42, 700, "score", json!(50.0)), (t_42, 700, "priority", json!("P1")),
+            (t_42, 300, "score", json!(10.0)), (t_42, 300, "priority", json!("P2")),
+            (t_43, 400, "priority", json!("P2")),
+        ])),
     ]);
 
-    // Locate forward and reverse relations for tickets.group_id -> groups.group_id
-    let fwd_rel = tickets_tbl
-        .relations()
-        .iter()
-        .find(|r| r.dst_type == "groups")
-        .unwrap();
-    let rev_rel = groups_tbl
-        .relations()
-        .iter()
-        .find(|r| r.dst_type == "tickets")
-        .unwrap();
-    let rev_encoder = SortKeyEncoder::new(rev_rel.dest_sort_key.as_ref().unwrap());
-    let sk_42 = rev_encoder.encode_upper(100);
-    let sk_43 = rev_encoder.encode_upper(150);
-    let sk_44 = rev_encoder.encode_upper(600);
-
+    let fwd_rel = tickets_tbl.relations().iter().find(|r| r.dst_type == "groups").unwrap();
+    let rev_rel = groups_tbl.relations().iter().find(|r| r.dst_type == "tickets").unwrap();
+    let rev_enc = SortKeyEncoder::new(rev_rel.dest_sort_key.as_ref().unwrap());
+    let (sk_42, sk_43, sk_44) = (rev_enc.encode_upper(100), rev_enc.encode_upper(150), rev_enc.encode_upper(600));
     let (_, loc_t42) = tickets_tbl.shard_for_node(t_42).unwrap();
     let (_, loc_t43) = tickets_tbl.shard_for_node(t_43).unwrap();
     let (_, loc_ga) = groups_tbl.shard_for_node(g_a).unwrap();
     let (_, loc_gb) = groups_tbl.shard_for_node(g_b).unwrap();
+    let ri = |src_id, t_start, t_end, sort_key| ReverseEdgeInterval { src_id, t_start, t_end, sort_key };
 
-    write_versions_with_staging(
-        &index,
-        &build_id,
-        clock,
-        json!({}),
-        &tables,
-        b"{}",
-        |staging| {
-            let edges_root = staging.join(EDGE_VERSIONS_DIR);
+    write_versions_with_staging(&index, &build_id, clock, json!({}), &tables, b"{}", |staging| {
+        let edges_root = staging.join(EDGE_VERSIONS_DIR);
 
-            // Forward mutable FK on tickets: t_42 and t_43 mutated (t_44 unmutated -> CSR fallback).
-            let fwd_dir = relation_shard_dir(&edges_root, &fwd_rel.name, 0);
-            let mut fw = ForwardShardWriter::create(
-                &fwd_dir,
-                0,
-                tickets_tbl.node_count(),
-                false,
-            )?;
-            let mut fwd_entries = vec![
-                ForwardEdgeEntry {
-                    local: loc_t42,
-                    // Pre-history A, reassigned to B at t = 500
-                    times: vec![i64::MIN, 500],
-                    dsts: vec![g_a, g_b],
-                    sort_keys: vec![],
-                },
-                ForwardEdgeEntry {
-                    local: loc_t43,
-                    // Pre-history A, reassigned to B at t = 300, bounced back to A at t = 600
-                    times: vec![i64::MIN, 300, 600],
-                    dsts: vec![g_a, g_b, g_a],
-                    sort_keys: vec![],
-                },
-            ];
-            fwd_entries.sort_by_key(|e| e.local);
-            for e in &fwd_entries {
-                fw.push(e)?;
-            }
-            let fwd_meta = fw.finish()?;
+        let mut fw = ForwardShardWriter::create(&relation_shard_dir(&edges_root, &fwd_rel.name, 0), 0, tickets_tbl.node_count(), false)?;
+        let mut fwd_entries = vec![
+            ForwardEdgeEntry { local: loc_t42, times: vec![i64::MIN, 500], dsts: vec![g_a, g_b], sort_keys: vec![] },
+            ForwardEdgeEntry { local: loc_t43, times: vec![i64::MIN, 300, 600], dsts: vec![g_a, g_b, g_a], sort_keys: vec![] },
+        ];
+        fwd_entries.sort_by_key(|e| e.local);
+        for e in &fwd_entries {
+            fw.push(e)?;
+        }
+        let fwd_meta = fw.finish()?;
 
-            // Reverse mutable FK on groups (with sort keys!):
-            // Group A:
-            //   open:   t_43 [600, MAX) sk_43
-            //   closed: t_42 [100, 500) sk_42, t_43 [150, 300) sk_43
-            // Group B:
-            //   open:   t_42 [500, MAX) sk_42, t_44 [i64::MIN, MAX) sk_44
-            //   closed: t_43 [300, 600) sk_43
-            let rev_dir = relation_shard_dir(&edges_root, &rev_rel.name, 0);
-            let mut rw = ReverseShardWriter::create(
-                &rev_dir,
-                0,
-                groups_tbl.node_count(),
-                true,
-            )?;
-            let mut open_a = vec![ReverseEdgeInterval {
-                src_id: t_43,
-                t_start: 600,
-                t_end: i64::MAX,
-                sort_key: sk_43,
-            }];
-            let mut closed_a = vec![
-                ReverseEdgeInterval {
-                    src_id: t_42,
-                    t_start: 100,
-                    t_end: 500,
-                    sort_key: sk_42,
-                },
-                ReverseEdgeInterval {
-                    src_id: t_43,
-                    t_start: 150,
-                    t_end: 300,
-                    sort_key: sk_43,
-                },
-            ];
-            let mut open_b = vec![
-                ReverseEdgeInterval {
-                    src_id: t_42,
-                    t_start: 500,
-                    t_end: i64::MAX,
-                    sort_key: sk_42,
-                },
-                ReverseEdgeInterval {
-                    src_id: t_44,
-                    t_start: i64::MIN,
-                    t_end: i64::MAX,
-                    sort_key: sk_44,
-                },
-            ];
-            let mut closed_b = vec![ReverseEdgeInterval {
-                src_id: t_43,
-                t_start: 300,
-                t_end: 600,
-                sort_key: sk_43,
-            }];
-            for list in [&mut open_a, &mut closed_a, &mut open_b, &mut closed_b] {
-                list.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
-            }
-            let mut rev_entries = vec![
-                ReverseEdgeEntry {
-                    local: loc_ga,
-                    open: open_a,
-                    closed: closed_a,
-                },
-                ReverseEdgeEntry {
-                    local: loc_gb,
-                    open: open_b,
-                    closed: closed_b,
-                },
-            ];
-            rev_entries.sort_by_key(|e| e.local);
-            for e in &rev_entries {
-                rw.push(e)?;
-            }
-            let rev_meta = rw.finish()?;
+        let mut rw = ReverseShardWriter::create(&relation_shard_dir(&edges_root, &rev_rel.name, 0), 0, groups_tbl.node_count(), true)?;
+        let mut open_a = vec![ri(t_43, 600, i64::MAX, sk_43)];
+        let mut closed_a = vec![ri(t_42, 100, 500, sk_42), ri(t_43, 150, 300, sk_43)];
+        let mut open_b = vec![ri(t_42, 500, i64::MAX, sk_42), ri(t_44, i64::MIN, i64::MAX, sk_44)];
+        let mut closed_b = vec![ri(t_43, 300, 600, sk_43)];
+        for list in [&mut open_a, &mut closed_a, &mut open_b, &mut closed_b] {
+            list.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+        }
+        let mut rev_entries = vec![
+            ReverseEdgeEntry { local: loc_ga, open: open_a, closed: closed_a },
+            ReverseEdgeEntry { local: loc_gb, open: open_b, closed: closed_b },
+        ];
+        rev_entries.sort_by_key(|e| e.local);
+        for e in &rev_entries {
+            rw.push(e)?;
+        }
+        let rev_meta = rw.finish()?;
 
-            let edge_manifest = EdgeVersionsManifest {
-                format_version: EDGE_VERSIONS_FORMAT_VERSION,
-                base_index_build_id: build_id.clone(),
-                timestamp_unit: clock,
-                relations: BTreeMap::from([
-                    (
-                        fwd_rel.name.clone(),
-                        RelationEdgeVersionsMeta {
-                            direction: EdgeVersionDirection::Forward,
-                            src_type: "tickets".into(),
-                            dst_type: "groups".into(),
-                            has_sort_key: false,
-                            shards: vec![fwd_meta],
-                        },
-                    ),
-                    (
-                        rev_rel.name.clone(),
-                        RelationEdgeVersionsMeta {
-                            direction: EdgeVersionDirection::Reverse,
-                            src_type: "groups".into(),
-                            dst_type: "tickets".into(),
-                            has_sort_key: true,
-                            shards: vec![rev_meta],
-                        },
-                    ),
-                ]),
-            };
-            write_edge_manifest(&edges_root, &edge_manifest)
-        },
-    )
+        write_edge_manifest(&edges_root, &EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: build_id.clone(),
+            timestamp_unit: clock,
+            relations: BTreeMap::from([
+                (fwd_rel.name.clone(), RelationEdgeVersionsMeta {
+                    direction: EdgeVersionDirection::Forward, src_type: "tickets".into(), dst_type: "groups".into(),
+                    has_sort_key: false, shards: vec![fwd_meta],
+                }),
+                (rev_rel.name.clone(), RelationEdgeVersionsMeta {
+                    direction: EdgeVersionDirection::Reverse, src_type: "groups".into(), dst_type: "tickets".into(),
+                    has_sort_key: true, shards: vec![rev_meta],
+                }),
+            ]),
+        })
+    })
     .unwrap();
-
     index
 }
 
-fn groups_to_tickets_edge() -> Json {
-    json!({
-        "src_table": "groups", "src_col": "group_id",
-        "dst_table": "tickets", "dst_col": "group_id",
-    })
+fn rel_edge(src_table: &str, src_col: &str, dst_table: &str, dst_col: &str) -> Json {
+    json!({"src_table": src_table, "src_col": src_col, "dst_table": dst_table, "dst_col": dst_col})
 }
 
-fn tickets_to_groups_edge() -> Json {
-    json!({
-        "src_table": "tickets", "src_col": "group_id",
-        "dst_table": "groups", "dst_col": "group_id",
-    })
-}
+fn groups_to_tickets_edge() -> Json { rel_edge("groups", "group_id", "tickets", "group_id") }
+fn tickets_to_groups_edge() -> Json { rel_edge("tickets", "group_id", "groups", "group_id") }
+fn tickets_versions_edge() -> Json { rel_edge("tickets", "ticket_id", "tickets__versions", "ticket_id") }
 
-fn tickets_versions_edge() -> Json {
+fn entity_plan(table: &str, pk: &str, semantics: &str, timestamps: Vec<i64>, stype: &str, ops: Json) -> Json {
     json!({
-        "src_table": "tickets", "src_col": "ticket_id",
-        "dst_table": "tickets__versions", "dst_col": "ticket_id",
-    })
-}
-
-fn groups_plan(semantics: &str, timestamps: Vec<i64>, ops: Json) -> Json {
-    json!({
-        "entity": {"table": "groups", "column": "group_id"},
+        "entity": {"table": table, "column": pk},
         "temporal": {"timestamps": timestamps, "forecast_length": 1},
         "prediction_type": "node",
         "stages": [{"ops": ops}],
-        "target_stype": "numerical",
+        "target_stype": stype,
         "history_semantics": semantics,
     })
 }
 
-fn tickets_plan(semantics: &str, timestamps: Vec<i64>, ops: Json) -> Json {
-    json!({
-        "entity": {"table": "tickets", "column": "ticket_id"},
-        "temporal": {"timestamps": timestamps, "forecast_length": 1},
-        "prediction_type": "node",
-        "stages": [{"ops": ops}],
-        "target_stype": "numerical",
-        "history_semantics": semantics,
-    })
+fn agg_op(
+    path: Json,
+    func: &str,
+    target_col: Option<&str>,
+    time_col: Option<&str>,
+    window: Option<(i64, i64)>,
+    row_filter: Option<Json>,
+) -> Json {
+    let mut inner = serde_json::Map::new();
+    inner.insert("alias".into(), json!("out"));
+    inner.insert("path".into(), json!([path]));
+    inner.insert("func".into(), json!(func));
+    if let Some(c) = target_col { inner.insert("target_col".into(), json!(c)); }
+    if let Some(t) = time_col { inner.insert("time_col".into(), json!(t)); }
+    if let Some((lo, hi)) = window { inner.insert("window".into(), json!([lo, hi])); }
+    if let Some(f) = row_filter { inner.insert("row_filter".into(), f); }
+    json!({"aggregate": Json::Object(inner)})
+}
+
+fn has_edges_op(path: Json, time_col: Option<&str>, window: (i64, i64)) -> Json {
+    let mut inner = serde_json::Map::new();
+    inner.insert("alias".into(), json!("h"));
+    inner.insert("path".into(), json!([path]));
+    inner.insert("window".into(), json!([window.0, window.1]));
+    if let Some(t) = time_col { inner.insert("time_col".into(), json!(t)); }
+    json!({"has_edges": Json::Object(inner)})
+}
+
+fn eq_str(col: &str, val: &str) -> Json {
+    compare(json!({"column": col}), "eq", json!({"constant": {"str": val}}))
+}
+
+fn remote_region_eq(src_table: &str, region: &str) -> Json {
+    compare(
+        json!({"remote": {"path": [rel_edge(src_table, "group_id", "groups", "group_id")], "column": "region"}}),
+        "eq",
+        json!({"constant": {"str": region}}),
+    )
+}
+
+fn run_groups(index: &Path, sem: &str, stype: &str, op: Json) -> Vec<String> {
+    let plan = entity_plan("groups", "group_id", sem, vec![0], stype, json!([op]));
+    execute(&plan, index, "TARGET1").unwrap()
+}
+
+fn run_tickets(index: &Path, sem: &str, ts: Vec<i64>, stype: &str, op: Json) -> Vec<String> {
+    let plan = entity_plan("tickets", "ticket_id", sem, ts, stype, json!([op]));
+    execute(&plan, index, "TARGET1").unwrap()
 }
 
 #[test]
 fn history_semantics_window_end_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
 
-    // 1. Reverse mutable FK COUNT on (0, 1000] (win_hi=1000): Group A has {#43}=1, Group B has {#42,#44}=2.
-    let count_1000 = groups_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&count_1000, &index, "TARGET1").unwrap(), vec!["0@0=1", "1@0=2"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=1", "1@0=2"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 400)), None)), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "sum", Some("score"), None, Some((0, 1000)), None)), vec!["0@0=20.0", "1@0=105.0"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 400)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t, "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=0"]);
 
-    // 2. Window (0, 400] (win_hi=400): at t=400, #42 is in A, #43 is in B, #44 not yet created -> A=1, B=1.
-    let count_400 = groups_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count", "window": [0, 400],
-        }}]),
-    );
-    assert_eq!(execute(&count_400, &index, "TARGET1").unwrap(), vec!["0@0=1", "1@0=1"]);
-
-    // 3. SUM(tickets.score) reads changed score at win_hi=1000:
-    //    Group A: #43 (20.0) = 20; Group B: #42 (100.0) + #44 (5.0) = 105.
-    let sum_score = groups_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "s", "path": [groups_to_tickets_edge()], "func": "sum",
-            "target_col": "score", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&sum_score, &index, "TARGET1").unwrap(), vec!["0@0=20.0", "1@0=105.0"]);
-
-    // 4. RowFilter on changed column `priority = 'P1'`:
-    //    At win_hi=400: #42 is P1 (in A) & #43 is P1 (in B) -> A=1, B=1.
-    //    At win_hi=1000: #43 is P1 (in A) & #42 is P3 (in B), #44 is P3 (in B) -> A=1, B=0.
-    let p1 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P1"}}));
-    let cnt_p1_400 = groups_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 400], "row_filter": p1.clone(),
-        }}]),
-    );
-    assert_eq!(execute(&cnt_p1_400, &index, "TARGET1").unwrap(), vec!["0@0=1", "1@0=1"]);
-
-    let cnt_p1_1000 = groups_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": p1,
-        }}]),
-    );
-    assert_eq!(execute(&cnt_p1_1000, &index, "TARGET1").unwrap(), vec!["0@0=1", "1@0=0"]);
-
-    // 5. Remote Column over forward mutable FK + versioned remote table `groups.region`:
-    //    At t=200: #42->A("EMEA"), #43->A("EMEA"), #44->B("APAC").
-    //    At t=450: #42->A("EMEA"), #43->B("APAC"), #44->B("APAC").
-    //    At t=700: #42->B("APAC"), #43->A("AMER"), #44->B("APAC").
-    let mut region_col = tickets_plan(
-        "window_end",
-        vec![200, 450, 700],
-        json!([{"column": {
-            "alias": "r", "table": "groups", "column": "region",
-            "path": [tickets_to_groups_edge()],
-        }}]),
-    );
-    region_col["target_stype"] = json!("categorical");
+    let region_op = json!({"column": {"alias": "r", "table": "groups", "column": "region", "path": [tickets_to_groups_edge()]}});
     assert_eq!(
-        execute(&region_col, &index, "TARGET1").unwrap(),
+        run_tickets(&index, "window_end", vec![200, 450, 700], "categorical", region_op),
         vec![
             "42@200=EMEA", "42@450=EMEA", "42@700=APAC",
             "43@200=EMEA", "43@450=APAC", "43@700=AMER",
@@ -1781,9 +1577,6 @@ fn history_semantics_window_end_oracle() {
         ]
     );
 
-    // 6. StageFilter (`ASSUMING`) on changed entity column `score` + remote mutable FK `groups.region`:
-    //    Keep tickets where score >= 30 (only #42 at t=450 & t=700; at t=200 #42 has score=10)
-    //    AND remote groups.region == "EMEA" (#42->A="EMEA" at t=450; at t=700 #42->B="APAC" so filtered out!).
     let stage_filter_plan = json!({
         "entity": {"table": "tickets", "column": "ticket_id"},
         "temporal": {"timestamps": [200, 450, 700], "forecast_length": 1},
@@ -1800,9 +1593,7 @@ fn history_semantics_window_end_oracle() {
                     {"compare": {"alias": "r", "op": "eq", "rhs": {"remote": {"path": [tickets_to_groups_edge()], "column": "region"}}}},
                 ]},
             },
-            {
-                "ops": [{"column": {"alias": "t", "table": "tickets", "column": "ticket_id", "path": []}}],
-            },
+            {"ops": [{"column": {"alias": "t", "table": "tickets", "column": "ticket_id", "path": []}}]},
         ],
         "target_stype": "numerical",
         "history_semantics": "window_end",
@@ -1814,131 +1605,36 @@ fn history_semantics_window_end_oracle() {
 fn history_semantics_fact_time_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
 
-    // Under FactTime on (0, 1000]:
-    //   #42 (fact_ts=100): in Group A on [100,500) -> A! (score=10, priority="P2")
-    //   #43 (fact_ts=150): in Group A on [150,300) -> A! (score=20, priority="P2")
-    //   #44 (fact_ts=600): in Group B              -> B! (score=5,  priority="P3")
-    let count = groups_plan(
-        "fact_time",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&count, &index, "TARGET1").unwrap(), vec!["0@0=2", "1@0=1"]);
-
-    let sum_score = groups_plan(
-        "fact_time",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "s", "path": [groups_to_tickets_edge()], "func": "sum",
-            "target_col": "score", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&sum_score, &index, "TARGET1").unwrap(), vec!["0@0=30.0", "1@0=5.0"]);
-
-    let p2 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P2"}}));
-    let count_p2 = groups_plan(
-        "fact_time",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": p2,
-        }}]),
-    );
-    assert_eq!(execute(&count_p2, &index, "TARGET1").unwrap(), vec!["0@0=2", "1@0=0"]);
-
-    // HAS_EDGES on (0, 500]: Group A = true (#42, #43), Group B = false (#43 belonged to A at fact_ts=150!)
-    let mut has_edges = groups_plan(
-        "fact_time",
-        vec![0],
-        json!([{"has_edges": {
-            "alias": "h", "path": [groups_to_tickets_edge()], "window": [0, 500],
-        }}]),
-    );
-    has_edges["target_stype"] = json!("boolean");
-    assert_eq!(execute(&has_edges, &index, "TARGET1").unwrap(), vec!["0@0=true", "1@0=false"]);
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=1"]);
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "sum", Some("score"), None, Some((0, 1000)), None)), vec!["0@0=30.0", "1@0=5.0"]);
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P2")))), vec!["0@0=2", "1@0=0"]);
+    assert_eq!(run_groups(&index, "fact_time", "boolean", has_edges_op(g2t, None, (0, 500))), vec!["0@0=true", "1@0=false"]);
 }
 
 #[test]
 fn history_semantics_anytime_in_window_oracle_and_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
 
-    // Under AnytimeInWindow on (0, 1000]:
-    //   Group A saw #42 ([100,500)) and #43 ([150,300) AND [600,+inf) -> deduplicated ONCE!) -> COUNT=2.
-    //   Group B saw #42 ([500,+inf)), #43 ([300,600)), #44 -> COUNT=3.
-    let count = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&count, &index, "TARGET1").unwrap(), vec!["0@0=2", "1@0=3"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=3"]);
 
-    // LIST_DISTINCT on unchanged ticket_id confirms bounce deduplication (#43 appears once!).
-    let mut list_ids = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "ids", "path": [groups_to_tickets_edge()], "func": "list_distinct",
-            "target_col": "ticket_id", "window": [0, 1000],
-        }}]),
-    );
-    list_ids["target_stype"] = json!("multicategorical");
-    let rows = execute(&list_ids, &index, "TARGET1").unwrap();
+    let rows = run_groups(&index, "anytime_in_window", "multicategorical", agg_op(g2t.clone(), "list_distinct", Some("ticket_id"), None, Some((0, 1000)), None));
     assert_eq!(rows.len(), 2);
-    // Group A has 43 and 42 (2 distinct, no duplicate 43); Group B has 44, 43, 42.
-    assert!(rows[0].starts_with("0@0=") && rows[0].contains("42") && rows[0].contains("43"));
-    assert_eq!(rows[0].matches("43").count(), 1);
+    assert!(rows[0].starts_with("0@0=") && rows[0].contains("42") && rows[0].matches("43").count() == 1);
     assert!(rows[1].starts_with("1@0=") && rows[1].contains("42") && rows[1].contains("43") && rows[1].contains("44"));
 
-    // RowFilter on changed column `priority = 'P1'`:
-    //   #42 was P1 on [300,700), #43 was P1 on [400,+inf), #44 was always P3.
-    //   So Group A sees {#42,#43} -> 2; Group B sees {#42,#43} -> 2!
-    let p1 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P1"}}));
-    let count_p1 = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": p1,
-        }}]),
-    );
-    assert_eq!(execute(&count_p1, &index, "TARGET1").unwrap(), vec!["0@0=2", "1@0=2"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "sum", Some("weight"), None, Some((0, 1000)), None)), vec!["0@0=3.0", "1@0=6.0"]);
 
-    // Unchanged column SUM (`weight`) IS allowed under anytime_in_window:
-    //   Group A: 1 + 2 = 3; Group B: 1 + 2 + 3 = 6.
-    let sum_weight = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "w", "path": [groups_to_tickets_edge()], "func": "sum",
-            "target_col": "weight", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(execute(&sum_weight, &index, "TARGET1").unwrap(), vec!["0@0=3.0", "1@0=6.0"]);
-
-    // Scalar value aggregations on CHANGED column (`score`) MUST be refused under anytime_in_window!
     for func in ["sum", "avg", "min", "max", "first", "last"] {
-        let bad = groups_plan(
-            "anytime_in_window",
-            vec![0],
-            json!([{"aggregate": {
-                "alias": "x", "path": [groups_to_tickets_edge()], "func": func,
-                "target_col": "score", "window": [0, 1000],
-            }}]),
-        );
+        let bad = entity_plan("groups", "group_id", "anytime_in_window", vec![0], "numerical", json!([agg_op(g2t.clone(), func, Some("score"), None, Some((0, 1000)), None)]));
         let err = execute(&bad, &index, "TARGET1")
             .expect_err(&format!("{func}(score) must be refused under anytime_in_window"))
             .to_string();
         assert!(
-            err.contains("anytime_in_window")
-                && err.contains("window_end")
-                && err.contains("fact_time")
-                && err.contains("tickets__versions"),
+            err.contains("anytime_in_window") && err.contains("window_end") && err.contains("fact_time") && err.contains("tickets__versions"),
             "unexpected error for {func}: {err}"
         );
     }
@@ -1949,32 +1645,14 @@ fn autoregression_and_future_labels_over_changed_cols_and_mutable_fks() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
 
-    // Anchor at ts = 400, target window (0, 400] (so offset 0 -> (400,800], offset -400 -> (0,400]):
-    //   At shifted_ts = 0   -> window (0, 400],   win_hi = 400:
-    //     Group A has #42 (score @ 400 = 50.0) -> 50.0
-    //     Group B has #43 (score @ 400 = 20.0) -> 20.0
-    //   At shifted_ts = 400 -> window (400, 800], win_hi = 800:
-    //     only #44 has created_at=600 in (400,800], and #44 is in Group B (score=5.0):
-    //     Group A -> 0.0, Group B -> 5.0
-    let target_agg = json!({"aggregate": {
-        "alias": "s", "path": [groups_to_tickets_edge()], "func": "sum",
-        "target_col": "score", "window": [0, 400],
-    }});
+    let target_agg = agg_op(groups_to_tickets_edge(), "sum", Some("score"), None, Some((0, 400)), None);
     let mut plan = json!({
         "entity": {"table": "groups", "column": "group_id"},
         "temporal": {"timestamps": [400], "forecast_length": 1, "lag_timesteps": 1},
         "prediction_type": "forecasting",
         "stages": [{"ops": [
-            {"autoregression": {
-                "alias": "autoregression_labels",
-                "target_op": target_agg.clone(),
-                "lag_offsets": [-400],
-            }},
-            {"future_labels": {
-                "alias": "future_labels",
-                "target_op": target_agg,
-                "future_offsets": [-400, 0],
-            }},
+            {"autoregression": {"alias": "autoregression_labels", "target_op": target_agg.clone(), "lag_offsets": [-400]}},
+            {"future_labels": {"alias": "future_labels", "target_op": target_agg, "future_offsets": [-400, 0]}},
             {"column": {"alias": "entity_id_target", "table": "groups", "column": "group_id", "path": []}},
         ]}],
         "target_stype": "numerical",
@@ -1982,286 +1660,48 @@ fn autoregression_and_future_labels_over_changed_cols_and_mutable_fks() {
     });
 
     assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), vec!["0@400=0.0", "1@400=5.0"]);
-    assert_eq!(
-        execute(&plan, &index, "autoregression_labels").unwrap(),
-        vec!["0@400=[50.0]", "1@400=[20.0]"]
-    );
-    assert_eq!(
-        execute(&plan, &index, "future_labels").unwrap(),
-        vec!["0@400=[50.0, 0.0]", "1@400=[20.0, 5.0]"]
-    );
+    assert_eq!(execute(&plan, &index, "autoregression_labels").unwrap(), vec!["0@400=[50.0]", "1@400=[20.0]"]);
+    assert_eq!(execute(&plan, &index, "future_labels").unwrap(), vec!["0@400=[50.0, 0.0]", "1@400=[20.0, 5.0]"]);
 
-    // Also verify FactTime shifts properly: at shifted_ts = 0, window (0, 400],
-    //   #42 (fact_ts=100, score=10, Group A) + #43 (fact_ts=150, score=20, Group A) => A=30, B=0!
     plan["history_semantics"] = json!("fact_time");
-    assert_eq!(
-        execute(&plan, &index, "autoregression_labels").unwrap(),
-        vec!["0@400=[30.0]", "1@400=[0.0]"]
-    );
+    assert_eq!(execute(&plan, &index, "autoregression_labels").unwrap(), vec!["0@400=[30.0]", "1@400=[0.0]"]);
 }
 
 #[test]
 fn virtual_versions_table_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let tv = tickets_versions_edge();
 
-    // Change ticks in (0, 1000] (descending):
-    //   Ticket #42: node ticks {700, 300} U fwd-FK tick {500} = [700, 500, 300]
-    //     @700: score=100, priority=P3, group=B(APAC)
-    //     @500: score=50,  priority=P1, group=B(APAC)
-    //     @300: score=50,  priority=P1, group=A(EMEA)
-    //   Ticket #43: node ticks {400} U fwd-FK ticks {600, 300} = [600, 400, 300]
-    //     @600: score=20,  priority=P1, group=A(AMER)
-    //     @400: score=20,  priority=P1, group=B(APAC)
-    //     @300: score=20,  priority=P2, group=B(APAC)
-    //   Ticket #44: no changes -> []
-
-    // 1. COUNT(tickets__versions.*, 0, 1000)
-    let count_all = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [tickets_versions_edge()], "func": "count",
-            "time_col": "changed_at", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_all, &index, "TARGET1").unwrap(),
-        vec!["42@0=3", "43@0=3", "44@0=0"]
-    );
-
-    // 2. MAX(tickets__versions.score, 0, 1000) — also works under anytime_in_window!
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=3", "43@0=3", "44@0=0"]);
     for sem in ["window_end", "anytime_in_window"] {
-        let max_score = tickets_plan(
-            sem,
-            vec![0],
-            json!([{"aggregate": {
-                "alias": "mx", "path": [tickets_versions_edge()], "func": "max",
-                "target_col": "score", "time_col": "changed_at", "window": [0, 1000],
-            }}]),
-        );
-        assert_eq!(
-            execute(&max_score, &index, "TARGET1").unwrap(),
-            vec!["42@0=100.0", "43@0=20.0"]
-        );
+        assert_eq!(run_tickets(&index, sem, vec![0], "numerical", agg_op(tv.clone(), "max", Some("score"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=100.0", "43@0=20.0"]);
     }
-
-    // 3. MAX(tickets__versions.score, 0, 600): #42 ticks in (0,600] are {500,300} -> score=50!
-    let max_score_600 = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "mx", "path": [tickets_versions_edge()], "func": "max",
-            "target_col": "score", "time_col": "changed_at", "window": [0, 600],
-        }}]),
-    );
-    assert_eq!(
-        execute(&max_score_600, &index, "TARGET1").unwrap(),
-        vec!["42@0=50.0", "43@0=20.0"]
-    );
-
-    // 4. COUNT(tickets__versions.* WHERE priority = 'P1', 0, 1000):
-    //    #42: @500(P1), @300(P1) -> 2; #43: @600(P1), @400(P1) -> 2; #44 -> 0.
-    let p1 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P1"}}));
-    let count_p1 = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [tickets_versions_edge()], "func": "count",
-            "time_col": "changed_at", "window": [0, 1000], "row_filter": p1,
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_p1, &index, "TARGET1").unwrap(),
-        vec!["42@0=2", "43@0=2", "44@0=0"]
-    );
-
-    // 5. Remote mutable-FK filter inside virtual T__versions:
-    //    WHERE groups.region = 'APAC' (using `tickets__versions` as remote src_table!):
-    //    #42: @700(B/APAC), @500(B/APAC) -> 2; #43: @400(B/APAC), @300(B/APAC) -> 2; #44 -> 0.
-    let remote_apac = compare(
-        json!({"remote": {
-            "path": [{
-                "src_table": "tickets__versions", "src_col": "group_id",
-                "dst_table": "groups", "dst_col": "group_id",
-            }],
-            "column": "region",
-        }}),
-        "eq",
-        json!({"constant": {"str": "APAC"}}),
-    );
-    let count_apac = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [tickets_versions_edge()], "func": "count",
-            "time_col": "changed_at", "window": [0, 1000], "row_filter": remote_apac,
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_apac, &index, "TARGET1").unwrap(),
-        vec!["42@0=2", "43@0=2", "44@0=0"]
-    );
-
-    // 6. LAST & FIRST on tickets__versions.priority in (0, 1000]:
-    //    #42: LAST(@700)=P3, FIRST(@300)=P1; #43: LAST(@600)=P1, FIRST(@300)=P2; #44: None.
-    let mut last_prio = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "lp", "path": [tickets_versions_edge()], "func": "last",
-            "target_col": "priority", "time_col": "changed_at", "window": [0, 1000],
-        }}]),
-    );
-    last_prio["target_stype"] = json!("categorical");
-    assert_eq!(
-        execute(&last_prio, &index, "TARGET1").unwrap(),
-        vec!["42@0=P3", "43@0=P1"]
-    );
-
-    let mut first_prio = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "fp", "path": [tickets_versions_edge()], "func": "first",
-            "target_col": "priority", "time_col": "changed_at", "window": [0, 1000],
-        }}]),
-    );
-    first_prio["target_stype"] = json!("categorical");
-    assert_eq!(
-        execute(&first_prio, &index, "TARGET1").unwrap(),
-        vec!["42@0=P1", "43@0=P2"]
-    );
-
-    // 7. HAS_EDGES on tickets__versions: (0, 200] -> all false; (0, 350] -> #42 true, #43 true, #44 false.
-    let mut he_200 = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"has_edges": {
-            "alias": "h", "path": [tickets_versions_edge()],
-            "time_col": "changed_at", "window": [0, 200],
-        }}]),
-    );
-    he_200["target_stype"] = json!("boolean");
-    assert_eq!(
-        execute(&he_200, &index, "TARGET1").unwrap(),
-        vec!["42@0=false", "43@0=false", "44@0=false"]
-    );
-
-    let mut he_350 = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"has_edges": {
-            "alias": "h", "path": [tickets_versions_edge()],
-            "time_col": "changed_at", "window": [0, 350],
-        }}]),
-    );
-    he_350["target_stype"] = json!("boolean");
-    assert_eq!(
-        execute(&he_350, &index, "TARGET1").unwrap(),
-        vec!["42@0=true", "43@0=true", "44@0=false"]
-    );
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "max", Some("score"), Some("changed_at"), Some((0, 600)), None)), vec!["42@0=50.0", "43@0=20.0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["42@0=2", "43@0=2", "44@0=0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(remote_region_eq("tickets__versions", "APAC")))), vec!["42@0=2", "43@0=2", "44@0=0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "categorical", agg_op(tv.clone(), "last", Some("priority"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=P3", "43@0=P1"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "categorical", agg_op(tv.clone(), "first", Some("priority"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=P1", "43@0=P2"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "boolean", has_edges_op(tv.clone(), Some("changed_at"), (0, 200))), vec!["42@0=false", "43@0=false", "44@0=false"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "boolean", has_edges_op(tv, Some("changed_at"), (0, 350))), vec!["42@0=true", "43@0=true", "44@0=false"]);
 }
 
 #[test]
 fn review_regressions_forward_order_non_temporal_virtual_and_anytime_remote_filter() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let t2g = tickets_to_groups_edge();
 
-    // 1. Forward mutable FK FIRST & LAST under AnytimeInWindow:
-    //    Ticket #42: group A (EMEA) on [0, 500), group B (APAC) on [500, +inf)
-    //    Ticket #43: group A (AMER) -> group B (APAC) @300 -> group A (AMER) @600
-    //      Notice #43 bounces A -> B -> A; descending visit sees A (@600), then B (@300),
-    //      skipping duplicate A (@0), so LAST=AMER and FIRST=APAC!
-    //    Ticket #44: static group B (APAC)
-    let mut last_group = tickets_plan(
-        "anytime_in_window",
-        vec![1000],
-        json!([{"aggregate": {
-            "alias": "lg",
-            "path": [{
-                "src_table": "tickets", "src_col": "group_id",
-                "dst_table": "groups", "dst_col": "group_id",
-            }],
-            "func": "last",
-            "target_col": "group_id",
-        }}]),
-    );
-    last_group["target_stype"] = json!("numerical");
+    assert_eq!(run_tickets(&index, "anytime_in_window", vec![1000], "numerical", agg_op(t2g.clone(), "last", Some("group_id"), None, None, None)), vec!["42@1000=1", "43@1000=0", "44@1000=1"]);
+    assert_eq!(run_tickets(&index, "anytime_in_window", vec![1000], "numerical", agg_op(t2g, "first", Some("group_id"), None, None, None)), vec!["42@1000=0", "43@1000=1", "44@1000=1"]);
+
+    let mut non_temporal_virtual = entity_plan("tickets", "ticket_id", "window_end", vec![0], "numerical", json!([agg_op(tickets_versions_edge(), "count", None, None, None, None)]));
+    non_temporal_virtual["temporal"] = Json::Null;
+    let err = execute(&non_temporal_virtual, &index, "TARGET1").unwrap_err().to_string();
+    assert!(err.contains("non-temporal") && err.contains("tickets__versions"), "unexpected error: {err}");
+
     assert_eq!(
-        execute(&last_group, &index, "TARGET1").unwrap(),
-        vec!["42@1000=1", "43@1000=0", "44@1000=1"]
-    );
-
-    let mut first_group = tickets_plan(
-        "anytime_in_window",
-        vec![1000],
-        json!([{"aggregate": {
-            "alias": "fg",
-            "path": [{
-                "src_table": "tickets", "src_col": "group_id",
-                "dst_table": "groups", "dst_col": "group_id",
-            }],
-            "func": "first",
-            "target_col": "group_id",
-        }}]),
-    );
-    first_group["target_stype"] = json!("numerical");
-    assert_eq!(
-        execute(&first_group, &index, "TARGET1").unwrap(),
-        vec!["42@1000=0", "43@1000=1", "44@1000=1"]
-    );
-
-    // 2. Non-temporal virtual T__versions query is refused cleanly.
-    let mut non_temporal_virtual = tickets_plan(
-        "window_end",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [tickets_versions_edge()], "func": "count",
-        }}]),
-    );
-    non_temporal_virtual["temporal"] = serde_json::Value::Null;
-    let err = execute(&non_temporal_virtual, &index, "TARGET1").unwrap_err();
-    assert!(
-        err.to_string().contains("non-temporal") && err.to_string().contains("tickets__versions"),
-        "expected clean non-temporal virtual versions refusal, got: {err}"
-    );
-
-    // 3. COUNT_DISTINCT on changed column `priority` with remote mutable-FK filter
-    //    `WHERE groups.region = 'APAC'` under AnytimeInWindow (simultaneous ∃ t: edge(t) ∧ filter(t)):
-    //    - Group 0 (region = EMEA on [0, 600), AMER on [600, 1000]) is NEVER APAC, so no ticket
-    //      can simultaneously belong to Group 0 AND have groups.region = 'APAC' -> 0!
-    //    - Group 1 (APAC) has #42 (P1 @500..699, P3 @700..1000), #43 (P2 @300..399, P1 @400..599),
-    //      and #44 (P3 @600..1000) -> {P1, P2, P3} = 3!
-    let remote_apac = compare(
-        json!({"remote": {
-            "path": [{
-                "src_table": "tickets", "src_col": "group_id",
-                "dst_table": "groups", "dst_col": "group_id",
-            }],
-            "column": "region",
-        }}),
-        "eq",
-        json!({"constant": {"str": "APAC"}}),
-    );
-    let cd_plan = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cd",
-            "path": [{
-                "src_table": "groups", "src_col": "group_id",
-                "dst_table": "tickets", "dst_col": "group_id",
-            }],
-            "func": "count_distinct",
-            "target_col": "priority",
-            "time_col": "created_at",
-            "window": [0, 1000],
-            "row_filter": remote_apac,
-        }}]),
-    );
-    assert_eq!(
-        execute(&cd_plan, &index, "TARGET1").unwrap(),
+        run_groups(&index, "anytime_in_window", "numerical", agg_op(groups_to_tickets_edge(), "count_distinct", Some("priority"), Some("created_at"), Some((0, 1000)), Some(remote_region_eq("tickets", "APAC")))),
         vec!["0@0=0", "1@0=3"]
     );
 }
@@ -2270,124 +1710,13 @@ fn review_regressions_forward_order_non_temporal_virtual_and_anytime_remote_filt
 fn anytime_in_window_simultaneous_edge_filter_and_bounce_dedup() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
 
-    // 1. Disjoint-time false positive rejected (the T2 C-S1 case!):
-    //    - #42 is in Group 0 (A) on [100, 500) with priority P2/P1, moves to Group 1 (B) @500,
-    //      and ONLY becomes P3 at @700 (while in Group 1).
-    //    - Under simultaneous AnytimeInWindow (`∃ t: in_group(t) ∧ priority(t) == 'P3'`):
-    //      Group 0 MUST NOT count #42 -> 0; Group 1 counts {#42, #44} -> 2!
-    let p3 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P3"}}));
-    let count_p3 = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": p3,
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_p3, &index, "TARGET1").unwrap(),
-        vec!["0@0=0", "1@0=2"]
-    );
-
-    // 2. Disjoint-time false positive rejected on sub-window (0, 550]:
-    //    - #43 is in Group 0 on [150, 300) as P2, moves to Group 1 on [300, 600), and becomes P1 @400.
-    //    - Before @600 (when #43 bounces back to Group 0), #43 was NEVER simultaneously in Group 0 and P1!
-    //    - On (0, 550]: Group 0 counts ONLY #42 (P1 on [300, 500)) -> 1; Group 1 counts {#42, #43} -> 2!
-    let p1 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P1"}}));
-    let count_p1_550 = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 550], "row_filter": p1.clone(),
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_p1_550, &index, "TARGET1").unwrap(),
-        vec!["0@0=1", "1@0=2"]
-    );
-
-    // 3. Bounce-then-match (`A -> B -> A`) on (0, 1000]:
-    //    - #43's earlier Group 0 interval [150, 300) fails `priority = 'P1'` (it was P2),
-    //      but its later bounce [600, 1000] in Group 0 DOES match `priority = 'P1'`!
-    //    - Deduplicating only after a match ensures the earlier failed bounce does NOT mask [600, 1000]:
-    //      Group 0 counts {#42, #43} -> 2; Group 1 counts {#42, #43} -> 2!
-    let count_p1_1000 = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": p1,
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_p1_1000, &index, "TARGET1").unwrap(),
-        vec!["0@0=2", "1@0=2"]
-    );
-
-    // 4. Double-match bounce deduplication (`A -> B -> A` where BOTH Group 0 intervals match):
-    //    - #43 has score=20.0 (unchanged) during BOTH [150, 300) and [600, 1000] in Group 0.
-    //    - Group 0 MUST count #43 once (not twice) -> 1!
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P3")))), vec!["0@0=0", "1@0=2"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 550)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=2"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["0@0=2", "1@0=2"]);
     let score_20 = compare(json!({"column": "score"}), "eq", json!({"constant": {"float": 20.0}}));
-    let count_s20 = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
-            "window": [0, 1000], "row_filter": score_20,
-        }}]),
-    );
-    assert_eq!(
-        execute(&count_s20, &index, "TARGET1").unwrap(),
-        vec!["0@0=1", "1@0=1"]
-    );
-
-    // 5. COUNT_DISTINCT over changed column `priority` respects simultaneous edge intervals:
-    //    - Group 0 sees #42 on [100, 500) -> {P2, P1} (NOT P3, which happens @700 in Group 1!)
-    //      and #43 on [150, 300) -> {P2} + [600, 1000] -> {P1}. Union = {P1, P2} -> 2!
-    //    - Group 1 sees #42 on [500, 1000] -> {P1, P3}, #43 on [300, 600) -> {P2, P1}, #44 -> {P3}.
-    //      Union = {P1, P2, P3} -> 3!
-    let cd_prio = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cd", "path": [groups_to_tickets_edge()], "func": "count_distinct",
-            "target_col": "priority", "window": [0, 1000],
-        }}]),
-    );
-    assert_eq!(
-        execute(&cd_prio, &index, "TARGET1").unwrap(),
-        vec!["0@0=2", "1@0=3"]
-    );
-
-    // 6. Remote mutable-table filter inside an active edge interval:
-    //    - Group 0's own `region` transitions EMEA -> AMER at @600.
-    //    - #43 is in Group 0 on [150, 300) (EMEA, priority P2) and [600, 1000] (AMER, priority P1).
-    //    - #42 is in Group 0 ONLY on [100, 500) (EMEA) -> never sees AMER!
-    //    - So COUNT_DISTINCT(tickets.priority WHERE groups.region = 'AMER', 0, 1000) gives:
-    //      Group 0 -> {P1} = 1, Group 1 (always APAC) -> 0!
-    let remote_amer = compare(
-        json!({"remote": {
-            "path": [{
-                "src_table": "tickets", "src_col": "group_id",
-                "dst_table": "groups", "dst_col": "group_id",
-            }],
-            "column": "region",
-        }}),
-        "eq",
-        json!({"constant": {"str": "AMER"}}),
-    );
-    let cd_amer = groups_plan(
-        "anytime_in_window",
-        vec![0],
-        json!([{"aggregate": {
-            "alias": "cd", "path": [groups_to_tickets_edge()], "func": "count_distinct",
-            "target_col": "priority", "window": [0, 1000], "row_filter": remote_amer,
-        }}]),
-    );
-    assert_eq!(
-        execute(&cd_amer, &index, "TARGET1").unwrap(),
-        vec!["0@0=1", "1@0=0"]
-    );
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(score_20))), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count_distinct", Some("priority"), None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=3"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t, "count_distinct", Some("priority"), None, Some((0, 1000)), Some(remote_region_eq("tickets", "AMER")))), vec!["0@0=1", "1@0=0"]);
 }
