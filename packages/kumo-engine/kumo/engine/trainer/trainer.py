@@ -1811,7 +1811,13 @@ class Trainer:
         )
         from kumo_core.types import TaskType
 
+        from kumo.engine._compute_cluster import compute_cluster
+        from kumo.engine._sampling import prediction_runtime
         from kumo.engine.trainer._provenance import count_edges
+
+        cluster = compute_cluster()
+        if cluster is not None and num_workers != 1:
+            raise ValueError("Cluster sampling requires prediction num_workers=1.")
 
         training_result = self._fitted('predict')
         enabled = bool(explanations)
@@ -1860,6 +1866,10 @@ class Trainer:
         materialized, timestamps = _materialize_prediction(
             prediction_table, snapshot, parsed, native_graph, run_id, run_dir,
             task_options)
+        sampling_runtime = (
+            None if cluster is None else prediction_runtime(
+                cluster, snapshot, prediction_table, materialized)
+        )
         model_dir = str(
             _stage_model_bundle(
                 training_result.artifact_paths,
@@ -1898,6 +1908,7 @@ class Trainer:
             encoders=encoders,
             accelerator=self._accelerator,
             count_edges=count_edges(training_result.manifest, task_type),
+            diskgraph_runtime=sampling_runtime,
         )
 
         result = PredictionResult(selection, artifact_type,

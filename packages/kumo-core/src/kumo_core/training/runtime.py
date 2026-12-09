@@ -44,7 +44,7 @@ class DiskgraphTrainingRuntime(Protocol):
     def sampling(
         self, datamodule: DiskgraphLightningDataModule,
     ) -> AbstractContextManager[None]:
-        """Own optional remote sampling for one fit or refit."""
+        """Own optional remote sampling for one training or scoring phase."""
         ...
 
     def auto_config(
@@ -77,7 +77,7 @@ class LocalDiskgraphTrainingRuntime:
         """Configure optional sampler ownership.
 
         Args:
-            sampling_context: Factory owning remote sampling during each fit.
+            sampling_context: Factory owning remote sampling during training or scoring.
         """
         self._sampling_context = sampling_context
 
@@ -95,7 +95,7 @@ class LocalDiskgraphTrainingRuntime:
             datamodule: Initialized module with fitted feature and target mappers.
 
         Returns:
-            Context owning sampler startup and cleanup for this fit.
+            Context owning sampler startup and cleanup for this phase.
         """
         if self._sampling_context is None:
             return nullcontext()

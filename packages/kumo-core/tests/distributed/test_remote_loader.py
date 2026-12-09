@@ -9,6 +9,7 @@ from threading import Condition, Event, Thread
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
+from weakref import WeakSet
 
 import pytest
 import torch
@@ -173,6 +174,34 @@ def test_completion_order_and_refill_without_another_next(
         assert len(loader) == len(source)
     encoder.assert_not_called()
     assert source.finalized.is_set()
+
+
+def test_prediction_reconstruction_retains_remote_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lightning's replacement loader remains registered during partial scoring."""
+    from pytorch_lightning.trainer.states import RunningStage
+    from pytorch_lightning.utilities.data import _update_dataloader
+
+    transport = _Transport(monkeypatch)
+    source = _Source(transport.config)
+    source.replay = False
+    source.stages = ("predict",)
+    source._remote_loaders = WeakSet()
+    original = RemoteDataLoader(source)
+    rebuilt = _update_dataloader(original, original.sampler, RunningStage.PREDICTING)
+    assert isinstance(rebuilt, RemoteDataLoader)
+    assert rebuilt in source._remote_loaders
+    assert rebuilt.phase == "predict"
+    assert rebuilt.num_workers == 0
+    try:
+        next(iter(rebuilt))
+    finally:
+        for loader in tuple(source._remote_loaders):
+            loader.close()
+    active = source._remote_iterator
+    assert active is not None and active.closed
+    assert not active._dispatcher.is_alive()
 
 
 def test_received_graph_retains_credit_until_delivery(
@@ -388,13 +417,15 @@ def test_remote_loader_requires_a_remote_dataset(
 
 
 @pytest.mark.parametrize("stage", ["val", "test", "predict"])
-def test_local_evaluation_preserves_worker_count(
-    monkeypatch: pytest.MonkeyPatch, stage: str
+@pytest.mark.parametrize("remote", [False, True])
+def test_evaluation_selects_remote_or_local_loader(
+    monkeypatch: pytest.MonkeyPatch, stage: str, remote: bool
 ) -> None:
-    """Only remote training disables loader processes; local evaluation retains them."""
+    """Remote phases use actors; local evaluation retains its configured workers."""
     from kumo_core.diskgraph import lightning_data
 
-    module = Mock(sampling_backend=Mock(), num_workers=3)
+    backend = Mock(engine_seed=42) if remote else None
+    module = Mock(sampling_backend=backend, base_seed=42, num_workers=3)
     module._explain_capture_stage = None
     module._num_seeds_for_stages.return_value = 8
     module._max_eval_batches.return_value = None
@@ -408,8 +439,16 @@ def test_local_evaluation_preserves_worker_count(
     iterable, loader = Mock(), Mock()
     monkeypatch.setattr(lightning_data, "DiskgraphTaskBatchIterable", iterable)
     monkeypatch.setattr(lightning_data, "_WorkerPoolDataLoader", loader)
+    monkeypatch.setattr(lightning_data, "RemoteDataLoader", loader)
     actual = lightning_data.DiskgraphLightningDataModule._make_dataloader(module, stage)
     assert actual is loader.return_value
-    assert loader.call_args.kwargs["num_workers"] == 3
-    assert loader.call_args.kwargs["phase"] == stage
-    assert iterable.call_args.kwargs["sampling_backend"] is None
+    if not remote:
+        assert loader.call_args.kwargs["num_workers"] == 3
+    else:
+        assert iterable.return_value._remote_loaders is module._remote_loaders
+        module.shutdown_dataloader_workers.assert_called_once_with(stage)
+    if not remote:
+        assert loader.call_args.kwargs["phase"] == stage
+    assert iterable.call_args.kwargs["sampling_backend"] is backend
+    assert iterable.call_args.kwargs["dataloader_num_workers"] == (0 if remote else 3)
+    assert iterable.call_args.kwargs["attach_pkeys"] is True

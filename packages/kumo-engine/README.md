@@ -37,7 +37,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `text` | Encoding for free-text columns, such as descriptions or reviews, with GloVe 6B 50d word vectors |
 | `mlflow` | MLflow run tracking and model registry |
 | `sagemaker` | SageMaker managed MLflow |
-| `cluster` | Ray for remote preparation, training sampling, and feature encoding |
+| `cluster` | Ray for remote preparation, sampling, and feature encoding |
 | `pytorch` | (Experimental) `kumo.pytorch`, for training your own PyTorch models on your tables |
 
 Kumo Engine defaults to CPU for training and model loading on native Windows; use WSL2 for NVIDIA GPU workloads. On other platforms it selects an NVIDIA GPU or an Apple silicon GPU when available, and CPU otherwise. To choose the device explicitly, pass `accelerator="gpu"`, `"mps"`, or `"cpu"` to `Trainer`.
@@ -163,9 +163,17 @@ controlled performance comparisons. Seeded uniform neighbor sampling does not
 include thread count in its random seed. When no other remote CPU is free, the
 serial preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
 sampler state and retains the preparation actor for subsequent operations.
-Validation, test, prediction, and explanations remain local; graph artifacts
-remain available on the driver. Only remote training loaders run without
-subprocesses; local evaluation loaders retain their configured worker count.
+Training, validation, test, and prediction use remote sampling with zero
+DataLoader subprocess workers and completion-order delivery. Evaluation and
+prediction batches retain their primary keys and timestamps. Standalone evaluation
+and prediction own sampler pools for their full execution; prediction publishes
+its own ingested extension bound to the selected snapshot. Cluster prediction
+currently requires `Trainer.predict(..., num_workers=1)`: this is one scorer
+process using all sampler actors. Additional scorer subprocesses are rejected.
+Auxiliary RHS loaders and explanations retain their local paths, so graph artifacts
+must remain available on the driver. Without ComputeCluster, local loader worker
+settings are preserved. Cleanup confirms termination of owned sampler actors,
+independently of CPU reservations held by other workloads.
 
 On Databricks, initialize Ray on the intended compute before calling
 `kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native

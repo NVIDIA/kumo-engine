@@ -51,7 +51,7 @@ Actor restart and automatic method retries are disabled.
 ## Requests and consumption
 
 `batch_contract.py` defines explicit seed requests,
-and `HeteroBatchPayload`, an alias for `HeteroData` (request wire version 5). DiskGraph owns sampling configuration and raw runtime
+and `HeteroBatchPayload`, an alias for `HeteroData` (request wire version 6). DiskGraph owns sampling configuration and raw runtime
 records; kumo-core defines no duplicate native batch schemas or JSON option
 adapters. Manifest digests stay directly in replica/backend configuration and
 are not repeated in batch requests. Local manifests are verified during initialization.
@@ -85,7 +85,8 @@ interface supports inheriting a Ray client across processes.
 `DiskgraphLightningDataModule.remote_batch_encoder()` captures its fitted Python
 mappers, target encoder, schema, and timestamp settings in a `RuntimeBatchEncoder`.
 Use it as `ReplicaConfig.batch_encoder`. It calls the same
-`runtime_batch_to_hetero(..., attach_pkeys=False)` conversion as local training;
+`runtime_batch_to_hetero` conversion as local sampling; training omits primary
+keys while evaluation and prediction requests include them;
 the actor performs sampling and column encoding serially in its own process.
 It does not capture the DataModule, worker pools, or trainer connection.
 
@@ -108,8 +109,8 @@ already excluded. `sampling_threads` overrides native threads per actor without
 changing actor count or its one-CPU reservation. This intentionally permits
 C-squared native threads per worker. The resource snapshot can become stale if
 other workloads claim CPUs before actor creation; normal Ray admission and the
-startup timeout still apply. Cleanup waits for the pre-pool CPU budget to return
-before a subsequent refit; departed nodes are excluded from that wait.
+startup timeout still apply. Cleanup confirms that each owned actor terminated;
+it does not wait for aggregate free CPUs, which other workloads can reserve.
 
 `DiskgraphTaskBatchIterable` is the common dataset for both paths: its iterator
 returns local `RuntimeBatch` values or already encoded remote `HeteroData` values.
@@ -118,7 +119,7 @@ through unchanged. The dataset owns its remote iterator and closes the previous
 receiver before starting another epoch; no separate remote dataset wrapper is
 needed.
 
-The train loader becomes `RemoteDataLoader` from `lightning_data`, with
+Training, validation, test, and prediction loaders become `RemoteDataLoader` from `lightning_data`, with
 `num_workers=0` regardless of the local worker setting. This thin loader uses the
 same dataset/collator and delegates remote shutdown to the dataset. One receiver
 thread issues requests and uses
@@ -128,7 +129,7 @@ main thread receives that graph without unpacking, encoding columns, or sending
 tensors through a multiprocessing queue. Ordinary
 DataLoader pinning and Lightning's device transfer still run on the trainer.
 
-The global window equals the number of sampler actors. A slot covers a pending
+The per-loader window equals the number of sampler actors. A slot covers a pending
 RPC and the received graph until delivery to DataLoader. Releasing
 it wakes the receiver immediately, including while the model processes the
 previous batch. Local `num_workers` and `prefetch_factor` do not change this
@@ -142,13 +143,17 @@ and drains the preceding epoch before reusing its actors. DataModule shutdown,
 teardown, and existing Lightning lifecycle callbacks also close remote loaders,
 including when Lightning stops before the dataset's natural end.
 
-Validation, test, prediction, explanation, and auxiliary RHS loaders retain their
-local paths and primary-key support. Ordinary local evaluation loaders preserve
-their configured worker count; auxiliary loaders retain their own worker
-constraints. Their graph artifacts must still be available on the trainer. Remote explanation capture is rejected explicitly.
-The SDK's `ComputeCluster` now supplies this lifecycle automatically to
-`Trainer.fit()` and refits, using published native extensions and node-local
-runtime manifests. See [SDK Ray setup](../../kumo-engine/README.md#prepare-artifacts-on-ray).
+Evaluation and prediction return batches in completion order, carrying their
+primary keys and timestamps alongside model inputs. Auxiliary RHS loaders retain
+their local ordered path, and explanation loaders remain local. Their graph
+artifacts must still be available on the trainer. Remote explanation capture is
+rejected explicitly. Without a remote backend, local worker settings are preserved.
+The SDK's `ComputeCluster` supplies sampler ownership to fits, refits, standalone
+validation/test, and prediction. Prediction publishes its own native extension
+rather than reusing training rows. Cluster prediction requires one scorer process
+(`num_workers=1`), using all available sampler actors with zero DataLoader
+subprocesses. Spawned scorer processes cannot carry the caller-owned runtime.
+See [SDK Ray setup](../../kumo-engine/README.md#prepare-artifacts-on-ray).
 Cluster provisioning and Ray initialization remain caller-owned.
 
 After the launcher places immutable artifacts and calls `ray.init(...)`, wiring is:
@@ -207,7 +212,7 @@ detached and on CPU; sparse, quantized, nested and gradient-requiring tensors fa
 explicitly. Clone received tensors before in-place writes. Zero-copy receipt does
 not eliminate object-store insertion, network or GPU transfers.
 
-Request wire version 5 requires matching implementations on all participants.
+Request wire version 6 requires matching implementations on all participants.
 The receiver accepts HeteroData and rejects raw runtime batches or old packed
 responses, without performing trainer-side feature encoding.
 

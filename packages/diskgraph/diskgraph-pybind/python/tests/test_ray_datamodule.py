@@ -145,7 +145,7 @@ def remote_module(
         ray.shutdown()
 
 
-def test_remote_training_batches_match_local_and_evaluation_stays_local(
+def test_remote_training_and_evaluation_batches_match_local(
     remote_module: DiskgraphLightningDataModule,
 ) -> None:
     """Use the same epoch/options, mappers, labels, graph, and sampled counts."""
@@ -201,20 +201,51 @@ def test_remote_training_batches_match_local_and_evaluation_stays_local(
                         )
                 else:
                     assert received_value == value
-    # Evaluation uses its ordinary primary-key-aware local collator.
     for method in (
         module.val_dataloader,
         module.test_dataloader,
         module.predict_dataloader,
     ):
+        module.sampling_backend = None
+        workers = module.num_workers
+        module.num_workers = 0
         local = method()
         try:
-            assert not isinstance(local, RemoteDataLoader)
-            assert local.num_workers == module.num_workers
-            assert (
-                cast(DiskgraphTaskBatchIterable, local.dataset).sampling_backend is None
-            )
-            assert isinstance(next(iter(local)), HeteroData)
+            expected = {
+                tuple(batch["users"].input_id.tolist()): batch for batch in local
+            }
+        finally:
+            module.shutdown_dataloader_workers()
+            module.num_workers = workers
+            module.sampling_backend = backend
+        remote = method()
+        assert isinstance(remote, RemoteDataLoader)
+        assert remote.num_workers == 0
+        assert not remote.in_order
+        assert all(
+            request.attach_pkeys for request in remote._batch_dataset.iter_requests()
+        )
+        try:
+            with (
+                patch(
+                    "diskgraph.RuntimeIndex",
+                    side_effect=AssertionError(
+                        "evaluation must not sample on the driver"
+                    ),
+                ),
+                patch(
+                    "kumo_core.diskgraph.lightning_data.runtime_batch_to_hetero",
+                    side_effect=AssertionError("evaluation must be encoded on actors"),
+                ),
+            ):
+                actual_batches = list(remote)
+            assert len(actual_batches) == len(expected)
+            for actual in actual_batches:
+                reference = expected[tuple(actual["users"].input_id.tolist())]
+                assert actual["users"].pkey.equals(reference["users"].pkey)
+                torch.testing.assert_close(
+                    actual["train_seeds"].time, reference["train_seeds"].time
+                )
         finally:
             module.shutdown_dataloader_workers()
     module.sampling_backend = replace(backend, engine_seed=43)
@@ -255,7 +286,8 @@ def test_lightning_fit_restarts_remote_epochs_and_drains_on_limit(
         index: RayRuntimeIndex,
         options: SamplingOptions,
     ) -> tuple[Iterator[BatchRequest], int]:
-        epochs.append(options.epoch)
+        if options.stage == "train":
+            epochs.append(options.epoch)
         return original_schedule(index, options)
 
     monkeypatch.setattr(RayRuntimeIndex, "iter_requests", record_schedule)

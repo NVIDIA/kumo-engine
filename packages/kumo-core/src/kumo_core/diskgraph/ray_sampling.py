@@ -33,6 +33,7 @@ from kumo_core.diskgraph.batch_contract import (
     HeteroBatchPayload,
     SamplingContractError,
 )
+from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.ray_runtime import get_ray
 from kumo_core.ray_tensor_serialization import register_ray_tensor_serializer
 
@@ -347,7 +348,14 @@ class _SamplerReplica:
         )
         if not seed_ids.equals(pa.array(request.seed_ids, type=pa.uint64())):
             raise SamplingContractError("sample seed membership/order differs")
-        return self.config.batch_encoder(batch)
+        encoder = self.config.batch_encoder
+        if request.attach_pkeys:
+            if not isinstance(encoder, RuntimeBatchEncoder):
+                raise SamplingContractError(
+                    "Evaluation sampling requires RuntimeBatchEncoder"
+                )
+            return encoder(batch, attach_pkeys=True)
+        return encoder(batch)
 
 
 def start_sampling_replicas(

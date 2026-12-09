@@ -21,7 +21,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from multiprocessing import queues as mp_queues
 from multiprocessing.reduction import ForkingPickler
@@ -1362,8 +1362,11 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
         stage_runtime_options: Mapping[str, Mapping[str, Any]] | None = None,
         projections: Mapping[str, list[str]] | None = None,
         sampling_backend: RayBackendConfig | None = None,
+        attach_pkeys: bool = False,
     ) -> None:
         self.sampling_backend = sampling_backend
+        self.attach_pkeys = attach_pkeys
+        self._remote_loaders: weakref.WeakSet[RemoteDataLoader] | None = None
         self._remote_iterator: _RemoteIterator | None = None
         self.manifest_path = manifest_path
         self.stages = (stage, ) if isinstance(stage, str) else tuple(stage)
@@ -1613,7 +1616,8 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
         """
         if self.sampling_backend is None or get_worker_info() is not None:
             raise ValueError("Remote requests require an in-process Ray backend")
-        yield from cast(Iterator[BatchRequest], self._iterate_batches(True))
+        for request in cast(Iterator[BatchRequest], self._iterate_batches(True)):
+            yield replace(request, attach_pkeys=self.attach_pkeys)
 
     def _iterate_batches(
         self, requests_only: bool = False
@@ -1786,8 +1790,9 @@ class RemoteDataLoader(DataLoader[HeteroData]):
     Args:
         dataset: Shared task iterable with a configured remote sampling backend.
         collate_fn: Shared collator; encoded graphs pass through unchanged.
-        phase: Lifecycle name used by the DataModule shutdown barrier.
         pin_memory: Pin CPU tensors using ordinary DataLoader logic.
+        sampler: Lightning's empty sampler override for iterable prediction.
+        batch_sampler: Lightning's empty batch-sampler override.
 
     Raises:
         ValueError: If the dataset has no remote sampling backend.
@@ -1798,12 +1803,13 @@ class RemoteDataLoader(DataLoader[HeteroData]):
         dataset: DiskgraphTaskBatchIterable,
         *,
         collate_fn: Callable[[RuntimeBatch | HeteroData], HeteroData] | None = None,
-        phase: str = "train",
         pin_memory: bool = False,
+        sampler: None = None,
+        batch_sampler: None = None,
     ) -> None:
         if dataset.sampling_backend is None:
             raise ValueError("RemoteDataLoader requires a remote sampling backend")
-        self.phase = phase
+        self.phase = "train" if dataset.replay else dataset.stages[0]
         self._batch_dataset = dataset
         super().__init__(
             cast(IterableDataset[HeteroData], dataset),
@@ -1811,8 +1817,12 @@ class RemoteDataLoader(DataLoader[HeteroData]):
             num_workers=0,
             collate_fn=collate_fn,
             pin_memory=pin_memory,
+            sampler=sampler,
+            batch_sampler=batch_sampler,
         )
         self.in_order = False
+        if dataset._remote_loaders is not None:
+            dataset._remote_loaders.add(self)
 
     def close(self) -> None:
         """Cancel and drain the dataset's active remote epoch.
@@ -2496,7 +2506,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         max_eval_steps: int | None = None,
     ) -> DataLoader:
         stages = (stage, ) if isinstance(stage, str) else tuple(stage)
-        remote = is_train and self.sampling_backend is not None
+        remote = self.sampling_backend is not None
         loader_num_workers = (
             0 if remote else self.num_workers
         )
@@ -2684,6 +2694,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             stage_num_seeds=stage_num_seeds,
             stage_runtime_options=stage_runtime_options,
             sampling_backend=self.sampling_backend if remote else None,
+            attach_pkeys=not is_train,
         )
         collate_fn = self._to_hetero_train if is_train else self._to_hetero
         if remote:
@@ -2691,13 +2702,13 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             if self.sampling_backend.engine_seed != self.base_seed:
                 raise SamplingContractError(
                     "DataModule seed differs from sampler engine seed")
-            self.shutdown_dataloader_workers("train")
+            self.shutdown_dataloader_workers("train" if is_train else stages[0])
+            iterable._remote_loaders = self._remote_loaders
             loader = RemoteDataLoader(
                 iterable,
                 collate_fn=collate_fn,
                 pin_memory=self.pin_memory,
             )
-            self._remote_loaders.add(loader)
             return loader
         loader_kwargs: dict[str, Any] = dict(
             batch_size=None,

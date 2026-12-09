@@ -7,7 +7,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import cast
@@ -17,6 +17,8 @@ import pytest
 from diskgraph.runtime_batch import RuntimeBatch
 from kumo_core.diskgraph.lightning_data import DiskgraphTaskBatchIterable
 from kumo_core.diskgraph.ray_sampling import SamplerActor
+from kumo_core.task_dataset import TaskDatasetMaterializeResult
+from kumo_core.train.diskgraph_nested_trainer import _sampling_context
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 from torch_geometric.data import HeteroData
 
@@ -49,6 +51,74 @@ def test_runtime_sampling_context_owns_fit_and_failure() -> None:
     assert events == [(event, module) for event in ("start", "fit", "stop")]
     with LocalDiskgraphTrainingRuntime().sampling(module):
         assert module.sampling_backend is not None
+
+
+def test_evaluation_sampling_scope_reuses_an_active_pool() -> None:
+    """Nested evaluation uses the fit pool without creating or closing another."""
+    factory = Mock(return_value=nullcontext())
+    module = SimpleNamespace(sampling_backend=object())
+    trainer = SimpleNamespace(
+        diskgraph_runtime=LocalDiskgraphTrainingRuntime(factory), datamodule=module
+    )
+    with _sampling_context(trainer):
+        factory.assert_not_called()
+    module.sampling_backend = None
+    with _sampling_context(trainer):
+        factory.assert_called_once_with(module)
+
+
+def test_prediction_runtime_publishes_the_prediction_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prediction publishes its own native rows and retains the snapshot binding."""
+    graph = tmp_path / "graph"
+    extension = graph / "train_tables" / "prediction"
+    extension.mkdir(parents=True)
+    (graph / "index_metadata.json").write_text(json.dumps({"index_build_id": "build"}))
+    (extension / "diskgraph_manifest.json").write_text(
+        json.dumps(
+            {
+                "tt_id": "prediction",
+                "task_dataset": {"stages": {"predict": {"parts": ["predict.parquet"]}}},
+            }
+        )
+    )
+    manifest = tmp_path / "runtime.json"
+    manifest.write_text(
+        json.dumps({"stages": {"predict": {"index_path": str(extension)}}})
+    )
+    cluster = Mock(spec=ComputeCluster)
+    cluster.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
+    snapshot = Mock(
+        index_path=graph,
+        artifact_handle=ArtifactHandle(
+            "snapshot", "graph", "a" * 32, "snapshots/graph"
+        ),
+    )
+    table = Mock(query="predict query", staging_dir=tmp_path)
+    spec = {"split_stages": [{"key": "train", "parts": ["old.parquet"]}]}
+    monkeypatch.setattr(_sampling, "read_spec", lambda _: spec)
+    repository = Mock()
+    repository._publish_native.return_value = ArtifactHandle(
+        "ingested_training_table", "prediction", "b" * 32, "tables/prediction"
+    )
+    monkeypatch.setattr(_sampling, "ArtifactRepository", lambda _: repository)
+    runtime = _sampling.prediction_runtime(
+        cluster,
+        snapshot,
+        table,
+        TaskDatasetMaterializeResult("manifest", str(manifest), str(tmp_path)),
+    )
+    call = repository._publish_native.call_args
+    assert call.args[:3] == ("ingested_training_table", "prediction", extension)
+    assert call.args[3]["index_build_id"] == "build"
+    assert call.args[3]["ingest_spec"]["split_stages"] == [
+        {"key": "predict", "parts": ["predict.parquet"]}
+    ]
+    assert runtime.uses_remote_sampling
+    snapshot.artifact_handle = None
+    with pytest.raises(ValueError, match="cluster-published snapshot"):
+        _sampling.prediction_runtime(cluster, snapshot, table, Mock())
 
 
 def test_node_local_manifest_rebinds_only_path_prefixes(
@@ -190,6 +260,9 @@ def test_sampling_context_placement_and_cleanup(
     monkeypatch.setitem(sys.modules, strategies.__name__, strategies)
     table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
 
+    stop = Mock()
+    monkeypatch.setattr(_sampling, "_stop_samplers", stop)
+
     def run() -> None:
         with _sampling.sampling_context(cluster, table, module):
             assert module.sampling_backend.replicas == (actor,) * 5
@@ -208,8 +281,7 @@ def test_sampling_context_placement_and_cleanup(
         with pytest.raises(RuntimeError, match=f"{failure} failed"):
             run()
     assert module.sampling_backend is None
-    assert ray.kill.call_count == 5
-    ray.kill.assert_called_with(actor, no_restart=True)
+    stop.assert_called_once_with([actor] * 5)
     submitted = ray.remote.return_value.options.return_value.remote.call_args_list
     assert [call.args[2].num_threads for call in submitted] == (
         [2, 2, 3, 3, 3] if threads is None else [threads] * 5
@@ -233,39 +305,32 @@ def test_sampling_threads_validation(tmp_path: Path, threads: object) -> None:
         )
 
 
-@pytest.mark.parametrize("released", [False, True])
-def test_sampler_cleanup_waits_for_cpu_release(
-    monkeypatch: pytest.MonkeyPatch, released: bool
+@pytest.mark.parametrize("timeout", [False, True])
+def test_sampler_cleanup_waits_for_owned_actors(
+    monkeypatch: pytest.MonkeyPatch, timeout: bool
 ) -> None:
-    """Fence the next fit on resource release and bound a failed shutdown wait."""
+    """Other jobs may reserve every CPU after our actors terminate."""
+    import ray as ray_module
+
     ray = Mock()
+    ray.exceptions = ray_module.exceptions
     actor = Mock()
-    query = Mock(side_effect=[{"worker": 0}, {"worker": 1}])
-    sleep = Mock()
+    ray.get.side_effect = (
+        ray_module.exceptions.GetTimeoutError()
+        if timeout
+        else [None, ray_module.exceptions.RayActorError("stopped")]
+    )
+    query = Mock(side_effect=AssertionError("free CPUs do not prove termination"))
     monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
     monkeypatch.setattr(_sampling, "available_node_cpus", query)
-    monkeypatch.setattr(_sampling.time, "sleep", sleep)
-    monkeypatch.setattr(
-        _sampling.time, "monotonic", Mock(side_effect=[0, 0 if released else 301])
-    )
-    if released:
-        _sampling._stop_samplers([actor], {"worker": 1})
-        sleep.assert_called_once_with(0.05)
-        assert query.call_count == 2
+    monkeypatch.setattr(_sampling.time, "sleep", Mock())
+    if timeout:
+        with pytest.raises(TimeoutError, match="did not terminate"):
+            _sampling._stop_samplers([actor])
     else:
-        with pytest.raises(TimeoutError, match="not released"):
-            _sampling._stop_samplers([actor], {"worker": 1})
-        sleep.assert_not_called()
-    ray.kill.assert_called_once_with(actor, no_restart=True)
-
-
-def test_sampler_cleanup_allows_removed_nodes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A departed worker cannot retain schedulable CPU reservations."""
-    ray = Mock()
-    actor = Mock()
-    monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
-    monkeypatch.setattr(_sampling, "available_node_cpus", dict)
-    _sampling._stop_samplers([actor], {"departed": 2})
+        _sampling._stop_samplers([actor])
+        assert ray.get.call_count == 2
+    query.assert_not_called()
     ray.kill.assert_called_once_with(actor, no_restart=True)
 
 
@@ -285,7 +350,7 @@ def test_public_fit_uses_remote_sampling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Train through the public SDK while forbidding driver-side training sampling."""
+    """Fit and predict remotely; RHS construction keeps its existing local path."""
     import ray
     from kumoapi.model_plan import ModelPlan
     from ray.cluster_utils import Cluster
@@ -333,13 +398,16 @@ def test_public_fit_uses_remote_sampling(
     ray.init(address=topology.address, log_to_driver=False)
     original_iter = DiskgraphTaskBatchIterable.__iter__
     remote_epochs: list[tuple[SamplerActor, ...]] = []
+    remote_stages: set[str] = set()
 
     def remote_only(
         self: DiskgraphTaskBatchIterable,
     ) -> Iterator[RuntimeBatch | HeteroData]:
-        if "train" in self.stages:
+        if not self.runtime_options.get("rhs_seed_node_type"):
             assert self.sampling_backend is not None
-            remote_epochs.append(self.sampling_backend.replicas)
+            remote_stages.update(self.stages)
+            if "train" in self.stages:
+                remote_epochs.append(self.sampling_backend.replicas)
         return original_iter(self)
 
     monkeypatch.setattr(DiskgraphTaskBatchIterable, "__iter__", remote_only)
@@ -372,6 +440,12 @@ def test_public_fit_uses_remote_sampling(
         trainer.fit(rows, snapshot=snapshot)
         assert len(set(remote_epochs)) == (3 if sum(worker_cpus) > 1 else 1)
         assert trainer.result is not None and trainer.result.metrics
+        predictions = trainer.predict(
+            snapshot,
+            num_classes_to_return=3 if model_module == "two_tower" else None,
+        )
+        assert predictions.num_rows > 0
+        assert {"train", "val", "test", "predict"} <= remote_stages
         for actors in remote_epochs:
             assert len(actors) == max(1, sum(worker_cpus) - 1)
             for actor in actors:

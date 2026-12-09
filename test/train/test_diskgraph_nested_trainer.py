@@ -1596,8 +1596,7 @@ def test_init_attaches_runtime_feature_store_for_rhs_feature_mode(
     assert stub.feature_store == "feature-store"
     assert stub.graph_schema == "graph-schema"
     assert stub.datamodule._data == ("feature-store", "graph-schema")
-    assert stub.datamodule_kwargs["num_workers"] == (
-        0 if uses_remote_sampling else 2)
+    assert stub.datamodule_kwargs["num_workers"] == 2
 
 
 def test_init_does_not_attach_runtime_feature_store_for_rhs_lookup_mode(

@@ -22,7 +22,7 @@ from kumo_core.encoders.tensor_mapper import TextTensorMapper
 
 @dataclass(frozen=True)
 class RuntimeBatchEncoder:
-    """Encode training graphs without serializing a DataModule or Ray connection.
+    """Encode task graphs without serializing a DataModule or Ray connection.
 
     Args:
         train_table_name: Task namespace for seeds and targets.
@@ -48,14 +48,17 @@ class RuntimeBatchEncoder:
     index_np_time_unit: str
     bidirectional_output: bool
 
-    def __call__(self, batch: RuntimeBatch) -> HeteroData:
-        """Apply the same tensor conversion as local training.
+    def __call__(
+        self, batch: RuntimeBatch, *, attach_pkeys: bool = False
+    ) -> HeteroData:
+        """Apply the same tensor conversion as local sampling.
 
         Args:
             batch: Typed native sample, including raw feature columns.
+            attach_pkeys: Include identities needed by evaluation output writers.
 
         Returns:
-            Model-ready CPU graph, without evaluation-only primary-key objects.
+            Model-ready CPU graph with the requested identity metadata.
         """
         return runtime_batch_to_hetero(
             batch,
@@ -69,7 +72,7 @@ class RuntimeBatchEncoder:
             target_encoder=self.target_encoder,
             index_np_time_unit=self.index_np_time_unit,
             bidirectional_output=self.bidirectional_output,
-            attach_pkeys=False,
+            attach_pkeys=attach_pkeys,
         )[0]
 
     def __getstate__(self) -> dict[str, object]:

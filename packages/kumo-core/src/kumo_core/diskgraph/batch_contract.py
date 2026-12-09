@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from diskgraph.sampling_options import SamplingOptions
 from torch_geometric.data import HeteroData
 
-WIRE_VERSION = 5
+WIRE_VERSION = 6
 SAMPLING_VERSION = 1
 
 
@@ -32,6 +32,7 @@ class BatchRequest:
     num_threads: int | None
     wire_version: int = WIRE_VERSION
     sampling_version: int = SAMPLING_VERSION
+    attach_pkeys: bool = False
 
     def validate(self) -> None:
         """Validate request metadata and sampling options.
@@ -44,6 +45,8 @@ class BatchRequest:
             or self.sampling_version != SAMPLING_VERSION
         ):
             raise SamplingContractError("unsupported sampling or wire version")
+        if type(self.attach_pkeys) is not bool:
+            raise SamplingContractError("attach_pkeys must be a boolean")
         integers = (
             self.engine_seed,
             self.logical_shard,

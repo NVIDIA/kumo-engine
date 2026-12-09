@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Fit-scoped sampling over cluster-published native extensions."""
+"""Phase-scoped sampling over cluster-published native extensions."""
 
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
@@ -26,17 +27,76 @@ from kumo_core.diskgraph.ray_sampling import (
     SamplerActor,
     _SamplerReplica,
 )
+from kumo_core.io.json import to_json_dict
+from kumo_core.model_plan import TrainingTableGenerationPlan
 from kumo_core.ray_runtime import available_node_cpus, get_ray
+from kumo_core.task_dataset import TaskDatasetMaterializeResult
+from kumo_core.training.export import read_spec
+from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 
-from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository
 from kumo.engine._compute_cluster import ComputeCluster, ComputeClusterHandle
 from kumo.engine._scratch import get_scratch_dir
+from kumo.engine.graph import GraphSnapshot
+from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
+
+
+def prediction_runtime(
+    cluster: ComputeCluster,
+    snapshot: GraphSnapshot,
+    table: PredictionTable,
+    materialized: TaskDatasetMaterializeResult,
+) -> LocalDiskgraphTrainingRuntime:
+    """Publish prediction-native files and bind scoring to cluster sampling.
+
+    Args:
+        cluster: Caller-owned preparation and sampling cluster.
+        snapshot: Published snapshot selected for scoring.
+        table: Generated prediction rows and their query.
+        materialized: Prediction-only task bundle with an ingested extension.
+
+    Returns:
+        Runtime owning samplers for the newly materialized prediction task.
+
+    Raises:
+        ValueError: The snapshot is not cluster-published.
+        OSError: Required native metadata or publication files are inaccessible.
+    """
+    if snapshot.artifact_handle is None:
+        raise ValueError("Cluster prediction needs a cluster-published snapshot.")
+    runtime = json.loads(Path(materialized.runtime_manifest_path).read_text())
+    extension = Path(runtime["stages"]["predict"]["index_path"])
+    native = json.loads((extension / "diskgraph_manifest.json").read_text())
+    graph_metadata = json.loads(
+        (snapshot.index_path / "index_metadata.json").read_text()
+    )
+    spec = read_spec(str(table.staging_dir))
+    spec["split_stages"] = [
+        {"key": stage, "parts": details["parts"]}
+        for stage, details in native["task_dataset"]["stages"].items()
+    ]
+    handle = ArtifactRepository(cluster.config.mlops)._publish_native(
+        "ingested_training_table",
+        native["tt_id"],
+        extension,
+        {
+            "id": native["tt_id"],
+            "query": table.query,
+            "required_stages": ["predict"],
+            "generation_plan": to_json_dict(TrainingTableGenerationPlan()),
+            "snapshot": asdict(snapshot.artifact_handle),
+            "index_build_id": graph_metadata["index_build_id"],
+            "provenance": None,
+            "ingest_spec": spec,
+        },
+    )
+    return LocalDiskgraphTrainingRuntime(partial(sampling_context, cluster, handle))
 
 
 @dataclass(frozen=True)
 class _SamplingSpec:
-    """Trainer metadata and fitted state shared by one fit's sampler pool."""
+    """Trainer metadata and fitted state shared by one phase's sampler pool."""
 
     runtime_manifest: str
     encoder: RuntimeBatchEncoder
@@ -139,16 +199,15 @@ class _ClusterSampler:
         self.sampler.drain()
 
 
-def _stop_samplers(actors: list[SamplerActor], cpus: dict[str, int]) -> None:
-    """Kill owned actors and wait for their CPU budget before another refit.
+def _stop_samplers(actors: list[SamplerActor]) -> None:
+    """Kill and confirm termination of this context's actors.
 
     Args:
-        actors: Samplers created by this sampling context, including partial startup.
-        cpus: Free CPU counts captured before starting the pool.
+        actors: Owned samplers, including actors whose startup failed.
 
     Raises:
-        TimeoutError: The captured CPU budget is unavailable after five minutes.
-        RuntimeError: Ray cannot terminate an actor or query resources.
+        TimeoutError: An owned actor has not terminated after five minutes.
+        RuntimeError: Ray cannot terminate or query an owned actor.
     """
     if not actors:
         return
@@ -157,16 +216,20 @@ def _stop_samplers(actors: list[SamplerActor], cpus: dict[str, int]) -> None:
         for actor in actors:
             cleanup.callback(ray.kill, actor, no_restart=True)
     deadline = time.monotonic() + 300
-    while True:
-        available = available_node_cpus()
-        if all(
-            node not in available or available[node] >= count
-            for node, count in cpus.items()
-        ):
-            return
-        if time.monotonic() >= deadline:
-            raise TimeoutError("Sampler CPU reservations were not released.")
-        time.sleep(0.05)
+    for actor in actors:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Owned sampling actors did not terminate.")
+            try:
+                ray.get(actor.ready.remote(), timeout=remaining)
+            except ray.exceptions.RayActorError:
+                break
+            except ray.exceptions.GetTimeoutError as error:
+                raise TimeoutError(
+                    "Owned sampling actors did not terminate."
+                ) from error
+            time.sleep(0.05)
 
 
 @contextmanager
@@ -175,15 +238,15 @@ def sampling_context(
     table: ArtifactHandle | None,
     datamodule: DiskgraphLightningDataModule,
 ) -> Iterator[None]:
-    """Own one sampler per available remote CPU for a fit or refit.
+    """Own one sampler per available remote CPU for training or scoring.
 
     Args:
         cluster: Configured preparation runtime with caller-owned Ray lifetime.
-        table: Published native extension selected by this fit.
+        table: Published native extension selected by this phase.
         datamodule: Initialized trainer module containing fitted encoders.
 
     Yields:
-        Control while its training loader samples and encodes on remote nodes.
+        Control while task loaders sample and encode on remote nodes.
 
     Raises:
         ValueError: The native extension is missing or a backend is already attached.
@@ -212,7 +275,7 @@ def sampling_context(
     task_digest = sha256(manifest.encode()).hexdigest()
     actors: list[SamplerActor] = []
     with ExitStack() as cleanup:
-        cleanup.callback(_stop_samplers, actors, dict(nodes))
+        cleanup.callback(_stop_samplers, actors)
         replicas: list[SamplerActor] = []
         if not nodes:
             spec = _SamplingSpec(
