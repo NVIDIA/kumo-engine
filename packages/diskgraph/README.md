@@ -264,6 +264,50 @@ and worker-sharded batch generation without Python or transport dependencies. Th
 Python binding uses this runtime and converts its batches to Arrow-backed Python
 objects.
 
+## Temporal History (Versioned Features & Mutable FKs)
+
+DiskGraph supports point-in-time (PIT) reads over mutable node attributes and
+mutable foreign keys via audit logs, in two modes (`"versions"` and
+`"event_table"`). For the full end-to-end Kumo Engine user guide (audit-log
+schema, `versions` vs. `event_table`, sampling vs. TTGen `history_semantics`
+A/B/C worked examples, virtual `T__versions`, and troubleshooting), see
+[`packages/kumo-engine/docs/temporal-history.md`](../kumo-engine/docs/temporal-history.md).
+
+### DiskGraph Python API
+
+- **One-step ingest (`diskgraph.ingest_with_history`):**
+  ```python
+  import json, diskgraph
+
+  report = json.loads(diskgraph.ingest_with_history(
+      config_json,
+      history_json,
+      output_dir,
+      mode="versions",           # "versions" (default) or "event_table"
+      allow_mutable_fkeys=True,  # required if any FK column mutates
+      mem_budget_mb=512,         # bounded-RAM spill budget (default 512 MiB)
+  ))
+  ```
+- **Two-step ingest (`diskgraph.ingest` + `diskgraph.build_versions`):**
+  when publishing an index with `output_dataplane_dir` or
+  `success_marker_content`, run `diskgraph.ingest(...)`, then
+  `diskgraph.build_versions(index_dir, history_json, allow_mutable_fkeys=..., mem_budget_mb=...)`,
+  then publish.
+- **Standalone event-table materialization (`diskgraph.materialize_event_tables`):**
+  rewrites `config_json` and writes `T__events` Parquet files (`base_state="latest"`
+  or `"initial"`, `table_suffix="__events"`, `partitions`, `mem_budget_mb`,
+  `allow_mutable_fkeys`).
+- **Inspect versioned tables (`diskgraph.versioned_tables_info(index_dir)`):**
+  returns JSON listing `changed_columns`, `mutable_fkeys`, `min_changed_at`,
+  `max_changed_at`, and `timestamp_unit` per versioned table (or `{"tables":{}}`).
+- **PIT feature fetches & TTGen:**
+  - `index.fetch_features(...)` accepts per-request `"anchor_time"` (required on
+    versioned tables; unanchored reads fail closed).
+  - `RuntimeIndex` / sampling requires `seed_timestamps` on versioned node types
+    and mutable-FK relations (non-temporal `Uniform` sampling fails closed).
+  - `Compiler(..., history_semantics="window_end" | "fact_time" | "anytime_in_window")`
+    controls future-window TTGen resolution over versioned tables and mutable FKs.
+
 ## Contributing notes
 
 ### Error handling and logging conventions (required)

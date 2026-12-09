@@ -213,7 +213,7 @@ See the [training and batch prediction explanations guide](https://github.com/NV
 
 ### Track Mutable Tables (Temporal History)
 
-If your tables have mutable attributes or foreign keys, pass an audit log to `graph.snapshot(history=..., history_mode="versions" | "event_table")` for leakage-free point-in-time sampling and training-table generation. See the [Temporal History guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/temporal-history.md).
+If your tables have mutable attributes or foreign keys, pass an audit log to `graph.snapshot(history=..., history_mode="versions" | "event_table", allow_mutable_fkeys=...)` for leakage-free point-in-time sampling and training-table generation (with configurable `history_semantics` and virtual `T__versions` views). See the [Temporal History guide](https://github.com/NVIDIA/kumo-engine/blob/main/packages/kumo-engine/docs/temporal-history.md).
 
 ### Run in Production
 

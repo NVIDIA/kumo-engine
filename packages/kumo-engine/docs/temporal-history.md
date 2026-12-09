@@ -1,18 +1,35 @@
 # Temporal History (Mutable Attributes & Foreign Keys)
 
-Tables whose rows change over time (for example, ticket `status`, `priority`, or `group_id`) cause future leakage if DiskGraph only indexes their latest state. Kumo Engine ingests an audit log alongside your base tables so both GNN sampling and training-table generation (TTGen) see exact point-in-time (PIT) state.
+Tables whose rows are updated in place (for example, ticket `status`, `priority`, `score`, or an assignee/team foreign key `group_id`) cause future leakage if DiskGraph only indexes their latest state: a model predicting at time `tau` would see edits that happened after `tau`.
+
+Kumo Engine ingests an audit log alongside your base tables so GNN sampling, training-table generation (TTGen), evaluation, and batch prediction all see exact point-in-time (PIT) state.
 
 ## Quickstart
 
-Pass a `history` spec and choose `history_mode="versions"` (default) or `history_mode="event_table"` when creating a snapshot:
-
 ```python
+from datetime import datetime
+import kumo.engine as kumo
+
+# 1. Define tables and edges as usual (base tables hold the latest state)
+files = kumo.FileConnector(root_dir="/data")
+groups = kumo.Table.from_source_table(files["groups.parquet"], primary_key="group_id")
+tickets = kumo.Table.from_source_table(
+    files["tickets.parquet"],
+    primary_key="ticket_id",
+    time_column="created_at",
+)
+graph = kumo.Graph(
+    tables={"groups": groups, "tickets": tickets},
+    edges=[kumo.Edge(src_table="tickets", fkey="group_id", dst_table="groups")],
+)
+
+# 2. Point snapshot() at the audit log
 history = {
     "tables": {
         "tickets": {
             "audit_log": {
                 "paths": ["/data/tickets_audit.parquet"],
-                "pk": "ticket_id",
+                "key": "ticket_id",
                 "column": "column_name",
                 "old_value": "old_val",
                 "new_value": "new_val",
@@ -24,83 +41,183 @@ history = {
 
 snapshot = graph.snapshot(
     history=history,
-    history_mode="versions",      # or "event_table"
-    allow_mutable_fkeys=True,     # required if any FK column changes in the audit log
+    history_mode="versions",   # default ("versions" or "event_table")
+    allow_mutable_fkeys=True,  # required if any FK column changes in the audit log
 )
+
+# 3. Write PQL as usual, generate training/prediction tables, fit, predict, evaluate
+pquery = kumo.PredictiveQuery(
+    graph,
+    "PREDICT COUNT(tickets.*, 0, 7, days) FOR EACH groups.group_id",
+)
+tt = pquery.generate_training_table(snapshot, history_semantics="window_end")
+trainer = kumo.Trainer(pquery.suggest_model_plan(snapshot))
+result = trainer.fit(tt, snapshot=snapshot)
+
+pt = pquery.generate_prediction_table(
+    snapshot,
+    prediction_time=datetime(2025, 3, 1),
+    history_semantics="window_end",
+)
+preds = trainer.predict(pt, snapshot=snapshot)
+metrics = trainer.evaluate(preds, labels_snapshot=snapshot)
 ```
 
-A unified audit log covering multiple tables is also supported via `{"audit_log": {"paths": [...], "table": "table_name", ...}}`. By default the base tables hold the `latest` state and the audit log chains backward to reconstruct earlier versions. Primary keys, time columns, sort keys, and weights must remain immutable; mutable foreign keys are refused unless `allow_mutable_fkeys=True`.
-
-## `versions` vs. `event_table`
+## Choosing `history_mode`: `versions` vs. `event_table`
 
 | Aspect | `history_mode="versions"` (default) | `history_mode="event_table"` |
 | --- | --- | --- |
-| Graph schema | Unchanged. Base index holds `latest`; deltas live in `versions/` and `versions/_edges/`. | Mutated columns and mutable FKs move off `T` into a physical child table `T__events(pk, changed_at, ...)`. |
-| Existing PQL | Works unchanged with PIT filtering, carry-forward state, and 1-hop mutable-FK joins. | Queries on moved columns must be rewritten against `T__events`. |
-| GNN sampling | Serves exact PIT features and 1-hop active edges at `tau`. Same graph size and hop depth as base. | Features move 1 hop away (`T__events`) and mutable FKs move 2 hops away (`T -> T__events -> dst`), but the GNN can message-pass over a node's historical edit trajectory. |
-| Future-window semantics | Explicit `history_semantics` (`window_end`, `fact_time`, `anytime_in_window`) for entity-level targets. | Standard event-table aggregation over `T__events` rows. |
-| Change-trajectory queries | Read-only virtual `T__versions` table in PQL/TTGen only (never materialized or sampled). | Direct queries against physical `T__events`. |
+| Graph schema | Unchanged. Base index holds `latest`; cell and FK history live in `versions/` and `versions/_edges/` sidecars. | Mutated columns and mutable FKs move off `T` into a materialized child table `T__events(pk, changed_at, ...)`. |
+| Existing PQL | Works unchanged with PIT `WHERE` filters, carry-forward entity targets, and 1-hop mutable-FK joins. | Queries referencing moved columns must be rewritten against `T__events`. |
+| GNN sampling | Serves exact PIT features and 1-hop active edges at `tau`. Same graph size and hop depth as the base graph. | Features move 1 hop away (`T__events`) and mutable FKs move 2 hops away (`T <- T__events -> dst`), but the GNN can message-pass over historical edit events. |
+| Future-window semantics | Explicit `history_semantics` (`window_end`, `fact_time`, `anytime_in_window`) for entity-level targets. | Standard event-table aggregation over `T__events` rows (`history_semantics` does not apply). |
+| Change-trajectory queries | Read-only virtual `T__versions` view in PQL/TTGen only (never written to disk or sampled by the GNN). | Direct queries against physical `T__events`. |
 
-**Rule of thumb:** use `versions` by default. Use `event_table` when you explicitly want the GNN to aggregate over historical edit events as neighbor nodes or want an index with no sidecars.
+**Rule of thumb:** use `history_mode="versions"` by default. Use `history_mode="event_table"` when you specifically want the GNN to aggregate over edit history as neighbor nodes or want an index without sidecars.
+
+## Audit-Log Input Contract
+
+`graph.snapshot(..., history=...)` accepts a Python `dict` or JSON string in one of two mutually exclusive shapes (unknown JSON fields are rejected):
+
+### 1. Per-table audit logs
+
+```python
+history = {
+    "tables": {
+        "tickets": {
+            "audit_log": {
+                "paths": ["/data/tickets_audit_0.parquet", "/data/tickets_audit_1.parquet"],
+                "key": "ticket_id",        # column matching base table primary key
+                "column": "column_name",   # name of the mutated column on `tickets`
+                "old_value": "old_val",    # value before the change (string or NULL)
+                "new_value": "new_val",    # value after the change (string or NULL)
+                "changed_at": "changed_at",# timestamp column (Arrow timestamp or date)
+                # Optional: filter a shared file to rows where a table column equals this value
+                # "table": "tickets",
+            }
+        }
+    }
+}
+```
+
+### 2. Unified multi-table audit log
+
+```python
+history = {
+    "audit_log": {
+        "paths": ["/data/all_audit.parquet"],
+        "table_column": "table_name",    # routes each audit row to its graph table
+        "key": "entity_id",
+        "column": "column_name",
+        "old_value": "old_val",
+        "new_value": "new_val",
+        "changed_at": "changed_at",
+        "ignore_unknown_tables": False,  # optional (default False); True skips tables not in graph
+    }
+}
+```
+
+### Validation rules (fail-closed)
+
+Ingest validates every audit row before publishing the index and refuses the build with a structured summary (counts + up to 5 sample rows per violation) if any invariant fails:
+
+- **Base state must be `latest`:** the final `new_value` for each `(table, key, column)` must equal the value currently stored in the base table (`last_value_mismatch`).
+- **Continuous change chain:** for consecutive edits on the same `(table, key, column)`, each row's `old_value` must equal the previous row's `new_value` (`old_value_mismatch`).
+- **Existing rows and columns only:** audit keys must exist in the base table (`new_row`) and columns must exist in its schema (`new_column`). Edge/link tables, tables without a primary key, float primary keys, and duplicate primary keys cannot be versioned.
+- **Immutable structural columns:** primary keys, `create_time`, `end_time`, weights, and edge sort-key columns cannot be mutated.
+- **Foreign keys require opt-in:** mutating any FK column is refused unless `allow_mutable_fkeys=True`. Even with `allow_mutable_fkeys=True`, FKs whose base edge sort key uses a weight on the source table or a timestamp column other than the source table's `create_time` are refused.
+- **Timestamp ordering:** every `changed_at` must be strictly after the row's `create_time` (`not_after_create_time`), and a single `(key, column)` cannot have two edits at the exact same `changed_at` (`duplicate_cell_time`).
+- **Audit logs only:** periodic table snapshots (`snapshots`) are currently rejected at ingest; supply an `audit_log`.
+
+In `event_table` mode, each row in `T` gets an initial `v0` event emitted at `create_time` (or `min(0, min_audit_ts - 1)` if `T` has no `time_column`), followed by one full-state snapshot row per distinct `changed_at`.
 
 ## Semantics in `versions` Mode
 
 ### GNN Sampling (Single Semantics: Exact PIT at `tau`)
 
-During training and prediction, GNN neighbor sampling has only one semantics: every seed carries its anchor timestamp `tau`, and every sampled node and edge in its subgraph is read at `tau`:
+During training and prediction, GNN neighbor sampling has one semantics: every seed carries its anchor timestamp `tau`, and every node and edge in its sampled subgraph is read at `tau`:
 
-- **Node features (`versions/`):** spliced to the version active at `<= tau`. Immutable columns and unmutated rows read the base RowPack directly with zero splicing.
-- **Mutable FKs (`versions/_edges/`):** forward hops follow the single edge active at `tau` (`t_start <= tau < t_end`); reverse hops visit only edges live at `tau` with `created_at <= tau`.
-- **Fail-closed:** non-temporal (`Uniform`) sampling or requests without `seed_timestamps` are refused on versioned node types and edge relations.
+- **Node features (`versions/`):** spliced to the version active at `<= tau`. Immutable columns and unmutated rows read the base RowPack directly with zero splicing overhead.
+- **Mutable FKs (`versions/_edges/`):** forward hops (`src -> dst`) follow the single active edge at `tau` (`t_start <= tau < t_end`); reverse hops (`dst -> src`) visit only edges live at `tau` with `created_at <= tau`.
+- **Fail-closed:** non-temporal (`Uniform`) sampling or feature/neighbor requests without anchor timestamps are refused on versioned node types and edge relations.
 
 ### TTGen Future Windows (`history_semantics`)
 
-Entity `WHERE` filters and `ManualSplit` always evaluate at the single anchor instant `tau`. For future windowed target aggregations `(tau, tau + W]` over versioned tables or mutable FKs, pass `history_semantics` to `generate_training_table(...)` / `generate_prediction_table(...)`:
+Entity `WHERE` filters and `ManualSplit` predicates always evaluate at the single anchor instant `tau`. For future windowed target aggregations `(tau, tau + W]` over versioned tables or mutable FKs, choose how mutations inside the window are resolved via `history_semantics` on `generate_training_table(...)` and `generate_prediction_table(...)`:
 
 ```python
 tt = pquery.generate_training_table(snapshot, history_semantics="window_end")
+pt = pquery.generate_prediction_table(snapshot, history_semantics="window_end")
 ```
 
 - **`"window_end"` (Semantics A, default):** evaluate FK membership and mutated column values at `tau + W`.
-- **`"fact_time"` (Semantics B):** evaluate FK membership and mutated column values at each child fact's creation timestamp (`created_at`).
-- **`"anytime_in_window"` (Semantics C):** include an entity if there exists `t` in `(tau, tau + W]` where edge membership and any row filter hold simultaneously, deduplicating bounced entities. Scalar aggregations (`SUM`, `AVG`, `MIN`, `MAX`, `FIRST`, `LAST`) over mutated columns fail closed because a column can take multiple values inside the window; use `"window_end"`, `"fact_time"`, or `T__versions`.
+- **`"fact_time"` (Semantics B):** evaluate FK membership and mutated column values at each child fact row's creation timestamp (`created_at`).
+- **`"anytime_in_window"` (Semantics C):** include an entity if there exists an instant `t` in `(tau, tau + W]` where edge membership and any row `WHERE` filter hold simultaneously, deduplicating entities that leave and return. Scalar aggregations (`SUM`, `AVG`, `MIN`, `MAX`, `FIRST`, `LAST`) over mutated columns fail closed because a column can take multiple values within the window; use `"window_end"`, `"fact_time"`, or query `T__versions`.
 
-`history_semantics` is recorded on `TrainingTable`, `Trainer`, exported model bundles (`TrainingSpec`), and `PredictionTable` so `Trainer.evaluate()` and reloaded trainers keep the exact same target definition.
+#### Worked Example (A vs. B vs. C)
+
+Anchor `tau = Day 14`, window `(Day 14, Day 21]` (`W = 7 days`). Three tickets are created inside `(Day 14, Day 21]`:
+
+| Ticket | Created | Initial state (`created_at`) | Edits inside `(Day 14, Day 21]` | Final state (`Day 21`) |
+| --- | --- | --- | --- | --- |
+| `T1` | Day 15 | `group=G10`, `score=40`, `priority=P2` | Day 17: `group->G20`, `score->80`, `priority->P1` | `group=G20`, `score=80`, `priority=P1` |
+| `T2` | Day 16 | `group=G10`, `score=10`, `priority=P2` | Day 18: `group->G20`; Day 19: `group->G10` | `group=G10`, `score=10`, `priority=P2` |
+| `T3` | Day 15 | `group=G20`, `score=30`, `priority=P3` | *(none)* | `group=G20`, `score=30`, `priority=P3` |
+
+Resulting target values for `G10` and `G20`:
+
+| Query | `window_end` (A) | `fact_time` (B) | `anytime_in_window` (C) |
+| --- | --- | --- | --- |
+| `PREDICT COUNT(tickets.*, 0, 7, days) FOR EACH groups.group_id` | `G10=1` (`T2`), `G20=2` (`T1,T3`) | `G10=2` (`T1,T2`), `G20=1` (`T3`) | `G10=2` (`T1,T2`), `G20=3` (`T1,T2,T3`) |
+| `PREDICT SUM(tickets.score, 0, 7, days) FOR EACH groups.group_id` | `G10=10`, `G20=110` (`80+30`) | `G10=50` (`40+10`), `G20=30` | Refused (fail-closed) |
+| `PREDICT COUNT(tickets.* WHERE tickets.priority = 'P1', 0, 7, days) > 0 FOR EACH groups.group_id` | `G10=False`, `G20=True` | `G10=False`, `G20=False` | `G10=False` (`T1` was `P1` only after leaving `G10`), `G20=True` |
+
+Notice how `T2` bounced `G10 -> G20 -> G10` and is counted **once** for `G10` under `anytime_in_window`, and how `T1` does **not** trigger `G10=True` on the `P1` filter under `anytime_in_window` because `group=G10` and `priority='P1'` never held at the same time.
+
+`history_semantics` is persisted on `TrainingTable`, `Trainer`, exported model bundles (`TrainingSpec`), and `PredictionTable`, so `Trainer.evaluate()` and reloaded models keep the exact target semantics automatically.
 
 ### Virtual `T__versions` View
 
-In `versions` mode, every table `T` with versioned columns or mutable FKs exposes a read-only virtual child table `T__versions` during PQL validation and TTGen:
+In `versions` mode, every table `T` that has versioned columns or mutable FKs exposes a read-only virtual child table `T__versions` during PQL validation and TTGen:
 
-- **Columns:** `T.<pk>` (linked to `T`), `changed_at` (timestamp), and all non-PK columns of `T`.
-- **Rows:** one row per distinct audit-log change timestamp of `T` holding the post-change state at `changed_at` (no synthetic `v0` row for unchanged entities).
-- **Scope:** PQL/TTGen only — never written to disk and never added to the GNN graph.
+- **Schema:** `T.<pk>` (linked to `T`), `changed_at` (timestamp), and all non-PK columns of `T`.
+- **Rows:** one row per distinct audit-log change timestamp of `T`, holding the post-change state at `changed_at`. No synthetic `v0` row is emitted for unchanged entities.
+- **Scope:** PQL/TTGen only — never materialized on disk and never added to the GNN graph.
 
 Example change-trajectory queries:
 
 ```sql
+-- How many edits will a ticket receive in the next 7 days?
 PREDICT COUNT(tickets__versions.*, 0, 7, days) FOR EACH tickets.ticket_id
+
+-- Peak score reached by a ticket during the next 7 days
 PREDICT MAX(tickets__versions.score, 0, 7, days) FOR EACH tickets.ticket_id
-PREDICT COUNT(tickets__versions.* WHERE tickets__versions.priority = 'P1', 0, 7, days) > 0 FOR EACH tickets.ticket_id
+
+-- Will a ticket be escalated to P1 at any point in the next 7 days?
+PREDICT COUNT(tickets__versions.* WHERE tickets__versions.priority = 'P1', 0, 7, days) > 0
+FOR EACH tickets.ticket_id
 ```
 
-Non-temporal queries over `T__versions`, and windowed/autoregression aggregations over `T__versions` on tables with mutable FKs, fail closed.
+**Guardrails (fail-closed):**
+- Non-temporal queries over `T__versions` are refused (add a temporal anchor/window).
+- `T__versions` is exposed only as a 1-hop child view of `T` (`FOR EACH T.<pk>`) when `T` has versioned columns or mutable FKs (and no physical table named `T__versions` already exists).
 
 ### Temporal Link Prediction with Versioned RHS Tables
 
-When the RHS target table of a temporal link prediction query has versioned columns:
+When the right-hand-side (RHS) target table of a temporal link prediction query has versioned columns:
 
-- **`LinkPredOutputType.TWO_TOWER` (recommended):** samples RHS nodes at each seed's exact `tau`.
-- **`ShallowRHS` / `Hybrid` (`RHSEmbeddingMode.FUSION` or `FEATURE`):** re-anchors cached RHS features per batch via `store.at_anchor(tau)` (and refreshes at `VAL`/`TEST`/`PRED` anchors). If a single training batch mixes multiple distinct anchors, it anchors to the batch minimum and logs a warning recommending `TWO_TOWER`.
+- **`LinkPredOutputType.TWO_TOWER` (recommended):** samples RHS nodes through DiskGraph at each seed's exact anchor `tau`.
+- **`ShallowRHS` / `Hybrid` (`RHSEmbeddingMode.FUSION` or `FEATURE`):** re-anchors cached RHS features per training batch via `store.at_anchor(tau)` and refreshes at `VAL`/`TEST`/`PRED` anchors. If a single training batch mixes multiple distinct anchors, it anchors to the batch minimum and logs a warning recommending `TWO_TOWER`.
 
 ## PQL Patterns & Limitations in `event_table` Mode
 
-In `event_table` mode, mutated columns and moved FKs live on `T__events`, so queries referencing those columns on `T` must be rewritten against `T__events`:
+In `event_table` mode, mutated columns and moved FKs live on `T__events` instead of `T`, so queries referencing those columns must target `T__events`:
 
-- **Past-state filters:** use `LAST(..., -INF, 0)`:
+- **Past-state entity filters:** use `LAST(..., -INF, 0)`:
   ```sql
   WHERE LAST(tickets__events.status, -INF, 0) = 'open'
   ```
-- **Carry-forward entity state targets:** use `LAST(..., -INF, W, unit)` with `W > 0` so unchanged entities carry forward their latest known value instead of producing `NULL` (whereas `(0, W)` returns `NULL` for entities that did not mutate inside `(tau, tau + W]`):
+- **Carry-forward entity state targets:** use `LAST(..., -INF, W, unit)` with `W > 0` so entities without an edit in `(tau, tau + W]` carry forward their latest known state instead of producing `NULL` (whereas `(0, W)` returns `NULL` for unchanged entities):
   ```sql
   PREDICT LAST(tickets__events.priority, -INF, 7, days) FOR EACH tickets.ticket_id
   ```
@@ -108,14 +225,33 @@ In `event_table` mode, mutated columns and moved FKs live on `T__events`, so que
   ```sql
   PREDICT LAST(tickets__events.group_id, -INF, 7, days) FOR EACH tickets.ticket_id
   ```
-- **2-hop mutable-FK filter limitation:** when `group_id` moves from `tickets` to `tickets__events`, filtering `tickets` by a column on `groups` (such as `WHERE groups.region = 'EMEA'`) becomes a 2-hop path (`tickets <- tickets__events -> groups`) and is rejected by PQL join validation. Use `versions` mode if you need 1-hop PIT mutable-FK filters.
-- **Reverse mutable-FK aggregations count event rows, not entities:** `history_semantics` (A/B/C) does not apply to `event_table`. A query like `PREDICT COUNT(tickets__events.*, 0, 7, days) FOR EACH groups.group_id` counts **audit-event rows** written to `tickets__events` with that `group_id` in `(0, 7]` — including unrelated attribute edits and events from tickets that later moved away. `COUNT_DISTINCT(tickets__events.ticket_id, 0, 7, days)` deduplicates multiple events per ticket within the window, but still only reflects tickets that emitted an event in `(0, 7]`. Use `versions` mode whenever you need entity-level counts/aggregations under Semantics A, B, or C.
+- **2-hop mutable-FK filter limit:** once `group_id` moves from `tickets` to `tickets__events`, filtering `tickets` by an attribute on `groups` (such as `WHERE groups.region = 'EMEA'`) becomes a 2-hop join (`tickets <- tickets__events -> groups`) and is rejected by PQL join validation. Use `versions` mode for 1-hop PIT mutable-FK filters.
+- **Reverse mutable-FK aggregations count event rows, not entities:** `history_semantics` does not apply to `event_table`. A query like `PREDICT COUNT(tickets__events.*, 0, 7, days) FOR EACH groups.group_id` counts **event rows** written to `tickets__events` with that `group_id` in `(0, 7]` — including unrelated column edits and edits made before a ticket moved away. `COUNT_DISTINCT(tickets__events.ticket_id, 0, 7, days)` deduplicates multiple events per ticket in the window, but still only sees tickets that emitted an event in `(0, 7]`. Use `versions` mode for entity-level A / B / C counts and aggregations.
 
-## Storage Overview (`versions` Sidecars)
+## Lifecycle: Caching, Export/Load, and Ray `ComputeCluster`
 
-Both sidecars are built under bounded RAM via shard-partitioned LZ4 spill (`mem_budget_mb`, default 512 MiB) and use an O(1) bitmap + rank index (`has_*.bin`, `offsets.bin`, `entries.bin`) so untouched nodes pay a single bit test:
+- **Automatic cache invalidation:** `graph.snapshot()` fingerprints the `history` spec, `history_mode`, `allow_mutable_fkeys`, and `(resolved_path, size, mtime_ns)` of all local audit-log files. Editing an audit file or toggling `history_mode` / `allow_mutable_fkeys` automatically invalidates the local snapshot cache and rebuilds. Remote audit URIs (`s3://`, `gs://`, etc.) bypass local reuse conservatively.
+- **Snapshot export & load:** `snapshot.export(...)` and `GraphSnapshot.load_from_connector(...)` preserve `versions/`, `versions/_edges/`, and (in `event_table` mode) the rewritten graph-config sidecar so reloaded snapshots keep full PIT behavior.
+- **Model export & load:** `trainer.export(...)` and `Trainer.load(...)` / `Trainer.load_from_connector(...)` persist `history_semantics` in `TrainingSpec`; `loaded_trainer.history_semantics`, `loaded_trainer.predict(...)`, and `loaded_trainer.evaluate(...)` reproduce the fitted semantics without re-specifying them.
+- **Ray `ComputeCluster`:** `history`, `history_mode`, `allow_mutable_fkeys`, and `history_semantics` are forwarded through `ComputeCluster.snapshot(...)` and `ComputeCluster.table(...)` and included in snapshot request coalescing keys.
 
-- **`versions/` (cell-delta v2):** stores descending varint-delta ticks and per-changed-column tick bitmaps + packed RowPack cells. Historical reads splice only the changed cells onto the base rowpack in one pass.
+## Storage & Memory Overview (`versions` Sidecars)
+
+Both sidecars are built under bounded RAM using shard-partitioned LZ4 spill (`mem_budget_mb`, default `512` MiB via DiskGraph APIs) and indexed with an O(1) bitmap + rank structure (`has_*.bin`, `offsets.bin`, `entries.bin`) so unmutated nodes pay a single bit test:
+
+- **`versions/` (cell-delta v2):** stores descending varint-delta change timestamps, per-changed-column tick bitmaps, and packed RowPack cells. Historical reads splice only the changed cells onto the base RowPack in a single pass.
 - **`versions/_edges/` (mutable-FK intervals v1):**
   - *Forward (`src -> dst`):* per mutated `src`, sorted `(times, dsts [, sort_keys])` arrays queried by O(log m) binary search.
-  - *Reverse (`dst -> src`):* per touched `dst`, a replacement list split into `open` (`t_end = +inf`) and `closed` (`t_end < +inf`, with 64-edge `(min_t_start, max_t_end)` skip-block headers), both sorted descending by `(sort_key, t_start, src_id)`. Sampling top-`k` neighbors at `tau` runs two binary searches plus a 2-way merge that skips irrelevant closed blocks 64 edges at a time.
+  - *Reverse (`dst -> src`):* per touched `dst`, a replacement list split into `open` (`t_end = +inf`) and `closed` (`t_end < +inf`, with 64-edge `(min_t_start, max_t_end)` skip-block headers), both sorted descending by `(sort_key, t_start, src_id)`. Sampling top-`k` neighbors at `tau` runs two binary searches plus a 2-way merge that skips non-overlapping closed blocks 64 edges at a time.
+
+## Common Errors & Fixes
+
+| Error | Cause | Fix |
+| --- | --- | --- |
+| `refused history: ... a foreign-key change moves edges` | Audit log modifies a declared FK column while `allow_mutable_fkeys=False`. | Pass `allow_mutable_fkeys=True` to `graph.snapshot(...)`. |
+| `refused history: ... the last new_value differs from the stored row` | Base table does not match the final audit state (`latest`), or an audit edit is missing. | Ensure base tables are exported at the same point in time as the end of the audit log. |
+| `refused history: ... an old_value differs from the value before the change` | Gap or out-of-order transition in the audit chain for a `(key, column)`. | Deduplicate/repair the audit log so consecutive edits form a continuous `old_value -> new_value` chain. |
+| `refused history: ... a change at or before the row's create time` | An audit row has `changed_at <= create_time`. | Filter out initial-insert audit rows or adjust `create_time` so edits strictly follow creation. |
+| `refused history: ... two changes of one cell at one changed_at` | Same `(key, column)` mutated twice at the identical timestamp. | Coalesce same-timestamp edits per `(key, column)` into a single net transition before ingest. |
+| `cannot run scalar aggregation ... under history_semantics='anytime_in_window'` | Scalar aggregation (`SUM`/`AVG`/`MIN`/`MAX`/`FIRST`/`LAST`) on a mutated column under Semantics C. | Use `history_semantics="window_end"` or `"fact_time"`, or query `T__versions` (e.g., `MAX(T__versions.col, ...)`). |
+| `history_mode can only be set when history is provided` / `allow_mutable_fkeys=True requires history` | Passed `history_mode="event_table"` or `allow_mutable_fkeys=True` without `history=...`. | Supply a `history` spec or omit the history-only options. |
