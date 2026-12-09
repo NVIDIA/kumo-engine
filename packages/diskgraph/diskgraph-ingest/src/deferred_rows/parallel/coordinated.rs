@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+// All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use std::sync::mpsc::sync_channel;
+
+const CHUNK_ROWS: usize = 131_072;
+const DELIVERY_BATCH: usize = 8;
+
+// Each span covers consecutive nodes in a shard that all read the same chunk.
+struct Span {
+    chunk: usize,
+    end: usize,
+}
+
+struct Writer {
+    shard: Option<Shard>,
+    origins: Option<Mmap>,
+    path: PathBuf,
+    spans: Vec<Span>,
+    next: usize,
+    consumed: usize,
+    finished: Vec<usize>,
+}
+
+impl Writer {
+    fn advance(&mut self, ready: &[Option<Payloads>], layouts: &[RelationLayout]) -> Result<()> {
+        let Some(shard) = &mut self.shard else {
+            return Ok(());
+        };
+        let bytes = self.origins.as_deref().unwrap_or_default();
+        while let Some(span) = self.spans.get(self.next) {
+            let Some(chunk) = &ready[span.chunk] else {
+                break;
+            };
+            for &word in bytes[self.consumed * 4..span.end * 4].as_chunks::<4>().0 {
+                let row = (u32::from_le_bytes(word) - chunk.start) as usize;
+                shard.append_payload(
+                    layouts,
+                    &chunk.data[chunk.ends[row] as usize..chunk.ends[row + 1] as usize],
+                )?;
+            }
+            self.finished.push(span.chunk);
+            self.consumed = span.end;
+            self.next += 1;
+        }
+        if self.next == self.spans.len() {
+            self.shard.take().unwrap().finish(layouts)?;
+            drop(self.origins.take());
+            if self.path.exists() {
+                fs::remove_file(&self.path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_table(
+    ctx: &IngestContext,
+    root: &Path,
+    table: &TableSpec,
+    encoder: &RowPackEncoder,
+    dir: &Path,
+    layouts: &[RelationLayout],
+    groups: &[Group],
+    keys: &[(usize, IngestedType)],
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut starts = Vec::new();
+    let mut owners = Vec::new();
+    for (group_id, g) in groups.iter().enumerate() {
+        for offset in (0..g.rows).step_by(CHUNK_ROWS) {
+            starts.push(g.start + offset as u32);
+            owners.push(group_id);
+        }
+    }
+    let total = groups
+        .last()
+        .map_or(0, |g| u64::from(g.start) + g.rows as u64);
+    let pages: Vec<_> = (0..total)
+        .step_by(4096)
+        .map(|row| starts.partition_point(|&s| u64::from(s) <= row) - 1)
+        .collect();
+    let mut writers = (0..ctx.num_shards)
+        .into_par_iter()
+        .map(|id| -> Result<_> {
+            let shard = Shard::open(dir.join(format!("shard-{id:05}")), layouts.len())?;
+            let path = origin_path(root, &table.name, id);
+            let origins = if shard.expected > 0 {
+                let file = fs::File::open(&path)?;
+                ensure!(
+                    file.metadata()?.len() == shard.expected * 4,
+                    "origin count mismatch"
+                );
+                // SAFETY: this unpublished file is immutable until its own writer is finished.
+                Some(unsafe { Mmap::map(&file)? })
+            } else {
+                None
+            };
+            let mut spans: Vec<Span> = Vec::new();
+            for (pos, &word) in origins
+                .as_deref()
+                .unwrap_or_default()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let row = u32::from_le_bytes(word);
+                ensure!(u64::from(row) < total, "origin outside table");
+                let mut idx = pages[row as usize / 4096];
+                while idx + 1 < starts.len() && starts[idx + 1] <= row {
+                    idx += 1;
+                }
+                if let Some(last) = spans.last_mut() {
+                    if last.chunk == idx {
+                        last.end = pos + 1;
+                        continue;
+                    }
+                }
+                spans.push(Span {
+                    chunk: idx,
+                    end: pos + 1,
+                });
+            }
+            Ok(Writer {
+                shard: Some(shard),
+                path,
+                origins,
+                spans,
+                next: 0,
+                consumed: 0,
+                finished: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Count actual uses, including across shards. Replay source groups needed early
+    // in shard order first, keeping one sequential Parquet reader per group.
+    let mut uses = vec![0usize; starts.len()];
+    let mut priority = vec![u64::MAX; groups.len()];
+    for writer in &writers {
+        let nodes = writer.shard.as_ref().unwrap().expected.max(1);
+        let mut position = 0;
+        for span in &writer.spans {
+            uses[span.chunk] += 1;
+            let group = owners[span.chunk];
+            priority[group] = priority[group].min(((position as u64) << 32) / nodes);
+            position = span.end;
+        }
+    }
+    let mut order: Vec<_> = (0..groups.len()).collect();
+    order.sort_by_key(|&i| (priority[i], i));
+    let mut ready: Vec<Option<Payloads>> = (0..starts.len()).map(|_| None).collect();
+    let parallelism = rayon::current_num_threads();
+    let producer_threads = parallelism
+        .div_ceil(3)
+        .clamp(1, 16)
+        .min(groups.len().max(1));
+    let producers = rayon::ThreadPoolBuilder::new()
+        .num_threads(producer_threads)
+        .build()?;
+    let (tx, rx) = sync_channel::<Payloads>(producer_threads);
+    let mut peak = 0usize;
+    let mut retained = 0usize;
+    let plan_s = started.elapsed().as_secs_f64();
+    std::thread::scope(|scope| -> Result<()> {
+        let producer = scope.spawn(move || {
+            producers.install(|| -> Result<()> {
+                for window in order.chunks(producer_threads) {
+                    window.par_iter().try_for_each(|&idx| {
+                        encode_group(
+                            &groups[idx],
+                            table,
+                            ctx.source.timestamp_unit,
+                            encoder,
+                            keys,
+                            CHUNK_ROWS,
+                            |chunk| {
+                                tx.send(chunk)
+                                    .map_err(|_| anyhow!("attachment consumer stopped"))
+                            },
+                        )
+                    })?;
+                }
+                Ok(())
+            })
+        });
+        // The queue bounds producer lead. Always accept more completed chunks even
+        // when every writer is waiting for a missing chunk: a hard cache cap here can deadlock.
+        let consume = (|| -> Result<()> {
+            loop {
+                let mut received = 0;
+                for chunk in rx.iter().take(DELIVERY_BATCH) {
+                    let id = starts
+                        .binary_search(&chunk.start)
+                        .map_err(|_| anyhow!("unexpected chunk start"))?;
+                    ensure!(
+                        chunk.ends.len() - 1
+                            == (starts.get(id + 1).map_or(total, |&x| u64::from(x))
+                                - u64::from(chunk.start)) as usize,
+                        "replayed chunk length mismatch"
+                    );
+                    if uses[id] > 0 {
+                        ensure!(ready[id].is_none(), "duplicate replay chunk");
+                        retained += chunk.data.capacity() + chunk.ends.capacity() * 4;
+                        ready[id] = Some(chunk);
+                    }
+                    received += 1;
+                }
+                peak = peak.max(retained);
+                writers
+                    .par_iter_mut()
+                    .try_for_each(|w| w.advance(&ready, layouts))?;
+                for w in &mut writers {
+                    for id in w.finished.drain(..) {
+                        uses[id] -= 1;
+                        if uses[id] == 0 {
+                            let chunk = ready[id].take().context("missing completed chunk")?;
+                            retained -= chunk.data.capacity() + chunk.ends.capacity() * 4;
+                        }
+                    }
+                }
+                if received < DELIVERY_BATCH {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        // Release a producer blocked on send on any consumer error before joining.
+        drop(rx);
+        let produced = producer.join().map_err(|_| anyhow!("encoder panicked"))?;
+        consume?;
+        produced
+    })?;
+    ensure!(
+        writers.iter().all(|w| w.shard.is_none()) && retained == 0,
+        "incomplete attachment"
+    );
+    eprintln!(
+        "coordinated table={} plan_s={:.3} total_s={:.3} peak_ready_bytes={}",
+        table.name,
+        plan_s,
+        started.elapsed().as_secs_f64(),
+        peak
+    );
+    Ok(())
+}

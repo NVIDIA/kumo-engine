@@ -7,6 +7,8 @@
 use super::*;
 use rayon::prelude::*;
 
+mod coordinated;
+
 pub(crate) fn origin_path(root: &Path, table: &str, shard: usize) -> PathBuf {
     root.join("_tmp/deferred_origin")
         .join(table.to_lowercase())
@@ -70,7 +72,9 @@ fn encode_group(
     clock: TimeUnit,
     encoder: &RowPackEncoder,
     keyspecs: &[(usize, IngestedType)],
-) -> Result<Payloads> {
+    chunk_rows: usize,
+    mut publish: impl FnMut(Payloads) -> Result<()>,
+) -> Result<()> {
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
         fs::File::open(group.path.as_str())?,
         group.metadata.clone(),
@@ -83,7 +87,9 @@ fn encode_group(
     let mut keys = vec![Vec::new(); table.columns.len()];
     let (mut tags, mut bools, mut bytes, mut floats) = (vec![], vec![], vec![], vec![]);
     let mut data = Vec::new();
-    let mut ends = Vec::with_capacity(group.rows + 1);
+    let mut start = group.start;
+    let mut remaining = group.rows;
+    let mut ends = Vec::with_capacity(remaining.min(chunk_rows) + 1);
     ends.push(0);
     for batch in reader {
         let batch = batch?;
@@ -114,19 +120,31 @@ fn encode_group(
             data.extend_from_slice(&tags);
             data.extend_from_slice(&bools);
             data.extend_from_slice(&bytes);
-            ends.push(u32::try_from(data.len()).context("encoded source group exceeds 4 GiB")?);
+            ends.push(u32::try_from(data.len()).context("encoded source chunk exceeds 4 GiB")?);
+            let rows = ends.len() - 1;
+            if rows == chunk_rows || rows == remaining {
+                publish(Payloads {
+                    start,
+                    data: std::mem::take(&mut data),
+                    ends: std::mem::take(&mut ends),
+                })?;
+                remaining = remaining.checked_sub(rows).context("extra replay rows")?;
+                start = start
+                    .checked_add(rows.try_into()?)
+                    .context("source position overflow")?;
+                if remaining > 0 {
+                    ends = Vec::with_capacity(remaining.min(chunk_rows) + 1);
+                    ends.push(0);
+                }
+            }
         }
         access.set_cols(&[]);
     }
     ensure!(
-        ends.len() == group.rows + 1,
+        remaining == 0 && ends.is_empty(),
         "source group row count changed"
     );
-    Ok(Payloads {
-        start: group.start,
-        ends,
-        data,
-    })
+    Ok(())
 }
 
 pub(super) fn attach_table(
@@ -185,9 +203,29 @@ pub(super) fn attach_table(
                 | diskgraph_rowpack::IngestedType::Ip
         )
     });
+    if std::env::var("DG_COORDINATED_ATTACH").as_deref() == Ok("1") {
+        return coordinated::write_table(
+            ctx, root, table, encoder, dir, layouts, &groups, &keyspecs,
+        );
+    }
     let packed: Vec<Payloads> = groups
         .par_iter()
-        .map(|g| encode_group(g, table, ctx.source.timestamp_unit, encoder, &keyspecs))
+        .map(|g| {
+            let mut packed = None;
+            encode_group(
+                g,
+                table,
+                ctx.source.timestamp_unit,
+                encoder,
+                &keyspecs,
+                g.rows,
+                |payload| {
+                    packed = Some(payload);
+                    Ok(())
+                },
+            )?;
+            packed.context("missing encoded row group")
+        })
         .collect::<Result<_>>()?;
     // Seed each source page with its first group. Adjacent tiny groups share a page.
     let pages: Vec<usize> = (0..u64::from(start))
