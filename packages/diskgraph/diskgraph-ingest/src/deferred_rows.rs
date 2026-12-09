@@ -210,13 +210,14 @@ impl Shard {
         );
         drop(reader);
         writer.flush()?;
+        // Close both replaced handles before renaming over their paths on Windows.
+        self.output = writer;
+        self.offsets = offsets;
         fs::rename(widened_path, old_path)?;
         fs::rename(
             self.path.join("offsets.wide"),
             self.path.join("offsets.late"),
         )?;
-        self.output = writer;
-        self.offsets = offsets;
         self.position = position;
         self.width = new_width;
         Ok(())
@@ -237,7 +238,12 @@ impl Shard {
         self.offsets.finish(self.rows, self.edges)?;
         self.output.flush()?;
         self.output.get_ref().sync_all()?;
-        fs::File::open(self.path.join("offsets.late"))?.sync_all()?;
+        drop(self.output);
+        drop(self.mapped_input);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(self.path.join("offsets.late"))?
+            .sync_all()?;
         let stats_path = self.path.join("build_stats.json");
         let mut stats: JsonValue = serde_json::from_reader(fs::File::open(&stats_path)?)?;
         ensure!(
@@ -245,8 +251,9 @@ impl Shard {
             "truncated skeleton unsupported"
         );
         stats["node_edge_stats"]["byte_len"] = self.position.into();
-        fs::write(&stats_path, serde_json::to_vec_pretty(&stats)?)?;
-        fs::File::open(stats_path)?.sync_all()?;
+        let mut stats_file = fs::File::create(stats_path)?;
+        stats_file.write_all(&serde_json::to_vec_pretty(&stats)?)?;
+        stats_file.sync_all()?;
         for name in ["edges", "offsets"] {
             fs::rename(
                 self.path.join(format!("{name}.late")),
