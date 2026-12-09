@@ -136,12 +136,22 @@ main thread receives that graph without unpacking, encoding columns, or sending
 tensors through a multiprocessing queue. Ordinary
 DataLoader pinning and Lightning's device transfer still run on the trainer.
 
-The per-loader window equals the number of sampler actors. A slot covers a pending
-RPC and the received graph until delivery to DataLoader. Releasing
-it wakes the receiver immediately, including while the model processes the
-previous batch. Local `num_workers` and `prefetch_factor` do not change this
-remote window. Batches arrive in completion order, so graph contents and logical
-seed membership match local sampling but optimizer order can differ.
+`loader_kwargs.prefetch_factor` controls local and remote prefetching. For local
+subprocess loading it retains PyTorch's batches-per-worker meaning. For remote
+loading it is a total buffered-batch limit per loader in the trainer process,
+independent of actor count; `None` resolves to two. Direct task-iterable callers
+can set `sampling_prefetch_factor` with the same meaning.
+
+The receiver reserves a buffer slot before fetching/deserializing a result and
+holds it until delivery to DataLoader. It checks readiness with
+`ray.wait(fetch_local=False)`, leaving completed large results on sampler nodes
+until a slot is available. One outstanding sampling request per actor keeps the
+pool concurrent. At the default, each loader holds at most two prefetched graphs
+plus the graph being processed; multiple active loaders each have their own
+limit. This caps batch count rather than bytes, and distributed object-store
+storage still scales with the actor pool. Batches arrive in completion order,
+so graph contents and logical seed membership match local sampling but optimizer
+order can differ.
 
 The same iterable schedule handles stage mixing, rank sharding, shuffle epochs,
 grouped timestamps, epoch caps/replay, weighted sampling, and feature projections.

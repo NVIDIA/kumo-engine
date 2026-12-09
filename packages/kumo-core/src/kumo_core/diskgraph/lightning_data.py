@@ -1335,6 +1335,8 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
 
     Local batches pass through the DataModule tensor collator. Remote iteration
     owns its async receiver and yields already encoded graphs to that same collator.
+    ``sampling_prefetch_factor`` bounds fetched/deserializing remote batches per
+    iterator (default two), independently of actor count.
     """
     def __init__(
         self,
@@ -1363,7 +1365,9 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
         projections: Mapping[str, list[str]] | None = None,
         sampling_backend: RayBackendConfig | None = None,
         attach_pkeys: bool = False,
+        sampling_prefetch_factor: int = 2,
     ) -> None:
+        self.sampling_prefetch_factor = sampling_prefetch_factor
         self.sampling_backend = sampling_backend
         self.attach_pkeys = attach_pkeys
         self._remote_loaders: weakref.WeakSet[RemoteDataLoader] | None = None
@@ -1583,7 +1587,8 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
             Native batches locally; encoded graphs when a remote backend is set.
 
         Raises:
-            ValueError: If remote iteration starts in a DataLoader subprocess.
+            ValueError: If remote iteration starts in a DataLoader subprocess or
+                its prefetch limit is not a positive integer.
             RuntimeError: If the preceding remote iterator cannot drain.
         """
         if self.sampling_backend is None:
@@ -1592,7 +1597,7 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
             raise ValueError("Remote sampling requires an in-process DataLoader")
         self.close()
         self._remote_iterator = _RemoteIterator(
-            self.iter_requests(), self.sampling_backend
+            self.iter_requests(), self.sampling_backend, self.sampling_prefetch_factor
         )
         return self._remote_iterator
 
@@ -1784,8 +1789,8 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
 class RemoteDataLoader(DataLoader[HeteroData]):
     """Run the common batch dataset and collator without trainer subprocesses.
 
-    The dataset owns completion-order prefetch and one request/buffer slot per
-    actor. This loader configures in-process collation, pinning, and cleanup.
+    The dataset owns one pending request per actor and a loader-wide prefetch
+    limit. This loader configures in-process collation, pinning, and cleanup.
 
     Args:
         dataset: Shared task iterable with a configured remote sampling backend.
@@ -2694,6 +2699,9 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             stage_num_seeds=stage_num_seeds,
             stage_runtime_options=stage_runtime_options,
             sampling_backend=self.sampling_backend if remote else None,
+            sampling_prefetch_factor=(
+                self.prefetch_factor if self.prefetch_factor is not None else 2
+            ),
             attach_pkeys=not is_train,
         )
         collate_fn = self._to_hetero_train if is_train else self._to_hetero

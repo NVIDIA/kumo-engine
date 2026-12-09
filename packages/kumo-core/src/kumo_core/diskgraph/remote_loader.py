@@ -26,11 +26,16 @@ logger = logging.getLogger(__name__)
 
 class _RemoteIterator(Iterator[HeteroData]):
     def __init__(
-        self, requests: Generator[BatchRequest, None, None], config: RayBackendConfig
+        self,
+        requests: Generator[BatchRequest, None, None],
+        config: RayBackendConfig,
+        sampling_prefetch_factor: int = 2,
     ) -> None:
+        if type(sampling_prefetch_factor) is not int or sampling_prefetch_factor < 1:
+            raise ValueError("sampling_prefetch_factor must be a positive integer")
         self.samplers = _SamplerPool(config)
         self.requests = requests
-        self.depth = len(self.samplers.replicas)
+        self.depth = sampling_prefetch_factor
         self._credits = Semaphore(self.depth)
         self._credit_available = Event()
         self._stop = Event()
@@ -87,13 +92,12 @@ class _RemoteIterator(Iterator[HeteroData]):
                     if retries:
                         request, attempts = retries.popleft()
                     else:
-                        if exhausted or not self._credits.acquire(False):
+                        if exhausted:
                             break
                         try:
                             request = next(self.requests)
                         except StopIteration:
                             exhausted = True
-                            self._credits.release()
                             break
                         attempts = 0
                     pending[self.samplers.submit(request)] = (request, attempts)
@@ -107,29 +111,36 @@ class _RemoteIterator(Iterator[HeteroData]):
                     self._credit_available.wait(0.05)
                     self._credit_available.clear()
                     continue
+                if not self._credits.acquire(False):
+                    self._credit_available.wait(0.05)
+                    self._credit_available.clear()
+                    continue
                 ready, _ = self.samplers.ray.wait(
-                    list(pending), num_returns=1, timeout=0.05
+                    list(pending), num_returns=1, timeout=0.05, fetch_local=False
                 )
-                if ready:
-                    result = ready[0]
-                    request, attempts = pending.pop(result)
-                    try:
-                        payload = self.samplers.get(result)
-                    except (
-                        self.samplers.ray.exceptions.ActorDiedError,
-                        self.samplers.ray.exceptions.ObjectLostError,
-                    ) as error:
-                        if attempts >= self.samplers.config.max_retries:
-                            raise SamplingUnavailableError(
-                                "Remote sampling retry budget exhausted"
-                            ) from error
-                        retries.append((request, attempts + 1))
-                        logger.warning("Retrying remote sampling after %s", error)
-                        continue
-                    if not self.closed:
-                        self._ready.put(payload)
-                    del payload, result
-                    ready.clear()
+                if not ready:
+                    self._credits.release()
+                    continue
+                result = ready[0]
+                request, attempts = pending.pop(result)
+                try:
+                    payload = self.samplers.get(result)
+                except (
+                    self.samplers.ray.exceptions.ActorDiedError,
+                    self.samplers.ray.exceptions.ObjectLostError,
+                ) as error:
+                    self._credits.release()
+                    if attempts >= self.samplers.config.max_retries:
+                        raise SamplingUnavailableError(
+                            "Remote sampling retry budget exhausted"
+                        ) from error
+                    retries.append((request, attempts + 1))
+                    logger.warning("Retrying remote sampling after %s", error)
+                    continue
+                if not self.closed:
+                    self._ready.put(payload)
+                del payload, result
+                ready.clear()
         except (
             DiskgraphConfigError,
             RuntimeError,

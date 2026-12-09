@@ -39,7 +39,9 @@ class _Ref:
 
 
 class _Source(DiskgraphTaskBatchIterable):
-    def __init__(self, config: RayBackendConfig, count: int = 8) -> None:
+    def __init__(
+        self, config: RayBackendConfig, count: int = 8, prefetch_factor: int = 2
+    ) -> None:
         super().__init__(
             manifest_path="unused",
             stage="train",
@@ -51,6 +53,7 @@ class _Source(DiskgraphTaskBatchIterable):
             shuffle_state=_ShuffleStreamState(),
             num_seeds=count,
             sampling_backend=config,
+            sampling_prefetch_factor=prefetch_factor,
         )
         self.count = count
         self.finalized = Event()
@@ -76,7 +79,7 @@ class _Source(DiskgraphTaskBatchIterable):
 
 
 class _Transport:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, actors: int = 3) -> None:
         self.changed = Condition()
         self.submitted: list[BatchRequest] = []
         self.received = 0
@@ -89,7 +92,7 @@ class _Transport:
                 sample=SimpleNamespace(remote=self.sample),
                 drain=SimpleNamespace(remote=self.drain),
             )
-            for _ in range(3)
+            for _ in range(actors)
         )
         transport = SimpleNamespace(
             is_initialized=lambda: True,
@@ -130,6 +133,7 @@ class _Transport:
     def wait(
         self, refs: list[_Ref], **_options: object
     ) -> tuple[list[_Ref], list[_Ref]]:
+        assert _options["fetch_local"] is False
         if self.pause:
             Event().wait(0.005)
             return [], refs
@@ -146,7 +150,7 @@ class _Transport:
 def test_completion_order_and_refill_without_another_next(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bound all stages by actor count and overlap sampling with model work."""
+    """Bound trainer buffers independently and overlap sampling with model work."""
     transport = _Transport(monkeypatch)
     source = _Source(transport.config)
     encoder = Mock(side_effect=AssertionError("trainer must not encode"))
@@ -157,16 +161,16 @@ def test_completion_order_and_refill_without_another_next(
         iterator = iter(loader)
         with transport.changed:
             assert transport.changed.wait_for(
-                lambda: transport.received == 3, timeout=3
+                lambda: transport.received == 2, timeout=3
             )
-        assert len(transport.submitted) == 3
+        transport.await_submitted(5)
         assert loader.num_workers == 0
         assert not loader.in_order
         first = next(iterator)
         assert first["nodes"].n_id.item() == 2
         # The producer refills while the trainer is between calls to next().
-        transport.await_submitted(4)
-        assert len(transport.submitted) == 4
+        transport.await_submitted(6)
+        assert len(transport.submitted) == 6
         actual = [first, *iterator]
         assert sorted(int(batch["nodes"].n_id.item()) for batch in actual) == list(
             range(8)
@@ -185,6 +189,7 @@ def test_prediction_reconstruction_retains_remote_cleanup(
 
     transport = _Transport(monkeypatch)
     source = _Source(transport.config)
+    source.sampling_prefetch_factor = 4
     source.replay = False
     source.stages = ("predict",)
     source._remote_loaders = WeakSet()
@@ -196,6 +201,8 @@ def test_prediction_reconstruction_retains_remote_cleanup(
     assert rebuilt.num_workers == 0
     try:
         next(iter(rebuilt))
+        assert source._remote_iterator is not None
+        assert source._remote_iterator.depth == 4
     finally:
         for loader in tuple(source._remote_loaders):
             loader.close()
@@ -230,13 +237,17 @@ def test_received_graph_retains_credit_until_delivery(
         consumer.start()
         try:
             assert entered.wait(3)
-            assert len(transport.submitted) == 3
+            transport.await_submitted(5)
+            with transport.changed:
+                assert not transport.changed.wait_for(
+                    lambda: transport.received > 2, timeout=0.1
+                )
         finally:
             release.set()
             consumer.join(3)
         assert not consumer.is_alive()
         assert len(results) == 1
-        transport.await_submitted(4)
+        transport.await_submitted(6)
 
 
 def test_close_wakes_consumer_and_drains_before_epoch_replacement(
@@ -338,7 +349,7 @@ def test_confirmed_transport_loss_retries_same_request(
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """Retain the original credit while retrying on an available healthy actor."""
+    """Retry the same request on a healthy actor without using a buffer slot."""
     original_get = _Transport.get
     lost: list[int] = []
 
@@ -418,8 +429,12 @@ def test_remote_loader_requires_a_remote_dataset(
 
 @pytest.mark.parametrize("stage", ["val", "test", "predict"])
 @pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("prefetch_factor", [None, 1, 4])
 def test_evaluation_selects_remote_or_local_loader(
-    monkeypatch: pytest.MonkeyPatch, stage: str, remote: bool
+    monkeypatch: pytest.MonkeyPatch,
+    stage: str,
+    remote: bool,
+    prefetch_factor: int | None,
 ) -> None:
     """Remote phases use actors; local evaluation retains its configured workers."""
     from kumo_core.diskgraph import lightning_data
@@ -435,7 +450,7 @@ def test_evaluation_selects_remote_or_local_loader(
     module.eval_loader_kwargs = {"batch_size": 2}
     module.pin_memory = False
     module.persistent_workers = True
-    module.prefetch_factor = 2
+    module.prefetch_factor = prefetch_factor
     iterable, loader = Mock(), Mock()
     monkeypatch.setattr(lightning_data, "DiskgraphTaskBatchIterable", iterable)
     monkeypatch.setattr(lightning_data, "_WorkerPoolDataLoader", loader)
@@ -452,3 +467,51 @@ def test_evaluation_selects_remote_or_local_loader(
     assert iterable.call_args.kwargs["sampling_backend"] is backend
     assert iterable.call_args.kwargs["dataloader_num_workers"] == (0 if remote else 3)
     assert iterable.call_args.kwargs["attach_pkeys"] is True
+
+    assert iterable.call_args.kwargs["sampling_prefetch_factor"] == (
+        2 if prefetch_factor is None else prefetch_factor
+    )
+    if not remote:
+        assert loader.call_args.kwargs.get("prefetch_factor") == prefetch_factor
+
+
+@pytest.mark.parametrize(
+    "actors,prefetch_factor", [(1, 1), (1, 4), (3, 1), (3, 2), (64, 2)]
+)
+def test_buffer_limit_keeps_all_actors_available(
+    monkeypatch: pytest.MonkeyPatch, actors: int, prefetch_factor: int
+) -> None:
+    """A fixed trainer buffer limit retains concurrency across the entire pool."""
+    transport = _Transport(monkeypatch, actors)
+    count = actors + prefetch_factor + 3
+    source = _Source(transport.config, count, prefetch_factor)
+    with RemoteDataLoader(source) as loader:
+        iterator = iter(loader)
+        transport.await_submitted(actors + prefetch_factor)
+        with transport.changed:
+            assert transport.received == prefetch_factor
+            assert not transport.changed.wait_for(
+                lambda: transport.received > prefetch_factor, timeout=0.1
+            )
+        first = next(iterator)
+        with transport.changed:
+            assert transport.changed.wait_for(
+                lambda: transport.received == prefetch_factor + 1, timeout=3
+            )
+        actual = [first, *iterator]
+    assert sorted(int(batch["nodes"].n_id.item()) for batch in actual) == list(
+        range(count)
+    )
+    assert source.finalized.is_set()
+
+
+@pytest.mark.parametrize("prefetch_factor", [0, -1, True])
+def test_invalid_remote_prefetch_limit_fails_before_submission(
+    monkeypatch: pytest.MonkeyPatch, prefetch_factor: int
+) -> None:
+    """Reject invalid buffer limits before allocating any remote work."""
+    transport = _Transport(monkeypatch)
+    source = _Source(transport.config, prefetch_factor=prefetch_factor)
+    with pytest.raises(ValueError, match="positive integer"):
+        iter(source)
+    assert not transport.submitted

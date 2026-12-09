@@ -101,7 +101,7 @@ def remote_module(
         base_seed=42,
         shuffle_train=False,
         num_workers=4,
-        prefetch_factor=2,
+        prefetch_factor=1,
         runtime_options={"num_threads": 1},
         resolve_entity_node_type="users",
         target_encoder=NumericalTargetEncoder(offset=0, scale=1),
@@ -157,6 +157,7 @@ def test_remote_training_and_evaluation_batches_match_local(
     assert loader.num_workers == 0
     source = cast(DiskgraphTaskBatchIterable, loader.dataset)
     assert source is loader._batch_dataset
+    assert source.sampling_prefetch_factor == module.prefetch_factor == 1
     requests = list(source.iter_requests())
     assert len(requests) == len(loader) > 0
     index = RuntimeIndex(
@@ -221,6 +222,7 @@ def test_remote_training_and_evaluation_batches_match_local(
         remote = method()
         assert isinstance(remote, RemoteDataLoader)
         assert remote.num_workers == 0
+        assert remote._batch_dataset.sampling_prefetch_factor == 1
         assert not remote.in_order
         assert all(
             request.attach_pkeys for request in remote._batch_dataset.iter_requests()
