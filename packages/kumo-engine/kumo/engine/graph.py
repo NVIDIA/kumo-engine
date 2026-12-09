@@ -1076,7 +1076,6 @@ class Graph:
                  history: Optional[Union[Dict[str, Any], str]] = None,
                  history_mode: Literal['versions', 'event_table'] = 'versions',
                  allow_mutable_fkeys: bool = False,
-                 mem_budget_mb: Optional[int] = None,
                  ) -> GraphSnapshot:
         r"""Materialize this graph: read each table's connector, run the
         result through `kumo-core` to build column stats and the on-disk
@@ -1098,12 +1097,12 @@ class Graph:
                 SQL text.
             callbacks: called with each progress `Event`.
             history: optional audit-log history specification (dict or JSON
-                string) for temporal cell/FK versioning.
+                string) for temporal cell/FK versioning (always built under
+                bounded RAM).
             history_mode: ``"versions"`` (in-place temporal sidecar; default)
                 or ``"event_table"`` (materialized ``T__events`` tables).
             allow_mutable_fkeys: whether to allow foreign-key mutations in
                 ``history``.
-            mem_budget_mb: optional memory budget (MiB) for history build.
         """
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(
@@ -1114,7 +1113,6 @@ class Graph:
                 history=history,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
-                mem_budget_mb=mem_budget_mb,
             )
 
     def _snapshot_in_root(
@@ -1127,7 +1125,6 @@ class Graph:
             history: Optional[Union[Dict[str, Any], str]] = None,
             history_mode: Literal['versions', 'event_table'] = 'versions',
             allow_mutable_fkeys: bool = False,
-            mem_budget_mb: Optional[int] = None,
     ) -> GraphSnapshot:
         validate_timestamp_precision(timestamp_precision)
         if history_mode not in _VALID_HISTORY_MODES:
@@ -1142,16 +1139,6 @@ class Graph:
             if allow_mutable_fkeys:
                 raise ValueError(
                     "allow_mutable_fkeys=True requires history to be provided")
-            if mem_budget_mb is not None:
-                raise ValueError(
-                    "mem_budget_mb can only be set when history is provided")
-        if mem_budget_mb is not None:
-            if (not isinstance(mem_budget_mb, int)
-                    or isinstance(mem_budget_mb, bool)
-                    or mem_budget_mb <= 0):
-                raise ValueError(
-                    "mem_budget_mb must be a positive integer; "
-                    f"got {mem_budget_mb!r}")
         history_json = _normalize_history(history)
         self.validate()
         for table in self._named_tables.values():
@@ -1194,7 +1181,6 @@ class Graph:
                 history_json=history_json,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
-                mem_budget_mb=mem_budget_mb,
             )
         if settings is not None and settings.wants('snapshot'):
             from kumo.engine._mlops import raise_on_error
@@ -1215,8 +1201,7 @@ class Graph:
             timed: bool = False,
             history_json: Optional[str] = None,
             history_mode: Literal['versions', 'event_table'] = 'versions',
-            allow_mutable_fkeys: bool = False,
-            mem_budget_mb: Optional[int] = None) -> GraphSnapshot:
+            allow_mutable_fkeys: bool = False) -> GraphSnapshot:
         r"""`snapshot()`'s body, run under its `FileLock`. Not meant to be
         called on its own -- `persist_dir`, unlike everything else here,
         isn't a pure function of `self` alone (it's `snapshot()`'s lock key,
@@ -1429,7 +1414,6 @@ class Graph:
                                     history_json,
                                     event_tables_dir,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
-                                    mem_budget_mb=mem_budget_mb,
                                 )
                             except diskgraph.DiskgraphDataError as exc:
                                 raise _versions_refusal_error(
@@ -1487,7 +1471,6 @@ class Graph:
                                     str(output_dir),
                                     history_json,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
-                                    mem_budget_mb=mem_budget_mb,
                                 )
                             except diskgraph.DiskgraphDataError as exc:
                                 raise _versions_refusal_error(

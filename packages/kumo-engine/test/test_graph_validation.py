@@ -915,12 +915,6 @@ def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
         graph.snapshot(history=None, history_mode='event_table')
     with pytest.raises(ValueError, match='allow_mutable_fkeys=True requires history'):
         graph.snapshot(history=None, allow_mutable_fkeys=True)
-    with pytest.raises(ValueError, match='mem_budget_mb can only be set'):
-        graph.snapshot(history=None, mem_budget_mb=64)
-    with pytest.raises(ValueError, match='mem_budget_mb must be a positive integer'):
-        graph.snapshot(history={'audit_log': {'paths': []}}, mem_budget_mb=0)
-    with pytest.raises(ValueError, match='mem_budget_mb must be a positive integer'):
-        graph.snapshot(history={'audit_log': {'paths': []}}, mem_budget_mb=True)
 
     audit_file = tmp_path / 'audit.parquet'
     audit_file.write_bytes(b'v1')
