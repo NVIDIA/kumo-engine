@@ -4,10 +4,9 @@
 
 use anyhow::Result;
 use diskgraph_core::metadata::{
-    DatasetMetadata, EdgeRelationMetadata, EdgeSortKeyMetadata, EdgeSortKeyTimestampEncoding,
-    EdgeSortKeyTimestampKind, EdgeSortKeyTimestampMetadata, EdgeSortKeyWeightEncoding,
-    EdgeSortKeyWeightKind, EdgeSortKeyWeightMetadata, EdgeStorageFormat, NodeShardMetadata,
-    NodeTypeMetadata,
+    DatasetMetadata, EdgeSortKeyMetadata, EdgeSortKeyTimestampEncoding, EdgeSortKeyTimestampKind,
+    EdgeSortKeyTimestampMetadata, EdgeSortKeyWeightEncoding, EdgeSortKeyWeightKind,
+    EdgeSortKeyWeightMetadata,
 };
 use diskgraph_core::sortkey::{ordered_signed_to_u64, SortKeyDecoder};
 use diskgraph_core::time::TimeUnit;
@@ -15,7 +14,8 @@ use diskgraph_index::edge_versions::{
     relation_shard_dir, write_edge_manifest, EdgeVersionDirection, EdgeVersions,
     EdgeVersionsManifest, ForwardEdgeEntry, ForwardShardWriter, RelationEdgeVersionsMeta,
     ReverseEdgeEntry, ReverseEdgeInterval, ReverseShardWriter, ShardEdgeVersions,
-    EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION, NULL_DST, REV_BLOCK_SIZE,
+    ShardEdgeVersionsMeta, EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION, NULL_DST,
+    REV_BLOCK_SIZE,
 };
 use diskgraph_index::graph::{GraphDataSource, GraphIndexBuilder, GraphIndexReader};
 use diskgraph_index::versions::{
@@ -30,16 +30,17 @@ use serde_json::json;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
 
 const BUILD: &str = "build-edges-1";
+const FWD_REL: &str = "Orders_user_id_Users";
+const REV_REL: &str = "Users_rev_Orders_user_id";
 
 fn make_sort_key_meta(anchor: i64, step: i64) -> EdgeSortKeyMetadata {
     EdgeSortKeyMetadata {
         width_bits: 64,
         timestamp: Some(EdgeSortKeyTimestampMetadata {
-            table: "Orders".to_string(),
-            column: "created_at".to_string(),
+            table: "Orders".into(),
+            column: "created_at".into(),
             encoding: EdgeSortKeyTimestampEncoding {
                 kind: EdgeSortKeyTimestampKind::Int32,
                 anchor,
@@ -47,8 +48,8 @@ fn make_sort_key_meta(anchor: i64, step: i64) -> EdgeSortKeyMetadata {
             },
         }),
         weight: Some(EdgeSortKeyWeightMetadata {
-            table: "Orders".to_string(),
-            expr: "w".to_string(),
+            table: "Orders".into(),
+            expr: "w".into(),
             encoding: EdgeSortKeyWeightEncoding {
                 dtype: EdgeSortKeyWeightKind::UInt32,
             },
@@ -57,12 +58,61 @@ fn make_sort_key_meta(anchor: i64, step: i64) -> EdgeSortKeyMetadata {
 }
 
 fn encode_ts_weight_key(anchor: i64, step: i64, ts: Option<i64>, weight: u32) -> u64 {
-    let delta = match ts {
-        Some(t) => (t - anchor) / step,
-        None => i32::MIN as i64,
-    };
-    let ts_enc = ordered_signed_to_u64(delta, 32);
-    (ts_enc << 32) | u64::from(weight)
+    let delta = ts.map_or(i32::MIN as i64, |t| (t - anchor) / step);
+    (ordered_signed_to_u64(delta, 32) << 32) | u64::from(weight)
+}
+
+fn fwd_entry(local: u64, steps: &[(i64, u64, u64)], has_sk: bool) -> ForwardEdgeEntry {
+    ForwardEdgeEntry {
+        local,
+        times: steps.iter().map(|&(t, _, _)| t).collect(),
+        dsts: steps.iter().map(|&(_, d, _)| d).collect(),
+        sort_keys: if has_sk {
+            steps.iter().map(|&(_, _, s)| s).collect()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn rev_iv(src_id: u64, t_start: i64, t_end: i64, sort_key: u64) -> ReverseEdgeInterval {
+    ReverseEdgeInterval {
+        src_id,
+        t_start,
+        t_end,
+        sort_key,
+    }
+}
+
+fn rel_meta(
+    direction: EdgeVersionDirection,
+    src_type: &str,
+    dst_type: &str,
+    has_sort_key: bool,
+    shards: Vec<ShardEdgeVersionsMeta>,
+) -> RelationEdgeVersionsMeta {
+    RelationEdgeVersionsMeta {
+        direction,
+        src_type: src_type.into(),
+        dst_type: dst_type.into(),
+        has_sort_key,
+        shards,
+    }
+}
+
+fn collect_reverse(
+    reader: &ShardEdgeVersions,
+    local: u64,
+    tau: i64,
+    decoder: Option<&SortKeyDecoder>,
+    limit: Option<usize>,
+) -> Result<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    reader.reverse_visit_at(local, tau, decoder, limit, |src_id, sk| {
+        out.push((src_id, sk));
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 fn make_metadata(
@@ -72,6 +122,7 @@ fn make_metadata(
     users_shards: &[u64],
     fwd_has_sk: bool,
     rev_has_sk: bool,
+    with_edge_shards: bool,
 ) -> DatasetMetadata {
     let build_shards = |counts: &[u64]| -> (u64, Vec<serde_json::Value>) {
         let mut next = 0u64;
@@ -87,6 +138,16 @@ fn make_metadata(
     };
     let (orders_max, orders_s) = build_shards(orders_shards);
     let (users_max, users_s) = build_shards(users_shards);
+    let fwd_shards = if with_edge_shards {
+        json!([{"path": "fwd", "src_min_id": 0, "src_max_id": orders_max}])
+    } else {
+        json!([])
+    };
+    let rev_shards = if with_edge_shards {
+        json!([{"path": "rev", "src_min_id": 0, "src_max_id": users_max}])
+    } else {
+        json!([])
+    };
     serde_json::from_value(json!({
         "dataset_name": "edge_versions_test",
         "index_build_id": build,
@@ -97,326 +158,23 @@ fn make_metadata(
         ],
         "edge_relations": [
             {
-                "name": "Orders_user_id_Users",
+                "name": FWD_REL,
                 "src_type": "Orders",
                 "dst_type": "Users",
-                "shards": [],
+                "shards": fwd_shards,
                 "dest_sort_key_bits": if fwd_has_sk { json!(64) } else { json!(null) }
             },
             {
-                "name": "Users_rev_Orders_user_id",
+                "name": REV_REL,
                 "src_type": "Users",
                 "dst_type": "Orders",
-                "shards": [],
-                "dest_sort_key_bits": if rev_has_sk { json!(64) } else { json!(null) }
+                "shards": rev_shards,
+                "dest_sort_key_bits": if rev_has_sk { json!(64) } else { json!(null) },
+                "reverse_of": if with_edge_shards { json!(FWD_REL) } else { json!(null) }
             }
         ]
     }))
     .unwrap()
-}
-
-fn dir_names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    names
-}
-
-#[test]
-fn forward_round_trip_without_and_with_sort_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let edges_root = dir.path().join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
-
-    for has_sort_key in [false, true] {
-        let shard_dir = relation_shard_dir(&edges_root, "Orders_user_id_Users", 0);
-        let _ = fs::remove_dir_all(&shard_dir);
-        let mut writer = ForwardShardWriter::create(&shard_dir, 0, 140, has_sort_key).unwrap();
-
-        let mk_sk = |vals: &[u64]| -> Vec<u64> {
-            if has_sort_key {
-                vals.to_vec()
-            } else {
-                Vec::new()
-            }
-        };
-
-        // local 0: unmutated from i64::MIN
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 0,
-                times: vec![i64::MIN],
-                dsts: vec![42],
-                sort_keys: mk_sk(&[700]),
-            })
-            .unwrap();
-
-        // local 3: multi-transition timeline
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 3,
-                times: vec![100, 200, 350],
-                dsts: vec![10, 20, 30],
-                sort_keys: mk_sk(&[111, 222, 333]),
-            })
-            .unwrap();
-
-        // local 63, 64, 128: rank across 64-bit word boundaries + NULL_DST transitions
-        // local 63: starts NULL -> set -> NULL -> set again
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 63,
-                times: vec![10, 50, 100, 200],
-                dsts: vec![NULL_DST, 77, NULL_DST, 88],
-                sort_keys: mk_sk(&[0, 500, 0, 900]),
-            })
-            .unwrap();
-
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 64,
-                times: vec![i64::MIN, 500],
-                dsts: vec![NULL_DST, 99],
-                sort_keys: mk_sk(&[0, 999]),
-            })
-            .unwrap();
-
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 128,
-                times: vec![1000],
-                dsts: vec![1234],
-                sort_keys: mk_sk(&[4321]),
-            })
-            .unwrap();
-
-        let meta = writer.finish().unwrap();
-        assert_eq!(meta.shard, 0);
-        assert_eq!(meta.nodes, 140);
-        assert_eq!(meta.active_nodes, 5);
-        assert_eq!(meta.entries, 1 + 3 + 4 + 2 + 1);
-
-        let reader = ShardEdgeVersions::open(
-            &shard_dir,
-            &meta,
-            EdgeVersionDirection::Forward,
-            has_sort_key,
-        )
-        .unwrap();
-        assert_eq!(reader.direction(), EdgeVersionDirection::Forward);
-        assert_eq!(reader.has_sort_key(), has_sort_key);
-
-        let sk = |v: u64| if has_sort_key { v } else { 0 };
-
-        // local 0: always live from i64::MIN
-        for tau in [i64::MIN, -100, 0, 100, i64::MAX] {
-            assert_eq!(reader.forward_at(0, tau).unwrap(), Some((42, sk(700))));
-        }
-
-        // local 3: boundary checks tau == t_i - 1 vs tau == t_i
-        assert_eq!(reader.forward_at(3, i64::MIN).unwrap(), None);
-        assert_eq!(reader.forward_at(3, 99).unwrap(), None);
-        assert_eq!(reader.forward_at(3, 100).unwrap(), Some((10, sk(111))));
-        assert_eq!(reader.forward_at(3, 199).unwrap(), Some((10, sk(111))));
-        assert_eq!(reader.forward_at(3, 200).unwrap(), Some((20, sk(222))));
-        assert_eq!(reader.forward_at(3, 349).unwrap(), Some((20, sk(222))));
-        assert_eq!(reader.forward_at(3, 350).unwrap(), Some((30, sk(333))));
-        assert_eq!(reader.forward_at(3, i64::MAX).unwrap(), Some((30, sk(333))));
-
-        // local 63: NULL -> 77 -> NULL -> 88
-        assert_eq!(reader.forward_at(63, 9).unwrap(), None);
-        assert_eq!(reader.forward_at(63, 10).unwrap(), None);
-        assert_eq!(reader.forward_at(63, 49).unwrap(), None);
-        assert_eq!(reader.forward_at(63, 50).unwrap(), Some((77, sk(500))));
-        assert_eq!(reader.forward_at(63, 99).unwrap(), Some((77, sk(500))));
-        assert_eq!(reader.forward_at(63, 100).unwrap(), None);
-        assert_eq!(reader.forward_at(63, 199).unwrap(), None);
-        assert_eq!(reader.forward_at(63, 200).unwrap(), Some((88, sk(900))));
-        assert_eq!(reader.forward_at(63, i64::MAX).unwrap(), Some((88, sk(900))));
-
-        // local 64: starts NULL at i64::MIN, becomes 99 at 500
-        assert_eq!(reader.forward_at(64, i64::MIN).unwrap(), None);
-        assert_eq!(reader.forward_at(64, 499).unwrap(), None);
-        assert_eq!(reader.forward_at(64, 500).unwrap(), Some((99, sk(999))));
-
-        // local 128
-        assert_eq!(reader.forward_at(128, 999).unwrap(), None);
-        assert_eq!(reader.forward_at(128, 1000).unwrap(), Some((1234, sk(4321))));
-
-        // inactive nodes (bit == 0)
-        for inactive in [1, 2, 4, 62, 65, 127, 129, 139] {
-            for tau in [i64::MIN, 0, 500, i64::MAX] {
-                assert_eq!(reader.forward_at(inactive, tau).unwrap(), None);
-            }
-        }
-
-        // out-of-range node and wrong direction
-        assert!(reader.forward_at(140, 0).is_err());
-        assert!(reader.forward_override_at(140, 0).is_err());
-        assert!(reader.contains(140).is_err());
-        assert!(reader
-            .reverse_visit_at(0, 0, None, None, |_, _| Ok(true))
-            .is_err());
-    }
-}
-
-#[test]
-fn contains_and_forward_override_at_distinguish_absent_null_and_present() {
-    let dir = tempfile::tempdir().unwrap();
-    let edges_root = dir.path().join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
-
-    for has_sort_key in [false, true] {
-        let shard_dir = relation_shard_dir(&edges_root, "Orders_user_id_Users", 0);
-        let _ = fs::remove_dir_all(&shard_dir);
-        let mut writer = ForwardShardWriter::create(&shard_dir, 0, 132, has_sort_key).unwrap();
-        let mk_sk = |vals: &[u64]| -> Vec<u64> {
-            if has_sort_key {
-                vals.to_vec()
-            } else {
-                Vec::new()
-            }
-        };
-
-        // Active nodes across 64-bit word boundaries: 0, 63, 64, 128
-        // local 0: starts at t=100 (tau < 100 -> overridden NULL), becomes NULL_DST at t=200, then dst=55 at t=300
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 0,
-                times: vec![100, 200, 300],
-                dsts: vec![10, NULL_DST, 55],
-                sort_keys: mk_sk(&[101, 0, 303]),
-            })
-            .unwrap();
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 63,
-                times: vec![i64::MIN],
-                dsts: vec![NULL_DST],
-                sort_keys: mk_sk(&[0]),
-            })
-            .unwrap();
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 64,
-                times: vec![50],
-                dsts: vec![77],
-                sort_keys: mk_sk(&[777]),
-            })
-            .unwrap();
-        writer
-            .push(&ForwardEdgeEntry {
-                local: 128,
-                times: vec![10, 20],
-                dsts: vec![NULL_DST, 88],
-                sort_keys: mk_sk(&[0, 888]),
-            })
-            .unwrap();
-
-        let meta = writer.finish().unwrap();
-        let reader = ShardEdgeVersions::open(
-            &shard_dir,
-            &meta,
-            EdgeVersionDirection::Forward,
-            has_sort_key,
-        )
-        .unwrap();
-        let sk = |v: u64| if has_sort_key { v } else { 0 };
-
-        // contains() across active & inactive nodes + word boundaries
-        for local in 0..132u64 {
-            let expected = matches!(local, 0 | 63 | 64 | 128);
-            assert_eq!(reader.contains(local).unwrap(), expected, "local {local}");
-        }
-        assert!(reader.contains(132).is_err());
-
-        // Inactive nodes -> Ok(None) (caller falls through to base CSR)
-        for inactive in [1, 2, 62, 65, 127, 129, 131] {
-            for tau in [i64::MIN, 0, 100, 250, i64::MAX] {
-                assert_eq!(
-                    reader.forward_override_at(inactive, tau).unwrap(),
-                    None,
-                    "inactive local {inactive} at tau {tau}"
-                );
-                assert_eq!(reader.forward_at(inactive, tau).unwrap(), None);
-            }
-        }
-
-        // local 0:
-        // tau < times[0] -> Ok(Some(None)) (genuinely no edge, NOT fallback to base CSR!)
-        assert_eq!(reader.forward_override_at(0, i64::MIN).unwrap(), Some(None));
-        assert_eq!(reader.forward_override_at(0, 99).unwrap(), Some(None));
-        assert_eq!(reader.forward_at(0, 99).unwrap(), None);
-        // [100, 200) -> Some(Some((10, sk(101))))
-        assert_eq!(
-            reader.forward_override_at(0, 100).unwrap(),
-            Some(Some((10, sk(101))))
-        );
-        assert_eq!(
-            reader.forward_override_at(0, 199).unwrap(),
-            Some(Some((10, sk(101))))
-        );
-        // [200, 300) -> NULL_DST -> Ok(Some(None))
-        assert_eq!(reader.forward_override_at(0, 200).unwrap(), Some(None));
-        assert_eq!(reader.forward_override_at(0, 299).unwrap(), Some(None));
-        assert_eq!(reader.forward_at(0, 250).unwrap(), None);
-        // [300, ..) -> Some(Some((55, sk(303))))
-        assert_eq!(
-            reader.forward_override_at(0, 300).unwrap(),
-            Some(Some((55, sk(303))))
-        );
-        assert_eq!(
-            reader.forward_override_at(0, i64::MAX).unwrap(),
-            Some(Some((55, sk(303))))
-        );
-
-        // local 63: always NULL_DST -> always Some(None)
-        for tau in [i64::MIN, 0, i64::MAX] {
-            assert_eq!(reader.forward_override_at(63, tau).unwrap(), Some(None));
-            assert_eq!(reader.forward_at(63, tau).unwrap(), None);
-        }
-
-        // local 64: before 50 -> Some(None); at/after 50 -> Some(Some((77, sk(777))))
-        assert_eq!(reader.forward_override_at(64, 49).unwrap(), Some(None));
-        assert_eq!(
-            reader.forward_override_at(64, 50).unwrap(),
-            Some(Some((77, sk(777))))
-        );
-
-        // local 128: before 10 -> Some(None), [10, 20) -> Some(None), >= 20 -> Some(Some((88, sk(888))))
-        assert_eq!(reader.forward_override_at(128, 9).unwrap(), Some(None));
-        assert_eq!(reader.forward_override_at(128, 10).unwrap(), Some(None));
-        assert_eq!(
-            reader.forward_override_at(128, 20).unwrap(),
-            Some(Some((88, sk(888))))
-        );
-    }
-
-    // Reverse shard: contains() works across word boundaries; forward_override_at() errors
-    let rev_dir = relation_shard_dir(&edges_root, "Users_rev_Orders_user_id", 0);
-    let mut rw = ReverseShardWriter::create(&rev_dir, 0, 130, false).unwrap();
-    for local in [0u64, 63, 64, 129] {
-        rw.push(&ReverseEdgeEntry {
-            local,
-            open: vec![ReverseEdgeInterval {
-                src_id: local + 10,
-                t_start: 100,
-                t_end: i64::MAX,
-                sort_key: 0,
-            }],
-            closed: vec![],
-        })
-        .unwrap();
-    }
-    let rev_meta = rw.finish().unwrap();
-    let rev_reader =
-        ShardEdgeVersions::open(&rev_dir, &rev_meta, EdgeVersionDirection::Reverse, false).unwrap();
-    for local in 0..130u64 {
-        let expected = matches!(local, 0 | 63 | 64 | 129);
-        assert_eq!(rev_reader.contains(local).unwrap(), expected);
-    }
-    assert!(rev_reader.contains(130).is_err());
-    assert!(rev_reader.forward_override_at(0, 100).is_err());
 }
 
 fn brute_force_reverse(
@@ -426,25 +184,23 @@ fn brute_force_reverse(
     tau: i64,
     decoder: Option<&SortKeyDecoder>,
 ) -> Vec<(u64, u64)> {
+    let sk_ok = |e: &ReverseEdgeInterval| {
+        !has_sort_key
+            || decoder
+                .and_then(|d| d.decode(e.sort_key).0)
+                .map_or(true, |ts| ts <= tau)
+    };
     let mut live: Vec<ReverseEdgeInterval> = open
         .iter()
         .copied()
-        .filter(|e| {
-            let sk_ok = !has_sort_key
-                || decoder
-                    .and_then(|d| d.decode(e.sort_key).0)
-                    .map_or(true, |ts| ts <= tau);
-            e.t_start <= tau && sk_ok
-        })
-        .chain(closed.iter().copied().filter(|e| {
-            let sk_ok = !has_sort_key
-                || decoder
-                    .and_then(|d| d.decode(e.sort_key).0)
-                    .map_or(true, |ts| ts <= tau);
-            e.t_start <= tau && tau < e.t_end && sk_ok
-        }))
+        .filter(|e| e.t_start <= tau && sk_ok(e))
+        .chain(
+            closed
+                .iter()
+                .copied()
+                .filter(|e| e.t_start <= tau && tau < e.t_end && sk_ok(e)),
+        )
         .collect();
-
     if has_sort_key {
         live.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
     } else {
@@ -456,81 +212,122 @@ fn brute_force_reverse(
 }
 
 #[test]
+fn forward_round_trip_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let edges_root = dir.path().join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
+
+    for has_sk in [false, true] {
+        let shard_dir = relation_shard_dir(&edges_root, FWD_REL, 0);
+        let _ = fs::remove_dir_all(&shard_dir);
+        let mut writer = ForwardShardWriter::create(&shard_dir, 0, 140, has_sk).unwrap();
+
+        // Word-boundary locals: 0, 3, 63, 64, 128
+        let entries = [
+            fwd_entry(0, &[(i64::MIN, 42, 700)], has_sk),
+            fwd_entry(3, &[(100, 10, 111), (200, 20, 222), (350, 30, 333)], has_sk),
+            fwd_entry(
+                63,
+                &[(10, NULL_DST, 0), (50, 77, 500), (100, NULL_DST, 0), (200, 88, 900)],
+                has_sk,
+            ),
+            fwd_entry(64, &[(i64::MIN, NULL_DST, 0), (500, 99, 999)], has_sk),
+            fwd_entry(128, &[(1000, 1234, 4321)], has_sk),
+        ];
+        for e in &entries {
+            writer.push(e).unwrap();
+        }
+        let meta = writer.finish().unwrap();
+        assert_eq!((meta.shard, meta.nodes, meta.active_nodes, meta.entries), (0, 140, 5, 11));
+
+        let reader =
+            ShardEdgeVersions::open(&shard_dir, &meta, EdgeVersionDirection::Forward, has_sk)
+                .unwrap();
+        assert_eq!(reader.direction(), EdgeVersionDirection::Forward);
+        assert_eq!(reader.has_sort_key(), has_sk);
+        let sk = |v: u64| if has_sk { v } else { 0 };
+
+        for local in 0..140u64 {
+            assert_eq!(reader.contains(local).unwrap(), matches!(local, 0 | 3 | 63 | 64 | 128));
+        }
+
+        // Active nodes: verify forward_at and forward_override_at (Some(None) vs None)
+        let cases = [
+            (0u64, i64::MIN, Some((42u64, sk(700)))),
+            (0, 0, Some((42, sk(700)))),
+            (0, i64::MAX, Some((42, sk(700)))),
+            (3, i64::MIN, None),
+            (3, 99, None),
+            (3, 100, Some((10, sk(111)))),
+            (3, 199, Some((10, sk(111)))),
+            (3, 200, Some((20, sk(222)))),
+            (3, 349, Some((20, sk(222)))),
+            (3, 350, Some((30, sk(333)))),
+            (3, i64::MAX, Some((30, sk(333)))),
+            (63, 9, None),
+            (63, 10, None),
+            (63, 49, None),
+            (63, 50, Some((77, sk(500)))),
+            (63, 99, Some((77, sk(500)))),
+            (63, 100, None),
+            (63, 199, None),
+            (63, 200, Some((88, sk(900)))),
+            (63, i64::MAX, Some((88, sk(900)))),
+            (64, i64::MIN, None),
+            (64, 499, None),
+            (64, 500, Some((99, sk(999)))),
+            (128, 999, None),
+            (128, 1000, Some((1234, sk(4321)))),
+        ];
+        for &(local, tau, expected) in &cases {
+            assert_eq!(reader.forward_at(local, tau).unwrap(), expected);
+            assert_eq!(reader.forward_override_at(local, tau).unwrap(), Some(expected));
+        }
+
+        for inactive in [1, 2, 4, 62, 65, 127, 129, 139] {
+            for tau in [i64::MIN, 0, 500, i64::MAX] {
+                assert_eq!(reader.forward_at(inactive, tau).unwrap(), None);
+                assert_eq!(reader.forward_override_at(inactive, tau).unwrap(), None);
+            }
+        }
+
+        assert!(reader.forward_at(140, 0).is_err());
+        assert!(reader.forward_override_at(140, 0).is_err());
+        assert!(reader.contains(140).is_err());
+        assert!(collect_reverse(&reader, 0, 0, None, None).is_err());
+    }
+}
+
+#[test]
 fn reverse_round_trip_no_sort_key_many_blocks_matches_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let shard_dir = dir.path().join("rev_no_sk");
 
-    // Create 260 closed edges spanning 5 blocks (64 * 4 + 4) with distinct time clusters
-    // so block_max_t_end <= tau AND block_min_t_start > tau both skip whole blocks.
-    let mut closed = Vec::new();
-    for i in 0..260usize {
-        let block = i / REV_BLOCK_SIZE;
-        // Higher block index -> older t_start (since sorted by t_start DESC)
-        let (t_start, t_end) = match block {
-            0 => (900 - (i as i64), 950 - (i as i64) / 2), // [837..950]
-            1 => (600 - ((i - 64) as i64), 640 - ((i - 64) as i64) / 3), // [537..640]
-            2 => (400 - ((i - 128) as i64), 700),          // long-lived overlapping block!
-            3 => (200 - ((i - 192) as i64), 220 - ((i - 192) as i64) / 4), // [137..220]
-            _ => (50 - ((i - 256) as i64), 80),            // [46..80]
-        };
-        closed.push(ReverseEdgeInterval {
-            src_id: 1000 + i as u64,
-            t_start,
-            t_end,
-            sort_key: 0,
-        });
-    }
-    // Add ties on t_start between closed and open
-    closed.push(ReverseEdgeInterval {
-        src_id: 50,
-        t_start: 500,
-        t_end: 650,
-        sort_key: 0,
-    });
-    closed.push(ReverseEdgeInterval {
-        src_id: 2500,
-        t_start: 500,
-        t_end: 650,
-        sort_key: 0,
-    });
+    let mut closed: Vec<_> = (0..260usize)
+        .map(|i| {
+            let (t_start, t_end) = match i / REV_BLOCK_SIZE {
+                0 => (900 - i as i64, 950 - i as i64 / 2),
+                1 => (600 - (i - 64) as i64, 640 - (i - 64) as i64 / 3),
+                2 => (400 - (i - 128) as i64, 700),
+                3 => (200 - (i - 192) as i64, 220 - (i - 192) as i64 / 4),
+                _ => (50 - (i - 256) as i64, 80),
+            };
+            rev_iv(1000 + i as u64, t_start, t_end, 0)
+        })
+        .collect();
+    closed.push(rev_iv(50, 500, 650, 0));
+    closed.push(rev_iv(2500, 500, 650, 0));
     closed.sort_by_key(|e| (Reverse(e.t_start), e.src_id));
 
     let mut open = vec![
-        ReverseEdgeInterval {
-            src_id: 1,
-            t_start: 920,
-            t_end: i64::MAX,
-            sort_key: 0,
-        },
-        ReverseEdgeInterval {
-            src_id: 2,
-            t_start: 620,
-            t_end: i64::MAX,
-            sort_key: 0,
-        },
-        // Ties with closed t_start == 500 (src_id 50 < 100 < 2500)
-        ReverseEdgeInterval {
-            src_id: 100,
-            t_start: 500,
-            t_end: i64::MAX,
-            sort_key: 0,
-        },
-        ReverseEdgeInterval {
-            src_id: 3,
-            t_start: 180,
-            t_end: i64::MAX,
-            sort_key: 0,
-        },
-        ReverseEdgeInterval {
-            src_id: 4,
-            t_start: i64::MIN,
-            t_end: i64::MAX,
-            sort_key: 0,
-        },
+        rev_iv(1, 920, i64::MAX, 0),
+        rev_iv(2, 620, i64::MAX, 0),
+        rev_iv(100, 500, i64::MAX, 0),
+        rev_iv(3, 180, i64::MAX, 0),
+        rev_iv(4, i64::MIN, i64::MAX, 0),
     ];
     open.sort_by_key(|e| (Reverse(e.t_start), e.src_id));
 
-    let mut writer = ReverseShardWriter::create(&shard_dir, 0, 16, false).unwrap();
+    let mut writer = ReverseShardWriter::create(&shard_dir, 0, 130, false).unwrap();
     writer
         .push(&ReverseEdgeEntry {
             local: 5,
@@ -538,41 +335,45 @@ fn reverse_round_trip_no_sort_key_many_blocks_matches_oracle() {
             closed: closed.clone(),
         })
         .unwrap();
+    for local in [63u64, 64, 129] {
+        writer
+            .push(&ReverseEdgeEntry {
+                local,
+                open: vec![rev_iv(local + 10, 100, i64::MAX, 0)],
+                closed: vec![],
+            })
+            .unwrap();
+    }
     let meta = writer.finish().unwrap();
-    assert_eq!(meta.active_nodes, 1);
-    assert_eq!(meta.entries, (open.len() + closed.len()) as u64);
+    assert_eq!(meta.active_nodes, 4);
+    assert_eq!(meta.entries, (open.len() + closed.len() + 3) as u64);
 
     let reader =
         ShardEdgeVersions::open(&shard_dir, &meta, EdgeVersionDirection::Reverse, false).unwrap();
     assert_eq!(reader.direction(), EdgeVersionDirection::Reverse);
     assert!(!reader.has_sort_key());
     assert!(reader.forward_at(5, 0).is_err());
-
-    // Verify EVERY tau from 0..=1000 plus i64::MIN and i64::MAX against brute-force oracle!
-    let mut taus: Vec<i64> = (0..=1000).collect();
-    taus.push(i64::MIN);
-    taus.push(i64::MAX);
-    for tau in taus {
-        let mut got = Vec::new();
-        reader
-            .reverse_visit_at(5, tau, None, None, |src_id, sk| {
-                got.push((src_id, sk));
-                Ok(true)
-            })
-            .unwrap();
-        let want = brute_force_reverse(&open, &closed, false, tau, None);
-        assert_eq!(got, want, "mismatch at tau={tau}");
+    assert!(reader.forward_override_at(5, 0).is_err());
+    assert!(reader.contains(130).is_err());
+    for local in 0..130u64 {
+        assert_eq!(reader.contains(local).unwrap(), matches!(local, 5 | 63 | 64 | 129));
     }
 
-    // Test limit + cutoff rejection (on_edge returning false skips edge without counting toward limit)
+    for tau in (0..=1000).chain([i64::MIN, i64::MAX]) {
+        assert_eq!(
+            collect_reverse(&reader, 5, tau, None, None).unwrap(),
+            brute_force_reverse(&open, &closed, false, tau, None),
+            "tau={tau}"
+        );
+    }
+
+    // Callback rejection (Ok(false)) must not count toward limit
     let tau = 550;
     let all = brute_force_reverse(&open, &closed, false, tau, None);
     assert!(all.len() > 20);
     let mut accepted = Vec::new();
-    let mut seen = 0usize;
     reader
         .reverse_visit_at(5, tau, None, Some(7), |src_id, sk| {
-            seen += 1;
             if src_id % 2 == 0 {
                 accepted.push((src_id, sk));
                 Ok(true)
@@ -581,131 +382,46 @@ fn reverse_round_trip_no_sort_key_many_blocks_matches_oracle() {
             }
         })
         .unwrap();
-    let want_filtered: Vec<_> = all
-        .iter()
-        .copied()
-        .filter(|(src, _)| src % 2 == 0)
-        .take(7)
-        .collect();
-    assert_eq!(accepted, want_filtered);
-    assert!(seen >= accepted.len());
-
-    // limit = Some(0) invokes callback 0 times
-    let mut zero_calls = 0usize;
-    reader
-        .reverse_visit_at(5, tau, None, Some(0), |_, _| {
-            zero_calls += 1;
-            Ok(true)
-        })
-        .unwrap();
-    assert_eq!(zero_calls, 0);
-
-    // inactive node visits nothing
-    let mut inactive_calls = 0usize;
-    reader
-        .reverse_visit_at(6, tau, None, None, |_, _| {
-            inactive_calls += 1;
-            Ok(true)
-        })
-        .unwrap();
-    assert_eq!(inactive_calls, 0);
+    let want: Vec<_> = all.iter().copied().filter(|(s, _)| s % 2 == 0).take(7).collect();
+    assert_eq!(accepted, want);
+    assert!(collect_reverse(&reader, 5, tau, None, Some(0)).unwrap().is_empty());
+    assert!(collect_reverse(&reader, 6, tau, None, None).unwrap().is_empty());
 }
 
 #[test]
 fn reverse_round_trip_with_sort_key_and_decoder_matches_oracle() {
     let dir = tempfile::tempdir().unwrap();
     let shard_dir = dir.path().join("rev_with_sk");
-
-    let anchor = 0i64;
-    let step = 1i64;
-    let sk_meta = make_sort_key_meta(anchor, step);
+    let sk_meta = make_sort_key_meta(0, 1);
     let decoder = SortKeyDecoder::new(&sk_meta);
 
-    // 250 closed edges spanning 4 blocks (64, 64, 64, 58), including:
-    // - edges whose sort_key timestamp differs from t_start (FK mutated after event creation!)
-    // - edges with NaT sort_key timestamp (None)
-    // - ties on sort_key broken by t_start DESC then src_id ASC
-    let mut closed = Vec::new();
-    for i in 0..240usize {
-        let block = i / REV_BLOCK_SIZE;
-        let sk_ts = 1000 - (i as i64) * 3;
-        let sk = encode_ts_weight_key(anchor, step, Some(sk_ts), (i as u32) % 7);
-        // Cluster interval ranges by block so block_min_t_start / block_max_t_end skip blocks
-        let (t_start, t_end) = match block {
-            0 => (800 - (i as i64) % 20, 880),
-            1 => (500 + ((i - 64) as i64) % 30, 560),
-            2 => (200 + ((i - 128) as i64) % 40, 750),
-            _ => (50 + ((i - 192) as i64) % 20, 120),
-        };
-        closed.push(ReverseEdgeInterval {
-            src_id: 5000 + i as u64,
-            t_start,
-            t_end,
-            sort_key: sk,
-        });
-    }
-    // Add 10 closed edges with NaT timestamp (decoded_ts == None)
+    let mut closed: Vec<_> = (0..240usize)
+        .map(|i| {
+            let sk = encode_ts_weight_key(0, 1, Some(1000 - i as i64 * 3), i as u32 % 7);
+            let (t_start, t_end) = match i / REV_BLOCK_SIZE {
+                0 => (800 - i as i64 % 20, 880),
+                1 => (500 + (i - 64) as i64 % 30, 560),
+                2 => (200 + (i - 128) as i64 % 40, 750),
+                _ => (50 + (i - 192) as i64 % 20, 120),
+            };
+            rev_iv(5000 + i as u64, t_start, t_end, sk)
+        })
+        .collect();
     for j in 0..10u64 {
-        let sk = encode_ts_weight_key(anchor, step, None, 100 + j as u32);
-        closed.push(ReverseEdgeInterval {
-            src_id: 9000 + j,
-            t_start: 100 + (j as i64) * 20,
-            t_end: 400 + (j as i64) * 20,
-            sort_key: sk,
-        });
+        let sk = encode_ts_weight_key(0, 1, None, 100 + j as u32);
+        closed.push(rev_iv(9000 + j, 100 + j as i64 * 20, 400 + j as i64 * 20, sk));
     }
-    // Add tie-break test cases between open and closed
-    let tie_sk = encode_ts_weight_key(anchor, step, Some(600), 5);
-    closed.push(ReverseEdgeInterval {
-        src_id: 40,
-        t_start: 300,
-        t_end: 700,
-        sort_key: tie_sk,
-    });
-    closed.push(ReverseEdgeInterval {
-        src_id: 80,
-        t_start: 300,
-        t_end: 700,
-        sort_key: tie_sk,
-    });
+    let tie_sk = encode_ts_weight_key(0, 1, Some(600), 5);
+    closed.push(rev_iv(40, 300, 700, tie_sk));
+    closed.push(rev_iv(80, 300, 700, tie_sk));
     closed.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
 
     let mut open = vec![
-        // Same sort_key & t_start as closed ties, src_id 60 lands right between 40 and 80
-        ReverseEdgeInterval {
-            src_id: 60,
-            t_start: 300,
-            t_end: i64::MAX,
-            sort_key: tie_sk,
-        },
-        // Same sort_key, higher t_start -> must appear BEFORE closed (t_start=300)
-        ReverseEdgeInterval {
-            src_id: 99,
-            t_start: 350,
-            t_end: i64::MAX,
-            sort_key: tie_sk,
-        },
-        // Higher sort_key timestamp than t_start (should be filtered out when tau < sk_ts!)
-        ReverseEdgeInterval {
-            src_id: 11,
-            t_start: 100,
-            t_end: i64::MAX,
-            sort_key: encode_ts_weight_key(anchor, step, Some(900), 1),
-        },
-        // Lower sort_key timestamp than t_start (should be filtered out when tau < t_start!)
-        ReverseEdgeInterval {
-            src_id: 12,
-            t_start: 700,
-            t_end: i64::MAX,
-            sort_key: encode_ts_weight_key(anchor, step, Some(200), 1),
-        },
-        // NaT sort_key on open edge
-        ReverseEdgeInterval {
-            src_id: 13,
-            t_start: 50,
-            t_end: i64::MAX,
-            sort_key: encode_ts_weight_key(anchor, step, None, 50),
-        },
+        rev_iv(60, 300, i64::MAX, tie_sk),
+        rev_iv(99, 350, i64::MAX, tie_sk),
+        rev_iv(11, 100, i64::MAX, encode_ts_weight_key(0, 1, Some(900), 1)),
+        rev_iv(12, 700, i64::MAX, encode_ts_weight_key(0, 1, Some(200), 1)),
+        rev_iv(13, 50, i64::MAX, encode_ts_weight_key(0, 1, None, 50)),
     ];
     open.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
 
@@ -718,51 +434,30 @@ fn reverse_round_trip_with_sort_key_and_decoder_matches_oracle() {
         })
         .unwrap();
     let meta = writer.finish().unwrap();
-
     let reader =
         ShardEdgeVersions::open(&shard_dir, &meta, EdgeVersionDirection::Reverse, true).unwrap();
     assert!(reader.has_sort_key());
 
-    // Test EVERY tau in 0..=1100 (step 3 + key boundaries) with decoder AND without decoder!
-    let mut taus: Vec<i64> = (0..=1100).collect();
-    taus.push(i64::MIN);
-    taus.push(i64::MAX);
-    for tau in taus {
-        // With decoder
-        let mut got_dec = Vec::new();
-        reader
-            .reverse_visit_at(2, tau, Some(&decoder), None, |src, sk| {
-                got_dec.push((src, sk));
-                Ok(true)
-            })
-            .unwrap();
-        let want_dec = brute_force_reverse(&open, &closed, true, tau, Some(&decoder));
-        assert_eq!(got_dec, want_dec, "decoder mismatch at tau={tau}");
-
-        // Without decoder (should not filter by decoded_ts, only by [t_start, t_end))
+    for tau in (0..=1100).chain([i64::MIN, i64::MAX]) {
+        assert_eq!(
+            collect_reverse(&reader, 2, tau, Some(&decoder), None).unwrap(),
+            brute_force_reverse(&open, &closed, true, tau, Some(&decoder)),
+            "decoder tau={tau}"
+        );
         if tau % 17 == 0 || tau == i64::MIN || tau == i64::MAX {
-            let mut got_no_dec = Vec::new();
-            reader
-                .reverse_visit_at(2, tau, None, None, |src, sk| {
-                    got_no_dec.push((src, sk));
-                    Ok(true)
-                })
-                .unwrap();
-            let want_no_dec = brute_force_reverse(&open, &closed, true, tau, None);
-            assert_eq!(got_no_dec, want_no_dec, "no-decoder mismatch at tau={tau}");
+            assert_eq!(
+                collect_reverse(&reader, 2, tau, None, None).unwrap(),
+                brute_force_reverse(&open, &closed, true, tau, None),
+                "no-decoder tau={tau}"
+            );
         }
     }
 
-    // Verify exact 2-way merge tie ordering at tau = 650 for tie_sk entries
-    let mut tie_ids = Vec::new();
-    reader
-        .reverse_visit_at(2, 650, Some(&decoder), None, |src, sk| {
-            if sk == tie_sk {
-                tie_ids.push(src);
-            }
-            Ok(true)
-        })
-        .unwrap();
+    let tie_ids: Vec<_> = collect_reverse(&reader, 2, 650, Some(&decoder), None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(src, sk)| (sk == tie_sk).then_some(src))
+        .collect();
     assert_eq!(tie_ids, vec![99, 40, 60, 80]);
 }
 
@@ -770,208 +465,66 @@ fn reverse_round_trip_with_sort_key_and_decoder_matches_oracle() {
 fn writers_reject_invalid_inputs() {
     let dir = tempfile::tempdir().unwrap();
 
-    // Forward validation
-    let fwd_dir = dir.path().join("fwd_bad");
-    let mut fw = ForwardShardWriter::create(&fwd_dir, 0, 10, true).unwrap();
-    fw.push(&ForwardEdgeEntry {
-        local: 3,
-        times: vec![10, 20],
-        dsts: vec![1, 2],
-        sort_keys: vec![100, 200],
-    })
-    .unwrap();
-    // Repeated / descending / out-of-range local
-    for bad_local in [3, 2, 10] {
-        assert!(fw
-            .push(&ForwardEdgeEntry {
-                local: bad_local,
-                times: vec![10],
-                dsts: vec![1],
-                sort_keys: vec![100],
-            })
-            .is_err());
+    let mut fw = ForwardShardWriter::create(&dir.path().join("fwd_bad"), 0, 10, true).unwrap();
+    fw.push(&fwd_entry(3, &[(10, 1, 100), (20, 2, 200)], true))
+        .unwrap();
+    let bad_fwd = [
+        fwd_entry(3, &[(10, 1, 100)], true),
+        fwd_entry(2, &[(10, 1, 100)], true),
+        fwd_entry(10, &[(10, 1, 100)], true),
+        fwd_entry(4, &[], true),
+        ForwardEdgeEntry { local: 4, times: vec![10, 20], dsts: vec![1], sort_keys: vec![100, 200] },
+        ForwardEdgeEntry { local: 4, times: vec![10, 20], dsts: vec![1, 2], sort_keys: vec![100] },
+        fwd_entry(4, &[(20, 1, 100), (20, 2, 200)], true),
+        fwd_entry(4, &[(30, 1, 100), (20, 2, 200)], true),
+    ];
+    for entry in &bad_fwd {
+        assert!(fw.push(entry).is_err());
     }
-    // Empty times
-    assert!(fw
-        .push(&ForwardEdgeEntry {
-            local: 4,
-            times: vec![],
-            dsts: vec![],
-            sort_keys: vec![],
-        })
-        .is_err());
-    // Mismatched dsts len
-    assert!(fw
-        .push(&ForwardEdgeEntry {
-            local: 4,
-            times: vec![10, 20],
-            dsts: vec![1],
-            sort_keys: vec![100, 200],
-        })
-        .is_err());
-    // Mismatched sort_keys len
-    assert!(fw
-        .push(&ForwardEdgeEntry {
-            local: 4,
-            times: vec![10, 20],
-            dsts: vec![1, 2],
-            sort_keys: vec![100],
-        })
-        .is_err());
-    // Non-strictly-ascending times
-    assert!(fw
-        .push(&ForwardEdgeEntry {
-            local: 4,
-            times: vec![20, 20],
-            dsts: vec![1, 2],
-            sort_keys: vec![100, 200],
-        })
-        .is_err());
-    assert!(fw
-        .push(&ForwardEdgeEntry {
-            local: 4,
-            times: vec![30, 20],
-            dsts: vec![1, 2],
-            sort_keys: vec![100, 200],
-        })
-        .is_err());
 
-    // Forward without sort_key rejects non-empty sort_keys
-    let mut fw_no_sk = ForwardShardWriter::create(&dir.path().join("fwd_no_sk"), 0, 10, false).unwrap();
-    assert!(fw_no_sk
-        .push(&ForwardEdgeEntry {
-            local: 0,
-            times: vec![10],
-            dsts: vec![1],
-            sort_keys: vec![99],
-        })
-        .is_err());
+    let mut fw_no_sk =
+        ForwardShardWriter::create(&dir.path().join("fwd_no_sk"), 0, 10, false).unwrap();
+    assert!(fw_no_sk.push(&fwd_entry(0, &[(10, 1, 99)], true)).is_err());
 
-    // Reverse validation
     let mut rw = ReverseShardWriter::create(&dir.path().join("rev_bad"), 0, 10, true).unwrap();
-    // Empty open & closed
-    assert!(rw
-        .push(&ReverseEdgeEntry {
+    let bad_rev = [
+        ReverseEdgeEntry { local: 0, open: vec![], closed: vec![] },
+        ReverseEdgeEntry { local: 0, open: vec![rev_iv(1, 10, 20, 1)], closed: vec![] },
+        ReverseEdgeEntry { local: 0, open: vec![], closed: vec![rev_iv(1, 10, i64::MAX, 1)] },
+        ReverseEdgeEntry { local: 0, open: vec![], closed: vec![rev_iv(1, 20, 20, 1)] },
+        ReverseEdgeEntry {
             local: 0,
-            open: vec![],
+            open: vec![rev_iv(1, 10, i64::MAX, 10), rev_iv(2, 10, i64::MAX, 20)],
             closed: vec![],
-        })
-        .is_err());
-    // Open with t_end != i64::MAX
-    assert!(rw
-        .push(&ReverseEdgeEntry {
-            local: 0,
-            open: vec![ReverseEdgeInterval {
-                src_id: 1,
-                t_start: 10,
-                t_end: 20,
-                sort_key: 1,
-            }],
-            closed: vec![],
-        })
-        .is_err());
-    // Closed with t_end == i64::MAX
-    assert!(rw
-        .push(&ReverseEdgeEntry {
+        },
+        ReverseEdgeEntry {
             local: 0,
             open: vec![],
-            closed: vec![ReverseEdgeInterval {
-                src_id: 1,
-                t_start: 10,
-                t_end: i64::MAX,
-                sort_key: 1,
-            }],
-        })
-        .is_err());
-    // Closed with t_start >= t_end
-    assert!(rw
-        .push(&ReverseEdgeEntry {
-            local: 0,
-            open: vec![],
-            closed: vec![ReverseEdgeInterval {
-                src_id: 1,
-                t_start: 20,
-                t_end: 20,
-                sort_key: 1,
-            }],
-        })
-        .is_err());
-    // Unsorted open (sort_key ascending instead of descending)
-    assert!(rw
-        .push(&ReverseEdgeEntry {
-            local: 0,
-            open: vec![
-                ReverseEdgeInterval {
-                    src_id: 1,
-                    t_start: 10,
-                    t_end: i64::MAX,
-                    sort_key: 10,
-                },
-                ReverseEdgeInterval {
-                    src_id: 2,
-                    t_start: 10,
-                    t_end: i64::MAX,
-                    sort_key: 20,
-                },
-            ],
-            closed: vec![],
-        })
-        .is_err());
-    // Unsorted closed (src_id descending on tie)
-    assert!(rw
-        .push(&ReverseEdgeEntry {
-            local: 0,
-            open: vec![],
-            closed: vec![
-                ReverseEdgeInterval {
-                    src_id: 5,
-                    t_start: 10,
-                    t_end: 20,
-                    sort_key: 10,
-                },
-                ReverseEdgeInterval {
-                    src_id: 2,
-                    t_start: 10,
-                    t_end: 20,
-                    sort_key: 10,
-                },
-            ],
-        })
-        .is_err());
+            closed: vec![rev_iv(5, 10, 20, 10), rev_iv(2, 10, 20, 10)],
+        },
+    ];
+    for entry in &bad_rev {
+        assert!(rw.push(entry).is_err());
+    }
 }
 
 #[test]
 fn manifest_validation_rejects_mismatches() {
     let dir = tempfile::tempdir().unwrap();
-    let meta_ok = make_metadata(Some(BUILD), "seconds", &[10], &[8], false, true);
-
-    // Absent manifest returns empty map
-    assert!(EdgeVersions::load_all(dir.path(), &meta_ok)
-        .unwrap()
-        .is_empty());
+    let meta_ok = make_metadata(Some(BUILD), "seconds", &[10], &[8], false, true, false);
+    assert!(EdgeVersions::load_all(dir.path(), &meta_ok).unwrap().is_empty());
 
     let edges_root = dir.path().join(VERSIONS_DIR).join(EDGE_VERSIONS_DIR);
-    let fwd_dir = relation_shard_dir(&edges_root, "Orders_user_id_Users", 0);
+    let fwd_dir = relation_shard_dir(&edges_root, FWD_REL, 0);
     let mut fw = ForwardShardWriter::create(&fwd_dir, 0, 10, false).unwrap();
-    fw.push(&ForwardEdgeEntry {
-        local: 1,
-        times: vec![100],
-        dsts: vec![3],
-        sort_keys: vec![],
-    })
-    .unwrap();
+    fw.push(&fwd_entry(1, &[(100, 3, 0)], false)).unwrap();
     let fwd_shard_meta = fw.finish().unwrap();
 
-    let rev_dir = relation_shard_dir(&edges_root, "Users_rev_Orders_user_id", 0);
+    let rev_dir = relation_shard_dir(&edges_root, REV_REL, 0);
     let mut rw = ReverseShardWriter::create(&rev_dir, 0, 8, true).unwrap();
     rw.push(&ReverseEdgeEntry {
         local: 3,
-        open: vec![ReverseEdgeInterval {
-            src_id: 1,
-            t_start: 100,
-            t_end: i64::MAX,
-            sort_key: 55,
-        }],
+        open: vec![rev_iv(1, 100, i64::MAX, 55)],
         closed: vec![],
     })
     .unwrap();
@@ -979,138 +532,61 @@ fn manifest_validation_rejects_mismatches() {
 
     let valid_manifest = EdgeVersionsManifest {
         format_version: EDGE_VERSIONS_FORMAT_VERSION,
-        base_index_build_id: BUILD.to_string(),
+        base_index_build_id: BUILD.into(),
         timestamp_unit: TimeUnit::Seconds,
         relations: BTreeMap::from([
-            (
-                "Orders_user_id_Users".to_string(),
-                RelationEdgeVersionsMeta {
-                    direction: EdgeVersionDirection::Forward,
-                    src_type: "Orders".to_string(),
-                    dst_type: "Users".to_string(),
-                    has_sort_key: false,
-                    shards: vec![fwd_shard_meta],
-                },
-            ),
-            (
-                "Users_rev_Orders_user_id".to_string(),
-                RelationEdgeVersionsMeta {
-                    direction: EdgeVersionDirection::Reverse,
-                    src_type: "Users".to_string(),
-                    dst_type: "Orders".to_string(),
-                    has_sort_key: true,
-                    shards: vec![rev_shard_meta],
-                },
-            ),
+            (FWD_REL.into(), rel_meta(EdgeVersionDirection::Forward, "Orders", "Users", false, vec![fwd_shard_meta])),
+            (REV_REL.into(), rel_meta(EdgeVersionDirection::Reverse, "Users", "Orders", true, vec![rev_shard_meta])),
         ]),
     };
     write_edge_manifest(&edges_root, &valid_manifest).unwrap();
 
-    // Valid load succeeds
     let loaded = EdgeVersions::load_all(dir.path(), &meta_ok).unwrap();
     assert_eq!(loaded.len(), 2);
-    assert_eq!(loaded["Orders_user_id_Users"].src_type(), "Orders");
-    assert_eq!(loaded["Orders_user_id_Users"].dst_type(), "Users");
-    assert_eq!(
-        loaded["Orders_user_id_Users"].direction(),
-        EdgeVersionDirection::Forward
-    );
-    assert!(!loaded["Orders_user_id_Users"].has_sort_key());
-    assert_eq!(
-        loaded["Orders_user_id_Users"]
-            .shard(0)
-            .unwrap()
-            .forward_at(1, 100)
-            .unwrap(),
-        Some((3, 0))
-    );
+    let fwd_ev = &loaded[FWD_REL];
+    assert_eq!((fwd_ev.src_type(), fwd_ev.dst_type(), fwd_ev.direction(), fwd_ev.has_sort_key()), ("Orders", "Users", EdgeVersionDirection::Forward, false));
+    assert_eq!(fwd_ev.shard(0).unwrap().forward_at(1, 100).unwrap(), Some((3, 0)));
 
-    // Mismatched build_id / None build_id / mismatched timestamp_unit
-    assert!(EdgeVersions::load_all(
-        dir.path(),
-        &make_metadata(Some("other-build"), "seconds", &[10], &[8], false, true)
-    )
-    .is_err());
-    assert!(EdgeVersions::load_all(
-        dir.path(),
-        &make_metadata(None, "seconds", &[10], &[8], false, true)
-    )
-    .is_err());
-    assert!(EdgeVersions::load_all(
-        dir.path(),
-        &make_metadata(Some(BUILD), "milliseconds", &[10], &[8], false, true)
-    )
-    .is_err());
+    for bad_meta in [
+        make_metadata(Some("other-build"), "seconds", &[10], &[8], false, true, false),
+        make_metadata(None, "seconds", &[10], &[8], false, true, false),
+        make_metadata(Some(BUILD), "milliseconds", &[10], &[8], false, true, false),
+        make_metadata(Some(BUILD), "seconds", &[10], &[8], true, true, false),
+        make_metadata(Some(BUILD), "seconds", &[11], &[8], false, true, false),
+    ] {
+        assert!(EdgeVersions::load_all(dir.path(), &bad_meta).is_err());
+    }
 
-    // Mismatched has_sort_key vs metadata dest_sort_key_bits
-    assert!(EdgeVersions::load_all(
-        dir.path(),
-        &make_metadata(Some(BUILD), "seconds", &[10], &[8], true, true)
-    )
-    .is_err());
+    let check_bad_manifest = |mutate: fn(&mut EdgeVersionsManifest)| {
+        let mut m = valid_manifest.clone();
+        mutate(&mut m);
+        write_edge_manifest(&edges_root, &m).unwrap();
+        assert!(EdgeVersions::load_all(dir.path(), &meta_ok).is_err());
+    };
+    check_bad_manifest(|m| m.format_version = 2);
+    check_bad_manifest(|m| {
+        m.relations.insert(
+            "NonExistent_rel".into(),
+            rel_meta(EdgeVersionDirection::Forward, "Orders", "Users", false, vec![]),
+        );
+    });
+    check_bad_manifest(|m| m.relations.get_mut(FWD_REL).unwrap().src_type = "Users".into());
+    check_bad_manifest(|m| m.relations.get_mut(FWD_REL).unwrap().dst_type = "Orders".into());
 
-    // Wrong shard node count
-    assert!(EdgeVersions::load_all(
-        dir.path(),
-        &make_metadata(Some(BUILD), "seconds", &[11], &[8], false, true)
-    )
-    .is_err());
-
-    // Wrong format_version
-    let mut bad_ver = valid_manifest.clone();
-    bad_ver.format_version = 2;
-    write_edge_manifest(&edges_root, &bad_ver).unwrap();
-    assert!(EdgeVersions::load_all(dir.path(), &meta_ok).is_err());
-
-    // Unknown relation name
-    let mut unknown_rel = valid_manifest.clone();
-    unknown_rel.relations.insert(
-        "NonExistent_rel".to_string(),
-        RelationEdgeVersionsMeta {
-            direction: EdgeVersionDirection::Forward,
-            src_type: "Orders".to_string(),
-            dst_type: "Users".to_string(),
-            has_sort_key: false,
-            shards: vec![],
-        },
-    );
-    write_edge_manifest(&edges_root, &unknown_rel).unwrap();
-    assert!(EdgeVersions::load_all(dir.path(), &meta_ok).is_err());
-
-    // Wrong src_type
-    let mut wrong_src = valid_manifest.clone();
-    wrong_src
-        .relations
-        .get_mut("Orders_user_id_Users")
-        .unwrap()
-        .src_type = "Users".to_string();
-    write_edge_manifest(&edges_root, &wrong_src).unwrap();
-    assert!(EdgeVersions::load_all(dir.path(), &meta_ok).is_err());
-
-    // Wrong dst_type
-    let mut wrong_dst = valid_manifest.clone();
-    wrong_dst
-        .relations
-        .get_mut("Orders_user_id_Users")
-        .unwrap()
-        .dst_type = "Orders".to_string();
-    write_edge_manifest(&edges_root, &wrong_dst).unwrap();
-    assert!(EdgeVersions::load_all(dir.path(), &meta_ok).is_err());
-
-    // Restore valid manifest, then corrupt shard files and check open errors
     write_edge_manifest(&edges_root, &valid_manifest).unwrap();
-    let bits_path = fwd_dir.join("has_edges.bin");
-    let orig_bits = fs::read(&bits_path).unwrap();
-    fs::write(&bits_path, [orig_bits.clone(), vec![0]].concat()).unwrap();
-    assert!(ShardEdgeVersions::open(&fwd_dir, &fwd_shard_meta, EdgeVersionDirection::Forward, false).is_err());
-    fs::write(&bits_path, &orig_bits).unwrap();
-
-    let offsets_path = fwd_dir.join("offsets.bin");
-    let orig_offsets = fs::read(&offsets_path).unwrap();
-    let bad_offsets = [8u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
-    fs::write(&offsets_path, bad_offsets).unwrap();
-    assert!(ShardEdgeVersions::open(&fwd_dir, &fwd_shard_meta, EdgeVersionDirection::Forward, false).is_err());
-    fs::write(&offsets_path, &orig_offsets).unwrap();
+    for (file, bad_bytes) in [
+        ("has_edges.bin", [fs::read(fwd_dir.join("has_edges.bin")).unwrap(), vec![0]].concat()),
+        ("offsets.bin", [8u64.to_le_bytes(), 8u64.to_le_bytes()].concat()),
+    ] {
+        let path = fwd_dir.join(file);
+        let orig = fs::read(&path).unwrap();
+        fs::write(&path, bad_bytes).unwrap();
+        assert!(
+            ShardEdgeVersions::open(&fwd_dir, &fwd_shard_meta, EdgeVersionDirection::Forward, false)
+                .is_err()
+        );
+        fs::write(&path, orig).unwrap();
+    }
 }
 
 #[test]
@@ -1118,106 +594,30 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source_root = dir.path().join("src");
     let index_root = dir.path().join("index");
-    fs::create_dir_all(&source_root)?;
-
-    // Build a minimal real diskgraph index so we can exercise GraphIndexReader::open end-to-end
     fs::create_dir_all(source_root.join("fwd"))?;
     fs::create_dir_all(source_root.join("rev"))?;
 
-    let metadata = DatasetMetadata {
-        dataset_name: "atomic_test".to_string(),
-        node_types: vec![
-            NodeTypeMetadata {
-                name: "Orders".to_string(),
-                max_id: 5,
-                has_node_data: false,
-                node_data_compression: None,
-                primary_key_map: None,
-                create_time_col: None,
-                end_time_col: None,
-                shards: vec![NodeShardMetadata {
-                    min_id: 0,
-                    max_id: 5,
-                    node_data_paths: None,
-                }],
-            },
-            NodeTypeMetadata {
-                name: "Users".to_string(),
-                max_id: 3,
-                has_node_data: false,
-                node_data_compression: None,
-                primary_key_map: None,
-                create_time_col: None,
-                end_time_col: None,
-                shards: vec![NodeShardMetadata {
-                    min_id: 0,
-                    max_id: 3,
-                    node_data_paths: None,
-                }],
-            },
-        ],
-        edge_relations: vec![
-            EdgeRelationMetadata {
-                name: "Orders_user_id_Users".to_string(),
-                src_type: "Orders".to_string(),
-                dst_type: "Users".to_string(),
-                shards: vec![diskgraph_core::metadata::EdgeShardMetadata {
-                    path: "fwd".to_string(),
-                    src_min_id: 0,
-                    src_max_id: 5,
-                }],
-                dest_sort_key_bits: None,
-                dest_sort_key: None,
-                format: EdgeStorageFormat::Binary,
-                reverse_of: None,
-            },
-            EdgeRelationMetadata {
-                name: "Users_rev_Orders_user_id".to_string(),
-                src_type: "Users".to_string(),
-                dst_type: "Orders".to_string(),
-                shards: vec![diskgraph_core::metadata::EdgeShardMetadata {
-                    path: "rev".to_string(),
-                    src_min_id: 0,
-                    src_max_id: 3,
-                }],
-                dest_sort_key_bits: None,
-                dest_sort_key: None,
-                format: EdgeStorageFormat::Binary,
-                reverse_of: Some("Orders_user_id_Users".to_string()),
-            },
-        ],
-        timestamp_unit: TimeUnit::Seconds,
-        index_build_id: Some(BUILD.to_string()),
-        parent_index_build_id: None,
-    };
-
-    let builder = GraphIndexBuilder::from_metadata(
+    let metadata = make_metadata(Some(BUILD), "seconds", &[6], &[4], false, false, true);
+    GraphIndexBuilder::from_metadata(
         metadata.clone(),
         GraphDataSource::Local { root: source_root },
         &index_root,
-    );
-    builder.build(None)?;
+    )
+    .build(None)?;
 
-    // Helper rowpack encoder/decoder for v2 cell-delta node versions
     let ctx = RowPackContext {
         version: 3,
         columns: vec![
             ColumnContext {
-                name: "id".to_string(),
+                name: "id".into(),
                 logical_type: IngestedType::Int64,
-                encoding: ColumnEncoding::Int {
-                    signed: true,
-                    varint: true,
-                    bits: 64,
-                },
+                encoding: ColumnEncoding::Int { signed: true, varint: true, bits: 64 },
             },
             ColumnContext {
-                name: "tier".to_string(),
+                name: "tier".into(),
                 logical_type: IngestedType::String,
                 encoding: ColumnEncoding::String {
-                    encoding: StringEncoding::Dict {
-                        values: vec![b"latest".to_vec()],
-                    },
+                    encoding: StringEncoding::Dict { values: vec![b"latest".to_vec()] },
                 },
             },
         ],
@@ -1225,38 +625,27 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
     };
     let encoder = RowPackEncoder::new(ctx.clone())?;
     let decoder = RowPackDecoder::new(ctx)?;
-    let encode_user_row = |tier: &str| -> Vec<u8> {
+    let encode_user = |tier: &str| -> Vec<u8> {
         let mut scratch = RowPackScratch::new(encoder.context());
         let mut row = Vec::new();
         encoder
-            .encode_row_into(
-                &[ValueRef::Int64(1), ValueRef::String(tier)],
-                &mut row,
-                &mut scratch,
-            )
+            .encode_row_into(&[ValueRef::Int64(1), ValueRef::String(tier)], &mut row, &mut scratch)
             .unwrap();
         row
     };
-    let base_user_row = encode_user_row("latest");
+    let base_user_row = encode_user("latest");
 
-    // Helper to atomically publish both node versions and edge versions
     let publish = |tier: &str, dst_at_100: u64| -> Result<()> {
-        let old_row = encode_user_row(tier);
+        let old_row = encode_user(tier);
         let mut cells: Vec<CellRef<'_>> = Vec::new();
         decoder.row_cells(&old_row, &[1], &mut cells)?;
-        let changes = [(0usize, cells[0])];
         let mut batch = EntryBatch::default();
-        batch.push(&decoder, 1, &[50], &[(1, &changes)])?;
-
+        batch.push(&decoder, 1, &[50], &[(1, &[(0usize, cells[0])])])?;
         let tables = BTreeMap::from([(
-            "Users".to_string(),
+            "Users".into(),
             TableVersionsInput {
-                changed_columns: vec!["tier".to_string()],
-                shards: vec![ShardVersionsInput {
-                    shard: 0,
-                    nodes: 4,
-                    batches: vec![batch],
-                }],
+                changed_columns: vec!["tier".into()],
+                shards: vec![ShardVersionsInput { shard: 0, nodes: 4, batches: vec![batch] }],
             },
         )]);
 
@@ -1269,161 +658,78 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
             b"{}",
             |staging_dir| {
                 let edges_root = staging_dir.join(EDGE_VERSIONS_DIR);
-                let fwd_dir = relation_shard_dir(&edges_root, "Orders_user_id_Users", 0);
-                let mut fw = ForwardShardWriter::create(&fwd_dir, 0, 6, false)?;
-                fw.push(&ForwardEdgeEntry {
-                    local: 2,
-                    times: vec![100],
-                    dsts: vec![dst_at_100],
-                    sort_keys: vec![],
-                })?;
+                let mut fw =
+                    ForwardShardWriter::create(&relation_shard_dir(&edges_root, FWD_REL, 0), 0, 6, false)?;
+                fw.push(&fwd_entry(2, &[(100, dst_at_100, 0)], false))?;
                 let fwd_meta = fw.finish()?;
 
-                let rev_dir = relation_shard_dir(&edges_root, "Users_rev_Orders_user_id", 0);
-                let mut rw = ReverseShardWriter::create(&rev_dir, 0, 4, false)?;
+                let mut rw =
+                    ReverseShardWriter::create(&relation_shard_dir(&edges_root, REV_REL, 0), 0, 4, false)?;
                 rw.push(&ReverseEdgeEntry {
                     local: dst_at_100,
-                    open: vec![ReverseEdgeInterval {
-                        src_id: 2,
-                        t_start: 100,
-                        t_end: i64::MAX,
-                        sort_key: 0,
-                    }],
+                    open: vec![rev_iv(2, 100, i64::MAX, 0)],
                     closed: vec![],
                 })?;
                 let rev_meta = rw.finish()?;
 
-                let manifest = EdgeVersionsManifest {
-                    format_version: EDGE_VERSIONS_FORMAT_VERSION,
-                    base_index_build_id: BUILD.to_string(),
-                    timestamp_unit: TimeUnit::Seconds,
-                    relations: BTreeMap::from([
-                        (
-                            "Orders_user_id_Users".to_string(),
-                            RelationEdgeVersionsMeta {
-                                direction: EdgeVersionDirection::Forward,
-                                src_type: "Orders".to_string(),
-                                dst_type: "Users".to_string(),
-                                has_sort_key: false,
-                                shards: vec![fwd_meta],
-                            },
-                        ),
-                        (
-                            "Users_rev_Orders_user_id".to_string(),
-                            RelationEdgeVersionsMeta {
-                                direction: EdgeVersionDirection::Reverse,
-                                src_type: "Users".to_string(),
-                                dst_type: "Orders".to_string(),
-                                has_sort_key: false,
-                                shards: vec![rev_meta],
-                            },
-                        ),
-                    ]),
-                };
-                write_edge_manifest(&edges_root, &manifest)?;
-                Ok(())
+                write_edge_manifest(
+                    &edges_root,
+                    &EdgeVersionsManifest {
+                        format_version: EDGE_VERSIONS_FORMAT_VERSION,
+                        base_index_build_id: BUILD.into(),
+                        timestamp_unit: TimeUnit::Seconds,
+                        relations: BTreeMap::from([
+                            (FWD_REL.into(), rel_meta(EdgeVersionDirection::Forward, "Orders", "Users", false, vec![fwd_meta])),
+                            (REV_REL.into(), rel_meta(EdgeVersionDirection::Reverse, "Users", "Orders", false, vec![rev_meta])),
+                        ]),
+                    },
+                )
             },
         )?;
         Ok(())
     };
 
-    // Publish generation 1
     publish("v1", 1)?;
     let meta_path = index_root.join("index_metadata.json");
     let reader1 = GraphIndexReader::open(&meta_path, &index_root)?;
-    assert!(reader1.has_versions());
-    assert!(reader1.has_edge_versions());
+    assert!(reader1.has_versions() && reader1.has_edge_versions());
     assert_eq!(reader1.all_edge_versions().len(), 2);
-    assert_eq!(
-        reader1
-            .edge_versions("Orders_user_id_Users")
-            .unwrap()
-            .shard(0)
-            .unwrap()
-            .forward_at(2, 150)?,
-        Some((1, 0))
-    );
+    assert_eq!(reader1.edge_versions(FWD_REL).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
     let orders_tbl = reader1.table("Orders").unwrap();
-    assert!(!orders_tbl.has_versions()); // no node versions on Orders
-    assert!(orders_tbl.has_edge_versions());
-    assert_eq!(
-        orders_tbl
-            .edge_versions_for_relation(0)
-            .unwrap()
-            .shard(0)
-            .unwrap()
-            .forward_at(2, 150)?,
-        Some((1, 0))
-    );
+    assert!(!orders_tbl.has_versions() && orders_tbl.has_edge_versions());
+    assert_eq!(orders_tbl.edge_versions_for_relation(0).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
     let users_tbl = reader1.table("Users").unwrap();
-    assert!(users_tbl.has_versions());
-    assert!(users_tbl.has_edge_versions());
+    assert!(users_tbl.has_versions() && users_tbl.has_edge_versions());
     let mut out = Vec::new();
-    assert_eq!(
-        users_tbl
-            .shard_versions(0)
-            .unwrap()
-            .row(&decoder, 1, 1, &base_user_row, &mut out)?,
-        encode_user_row("v1")
-    );
+    assert_eq!(users_tbl.shard_versions(0).unwrap().row(&decoder, 1, 1, &base_user_row, &mut out)?, encode_user("v1"));
 
-    // Publish generation 2 (atomic RENAME_EXCHANGE replaces both node versions & _edges)
+    // Atomic generation 2 swap replaces both node and edge versions
     publish("v2", 3)?;
-    let node_vers = TableVersions::load_all(&index_root, &metadata)?;
     out.clear();
     assert_eq!(
-        node_vers["Users"]
+        TableVersions::load_all(&index_root, &metadata)?["Users"]
             .shard(0)
             .unwrap()
             .row(&decoder, 1, 1, &base_user_row, &mut out)?,
-        encode_user_row("v2")
+        encode_user("v2")
     );
-
     let reader2 = GraphIndexReader::open(&meta_path, &index_root)?;
+    assert_eq!(reader2.edge_versions(FWD_REL).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((3, 0)));
     assert_eq!(
-        reader2
-            .edge_versions("Orders_user_id_Users")
-            .unwrap()
-            .shard(0)
-            .unwrap()
-            .forward_at(2, 150)?,
-        Some((3, 0))
+        collect_reverse(reader2.edge_versions(REV_REL).unwrap().shard(0).unwrap(), 3, 150, None, None)?,
+        vec![(2, 0)]
     );
-    let mut rev_seen = Vec::new();
-    reader2
-        .edge_versions("Users_rev_Orders_user_id")
-        .unwrap()
-        .shard(0)
-        .unwrap()
-        .reverse_visit_at(3, 150, None, None, |src, sk| {
-            rev_seen.push((src, sk));
-            Ok(true)
-        })?;
-    assert_eq!(rev_seen, vec![(2, 0)]);
+    assert!(fs::read_dir(&index_root)?.all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".versions-")));
 
-    // Ensure no leftover staging directories in index_root
-    let entries = dir_names(&index_root);
-    assert!(
-        entries.iter().all(|name| !name.starts_with(".versions-")),
-        "unexpected staging dirs left behind: {entries:?}"
-    );
-
-    // open_subset must load edge versions only for relations whose src_type is in the subset
-    let subset = HashSet::from(["Orders".to_string()]);
+    let subset = HashSet::from(["Orders".into()]);
     let subset_reader = GraphIndexReader::open_subset(&meta_path, &index_root, &subset)?;
     assert!(subset_reader.has_edge_versions());
-    assert!(subset_reader.edge_versions("Orders_user_id_Users").is_some());
-    assert!(subset_reader
-        .edge_versions("Users_rev_Orders_user_id")
-        .is_none());
+    assert!(subset_reader.edge_versions(FWD_REL).is_some());
+    assert!(subset_reader.edge_versions(REV_REL).is_none());
     assert!(subset_reader.table("Orders").unwrap().has_edge_versions());
 
-    // open_subset_without_versions must skip loading edge versions as well
-    let no_ver_reader =
-        GraphIndexReader::open_subset_without_versions(&meta_path, &index_root, &subset)?;
-    assert!(!no_ver_reader.has_versions());
-    assert!(!no_ver_reader.has_edge_versions());
+    let no_ver_reader = GraphIndexReader::open_subset_without_versions(&meta_path, &index_root, &subset)?;
+    assert!(!no_ver_reader.has_versions() && !no_ver_reader.has_edge_versions());
     assert!(!no_ver_reader.table("Orders").unwrap().has_edge_versions());
-
     Ok(())
 }
