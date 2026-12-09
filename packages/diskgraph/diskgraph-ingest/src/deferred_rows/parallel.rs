@@ -206,8 +206,8 @@ pub(super) fn attach_table(
                 while remaining > 0 {
                     let n = remaining.min((buf.len() / 4) as u64) as usize;
                     origins.read_exact(&mut buf[..n * 4])?;
-                    for word in buf[..n * 4].chunks_exact(4) {
-                        let row = u32::from_le_bytes(word.try_into()?);
+                    for &word in buf[..n * 4].as_chunks::<4>().0 {
+                        let row = u32::from_le_bytes(word);
                         ensure!(row < start, "source ordinal outside table");
                         let mut i = pages[row as usize / 4096];
                         while i + 1 < packed.len() && packed[i + 1].start <= row {

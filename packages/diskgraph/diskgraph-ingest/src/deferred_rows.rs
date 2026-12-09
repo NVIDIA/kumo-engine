@@ -253,6 +253,7 @@ impl Shard {
                 self.path.join(format!("{name}.bin")),
             )?;
         }
+        #[cfg(unix)]
         fs::File::open(&self.path)?.sync_all()?;
         Ok(())
     }
