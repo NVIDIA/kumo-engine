@@ -29,6 +29,16 @@ from kumo.engine._compute_cluster import ComputeCluster
 from kumo.engine._scratch import get_scratch_dir
 
 
+@pytest.fixture
+def node_affinity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub optional Ray placement without importing the cluster extra."""
+    strategies = ModuleType("ray.util.scheduling_strategies")
+    strategies.__dict__["NodeAffinitySchedulingStrategy"] = Mock(
+        side_effect=lambda node, soft: SimpleNamespace(node_id=node, soft=soft)
+    )
+    monkeypatch.setitem(sys.modules, strategies.__name__, strategies)
+
+
 def test_runtime_sampling_context_owns_fit_and_failure() -> None:
     """A runtime context encloses model work and unwinds when the fit fails."""
     events = []
@@ -207,6 +217,7 @@ def test_cluster_sampler_restores_before_opening_native_index(
 
 @pytest.mark.parametrize("threads", [None, 2])
 @pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+@pytest.mark.usefixtures("node_affinity")
 def test_sampling_context_placement_and_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -253,11 +264,6 @@ def test_sampling_context_placement_and_cleanup(
             "d" * 56: 0,
         },
     )
-    strategies = ModuleType("ray.util.scheduling_strategies")
-    strategies.__dict__["NodeAffinitySchedulingStrategy"] = Mock(
-        side_effect=lambda node, soft: SimpleNamespace(node_id=node, soft=soft)
-    )
-    monkeypatch.setitem(sys.modules, strategies.__name__, strategies)
     table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
 
     stop = Mock()
@@ -310,15 +316,13 @@ def test_sampler_cleanup_waits_for_owned_actors(
     monkeypatch: pytest.MonkeyPatch, timeout: bool
 ) -> None:
     """Other jobs may reserve every CPU after our actors terminate."""
-    import ray as ray_module
-
     ray = Mock()
-    ray.exceptions = ray_module.exceptions
+    ray.exceptions = SimpleNamespace(
+        RayActorError=ConnectionError, GetTimeoutError=TimeoutError
+    )
     actor = Mock()
     ray.get.side_effect = (
-        ray_module.exceptions.GetTimeoutError()
-        if timeout
-        else [None, ray_module.exceptions.RayActorError("stopped")]
+        TimeoutError() if timeout else [None, ConnectionError("stopped")]
     )
     query = Mock(side_effect=AssertionError("free CPUs do not prove termination"))
     monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
@@ -464,6 +468,7 @@ def test_public_fit_uses_remote_sampling(
 
 
 @pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+@pytest.mark.usefixtures("node_affinity")
 def test_producer_cpu_can_sample_without_another_reservation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
 ) -> None:
