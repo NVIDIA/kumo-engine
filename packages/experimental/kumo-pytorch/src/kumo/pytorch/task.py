@@ -526,6 +526,55 @@ class Task:
                 yield _surface_padding(batch)
             current = following
 
+    def source_rows(self, batch: Batch, *, sample: int) -> dict[str, Any]:
+        """The stored source rows behind one sample of a ``provenance=True`` batch.
+
+        Returns an Arrow table per source table with every declared column, one
+        row for each event (excluded events too) and graph node that
+        ``batch.metadata["provenance"]`` names for ``sample``, the index of the
+        sample in the batch. Rows appear once each, in the order provenance
+        first names them; tables follow the same order. Values are read as
+        stored, not as of the sample's time, so a row the engine no longer
+        holds is left out. The task must still be open.
+        """
+
+        import pyarrow as pa
+        import pyarrow.compute as pc
+
+        provenance = batch.metadata.get("provenance")
+        if provenance is None:
+            raise ValueError("batch has no provenance; build it with provenance=True")
+        if not 0 <= sample < batch.batch_size:
+            raise ValueError(f"sample {sample} is outside a batch of {batch.batch_size}")
+        named: dict[str, list[Any]] = {}
+        sources = [*provenance.events.values()]
+        sources += [
+            rows.append_column("table", pa.array([table] * len(rows), type=pa.string()))
+            for tables in provenance.nodes.values()
+            for table, rows in tables.items()
+        ]
+        for rows in sources:
+            rows = rows.filter(pc.equal(rows["sample"], sample))
+            for table, key in zip(rows["table"].to_pylist(), rows["key"].to_pylist(), strict=True):
+                if table is not None and key is not None:
+                    named.setdefault(table, []).append(key)
+        source = self._assembler._source
+        lookup = getattr(source, "source_rows", None)
+        if not callable(lookup):
+            raise ValueError(f"{type(source).__name__} cannot look up source rows")
+        definitions = {table.name: table for table in self.contract.schema.tables}
+        result = {}
+        for table, keys in named.items():
+            definition = definitions[table]
+            key_type = (
+                pa.uint64()
+                if definition.primary_key is None
+                else definition.columns[definition.primary_key].to_arrow()
+            )
+            unique = list(dict.fromkeys(keys))
+            result[table] = lookup(table, pa.array(unique).cast(key_type))
+        return result
+
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""
 

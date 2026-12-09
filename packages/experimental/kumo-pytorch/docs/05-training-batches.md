@@ -322,6 +322,19 @@ order of `inputs[name]["nodes"][table]`, with its `sample` and `key`. With
 seed. These are discovery hops, not shortest-path distances. The `relations`
 topology keeps no discovery order, so `hop` and `path` are null there.
 
+`task.source_rows(batch, sample=...)` reads back the stored rows that
+provenance names for one sample, as an Arrow table per source table:
+
+```python
+rows = task.source_rows(traced, sample=0)
+print(rows["purchases"].select(["purchase_id", "amount"]).to_pylist()[:2])
+```
+
+<!-- test: output -->
+```text
+[{'purchase_id': 106, 'amount': 7.0}, {'purchase_id': 107, 'amount': 8.0}]
+```
+
 Provenance holds source keys, so it carries the same access controls as your
 source data.
 

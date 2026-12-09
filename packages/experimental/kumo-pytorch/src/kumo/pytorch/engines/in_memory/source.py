@@ -56,6 +56,26 @@ class InMemorySource:
     ) -> list[BuiltSample]:
         return self._samples.build(spec, requests)
 
+    def source_rows(self, table: str, keys: Any) -> Any:
+        """Rows of ``table`` by primary key, or by row index for a keyless table."""
+        import pyarrow as pa
+
+        definition = next(item for item in self.schema.tables if item.name == table)
+        rows = self._samples._tables[table]
+        index = {
+            row.ordinal
+            if definition.primary_key is None
+            else row.values[definition.primary_key]: row
+            for row in rows
+        }
+        selected = [index[key] for key in keys.to_pylist() if key in index]
+        return pa.table(
+            {
+                column: pa.array([row.values[column] for row in selected], type=dtype.to_arrow())
+                for column, dtype in definition.columns.items()
+            }
+        )
+
     def fit_graph_fields(
         self,
         sample: SampleSpec,
