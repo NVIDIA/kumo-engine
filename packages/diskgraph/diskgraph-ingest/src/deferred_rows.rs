@@ -10,9 +10,6 @@ use std::io::BufReader;
 
 mod parallel;
 pub(super) use parallel::{batch_start, origin_path, source_starts};
-pub(super) fn enabled() -> bool {
-    std::env::var("DG_PROTOTYPE_DEFER_ROWS").as_deref() == Ok("1")
-}
 
 pub(super) fn validate(source: &GraphConfig, options: &IngestOptions) -> Result<()> {
     ensure!(

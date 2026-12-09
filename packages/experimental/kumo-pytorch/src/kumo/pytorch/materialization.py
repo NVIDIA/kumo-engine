@@ -82,6 +82,7 @@ def ensure_diskgraph_index(
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
+    defer_row_encoding: bool = False,
 ) -> _DiskGraphIndex:
     """Reuse or build the base index while opening a DiskGraph engine.
 
@@ -153,6 +154,7 @@ def ensure_diskgraph_index(
             str(build),
             col_stats=False,
             cat_count_strategy="none",
+            **({"defer_row_encoding": defer_row_encoding} if defer_row_encoding else {}),
             **stats_options,
             **thread_options,
             **({"index_build_id": index_build_id} if index_build_id is not None else {}),

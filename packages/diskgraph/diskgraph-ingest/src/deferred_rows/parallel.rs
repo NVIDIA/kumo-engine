@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Source positions follow accepted rows through the ordinary parallel node writer.
-//! A table-sized, read-only set of encoded chunks serves all shard writers.
+//! Replay Parquet in chunks and attach values in each shard’s original node order.
 use super::*;
 use rayon::prelude::*;
 
@@ -203,70 +203,5 @@ pub(super) fn attach_table(
                 | diskgraph_rowpack::IngestedType::Ip
         )
     });
-    if std::env::var("DG_COORDINATED_ATTACH").as_deref() == Ok("1") {
-        return coordinated::write_table(
-            ctx, root, table, encoder, dir, layouts, &groups, &keyspecs,
-        );
-    }
-    let packed: Vec<Payloads> = groups
-        .par_iter()
-        .map(|g| {
-            let mut packed = None;
-            encode_group(
-                g,
-                table,
-                ctx.source.timestamp_unit,
-                encoder,
-                &keyspecs,
-                g.rows,
-                |payload| {
-                    packed = Some(payload);
-                    Ok(())
-                },
-            )?;
-            packed.context("missing encoded row group")
-        })
-        .collect::<Result<_>>()?;
-    // Seed each source page with its first group. Adjacent tiny groups share a page.
-    let pages: Vec<usize> = (0..u64::from(start))
-        .step_by(4096)
-        .map(|base| packed.partition_point(|g| u64::from(g.start) <= base) - 1)
-        .collect();
-    (0..ctx.num_shards)
-        .into_par_iter()
-        .try_for_each(|id| -> Result<()> {
-            let mut shard = Shard::open(dir.join(format!("shard-{id:05}")), layouts.len())?;
-            let path = origin_path(root, &table.name, id);
-            if shard.expected > 0 {
-                let mut origins = BufReader::with_capacity(256 * 1024, fs::File::open(&path)?);
-                let mut buf = [0u8; 32 * 1024];
-                let mut remaining = shard.expected;
-                while remaining > 0 {
-                    let n = remaining.min((buf.len() / 4) as u64) as usize;
-                    origins.read_exact(&mut buf[..n * 4])?;
-                    for &word in buf[..n * 4].as_chunks::<4>().0 {
-                        let row = u32::from_le_bytes(word);
-                        ensure!(row < start, "source ordinal outside table");
-                        let mut i = pages[row as usize / 4096];
-                        while i + 1 < packed.len() && packed[i + 1].start <= row {
-                            i += 1;
-                        }
-                        let g = &packed[i];
-                        let j = (row - g.start) as usize;
-                        shard.append_payload(
-                            layouts,
-                            &g.data[g.ends[j] as usize..g.ends[j + 1] as usize],
-                        )?;
-                    }
-                    remaining -= n as u64;
-                }
-                ensure!(origins.read(&mut [0])? == 0, "extra source ordinals");
-            }
-            shard.finish(layouts)?;
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-            Ok(())
-        })?;
-    Ok(())
+    coordinated::write_table(ctx, root, table, encoder, dir, layouts, &groups, &keyspecs)
 }

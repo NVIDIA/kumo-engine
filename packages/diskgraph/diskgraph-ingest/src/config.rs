@@ -158,6 +158,8 @@ pub struct IngestOptions {
     pub parallel: bool,
     pub index_mem_budget_bytes: Option<u64>,
     pub peak_mem_stats: Option<Arc<PeakMemStats>>,
+    /// Attach encoded node values after topology construction in a fresh local Parquet build.
+    pub defer_row_encoding: bool,
     /// Collect per-column statistics during the encode stage.
     pub col_stats: bool,
     /// Category count collection strategy.
@@ -197,6 +199,7 @@ impl Default for IngestOptions {
             parallel: true,
             index_mem_budget_bytes: None,
             peak_mem_stats: None,
+            defer_row_encoding: false,
             col_stats: false,
             cat_count_strategy: crate::col_stats::CategoryCountStrategy::None,
             row_subsample: false,

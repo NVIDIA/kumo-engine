@@ -82,6 +82,9 @@ struct Args {
     /// Fail the ingest if stats publishing fails.
     #[arg(long, default_value_t = false)]
     stats_required: bool,
+    /// Defer row encoding until after topology construction (fresh local Parquet builds).
+    #[arg(long)]
+    defer_row_encoding: bool,
     /// Collect per-column statistics during encode.
     #[arg(long, default_value_t = false)]
     col_stats: bool,
@@ -303,6 +306,7 @@ fn run_worker(args: Args) -> Result<()> {
         parallel: args.parallel,
         index_mem_budget_bytes: args.index_mem_budget_bytes,
         peak_mem_stats: peak_tracker.as_ref().map(|t| Arc::clone(&t.stats)),
+        defer_row_encoding: args.defer_row_encoding,
         col_stats: args.col_stats,
         cat_count_strategy: match args.cat_count_strategy {
             CatCountStrategyArg::None => diskgraph_ingest::col_stats::CategoryCountStrategy::None,

@@ -956,7 +956,7 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     };
     let pinned = source.num_shards;
     let wanted = choose_ingest_num_shards(pinned, memory_floor);
-    let deferred = deferred_rows::enabled();
+    let deferred = options.defer_row_encoding;
     if options.resume_from_phase.is_some()
         && (deferred || Path::new(output).join("_tmp/deferred_build").exists())
     {
@@ -2211,6 +2211,7 @@ mod tests_repopulate_helpers {
         num_shards: usize,
     ) -> IngestContext {
         IngestContext {
+            defer_row_encoding: false,
             source,
             target,
             profile_dir: None,
@@ -3117,6 +3118,7 @@ mod dst_degree_bitmap_budget_tests {
 }
 
 struct IngestContext {
+    defer_row_encoding: bool,
     source: GraphConfig,
     target: std::sync::Arc<OutputTarget>,
     profile_dir: Option<PathBuf>,
@@ -3673,6 +3675,7 @@ enum SourceWork {
 }
 
 struct EncodeBatchIter {
+    track_origin: bool,
     receiver: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<SourceWork>>>,
     source_budget: Arc<crate::source_memory::ByteBudget>,
     validation: Arc<SourceValidationState>,
@@ -3747,10 +3750,13 @@ impl Iterator for EncodeBatchIter {
                     };
                     let permit = Arc::new(permit);
                     self.active_parquet = Some((
-                        BoundedParquetBatchReader::partition(
-                            partition.resident,
-                            partition.row_groups,
-                        ),
+                        BoundedParquetBatchReader {
+                            track_origin: self.track_origin,
+                            ..BoundedParquetBatchReader::partition(
+                                partition.resident,
+                                partition.row_groups,
+                            )
+                        },
                         permit,
                         None,
                     ));
@@ -3800,6 +3806,7 @@ where
             let encode = &encode;
             handles.push(scope.spawn(move || {
                 encode(EncodeBatchIter {
+                    track_origin: false,
                     receiver,
                     source_budget,
                     validation,
@@ -5214,7 +5221,7 @@ impl BoundedParquetBatchReader {
             row_groups: row_groups.into(),
             current: None,
             current_output_bound: 0,
-            track_origin: deferred_rows::enabled(),
+            track_origin: false,
             next_file_row: 0,
         }
     }
@@ -7789,6 +7796,7 @@ impl IngestContext {
             target,
             profile_dir: options.profile_dir,
             parallel: options.parallel,
+            defer_row_encoding: options.defer_row_encoding,
             source_loader_threads: options.source_loader_threads,
             source_encoder_threads: options.source_encoder_threads,
             pk_map_threads: options.pk_map_threads,
@@ -8251,7 +8259,7 @@ impl IngestContext {
                             )),
                         );
                     }
-                    let source_rows = if deferred_rows::enabled() {
+                    let source_rows = if self.defer_row_encoding {
                         ensure!(
                             prefix.is_empty() && remainder.is_none(),
                             "parallel replay requires a strided Parquet context"
@@ -8281,7 +8289,8 @@ impl IngestContext {
                         source_encoder_workers,
                         Arc::clone(&source_budget),
                         Arc::clone(&validation),
-                        |batches| {
+                        |mut batches| {
+                            batches.track_origin = source_rows.is_some();
                             let mut key_failures = KeyFailureState::default();
                             macro_rules! encode {
                                 ($observer:expr) => {
