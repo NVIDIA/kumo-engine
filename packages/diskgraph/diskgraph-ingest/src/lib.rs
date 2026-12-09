@@ -14,6 +14,7 @@ pub mod config;
 pub mod config_converter;
 pub mod consts;
 pub mod cutoff_col_stats;
+mod deferred_rows;
 pub mod diagnostics;
 pub mod disk_manager;
 pub mod errors;
@@ -955,6 +956,21 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     };
     let pinned = source.num_shards;
     let wanted = choose_ingest_num_shards(pinned, memory_floor);
+    let deferred = deferred_rows::enabled();
+    if options.resume_from_phase.is_some()
+        && (deferred || Path::new(output).join("_tmp/deferred_build").exists())
+    {
+        anyhow::bail!("deferred row prototype requires a fresh build");
+    }
+    if deferred {
+        ensure!(
+            output_dataplane_dir.is_none()
+                && success_marker_content.is_none()
+                && stage_sidecars.is_empty(),
+            "deferred rows require local output without snapshot markers or stage sidecars"
+        );
+        deferred_rows::validate(&source, &options)?;
+    }
     let recorded = match options.resume_from_phase {
         Some(phase) if phase > IngestPhase::Encode => encoded_num_shards(Path::new(output))?,
         _ => None,
@@ -1126,6 +1142,10 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
         OutputTarget::Local { root, .. } => root.clone(),
         _ => unreachable!("validated above: ingest requires local output"),
     };
+    if deferred {
+        fs::create_dir_all(local_root.join("_tmp"))?;
+        fs::write(local_root.join("_tmp/deferred_build"), b"fresh only")?;
+    }
     let should_run = |p: IngestPhase| -> bool {
         match resume_from_phase {
             None => true,
@@ -1309,6 +1329,9 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
             profile_dir.as_deref(),
             || ctx.build_index(index_metadata_for_phase),
         )?;
+        if deferred {
+            deferred_rows::attach(&ctx, &local_root, &index_metadata)?;
+        }
         index_wall = index_start.elapsed();
         tracing::info!(
             stage = "index",
@@ -5180,6 +5203,8 @@ struct BoundedParquetBatchReader {
     row_groups: VecDeque<ParquetRowGroupMemoryPlan>,
     current: Option<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>>,
     current_output_bound: u64,
+    track_origin: bool,
+    next_file_row: u64,
 }
 
 impl BoundedParquetBatchReader {
@@ -5189,6 +5214,8 @@ impl BoundedParquetBatchReader {
             row_groups: row_groups.into(),
             current: None,
             current_output_bound: 0,
+            track_origin: deferred_rows::enabled(),
+            next_file_row: 0,
         }
     }
 
@@ -5218,6 +5245,12 @@ impl BoundedParquetBatchReader {
                 .with_batch_size(memory.batch_size)
                 .build()?
                 .map(|batch| batch.map_err(anyhow::Error::from));
+        if self.track_origin {
+            self.next_file_row = metadata.metadata().row_groups()[..memory.row_group_index]
+                .iter()
+                .map(|group| group.num_rows() as u64)
+                .sum();
+        }
         self.current_output_bound = memory.arrow_output_bytes;
         self.current = Some(Box::new(reader));
         Ok(true)
@@ -5238,6 +5271,23 @@ impl Iterator for BoundedParquetBatchReader {
                                 "Parquet Arrow output {output_bytes} exceeds its planned bound {}",
                                 self.current_output_bound
                             ));
+                        }
+                        if self.track_origin {
+                            let ResidentSource::Local(path) = &self.resident.source else {
+                                anyhow::bail!("parallel replay requires local parquet");
+                            };
+                            let schema = batch.schema();
+                            let mut tags = schema.metadata.clone();
+                            tags.insert(
+                                "diskgraph.source.path",
+                                path.to_str().context("non-UTF8 source")?,
+                            );
+                            tags.insert("diskgraph.source.row", self.next_file_row.to_string());
+                            self.next_file_row += batch.num_rows() as u64;
+                            return Ok(batch.with_schema(Arc::new(Schema::new_with_metadata(
+                                schema.fields.clone(),
+                                tags,
+                            )))?);
                         }
                         Ok(batch)
                     }));
@@ -8201,6 +8251,15 @@ impl IngestContext {
                             )),
                         );
                     }
+                    let source_rows = if deferred_rows::enabled() {
+                        ensure!(
+                            prefix.is_empty() && remainder.is_none(),
+                            "parallel replay requires a strided Parquet context"
+                        );
+                        Some(deferred_rows::source_starts(table)?)
+                    } else {
+                        None
+                    };
                     let replay = prefix
                         .into_iter()
                         .map(|batch| Ok(SourceWork::Batch(batch)))
@@ -8229,6 +8288,7 @@ impl IngestContext {
                                     Self::build_temp_node_batches(
                                         encode_table,
                                         batches,
+                                        source_rows.as_ref(),
                                         &relationships,
                                         &relation_defs,
                                         num_shards,
@@ -8929,6 +8989,7 @@ impl IngestContext {
     fn build_temp_node_batches<O, I>(
         table: &TableSpec,
         batches: I,
+        source_rows: Option<&HashMap<String, u32>>,
         relationships: &[RelationshipRuntime],
         relation_defs: &[RelationDef],
         num_shards: usize,
@@ -9069,7 +9130,7 @@ impl IngestContext {
         let mut row_id = 0u64;
 
         macro_rules! process_node_batch {
-            ($batch:expr) => {
+            ($batch:expr, $origin:expr) => {
                 let timestamp_idx = create_time_info.as_ref().map(|(idx, _)| *idx);
                 let validity_array = timestamp_idx.map(|idx| access.array(idx).unwrap().clone());
 
@@ -9121,6 +9182,7 @@ impl IngestContext {
                         row,
                         &mut access,
                         node_encoder,
+                        $origin.map(|start: u32| start + row as u32),
                         &mut batcher,
                         &mut dest_fkey_batcher,
                         &mut sort_key_batchers,
@@ -9152,7 +9214,10 @@ impl IngestContext {
             let batch = batch?;
             let cols = build_access_cols(&batch, table, &resolve_node_ids)?;
             access.set_cols(&cols);
-            process_node_batch!(batch);
+            let origin = source_rows
+                .map(|starts| deferred_rows::batch_start(&batch, starts))
+                .transpose()?;
+            process_node_batch!(batch, origin);
             access.set_cols(&[]);
         }
         batcher.flush_all(&mut sort_key_batchers)?;
@@ -9343,6 +9408,7 @@ impl IngestContext {
         row: usize,
         access: &mut RowAccess<'_>,
         node_encoder: &RowPackEncoder,
+        origin: Option<u32>,
         batcher: &mut NodeBatcher,
         dest_fkey_batcher: &mut DestFkeyBatcher,
         sort_key_batchers: &mut [SortKeyComponentBatcher],
@@ -9463,83 +9529,99 @@ impl IngestContext {
         node_tags.clear();
         node_bools.clear();
         node_data.clear();
-        let mut lens = node_encoder.encode_row_observed(
-            access,
-            node_tags,
-            node_bools,
-            node_data,
-            f16_buf,
-            key_bufs,
-            resolve_overrides,
-            None,
-            observer,
-        )?;
-        {
-            // Drop row if time_col was encoded as null (tag bits == 0).
-            // This catches: Arrow null that slipped past Phase 2, string parse
-            // failures, and out-of-range dates (Change A in access.rs).
-            if let Some(ts_idx) = create_time_col_idx {
-                let bit_offset = ts_idx * 2; // 2 tag bits per column
-                let byte_idx = bit_offset / 8;
-                let bit_pos = (bit_offset % 8) as u8;
-                if byte_idx < node_tags.len() {
-                    let tag_val = (node_tags[byte_idx] >> bit_pos) & 0b11;
-                    if tag_val == 0 {
-                        observer.finish_row(false);
+        if let Some(origin) = origin {
+            if let Some(idx) = create_time_col_idx {
+                if access.get_timestamp(idx).ok().flatten().is_none() {
+                    *node_data_dropped += 1;
+                    *row_id += 1;
+                    return Ok(());
+                }
+            }
+            batcher.push_empty_node(shard)?;
+            batcher.buffers[shard]
+                .origins
+                .extend_from_slice(&origin.to_le_bytes());
+        } else {
+            let mut lens = node_encoder.encode_row_observed(
+                access,
+                node_tags,
+                node_bools,
+                node_data,
+                f16_buf,
+                key_bufs,
+                resolve_overrides,
+                None,
+                observer,
+            )?;
+            {
+                // Drop row if time_col was encoded as null (tag bits == 0).
+                // This catches: Arrow null that slipped past Phase 2, string parse
+                // failures, and out-of-range dates (Change A in access.rs).
+                if let Some(ts_idx) = create_time_col_idx {
+                    let bit_offset = ts_idx * 2; // 2 tag bits per column
+                    let byte_idx = bit_offset / 8;
+                    let bit_pos = (bit_offset % 8) as u8;
+                    if byte_idx < node_tags.len() {
+                        let tag_val = (node_tags[byte_idx] >> bit_pos) & 0b11;
+                        if tag_val == 0 {
+                            observer.finish_row(false);
+                            *node_data_dropped = node_data_dropped.saturating_add(1);
+                            *row_id = row_id.saturating_add(1);
+                            return Ok(());
+                        }
+                    }
+                }
+                let row_len = |lens: diskgraph_rowpack::RowPackRowLens| {
+                    lens.tag_bytes
+                        .saturating_add(lens.bool_bytes)
+                        .saturating_add(lens.data_bytes)
+                };
+                let over_limit = row_len(lens) > MAX_NODE_DATA_LEN;
+                observer.finish_row(!over_limit);
+                if over_limit {
+                    node_tags.clear();
+                    node_bools.clear();
+                    node_data.clear();
+                    macro_rules! encode_without_features {
+                        ($observer:expr) => {
+                            node_encoder.encode_row_observed(
+                                access,
+                                node_tags,
+                                node_bools,
+                                node_data,
+                                f16_buf,
+                                key_bufs,
+                                resolve_overrides,
+                                Some(&oversized.nulls),
+                                $observer,
+                            )?
+                        };
+                    }
+                    // Cutoff stats, which observe whole rows, count the encoding stored.
+                    lens = if observer.wants_create_time() {
+                        observer.start_row(create_time);
+                        let lens = encode_without_features!(observer);
+                        observer.finish_row(row_len(lens) <= MAX_NODE_DATA_LEN);
+                        lens
+                    } else {
+                        encode_without_features!(&mut diskgraph_rowpack::NoOpObserver)
+                    };
+                    if row_len(lens) > MAX_NODE_DATA_LEN && oversized.stage {
+                        oversized.dropped = oversized.dropped.saturating_add(1);
                         *node_data_dropped = node_data_dropped.saturating_add(1);
                         *row_id = row_id.saturating_add(1);
                         return Ok(());
                     }
+                    oversized.stored = oversized.stored.saturating_add(1);
                 }
-            }
-            let row_len = |lens: diskgraph_rowpack::RowPackRowLens| {
-                lens.tag_bytes
-                    .saturating_add(lens.bool_bytes)
-                    .saturating_add(lens.data_bytes)
-            };
-            let over_limit = row_len(lens) > MAX_NODE_DATA_LEN;
-            observer.finish_row(!over_limit);
-            if over_limit {
-                node_tags.clear();
-                node_bools.clear();
-                node_data.clear();
-                macro_rules! encode_without_features {
-                    ($observer:expr) => {
-                        node_encoder.encode_row_observed(
-                            access,
-                            node_tags,
-                            node_bools,
-                            node_data,
-                            f16_buf,
-                            key_bufs,
-                            resolve_overrides,
-                            Some(&oversized.nulls),
-                            $observer,
-                        )?
-                    };
-                }
-                // Cutoff stats, which observe whole rows, count the encoding stored.
-                lens = if observer.wants_create_time() {
-                    observer.start_row(create_time);
-                    let lens = encode_without_features!(observer);
-                    observer.finish_row(row_len(lens) <= MAX_NODE_DATA_LEN);
-                    lens
+                if row_len(lens) > MAX_NODE_DATA_LEN {
+                    batcher.push_empty_node(shard)?;
                 } else {
-                    encode_without_features!(&mut diskgraph_rowpack::NoOpObserver)
-                };
-                if row_len(lens) > MAX_NODE_DATA_LEN && oversized.stage {
-                    oversized.dropped = oversized.dropped.saturating_add(1);
-                    *node_data_dropped = node_data_dropped.saturating_add(1);
-                    *row_id = row_id.saturating_add(1);
-                    return Ok(());
+                    batcher.push_encoded_node(shard, lens, node_tags, node_bools, node_data)?;
                 }
-                oversized.stored = oversized.stored.saturating_add(1);
             }
-            if row_len(lens) > MAX_NODE_DATA_LEN {
-                batcher.push_empty_node(shard)?;
-            } else {
-                batcher.push_encoded_node(shard, lens, node_tags, node_bools, node_data)?;
-            }
+        }
+        {
             // Record the grouping timestamp 1:1 with the node just pushed (every
             // path here emits a node, oversized rows included). The drop-paths
             // above return early and never reach here, keeping the
@@ -14619,6 +14701,7 @@ fn take_with_capacity<T>(source: &mut Vec<T>) -> Vec<T> {
 }
 
 struct NodeWriteBatch {
+    origins: Vec<u8>,
     table: std::sync::Arc<str>,
     rel_names: std::sync::Arc<Vec<std::sync::Arc<str>>>,
     shard: usize,
@@ -14780,6 +14863,7 @@ impl BitWriter {
 }
 
 struct NodeShardWriter {
+    origins: Option<BufWriter<fs::File>>,
     node: TempRowWriter,
     pkey: Option<TempRowWriter>,
     fkeys: Vec<TempRowWriter>,
@@ -14917,6 +15001,7 @@ fn node_writer_worker(
                         writers.insert(
                             key.clone(),
                             NodeShardWriter {
+                                origins: None,
                                 node,
                                 pkey,
                                 fkeys,
@@ -14933,6 +15018,22 @@ fn node_writer_worker(
                         batch.table,
                         batch.shard
                     ));
+                }
+                if !batch.origins.is_empty() {
+                    ensure!(
+                        batch.origins.len() == batch.node_data.rows.len() * 4,
+                        "source row alignment"
+                    );
+                    if writer.origins.is_none() {
+                        let path = deferred_rows::origin_path(
+                            require_local_output(&target)?,
+                            &batch.table,
+                            batch.shard,
+                        );
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        writer.origins = Some(BufWriter::new(fs::File::create(path)?));
+                    }
+                    writer.origins.as_mut().unwrap().write_all(&batch.origins)?;
                 }
                 let batch_max_len = write_temp_rows_segments(&mut writer.node, &batch.node_data)?;
                 let node_key = (batch.table.to_string(), batch.shard);
@@ -15082,6 +15183,9 @@ fn node_writer_worker(
         }
     }
     for (_, mut writer) in writers {
+        if let Some(mut origins) = writer.origins {
+            origins.flush()?;
+        }
         finish_temp_writer(writer.node)?;
         if let Some(pkey) = writer.pkey.take() {
             finish_temp_writer(pkey)?;
@@ -15114,6 +15218,7 @@ fn node_writer_worker(
 }
 
 struct NodeShardBuffer {
+    origins: Vec<u8>,
     node: RowPackSegmentBatch,
     pkey: Option<Vec<u8>>,
     pkey_rows: u64,
@@ -15162,6 +15267,7 @@ impl NodeBatcher {
         let table_hash = hash_name(&table);
         let buffers = (0..num_shards)
             .map(|_| NodeShardBuffer {
+                origins: Vec::new(),
                 node: RowPackSegmentBatch {
                     tags: Vec::new(),
                     bools: Vec::new(),
@@ -15446,6 +15552,7 @@ impl NodeBatcher {
             }
         }
         let batch = NodeWriteBatch {
+            origins: take_with_capacity(&mut buffer.origins),
             table: std::sync::Arc::clone(&self.table),
             rel_names: std::sync::Arc::clone(&self.rel_names),
             shard,
