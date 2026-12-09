@@ -2228,15 +2228,11 @@ fn review_regressions_forward_order_non_temporal_virtual_and_anytime_remote_filt
     );
 
     // 3. COUNT_DISTINCT on changed column `priority` with remote mutable-FK filter
-    //    `WHERE groups.region = 'APAC'` under AnytimeInWindow:
-    //    Group 0 has #42 (in [0, 500) on group A/EMEA, in [500, +inf) on group B/APAC):
-    //      #42 priority subintervals in (0, 1000]:
-    //        [700, 1000]: P3, group B (APAC) -> matches
-    //        [300, 699]:  P1, group A on [300, 499] and group B (APAC) on [500, 699]!
-    //          Notice v_tau = 300 sees group A (EMEA, false!), ONLY remote sample tick 500 sees APAC!
-    //        [1, 299]:    P2, group A (EMEA) -> no match
-    //    So COUNT_DISTINCT(tickets.priority WHERE groups.region = 'APAC', 0, 1000) for group 0
-    //    must include BOTH P3 and P1 (plus #43's P2/P1 during its APAC subinterval)!
+    //    `WHERE groups.region = 'APAC'` under AnytimeInWindow (simultaneous ∃ t: edge(t) ∧ filter(t)):
+    //    - Group 0 (region = EMEA on [0, 600), AMER on [600, 1000]) is NEVER APAC, so no ticket
+    //      can simultaneously belong to Group 0 AND have groups.region = 'APAC' -> 0!
+    //    - Group 1 (APAC) has #42 (P1 @500..699, P3 @700..1000), #43 (P2 @300..399, P1 @400..599),
+    //      and #44 (P3 @600..1000) -> {P1, P2, P3} = 3!
     let remote_apac = compare(
         json!({"remote": {
             "path": [{
@@ -2264,10 +2260,134 @@ fn review_regressions_forward_order_non_temporal_virtual_and_anytime_remote_filt
             "row_filter": remote_apac,
         }}]),
     );
-    // Group 0 (A) has #42 (P1 @500..699, P3 @700..1000 under APAC) and #43 (P2 @300..399, P1 @400..599 under APAC) -> {P1, P2, P3} = 3!
-    // Group 1 (B) has #42, #43, #44 -> {P1, P2, P3} = 3!
     assert_eq!(
         execute(&cd_plan, &index, "TARGET1").unwrap(),
-        vec!["0@0=3", "1@0=3"]
+        vec!["0@0=0", "1@0=3"]
+    );
+}
+
+#[test]
+fn anytime_in_window_simultaneous_edge_filter_and_bounce_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+
+    // 1. Disjoint-time false positive rejected (the T2 C-S1 case!):
+    //    - #42 is in Group 0 (A) on [100, 500) with priority P2/P1, moves to Group 1 (B) @500,
+    //      and ONLY becomes P3 at @700 (while in Group 1).
+    //    - Under simultaneous AnytimeInWindow (`∃ t: in_group(t) ∧ priority(t) == 'P3'`):
+    //      Group 0 MUST NOT count #42 -> 0; Group 1 counts {#42, #44} -> 2!
+    let p3 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P3"}}));
+    let count_p3 = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
+            "window": [0, 1000], "row_filter": p3,
+        }}]),
+    );
+    assert_eq!(
+        execute(&count_p3, &index, "TARGET1").unwrap(),
+        vec!["0@0=0", "1@0=2"]
+    );
+
+    // 2. Disjoint-time false positive rejected on sub-window (0, 550]:
+    //    - #43 is in Group 0 on [150, 300) as P2, moves to Group 1 on [300, 600), and becomes P1 @400.
+    //    - Before @600 (when #43 bounces back to Group 0), #43 was NEVER simultaneously in Group 0 and P1!
+    //    - On (0, 550]: Group 0 counts ONLY #42 (P1 on [300, 500)) -> 1; Group 1 counts {#42, #43} -> 2!
+    let p1 = compare(json!({"column": "priority"}), "eq", json!({"constant": {"str": "P1"}}));
+    let count_p1_550 = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
+            "window": [0, 550], "row_filter": p1.clone(),
+        }}]),
+    );
+    assert_eq!(
+        execute(&count_p1_550, &index, "TARGET1").unwrap(),
+        vec!["0@0=1", "1@0=2"]
+    );
+
+    // 3. Bounce-then-match (`A -> B -> A`) on (0, 1000]:
+    //    - #43's earlier Group 0 interval [150, 300) fails `priority = 'P1'` (it was P2),
+    //      but its later bounce [600, 1000] in Group 0 DOES match `priority = 'P1'`!
+    //    - Deduplicating only after a match ensures the earlier failed bounce does NOT mask [600, 1000]:
+    //      Group 0 counts {#42, #43} -> 2; Group 1 counts {#42, #43} -> 2!
+    let count_p1_1000 = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
+            "window": [0, 1000], "row_filter": p1,
+        }}]),
+    );
+    assert_eq!(
+        execute(&count_p1_1000, &index, "TARGET1").unwrap(),
+        vec!["0@0=2", "1@0=2"]
+    );
+
+    // 4. Double-match bounce deduplication (`A -> B -> A` where BOTH Group 0 intervals match):
+    //    - #43 has score=20.0 (unchanged) during BOTH [150, 300) and [600, 1000] in Group 0.
+    //    - Group 0 MUST count #43 once (not twice) -> 1!
+    let score_20 = compare(json!({"column": "score"}), "eq", json!({"constant": {"float": 20.0}}));
+    let count_s20 = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cnt", "path": [groups_to_tickets_edge()], "func": "count",
+            "window": [0, 1000], "row_filter": score_20,
+        }}]),
+    );
+    assert_eq!(
+        execute(&count_s20, &index, "TARGET1").unwrap(),
+        vec!["0@0=1", "1@0=1"]
+    );
+
+    // 5. COUNT_DISTINCT over changed column `priority` respects simultaneous edge intervals:
+    //    - Group 0 sees #42 on [100, 500) -> {P2, P1} (NOT P3, which happens @700 in Group 1!)
+    //      and #43 on [150, 300) -> {P2} + [600, 1000] -> {P1}. Union = {P1, P2} -> 2!
+    //    - Group 1 sees #42 on [500, 1000] -> {P1, P3}, #43 on [300, 600) -> {P2, P1}, #44 -> {P3}.
+    //      Union = {P1, P2, P3} -> 3!
+    let cd_prio = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cd", "path": [groups_to_tickets_edge()], "func": "count_distinct",
+            "target_col": "priority", "window": [0, 1000],
+        }}]),
+    );
+    assert_eq!(
+        execute(&cd_prio, &index, "TARGET1").unwrap(),
+        vec!["0@0=2", "1@0=3"]
+    );
+
+    // 6. Remote mutable-table filter inside an active edge interval:
+    //    - Group 0's own `region` transitions EMEA -> AMER at @600.
+    //    - #43 is in Group 0 on [150, 300) (EMEA, priority P2) and [600, 1000] (AMER, priority P1).
+    //    - #42 is in Group 0 ONLY on [100, 500) (EMEA) -> never sees AMER!
+    //    - So COUNT_DISTINCT(tickets.priority WHERE groups.region = 'AMER', 0, 1000) gives:
+    //      Group 0 -> {P1} = 1, Group 1 (always APAC) -> 0!
+    let remote_amer = compare(
+        json!({"remote": {
+            "path": [{
+                "src_table": "tickets", "src_col": "group_id",
+                "dst_table": "groups", "dst_col": "group_id",
+            }],
+            "column": "region",
+        }}),
+        "eq",
+        json!({"constant": {"str": "AMER"}}),
+    );
+    let cd_amer = groups_plan(
+        "anytime_in_window",
+        vec![0],
+        json!([{"aggregate": {
+            "alias": "cd", "path": [groups_to_tickets_edge()], "func": "count_distinct",
+            "target_col": "priority", "window": [0, 1000], "row_filter": remote_amer,
+        }}]),
+    );
+    assert_eq!(
+        execute(&cd_amer, &index, "TARGET1").unwrap(),
+        vec!["0@0=1", "1@0=0"]
     );
 }

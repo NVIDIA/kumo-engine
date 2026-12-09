@@ -14,7 +14,6 @@ use diskgraph_index::graph::TableReader;
 use diskgraph_index::layout::RelationLayout;
 use diskgraph_index::versions::ShardVersions;
 use diskgraph_rowpack::{IngestedType, RowPackDecodeScratch, RowPackDecoder, ValueRef};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::errors::{TTGenError, TTGenResult};
@@ -425,10 +424,44 @@ pub(crate) fn traverse_fact_time_checked<F: FnMut(u64, u64, i64) -> TTGenResult<
     Ok(true)
 }
 
+/// Intersect `(win_lo, win_hi]` with the edge's active interval `[t_start, t_end_opt)`.
+/// Returns `None` if the discrete intersection is empty.
+#[inline]
+fn intersect_window_with_interval(
+    win_lo: Option<i64>,
+    win_hi: i64,
+    t_start: i64,
+    t_end_opt: Option<i64>,
+) -> Option<(Option<i64>, i64)> {
+    let edge_lo = (t_start > i64::MIN).then(|| t_start - 1);
+    let sub_lo = match (win_lo, edge_lo) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let sub_hi = match t_end_opt {
+        Some(e) if e > i64::MIN => win_hi.min(e - 1),
+        Some(_) => return None,
+        None => win_hi,
+    };
+    if sub_lo.is_some_and(|l| l >= sub_hi) {
+        return None;
+    }
+    Some((sub_lo, sub_hi))
+}
+
 /// Traversal for `HistorySemantics::AnytimeInWindow`:
 /// visits every edge overlapping `(win_lo, win_hi]` (filtered by `sort_key_window` on the first
-/// hop) and deduplicates bounced destination nodes per hop.
-pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResult<bool>>(
+/// hop) and propagates the exact intersected active sub-window `(sub_lo, sub_hi]` down the path
+/// so multi-hop edges and destination row filters are evaluated simultaneously (`∃ t: edge(t) ∧ filter(t)`).
+///
+/// Deduplication of bounced destination nodes (`A -> B -> A`) is intentionally performed by the
+/// caller *after* evaluating the destination filter, so an earlier non-matching bounce does not
+/// mask a later matching bounce.
+pub(crate) fn traverse_anytime_in_window_checked<
+    F: FnMut(u64, u64, Option<i64>, i64) -> TTGenResult<bool>,
+>(
     start: u64,
     path: &[ResolvedEdge],
     sort_key_window: Option<SortKeyWindow>,
@@ -437,7 +470,7 @@ pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResu
     win_hi: i64,
     callback: &mut F,
 ) -> TTGenResult<bool> {
-    if path.is_empty() {
+    if path.is_empty() || win_lo.is_some_and(|l| l >= win_hi) {
         return Ok(true);
     }
     let edge = &path[0];
@@ -446,11 +479,21 @@ pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResu
         Some((lo, hi)) => sk <= hi && lo.is_none_or(|l| sk > l),
         None => true,
     };
+    let fact_start_ts = |dst_node: u64, sk: u64| -> Option<i64> {
+        if !is_first_hop || sort_key_window.is_none() {
+            return None;
+        }
+        if let Some(col_idx) = edge.exact_fact_time_col_idx {
+            if let Some(ts) = read_column_i64(&edge.dst_table, dst_node, col_idx) {
+                return Some(ts);
+            }
+        }
+        edge.sort_key_decoder.as_ref().and_then(|dec| dec.decode(sk).0)
+    };
 
     if let Some((shard_ev, local, _)) =
         edge_version_override(&edge.src_table, edge.relation_idx, start, Some(win_hi))?
     {
-        let mut seen = HashSet::new();
         let mut stopped = false;
         let mut cb_err: Option<TTGenError> = None;
         match shard_ev.direction() {
@@ -465,25 +508,35 @@ pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResu
                         None,
                         max_sk,
                         Some(1),
-                        |dst_node, sk, _, _| {
+                        |dst_node, sk, t_start, t_end| {
                             if has_sk
                                 && hop_window.is_some_and(|(lo, _)| lo.is_some_and(|l| sk <= l))
                             {
                                 return Ok(true);
                             }
-                            if !in_sk_window(sk) || !seen.insert(dst_node) {
+                            if !in_sk_window(sk) {
                                 return Ok(false);
                             }
+                            let eff_start = match fact_start_ts(dst_node, sk) {
+                                Some(fts) => t_start.max(fts),
+                                None => t_start,
+                            };
+                            let t_end_opt = (t_end != i64::MAX).then_some(t_end);
+                            let Some((sub_lo, sub_hi)) =
+                                intersect_window_with_interval(win_lo, win_hi, eff_start, t_end_opt)
+                            else {
+                                return Ok(false);
+                            };
                             let res = if path.len() == 1 {
-                                callback(dst_node, sk)
+                                callback(dst_node, sk, sub_lo, sub_hi)
                             } else {
                                 traverse_anytime_in_window_checked(
                                     dst_node,
                                     &path[1..],
                                     sort_key_window,
                                     false,
-                                    win_lo,
-                                    win_hi,
+                                    sub_lo,
+                                    sub_hi,
                                     callback,
                                 )
                             };
@@ -504,20 +557,25 @@ pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResu
             }
             EdgeVersionDirection::Forward => {
                 shard_ev
-                    .forward_visit_in_range(local, win_lo, win_hi, |_, _, dst_node, sk| {
-                        if !in_sk_window(sk) || !seen.insert(dst_node) {
+                    .forward_visit_in_range(local, win_lo, win_hi, |t_start, t_end, dst_node, sk| {
+                        if !in_sk_window(sk) {
                             return Ok(true);
                         }
+                        let Some((sub_lo, sub_hi)) =
+                            intersect_window_with_interval(win_lo, win_hi, t_start, t_end)
+                        else {
+                            return Ok(true);
+                        };
                         let res = if path.len() == 1 {
-                            callback(dst_node, sk)
+                            callback(dst_node, sk, sub_lo, sub_hi)
                         } else {
                             traverse_anytime_in_window_checked(
                                 dst_node,
                                 &path[1..],
                                 sort_key_window,
                                 false,
-                                win_lo,
-                                win_hi,
+                                sub_lo,
+                                sub_hi,
                                 callback,
                             )
                         };
@@ -551,16 +609,25 @@ pub(crate) fn traverse_anytime_in_window_checked<F: FnMut(u64, u64) -> TTGenResu
         Some(win_hi),
     )?;
     for entry in entries {
+        let (sub_lo, sub_hi) = match fact_start_ts(entry.dst_node, entry.sort_key) {
+            Some(fts) => {
+                let Some(iv) = intersect_window_with_interval(win_lo, win_hi, fts, None) else {
+                    continue;
+                };
+                iv
+            }
+            None => (win_lo, win_hi),
+        };
         let keep_going = if path.len() == 1 {
-            callback(entry.dst_node, entry.sort_key)?
+            callback(entry.dst_node, entry.sort_key, sub_lo, sub_hi)?
         } else {
             traverse_anytime_in_window_checked(
                 entry.dst_node,
                 &path[1..],
                 sort_key_window,
                 false,
-                win_lo,
-                win_hi,
+                sub_lo,
+                sub_hi,
                 callback,
             )?
         };

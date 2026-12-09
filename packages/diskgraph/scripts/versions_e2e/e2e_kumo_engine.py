@@ -2819,24 +2819,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                 read_tt_df(tt_semc.train_table_path), tau_sec
             ).items()
         }
-        # Independent Python oracle for `anytime_in_window` with row_filter `priority == 'P1'`:
+        # Independent Python oracle for `anytime_in_window` with simultaneous
+        # `∃ t ∈ [fact_ts, win_hi_sec]: edge(t) == gid AND priority(t) == 'P1'`:
         exp_semc = {gid: False for gid in fixture.groups}
         for tid, init in fixture.initial_tickets.items():
             fact_ts = init["created_at"]
             if not (tau_sec < fact_ts <= win_hi_sec):
                 continue
-            # Check if ticket was P1 at any point in (tau_sec, win_hi_sec]
             ticks = [fact_ts] + fixture.version_ticks(tid, fact_ts, win_hi_sec)
-            was_p1 = any(fixture.state_at(tid, t)["priority"] == "P1" for t in ticks)
-            if not was_p1:
-                continue
-            for gid, t_start, t_end in fixture.group_intervals(tid):
-                if gid is None:
-                    continue
-                if t_start <= win_hi_sec and (t_end is None or t_end > tau_sec):
-                    exp_semc[gid] = True
+            for t in ticks:
+                st = fixture.state_at(tid, t)
+                if st["priority"] == "P1" and st["group_id"] is not None:
+                    exp_semc[st["group_id"]] = True
         assert got_semc == exp_semc, f"SemC mismatch: got={got_semc}, exp={exp_semc}"
-        assert got_semc[10] is True and got_semc[20] is True and got_semc[30] is False
+        # T4 was P2 in Group 10, then simultaneously moved to Group 20 & became P1 at day 17.5:
+        # simultaneous semantics must NOT credit Group 10 (G10=False, G20=True, G30=False)!
+        assert got_semc[10] is False and got_semc[20] is True and got_semc[30] is False
         df_semc = fit_and_predict(
             ver_snap,
             q_semc,
@@ -2848,7 +2846,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "versions",
             "SemC. anytime_in_window oracle + fit+predict",
             "PASS",
-            f"oracle matched (G10=True, G20=True, G30=False); scored {len(df_semc)} groups",
+            f"simultaneous oracle matched (G10=False, G20=True, G30=False); scored {len(df_semc)} groups",
         )
 
         # AGG: AVG, MIN, MAX, COUNT_DISTINCT, FIRST, LAST over changed cols + mutable FKs!

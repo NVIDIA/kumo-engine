@@ -3289,6 +3289,7 @@ where
             )?;
         }
         HistorySemantics::AnytimeInWindow => {
+            let mut matched_dsts: HashSet<u64> = HashSet::new();
             traverse_anytime_in_window_checked(
                 entity_node,
                 path,
@@ -3296,7 +3297,10 @@ where
                 true,
                 win_lo,
                 win_hi,
-                &mut |dst, _sk| {
+                &mut |dst, _sk, sub_lo, sub_hi| {
+                    if !anytime_scan_changed_versions && matched_dsts.contains(&dst) {
+                        return Ok(true);
+                    }
                     visit_seq += 1;
                     let cur_visit = visit_seq;
                     visit_matching_versions_anytime_in_window(
@@ -3304,11 +3308,16 @@ where
                         dst,
                         dst_table,
                         entity_cols,
-                        win_lo,
-                        win_hi,
+                        sub_lo,
+                        sub_hi,
                         anytime_scan_changed_versions,
                         &mut row_scratch,
-                        |row| on_row(dst, row, None, cur_visit),
+                        |row| {
+                            if !anytime_scan_changed_versions {
+                                matched_dsts.insert(dst);
+                            }
+                            on_row(dst, row, None, cur_visit)
+                        },
                     )
                 },
             )?;
@@ -3775,8 +3784,7 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
             let dedup_per_row = plan.has_temporal
                 && plan.history_semantics == HistorySemantics::AnytimeInWindow
                 && target_col_is_changed;
-            let mut last_visit_id = 0u64;
-            let mut row_seen_hashes: HashSet<u64> = HashSet::new();
+            let mut row_seen_pairs: HashSet<(u64, u64)> = HashSet::new();
 
             let in_clock = visit_matching_rows(
                 plan,
@@ -3791,11 +3799,7 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
                 observation_ts,
                 anchor_tau,
                 target_col_is_changed,
-                |_dst, dst_row, tick, visit_id| {
-                    if dedup_per_row && visit_id != last_visit_id {
-                        row_seen_hashes.clear();
-                        last_visit_id = visit_id;
-                    }
+                |dst, dst_row, tick, _visit_id| {
                     if agg.virtual_target_is_changed_at {
                         if let Some(t) = tick {
                             let h = hash_i64(t);
@@ -3823,7 +3827,7 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
                                 MulticatToken::Int(n) => hash_i64(*n),
                                 MulticatToken::Legacy(v) => hash_value(v),
                             };
-                            if dedup_per_row && !row_seen_hashes.insert(h) {
+                            if dedup_per_row && !row_seen_pairs.insert((dst, h)) {
                                 return values.len() < limit;
                             }
                             match seen.entry(h) {
@@ -3863,7 +3867,7 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
                             }
                         }
                         let h = hash_value(&val);
-                        if dedup_per_row && !row_seen_hashes.insert(h) {
+                        if dedup_per_row && !row_seen_pairs.insert((dst, h)) {
                             return Ok(values.len() < limit);
                         }
                         match seen.entry(h) {
