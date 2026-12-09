@@ -535,37 +535,38 @@ fn forward_and_reverse_dest_sort_keys_match_base_csr_and_order_correctly() -> Re
     ])?;
     fx.build_i64("members", &[(1, "group_id", Some("10"), Some("20"), 600_000)], &mut_fk_opts(None))?;
 
-    let reader = fx.open()?;
-    let (members_r, groups_r) = (reader.table("members").unwrap(), reader.table("groups").unwrap());
-    assert!(reader.edge_versions(FWD_REL).unwrap().has_sort_key());
-    assert!(reader.edge_versions(REV_REL).unwrap().has_sort_key());
+    {
+        let reader = fx.open()?;
+        let (members_r, groups_r) = (reader.table("members").unwrap(), reader.table("groups").unwrap());
+        assert!(reader.edge_versions(FWD_REL).unwrap().has_sort_key());
+        assert!(reader.edge_versions(REV_REL).unwrap().has_sort_key());
 
-    let (m1, m2, m3) = (node_i64(&members_r, 1)?, node_i64(&members_r, 2)?, node_i64(&members_r, 3)?);
-    let (g10, g20) = (node_i64(&groups_r, 10)?, node_i64(&groups_r, 20)?);
+        let (m1, m2, m3) = (node_i64(&members_r, 1)?, node_i64(&members_r, 2)?, node_i64(&members_r, 3)?);
+        let (g10, g20) = (node_i64(&groups_r, 10)?, node_i64(&groups_r, 20)?);
 
-    let g10_sk = base_csr_edges(&members_r, m3, FWD_REL)?[0].1;
-    let g20_sk = base_csr_edges(&members_r, m2, FWD_REL)?[0].1;
-    assert_ne!(g10_sk, g20_sk);
-    assert_eq!(forward_override(&reader, FWD_REL, &members_r, m1, 599)?, Some(Some((g10, g10_sk))));
-    assert_eq!(forward_override(&reader, FWD_REL, &members_r, m1, 600)?, Some(Some((g20, g20_sk))));
+        let g10_sk = base_csr_edges(&members_r, m3, FWD_REL)?[0].1;
+        let g20_sk = base_csr_edges(&members_r, m2, FWD_REL)?[0].1;
+        assert_ne!(g10_sk, g20_sk);
+        assert_eq!(forward_override(&reader, FWD_REL, &members_r, m1, 599)?, Some(Some((g10, g10_sk))));
+        assert_eq!(forward_override(&reader, FWD_REL, &members_r, m1, 600)?, Some(Some((g20, g20_sk))));
 
-    let base_g20_rev = base_csr_edges(&groups_r, g20, REV_REL)?;
-    let m2_sk = base_g20_rev.iter().find(|&&(s, _)| s == m2).unwrap().1;
-    let m1_sk = base_g20_rev.iter().find(|&&(s, _)| s == m1).unwrap().1;
-    let m3_sk = base_csr_edges(&groups_r, g10, REV_REL)?.iter().find(|&&(s, _)| s == m3).unwrap().1;
+        let base_g20_rev = base_csr_edges(&groups_r, g20, REV_REL)?;
+        let m2_sk = base_g20_rev.iter().find(|&&(s, _)| s == m2).unwrap().1;
+        let m1_sk = base_g20_rev.iter().find(|&&(s, _)| s == m1).unwrap().1;
+        let m3_sk = base_csr_edges(&groups_r, g10, REV_REL)?.iter().find(|&&(s, _)| s == m3).unwrap().1;
 
-    let rev_meta = reader.metadata().edge_relations.iter().find(|r| r.name == REV_REL).unwrap();
-    let rev_dec = SortKeyDecoder::new(rev_meta.dest_sort_key.as_ref().unwrap());
-    for &(dst, tau, want) in &[
-        (g10, 599, &[(m1, m1_sk), (m3, m3_sk)][..]),
-        (g20, 599, &[(m2, m2_sk)]),
-        (g10, 600, &[(m3, m3_sk)]),
-        (g20, 600, &[(m2, m2_sk), (m1, m1_sk)]),
-        (g20, 400, &[]),
-    ] {
-        assert_eq!(reverse_edges_at(&reader, REV_REL, &groups_r, dst, tau, Some(&rev_dec))?, Some(want.to_vec()));
+        let rev_meta = reader.metadata().edge_relations.iter().find(|r| r.name == REV_REL).unwrap();
+        let rev_dec = SortKeyDecoder::new(rev_meta.dest_sort_key.as_ref().unwrap());
+        for &(dst, tau, want) in &[
+            (g10, 599, &[(m1, m1_sk), (m3, m3_sk)][..]),
+            (g20, 599, &[(m2, m2_sk)]),
+            (g10, 600, &[(m3, m3_sk)]),
+            (g20, 600, &[(m2, m2_sk), (m1, m1_sk)]),
+            (g20, 400, &[]),
+        ] {
+            assert_eq!(reverse_edges_at(&reader, REV_REL, &groups_r, dst, tau, Some(&rev_dec))?, Some(want.to_vec()));
+        }
     }
-    drop(reader);
 
     // Mutating sort key column itself must still be refused
     let err = fx

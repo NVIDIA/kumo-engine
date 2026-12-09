@@ -692,22 +692,23 @@ fn atomic_publish_with_staging_and_graph_reader_integration() -> Result<()> {
 
     publish("v1", 1)?;
     let meta_path = index_root.join("index_metadata.json");
-    let reader1 = GraphIndexReader::open(&meta_path, &index_root)?;
-    assert!(reader1.has_versions() && reader1.has_edge_versions());
-    assert_eq!(reader1.all_edge_versions().len(), 2);
-    assert_eq!(reader1.edge_versions(FWD_REL).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
-    let orders_tbl = reader1.table("Orders").unwrap();
-    assert!(!orders_tbl.has_versions() && orders_tbl.has_edge_versions());
-    assert_eq!(orders_tbl.edge_versions_for_relation(0).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
-    let users_tbl = reader1.table("Users").unwrap();
-    assert!(users_tbl.has_versions() && users_tbl.has_edge_versions());
-    let mut out = Vec::new();
-    assert_eq!(users_tbl.shard_versions(0).unwrap().row(&decoder, 1, 1, &base_user_row, &mut out)?, encode_user("v1"));
-    drop(reader1);
+    {
+        let reader1 = GraphIndexReader::open(&meta_path, &index_root)?;
+        assert!(reader1.has_versions() && reader1.has_edge_versions());
+        assert_eq!(reader1.all_edge_versions().len(), 2);
+        assert_eq!(reader1.edge_versions(FWD_REL).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
+        let orders_tbl = reader1.table("Orders").unwrap();
+        assert!(!orders_tbl.has_versions() && orders_tbl.has_edge_versions());
+        assert_eq!(orders_tbl.edge_versions_for_relation(0).unwrap().shard(0).unwrap().forward_at(2, 150)?, Some((1, 0)));
+        let users_tbl = reader1.table("Users").unwrap();
+        assert!(users_tbl.has_versions() && users_tbl.has_edge_versions());
+        let mut out = Vec::new();
+        assert_eq!(users_tbl.shard_versions(0).unwrap().row(&decoder, 1, 1, &base_user_row, &mut out)?, encode_user("v1"));
+    }
 
     // Atomic generation 2 swap replaces both node and edge versions
     publish("v2", 3)?;
-    out.clear();
+    let mut out = Vec::new();
     assert_eq!(
         TableVersions::load_all(&index_root, &metadata)?["Users"]
             .shard(0)

@@ -1035,6 +1035,7 @@ impl ReverseBucket {
                     },
                 });
             }
+            drop(reader);
             let _ = std::fs::remove_file(path);
         }
         out.extend(self.mem);
