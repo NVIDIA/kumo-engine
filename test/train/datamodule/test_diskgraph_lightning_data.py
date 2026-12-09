@@ -2904,13 +2904,13 @@ def _rhs_dm(
     )
 
 
-def test_rhs_val_dataloader_noderange_kwargs_and_ordering(
+def test_rhs_val_dataloader_noderange_kwargs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
     """rhs_val_dataloader seeds the target type over [0, num_rhs) in
     NodeRange mode at the val seed time (converted ns -> index seconds),
-    single-worker, in-order, no drop_last / no replay."""
+    with no dropped tail or replay."""
     calls = _install_fake_diskgraph(monkeypatch)
     # 2_000_000_000 ns == 2 s.
     dm = _rhs_dm(
@@ -2920,9 +2920,6 @@ def test_rhs_val_dataloader_noderange_kwargs_and_ordering(
 
     # __len__ covers all RHS nodes: ceil(5 / 2) == 3 batches, no drop_last.
     assert len(loader) == 3
-    # MIPS-ordering contract enforced on the loader / iterable.
-    assert loader.num_workers == 0
-    assert loader.dataset.shuffle is False
     assert loader.dataset.drop_last is False
     assert loader.dataset.replay is False
     assert loader.dataset.num_seeds == 5
@@ -2934,9 +2931,6 @@ def test_rhs_val_dataloader_noderange_kwargs_and_ordering(
     assert kwargs["drop_last"] is False
     assert kwargs["rhs_seed_node_type"] == "User"
     assert kwargs["rhs_seed_time"] == 2  # 2_000_000_000 ns -> 2 s
-    # Single shard (num_workers=0 -> the iterable runs as 1 worker).
-    assert kwargs["num_workers"] == 1
-    assert kwargs["worker_id"] == 0
 
 
 def test_rhs_val_dataloader_static_seed_time_fallback(
@@ -3031,17 +3025,16 @@ def test_predict_only_static_bundle_zero_sentinel_seed_time(
     assert calls["kwargs"]["rhs_seed_time"] == 0
 
 
-def test_rhs_dataloader_covers_node_ids_in_order_with_seed_time_and_bs(
+def test_rhs_dataloader_covers_node_ids_with_seed_time_and_bs(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    """The RHS batches cover seed-table ids exactly once IN ORDER, and each
+    """The RHS batches cover seed-table ids exactly once, and each
     batch exposes ``seed_time`` + ``batch_size`` on the target type so
     ``init_mips_structure`` can read them."""
-    # Emit the full [0,5) range as three in-order batches on the "test" stage.
     _install_fake_diskgraph(
         monkeypatch,
-        batch_input_ids_by_stage={"test": [[0, 1], [2, 3], [4]]},
+        batch_input_ids_by_stage={"test": [[4], [2, 3], [0, 1]]},
     )
     dm = _rhs_dm(
         _rhs_lp_manifest(tmp_path, num_rhs=5, test_time_ns=3_000_000_000))
@@ -3051,8 +3044,8 @@ def test_rhs_dataloader_covers_node_ids_in_order_with_seed_time_and_bs(
     orig_to_hetero = dm._to_hetero
 
     def _collate(batch: Any) -> Any:
-        ids = batch.task.input_ids.to_pylist()
-        batch.task.seed_timestamps = pa.array([3] * len(ids), type=pa.int64())
+        seed_count = len(batch.task.input_ids)
+        batch.task.seed_timestamps = pa.array([3] * seed_count, type=pa.int64())
         return orig_to_hetero(batch)
 
     dm._to_hetero = _collate  # type: ignore[method-assign]
@@ -3067,7 +3060,7 @@ def test_rhs_dataloader_covers_node_ids_in_order_with_seed_time_and_bs(
         assert torch.all(hetero["User"].seed_time == 3 * 1_000_000_000)
         seen_stage_ids.extend(hetero["User"].input_id.tolist())
 
-    assert seen_stage_ids == [10, 11, 12, 13, 14]
+    assert sorted(seen_stage_ids) == [10, 11, 12, 13, 14]
 
 
 def test_rhs_dataloader_seed_time_on_distinct_target_type(
@@ -3113,54 +3106,6 @@ def test_rhs_dataloader_seed_time_on_distinct_target_type(
         assert torch.all(hetero["Item"].seed_time == 3 * 1_000_000_000)
         assert int(
             hetero["Item"].seed_time.numel()) == hetero["Item"].batch_size
-
-
-def test_rhs_loader_ordering_guard_fires_on_shuffle(tmp_path) -> None:
-    """The MIPS-ordering guard rejects a misconfigured RHS loader (shuffle)."""
-    dm = _rhs_dm(
-        _rhs_lp_manifest(tmp_path, num_rhs=4, test_time_ns=1_000_000_000))
-    bad = DataLoader(
-        DiskgraphTaskBatchIterable(
-            manifest_path="/tmp/runtime_manifest.json",
-            stage="test",
-            sampling_plan=SamplingPlan(),
-            batch_size=2,
-            shuffle=True,  # violates the contract
-            drop_last=False,
-            base_seed=0,
-            shuffle_state=dm._shuffle_state,
-            num_seeds=4,
-            replay=False,
-        ),
-        batch_size=None,
-        num_workers=0,
-    )
-    with pytest.raises(AssertionError, match="must not shuffle"):
-        dm._assert_rhs_loader_ordering(bad)
-
-
-def test_rhs_loader_ordering_guard_fires_on_num_workers(tmp_path) -> None:
-    """The guard rejects a multi-worker RHS loader (breaks in-order cat)."""
-    dm = _rhs_dm(
-        _rhs_lp_manifest(tmp_path, num_rhs=4, test_time_ns=1_000_000_000))
-    bad = DataLoader(
-        DiskgraphTaskBatchIterable(
-            manifest_path="/tmp/runtime_manifest.json",
-            stage="test",
-            sampling_plan=SamplingPlan(),
-            batch_size=2,
-            shuffle=False,
-            drop_last=False,
-            base_seed=0,
-            shuffle_state=dm._shuffle_state,
-            num_seeds=4,
-            replay=False,
-        ),
-        batch_size=None,
-        num_workers=2,
-    )
-    with pytest.raises(AssertionError, match="num_workers=0"):
-        dm._assert_rhs_loader_ordering(bad)
 
 
 def test_rhs_dataloader_raises_when_num_rhs_zero(

@@ -221,6 +221,76 @@ def _static_eval_batch(batch_size: int = 2) -> HeteroData:
     return batch
 
 
+@pytest.mark.parametrize(
+    'valid_rhs_ids, expected',
+    [
+        (None, [0.0, 1.0, 2.0, 3.0, 4.0]),
+        ([1, 4], [1.0, 4.0]),
+    ],
+)
+def test_init_mips_structure_places_embeddings_by_rhs_id(
+    valid_rhs_ids: list[int] | None,
+    expected: list[float],
+) -> None:
+    """Build the retrieval index by ID when RHS batches arrive out of order.
+
+    Args:
+        valid_rhs_ids: Catalog IDs to include, or None for the full catalog.
+        expected: Embedding values in index row order.
+    """
+    model = _make_module('margin')
+    model.num_rhs_nodes = 5
+    valid_rhs = None if valid_rhs_ids is None else torch.tensor(valid_rhs_ids)
+    batches = []
+    for seed_ids in ([4], [2, 3], [0, 1]):
+        batch = HeteroData()
+        batch['RHS'].batch_size = len(seed_ids)
+        batch['RHS'].n_id = torch.tensor([*seed_ids, 0])
+        batch['RHS'].seed_time = torch.zeros(len(seed_ids), dtype=torch.long)
+        batch['RHS'].tf = batch['RHS'].n_id.float().unsqueeze(1)
+        batch['RHS'].batch = torch.tensor([*range(len(seed_ids)), 0])
+        batches.append(batch)
+    datamodule = SimpleNamespace(rhs_val_dataloader=lambda: batches)
+
+    with (
+        patch.object(LinkGNNLightningModule, 'datamodule', datamodule),
+        patch.object(LinkGNNLightningModule, 'valid_rhs_node_idx', valid_rhs),
+        patch('kumo_core.train.link_gnn_module.require_faiss'),
+        patch.object(model, 'forward', side_effect=lambda features, *_, **__: features),
+        patch.object(model.head, 'rhs_forward', side_effect=torch.nn.Identity()),
+        patch.object(model, 'init_mips_index') as init_index,
+    ):
+        model.init_mips_structure(TrainingStage.VAL)
+
+    init_index.assert_called_once()
+    assert torch.equal(
+        init_index.call_args.args[0], torch.tensor(expected).unsqueeze(1)
+    )
+
+
+def test_init_mips_structure_rejects_duplicate_rhs_ids() -> None:
+    """A duplicate and a missing seed can leave the total batch size unchanged."""
+    model = _make_static_module()
+    model.num_rhs_nodes = 2
+    batch = HeteroData()
+    batch['RHS'].batch_size = 2
+    batch['RHS'].n_id = torch.tensor([0, 0])
+    batch['RHS'].tf = torch.ones(2, 8)
+    batch['RHS'].batch = torch.arange(2)
+    datamodule = SimpleNamespace(rhs_test_dataloader=lambda: [batch])
+
+    with (
+        patch.object(LinkGNNLightningModule, 'datamodule', datamodule),
+        patch('kumo_core.train.link_gnn_module.require_faiss'),
+        patch.object(model, 'forward', return_value={'RHS': torch.ones(2, 8)}),
+        patch.object(model, 'init_mips_index') as init_index,
+        pytest.raises(RuntimeError, match='every catalog node exactly once'),
+    ):
+        model.init_mips_structure(TrainingStage.TEST)
+
+    init_index.assert_not_called()
+
+
 @pytest.mark.parametrize('candidates, expected', [
     (None, [0, 2, 4]),
     ([2, 4, 5], [2, 4]),

@@ -141,7 +141,7 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
         return datamodule
 
     @torch.no_grad()
-    def init_mips_structure(self, stage: TrainingStage):
+    def init_mips_structure(self, stage: TrainingStage) -> None:
         r"""Link-level prediction function to initialize a MIPS data structure
         on the RHS embedding nodes to quickly find the nearest neighbors from
         LHS embeddings. This function is executed at the beginning of
@@ -151,7 +151,11 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
 
         Args:
             stage (TrainingStage): The stage for which the MIPS structure is
-                computed. VAL, TEST or PRED
+                computed. VAL, TEST or PRED.
+
+        Raises:
+            ValueError: If the stage does not support RHS retrieval.
+            RuntimeError: If the loader does not cover every RHS node exactly once.
         """
 
         require_faiss(self.device)
@@ -166,14 +170,18 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
             raise ValueError(
                 f'{stage} stage is invalid for init_mips_structure()')
 
-        outs = []
+        num_rhs_nodes = self.num_rhs_nodes
+        emb: Tensor | None = None
+        seen = torch.zeros(num_rhs_nodes, dtype=torch.bool, device=self.device)
+        num_seeds = 0
         for batch in loader:
             # Fixed RHS seed time (set by rhs_dataloader), not the train-table time.
             batch = batch.to(self.device)
+            rhs = batch[self.rhs_name]
             seed_time: Tensor | None = None
             if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
-                seed_time = batch[self.rhs_name].seed_time
-            batch_size = batch[self.rhs_name].batch_size
+                seed_time = rhs.seed_time
+            batch_size = rhs.batch_size
             out_dict = self(
                 batch.tf_dict,
                 batch.collect('edge_index', allow_empty=True),
@@ -181,14 +189,20 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
                 batch.batch_dict,
                 seed_time=seed_time,
             )
-            out = out_dict[self.rhs_name][:batch_size]
-            out = self.head.rhs_forward(out)
-            outs.append(out)
+            out = self.head.rhs_forward(out_dict[self.rhs_name][:batch_size])
+            node_ids = rhs.n_id[:batch_size]
+            if emb is None:
+                emb = out.new_empty((num_rhs_nodes, out.size(1)))
+            emb.index_copy_(0, node_ids, out)
+            seen.index_fill_(0, node_ids, True)
+            num_seeds += node_ids.numel()
 
-        emb = torch.cat(outs, dim=0)
-        # TT-NG temporal LP: the rhs_*_dataloader yields the full catalog in
-        # node-id order, so restrict the MIPS index to RHS valid at the seed
-        # time (set in on_evaluation_start).
+        if emb is None or num_seeds != num_rhs_nodes or not seen.all().item():
+            raise RuntimeError(
+                'RHS dataloader must embed every catalog node exactly once.'
+            )
+
+        # Select by catalog node ID to match the mapping used after search.
         if self.valid_rhs_node_idx is not None:
             emb = emb.index_select(0, self.valid_rhs_node_idx.to(emb.device))
         self.init_mips_index(emb)

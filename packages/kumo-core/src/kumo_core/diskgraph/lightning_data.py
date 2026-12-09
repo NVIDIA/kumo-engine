@@ -2314,10 +2314,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
     # RHS dataloaders for the two-tower MIPS structure: seed [0, num_rhs) of the
     # target type at the stage's FIXED query time via the engine's NodeRange mode.
     #
-    # MIPS-ordering contract: init_mips_structure cats batches in order assuming
-    # row i == node-id i, so seeds must be [0, num_rhs) with no gaps/reorder/drop
-    # (num_workers=0, no shuffle/drop_last/replay; enforced by
-    # _assert_rhs_loader_ordering).
+    # Every catalog node must be seeded once. MIPS places embeddings by node ID.
 
     def rhs_val_dataloader(self) -> DataLoader:
         """RHS MIPS dataloader for VAL — fixed seed time = ``val_time``."""
@@ -2398,32 +2395,10 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         ns = int(seed_time.reshape(-1)[0].item())
         return ns // _NP_UNIT_TO_NS_DIVISOR[self.index_np_time_unit]
 
-    @staticmethod
-    def _assert_rhs_loader_ordering(loader: DataLoader) -> None:
-        """Guard the MIPS-ordering contract (row i == node-id i): single worker,
-        no shuffle, no dropped tail."""
-        if loader.num_workers != 0:
-            raise AssertionError(
-                "RHS MIPS dataloader requires num_workers=0 (in-order, single "
-                f"shard) for the position==node-id contract; got "
-                f"{loader.num_workers}")
-        ds = loader.dataset
-        if getattr(ds, "shuffle", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not shuffle (position==node-id)")
-        if getattr(ds, "drop_last", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not drop the last partial batch "
-                "(it would truncate the RHS index)")
-        if getattr(ds, "replay", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not use the train replay path")
-
     def _make_rhs_dataloader(self, seed_time: "Any | None",
                              stage: str) -> DataLoader:
         """Build a NodeRange RHS dataloader seeding ``[0, num_rhs)`` of the
-        target node type at a fixed ``seed_time``. See the MIPS-ordering
-        contract block above."""
+        target node type at a fixed ``seed_time``."""
         target_node_type = self.task_manifest.target_node_type
         num_rhs = _num_nodes_for_type(self.task_manifest.graph_runtime_metadata,
                                       target_node_type)
@@ -2467,17 +2442,16 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             replay=False,
             runtime_options=runtime_options,
         )
-        loader = DataLoader(
+        # Lightning opens the main stage iterator before the RHS pass starts.
+        # Run inline to avoid overlapping its worker pool.
+        return DataLoader(
             iterable,
             batch_size=None,
             num_workers=0,
             pin_memory=self.pin_memory,
             persistent_workers=False,
-            collate_fn=lambda batch: self._rhs_to_hetero(
-                batch, target_node_type),
+            collate_fn=lambda batch: self._rhs_to_hetero(batch, target_node_type),
         )
-        self._assert_rhs_loader_ordering(loader)
-        return loader
 
     def _rhs_to_hetero(self, batch: RuntimeBatch, target_node_type: str) -> Any:
         """Collate a NodeRange RHS batch, stamping ``seed_time`` onto the TARGET
