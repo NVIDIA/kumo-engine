@@ -130,3 +130,48 @@ def test_selected_prediction_rows_restore_on_failure(monkeypatch, module):
             raise RuntimeError('forward failed')
     module.predict_dataloader()
     assert 'selected_stage_node_ids' not in calls[-1]['runtime_options']
+
+
+@pytest.mark.parametrize('stage', ['train', 'val', 'test', 'predict'])
+def test_benchmark_drains_stage_without_transfer(monkeypatch, module, stage):
+    calls = []
+    module.pin_memory = True
+
+    def loader():
+        calls.append(module.pin_memory)
+        return iter([1, 2, 3])
+
+    monkeypatch.setattr(module, f'{stage}_dataloader', loader)
+    monkeypatch.setattr(module, 'transfer_batch_to_device',
+                        lambda *args: pytest.fail('device transfer'))
+    monkeypatch.setattr(module, 'shutdown_dataloader_workers',
+                        lambda: calls.append('shutdown'))
+    results = module.benchmark([stage], max_batches=2)
+    assert results[stage].batches == 2
+    assert results[stage].seconds >= 0
+    assert calls == [False, 'shutdown']
+    assert module.pin_memory is True
+
+
+def test_benchmark_cleans_up_on_loader_error(monkeypatch, module):
+    calls = []
+    module.pin_memory = True
+
+    def fail():
+        raise RuntimeError('loader failed')
+
+    monkeypatch.setattr(module, 'train_dataloader', fail)
+    monkeypatch.setattr(module, 'shutdown_dataloader_workers',
+                        lambda: calls.append('shutdown'))
+    with pytest.raises(RuntimeError, match='loader failed'):
+        module.benchmark(['train'], max_batches=1)
+    assert calls == ['shutdown']
+    assert module.pin_memory is True
+
+
+@pytest.mark.parametrize('stages,limit', [
+    ([], 1), (['train', 'train'], 1), (['invalid'], 1), (['train'], 0),
+])
+def test_benchmark_rejects_invalid_request(module, stages, limit):
+    with pytest.raises(ValueError):
+        module.benchmark(stages, max_batches=limit)

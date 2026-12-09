@@ -19,7 +19,7 @@ import threading
 import time
 import warnings
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -1817,6 +1817,13 @@ class _ShutdownWorkerPoolsCallback(pl.Callback):
                 pass
 
 
+@dataclass(frozen=True)
+class DataBenchmarkResult:
+    """Elapsed wall time and completed batches for one data stage."""
+    batches: int
+    seconds: float
+
+
 class DiskgraphLightningDataModule(pl.LightningDataModule):
     """Lightning datamodule over native DiskGraph task batch iterators."""
     _selected_prediction_rows: torch.Tensor | None = None
@@ -2061,6 +2068,39 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         if self._selected_prediction_rows is not None:
             return self.explain_dataloader('pred', self._selected_prediction_rows)
         return self._make_dataloader("predict")
+
+    def benchmark(
+        self, stages: Sequence[str], *, max_batches: int,
+    ) -> dict[str, DataBenchmarkResult]:
+        """Drain bounded data loaders on CPU, without model or device work."""
+        if max_batches < 1:
+            raise ValueError('max_batches must be positive')
+        loaders = {
+            'train': self.train_dataloader,
+            'val': self.val_dataloader,
+            'test': self.test_dataloader,
+            'predict': self.predict_dataloader,
+        }
+        if not stages or len(set(stages)) != len(stages):
+            raise ValueError('stages must be non-empty and unique')
+        if any(stage not in loaders for stage in stages):
+            raise ValueError('stages must be train, val, test, or predict')
+        results: dict[str, DataBenchmarkResult] = {}
+        previous_pin_memory = self.pin_memory
+        self.pin_memory = False
+        try:
+            for stage in stages:
+                started = time.perf_counter()
+                try:
+                    loader = loaders[stage]()
+                    batches = sum(1 for _ in itertools.islice(loader, max_batches))
+                    results[stage] = DataBenchmarkResult(
+                        batches=batches, seconds=time.perf_counter() - started)
+                finally:
+                    self.shutdown_dataloader_workers()
+        finally:
+            self.pin_memory = previous_pin_memory
+        return results
 
     @contextmanager
     def selected_prediction_rows(self, rows: torch.Tensor) -> Iterator[None]:

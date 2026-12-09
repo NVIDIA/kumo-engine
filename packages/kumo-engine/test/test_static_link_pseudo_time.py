@@ -2,7 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os.path as osp
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -250,3 +252,57 @@ def test_stage_visibility_overrides_generic_runtime_options(datamodule):
     })
     for (loader, read), visible in zip(loaders, expected):
         assert read(_batches(loader())) == visible
+
+
+def test_data_benchmark_uses_real_loaders_without_cuda(datamodule, monkeypatch):
+    import torch
+    from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
+    from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
+    from kumo_core.training.config import FitMode
+    from kumo_core.types import TaskType
+
+    def unexpected_cuda(*args, **kwargs):
+        pytest.fail('benchmark attempted to initialize CUDA')
+
+    monkeypatch.setattr(torch.cuda, '_lazy_init', unexpected_cuda)
+    monkeypatch.setattr(DiskgraphLightningDataModule, 'transfer_batch_to_device',
+                        unexpected_cuda)
+    trainer = DiskgraphNestedTrainer.__new__(DiskgraphNestedTrainer)
+    trainer._fully_initialized = False
+    trainer.diskgraph_task_dataset_bundle_dir = osp.dirname(
+        datamodule.task_manifest.manifest_path)
+    trainer.task = SimpleNamespace(task_type=TaskType.STATIC_LINK_PREDICTION)
+    trainer.encoders = None
+    trainer.module_kwargs = None
+    trainer.loader_kwargs = SimpleNamespace(
+        batch_size=16, num_workers=1, pin_memory=True,
+        persistent_workers=False, prefetch_factor=None)
+    trainer.eval_loader_kwargs = None
+    trainer.sampler_kwargs = None
+    trainer.diskgraph_runtime = SimpleNamespace(auto_config=lambda **kwargs: {
+        'num_workers': 1, 'rayon_threads': 1, 'mode': 'fused',
+    })
+    trainer.max_steps_per_epoch = 10
+    trainer.min_steps_per_epoch = 1
+    trainer.max_val_steps = None
+    trainer.max_test_steps = None
+    trainer.fit_mode = FitMode.fit
+    trainer.majority_sampling_ratio = None
+    trainer.weight_mode = None
+    monkeypatch.setattr(trainer, '_configure_model_triple_from_manifest',
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(trainer, '_build_ttng_sampling_plan',
+                        lambda manifest: datamodule.sampling_plan)
+    monkeypatch.setattr(DiskgraphNestedTrainer, 'create_pl_trainer',
+                        unexpected_cuda)
+    monkeypatch.setattr(DiskgraphNestedTrainer, 'create_pl_model', unexpected_cuda)
+
+    results = trainer.benchmark_data(['train', 'val', 'test'], max_batches=1)
+    datamodule = trainer.datamodule
+
+    assert {stage: result.batches for stage, result in results.items()} == {
+        'train': 1, 'val': 1, 'test': 1,
+    }
+    assert all(result.seconds >= 0 for result in results.values())
+    assert not datamodule.active_dataloader_worker_pids
+    assert datamodule.pin_memory

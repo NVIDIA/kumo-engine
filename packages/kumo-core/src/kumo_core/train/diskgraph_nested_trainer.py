@@ -26,6 +26,7 @@ import torch
 from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingMode, SamplingPlan
 
 from kumo_core.diskgraph.lightning_data import (
+    DataBenchmarkResult,
     DiskgraphLightningDataModule,
     suppress_batch_indices_warning,
     suppress_checkpoint_callback_state_warnings,
@@ -891,170 +892,7 @@ class DiskgraphNestedTrainer(Trainer):
         if self._fully_initialized and not self.fit_mode.is_refit:
             return self
 
-        # Mirror Trainer.init normalization: MulticlassClassification with
-        # out_channels=1 is treated as binary.
-        if (self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION
-                and self.head is not None and self.head.out_channels == 1):
-            logger.warning(
-                '[TT-NG] Setting the task type to binary classification '
-                'since there only exists two classes')
-            self.task.task_type = TaskType.BINARY_CLASSIFICATION
-
-        manifest_path = osp.join(self.diskgraph_task_dataset_bundle_dir,
-                                 'manifest.json')
-        tm = task_manifest
-        if tm is None:
-            logger.info('[TT-NG] Loading task-dataset bundle from %s',
-                        manifest_path)
-            tm = DiskgraphTaskManifest.load(manifest_path)
-
-        self._configure_model_triple_from_manifest(
-            tm,
-            time_col_dict_fn=_time_col_dict_from_schema,
-            has_train_table_time_col=_has_train_table_time_col(
-                tm.train_table_columns),
-        )
-
-        mapper_bank = _build_mapper_bank_from_encoders(self.encoders,
-                                                       tm.feature_schema)
-
-        train_batch_size = int(self.loader_kwargs.batch_size)
-        eval_batch_size = int((self.eval_loader_kwargs
-                               or {}).get('batch_size', train_batch_size))
-
-        sampling_plan = self._build_ttng_sampling_plan(tm)
-        logger.info('[TT-NG] Generated dynamic, model-driven sampling plan: %s',
-                    sampling_plan)
-        runtime_options = _runtime_options_from_sampler(self.sampler_kwargs)
-        auto_config = _ttng_diskgraph_runtime_config(
-            getattr(self, "diskgraph_runtime", None),
-            tm.graph_runtime_metadata,
-            sampling_plan,
-            train_batch_size,
-        )
-        if auto_config is not None:
-            self.loader_kwargs.num_workers = auto_config["num_workers"]
-            runtime_options.update(
-                num_threads=auto_config["rayon_threads"],
-                fused=(auto_config["mode"] == "fused"),
-            )
-
-        # Two-tower LP engine negatives (M per anchor); gated to LP + TWO_TOWER
-        # (others use implicit negatives), applied to the train loader only.
-        is_lp = self.task.task_type.is_link_pred
-        module_type = (getattr(self.module_kwargs, "module", None) if getattr(
-            self, "module_kwargs", None) is not None else None)
-        bidirectional_output = bool(
-            is_lp and module_type is not None
-            and getattr(module_type, "use_bidirectional_sampling", False))
-        request_negs = (is_lp and module_type == LinkPredModuleType.TWO_TOWER
-                        and bool(tm.target_node_type))
-        neg_rhs_node_type = tm.target_node_type if request_negs else None
-        neg_amount_m = ((getattr(self.module_kwargs, "rhs_sample_size", None)
-                         or 1) if request_negs else None)
-
-        # Temporally-valid RHS set for ShallowRHS / Hybrid temporal LP; the
-        # datamodule builds the provider lazily. None for non-LP.
-        rhs_node_type = (tm.target_node_type if is_lp else None)
-        unix_start_offset = getattr(self.task, 'unix_start_offset', None)
-        unix_end_offset = getattr(self.task, 'unix_end_offset', None)
-
-        # Seed off entity_node_id for every task type; LP also reads positive
-        # labels off target_node_ids.
-        resolve_entity_node_type = tm.seed_node_type
-        resolve_target_node_type = (tm.target_node_type if is_lp else None)
-        target_encoder = (None if is_lp or getattr(
-            self.encoders, 'target', None) is None else self.target_encoder)
-
-        weighted_seed_sampling: dict[str, float | bool] | None = None
-        self.majority_sampling_weights = None
-        has_weight_column = _has_train_table_weight_column(tm)
-        if not getattr(self, '_prediction_mode', False):
-            majority_sampling_weights = None
-            if self.majority_sampling_ratio is not None:
-                if self.weight_mode not in {
-                        WeightMode.SAMPLE,
-                        WeightMode.WEIGHTED_LOSS,
-                }:
-                    raise NotImplementedError(
-                        '[TT-NG] majority_sampling_ratio requires '
-                        'WeightMode.SAMPLE or WeightMode.WEIGHTED_LOSS on the '
-                        'TT-NG path.')
-                sample_mode = self.weight_mode == WeightMode.SAMPLE
-                if sample_mode:
-                    target_distribution = (
-                        _binary_distribution_from_stage_label_index(
-                            tm.runtime_manifest_path, 'train'))
-                else:
-                    target_distribution = _binary_distribution_from_stats(
-                        tm.stats)
-                if target_distribution is None:
-                    source = ('train-stage binary_label_index counts'
-                              if sample_mode else
-                              'binary target_distribution in the task-dataset '
-                              'stats sidecar')
-                    raise RuntimeError(
-                        f'[TT-NG] majority_sampling_ratio requires {source}.')
-                majority_sampling_weights = generate_majority_sampling_weight(
-                    self.majority_sampling_ratio,
-                    target_distribution,
-                )
-
-            if self.weight_mode == WeightMode.SAMPLE and (
-                    has_weight_column or majority_sampling_weights is not None):
-                weighted_seed_sampling = {
-                    'use_sample_weights': has_weight_column,
-                }
-                if majority_sampling_weights is not None:
-                    weighted_seed_sampling.update({
-                        'false_weight':
-                        float(majority_sampling_weights.get(False, 1.0)),
-                        'true_weight':
-                        float(majority_sampling_weights.get(True, 1.0)),
-                    })
-            elif self.weight_mode == WeightMode.WEIGHTED_LOSS:
-                self.majority_sampling_weights = majority_sampling_weights
-
-        self.datamodule = DiskgraphLightningDataModule(
-            manifest=tm,
-            mapper_bank=mapper_bank,
-            sampling_plan=sampling_plan,
-            train_batch_size=train_batch_size,
-            eval_batch_size=eval_batch_size,
-            max_steps_per_epoch=self.max_steps_per_epoch,
-            min_steps_per_epoch=self.min_steps_per_epoch,
-            max_val_steps=self.max_val_steps,
-            max_test_steps=self.max_test_steps,
-            train_stages=_train_stages_for_fit_mode(self.fit_mode),
-            runtime_options=runtime_options,
-            runtime_num_workers=getattr(self, '_runtime_num_workers', 1),
-            runtime_worker_id=getattr(self, '_runtime_worker_id', 0),
-            num_workers=self.loader_kwargs.num_workers,
-            pin_memory=self.loader_kwargs.pin_memory,
-            persistent_workers=self.loader_kwargs.persistent_workers,
-            prefetch_factor=self.loader_kwargs.prefetch_factor,
-            task_type=self.task.task_type.value,
-            neg_rhs_node_type=neg_rhs_node_type,
-            neg_amount_m=neg_amount_m,
-            rhs_node_type=rhs_node_type,
-            unix_start_offset=unix_start_offset,
-            unix_end_offset=unix_end_offset,
-            resolve_entity_node_type=resolve_entity_node_type,
-            resolve_target_node_type=resolve_target_node_type,
-            target_encoder=target_encoder,
-            bidirectional_output=bidirectional_output,
-            base_seed=(0 if getattr(self, 'random_state_seed', None) is None
-                       else self.random_state_seed),
-            # Single-timestamp grouping mirrors legacy's TimestampSampler gate,
-            # which requires the module to seed off LHS nodes (shallow_rhs / id /
-            # hybrid; not two_tower). two_tower / non-LP -> use_lhs_node_loader
-            # False -> never grouped.
-            use_lhs_node_loader=bool(
-                is_lp and module_type is not None
-                and getattr(module_type, 'use_lhs_node_loader', False)),
-            weighted_seed_sampling=weighted_seed_sampling,
-        )
-
+        tm = self._init_datamodule(task_manifest=task_manifest)
         self.create_pl_trainer()
 
         # Advance the DLDM shuffle stream per epoch (PL's set_epoch doesn't
@@ -1145,6 +983,186 @@ class DiskgraphNestedTrainer(Trainer):
 
         self._fully_initialized = True
         return self
+
+    def _init_datamodule(
+        self, *, task_manifest: DiskgraphTaskManifest | None = None,
+        prediction_mode: bool = False,
+    ) -> DiskgraphTaskManifest:
+        """Construct the data plane without a Lightning trainer or model."""
+        # Mirror Trainer.init normalization: MulticlassClassification with
+        # out_channels=1 is treated as binary.
+        if (self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION
+                and self.head is not None and self.head.out_channels == 1):
+            logger.warning(
+                '[TT-NG] Setting the task type to binary classification '
+                'since there only exists two classes')
+            self.task.task_type = TaskType.BINARY_CLASSIFICATION
+
+        manifest_path = osp.join(self.diskgraph_task_dataset_bundle_dir,
+                                 'manifest.json')
+        tm = task_manifest
+        if tm is None:
+            logger.info('[TT-NG] Loading task-dataset bundle from %s',
+                        manifest_path)
+            tm = DiskgraphTaskManifest.load(manifest_path)
+
+        self._configure_model_triple_from_manifest(
+            tm,
+            time_col_dict_fn=_time_col_dict_from_schema,
+            has_train_table_time_col=_has_train_table_time_col(
+                tm.train_table_columns),
+        )
+
+        mapper_bank = _build_mapper_bank_from_encoders(self.encoders,
+                                                       tm.feature_schema)
+
+        train_batch_size = int(self.loader_kwargs.batch_size)
+        eval_batch_size = int((self.eval_loader_kwargs
+                               or {}).get('batch_size', train_batch_size))
+
+        sampling_plan = self._build_ttng_sampling_plan(tm)
+        logger.info('[TT-NG] Generated dynamic, model-driven sampling plan: %s',
+                    sampling_plan)
+        runtime_options = _runtime_options_from_sampler(self.sampler_kwargs)
+        auto_config = _ttng_diskgraph_runtime_config(
+            getattr(self, "diskgraph_runtime", None),
+            tm.graph_runtime_metadata,
+            sampling_plan,
+            train_batch_size,
+        )
+        if auto_config is not None:
+            self.loader_kwargs.num_workers = auto_config["num_workers"]
+            runtime_options.update(
+                num_threads=auto_config["rayon_threads"],
+                fused=(auto_config["mode"] == "fused"),
+            )
+
+        # Two-tower LP engine negatives (M per anchor); gated to LP + TWO_TOWER
+        # (others use implicit negatives), applied to the train loader only.
+        is_lp = self.task.task_type.is_link_pred
+        module_type = (getattr(self.module_kwargs, "module", None) if getattr(
+            self, "module_kwargs", None) is not None else None)
+        bidirectional_output = bool(
+            is_lp and module_type is not None
+            and getattr(module_type, "use_bidirectional_sampling", False))
+        request_negs = (is_lp and module_type == LinkPredModuleType.TWO_TOWER
+                        and bool(tm.target_node_type))
+        neg_rhs_node_type = tm.target_node_type if request_negs else None
+        neg_amount_m = ((getattr(self.module_kwargs, "rhs_sample_size", None)
+                         or 1) if request_negs else None)
+
+        # Temporally-valid RHS set for ShallowRHS / Hybrid temporal LP; the
+        # datamodule builds the provider lazily. None for non-LP.
+        rhs_node_type = (tm.target_node_type if is_lp else None)
+        unix_start_offset = getattr(self.task, 'unix_start_offset', None)
+        unix_end_offset = getattr(self.task, 'unix_end_offset', None)
+
+        # Seed off entity_node_id for every task type; LP also reads positive
+        # labels off target_node_ids.
+        resolve_entity_node_type = tm.seed_node_type
+        resolve_target_node_type = (tm.target_node_type if is_lp else None)
+        target_encoder = (None if is_lp or getattr(
+            self.encoders, 'target', None) is None else self.target_encoder)
+
+        weighted_seed_sampling: dict[str, float | bool] | None = None
+        self.majority_sampling_weights = None
+        has_weight_column = _has_train_table_weight_column(tm)
+        if not (prediction_mode or getattr(self, '_prediction_mode', False)):
+            majority_sampling_weights = None
+            if self.majority_sampling_ratio is not None:
+                if self.weight_mode not in {
+                        WeightMode.SAMPLE,
+                        WeightMode.WEIGHTED_LOSS,
+                }:
+                    raise NotImplementedError(
+                        '[TT-NG] majority_sampling_ratio requires '
+                        'WeightMode.SAMPLE or WeightMode.WEIGHTED_LOSS on the '
+                        'TT-NG path.')
+                sample_mode = self.weight_mode == WeightMode.SAMPLE
+                if sample_mode:
+                    target_distribution = (
+                        _binary_distribution_from_stage_label_index(
+                            tm.runtime_manifest_path, 'train'))
+                else:
+                    target_distribution = _binary_distribution_from_stats(
+                        tm.stats)
+                if target_distribution is None:
+                    source = ('train-stage binary_label_index counts'
+                              if sample_mode else
+                              'binary target_distribution in the task-dataset '
+                              'stats sidecar')
+                    raise RuntimeError(
+                        f'[TT-NG] majority_sampling_ratio requires {source}.')
+                majority_sampling_weights = generate_majority_sampling_weight(
+                    self.majority_sampling_ratio,
+                    target_distribution,
+                )
+
+            if self.weight_mode == WeightMode.SAMPLE and (
+                    has_weight_column or majority_sampling_weights is not None):
+                weighted_seed_sampling = {
+                    'use_sample_weights': has_weight_column,
+                }
+                if majority_sampling_weights is not None:
+                    weighted_seed_sampling.update({
+                        'false_weight':
+                        float(majority_sampling_weights.get(False, 1.0)),
+                        'true_weight':
+                        float(majority_sampling_weights.get(True, 1.0)),
+                    })
+            elif self.weight_mode == WeightMode.WEIGHTED_LOSS:
+                self.majority_sampling_weights = majority_sampling_weights
+
+        self.datamodule = DiskgraphLightningDataModule(
+            manifest=tm,
+            mapper_bank=mapper_bank,
+            sampling_plan=sampling_plan,
+            train_batch_size=train_batch_size,
+            eval_batch_size=eval_batch_size,
+            max_steps_per_epoch=self.max_steps_per_epoch,
+            min_steps_per_epoch=self.min_steps_per_epoch,
+            max_val_steps=self.max_val_steps,
+            max_test_steps=self.max_test_steps,
+            train_stages=_train_stages_for_fit_mode(self.fit_mode),
+            runtime_options=runtime_options,
+            runtime_num_workers=getattr(self, '_runtime_num_workers', 1),
+            runtime_worker_id=getattr(self, '_runtime_worker_id', 0),
+            num_workers=self.loader_kwargs.num_workers,
+            pin_memory=self.loader_kwargs.pin_memory,
+            persistent_workers=self.loader_kwargs.persistent_workers,
+            prefetch_factor=self.loader_kwargs.prefetch_factor,
+            task_type=self.task.task_type.value,
+            neg_rhs_node_type=neg_rhs_node_type,
+            neg_amount_m=neg_amount_m,
+            rhs_node_type=rhs_node_type,
+            unix_start_offset=unix_start_offset,
+            unix_end_offset=unix_end_offset,
+            resolve_entity_node_type=resolve_entity_node_type,
+            resolve_target_node_type=resolve_target_node_type,
+            target_encoder=target_encoder,
+            bidirectional_output=bidirectional_output,
+            base_seed=(0 if getattr(self, 'random_state_seed', None) is None
+                       else self.random_state_seed),
+            # Single-timestamp grouping mirrors legacy's TimestampSampler gate,
+            # which requires the module to seed off LHS nodes (shallow_rhs / id /
+            # hybrid; not two_tower). two_tower / non-LP -> use_lhs_node_loader
+            # False -> never grouped.
+            use_lhs_node_loader=bool(
+                is_lp and module_type is not None
+                and getattr(module_type, 'use_lhs_node_loader', False)),
+            weighted_seed_sampling=weighted_seed_sampling,
+        )
+
+        return tm
+
+    def benchmark_data(
+        self, stages: Sequence[str], *, max_batches: int,
+    ) -> dict[str, DataBenchmarkResult]:
+        """Measure batch preparation without creating a trainer or model."""
+        if not self._fully_initialized:
+            self._init_datamodule(
+                prediction_mode=len(stages) == 1 and stages[0] == 'predict')
+        return self.datamodule.benchmark(stages, max_batches=max_batches)
 
     def explain(self, *args: Any, **kwargs: Any) -> tuple[Explainer, ...]:
         """Attach feature access and schema metadata for ``Trainer.explain``."""
