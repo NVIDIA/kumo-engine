@@ -149,12 +149,14 @@ class LocalAutoTrainingRuntime:
         run_name: Optional[str] = None,
         embedding_models: Optional[EmbeddingModelStore] = None,
         accelerator: str = 'auto',
+        cpu_threads: int | None = None,
     ) -> None:
         self.home_dir = str(Path(home_dir))
         self.resolved_task = resolved_task
         self.run_name = run_name
         self.embedding_models = embedding_models
         self.accelerator = accelerator
+        self.cpu_threads = cpu_threads
         self.artifact_runtime = LocalTrainingArtifactRuntime(self.home_dir)
         self.diskgraph_runtime = LocalDiskgraphTrainingRuntime()
         self.explain_runtime = LocalExplainRuntime()
@@ -191,6 +193,7 @@ class LocalAutoTrainingRuntime:
     def trainer_runtime_kwargs(self) -> Dict[str, Any]:
         return {
             'accelerator': self.accelerator,
+            'cpu_threads': self.cpu_threads,
             'artifact_runtime': self.artifact_runtime,
             'diskgraph_runtime': self.diskgraph_runtime,
             'explain_runtime': self.explain_runtime,
@@ -212,6 +215,7 @@ def local_training_bindings(
     embedding_models: Optional[EmbeddingModelStore] = None,
     accelerator: str = 'auto',
     instrumentation: Optional[TrainingInstrumentation] = None,
+    cpu_threads: int | None = None,
 ) -> Any:
     r"""Binds one resolved training input to this process.
 
@@ -229,7 +233,8 @@ def local_training_bindings(
                                          resolved_task=training_input.task,
                                          run_name=run_name,
                                          embedding_models=embedding_models,
-                                         accelerator=accelerator),
+                                         accelerator=accelerator,
+                                         cpu_threads=cpu_threads),
         instrumentation=instrumentation or NoOpTrainingInstrumentation(),
         resolve_vital_artifacts=resolve_vital_artifact_sources,
         # The vital bundle lands beside the run. A platform backend would then

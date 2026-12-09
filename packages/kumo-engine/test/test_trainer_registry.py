@@ -338,8 +338,9 @@ def test_load_reconstructs_trainer_from_published_bundle(
                         model_plan=model_plan, snapshot_id='snap-123',
                         training_table_generation=_generation_plan())
 
-    loaded = (Trainer.load(bundle) if accelerator is None else
-              Trainer.load(bundle, accelerator=accelerator))
+    loaded = (Trainer.load(bundle, cpu_threads=4) if accelerator is None else
+              Trainer.load(bundle, accelerator=accelerator, cpu_threads=4))
+    assert loaded._cpu_threads == 4
     assert loaded._accelerator == (automatic if accelerator in (None, 'auto')
                                    else accelerator)
 
@@ -373,9 +374,12 @@ def test_load_from_connector_fetches_then_uses_local_loader(
     sink.publish_model(None, str(bundle), location=location)
 
     connector = _FakeConnector(sink)
-    loaded = (Trainer.load_from_connector(connector, location=location)
+    loaded = (Trainer.load_from_connector(connector, location=location,
+                                          cpu_threads=4)
               if accelerator is None else Trainer.load_from_connector(
-                  connector, location=location, accelerator=accelerator))
+                  connector, location=location, accelerator=accelerator,
+                  cpu_threads=4))
+    assert loaded._cpu_threads == 4
     assert loaded._accelerator == (automatic if accelerator in (None, 'auto')
                                    else accelerator)
 

@@ -124,6 +124,7 @@ def explain_prediction(
     embedding_models: EmbeddingModelStore | None = None,
     encoders: EncodersConfig | None = None,
     accelerator: str = 'auto',
+    cpu_threads: int | None = None,
     options: PredictionExplanationOptions | None = None,
 ) -> PredictionExplanationResult:
     """Generate cohorts and sampled graphs with bounded prediction replay.
@@ -162,6 +163,7 @@ def explain_prediction(
             explain_runtime=LocalExplainRuntime(),
             embedding_models=embedding_models,
             accelerator=accelerator,
+            cpu_threads=cpu_threads,
         )
         methods: list[ExplainMethod] = []
         if support.cohorts:

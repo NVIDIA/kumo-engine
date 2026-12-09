@@ -70,6 +70,15 @@ def test_derived_model_thresholds_unless_explicit(fitted):
         kumo.ModelManifest(id=parent.id, reconstructed=True))
 
 
+def test_derived_model_keeps_cpu_budget(fitted):
+    trainer, *_ = fitted
+    trainer._cpu_threads = 2
+    child = trainer.result.with_scoring_defaults(
+        kumo.ScoringDefaults(binary_classification_threshold=.75))
+    assert child._trainer._cpu_threads == 2
+    assert kumo.Trainer.load(child.bundle_dir)._cpu_threads is None
+
+
 def test_equal_defaults_give_equal_bundle_ids(fitted):
     trainer, *_ = fitted
     children = [

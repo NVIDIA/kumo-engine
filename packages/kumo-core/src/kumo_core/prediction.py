@@ -551,6 +551,7 @@ class _PredictionWorkerConfig(NamedTuple):
     embedding_models: Optional[EmbeddingModelStore] = None
     ignore_time_col: bool = False
     accelerator: str = 'auto'
+    cpu_threads: int | None = None
     count_edges: Optional[Dict[str, Tuple[float, ...]]] = None
 
 
@@ -581,6 +582,7 @@ def _score_prediction_shard(
         binary_threshold=config.binary_threshold,
         embedding_models=config.embedding_models,
         accelerator=config.accelerator,
+        cpu_threads=config.cpu_threads,
         device=config.devices[worker_id],
     )
     task = trainer.task
@@ -651,6 +653,7 @@ def score_prediction(
     embedding_models: EmbeddingModelStore | None = None,
     encoders: Any = None,
     accelerator: str = 'auto',
+    cpu_threads: int | None = None,
     count_edges: Mapping[str, Tuple[float, ...]] | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
@@ -726,6 +729,7 @@ def score_prediction(
                       if task_options is not None else None),
         embedding_models=embedding_models,
         accelerator=accelerator,
+        cpu_threads=cpu_threads,
         count_edges=None if count_edges is None else dict(count_edges),
     )
     if worker_count == 1:

@@ -54,6 +54,7 @@ def explain_run(
     embedding_models: EmbeddingModelStore | None = None,
     encoders: EncodersConfig | None = None,
     accelerator: str = 'auto',
+    cpu_threads: int | None = None,
 ) -> PredictionExplanations:
     """Record actual prediction identity and preserve completed replay outcomes.
 
@@ -99,6 +100,7 @@ def explain_run(
                 binary_threshold=binary_threshold, task_options=task_options,
                 embedding_models=embedding_models, encoders=encoders,
                 accelerator=accelerator,
+                cpu_threads=cpu_threads,
                 options=(explanations if isinstance(
                     explanations, PredictionExplanationOptions) else None))
         except Exception as error:

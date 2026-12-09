@@ -1176,12 +1176,17 @@ def load_model(
     *,
     target: Any = None,
     accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+    cpu_threads: int | None = None,
 ) -> 'Trainer':
     r"""Restores the `Trainer` of a model `log_model` logged.
 
     Args:
         target: as in `MlflowTracking`.
+        cpu_threads: Optional process-global intra-op thread budget, as in
+            :class:`kumo.engine.Trainer`; chosen independently of the bundle.
     """
+    from kumo_core.cpu_threads import validate_cpu_threads
+    validate_cpu_threads(cpu_threads)
     from kumo.engine._deps import assets_through
     from kumo.engine._scratch import new_run_id, trainer_scratch_dir
     from kumo.engine.trainer.trainer import Trainer, warn_if_other_bundle
@@ -1196,7 +1201,8 @@ def load_model(
     bundle = model.flavors['python_function']['artifacts']['bundle']['path']
     with assets_through(target.assets, local / bundle, _target_hint):
         trainer = Trainer.load(local / bundle, embedding_models,
-                               accelerator=accelerator)
+                               accelerator=accelerator,
+                               cpu_threads=cpu_threads)
     warn_if_other_bundle(model.metadata, trainer)
     return trainer
 
