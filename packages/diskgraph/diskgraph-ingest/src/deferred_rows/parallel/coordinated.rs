@@ -248,3 +248,75 @@ pub(super) fn write_table(
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskgraph_index::reader::ShardReader;
+
+    #[test]
+    fn writer_pauses_at_missing_chunk_and_revisits_an_earlier_chunk() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let mut offsets = OffsetChunkWriter::try_new(&dir.join("offsets.bin"), 2, 2)?;
+        for boundary in [0, 2, 4, 6] {
+            offsets.push(boundary)?;
+        }
+        offsets.finish(3, 0)?;
+        fs::write(dir.join("edges.bin"), [0; 6])?;
+        fs::write(
+            dir.join("build_stats.json"),
+            br#"{"build_stats":{"truncated_nodes":0},"node_edge_stats":{}}"#,
+        )?;
+        let path = dir.join("origins");
+        let bytes: Vec<_> = [1u32, 2, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        fs::write(&path, bytes)?;
+        // SAFETY: the fixture writes the file once and the writer unlinks it after unmapping.
+        let origins = unsafe { Mmap::map(&fs::File::open(&path)?)? };
+        let mut writer = Writer {
+            shard: Some(Shard::open(dir.to_owned(), 0)?),
+            path,
+            origins: Some(origins),
+            spans: vec![
+                Span { chunk: 0, end: 1 },
+                Span { chunk: 1, end: 2 },
+                Span { chunk: 0, end: 3 },
+            ],
+            next: 0,
+            consumed: 0,
+            finished: vec![],
+        };
+        let mut ready = [
+            Some(Payloads {
+                start: 0,
+                data: b"ab".to_vec(),
+                ends: vec![0, 1, 2],
+            }),
+            None,
+        ];
+        writer.advance(&ready, &[])?;
+        assert_eq!(writer.finished, [0]);
+        assert_eq!(writer.consumed, 1);
+        writer.advance(&ready, &[])?;
+        assert_eq!(writer.consumed, 1);
+        ready[1] = Some(Payloads {
+            start: 2,
+            data: b"c".to_vec(),
+            ends: vec![0, 1],
+        });
+        writer.advance(&ready, &[])?;
+        assert_eq!(writer.finished, [0, 1, 0]);
+        assert!(writer.shard.is_none());
+        let reader = ShardReader::open(dir, Arc::new(vec![]), true)?;
+        for (id, expected) in [b"b", b"c", b"a"].into_iter().enumerate() {
+            assert_eq!(
+                reader.edges_for_node(id as u64)?.node_data()?,
+                Some(expected.as_slice())
+            );
+        }
+        Ok(())
+    }
+}
