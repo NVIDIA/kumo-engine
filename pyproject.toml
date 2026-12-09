@@ -128,7 +128,7 @@ constraint-dependencies = ["soupsieve>=4.0; python_full_version >= '3.11.5'"]
 # snowflake-connector-python 4.7.1+ (GHSA-5cc2-282f-jjq2 fix) caps pyarrow<24
 # on all Python 3.14 for a crash that only affects free-threaded 3.14t
 # (snowflakedb/snowflake-connector-python#2934). Kumo runs GIL 3.14 and
-# DiskGraph pins pyarrow 24, so this entry restates the 4.8.1 metadata without
+# locks pyarrow 26, so this entry restates the 4.8.1 metadata without
 # the cap, pinning the connector at 4.8.1. To move it, copy the new release's
 # metadata here. Remove this entry before adopting free-threaded Python.
 [[tool.uv.dependency-metadata]]
