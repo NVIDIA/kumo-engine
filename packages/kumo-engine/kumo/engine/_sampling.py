@@ -6,15 +6,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from filelock import FileLock
 from kumo_core.diskgraph.batch_contract import BatchRequest
@@ -35,11 +36,17 @@ from kumo_core.training.export import read_spec
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 
 from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository
-from kumo.engine._compute_cluster import ComputeCluster, ComputeClusterHandle
+from kumo.engine._compute_cluster import (
+    _DEFAULT_SAMPLING_THREADS,
+    ComputeCluster,
+    ComputeClusterHandle,
+)
 from kumo.engine._scratch import get_scratch_dir
 from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
+
+logger = logging.getLogger(__name__)
 
 
 def prediction_runtime(
@@ -199,37 +206,64 @@ class _ClusterSampler:
         self.sampler.drain()
 
 
-def _stop_samplers(actors: list[SamplerActor]) -> None:
-    """Kill and confirm termination of this context's actors.
+def _stop_samplers(actors: Sequence[SamplerActor]) -> None:
+    """Request termination of owned actors, logging disposal failures.
 
     Args:
         actors: Owned samplers, including actors whose startup failed.
 
-    Raises:
-        TimeoutError: An owned actor has not terminated after five minutes.
-        RuntimeError: Ray cannot terminate or query an owned actor.
+    All actors receive a termination attempt before the bounded wait. Unconfirmed
+    actors are never reused; cleanup cannot replace a completed phase's outcome.
     """
     if not actors:
         return
     ray = get_ray()
-    with ExitStack() as cleanup:
-        for actor in actors:
-            cleanup.callback(ray.kill, actor, no_restart=True)
+    for actor in actors:
+        try:
+            ray.kill(actor, no_restart=True)
+        except (ray.exceptions.RayError, RuntimeError, OSError):
+            logger.warning("Failed to terminate an owned sampling actor", exc_info=True)
     deadline = time.monotonic() + 300
     for actor in actors:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Owned sampling actors did not terminate.")
+                logger.warning("Timed out confirming sampling actor termination")
+                return
             try:
                 ray.get(actor.ready.remote(), timeout=remaining)
             except ray.exceptions.RayActorError:
                 break
-            except ray.exceptions.GetTimeoutError as error:
-                raise TimeoutError(
-                    "Owned sampling actors did not terminate."
-                ) from error
+            except ray.exceptions.GetTimeoutError:
+                logger.warning("Timed out confirming sampling actor termination")
+                return
+            except (ray.exceptions.RayError, RuntimeError, OSError):
+                logger.warning(
+                    "Could not confirm sampling actor termination", exc_info=True
+                )
+                break
             time.sleep(0.05)
+
+
+def _stop_producer_sampling(cluster: ComputeCluster, producer: Any, owner: str) -> None:
+    """Release owned producer state, retiring an uncertain producer for recovery.
+
+    Args:
+        cluster: Runtime owning the serial preparation actor.
+        producer: Ray actor captured when this phase acquired its sampling state.
+        owner: Phase identity fencing stale cleanup requests.
+    """
+    ray = get_ray()
+    try:
+        ray.get(producer.stop_sampling.remote(owner), timeout=300)
+    except (ray.exceptions.RayError, RuntimeError, OSError):
+        with cluster._lock:
+            if cluster.producer is producer:
+                cluster._broken = True
+        logger.warning(
+            "Could not release producer sampling state; recovery required",
+            exc_info=True,
+        )
 
 
 @contextmanager
@@ -272,6 +306,7 @@ def sampling_context(
     ]
     manifest = Path(datamodule.task_manifest.runtime_manifest_path).read_text()
     encoder = datamodule.remote_batch_encoder()
+    threads = cluster.config.sampling_threads or _DEFAULT_SAMPLING_THREADS
     task_digest = sha256(manifest.encode()).hexdigest()
     actors: list[SamplerActor] = []
     with ExitStack() as cleanup:
@@ -282,18 +317,15 @@ def sampling_context(
                 manifest,
                 encoder,
                 datamodule.base_seed,
-                cluster.config.sampling_threads or 1,
+                threads,
             )
             producer = cluster.producer
             owner = uuid.uuid4().hex
-            cleanup.callback(
-                lambda: ray.get(producer.stop_sampling.remote(owner), timeout=300)
-            )
+            cleanup.callback(_stop_producer_sampling, cluster, producer, owner)
             ray.get(producer.start_sampling.remote(table, spec, owner), timeout=300)
             replicas.append(cast(SamplerActor, producer))
         actor_class = ray.remote(_ClusterSampler) if nodes else None
         for node, cpus in nodes:
-            threads = cluster.config.sampling_threads or cpus
             spec = _SamplingSpec(manifest, encoder, datamodule.base_seed, threads)
             assert actor_class is not None
             for _ in range(cpus):
@@ -317,12 +349,23 @@ def sampling_context(
             tuple(replicas),
             task_digest,
             datamodule.base_seed,
-            cluster.config.sampling_threads,
+            threads,
         )
+        failed = False
         try:
             yield
+        except BaseException:
+            failed = True
+            raise
         finally:
             try:
                 datamodule.shutdown_dataloader_workers()
+            except (ray.exceptions.RayError, RuntimeError, OSError):
+                if not failed:
+                    raise
+                logger.warning(
+                    "Failed to drain sampling while handling a phase error",
+                    exc_info=True,
+                )
             finally:
                 datamodule.sampling_backend = None

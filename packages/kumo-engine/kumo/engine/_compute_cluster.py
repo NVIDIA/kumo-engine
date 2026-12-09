@@ -30,6 +30,7 @@ from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
+_DEFAULT_SAMPLING_THREADS = 2
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,8 @@ class ComputeClusterConfig:
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
-        sampling_threads: Native threads per sampler. None uses the node's
-            available CPU count. Each actor reserves one Ray CPU.
+        sampling_threads: Native threads per sampler, defaulting to two.
+            None also uses two. Each actor reserves one Ray CPU.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -47,7 +48,7 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
-    sampling_threads: int | None = None
+    sampling_threads: int | None = _DEFAULT_SAMPLING_THREADS
 
     def __post_init__(self) -> None:
         if self.sampling_threads is not None and (

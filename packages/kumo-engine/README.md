@@ -153,12 +153,11 @@ task manifest to node-local paths, and sample and encode batches using that
 trial's fitted feature and target encoders. The trainer receives encoded batches
 as workers finish. Fit-owned sampler actors stop on success and failure; Ray
 remains active.
-By default, a node with C whole available Ray CPUs runs C actors with C native
-threads each. Each actor reserves one Ray CPU; this intentionally allows C-squared
-native threads on that node. Available CPUs already exclude the producer's
-retained CPU and other reservations. Set
-`ComputeClusterConfig(mlops=cfg, sampling_threads=2)` to use two native threads per
-actor while retaining the same actor count. Use an explicit thread count for
+By default, a node with C whole available Ray CPUs runs C actors with two native
+threads each, for 2C native sampling threads. Each actor reserves one Ray CPU.
+Available CPUs already exclude the producer's retained CPU and other reservations. Set
+`ComputeClusterConfig(mlops=cfg, sampling_threads=4)` to override the native threads
+per actor while retaining the same actor count. Use an explicit thread count for
 controlled performance comparisons. Seeded uniform neighbor sampling does not
 include thread count in its random seed. When no other remote CPU is free, the
 serial preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
@@ -172,8 +171,13 @@ currently requires `Trainer.predict(..., num_workers=1)`: this is one scorer
 process using all sampler actors. Additional scorer subprocesses are rejected.
 Auxiliary RHS loaders and explanations retain their local paths, so graph artifacts
 must remain available on the driver. Without ComputeCluster, local loader worker
-settings are preserved. Cleanup confirms termination of owned sampler actors,
-independently of CPU reservations held by other workloads.
+settings are preserved. Final actor disposal attempts every owned sampler and
+waits for termination independently of other workloads' CPU reservations. Disposal
+failures log warnings and leave successful results or original training errors
+intact. A producer whose sampling state cannot be released is marked for replacement
+before the next operation. Sampling failures and drain failures after an otherwise
+successful phase still fail the operation; a drain failure during error handling
+is logged without replacing the original error.
 
 On Databricks, initialize Ray on the intended compute before calling
 `kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native

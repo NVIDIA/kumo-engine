@@ -103,14 +103,19 @@ optimizer batch order even when each requested graph is reproducible.
 
 The SDK reads Ray's currently available CPU resources once per fit/refit, after
 recovering the producer. For each non-driver live node with C whole free CPUs,
-it starts C actors, each reserving one Ray CPU and using C native threads by
+it starts C actors, each reserving one Ray CPU and using two native threads by
 default. Existing reservations, including the producer's retained CPU, are
 already excluded. `sampling_threads` overrides native threads per actor without
-changing actor count or its one-CPU reservation. This intentionally permits
-C-squared native threads per worker. The resource snapshot can become stale if
+changing actor count or its one-CPU reservation. The default therefore runs
+2C native sampling threads per worker. The resource snapshot can become stale if
 other workloads claim CPUs before actor creation; normal Ray admission and the
-startup timeout still apply. Cleanup confirms that each owned actor terminated;
-it does not wait for aggregate free CPUs, which other workloads can reserve.
+startup timeout still apply. Final disposal attempts to terminate every owned
+actor and confirms termination within a bounded wait. Disposal failures log warnings
+without replacing a successful result or the original phase error. The serial
+producer is marked for recovery if releasing its sampler state fails. Sampling
+errors and required drain barriers remain strict; secondary drain errors are logged
+when a phase is already failing. Cleanup does not wait for aggregate free CPUs,
+which other workloads can reserve.
 
 `DiskgraphTaskBatchIterable` is the common dataset for both paths: its iterator
 returns local `RuntimeBatch` values or already encoded remote `HeteroData` values.

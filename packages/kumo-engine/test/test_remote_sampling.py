@@ -9,13 +9,17 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import Lock
 from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
 import pytest
 from diskgraph.runtime_batch import RuntimeBatch
-from kumo_core.diskgraph.lightning_data import DiskgraphTaskBatchIterable
+from kumo_core.diskgraph.lightning_data import (
+    DiskgraphLightningDataModule,
+    DiskgraphTaskBatchIterable,
+)
 from kumo_core.diskgraph.ray_sampling import SamplerActor
 from kumo_core.task_dataset import TaskDatasetMaterializeResult
 from kumo_core.train.diskgraph_nested_trainer import _sampling_context
@@ -215,14 +219,16 @@ def test_cluster_sampler_restores_before_opening_native_index(
         _sampling._ClusterSampler(handle, table, spec)
 
 
-@pytest.mark.parametrize("threads", [None, 2])
-@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+@pytest.mark.parametrize("threads", [None, 1, 2, 4])
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain", "fit_and_drain"])
+@pytest.mark.parametrize("cleanup_timeout", [False, True])
 @pytest.mark.usefixtures("node_affinity")
 def test_sampling_context_placement_and_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str | None,
     threads: int | None,
+    cleanup_timeout: bool,
 ) -> None:
     """Use free CPUs on heterogeneous workers and clean up every exit path."""
     graph = tmp_path / "graph"
@@ -240,6 +246,11 @@ def test_sampling_context_placement_and_cleanup(
     cluster.producer = Mock()
     cluster.producer.node_id.remote.return_value = "b" * 56
     ray = Mock()
+    ray.exceptions = SimpleNamespace(
+        RayActorError=ConnectionError,
+        GetTimeoutError=TimeoutError,
+        RayError=RuntimeError,
+    )
     ray.get_runtime_context.return_value.get_node_id.return_value = "a" * 56
     ray.nodes.return_value = [
         {"NodeID": node, "Alive": True, "Resources": {"CPU": cpus}}
@@ -250,6 +261,10 @@ def test_sampling_context_placement_and_cleanup(
     def get(value: object, **kwargs: object) -> object:
         if isinstance(value, list) and failure == "startup":
             raise RuntimeError("startup failed")
+        if value is actor.ready.remote.return_value:
+            if cleanup_timeout:
+                raise TimeoutError("cleanup failed")
+            raise ConnectionError("actor terminated")
         return value
 
     ray.get.side_effect = get
@@ -266,32 +281,28 @@ def test_sampling_context_placement_and_cleanup(
     )
     table = ArtifactHandle("ingested_training_table", "fit", "a" * 32, "tables/fit")
 
-    stop = Mock()
-    monkeypatch.setattr(_sampling, "_stop_samplers", stop)
-
     def run() -> None:
         with _sampling.sampling_context(cluster, table, module):
             assert module.sampling_backend.replicas == (actor,) * 5
-            assert module.sampling_backend.num_threads == threads
+            assert module.sampling_backend.num_threads == (threads or 2)
             assert module.num_workers == 4
-            if failure == "drain":
+            if failure in ("drain", "fit_and_drain"):
                 module.shutdown_dataloader_workers.side_effect = RuntimeError(
                     "drain failed"
                 )
-            if failure == "fit":
+            if failure in ("fit", "fit_and_drain"):
                 raise RuntimeError("fit failed")
 
     if failure is None:
         run()
     else:
-        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        expected = "fit" if failure == "fit_and_drain" else failure
+        with pytest.raises(RuntimeError, match=f"{expected} failed"):
             run()
     assert module.sampling_backend is None
-    stop.assert_called_once_with([actor] * 5)
+    assert ray.kill.call_count == 5
     submitted = ray.remote.return_value.options.return_value.remote.call_args_list
-    assert [call.args[2].num_threads for call in submitted] == (
-        [2, 2, 3, 3, 3] if threads is None else [threads] * 5
-    )
+    assert [call.args[2].num_threads for call in submitted] == ([threads or 2] * 5)
     placements = ray.remote.return_value.options.call_args_list
     assert [call.kwargs["scheduling_strategy"].node_id for call in placements] == (
         ["b" * 56] * 2 + ["c" * 56] * 3
@@ -313,12 +324,14 @@ def test_sampling_threads_validation(tmp_path: Path, threads: object) -> None:
 
 @pytest.mark.parametrize("timeout", [False, True])
 def test_sampler_cleanup_waits_for_owned_actors(
-    monkeypatch: pytest.MonkeyPatch, timeout: bool
+    monkeypatch: pytest.MonkeyPatch, timeout: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Other jobs may reserve every CPU after our actors terminate."""
     ray = Mock()
     ray.exceptions = SimpleNamespace(
-        RayActorError=ConnectionError, GetTimeoutError=TimeoutError
+        RayActorError=ConnectionError,
+        GetTimeoutError=TimeoutError,
+        RayError=RuntimeError,
     )
     actor = Mock()
     ray.get.side_effect = (
@@ -328,14 +341,60 @@ def test_sampler_cleanup_waits_for_owned_actors(
     monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
     monkeypatch.setattr(_sampling, "available_node_cpus", query)
     monkeypatch.setattr(_sampling.time, "sleep", Mock())
+    _sampling._stop_samplers([actor])
     if timeout:
-        with pytest.raises(TimeoutError, match="did not terminate"):
-            _sampling._stop_samplers([actor])
+        assert "Timed out confirming sampling actor termination" in caplog.text
     else:
-        _sampling._stop_samplers([actor])
         assert ray.get.call_count == 2
     query.assert_not_called()
     ray.kill.assert_called_once_with(actor, no_restart=True)
+
+
+@pytest.mark.parametrize("kill_fails", [False, True])
+def test_sampler_disposal_is_best_effort_for_all_owned_actors(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kill_fails: bool
+) -> None:
+    """Attempt every kill and preserve outcomes when confirmation or disposal fails."""
+    ray = Mock()
+    ray.exceptions = SimpleNamespace(
+        RayActorError=ConnectionError,
+        GetTimeoutError=TimeoutError,
+        RayError=RuntimeError,
+    )
+    actors = [Mock(), Mock()]
+    ray.kill.side_effect = [RuntimeError("kill failed"), None] if kill_fails else None
+    monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
+    monkeypatch.setattr(_sampling.time, "monotonic", Mock(side_effect=[0, 301]))
+    _sampling._stop_samplers(actors)
+    assert ray.kill.call_count == len(actors)
+    ray.get.assert_not_called()
+    assert "Timed out confirming sampling actor termination" in caplog.text
+    if kill_fails:
+        assert "Failed to terminate an owned sampling actor" in caplog.text
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_failed_producer_release_only_retires_its_own_producer(
+    monkeypatch: pytest.MonkeyPatch,
+    replaced: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Stale cleanup cannot stop or retire a replacement preparation actor."""
+    producer = Mock()
+    cluster = Mock(spec=ComputeCluster)
+    cluster._lock = Lock()
+    cluster._broken = False
+    cluster.producer = Mock() if replaced else producer
+    ray = Mock()
+    ray.exceptions = SimpleNamespace(RayError=RuntimeError)
+    ray.get.side_effect = TimeoutError("release timed out")
+    monkeypatch.setattr(_sampling, "get_ray", lambda: ray)
+    _sampling._stop_producer_sampling(cluster, producer, "owner")
+    producer.stop_sampling.remote.assert_called_once_with("owner")
+    assert cluster._broken is (not replaced)
+    assert "Could not release producer sampling state" in caplog.text
+    if replaced:
+        cluster.producer.stop_sampling.remote.assert_not_called()
 
 
 @pytest.mark.skipif(
@@ -401,20 +460,48 @@ def test_public_fit_uses_remote_sampling(
         topology.add_node(num_cpus=cpus)
     ray.init(address=topology.address, log_to_driver=False)
     original_iter = DiskgraphTaskBatchIterable.__iter__
-    remote_epochs: list[tuple[SamplerActor, ...]] = []
+    pools: set[tuple[SamplerActor, ...]] = set()
+    training_stages: set[tuple[str, ...]] = set()
     remote_stages: set[str] = set()
+    free_cpus: list[dict[str, int]] = []
+    original_cpus = _sampling.available_node_cpus
+    original_context = _sampling.sampling_context
+
+    def available_cpus() -> dict[str, int]:
+        available = original_cpus()
+        free_cpus.append(available)
+        return available
+
+    @contextmanager
+    def observe_pool(
+        cluster: ComputeCluster,
+        table: ArtifactHandle | None,
+        module: DiskgraphLightningDataModule,
+    ) -> Iterator[None]:
+        with original_context(cluster, table, module):
+            driver = ray.get_runtime_context().get_node_id()
+            expected = max(
+                1, sum(cpus for node, cpus in free_cpus[-1].items() if node != driver)
+            )
+            assert module.sampling_backend is not None
+            assert len(module.sampling_backend.replicas) == expected
+            pools.add(module.sampling_backend.replicas)
+            yield
 
     def remote_only(
         self: DiskgraphTaskBatchIterable,
     ) -> Iterator[RuntimeBatch | HeteroData]:
         if not self.runtime_options.get("rhs_seed_node_type"):
             assert self.sampling_backend is not None
+            assert self.sampling_backend.num_threads == 2
             remote_stages.update(self.stages)
             if "train" in self.stages:
-                remote_epochs.append(self.sampling_backend.replicas)
+                training_stages.add(self.stages)
         return original_iter(self)
 
     monkeypatch.setattr(DiskgraphTaskBatchIterable, "__iter__", remote_only)
+    monkeypatch.setattr(_sampling, "available_node_cpus", available_cpus)
+    monkeypatch.setattr(_sampling, "sampling_context", observe_pool)
     try:
         kumo.configure(
             scratch_dir=tmp_path / "scratch",
@@ -442,7 +529,11 @@ def test_public_fit_uses_remote_sampling(
         plan.optimization.max_steps_per_epoch = 3
         trainer = kumo.Trainer(model_plan=plan, accelerator="cpu")
         trainer.fit(rows, snapshot=snapshot)
-        assert len(set(remote_epochs)) == (3 if sum(worker_cpus) > 1 else 1)
+        assert training_stages == {
+            ("train",),
+            ("train", "val"),
+            ("train", "val", "test"),
+        }
         assert trainer.result is not None and trainer.result.metrics
         predictions = trainer.predict(
             snapshot,
@@ -450,13 +541,14 @@ def test_public_fit_uses_remote_sampling(
         )
         assert predictions.num_rows > 0
         assert {"train", "val", "test", "predict"} <= remote_stages
-        for actors in remote_epochs:
-            assert len(actors) == max(1, sum(worker_cpus) - 1)
+        cluster = kumo.compute_cluster()
+        assert cluster is not None
+        for actors in pools:
             for actor in actors:
                 expected = (
-                    ray.exceptions.RayActorError
-                    if sum(worker_cpus) > 1
-                    else ray.exceptions.RayTaskError
+                    ray.exceptions.RayTaskError
+                    if actor is cluster.producer
+                    else ray.exceptions.RayActorError
                 )
                 with pytest.raises(expected):
                     ray.get(actor.ready.remote(), timeout=30)
@@ -467,10 +559,14 @@ def test_public_fit_uses_remote_sampling(
         kumo.configure(scratch_dir=previous_scratch)
 
 
-@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain"])
+@pytest.mark.parametrize("failure", [None, "startup", "fit", "drain", "fit_and_drain"])
+@pytest.mark.parametrize("cleanup_timeout", [False, True])
 @pytest.mark.usefixtures("node_affinity")
 def test_producer_cpu_can_sample_without_another_reservation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+    cleanup_timeout: bool,
 ) -> None:
     """A single-CPU worker reuses its serial preparation actor during fit."""
     manifest = tmp_path / "runtime.json"
@@ -480,7 +576,10 @@ def test_producer_cpu_can_sample_without_another_reservation(
     cluster = Mock(spec=ComputeCluster)
     cluster.config = kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)))
     cluster.handle, cluster.producer = Mock(), Mock()
+    cluster._lock = Lock()
+    cluster._broken = False
     ray = Mock()
+    ray.exceptions = SimpleNamespace(RayError=RuntimeError)
     ray.get_runtime_context.return_value.get_node_id.return_value = "driver"
     ray.nodes.return_value = [
         {"NodeID": "driver", "Alive": True, "Resources": {"CPU": 0}},
@@ -496,6 +595,11 @@ def test_producer_cpu_can_sample_without_another_reservation(
             and value is cluster.producer.start_sampling.remote.return_value
         ):
             raise TimeoutError("startup failed")
+        if (
+            cleanup_timeout
+            and value is cluster.producer.stop_sampling.remote.return_value
+        ):
+            raise TimeoutError("cleanup failed")
         return value
 
     ray.get.side_effect = get
@@ -507,22 +611,24 @@ def test_producer_cpu_can_sample_without_another_reservation(
             cluster.producer.start_sampling.remote.assert_called_once()
             assert (
                 cluster.producer.start_sampling.remote.call_args.args[1].num_threads
-                == 1
+                == 2
             )
-            if failure == "fit":
-                raise RuntimeError("fit failed")
-            if failure == "drain":
+            if failure in ("drain", "fit_and_drain"):
                 module.shutdown_dataloader_workers.side_effect = RuntimeError(
                     "drain failed"
                 )
+            if failure in ("fit", "fit_and_drain"):
+                raise RuntimeError("fit failed")
 
     if failure is None:
         run()
     else:
-        with pytest.raises((RuntimeError, TimeoutError), match=f"{failure} failed"):
+        expected = "fit" if failure == "fit_and_drain" else failure
+        with pytest.raises((RuntimeError, TimeoutError), match=f"{expected} failed"):
             run()
     assert module.sampling_backend is None
     cluster.producer.stop_sampling.remote.assert_called_once()
+    assert cluster._broken is cleanup_timeout
     ray.remote.assert_not_called()
     ray.kill.assert_not_called()
 
