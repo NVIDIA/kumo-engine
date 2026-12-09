@@ -29,6 +29,7 @@ from kumoapi.common import ValidationResponse
 from kumoapi.encoder import EncoderType
 from kumoapi.graph import (
     ColumnKey,
+    ColumnKeyGroup,
     GraphDefinition,
     group_column_relationships,
 )
@@ -70,9 +71,11 @@ from .training.splits import (
     train_table_time,
 )
 from .training.table import (
+    VALID_HISTORY_SEMANTICS,
     TrainTableRequest,
     split_config_from_descriptor,
     split_from_repr,
+    validate_history_semantics,
 )
 from .training.timestamps import (
     default_target_time_range,
@@ -455,6 +458,108 @@ def to_api_graph(graph: NativeGraph) -> Any:
     )
 
 
+def add_virtual_versions_tables(
+    api_graph: GraphDefinition,
+    versioned_tables: Mapping[str, Any],
+) -> GraphDefinition:
+    """Return a copy of ``api_graph`` augmented with read-only ``T__versions`` views.
+
+    Each physical table ``T`` present in ``versioned_tables`` with non-empty
+    ``changed_columns`` or ``mutable_fkeys`` gains a virtual child table
+    ``T__versions(pkey -> T.pkey, changed_at, ...T's non-PK columns)`` for PQL
+    validation only. The base table ``T`` is never modified, and ``T__versions``
+    is never added to DiskGraph ingest or GNN sampling.
+    """
+    if not versioned_tables:
+        return api_graph
+
+    tables = dict(api_graph.tables)
+    col_groups = [
+        ColumnKeyGroup(tuple(group.columns)) for group in api_graph.col_groups
+    ]
+
+    for table_name, info in sorted(versioned_tables.items()):
+        if not isinstance(info, Mapping):
+            continue
+        changed_cols = info.get("changed_columns") or ()
+        mutable_fkeys = info.get("mutable_fkeys") or ()
+        if not changed_cols and not mutable_fkeys:
+            continue
+        base_table = tables.get(table_name)
+        if base_table is None or base_table.pkey is None:
+            continue
+        virtual_name = f"{table_name}__versions"
+        if virtual_name in tables:
+            continue
+
+        pk_name = base_table.pkey
+        pk_col = next(
+            (col for col in base_table.cols if col.name == pk_name),
+            None,
+        )
+        if pk_col is None:
+            continue
+
+        virtual_cols: list[Column] = [
+            Column(
+                name=pk_col.name,
+                stype=Stype.ID,
+                dtype=pk_col.dtype,
+                timestamp_format=pk_col.timestamp_format,
+                multicategorical_delimiter=pk_col.multicategorical_delimiter,
+            ),
+            Column(
+                name="changed_at",
+                stype=Stype.timestamp,
+                dtype=Dtype.time,
+            ),
+        ]
+        for col in base_table.cols:
+            if col.name in (pk_name, "changed_at"):
+                continue
+            virtual_cols.append(
+                Column(
+                    name=col.name,
+                    stype=col.stype,
+                    dtype=col.dtype,
+                    timestamp_format=col.timestamp_format,
+                    multicategorical_delimiter=col.multicategorical_delimiter,
+                ))
+
+        tables[virtual_name] = TableDefinition(
+            cols=virtual_cols,
+            source_table=UnavailableSourceTable(table=virtual_name),
+            pkey=None,
+            time_col="changed_at",
+            end_time_col=None,
+        )
+
+        base_key = ColumnKey(table_name, pk_name)
+        virtual_key = ColumnKey(virtual_name, pk_name)
+        merged = False
+        for index, group in enumerate(col_groups):
+            if base_key in group.columns:
+                if virtual_key not in group.columns:
+                    col_groups[index] = ColumnKeyGroup(
+                        tuple(
+                            sorted(
+                                (*group.columns, virtual_key),
+                                key=lambda key: (key.table_name, key.col_name),
+                            )))
+                merged = True
+                break
+        if not merged:
+            col_groups.append(
+                ColumnKeyGroup(
+                    tuple(
+                        sorted(
+                            (base_key, virtual_key),
+                            key=lambda key: (key.table_name, key.col_name),
+                        ))))
+
+    return GraphDefinition(tables=tables, col_groups=col_groups)
+
+
 @dataclass(frozen=True)
 class PlanGraphColumn:
     """One column in the shape `ModelPlan.validate` reads off a graph."""
@@ -575,6 +680,10 @@ def target_to_entity_paths(
         return []
     target_table, target_key = split_column_fqn(str(target_fkey))
     target_table = _bare_table_name(target_table)
+    if not any(table.name == target_table for table in graph.tables):
+        # Virtual tables (e.g. T__versions) are PQL-only views over an existing
+        # physical table and have no physical graph edges for GNN sampling.
+        return []
     entity_table = _bare_table_name(query.entity_table)
     target_primary_key = graph.table(target_table).primary_key
     entity_fkey = query.query.get_single_target_fkey(lhs=True)
@@ -663,21 +772,42 @@ def resolve_task_type(
     return TaskType.REGRESSION, None
 
 
-def _task_type(query: Any, graph: NativeGraph,
-               forecast_length: int) -> tuple[str, str | None]:
+def _task_type(
+    query: Any,
+    graph: NativeGraph,
+    forecast_length: int,
+    *,
+    api_graph: GraphDefinition | None = None,
+) -> tuple[str, str | None]:
     aggregation = query.get_final_target_aggregation()
     target_column = query.get_final_target_column()
     target_fqn = (str(aggregation._get_target_column_name())
                   if aggregation is not None else None)
     target_name = (target_fqn.rsplit(".", 1)[-1]
                    if target_fqn is not None else None)
+    physical_tables = {table.name for table in graph.tables}
+    target_table = (split_column_fqn(target_fqn)[0]
+                    if target_fqn is not None and target_name != "*" else None)
     foreign_key = (graph.foreign_key(target_fqn)
-                   if target_fqn is not None and target_name != "*" else None)
+                   if target_table is not None and target_table in physical_tables
+                   else None)
     aggregation_target_dtype = None
-    if target_fqn is not None and target_name != "*":
-        target_table, target_name = split_column_fqn(target_fqn)
-        aggregation_target_dtype = graph.table(target_table).column(
-            target_name).dtype
+    if target_table is not None and target_name != "*":
+        if target_table in physical_tables:
+            aggregation_target_dtype = graph.table(target_table).column(
+                target_name).dtype
+        elif api_graph is not None and target_table in api_graph.tables:
+            for col in api_graph.tables[target_table].cols:
+                if col.name == target_name:
+                    aggregation_target_dtype = _enum_value(col.dtype)
+                    break
+        elif target_table.endswith("__versions"):
+            base_table = target_table[:-len("__versions")]
+            if target_name == "changed_at":
+                aggregation_target_dtype = "time"
+            elif base_table in physical_tables:
+                aggregation_target_dtype = graph.table(base_table).column(
+                    target_name).dtype
     task_type, rhs_node_type = resolve_task_type(
         target_is_column=target_column is not None,
         target_dtype=query.target_dtype,
@@ -699,6 +829,8 @@ def _task_type(query: Any, graph: NativeGraph,
 def parse_and_validate_query(
     query_string: str,
     graph: Mapping[str, Any] | NativeGraph,
+    *,
+    virtual_versions: Mapping[str, Any] | None = None,
 ) -> ValidatedNativeQuery:
     """Parse and validate PQL using the same first-party implementation."""
 
@@ -711,8 +843,21 @@ def parse_and_validate_query(
     except ValueError as error:
         raise PredictiveQueryPlanError(str(error)) from None
     problem_type = _enum_value(parsed.problem_type).upper()
+    api_graph = to_api_graph(native_graph)
+    if virtual_versions:
+        graph_is_temporal = any(
+            table.time_column is not None or table.end_time_column is not None
+            for table in native_graph.tables
+        )
+        references_virtual = any(
+            f"{table_name}__versions" in query_string
+            for table_name in virtual_versions
+        )
+        if graph_is_temporal or references_virtual:
+            api_graph = add_virtual_versions_tables(api_graph,
+                                                    virtual_versions)
     validator = PredictiveQueryValidator(
-        graph=to_api_graph(native_graph),
+        graph=api_graph,
         allow_array_targets=problem_type == "RANK",
         allow_timestamp_arrays=False,
     )
@@ -721,7 +866,8 @@ def parse_and_validate_query(
         raise PredictiveQueryPlanError(response.message())
 
     forecast_length = int(query.num_forecasts or 1)
-    task_type, rhs_node_type = _task_type(query, native_graph, forecast_length)
+    task_type, rhs_node_type = _task_type(
+        query, native_graph, forecast_length, api_graph=api_graph)
     entity_table, entity_column = split_column_fqn(query.entity_column)
     rhs_table = (native_graph.table(rhs_node_type)
                  if rhs_node_type is not None else None)
@@ -962,6 +1108,41 @@ def _stat_value(stats: Mapping[str, Any], column: str, kind: str) -> Any:
     return None
 
 
+_UNIT_TO_NANOS = {
+    "nanoseconds": 1,
+    "microseconds": 1_000,
+    "milliseconds": 1_000_000,
+    "seconds": 1_000_000_000,
+    "minutes": 60 * 1_000_000_000,
+    "hours": 3_600 * 1_000_000_000,
+    "days": 86_400 * 1_000_000_000,
+}
+
+
+def _virtual_versions_time_bound(
+    index_path: str,
+    base_table: str,
+) -> tuple[Timestamp, Timestamp] | None:
+    import diskgraph
+
+    info_fn = getattr(diskgraph, "versioned_tables_info", None)
+    if info_fn is None:
+        return None
+    payload = json.loads(info_fn(index_path))
+    entry = (payload.get("tables") or {}).get(base_table)
+    if not isinstance(entry, Mapping):
+        return None
+    min_tick = entry.get("min_changed_at")
+    max_tick = entry.get("max_changed_at")
+    if min_tick is None or max_tick is None:
+        return None
+    unit = str(entry.get("timestamp_unit") or "seconds").lower()
+    scale = _UNIT_TO_NANOS.get(unit)
+    if scale is None:
+        return None
+    return (Timestamp(int(min_tick) * scale), Timestamp(int(max_tick) * scale))
+
+
 def _target_time_bound(aggregation: Any,
                        index_path: str) -> tuple[Timestamp, Timestamp] | None:
     time_column = aggregation.time_col
@@ -970,6 +1151,15 @@ def _target_time_bound(aggregation: Any,
     table_name, column_name = split_column_fqn(str(time_column))
     raw = read_col_stats(index_path, table_name, "full")
     if not raw:
+        if table_name.endswith("__versions") and column_name == "changed_at":
+            base_table = table_name[:-len("__versions")]
+            bounds = _virtual_versions_time_bound(index_path, base_table)
+            if bounds is not None:
+                return bounds
+            raise PredictiveQueryPlanError(
+                f"Virtual versions table {table_name!r} has no recorded "
+                f"change timestamps for base table {base_table!r}"
+            )
         raise PredictiveQueryPlanError(
             f"DiskGraph index has no column stats for {table_name!r}")
     stats = json.loads(raw)
@@ -1474,6 +1664,7 @@ def build_native_pquery_task_plan(
         timestamps: tuple[int, ...] = (),
         supplied_rows: bool = False,
         purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING,
+        history_semantics: str = "window_end",
 ) -> NativePqueryTaskPlan:
     """Resolve task inputs for generated or already-supplied rows.
 
@@ -1540,6 +1731,7 @@ def build_native_pquery_task_plan(
         compiler_options=compiler_options,
         index_path_verified=True,
         start_time=start_time,
+        history_semantics=validate_history_semantics(history_semantics),
     )
     extension_path = os.path.join(graph_index_path, "train_tables", tt_id)
     task_dataset = TaskDatasetMaterializeSpec(
@@ -1574,7 +1766,9 @@ __all__ = [
     "NativeGraphTable",
     "NativePqueryTaskPlan",
     "PredictiveQueryPlanError",
+    "VALID_HISTORY_SEMANTICS",
     "ValidatedNativeQuery",
+    "add_virtual_versions_tables",
     "build_generated_training_task_dataset",
     "build_native_pquery_task_plan",
     "latest_temporal_timestamp",
@@ -1583,4 +1777,5 @@ __all__ = [
     "resolve_query_forecast",
     "stable_fingerprint",
     "to_api_graph",
+    "validate_history_semantics",
 ]

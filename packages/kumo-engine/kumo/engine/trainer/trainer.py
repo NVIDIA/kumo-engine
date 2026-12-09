@@ -1092,6 +1092,8 @@ def _materialize_prediction(prediction_table: PredictionTable,
         tt_id=ingest_tt_id,
         task_dataset=task_dataset,
         compiler_options=prediction_table.compiler_options,
+        history_semantics=getattr(prediction_table, 'history_semantics',
+                                  'window_end'),
     )
     generated = GeneratedPredictionTable(
         staging_dir=str(prediction_table.staging_dir),
@@ -1180,9 +1182,15 @@ class Trainer:
         self._snapshot_id: Optional[str] = None
         self._graph_config: Optional[Dict[str, Any]] = None
         self._timestamp_precision = 'seconds'
+        self._history_semantics: str = 'window_end'
         self._training_query: Optional[str] = None
         self._training_table_generation_plan: Optional[
             TrainingTableGenerationPlan] = None
+
+    @property
+    def history_semantics(self) -> str:
+        """Temporal history evaluation semantics saved by the last fit/load."""
+        return self._history_semantics
 
     @property
     def model_plan(self) -> ModelPlan:
@@ -1373,6 +1381,10 @@ class Trainer:
             model_plan=model_plan,
             training_table_generation_plan=train_table.generation_plan,
             search=AutoMLSearchOptions(),
+            history_semantics=getattr(train_table, 'history_semantics',
+                                      'window_end'),
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         if scoring_defaults is not None:
             scoring_defaults = normalized_scoring_defaults(
@@ -1404,6 +1416,8 @@ class Trainer:
             predictive_query=train_table.query,
             snapshot_id=snapshot.id,
             timestamp_precision=index_timestamp_precision(snapshot.index_path),
+            history_semantics=getattr(train_table, 'history_semantics',
+                                      'window_end'),
             graph_config=snapshot.graph_config,
             training_table_generation=train_table.generation_plan,
             export_config=export_config,
@@ -1550,6 +1564,7 @@ class Trainer:
         predictive_query: str,
         snapshot_id: str,
         timestamp_precision: str = 'seconds',
+        history_semantics: str = 'window_end',
         training_table_generation: TrainingTableGenerationPlan,
         export_config: Optional[ModelOutputConfig],
         graph_config: Optional[Dict[str, Any]] = None,
@@ -1570,6 +1585,7 @@ class Trainer:
             training_table_generation=training_table_generation,
             graph_config=graph_config,
             timestamp_precision=timestamp_precision,
+            history_semantics=history_semantics,
         )
         if scoring_defaults is not None:
             write_scoring_defaults(training_result.bundle_dir,
@@ -1604,6 +1620,7 @@ class Trainer:
         self._snapshot_id = snapshot_id
         self._graph_config = graph_config
         self._timestamp_precision = timestamp_precision
+        self._history_semantics = history_semantics
         self._training_query = predictive_query
         self._training_table_generation_plan = training_table_generation
 
@@ -1758,7 +1775,11 @@ class Trainer:
         query = PredictiveQuery._from_snapshot(snapshot, self._training_query)
         plan = self._training_table_generation_plan
         return (query.generate_prediction_table(
-            snapshot, prediction_time=prediction_time, plan=plan)
+            snapshot,
+            prediction_time=prediction_time,
+            plan=plan,
+            history_semantics=self._history_semantics,
+        )
                 if entities is None else PredictionTable.from_source_table(
                     entities, pq=query, snapshot=snapshot, plan=plan))
 
@@ -1794,9 +1815,20 @@ class Trainer:
             binary_classification_threshold = (
                 defaults.binary_classification_threshold)
         graph_config = snapshot.graph_config
+        versioned_tables_fn = getattr(snapshot, 'versioned_tables', None)
+        virtual_versions = (versioned_tables_fn() or None
+                            if callable(versioned_tables_fn) else None)
         task_type = TaskType(
-            prediction_task_type(self._training_query, prediction_table.query,
-                                 graph_config))
+            prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
+                virtual_versions=virtual_versions,
+            ) if virtual_versions else prediction_task_type(
+                self._training_query,
+                prediction_table.query,
+                graph_config,
+            ))
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
@@ -1806,7 +1838,14 @@ class Trainer:
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
         native_graph = normalize_graph(graph_config)
-        parsed = parse_and_validate_query(prediction_table.query, native_graph)
+        parsed = (parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+            virtual_versions=virtual_versions,
+        ) if virtual_versions else parse_and_validate_query(
+            prediction_table.query,
+            native_graph,
+        ))
         _reject_pairwise_candidates(training_result.artifact_paths,
                                     parsed.query, native_graph, task_type)
         if num_classes_to_return is None and parsed.query.top_k is None:
@@ -2085,6 +2124,8 @@ class Trainer:
         trainer._snapshot_id = spec.snapshot_id
         trainer._graph_config = spec.graph_config
         trainer._timestamp_precision = spec.timestamp_precision
+        trainer._history_semantics = getattr(spec, 'history_semantics',
+                                             'window_end')
         trainer._training_query = spec.predictive_query
         trainer._training_table_generation_plan = from_json_dict(
             spec.training_table_generation, TrainingTableGenerationPlan)

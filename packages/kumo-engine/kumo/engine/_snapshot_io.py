@@ -23,6 +23,7 @@ from pyarrow.fs import FileSystem
 _FORMAT = 1
 _MANIFEST = 'kumo_snapshot.json'
 _INDEX_MANIFEST = '_MANIFEST.json'
+_EVENT_TABLE_GRAPH_CONFIG_FILE = '_event_table_graph_config.json'
 _RANGE_BYTES = 64 << 20
 _CHUNK = 8 << 20
 _ATTEMPTS = 3
@@ -267,6 +268,10 @@ def export(snapshot: Any, connector: Any, path: str) -> str:
         crc32 = checksums.result()
     _write(filesystem, f'{base}/index/{_INDEX_MANIFEST}', index_manifest)
     _write(filesystem, f'{base}/{PROVENANCE_FILE}', snapshot_manifest)
+    event_cfg = source / _EVENT_TABLE_GRAPH_CONFIG_FILE
+    if event_cfg.is_file():
+        _write(filesystem, f'{base}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+               event_cfg.read_bytes())
     marker = {
         'format': _FORMAT,
         'snapshot_id': snapshot.id,
@@ -304,8 +309,16 @@ def _holds_copy(connector: Any, location: str, snapshot_id: str,
                     remote.get(f'index/{name}') != size
                     for name, size in listed.items()):
             return False
-        return _read_bytes(filesystem,
-                           f'{root}/{PROVENANCE_FILE}') == snapshot_manifest
+        if _read_bytes(filesystem,
+                       f'{root}/{PROVENANCE_FILE}') != snapshot_manifest:
+            return False
+        event_cfg = index / _EVENT_TABLE_GRAPH_CONFIG_FILE
+        if event_cfg.is_file():
+            return _read_bytes(
+                filesystem,
+                f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}',
+            ) == event_cfg.read_bytes()
+        return True
     except Exception:
         return False
 
@@ -425,7 +438,7 @@ def _download(root: str, staging: Path, client: FileSystem,
 
 def _index_files(
         path: str, root: str, manifest: dict, connector: Any
-) -> Tuple[bytes, List[Tuple[str, int]], Optional[bytes]]:
+) -> Tuple[bytes, List[Tuple[str, int]], Optional[bytes], Optional[bytes]]:
     from kumo_core.sources.layout import confined
 
     filesystem, _ = _location(connector, path)
@@ -443,7 +456,12 @@ def _index_files(
         snapshot_manifest = _read_bytes(filesystem, f'{root}/{PROVENANCE_FILE}')
     except FileNotFoundError:
         snapshot_manifest = None
-    return index_manifest, files, snapshot_manifest
+    try:
+        event_table_graph_config = _read_bytes(
+            filesystem, f'{root}/{_EVENT_TABLE_GRAPH_CONFIG_FILE}')
+    except FileNotFoundError:
+        event_table_graph_config = None
+    return index_manifest, files, snapshot_manifest, event_table_graph_config
 
 
 def exported_build_id(connector: Any, path: str, root: str) -> Optional[str]:
@@ -466,7 +484,7 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
     from kumo_core.sources.transfer import discard_destination
 
     span = manifest['range_bytes']
-    index_manifest, files, snapshot_manifest = _index_files(
+    index_manifest, files, snapshot_manifest, event_table_graph_config = _index_files(
         path, root, manifest, connector)
     staging = target.with_name(f'{target.name}.loading')
     discard_destination(str(target))
@@ -490,6 +508,9 @@ def load_into(connector: Any, path: str, root: str, manifest: dict,
         (staging / _EXPORT_IDENTITY).write_text(export_identity(manifest))
         if snapshot_manifest is not None:
             (staging / PROVENANCE_FILE).write_bytes(snapshot_manifest)
+        if event_table_graph_config is not None:
+            (staging / _EVENT_TABLE_GRAPH_CONFIG_FILE).write_bytes(
+                event_table_graph_config)
         for directory in sorted({(staging / name).parent
                                  for name, _ in files} | {staging}):
             fsync_directory(directory)

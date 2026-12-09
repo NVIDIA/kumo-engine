@@ -348,13 +348,17 @@ class PredictiveQueryValidator:
 
         if (self.graph.tables[table_name(target_fqn)].pkey
                 == col_name(target_fqn)
-                and target_ast.aggr == AggregationType.LIST_DISTINCT):
+                and target_ast.aggr in [
+                    AggregationType.LIST_DISTINCT,
+                    AggregationType.FIRST,
+                    AggregationType.LAST,
+                ]):
             response.errors.append(
                 ValidationError(
                     title='Aggregation not supported on primary key columns',
                     message=f'{target_ast.get_location().message_start}: '
-                    f'LIST_DISTINCT target aggregations are not supported on'
-                    f'primary key columns like {target_fqn}.'))
+                    f'{target_ast.aggr.value} target aggregations are not '
+                    f'supported on primary key columns like {target_fqn}.'))
             return response
         all_keys = []
         for col_group in self.graph.col_groups:
@@ -362,18 +366,14 @@ class PredictiveQueryValidator:
         if (ColumnKey(table_name(target_fqn), col_name(target_fqn))
                 not in all_keys):
             return response
-        if target_ast.aggr in [AggregationType.FIRST, AggregationType.LAST]:
-            response.errors.append(
-                ValidationError(
-                    title='Aggregation not supported on foreign key columns',
-                    message=f'{target_ast.get_location().message_start}: '
-                    f'LAST and FIRST aggregations are not supported on'
-                    f'foreign key columns like {target_fqn} yet. '
-                    f'Currently, only LIST_DISTINCT is supported.'))
+        if target_ast.aggr not in [
+                AggregationType.LIST_DISTINCT,
+                AggregationType.FIRST,
+                AggregationType.LAST,
+        ]:
+            return response
         # All aggregations are nested in a join
         assert isinstance(parsed_query.target_ast, Join)
-        if target_ast.aggr != AggregationType.LIST_DISTINCT:
-            return response
         if parsed_query.target_ast.rhs_key == target_fqn:
             # The query is predicting the primary key
             # Find alternate entity tables that have a primary key
@@ -408,6 +408,9 @@ class PredictiveQueryValidator:
                               f'to one of the following: {entity_string}.')
             response.errors.append(
                 ValidationError(title='Nothing to predict', message=error_msg))
+
+        if target_ast.aggr != AggregationType.LIST_DISTINCT:
+            return response
 
         if parsed_query.problem_type == ProblemType.CLASSIFY:
             return response

@@ -2846,6 +2846,12 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return torch.tensor([int(_max)], dtype=torch.long)
 
     @property
+    def train_time(self) -> "Any | None":
+        """Per-stage seed time for TRAIN (see ``_stage_seed_time``)."""
+        from kumoapi.train import TrainingStage
+        return self._stage_seed_time(TrainingStage.TRAIN)
+
+    @property
     def val_time(self) -> "Any | None":
         """Per-stage seed time for VAL eval (see ``_stage_seed_time``)."""
         from kumoapi.train import TrainingStage

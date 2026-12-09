@@ -616,6 +616,57 @@ fn fetch_features_refuses_only_changed_columns() -> Result<()> {
 }
 
 #[test]
+fn fetch_features_at_time_resolves_pit_versions() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(1)?;
+    let users = engine.node_type_to_id["users"];
+    let ids = [fx.user, fx.other_user];
+    let names = vec!["name".to_string(), "score".to_string()];
+
+    // Unanchored call still fails closed on changed columns.
+    let mut unanchored = InMemoryOutput::new();
+    assert_refused(
+        engine.fetch_features_for_type_at_time(users, &ids, None, &names, &mut unanchored),
+        "unanchored users",
+    );
+
+    let read_at = |tau: i64| -> Result<(Vec<String>, Vec<f64>)> {
+        let mut output = InMemoryOutput::new();
+        engine.fetch_features_for_type_at_time(users, &ids, Some(tau), &names, &mut output)?;
+        let batch = &output.feature_batches[0];
+        let got_names: Vec<String> = (0..batch.num_rows())
+            .map(|r| {
+                batch
+                    .column_by_name("name")
+                    .unwrap()
+                    .as_string::<i32>()
+                    .value(r)
+                    .to_string()
+            })
+            .collect();
+        let got_scores: Vec<f64> = batch
+            .column_by_name("score")
+            .unwrap()
+            .as_primitive::<arrow_array::types::Float64Type>()
+            .values()
+            .to_vec();
+        Ok((got_names, got_scores))
+    };
+
+    let other_base = fx.base(fx.other_user);
+    for tau in [T1 - 1, T1, T2] {
+        let (got_names, got_scores) = read_at(tau)?;
+        let expected_user = fx.at("users", fx.user, tau);
+        assert_eq!(got_names[0], expected_user.1);
+        assert_eq!(got_scores[0], expected_user.2);
+        assert_eq!(got_names[1], other_base.1);
+        assert_eq!(got_scores[1], other_base.2);
+    }
+    Ok(())
+}
+
+#[test]
 fn legacy_load_refuses_versioned_index() -> Result<()> {
     let fx = Fixture::new()?;
     assert!(DiskGraphEngine::load(&fx.index, None, Some(1)).is_ok());

@@ -701,114 +701,20 @@ fn reads_of_changed_columns_are_refused() {
         "eq",
         json!({"constant": {"str": "open"}}),
     );
-    let shoes = compare(category(), "eq", json!({"constant": {"str": "shoes"}}));
-    let same_product = compare(json!({"column": "order_id"}), "eq", category());
     let under_cap = compare(
         json!({"column": "order_id"}),
         "lt",
         json!({"entity_column": "cap"}),
     );
-    let user_id = column("uid", "users", "user_id");
-    let sum = aggregate("s", "sum", Some("amount"), 500, Json::Null);
     let mut time_col = base_plan();
     time_col["entity"]["time_col"] = json!("seen");
     let mut valid_to = base_plan();
     valid_to["entity"]["valid_to_col"] = json!("seen");
-    let tier_op = plan_with(json!([column("tier", "users", "tier"), user_id]));
-    let cap_operand = plan_with(json!([count_orders(under_cap.clone()), user_id]));
-    let below_cap = json!({"compare": {
-        "alias": "cnt", "op": "lt", "rhs": {"entity_column": "cap"},
-    }});
-    let mut stage_cap = base_plan();
-    stage_cap["stages"] =
-        json!([{"ops": [count_orders(Json::Null)], "filter": below_cap}, {"ops": [user_id]}]);
-    let mut entity_remote = order_plan(json!([{"ops": [column("t", "orders", "order_id")]}]));
-    entity_remote["entity"]["filter"] = shoes.clone();
-    let same_category = json!({"compare": {"alias": "a", "op": "eq", "rhs": category()}});
-    let stage_remote = order_plan(json!([
-        {"ops": [column("a", "orders", "order_id")], "filter": same_category},
-        {"ops": [column("t", "orders", "product_id")]},
-    ]));
-    let parent = order_plan(json!([{"ops": [{"column": {
-        "alias": "c", "table": "products", "column": "category", "path": [products_edge()],
-    }}]}]));
-    let has_edges = plan_with(json!([{"has_edges": {
-        "alias": "h", "path": [orders_edge()], "window": [0, 500], "row_filter": open,
-    }}]));
-    let two_hops = plan_with(json!([{"aggregate": {
-        "alias": "c", "path": [orders_edge(), products_edge()], "func": "count_distinct",
-        "target_col": "category", "window": [0, 500],
-    }}]));
-    let items = aggregate(
-        "items",
-        "list_distinct",
-        Some("product_id"),
-        500,
-        Json::Null,
-    );
-    let mut link = plan_with(json!([items]));
-    link["prediction_type"] = json!({"link": {"include_frequency": false}});
-    link["split"] = json!({"kind": "CustomLinkSplit", "split_column": "orders.status"});
-    link["target_stype"] = json!("multicategorical");
-    let lags = json!({"autoregression": {
-        "alias": "lags", "target_op": sum, "lag_offsets": [-1000],
-    }});
-    let future = json!({"future_labels": {
-        "alias": "next", "target_op": sum, "future_offsets": [0],
-    }});
+
+    // Still-refused cases: changed entity time columns & side paths (rhs_catalog, FactPseudoTime, batch_aggregate).
     let cases = [
         (time_col, "users", "seen", "the entity time columns"),
         (valid_to, "users", "seen", "the entity time columns"),
-        (
-            tier_op,
-            "users",
-            "tier",
-            "an entity column op outside the label",
-        ),
-        (cap_operand, "users", "cap", "a row filter"),
-        (stage_cap, "users", "cap", "a stage filter"),
-        (
-            plan_with(json!([count_orders(shoes)])),
-            "products",
-            "category",
-            "a row filter",
-        ),
-        (
-            plan_with(json!([count_orders(same_product)])),
-            "products",
-            "category",
-            "a row filter",
-        ),
-        (entity_remote, "products", "category", "the entity filter"),
-        (stage_remote, "products", "category", "a stage filter"),
-        (
-            parent,
-            "products",
-            "category",
-            "a column op on a related table",
-        ),
-        (
-            plan_with(json!([count_orders(open.clone())])),
-            "orders",
-            "status",
-            "a row filter",
-        ),
-        (has_edges, "orders", "status", "a row filter"),
-        (plan_with(json!([sum])), "orders", "amount", "an aggregate"),
-        (two_hops, "products", "category", "an aggregate"),
-        (link, "orders", "status", "an aggregate"),
-        (
-            plan_with(json!([lags, count_orders(Json::Null)])),
-            "orders",
-            "amount",
-            "an aggregate",
-        ),
-        (
-            plan_with(json!([future, count_orders(Json::Null)])),
-            "orders",
-            "amount",
-            "an aggregate",
-        ),
     ];
     let mut errors: Vec<(String, String)> = cases
         .iter()
@@ -1032,33 +938,10 @@ fn pit_remote_filter_and_column_traversal_over_mutable_forward_fk() {
 }
 
 #[test]
-fn windowed_pql_and_side_paths_refuse_mutable_fk_relations() {
+fn non_temporal_and_side_paths_refuse_mutable_fk_relations() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_index(dir.path(), 1);
     write_edge_versions_for_products_and_orders(&index);
-
-    // Windowed Aggregate over mutable FK users -> orders must fail closed.
-    let err = execute(&base_plan(), &index, "TARGET1").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
-        "unexpected error: {err}"
-    );
-
-    // Windowed HasEdges over mutable FK users -> orders must fail closed.
-    let has_edges_plan = plan_with(json!([{
-        "has_edges": {
-            "alias": "h",
-            "path": [orders_edge()],
-            "window": [0, 500],
-        }
-    }]));
-    let err = execute(&has_edges_plan, &index, "TARGET1").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
-        "unexpected error: {err}"
-    );
 
     // Non-temporal Aggregate over mutable FK must fail closed.
     let mut non_temporal_agg = plan_with(json!([{
@@ -1116,7 +999,7 @@ fn windowed_pql_and_side_paths_refuse_mutable_fk_relations() {
 }
 
 #[test]
-fn non_temporal_and_windowed_row_filters_refuse_mutable_fk_relations() {
+fn non_temporal_row_filters_refuse_mutable_fk_relations() {
     let dir = tempfile::tempdir().unwrap();
     let index = build_index(dir.path(), 1);
     // Only `orders -> products` is mutable; `users -> orders` is NOT versioned, so
@@ -1196,7 +1079,7 @@ fn non_temporal_and_windowed_row_filters_refuse_mutable_fk_relations() {
             "alias": "h",
             "path": [orders_edge()],
             "window": null,
-            "row_filter": shoes.clone(),
+            "row_filter": shoes,
         }
     }]));
     non_temporal_he_filter["temporal"] = Json::Null;
@@ -1205,31 +1088,6 @@ fn non_temporal_and_windowed_row_filters_refuse_mutable_fk_relations() {
         err.to_string()
             .contains("cannot run a non-temporal aggregation over mutable foreign-key relation"),
         "unexpected non-temporal has_edges row_filter error: {err}"
-    );
-
-    // 6. Windowed Aggregate row_filter over mutable FK (unversioned outer path) must fail closed.
-    let windowed_agg_filter = plan_with(json!([count_orders(shoes.clone())]));
-    let err = execute(&windowed_agg_filter, &index, "TARGET1").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
-        "unexpected windowed aggregate row_filter error: {err}"
-    );
-
-    // 7. Windowed HasEdges row_filter over mutable FK (unversioned outer path) must fail closed.
-    let windowed_he_filter = plan_with(json!([{
-        "has_edges": {
-            "alias": "h",
-            "path": [orders_edge()],
-            "window": [0, 500],
-            "row_filter": shoes,
-        }
-    }]));
-    let err = execute(&windowed_he_filter, &index, "TARGET1").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot run a windowed aggregation over mutable foreign-key relation"),
-        "unexpected windowed has_edges row_filter error: {err}"
     );
 }
 
@@ -1372,7 +1230,7 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
         }
     });
 
-    let ar_plan = order_plan(json!([{
+    let mut ar_plan = order_plan(json!([{
         "ops": [{
             "autoregression": {
                 "alias": "ar_cnt",
@@ -1381,6 +1239,7 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
             }
         }]
     }]));
+    ar_plan["temporal"] = Json::Null;
     let ar_err = execute(&ar_plan, &index, "TARGET1").unwrap_err().to_string();
     assert!(
         ar_err.contains("cannot run an autoregression target over mutable foreign-key relation"),
@@ -1391,7 +1250,7 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
         "error should not mention internal v1: {ar_err}"
     );
 
-    let fl_plan = order_plan(json!([{
+    let mut fl_plan = order_plan(json!([{
         "ops": [{
             "future_labels": {
                 "alias": "fl_cnt",
@@ -1400,6 +1259,7 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
             }
         }]
     }]));
+    fl_plan["temporal"] = Json::Null;
     let fl_err = execute(&fl_plan, &index, "TARGET1").unwrap_err().to_string();
     assert!(
         fl_err.contains("cannot run a future-labels target over mutable foreign-key relation"),
@@ -1409,4 +1269,454 @@ fn autoregression_and_future_labels_ops_report_accurate_site() {
         !fl_err.contains("in v1"),
         "error should not mention internal v1: {fl_err}"
     );
+}
+
+fn build_tickets_groups_index(root: &Path) -> PathBuf {
+    use diskgraph_core::sortkey::SortKeyEncoder;
+    use diskgraph_index::edge_versions::{
+        relation_shard_dir, write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+        ForwardEdgeEntry, ForwardShardWriter, RelationEdgeVersionsMeta, ReverseEdgeEntry,
+        ReverseEdgeInterval, ReverseShardWriter, EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION,
+    };
+    use diskgraph_index::versions::write_versions_with_staging;
+    use std::cmp::Reverse;
+
+    let (groups_path, tickets_path) = (root.join("groups.parquet"), root.join("tickets.parquet"));
+    write_parquet(
+        &groups_path,
+        vec![
+            ("group_id", Arc::new(Int64Array::from(vec![0, 1])) as ArrayRef),
+            ("region", Arc::new(StringArray::from(vec!["AMER", "APAC"]))),
+        ],
+    );
+    write_parquet(
+        &tickets_path,
+        vec![
+            ("ticket_id", Arc::new(Int64Array::from(vec![42, 43, 44])) as ArrayRef),
+            ("group_id", Arc::new(Int64Array::from(vec![1, 0, 1]))),
+            ("score", Arc::new(Float64Array::from(vec![100.0, 20.0, 5.0]))),
+            ("priority", Arc::new(StringArray::from(vec!["P3", "P1", "P3"]))),
+            ("weight", Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]))),
+            ("created_at", Arc::new(Int64Array::from(vec![100, 150, 600]))),
+        ],
+    );
+
+    let cols = |specs: &[(&str, &str)]| -> Json {
+        specs.iter().map(|(n, d)| json!({"name": n, "ingested_dtype": d})).collect()
+    };
+    let ticket_time = json!({
+        "table": "tickets", "column": "created_at", "bitwidth": 16, "anchor_time": 0, "unit": "s"
+    });
+    let config = json!({
+        "dataset_name": "tickets_groups_versions",
+        "num_shards": 1,
+        "tables": [
+            {
+                "name": "groups", "source": {"type": "parquet", "paths": [groups_path]},
+                "primary_key": "group_id", "columns": cols(&[("group_id", "int64"), ("region", "string")]),
+            },
+            {
+                "name": "tickets", "source": {"type": "parquet", "paths": [tickets_path]},
+                "primary_key": "ticket_id",
+                "columns": cols(&[
+                    ("ticket_id", "int64"), ("group_id", "int64"), ("score", "float64"),
+                    ("priority", "string"), ("weight", "float64"), ("created_at", "int64"),
+                ]),
+                "fkeys": [{"src_column": "group_id", "dst_table": "groups", "reverse": {"time": ticket_time}}],
+            },
+        ],
+    });
+    fs::write(root.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+    let index = ingest_index(root);
+
+    let reader = open_index(&index);
+    let build_id = reader.metadata().index_build_id.clone().unwrap();
+    let clock = reader.metadata().timestamp_unit;
+    let groups_tbl = reader.table("groups").unwrap();
+    let tickets_tbl = reader.table("tickets").unwrap();
+
+    let node_by_pk = |tbl: &TableReader, pk_col: &str, pk_val: i64| -> u64 {
+        (0..tbl.node_count())
+            .map(|o| tbl.node_id_from_offset(o).unwrap())
+            .find(|&n| base_values(tbl, n)[pk_col].as_i64() == Some(pk_val))
+            .unwrap()
+    };
+    let (g_a, g_b) = (node_by_pk(&groups_tbl, "group_id", 0), node_by_pk(&groups_tbl, "group_id", 1));
+    let (t_42, t_43, t_44) = (
+        node_by_pk(&tickets_tbl, "ticket_id", 42),
+        node_by_pk(&tickets_tbl, "ticket_id", 43),
+        node_by_pk(&tickets_tbl, "ticket_id", 44),
+    );
+
+    let build_node_versions = |tbl: &TableReader,
+                               changed_cols: &[&str],
+                               changes: &[(u64, i64, &str, Json)]|
+     -> TableVersionsInput {
+        let decoder = tbl.node_data_decoder().unwrap();
+        let col_idx = |name: &str| {
+            decoder.context().columns.iter().position(|c| c.name == name).unwrap()
+        };
+        let mut by_node: BTreeMap<u64, Vec<(i64, &str, Json)>> = BTreeMap::new();
+        for &(n, tick, col, ref val) in changes {
+            by_node.entry(n).or_default().push((tick, col, val.clone()));
+        }
+        let mut batch = EntryBatch::default();
+        for (node, list) in by_node {
+            let mut ticks: Vec<i64> = list.iter().map(|(t, _, _)| *t).collect();
+            ticks.sort_unstable();
+            ticks.dedup();
+            let mut after = base_values(tbl, node);
+            let mut rows_before: Vec<Vec<u8>> = Vec::new();
+            let mut per_col: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+            for (rev_idx, &tick) in ticks.iter().enumerate().rev() {
+                let mut before = after.clone();
+                let mut touched = Vec::new();
+                for (t, col, old_val) in &list {
+                    if *t == tick {
+                        before[*col] = old_val.clone();
+                        touched.push(col_idx(col));
+                    }
+                }
+                let rid = rows_before.len();
+                rows_before.push(encode_row(decoder, &before));
+                for c in touched {
+                    per_col.entry(c).or_default().push((rev_idx, rid));
+                }
+                after = before;
+            }
+            let all_cols: Vec<usize> = per_col.keys().copied().collect();
+            let cells_by_row: Vec<Vec<(usize, diskgraph_rowpack::CellRef<'_>)>> = rows_before
+                .iter()
+                .map(|row| {
+                    let mut cells = Vec::new();
+                    decoder.row_cells(row, &all_cols, &mut cells).unwrap();
+                    all_cols.iter().copied().zip(cells).collect()
+                })
+                .collect();
+            let series_owned: Vec<(usize, Vec<(usize, diskgraph_rowpack::CellRef<'_>)>)> = per_col
+                .into_iter()
+                .map(|(c, mut entries)| {
+                    entries.sort_by_key(|&(ti, _)| ti);
+                    let v = entries
+                        .into_iter()
+                        .map(|(ti, rid)| (ti, cells_by_row[rid].iter().find(|(ci, _)| *ci == c).unwrap().1))
+                        .collect();
+                    (c, v)
+                })
+                .collect();
+            let series_refs: Vec<(usize, &[(usize, diskgraph_rowpack::CellRef<'_>)])> =
+                series_owned.iter().map(|(c, v)| (*c, v.as_slice())).collect();
+            let (_, local) = tbl.shard_for_node(node).unwrap();
+            batch.push(decoder, local, &ticks, &series_refs).unwrap();
+        }
+        TableVersionsInput {
+            changed_columns: changed_cols.iter().map(|s| s.to_string()).collect(),
+            shards: vec![ShardVersionsInput { shard: 0, nodes: tbl.node_count(), batches: vec![batch] }],
+        }
+    };
+
+    let tables = BTreeMap::from([
+        ("groups".into(), build_node_versions(&groups_tbl, &["region"], &[(g_a, 600, "region", json!("EMEA"))])),
+        ("tickets".into(), build_node_versions(&tickets_tbl, &["score", "priority"], &[
+            (t_42, 700, "score", json!(50.0)), (t_42, 700, "priority", json!("P1")),
+            (t_42, 300, "score", json!(10.0)), (t_42, 300, "priority", json!("P2")),
+            (t_43, 400, "priority", json!("P2")),
+        ])),
+    ]);
+
+    let fwd_rel = tickets_tbl.relations().iter().find(|r| r.dst_type == "groups").unwrap();
+    let rev_rel = groups_tbl.relations().iter().find(|r| r.dst_type == "tickets").unwrap();
+    let rev_enc = SortKeyEncoder::new(rev_rel.dest_sort_key.as_ref().unwrap());
+    let (sk_42, sk_43, sk_44) = (rev_enc.encode_upper(100), rev_enc.encode_upper(150), rev_enc.encode_upper(600));
+    let (_, loc_t42) = tickets_tbl.shard_for_node(t_42).unwrap();
+    let (_, loc_t43) = tickets_tbl.shard_for_node(t_43).unwrap();
+    let (_, loc_ga) = groups_tbl.shard_for_node(g_a).unwrap();
+    let (_, loc_gb) = groups_tbl.shard_for_node(g_b).unwrap();
+    let ri = |src_id, t_start, t_end, sort_key| ReverseEdgeInterval { src_id, t_start, t_end, sort_key };
+
+    write_versions_with_staging(&index, &build_id, clock, json!({}), &tables, b"{}", |staging| {
+        let edges_root = staging.join(EDGE_VERSIONS_DIR);
+
+        let mut fw = ForwardShardWriter::create(&relation_shard_dir(&edges_root, &fwd_rel.name, 0), 0, tickets_tbl.node_count(), false)?;
+        let mut fwd_entries = vec![
+            ForwardEdgeEntry { local: loc_t42, times: vec![i64::MIN, 500], dsts: vec![g_a, g_b], sort_keys: vec![] },
+            ForwardEdgeEntry { local: loc_t43, times: vec![i64::MIN, 300, 600], dsts: vec![g_a, g_b, g_a], sort_keys: vec![] },
+        ];
+        fwd_entries.sort_by_key(|e| e.local);
+        for e in &fwd_entries {
+            fw.push(e)?;
+        }
+        let fwd_meta = fw.finish()?;
+
+        let mut rw = ReverseShardWriter::create(&relation_shard_dir(&edges_root, &rev_rel.name, 0), 0, groups_tbl.node_count(), true)?;
+        let mut open_a = vec![ri(t_43, 600, i64::MAX, sk_43)];
+        let mut closed_a = vec![ri(t_42, 100, 500, sk_42), ri(t_43, 150, 300, sk_43)];
+        let mut open_b = vec![ri(t_42, 500, i64::MAX, sk_42), ri(t_44, i64::MIN, i64::MAX, sk_44)];
+        let mut closed_b = vec![ri(t_43, 300, 600, sk_43)];
+        for list in [&mut open_a, &mut closed_a, &mut open_b, &mut closed_b] {
+            list.sort_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+        }
+        let mut rev_entries = vec![
+            ReverseEdgeEntry { local: loc_ga, open: open_a, closed: closed_a },
+            ReverseEdgeEntry { local: loc_gb, open: open_b, closed: closed_b },
+        ];
+        rev_entries.sort_by_key(|e| e.local);
+        for e in &rev_entries {
+            rw.push(e)?;
+        }
+        let rev_meta = rw.finish()?;
+
+        write_edge_manifest(&edges_root, &EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: build_id.clone(),
+            timestamp_unit: clock,
+            relations: BTreeMap::from([
+                (fwd_rel.name.clone(), RelationEdgeVersionsMeta {
+                    direction: EdgeVersionDirection::Forward, src_type: "tickets".into(), dst_type: "groups".into(),
+                    has_sort_key: false, shards: vec![fwd_meta],
+                }),
+                (rev_rel.name.clone(), RelationEdgeVersionsMeta {
+                    direction: EdgeVersionDirection::Reverse, src_type: "groups".into(), dst_type: "tickets".into(),
+                    has_sort_key: true, shards: vec![rev_meta],
+                }),
+            ]),
+        })
+    })
+    .unwrap();
+    index
+}
+
+fn rel_edge(src_table: &str, src_col: &str, dst_table: &str, dst_col: &str) -> Json {
+    json!({"src_table": src_table, "src_col": src_col, "dst_table": dst_table, "dst_col": dst_col})
+}
+
+fn groups_to_tickets_edge() -> Json { rel_edge("groups", "group_id", "tickets", "group_id") }
+fn tickets_to_groups_edge() -> Json { rel_edge("tickets", "group_id", "groups", "group_id") }
+fn tickets_versions_edge() -> Json { rel_edge("tickets", "ticket_id", "tickets__versions", "ticket_id") }
+
+fn entity_plan(table: &str, pk: &str, semantics: &str, timestamps: Vec<i64>, stype: &str, ops: Json) -> Json {
+    json!({
+        "entity": {"table": table, "column": pk},
+        "temporal": {"timestamps": timestamps, "forecast_length": 1},
+        "prediction_type": "node",
+        "stages": [{"ops": ops}],
+        "target_stype": stype,
+        "history_semantics": semantics,
+    })
+}
+
+fn agg_op(
+    path: Json,
+    func: &str,
+    target_col: Option<&str>,
+    time_col: Option<&str>,
+    window: Option<(i64, i64)>,
+    row_filter: Option<Json>,
+) -> Json {
+    let mut inner = serde_json::Map::new();
+    inner.insert("alias".into(), json!("out"));
+    inner.insert("path".into(), json!([path]));
+    inner.insert("func".into(), json!(func));
+    if let Some(c) = target_col { inner.insert("target_col".into(), json!(c)); }
+    if let Some(t) = time_col { inner.insert("time_col".into(), json!(t)); }
+    if let Some((lo, hi)) = window { inner.insert("window".into(), json!([lo, hi])); }
+    if let Some(f) = row_filter { inner.insert("row_filter".into(), f); }
+    json!({"aggregate": Json::Object(inner)})
+}
+
+fn has_edges_op(path: Json, time_col: Option<&str>, window: (i64, i64)) -> Json {
+    let mut inner = serde_json::Map::new();
+    inner.insert("alias".into(), json!("h"));
+    inner.insert("path".into(), json!([path]));
+    inner.insert("window".into(), json!([window.0, window.1]));
+    if let Some(t) = time_col { inner.insert("time_col".into(), json!(t)); }
+    json!({"has_edges": Json::Object(inner)})
+}
+
+fn eq_str(col: &str, val: &str) -> Json {
+    compare(json!({"column": col}), "eq", json!({"constant": {"str": val}}))
+}
+
+fn remote_region_eq(src_table: &str, region: &str) -> Json {
+    compare(
+        json!({"remote": {"path": [rel_edge(src_table, "group_id", "groups", "group_id")], "column": "region"}}),
+        "eq",
+        json!({"constant": {"str": region}}),
+    )
+}
+
+fn run_groups(index: &Path, sem: &str, stype: &str, op: Json) -> Vec<String> {
+    let plan = entity_plan("groups", "group_id", sem, vec![0], stype, json!([op]));
+    execute(&plan, index, "TARGET1").unwrap()
+}
+
+fn run_tickets(index: &Path, sem: &str, ts: Vec<i64>, stype: &str, op: Json) -> Vec<String> {
+    let plan = entity_plan("tickets", "ticket_id", sem, ts, stype, json!([op]));
+    execute(&plan, index, "TARGET1").unwrap()
+}
+
+#[test]
+fn history_semantics_window_end_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
+
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=1", "1@0=2"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 400)), None)), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "sum", Some("score"), None, Some((0, 1000)), None)), vec!["0@0=20.0", "1@0=105.0"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 400)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "window_end", "numerical", agg_op(g2t, "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=0"]);
+
+    let region_op = json!({"column": {"alias": "r", "table": "groups", "column": "region", "path": [tickets_to_groups_edge()]}});
+    assert_eq!(
+        run_tickets(&index, "window_end", vec![200, 450, 700], "categorical", region_op),
+        vec![
+            "42@200=EMEA", "42@450=EMEA", "42@700=APAC",
+            "43@200=EMEA", "43@450=APAC", "43@700=AMER",
+            "44@200=APAC", "44@450=APAC", "44@700=APAC",
+        ]
+    );
+
+    let stage_filter_plan = json!({
+        "entity": {"table": "tickets", "column": "ticket_id"},
+        "temporal": {"timestamps": [200, 450, 700], "forecast_length": 1},
+        "prediction_type": "node",
+        "stages": [
+            {
+                "ops": [{"column": {"alias": "sc", "table": "tickets", "column": "score", "path": []}}],
+                "filter": {"compare": {"alias": "sc", "op": "gte", "rhs": {"constant": {"float": 30.0}}}},
+            },
+            {
+                "ops": [{"column": {"alias": "r", "table": "groups", "column": "region", "path": [tickets_to_groups_edge()]}}],
+                "filter": {"and": [
+                    {"compare": {"alias": "r", "op": "eq", "rhs": {"constant": {"str": "EMEA"}}}},
+                    {"compare": {"alias": "r", "op": "eq", "rhs": {"remote": {"path": [tickets_to_groups_edge()], "column": "region"}}}},
+                ]},
+            },
+            {"ops": [{"column": {"alias": "t", "table": "tickets", "column": "ticket_id", "path": []}}]},
+        ],
+        "target_stype": "numerical",
+        "history_semantics": "window_end",
+    });
+    assert_eq!(execute(&stage_filter_plan, &index, "TARGET1").unwrap(), vec!["42@450=42"]);
+}
+
+#[test]
+fn history_semantics_fact_time_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
+
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=1"]);
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "sum", Some("score"), None, Some((0, 1000)), None)), vec!["0@0=30.0", "1@0=5.0"]);
+    assert_eq!(run_groups(&index, "fact_time", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P2")))), vec!["0@0=2", "1@0=0"]);
+    assert_eq!(run_groups(&index, "fact_time", "boolean", has_edges_op(g2t, None, (0, 500))), vec!["0@0=true", "1@0=false"]);
+}
+
+#[test]
+fn history_semantics_anytime_in_window_oracle_and_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
+
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=3"]);
+
+    let rows = run_groups(&index, "anytime_in_window", "multicategorical", agg_op(g2t.clone(), "list_distinct", Some("ticket_id"), None, Some((0, 1000)), None));
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with("0@0=") && rows[0].contains("42") && rows[0].matches("43").count() == 1);
+    assert!(rows[1].starts_with("1@0=") && rows[1].contains("42") && rows[1].contains("43") && rows[1].contains("44"));
+
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "sum", Some("weight"), None, Some((0, 1000)), None)), vec!["0@0=3.0", "1@0=6.0"]);
+
+    for func in ["sum", "avg", "min", "max", "first", "last"] {
+        let bad = entity_plan("groups", "group_id", "anytime_in_window", vec![0], "numerical", json!([agg_op(g2t.clone(), func, Some("score"), None, Some((0, 1000)), None)]));
+        let err = execute(&bad, &index, "TARGET1")
+            .expect_err(&format!("{func}(score) must be refused under anytime_in_window"))
+            .to_string();
+        assert!(
+            err.contains("anytime_in_window") && err.contains("window_end") && err.contains("fact_time") && err.contains("tickets__versions"),
+            "unexpected error for {func}: {err}"
+        );
+    }
+}
+
+#[test]
+fn autoregression_and_future_labels_over_changed_cols_and_mutable_fks() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+
+    let target_agg = agg_op(groups_to_tickets_edge(), "sum", Some("score"), None, Some((0, 400)), None);
+    let mut plan = json!({
+        "entity": {"table": "groups", "column": "group_id"},
+        "temporal": {"timestamps": [400], "forecast_length": 1, "lag_timesteps": 1},
+        "prediction_type": "forecasting",
+        "stages": [{"ops": [
+            {"autoregression": {"alias": "autoregression_labels", "target_op": target_agg.clone(), "lag_offsets": [-400]}},
+            {"future_labels": {"alias": "future_labels", "target_op": target_agg, "future_offsets": [-400, 0]}},
+            {"column": {"alias": "entity_id_target", "table": "groups", "column": "group_id", "path": []}},
+        ]}],
+        "target_stype": "numerical",
+        "history_semantics": "window_end",
+    });
+
+    assert_eq!(execute(&plan, &index, "TARGET1").unwrap(), vec!["0@400=0.0", "1@400=5.0"]);
+    assert_eq!(execute(&plan, &index, "autoregression_labels").unwrap(), vec!["0@400=[50.0]", "1@400=[20.0]"]);
+    assert_eq!(execute(&plan, &index, "future_labels").unwrap(), vec!["0@400=[50.0, 0.0]", "1@400=[20.0, 5.0]"]);
+
+    plan["history_semantics"] = json!("fact_time");
+    assert_eq!(execute(&plan, &index, "autoregression_labels").unwrap(), vec!["0@400=[30.0]", "1@400=[0.0]"]);
+}
+
+#[test]
+fn virtual_versions_table_oracle() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let tv = tickets_versions_edge();
+
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=3", "43@0=3", "44@0=0"]);
+    for sem in ["window_end", "anytime_in_window"] {
+        assert_eq!(run_tickets(&index, sem, vec![0], "numerical", agg_op(tv.clone(), "max", Some("score"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=100.0", "43@0=20.0"]);
+    }
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "max", Some("score"), Some("changed_at"), Some((0, 600)), None)), vec!["42@0=50.0", "43@0=20.0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["42@0=2", "43@0=2", "44@0=0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "numerical", agg_op(tv.clone(), "count", None, Some("changed_at"), Some((0, 1000)), Some(remote_region_eq("tickets__versions", "APAC")))), vec!["42@0=2", "43@0=2", "44@0=0"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "categorical", agg_op(tv.clone(), "last", Some("priority"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=P3", "43@0=P1"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "categorical", agg_op(tv.clone(), "first", Some("priority"), Some("changed_at"), Some((0, 1000)), None)), vec!["42@0=P1", "43@0=P2"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "boolean", has_edges_op(tv.clone(), Some("changed_at"), (0, 200))), vec!["42@0=false", "43@0=false", "44@0=false"]);
+    assert_eq!(run_tickets(&index, "window_end", vec![0], "boolean", has_edges_op(tv, Some("changed_at"), (0, 350))), vec!["42@0=true", "43@0=true", "44@0=false"]);
+}
+
+#[test]
+fn review_regressions_forward_order_non_temporal_virtual_and_anytime_remote_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let t2g = tickets_to_groups_edge();
+
+    assert_eq!(run_tickets(&index, "anytime_in_window", vec![1000], "numerical", agg_op(t2g.clone(), "last", Some("group_id"), None, None, None)), vec!["42@1000=1", "43@1000=0", "44@1000=1"]);
+    assert_eq!(run_tickets(&index, "anytime_in_window", vec![1000], "numerical", agg_op(t2g, "first", Some("group_id"), None, None, None)), vec!["42@1000=0", "43@1000=1", "44@1000=1"]);
+
+    let mut non_temporal_virtual = entity_plan("tickets", "ticket_id", "window_end", vec![0], "numerical", json!([agg_op(tickets_versions_edge(), "count", None, None, None, None)]));
+    non_temporal_virtual["temporal"] = Json::Null;
+    let err = execute(&non_temporal_virtual, &index, "TARGET1").unwrap_err().to_string();
+    assert!(err.contains("non-temporal") && err.contains("tickets__versions"), "unexpected error: {err}");
+
+    assert_eq!(
+        run_groups(&index, "anytime_in_window", "numerical", agg_op(groups_to_tickets_edge(), "count_distinct", Some("priority"), Some("created_at"), Some((0, 1000)), Some(remote_region_eq("tickets", "APAC")))),
+        vec!["0@0=0", "1@0=3"]
+    );
+}
+
+#[test]
+fn anytime_in_window_simultaneous_edge_filter_and_bounce_dedup() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build_tickets_groups_index(dir.path());
+    let g2t = groups_to_tickets_edge();
+
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P3")))), vec!["0@0=0", "1@0=2"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 550)), Some(eq_str("priority", "P1")))), vec!["0@0=1", "1@0=2"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(eq_str("priority", "P1")))), vec!["0@0=2", "1@0=2"]);
+    let score_20 = compare(json!({"column": "score"}), "eq", json!({"constant": {"float": 20.0}}));
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count", None, None, Some((0, 1000)), Some(score_20))), vec!["0@0=1", "1@0=1"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t.clone(), "count_distinct", Some("priority"), None, Some((0, 1000)), None)), vec!["0@0=2", "1@0=3"]);
+    assert_eq!(run_groups(&index, "anytime_in_window", "numerical", agg_op(g2t, "count_distinct", Some("priority"), None, Some((0, 1000)), Some(remote_region_eq("tickets", "AMER")))), vec!["0@0=1", "1@0=0"]);
 }

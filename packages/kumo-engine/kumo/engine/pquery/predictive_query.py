@@ -46,7 +46,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Literal, Optional
 
 from kumo_core.model_plan import ModelPlan as CoreModelPlan
 from kumo_core.model_plan import ModelPlanValueError
@@ -66,6 +66,7 @@ from kumo_core.pquery import (
     resolve_query_split,
     target_to_entity_paths,
     to_plan_graph,
+    validate_history_semantics,
 )
 from kumo_core.training.splits import RandomLinkSplit
 from kumo_core.training.table import generate_train_table
@@ -135,6 +136,17 @@ class PredictiveQuery:
         `ValidatedNativeQuery` are all plain `str`; `get_task_type` below
         wraps `task_type` into the shared, public `kumoapi.task.TaskType`.
         """
+        virtual_versions = (
+            self.graph.versioned_tables()
+            if isinstance(self.graph, GraphSnapshot)
+            else None
+        )
+        if virtual_versions:
+            return parse_and_validate_query(
+                self.query,
+                self._native_graph,
+                virtual_versions=virtual_versions,
+            )
         return parse_and_validate_query(self.query, self._native_graph)
 
     @property
@@ -142,6 +154,34 @@ class PredictiveQuery:
         if isinstance(self.graph, GraphSnapshot):
             return self.graph._native_graph
         return self.graph.native_graph
+
+    def _parse_for_snapshot(
+        self,
+        snapshot: GraphSnapshot,
+    ) -> ValidatedNativeQuery:
+        """Parse and validate this query against a materialized ``snapshot``.
+
+        When this ``PredictiveQuery`` was constructed from an unmaterialized
+        ``Graph`` (or a different snapshot of the same graph), re-parse against
+        ``snapshot._native_graph`` and ``snapshot.versioned_tables()`` so
+        ``history_mode="versions"`` virtual tables and ``history_mode="event_table"``
+        rewritten schemas work seamlessly and cross-mode mismatches are caught.
+        """
+        if isinstance(self.graph, GraphSnapshot) and snapshot.id == self.graph.id:
+            return self._parsed
+        if not isinstance(self.graph, GraphSnapshot):
+            # Preserve metadata-resolution validation on unmaterialized graphs.
+            _ = self.graph.native_graph
+        versioned_tables_fn = getattr(snapshot, 'versioned_tables', None)
+        virtual_versions = (versioned_tables_fn()
+                            if callable(versioned_tables_fn) else None)
+        if virtual_versions:
+            return parse_and_validate_query(
+                self.query,
+                snapshot._native_graph,
+                virtual_versions=virtual_versions,
+            )
+        return parse_and_validate_query(self.query, snapshot._native_graph)
 
     def _require_matching_snapshot(self, snapshot: GraphSnapshot) -> None:
         if isinstance(self.graph, GraphSnapshot):
@@ -184,9 +224,16 @@ class PredictiveQuery:
         """
         return TaskType(self._parsed.task_type)
 
-    def _model_plan_validation_facts(self, run_mode: RunMode) -> dict[str, Any]:
-        parsed = self._parsed
-        graph = self._native_graph
+    def _model_plan_validation_facts(
+        self,
+        run_mode: RunMode,
+        *,
+        snapshot: Optional[GraphSnapshot] = None,
+    ) -> dict[str, Any]:
+        parsed = (self._parse_for_snapshot(snapshot)
+                  if snapshot is not None else self._parsed)
+        graph = (snapshot._native_graph
+                 if snapshot is not None else self._native_graph)
         entity_tables = [parsed.entity_table]
         if parsed.rhs_node_type is not None:
             entity_tables.append(parsed.rhs_node_type)
@@ -216,9 +263,9 @@ class PredictiveQuery:
         affects suggestions; inferred values are resolved during training.
         """
         self._require_matching_snapshot(snapshot)
-        parsed = self._parsed
+        parsed = self._parse_for_snapshot(snapshot)
         plan = CoreModelPlan.from_default(
-            **self._model_plan_validation_facts(run_mode),
+            **self._model_plan_validation_facts(run_mode, snapshot=snapshot),
             has_train_table_weight_col=(train_table_spec is not None
                                         and train_table_spec.weight_col
                                         is not None),
@@ -233,6 +280,9 @@ class PredictiveQuery:
         snapshot: GraphSnapshot,
         plan: Optional[TrainingTableGenerationPlan] = None,
         *,
+        history_semantics: Literal[
+            'window_end', 'fact_time', 'anytime_in_window'
+        ] = 'window_end',
         mlops: Optional[Any] = None,
     ) -> TrainingTable:
         r"""Compiles this query into a `TrainingTable` against a materialized
@@ -248,9 +298,13 @@ class PredictiveQuery:
             plan: if not given, uses `kumo_core`'s generation defaults,
                 matching the local backend's existing
                 `suggest_training_table_plan` default.
+            history_semantics: temporal history evaluation semantics for
+                versioned snapshots (``"window_end"``, ``"fact_time"``, or
+                ``"anytime_in_window"``).
             mlops: a `kumo.MLOps`; with MLOps on (this or a `kumo.mlops`
                 block), the table is also stored under the artifact root.
         """
+        validate_history_semantics(history_semantics)
         self._require_matching_snapshot(snapshot)
         for name in ('train_table_path_override', 'task_path_override'):
             if plan is not None and getattr(plan, name) is not None:
@@ -262,9 +316,10 @@ class PredictiveQuery:
 
         options = (CoreGenerationPlan() if plan is None else from_json_dict(
             to_json_dict(plan), CoreGenerationPlan))
+        parsed = self._parse_for_snapshot(snapshot)
         value = inferred_or_missing_type_to_none(options.split)
         if value is not None:
-            split = resolve_query_split(self._parsed, value)
+            split = resolve_query_split(parsed, value)
             if isinstance(split, RandomLinkSplit):
                 options = replace(options, split=repr(split))
 
@@ -276,7 +331,7 @@ class PredictiveQuery:
         # preflights mode-independent constraints. Fit remains authoritative
         # for validation that depends on its selected run mode.
         errors, warnings = options.validate(
-            **self._model_plan_validation_facts(RunMode.FAST),
+            **self._model_plan_validation_facts(RunMode.FAST, snapshot=snapshot),
             has_train_table_weight_col=False,
         )
         for warning in warnings:
@@ -288,7 +343,7 @@ class PredictiveQuery:
         run_dir = train_table_scratch_dir(new_run_id())
         run_dir.mkdir(parents=True, exist_ok=True)
         workflow, task_plan, generated = self._generate(
-            snapshot, options, run_dir)
+            snapshot, options, run_dir, history_semantics=history_semantics)
 
         generation_plan = options
         if workflow.query.query_type == 'temporal':
@@ -318,6 +373,7 @@ class PredictiveQuery:
             staging_dir=Path(generated.staging_dir),
             required_stages=task_plan.task_dataset.required_stages,
             generation_plan=generation_plan,
+            history_semantics=history_semantics,
         )
         return finish_generated(table, snapshot, task_plan.train_table,
                                 mlops, started=started)
@@ -325,7 +381,8 @@ class PredictiveQuery:
     def _generate(self, snapshot: GraphSnapshot, options: CoreGenerationPlan,
                   run_dir: Path, *, timestamps: tuple[int, ...] = (),
                   validate_targets: bool = True,
-                  purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING) -> tuple:
+                  purpose: TaskPlanPurpose = TaskPlanPurpose.TRAINING,
+                  history_semantics: str = 'window_end') -> tuple:
         workflow = TrainingWorkflowRequest.from_spec(
             graph=snapshot.graph_config,
             predictive_query=self.query,
@@ -338,6 +395,9 @@ class PredictiveQuery:
             artifact_dir=str(run_dir),
             training_table_generation_plan=options,
             timestamps=timestamps,
+            history_semantics=history_semantics,
+            virtual_versions=(snapshot.versioned_tables() or None if callable(
+                getattr(snapshot, 'versioned_tables', None)) else None),
         )
         with no_encoder_inference_warnings():
             task_plan = build_training_task_plan(workflow, purpose=purpose)
@@ -346,12 +406,18 @@ class PredictiveQuery:
 
     @contextmanager
     def _label_parts(
-            self, snapshot: GraphSnapshot, timestamps: tuple[int, ...],
-            plan: Optional[TrainingTableGenerationPlan]) -> Iterator[list]:
+            self,
+            snapshot: GraphSnapshot,
+            timestamps: tuple[int, ...],
+            plan: Optional[TrainingTableGenerationPlan],
+            *,
+            history_semantics: str = 'window_end',
+    ) -> Iterator[list]:
         import shutil
 
         from kumo_core.io.json import from_json_dict
 
+        validate_history_semantics(history_semantics)
         # The fit's split ranges do not cover later evaluation anchors.
         options = CoreGenerationPlan()
         if plan is not None:
@@ -362,10 +428,15 @@ class PredictiveQuery:
         run_dir.mkdir(parents=True, exist_ok=True)
         staging = None
         try:
-            _, _, generated = self._generate(snapshot, options, run_dir,
-                                             timestamps=timestamps,
-                                             validate_targets=False,
-                                             purpose=TaskPlanPurpose.LABELS)
+            _, _, generated = self._generate(
+                snapshot,
+                options,
+                run_dir,
+                timestamps=timestamps,
+                validate_targets=False,
+                purpose=TaskPlanPurpose.LABELS,
+                history_semantics=history_semantics,
+            )
             staging = Path(generated.staging_dir)
             yield sorted(str(part) for part in Path(
                 generated.train_table_path).glob('*.parquet'))
@@ -380,6 +451,9 @@ class PredictiveQuery:
         *,
         prediction_time: Optional[datetime] = None,
         plan: Optional[TrainingTableGenerationPlan] = None,
+        history_semantics: Literal[
+            'window_end', 'fact_time', 'anytime_in_window'
+        ] = 'window_end',
     ) -> PredictionTable:
         r"""Compiles this query into a `PredictionTable` against a
         materialized `snapshot` of this query's graph. Mirrors the cloud SDK's
@@ -408,7 +482,11 @@ class PredictiveQuery:
                 ``training_table_generation_plan``; pass it as
                 ``query.generate_prediction_table(
                 snapshot, plan=trainer.training_table_generation_plan)``.
+            history_semantics: temporal history evaluation semantics for
+                versioned snapshots (``"window_end"``, ``"fact_time"``, or
+                ``"anytime_in_window"``).
         """
+        validate_history_semantics(history_semantics)
         self._require_matching_snapshot(snapshot)
         if errors := unsupported_entity_candidate_errors(plan):
             raise ModelPlanValueError(errors)
@@ -419,12 +497,13 @@ class PredictiveQuery:
 
         request, generated, _ = _compile_prediction_table(
             snapshot,
-            self._parsed,
+            self._parse_for_snapshot(snapshot),
             prediction_time=prediction_time,
             run_id=run_id,
             scratch_dir=run_dir,
             artifact_dir=run_dir,
             generation_plan=plan,
+            history_semantics=history_semantics,
         )
 
         return PredictionTable(
@@ -436,4 +515,5 @@ class PredictiveQuery:
             timestamps=request.timestamps,
             required_stages=request.task_dataset.required_stages,
             compiler_options=request.compiler_options,
+            history_semantics=history_semantics,
         )

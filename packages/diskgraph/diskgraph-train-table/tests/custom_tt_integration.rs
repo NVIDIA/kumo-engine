@@ -597,6 +597,7 @@ fn make_custom_tt_lp_node_plan(target_entity_table: Option<&str>) -> DiskGraphTT
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -631,6 +632,7 @@ fn make_custom_tt_complete_forecasting_plan() -> DiskGraphTTPlan<Seconds> {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -682,6 +684,7 @@ fn make_custom_tt_target_only_node_plan() -> DiskGraphTTPlan<Seconds> {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     }
 }
 
@@ -1361,6 +1364,7 @@ fn test_dispatch_pq_source_via_with_source_api() {
         lp_resolution: None,
         lp_rhs_is_temporal: false,
         fact_pseudo_time: None,
+        history_semantics: Default::default(),
     };
     let out_dir = tempfile::tempdir().unwrap();
     let output = execute_tt_pass_with_source(&plan, &index, out_dir.path(), None).unwrap();

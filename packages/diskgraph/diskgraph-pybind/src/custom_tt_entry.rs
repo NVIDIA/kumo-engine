@@ -498,6 +498,7 @@ fn build_bundle_for_existing_table<U: UnitSystem>(
         // temporality from graph metadata and passes it through this bridge.
         lp_rhs_is_temporal,
         fact_pseudo_time,
+        history_semantics: Default::default(),
     };
 
     // Output dirs derive from the train-table bundle root, not a physical
