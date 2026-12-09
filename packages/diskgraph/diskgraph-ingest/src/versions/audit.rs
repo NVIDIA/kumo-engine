@@ -471,6 +471,7 @@ impl AuditShardBucket {
                 file,
             ))));
             decode_spill_records(&mut reader, &mut changes, &mut dicts, &mut str_buf)?;
+            drop(reader);
             let _ = std::fs::remove_file(path);
         }
         if !self.mem.is_empty() {
