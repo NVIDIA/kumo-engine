@@ -22,6 +22,25 @@ from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.data import HeteroData
 
 
+def test_shared_buffers_are_allocated_without_moving_private_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Avoid the extra full-buffer copy performed by Tensor.share_memory_()."""
+    data = HeteroData()
+    data["rows"].x = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    expected = data["rows"].x.clone()
+
+    def reject_move(tensor: Tensor) -> Tensor:
+        pytest.fail(
+            "Allocate shared storage directly instead of moving private storage"
+        )
+
+    monkeypatch.setattr(Tensor, "share_memory_", reject_move)
+    coalesce_hetero_batch(data)
+    assert data["rows"].x.is_shared()
+    torch.testing.assert_close(data["rows"].x, expected)
+
+
 class _Stage(Enum):
     """Exercise enum keys independently of string-valued feature kinds."""
 

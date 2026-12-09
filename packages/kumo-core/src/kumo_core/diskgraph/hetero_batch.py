@@ -106,9 +106,13 @@ def coalesce_hetero_batch(data: HeteroData) -> HeteroData:
     _map_tensors(data, collect)
     replacements: dict[int, Tensor] = {}
     for dtype, tensors in groups.items():
-        buffer = torch.empty(
-            sum(tensor.numel() for tensor in tensors), dtype=dtype, device="cpu"
-        ).share_memory_()
+        elements = sum(tensor.numel() for tensor in tensors)
+        buffer = torch.empty(0, dtype=dtype, device="cpu")
+        # Sharing a full private allocation would copy its unused contents first.
+        storage = torch.UntypedStorage._new_shared(
+            elements * buffer.element_size(), device="cpu"
+        )
+        buffer.set_(storage, 0, (elements,), (1,))
         offset = 0
         for tensor in tensors:
             view = buffer.narrow(0, offset, tensor.numel()).view(tensor.shape)

@@ -36,6 +36,7 @@ from diskgraph.sampling_options import (
     WeightedSeedSampling,
 )
 from diskgraph.sampling_plan import LayerSpec, SamplingPlan
+from kumo_core.diskgraph import packed_loader
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     DiskgraphTaskBatchIterable,
@@ -1735,7 +1736,7 @@ class _LifecycleProbeLoader:
 class _LifecycleProbeIterator:
     def __init__(self, shutdown: Any = None) -> None:
         self._workers = (types.SimpleNamespace(pid=101), )
-        self._batches = iter([_PackedCollate(_probe_graph)('final-batch')])
+        self._batches = iter([_probe_graph('final-batch')])
         self._shutdown = shutdown or (lambda: None)
 
     def __next__(self) -> Any:
@@ -4844,3 +4845,30 @@ def test_packed_collate_error_closes_real_workers(
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--shutdown-probe-consumer":
         _run_shutdown_probe_consumer(int(sys.argv[2]), int(sys.argv[3]))
+
+
+@pytest.mark.parametrize('pin_memory', [False, True])
+def test_feeder_packing_error_closes_real_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    pin_memory: bool,
+) -> None:
+    """Deferred packing failures reach the phase owner and close its worker pool."""
+    _install_packed_test_runtime(monkeypatch)
+
+    def reject_packing(batch: HeteroData) -> HeteroData:
+        assert threading.current_thread().name == 'QueueFeederThread'
+        raise RuntimeError('feeder allocation sentinel')
+
+    monkeypatch.setattr(packed_loader, 'coalesce_hetero_batch', reject_packing)
+    dm = DiskgraphLightningDataModule(
+        _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
+        train_batch_size=2, eval_batch_size=2, num_workers=1,
+        pin_memory=pin_memory,
+    )
+    iterator = iter(dm.train_dataloader())
+    pids = dm.active_dataloader_worker_pids
+    with pytest.raises(RuntimeError, match='feeder allocation sentinel'):
+        next(iterator)
+    assert iterator.fetched == 0
+    assert dm.active_dataloader_worker_pids == ()
+    _assert_processes_gone(pids)
