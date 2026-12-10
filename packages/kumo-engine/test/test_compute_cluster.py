@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import torch
 from kumoapi.model_plan import ModelPlan
+from torch.utils.data import DataLoader, TensorDataset
 
 import kumo.engine as kumo
 from kumo.engine import _compute_cluster as cluster_module
@@ -202,7 +204,7 @@ def test_multinode_native_preparation(
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     original_snapshot, local_rows, graph = unpublished_rows_and_feature_graph
-    topology = Cluster()
+    topology = Cluster(shutdown_at_exit=False)
     topology.add_node(
         num_cpus=0, include_dashboard=False, object_store_memory=100 * 1024**2
     )
@@ -383,6 +385,15 @@ def test_multinode_native_preparation(
             ray.shutdown()
             topology.shutdown()
             kumo.configure(scratch_dir=previous_scratch)
+
+    # Inherited Ray atexit callbacks can destroy GCS clients after a local fork.
+    loader: DataLoader[tuple[torch.Tensor, ...]] = DataLoader(
+        TensorDataset(torch.arange(4)),
+        batch_size=2,
+        num_workers=1,
+        multiprocessing_context="fork",
+    )
+    assert [batch[0].tolist() for batch in loader] == [[0, 1], [2, 3]]
 
 
 def test_stale_failure_does_not_break_replacement(

@@ -450,7 +450,7 @@ def test_public_fit_uses_remote_sampling(
             ],
         )
     previous_scratch = get_scratch_dir()
-    topology = Cluster()
+    topology = Cluster(shutdown_at_exit=False)
     topology.add_node(
         num_cpus=0, include_dashboard=False, object_store_memory=100 * 1024**2
     )
