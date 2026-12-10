@@ -27,7 +27,7 @@ pytest.importorskip("kumo.pytorch.api")
 AT = datetime(2024, 1, 3, tzinfo=UTC)
 
 
-def fixture(tmp_path, *, delayed=False, self_link=False):
+def fixture(tmp_path, *, delayed=False, self_link=False, noise=0):
     tables = {
         "owners": pa.table({"id": ["a", "b"]}),
         "groups": pa.table({"id": ["g", "h"]}),
@@ -64,6 +64,21 @@ def fixture(tmp_path, *, delayed=False, self_link=False):
                     "zero": -0.0,
                 }
             )
+    if noise:
+        tables["groups"] = pa.table({"id": ["g", "h", "unrelated"]})
+        rows.extend(
+            {
+                "id": f"noise{i}",
+                "group": "unrelated",
+                "at": AT + timedelta(seconds=1),
+                "known": AT + timedelta(seconds=1),
+                "amount": 2.0,
+                "offset": 3.0,
+                "nullable": None,
+                "zero": -0.0,
+            }
+            for i in range(noise)
+        )
     if self_link:
         for row in rows:
             index = int(row["id"][1:])
@@ -220,5 +235,38 @@ def test_numeric_files_are_removed_on_close(tmp_path):
         teacher.close()
         teacher.close()
         assert not path.exists()
+    finally:
+        inputs.close()
+
+
+def test_reference_numeric_lookup_does_not_scan_unrelated_rows(tmp_path):
+    inputs, index = fixture(tmp_path, noise=5000)
+    try:
+        with DiskGraphFutureTargets(
+            inputs.normalized,
+            index_path=index,
+            root="owners",
+            depth=6,
+            fanout=2,
+            horizon_us=3_000_000,
+            observed_through_us=utc_us(AT) + 10_000_000,
+            partition_end_us=utc_us(AT) + 10_000_000,
+            verify_samples=0,
+        ) as teacher:
+            inputs.normalized.ensure_numbers(teacher._number_fields)
+            instructions = 0
+
+            def progress():
+                nonlocal instructions
+                instructions += 1000
+                return 0
+
+            teacher.db.set_progress_handler(progress, 1000)
+            try:
+                expected = NativeFutureTargets._raw(teacher, 0, utc_us(AT))
+            finally:
+                teacher.db.set_progress_handler(None, 0)
+            assert instructions < 500_000
+            assert teacher._raw(0, utc_us(AT)) == expected
     finally:
         inputs.close()

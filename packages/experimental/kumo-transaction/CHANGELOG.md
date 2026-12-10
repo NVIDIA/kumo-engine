@@ -5,6 +5,8 @@
 - Add an opt-in cached DiskGraph future-target teacher with uncapped batched
   terminal selection, exact global numeric reductions, per-field missingness,
   disk-backed numeric columns, bounded caches and reference verification.
+  Keep reference numeric lookups proportional to selected terminal rows and
+  skip numeric queries for empty terminal groups.
 
 - Pin the native loader and GNN dependencies to the merged Kumo Engine main
   snapshot, keeping installation, lockfile and encoder provenance aligned after

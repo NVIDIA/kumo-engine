@@ -170,8 +170,15 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             valid.append(True)
             if known is not None:
                 available = max(available, known + self.delay)
+            if not count:
+                for _ in self.targets[child]:
+                    values.extend((0.0,) * 6)
+                    valid.extend((True, True, False, False, False, False))
+                continue
             for _, field in self.targets[child]:
-                query = "SELECT v.value FROM future_terminal t JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
+                # Start from the selected terminals, then use the full numeric
+                # primary key. An ordinary JOIN may scan a whole table per field.
+                query = "SELECT v.value FROM future_terminal t CROSS JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
                 parameters = child, field
                 n = self.db.execute("SELECT COUNT(*) FROM (" + query + ")", parameters).fetchone()[
                     0
