@@ -307,9 +307,20 @@ def test_remote_rhs_samples_catalog_with_active_anchor_loader(
         assert isinstance(rhs, RemoteDataLoader)
         assert rhs.num_workers == 0 and not rhs.in_order
         assert rhs._batch_dataset.sampling_prefetch_factor == module.prefetch_factor
+        requests = list(rhs._batch_dataset.iter_requests())
+        assert requests
+        for request in requests:
+            assert not request.attach_pkeys
+            projections = request.options.projections
+            assert projections is not None
+            assert "user_id" not in projections["users"]
+            assert "order_id" in projections["orders"]  # Also a model feature.
+            assert "order_time" in projections["orders"]
         with rhs:
             received = list(rhs)
-        assert sum(1 for _ in anchor_iter) == len(anchors)
+        anchor_batches = list(anchor_iter)
+        assert len(anchor_batches) == len(anchors)
+        assert all("pkey" in batch["users"] for batch in anchor_batches)
 
     assert len(received) == len(local) > 1
     seen = set()
@@ -318,8 +329,11 @@ def test_remote_rhs_samples_catalog_with_active_anchor_loader(
         key = tuple(target.n_id[: target.batch_size].tolist())
         assert key not in seen
         seen.add(key)
-        assert target.pkey.equals(local[key]["orders"].pkey)
-        torch.testing.assert_close(target.seed_time, local[key]["orders"].seed_time)
+        reference = local[key]["orders"]
+        assert "pkey" in reference
+        assert "pkey" not in target
+        torch.testing.assert_close(target.seed_time, reference.seed_time)
+        torch.testing.assert_close(target.tf.feat_dict, reference.tf.feat_dict)
         assert torch.all(target.seed_time == anchor_seconds * 10**9)
 
 

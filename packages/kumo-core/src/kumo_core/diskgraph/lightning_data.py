@@ -2441,12 +2441,13 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             raise SamplingContractError(
                 "DataModule seed differs from sampler engine seed"
             )
+        # Remote retrieval identifies catalog rows by node ID.
+        attach_pkeys = backend is None
         iterable = DiskgraphTaskBatchIterable(
             manifest_path=self.task_manifest.runtime_manifest_path,
             stage=rhs_open_stage,
             sampling_plan=self.sampling_plan,
-            # NodeRange RHS collates through ``_to_hetero`` (attach_pkeys=True).
-            projections=self._feature_projection(attach_pkeys=True),
+            projections=self._feature_projection(attach_pkeys=attach_pkeys),
             batch_size=batch_size,
             shuffle=False,
             drop_last=False,
@@ -2460,7 +2461,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             sampling_prefetch_factor=(
                 self.prefetch_factor if self.prefetch_factor is not None else 2
             ),
-            attach_pkeys=True,
+            attach_pkeys=attach_pkeys,
         )
         collate_fn = partial(self._rhs_to_hetero, target_node_type=target_node_type)
         if backend is not None:
