@@ -24,8 +24,6 @@ estimated_removed_raw = original_raw - raw_effects
 ```
 
 The returned owner order aligns with every score and diagnostic array.
-Positive effects estimate that removal lowers the original raw score.
-`estimate` runs the same second-order recurrence as `explain`, but omits relevance allocation and the redundant standalone C1 propagation.
 It retains the first and second terms, curvature ratio and max-tie diagnostics; comparisons with a separate C1 pass are absent.
 No relevance C helper is required for capture or estimation.
 The prediction seed is always protected; callers must protect other fixed context and supply verified physical-record identities covering all sampled occurrences.
@@ -34,7 +32,6 @@ Ownership cannot be inferred from feature values.
 
 To estimate a probability change, apply the model's **actual fitted output calibration** to both `original_raw` and `estimated_removed_raw`, then subtract the latter probabilities from the former.
 This API returns raw-score effects only: calibration and output/class orientation belong to the caller's model integration.
-A plain sigmoid is not a substitute for fitted calibration.
 These are separate finite-removal approximations, not additive contributions, causal effects or feature-replacement estimates.
 Both standalone and combined APIs use the same capture admission rules and supported profiles described below.
 This change removes duplicated computation; it does not establish a production latency guarantee or broader model support.

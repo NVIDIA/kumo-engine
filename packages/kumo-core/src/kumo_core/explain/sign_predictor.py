@@ -265,12 +265,6 @@ def _occurrence_masks(trace, plan, owner_occurrences, owners):
 
 
 def _estimate_terms(trace, plan, occ, batch_size):
-    if (
-        isinstance(batch_size, bool)
-        or not isinstance(batch_size, int)
-        or batch_size <= 0
-    ):
-        raise ValueError("batch_size must be a positive integer")
     total = plan[1]
     n = len(occ)
     first = np.zeros(n)
@@ -404,6 +398,12 @@ def estimate(
     The prediction seed is always retained. Other fixed context must be protected.
     First/second terms and C3 diagnostics are returned in the Explanation format.
     """
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size <= 0
+    ):
+        raise ValueError("batch_size must be a positive integer")
     started = time.monotonic()
     if trace.post not in ("ln_gelu", "ln_elu", "identity") or trace.head_post not in (
         "ln_gelu",

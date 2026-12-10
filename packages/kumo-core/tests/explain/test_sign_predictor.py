@@ -534,7 +534,9 @@ def test_standalone_matches_combined_without_first_order_pass(monkeypatch):
         cut, owners, protected = t1.random_sample(5, F64, 81)
         trace, _ = nl.capture_original(module, cut, profile=prof)
         for batch_size in (1, 64):
-            expected = c3.explain(trace, owners, protected, batch_size=batch_size)
+            expected = c3.explain(
+                trace, owners, protected, batch_size=np.int64(batch_size)
+            )
             with monkeypatch.context() as patch:
 
                 def forbidden(*args, **kwargs):
