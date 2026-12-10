@@ -12,6 +12,7 @@ from __future__ import annotations
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
+from datetime import date, datetime, time, timedelta
 from types import MappingProxyType
 from typing import Any, ClassVar, Protocol, Self, runtime_checkable
 
@@ -170,6 +171,34 @@ _EMPTY = _Record()
 
 
 def require_cpu(value: Any) -> None:
+    value_type = type(value)
+    if (
+        value is None
+        or value_type is str
+        or value_type is int
+        or value_type is datetime
+        or value_type is float
+        or value_type is bool
+        or value_type is bytes
+        or value_type is date
+        or value_type is time
+        or value_type is timedelta
+    ):
+        return
+    if value_type is tuple and all(
+        item is None
+        or type(item) is str
+        or type(item) is int
+        or type(item) is datetime
+        or type(item) is float
+        or type(item) is bool
+        or type(item) is bytes
+        or type(item) is date
+        or type(item) is time
+        or type(item) is timedelta
+        for item in value
+    ):
+        return
     if isinstance(value, ValidatedBatch) and value._record is not None:
         value.assert_validated()
         if any(not state.cpu for state in value._record.tensors):
@@ -215,6 +244,34 @@ class _Layout:
 
     @classmethod
     def _build(cls, value: Any, accumulator: _RecordAccumulator, *, root: bool = False) -> _Layout:
+        value_type = type(value)
+        if (
+            value is None
+            or value_type is str
+            or value_type is int
+            or value_type is datetime
+            or value_type is float
+            or value_type is bool
+            or value_type is bytes
+            or value_type is date
+            or value_type is time
+            or value_type is timedelta
+        ):
+            return cls("constant", value)
+        if value_type is tuple and all(
+            item is None
+            or type(item) is str
+            or type(item) is int
+            or type(item) is datetime
+            or type(item) is float
+            or type(item) is bool
+            or type(item) is bytes
+            or type(item) is date
+            or type(item) is time
+            or type(item) is timedelta
+            for item in value
+        ):
+            return cls("constant", value)
         if isinstance(value, Tensor):
             return cls("tensor", value, _Record((accumulator.capture(value),)), movable=True)
         if isinstance(value, ValidatedBatch) and not root:
@@ -250,7 +307,9 @@ class _Layout:
                 record,
                 children,
                 movable,
-                value.execution_fields if isinstance(value, ExecutionLayout) else None,
+                value.execution_fields
+                if isinstance(value, ValidationMetadata) or isinstance(value, ExecutionLayout)
+                else None,
             )
             if isinstance(value, ValidationMetadata) and value.cache_validation_layout:
                 object.__setattr__(value, "_metadata_layout", node)

@@ -17,6 +17,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from kumoapi.model_plan import ModelPlan
 from kumoapi.typing import Stype
@@ -68,7 +70,8 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
     plan.training_job.refit_trainval = False
     plan.training_job.refit_full = False
     plan.training_job.manual_seed = 72
-    plan.optimization.loss = [loss]
+    if loss is not None:
+        plan.optimization.loss = [loss]
     plan.optimization.max_epochs = epochs
     plan.optimization.max_steps_per_epoch = 2
     plan.optimization.batch_size = [16]
@@ -92,7 +95,7 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
     return SimpleNamespace(trainer=trainer, predict=predict)
 
 
-def _regression(scratch, name, bias_options=None):
+def _regression(scratch, name, bias_options=None, loss='mse'):
     """The two-row regression fixture of the original native gate."""
     rng = np.random.default_rng(72)
     values = rng.uniform(1, 20, 64)
@@ -103,7 +106,7 @@ def _regression(scratch, name, bias_options=None):
                            'units': rng.uniform(1, 20, 256)})
     return _reloaded(scratch, name, entities, events,
                      'PREDICT entities.target FOR EACH entities.id',
-                     ('quantity', 'target'), 'mse', epochs=1,
+                     ('quantity', 'target'), loss, epochs=1,
                      bias_options=bias_options)
 
 
@@ -152,6 +155,16 @@ def test_relevant_walks_match_ordinary_prediction_and_replay(
     bundle = explained.evidence.export(tmp_path / 'evidence')
     originals = list(bundle.iter_numerical_evidence())
     assert len(originals) == 2
+    output = pa.concat_tables([pq.read_table(path) for path in explained.files])
+    assert output.schema.field('PREDICTION_ID').type == pa.string()
+    assert output.schema.field('TASK_ROW_ID').type == pa.int64()
+    assert output.schema.field('CUTOFF_NS').type == pa.int64()
+    by_id = {row['prediction_id']: row for row in originals}
+    for row in output.to_pylist():
+        original = by_id[row['PREDICTION_ID']]
+        assert row['ENTITY'] == original['entity']
+        assert row['TASK_ROW_ID'] == original['task_row_id'][0]
+        assert row['CUTOFF_NS'] is None and original['time_ns'] is None
     offline = bundle.attribute_walks(model=regression.trainer, config=WALKS,
                                      output=tmp_path / 'offline')
     for original, replay in zip(originals, offline.iter_rows(), strict=True):
@@ -261,6 +274,21 @@ def test_binary_walks_without_gradient_support(binary, tmp_path):
     offline = bundle.attribute_walks(model=binary.trainer, config=WALKS,
                                      output=tmp_path / 'offline')
     assert [row['status'] for row in offline.iter_rows()] == ['available'] * 2
+
+
+def test_omitted_regression_loss_records_unsupported(scratch, tmp_path):
+    model = _regression(scratch, 'default-loss', loss=None)
+    ordinary = model.predict(batch_size=1)
+    with pytest.raises(ValueError, match='unsupported|MSE'):
+        model.predict(batch_size=1, relevant_walks=EvidenceConfig(
+            walk_attribution=WALKS))
+    result = model.predict(batch_size=1, relevant_walks=EvidenceConfig(
+        walk_attribution=WALKS, on_unsupported='record'))
+    pd.testing.assert_frame_equal(ordinary.frame, result.frame)
+    bundle = result.evidence.export(tmp_path / 'evidence')
+    assert not list(bundle.iter_numerical_evidence())
+    assert bundle.manifest['evidence_complete'] is False
+    assert result.explanations.local_availability.reason == 'unsupported'
 
 
 def test_degree_t_replay(scratch, tmp_path):

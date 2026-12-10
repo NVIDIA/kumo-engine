@@ -245,21 +245,26 @@ class SamplerKwargs(CastMixin):
         return data
 
 
-_SHM_BYTES_PER_WORKER = 256 * 1024**2
+_SHM_STARTUP_BYTES_PER_WORKER = 256 * 1024**2
 
 
 def _dev_shm_bytes() -> int | None:
-    if sys.platform != 'linux':
+    """Return free Linux SHM bytes, or None when capacity is unavailable."""
+    if sys.platform != "linux":
         return None
     try:
-        stat = os.statvfs('/dev/shm')
+        stat = os.statvfs("/dev/shm")
     except OSError:
         return None
-    return stat.f_blocks * stat.f_frsize
+    return stat.f_bavail * stat.f_frsize
 
 
 def shm_safe_num_workers(num_workers: int) -> int:
-    """Reduce ``num_workers`` to what ``/dev/shm`` can hold.
+    """Estimate startup workers from available ``/dev/shm`` space.
+
+    The fixed allowance is a startup heuristic, not a batch-size guarantee.
+    Packed loaders separately validate actual payloads against their worker
+    count and prefetch depth before allocating shared buffers.
 
     DataLoader workers pass batches through shared memory, so too little
     ``/dev/shm`` kills them mid-epoch (kumo-ai/kumo#29547). 0 means the main
@@ -268,12 +273,12 @@ def shm_safe_num_workers(num_workers: int) -> int:
     shm_bytes = _dev_shm_bytes()
     if num_workers <= 0 or shm_bytes is None:
         return num_workers
-    affordable = shm_bytes // _SHM_BYTES_PER_WORKER
+    affordable = shm_bytes // _SHM_STARTUP_BYTES_PER_WORKER
     if affordable >= num_workers:
         return num_workers
     resolved = affordable if affordable >= 2 else 0
     warnings.warn(
-        f"/dev/shm is only {shm_bytes // 1024**2} MiB; reducing DataLoader "
+        f"/dev/shm has only {shm_bytes // 1024**2} MiB free; reducing DataLoader "
         f"num_workers {num_workers} -> {resolved}. Start the container with "
         f"--ipc=host or --shm-size=8g to restore full parallel loading.",
         RuntimeWarning, stacklevel=2)

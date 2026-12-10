@@ -525,9 +525,13 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
             rhs_pred_index_mat = valid_rhs_node_idx[rhs_pred_index_mat]
             rhs_y_index = valid_rhs_node_idx[rhs_y_index]
 
-        self.update_metrics(TrainingStage.TRAIN, rhs_pred_index_mat,
-                            (lhs_y_batch, rhs_y_index),
-                            edge_label_weight=edge_weight)
+        self.update_metrics(
+            TrainingStage.TRAIN,
+            rhs_pred_index_mat,
+            (lhs_y_batch, rhs_y_index),
+            edge_label_weight=edge_weight,
+            batch=batch,
+        )
         return loss
 
     # Evaluation Callbacks ####################################################
@@ -648,13 +652,16 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
             self.update_metrics(
                 stage,
                 self.valid_rhs_node_idx[index]
-                if self.valid_rhs_node_idx is not None else index,
+                if self.valid_rhs_node_idx is not None
+                else index,
                 (
                     lhs_y_batch,
                     self.valid_rhs_node_idx[rhs_y_index]
-                    if self.valid_rhs_node_idx is not None else rhs_y_index,
+                    if self.valid_rhs_node_idx is not None
+                    else rhs_y_index,
                 ),
                 edge_label_weight=edge_weight,
+                batch=batch,
             )
 
         if modeling_context.is_explaining() or self.eval_top_k > 0:

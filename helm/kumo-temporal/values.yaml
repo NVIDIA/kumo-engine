@@ -38,7 +38,7 @@ temporal:
     enabled: true
     image:
       repository: docker.io/temporalio/server
-      tag: "1.31.2"
+      tag: "1.31.6"
       pullPolicy: IfNotPresent
     replicaCount: 1
     versionCheckDisabled: true
@@ -130,7 +130,7 @@ temporal:
     enabled: false
     image:
       repository: docker.io/temporalio/admin-tools
-      tag: "1.31.2"
+      tag: "1.31.6"
       pullPolicy: IfNotPresent
 
   web:

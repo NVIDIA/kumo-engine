@@ -20,7 +20,7 @@ from kumo_snowflake.artifacts import (
     _stage_join,
     _StageFiles,
 )
-from kumo_snowflake.session import SnowflakeSession, _rows
+from kumo_snowflake.session import SnowflakeConnection, SnowflakeSession, _rows
 from kumo_snowflake.staging import (
     DOWNLOAD_TIMEOUT,
     _download_session,
@@ -51,10 +51,12 @@ def _remove_pattern(relative: str) -> str:
 class StageFileSystemHandler(ChunkedFileHandler):
     part_bytes = 4 << 30
 
-    def __init__(self, session: SnowflakeSession, root: str) -> None:
+    def __init__(self, session: SnowflakeSession, root: str, *,
+                 owner: Optional[SnowflakeConnection] = None) -> None:
+        self._owner = owner
         self._stage = _split_stage_location(root)[0]
         self._session = session
-        self._files = _StageFiles(session, parallel=1)
+        self._files = _StageFiles(session)
         self._urls: Dict[str, str] = {}
         self._http = threading.local()
         self._downloads: Dict[str, Tuple[threading.Lock, list]] = {}
@@ -226,9 +228,25 @@ def _read(path: Path, offset: int, length: int) -> bytes:
         return reader.read(length)
 
 
-def stage_filesystem(session: SnowflakeSession,
-                     location: str) -> Tuple[PyFileSystem, str]:
-    r"""A filesystem for ``@DB.SCHEMA.STAGE/prefix`` and its normalized path."""
+def stage_filesystem(
+    session: SnowflakeSession,
+    location: str,
+    *,
+    owner: Optional[SnowflakeConnection] = None,
+) -> Tuple[PyFileSystem, str]:
+    """Build a named-stage filesystem while retaining its connection owner.
+
+    Args:
+        session: Authenticated Snowpark session used for file operations.
+        location: Fully qualified named stage and optional path prefix.
+        owner: Optional connection owner to retain while the filesystem is in use.
+
+    Returns:
+        The filesystem and normalized stage path.
+
+    Raises:
+        ValueError: The location is not a supported named-stage path.
+    """
     stage, prefix, _ = _split_stage_location(location)
     root = f'{stage}/{prefix}' if prefix else stage
-    return PyFileSystem(StageFileSystemHandler(session, root)), root
+    return PyFileSystem(StageFileSystemHandler(session, root, owner=owner)), root

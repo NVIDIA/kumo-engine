@@ -48,6 +48,7 @@ from kumo_core.job_config import JobConfig, TrainStatus, TrialStatus
 from kumo_core.model_plan import ModelPlan, _is_inferred, _parse_hop_key
 from kumo_core.modeling.retrieval.mips import require_faiss
 from kumo_core.resolved_task import ResolvedNumericalTask, ResolvedTaskGraph
+from kumo_core.task_dataset import DiskgraphTaskManifest
 from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
 from kumo_core.train.shallow_rhs_link_gnn_module import MAX_RHS_SAMPLE_SIZE
 from kumo_core.train.trainer import (
@@ -58,6 +59,7 @@ from kumo_core.train.trainer import (
 )
 from kumo_core.training.config import LinkPredModuleKwargs, LinkPredModuleType
 from kumo_core.types import TaskType
+from kumoapi.encoder import Index, MultiCategorical
 from kumoapi.model_plan import (
     DistanceMeasureType,
     GraphTransformerModelPlan,
@@ -1167,19 +1169,27 @@ class AutoTrainer:
                                    f"But encoders not found in {automl_dir}")
             logger.info(f"Copying encoders.json from '{automl_dir}' "
                         f"to '{self.log_dir}'.")
-            save_encoders(self.log_dir, encoders)
-            return encoders
+        else:
+            encoders = load_encoders(self.log_dir)
+            if encoders is None:
+                # Encoder fitting reads statistics only once per training run.
+                encoders = self.runtime.collect_encoders(self.task)
+            processing = self.space.column_processing
+            overrides = processing.get_encoder_overrides(
+                processing.encoder_overrides)
+            apply_na_strategy(self.task, encoders, processing.na_strategy,
+                              overridden=overrides.keys())
+            apply_encoder_overrides(self.task, encoders, overrides)
 
-        encoders = load_encoders(self.log_dir)
-        if encoders is None:
-            # collect_encoders is fairly expensive, so we only do it once.
-            encoders = self.runtime.collect_encoders(self.task)
-        processing = self.space.column_processing
-        overrides = processing.get_encoder_overrides(
-            processing.encoder_overrides)
-        apply_na_strategy(self.task, encoders, processing.na_strategy,
-                          overridden=overrides.keys())
-        apply_encoder_overrides(self.task, encoders, overrides)
+        target = encoders.target
+        if (target is not None and isinstance(target.encoder, (Index, MultiCategorical))
+                and target.target_dtype is None
+                and self.diskgraph_task_dataset_bundle_dir is not None):
+            manifest = DiskgraphTaskManifest.load(osp.join(
+                self.diskgraph_task_dataset_bundle_dir, 'manifest.json'))
+            dtype = manifest.target_dtype
+            if dtype is not None:
+                target.record_dtype(dtype)
         save_encoders(self.log_dir, encoders)
 
         return encoders
@@ -1206,7 +1216,9 @@ class AutoTrainer:
                 continue
             name = os.path.basename(os.path.normpath(run_dir))
             try:
-                df = pd.read_csv(osp.join(run_dir, "val_result.csv"))
+                with filesystem.open_file(osp.join(run_dir, "val_result.csv"),
+                                          "rt") as file:
+                    df = pd.read_csv(file)
 
                 result = df[self.val_tune_metric].values[0]
                 if pd.isna(result):
@@ -1415,7 +1427,6 @@ class AutoTrainer:
         instrumentation: TrainingInstrumentation,
         task: ResolvedNumericalTask | None = None,
         random_state_seed: int | None = None,
-        overwrite_train_table_edge: bool | None = True,
     ) -> 'AutoTrainer':
         r"""Creates an :class:`AutoTrainer` instance from a job config.
 
@@ -1424,8 +1435,6 @@ class AutoTrainer:
             random_state_seed: Random seed for reproducible results.
             task: Fully resolved numerical task to train. If omitted, the
                 runtime resolves the task named by the job config.
-            overwrite_train_table_edge: Determines if train table edges should
-                be overwritten even if they exist.
         """
         # Construct the task and auto trainer config.
         if task is not None and task.name != job_config.task_name:
@@ -1449,7 +1458,6 @@ class AutoTrainer:
             runtime=runtime,
             instrumentation=instrumentation,
             random_state_seed=random_state_seed,
-            overwrite_train_table_edge=overwrite_train_table_edge,
             checkpoint_path=checkpoint_path,
             checkpoint_encoder_dir=checkpoint_encoder_dir,
             home_dir=job_config.home_dir,

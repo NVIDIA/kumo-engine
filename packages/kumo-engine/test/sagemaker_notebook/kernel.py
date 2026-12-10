@@ -27,7 +27,10 @@ def execute(config):
         spec.loader.exec_module(module)
         return module
 
+    package_environment = config['package_environment']
+    native = package_environment == 'native'
     report = dict(
+        package_environment=package_environment,
         status='failed', execution_id=uuid4().hex[:12],
         attempt=config['attempt'], source_commit=config['source_commit'],
         wheel_sha256=config['wheel_sha256'],
@@ -43,6 +46,10 @@ def execute(config):
             dict(status='not implemented',
                  reason='Full epoch history is not available in model exports'),
         })
+    custom = config.get('workload')
+    if custom is not None:
+        report['workload'] = custom
+        report['required_gaps'] = {}
     session = boto3.Session(region_name=config['region'])
     credentials = session.get_credentials().get_frozen_credentials()
     secrets = [
@@ -54,9 +61,6 @@ def execute(config):
     try:
         budget = load('sagemaker_budget', 'sagemaker_budget.py')
         with budget.limit(root):
-            assert 'include-system-site-packages = false' in (
-                root / 'venv/pyvenv.cfg').read_text()
-            assert Path(sys.executable).parent == root / 'venv/bin'
             for name, asset in config['assets'].items():
                 path = payload / name
                 assert hashlib.sha256(
@@ -67,13 +71,15 @@ def execute(config):
             (payload / 'runtime-context.json').write_text(json.dumps(context))
             installation = json.loads(
                 (evidence / 'installation.json').read_text())
+            assert Path(installation['interpreter']) == Path(sys.executable)
+            assert sys.flags.isolated, 'Notebook kernel must use isolated Python'
             assert installation['pip_check_returncode'] == 0
             assert installation['wheel_sha256'] == config['wheel_sha256']
             report['installation'] = installation
             helpers = load('lifecycle_helpers', 'wheel_mlops_lifecycle.py')
             wheel = payload / config['candidate']['wheel_file']
             report['environment'] = helpers.check_install(
-                wheel, config['candidate']['expected_version'])
+                wheel, config['candidate']['expected_version'], managed=native)
             sys.path.insert(0, str(payload))
             if config['scenario'] in ('graph', 'all'):
                 fixture = root / 'fixture'
@@ -105,12 +111,16 @@ def execute(config):
                     denied_artifact_root=config['denied_artifact_root'],
                     tracking_arn=config['tracking_arn'],
                     experiment='kumo-test-mlops',
-                    model_prefix='kumo-test-mlops', accelerator='cpu',
-                    execution_context='sagemaker', environment='venv',
+                    model_prefix='kumo-test-mlops', accelerator=config.get('accelerator', 'cpu'),
+                    execution_context='sagemaker',
+                    environment='managed' if native else 'venv',
                     notebook_context=str(payload / 'runtime-context.json'))
                 (lifecycle / 'platform.json').write_text(
                     json.dumps(dict(config=profile, attempt=config['attempt'])))
-                for phase in ('negative', 'fit', 'score', 'evaluate'):
+                selected_phases = (('platform-prerequisite',
+                                    *custom['phases']) if custom else
+                                   ('negative', 'fit', 'score', 'evaluate'))
+                for phase in selected_phases:
                     command = [
                         sys.executable, '-I',
                         str(payload / 'wheel_mlops_lifecycle.py'),
@@ -119,12 +129,19 @@ def execute(config):
                         config['candidate']['expected_version'], '--output-dir',
                         str(lifecycle), '--phase', phase
                     ]
+                    if custom is not None:
+                        command += ['--workload', str(payload / custom['file'])]
                     with (evidence / (phase + '.log')).open('w') as log:
                         code = helpers.execute(command, lifecycle, log,
                                                budget.remaining(root, 900))
                     path = lifecycle / (phase + '.json')
                     result = json.loads(path.read_text())
                     result['returncode'] = code
+                    if (custom and result.get('status') == 'passed'
+                            and result.get('workload', {}).get('phases') != custom['phases']):
+                        result.update(
+                            status='failed',
+                            error='Runtime workload phases differ from admission')
                     if code and result['status'] == 'passed':
                         result.update(status='failed',
                                       error='Nonzero worker exit after receipt')
@@ -135,17 +152,16 @@ def execute(config):
                     scratch = lifecycle / ('scratch-' + phase)
                     if scratch.exists():
                         shutil.rmtree(scratch)
-                    if phase == 'fit':
+                    if custom is None and phase == 'fit':
                         for directory in lifecycle.glob('data-*'):
                             shutil.rmtree(directory)
             phases = report['phases']
             graph_ok = (config['scenario'] == 'engine'
                         or report.get('graph', {}).get('status') == 'passed')
-            engine_ok = (
-                config['scenario'] == 'graph'
-                or set(phases) == {'fit', 'score', 'evaluate', 'negative'}
-                and all(v['status'] == 'passed' and v['returncode'] == 0
-                        for v in phases.values()))
+            engine_ok = (config['scenario'] == 'graph'
+                         or set(phases) == set(selected_phases) and all(
+                             v['status'] == 'passed' and v['returncode'] == 0
+                             for v in phases.values()))
             report['status'] = 'passed' if graph_ok and engine_ok else 'failed'
     except Exception:
         report['error'] = traceback.format_exc()

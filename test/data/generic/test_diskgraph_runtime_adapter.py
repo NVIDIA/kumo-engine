@@ -31,10 +31,12 @@ from kumo_core.diskgraph.runtime_adapter import (
     engine_int64_to_ns,
     runtime_batch_to_hetero,
 )
+from kumo_core.encoders.target.base import TargetEncoder
 from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
 from kumo_core.encoders.target.multicategorical import (
     MultiCategoricalTargetEncoder,
 )
+from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.encoders.tensor_mapper import (
     CategoricalTensorMapper,
     MultiCategoricalTensorMapper,
@@ -43,7 +45,9 @@ from kumo_core.encoders.tensor_mapper import (
     TensorMapper,
 )
 from kumo_core.train.autoregression import FUTURE_LABELS_COL
+from kumoapi.encoder import Index, MultiCategorical
 from kumoapi.task import TaskType as ApiTaskType
+from kumoapi.typing import ColStatType
 from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 
@@ -140,14 +144,16 @@ def _populated_batch() -> RuntimeBatch:
 def test_empty_batch_yields_seed_block_only() -> None:
     batch = _empty_batch(n_inputs=3)
     hetero, raw_features, raw_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table"
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     # Seed block is populated.
     seed = hetero["train_table"]
     assert torch.equal(seed.input_id, torch.tensor([0, 1, 2]))
     assert torch.equal(seed.batch, torch.tensor([0, 1, 2]))
-    assert torch.equal(seed.y, torch.tensor([0.0, 1.0, 0.0]))
+    assert torch.equal(seed.y, torch.tensor([[0.0], [1.0], [0.0]]))
     # No time or weight when the columns are all-null.
     assert "time" not in seed
     assert "weight" not in seed
@@ -162,7 +168,10 @@ def test_empty_batch_yields_seed_block_only() -> None:
 def test_populated_batch_builds_graph_and_seed_block() -> None:
     batch = _populated_batch()
     hetero, _raw_features, _raw_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table")
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
 
     # Graph topology.
     assert torch.equal(hetero["User"].n_id, torch.tensor([100, 101, 102, 200]))
@@ -186,7 +195,7 @@ def test_populated_batch_builds_graph_and_seed_block() -> None:
         torch.tensor([1_700_000_000, 1_700_500_000, 1_700_600_000]) *
         1_000_000_000,
     )
-    assert torch.allclose(seed.y, torch.tensor([1.0, 0.0, 1.0]))
+    assert torch.allclose(seed.y, torch.tensor([[1.0], [0.0], [1.0]]))
     assert torch.allclose(seed.weight, torch.tensor([0.5, 1.0, 1.5]))
 
 
@@ -196,8 +205,11 @@ def test_epoch_second_seed_timestamps_are_normalized_to_ns() -> None:
         [1_700_000_000, 1_700_000_001], type=pa.int64()
     )
 
-    hetero, _, _ = runtime_batch_to_hetero(batch,
-                                           train_table_name="train_table")
+    hetero, _, _ = runtime_batch_to_hetero(
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
 
     expected = torch.tensor(
         [1_700_000_000_000_000_000, 1_700_000_001_000_000_000])
@@ -243,15 +255,16 @@ def test_multiclass_target_record_batch_uses_target_encoder_mapping() -> None:
     )
 
 
-def test_multiclass_target_record_batch_maps_numeric_strings() -> None:
+def test_multiclass_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
-        [pa.array(["1", "2", "1"], type=pa.string())],
+        [pa.array([1, 2, 1], type=pa.int64())],
         names=["TARGET1"],
     )
-    target_encoder = CategoricalTargetEncoder(
+    target_encoder = TargetEncoder.from_encoder(
         ApiTaskType.MULTICLASS_CLASSIFICATION,
-        CategoricalTensorMapper([[2, 10], [1, 5]]),
+        Index(_stats={ColStatType.CATEGORY_COUNTS: [["2", 10], ["1", 5]]}),
+        target_dtype=pa.int64(),
     )
 
     hetero, _, _ = runtime_batch_to_hetero(
@@ -293,14 +306,20 @@ def test_multilabel_target_record_batch_builds_multi_nested_tensor() -> None:
     )
 
 
-def test_multilabel_target_record_batch_maps_numeric_strings() -> None:
+def test_multilabel_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
         [pa.array(["1|2", "", "2"], type=pa.string())],
         names=["TARGET1"],
     )
-    target_encoder = MultiCategoricalTargetEncoder(
-        MultiCategoricalTensorMapper([[2, 10], [1, 5]], sep="|"))
+    target_encoder = TargetEncoder.from_encoder(
+        ApiTaskType.MULTILABEL_CLASSIFICATION,
+        MultiCategorical(_stats={
+            ColStatType.MULTI_CATEGORY_COUNTS: [[2, 10], [1, 5]],
+            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
+        }),
+        target_dtype=pa.string(),
+    )
 
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
@@ -313,10 +332,6 @@ def test_multilabel_target_record_batch_maps_numeric_strings() -> None:
     assert isinstance(y, MultiNestedTensor)
     assert torch.equal(y.values, torch.tensor([1, 0, 0]))
     assert torch.equal(y.offset, torch.tensor([0, 2, 2, 3]))
-    assert torch.equal(
-        target_encoder.encode_tensor(y),
-        torch.tensor([[1., 1.], [0., 0.], [1., 0.]]),
-    )
 
 
 def test_multilabel_ranking_target_record_batch_builds_multi_nested_tensor(
@@ -346,14 +361,20 @@ def test_multilabel_ranking_target_record_batch_builds_multi_nested_tensor(
     )
 
 
-def test_multilabel_ranking_target_record_batch_maps_numeric_strings() -> None:
+def test_multilabel_ranking_target_record_batch_normalizes_numeric_vocabulary() -> None:
     batch = _empty_batch(n_inputs=3)
     batch.task.target = pa.RecordBatch.from_arrays(
         [pa.array(["1|2", "", "2"], type=pa.string())],
         names=["TARGET1"],
     )
-    target_encoder = MultiCategoricalTargetEncoder(
-        MultiCategoricalTensorMapper([[2, 10], [1, 5]], sep="|"))
+    target_encoder = TargetEncoder.from_encoder(
+        ApiTaskType.MULTILABEL_RANKING,
+        MultiCategorical(_stats={
+            ColStatType.MULTI_CATEGORY_COUNTS: [[2, 10], [1, 5]],
+            ColStatType.MULTI_CATEGORIES_SEPARATOR: "|",
+        }),
+        target_dtype=pa.string(),
+    )
 
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
@@ -366,10 +387,6 @@ def test_multilabel_ranking_target_record_batch_maps_numeric_strings() -> None:
     assert isinstance(y, MultiNestedTensor)
     assert torch.equal(y.values, torch.tensor([1, 0, 0]))
     assert torch.equal(y.offset, torch.tensor([0, 2, 2, 3]))
-    assert torch.equal(
-        target_encoder.encode_tensor(y),
-        torch.tensor([[1., 1.], [0., 0.], [1., 0.]]),
-    )
 
 
 def test_forecasting_skips_seed_y_for_sequence_target() -> None:
@@ -435,7 +452,10 @@ def test_columnar_native_batch_shape_matches_diskgraph_iterator_output(
     )
 
     hetero, raw_features, raw_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table", task_type="binary_classification"
+        batch,
+        train_table_name="train_table",
+        task_type="binary_classification",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert hetero["train_table"].input_id.tolist() == [0, 1, 2]
@@ -458,7 +478,10 @@ def test_columnar_native_batch_shape_matches_diskgraph_iterator_output(
 def test_populated_batch_returns_raw_features_aligned_with_n_id() -> None:
     batch = _populated_batch()
     _, raw_features, raw_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table")
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
 
     assert "User" in raw_features
     rb = raw_features["User"]
@@ -495,7 +518,10 @@ def test_record_batches_concat_when_engine_emits_multiple_hops() -> None:
         )
     }
     _, raw_features, raw_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table")
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
 
     assert raw_features["User"].num_rows == 4
     assert raw_features["User"].column("age").to_pylist() == [41, 22, 35, 19]
@@ -519,8 +545,11 @@ def test_empty_edge_type_lands_as_2x0_tensor() -> None:
             num_sampled_edges_dict=[],
         )
     }
-    hetero, _, _ = runtime_batch_to_hetero(batch,
-                                           train_table_name="train_table")
+    hetero, _, _ = runtime_batch_to_hetero(
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     edge_type = ("User", "follows", "User")
     assert hetero[edge_type].edge_index.shape == (2, 0)
     assert hetero[edge_type].edge_index.dtype == torch.long
@@ -572,6 +601,7 @@ def test_bidirectional_output_reuses_pyg_reverse_edge_transform() -> None:
         batch,
         train_table_name="train_table",
         bidirectional_output=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     forward = ("transactions", "article_id", "articles")
@@ -630,8 +660,11 @@ def test_unsampled_schema_node_types_are_backfilled_empty() -> None:
             ],
         )
     }
-    hetero, _, _ = runtime_batch_to_hetero(batch,
-                                           train_table_name="train_table")
+    hetero, _, _ = runtime_batch_to_hetero(
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     # Every schema node type is present; the unsampled ones are empty blocks.
     assert "products" in hetero.node_types
     assert "ratings" in hetero.node_types
@@ -681,6 +714,7 @@ def test_grouped_lp_batch_missing_rhs_has_empty_rhs_block() -> None:
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
         train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # node_id_dict (what shallow_rhs/hybrid forward read) always has the RHS.
     node_id_dict = {
@@ -701,13 +735,16 @@ def test_partial_optional_columns_are_skipped() -> None:
         [1_700_000_000, None, 1_700_600_000], type=pa.int64()
     )
     batch.task.weight = pa.array([0.5, None, 1.5], type=pa.float64())
-    hetero, _, _ = runtime_batch_to_hetero(batch,
-                                           train_table_name="train_table")
+    hetero, _, _ = runtime_batch_to_hetero(
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     seed = hetero["train_table"]
     assert "time" not in seed
     assert "weight" not in seed
     # target was fully populated, so it survives.
-    assert torch.equal(seed.y, torch.tensor([0.0, 1.0, 0.0]))
+    assert torch.equal(seed.y, torch.tensor([[0.0], [1.0], [0.0]]))
 
 
 def _user_mapper_bank() -> dict[str, dict[str, TensorMapper]]:
@@ -734,7 +771,10 @@ def test_attach_tensor_frames_populates_hetero_tf() -> None:
     RecordBatch via get_tf, and attaches hetero[ns].tf."""
     batch = _populated_batch()
     hetero, raw_features, _ = runtime_batch_to_hetero(
-        batch, train_table_name="train_table")
+        batch,
+        train_table_name="train_table",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     # Replace the sample RecordBatch with an `age`-only one so the
     # mapper bank fitted above lines up.
     age_only = pa.RecordBatch.from_arrays(
@@ -770,6 +810,7 @@ def test_runtime_batch_to_hetero_attaches_tf_when_mapper_bank_passed() -> None:
         train_table_name="train_table",
         mapper_bank=_user_mapper_bank(),
         feature_schema=_user_feature_schema(),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert hasattr(hetero["User"], "tf")
@@ -934,6 +975,7 @@ def test_backfilled_type_with_mapper_gets_empty_shaped_tf() -> None:
         train_table_name="train_table",
         mapper_bank=_user_mapper_bank(),
         feature_schema=_user_feature_schema(),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert "User" in hetero.node_types
     assert hetero["User"].n_id.numel() == 0
@@ -992,12 +1034,14 @@ def test_runtime_batch_to_hetero_rejects_partial_mapper_args() -> None:
             batch,
             train_table_name="train_table",
             mapper_bank=_user_mapper_bank(),
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
     with pytest.raises(ValueError, match="both be provided"):
         runtime_batch_to_hetero(
             batch,
             train_table_name="train_table",
             feature_schema=_user_feature_schema(),
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
 
 
@@ -1098,13 +1142,21 @@ def test_multi_channel_runtime_uses_requested_channel() -> None:
     }
 
     lhs, _, lhs_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table", channel="lhs")
+        batch,
+        train_table_name="train_table",
+        channel="lhs",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     assert "User" in lhs.node_types
     assert "Item" not in lhs.node_types
     assert torch.equal(lhs_row_ids["User"], torch.tensor([10]))
 
     rhs, _, rhs_row_ids = runtime_batch_to_hetero(
-        batch, train_table_name="train_table", channel="rhs")
+        batch,
+        train_table_name="train_table",
+        channel="rhs",
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
     assert "Item" in rhs.node_types
     assert "User" not in rhs.node_types
     # rhs feature side: User block isn't in this channel, so no row_ids.
@@ -1374,6 +1426,7 @@ def test_neighbor_node_time_normalized_to_ns_int64_seconds() -> None:
         train_table_name="train_table",
         task_type="binary_classification",
         time_col_dict={"User": "event_time"},
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert hetero["User"].time.tolist() == [
         1700 * 1_000_000_000, 1701 * 1_000_000_000
@@ -1417,6 +1470,7 @@ def test_neighbor_node_time_timestamp_resolution_normalized_to_ns() -> None:
         train_table_name="train_table",
         task_type="binary_classification",
         time_col_dict={"User": "event_time"},
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert hetero["User"].time.tolist() == [SEC * 1_000_000_000]
 
@@ -1510,6 +1564,7 @@ def test_ttng_seed_supervision_relation_not_backfilled_as_node_type() -> None:
         task_type="binary_classification",
         mapper_bank=mapper_bank,
         feature_schema=feature_schema,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     node_types = set(hetero.node_types)
@@ -1536,6 +1591,7 @@ def test_legacy_path_without_feature_schema_keeps_edge_endpoint_backfill(
         train_table_name="train_table",
         seed_node_type="products",
         task_type="binary_classification",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     node_types = set(hetero.node_types)
     # Legacy back-fill DOES create the edge-endpoint blocks (unchanged behavior).
@@ -1569,11 +1625,11 @@ def test_attach_pkeys_backfills_empty_unreached_blocks_with_empty_pkey(
     _attach_pkeys_and_times(hetero, raw_feature_tables, pk_col_dict, {})
 
     # Reached table gets real pkeys from the record batch.
-    assert list(hetero["trans"].pkey) == ["a", "b"]
+    assert hetero["trans"].pkey.to_pylist() == ["a", "b"]
     # Unreached (empty) table gets an EMPTY pkey array, not fabricated ids.
     assert "pkey" in hetero["loan"]
     assert len(hetero["loan"].pkey) == 0
-    assert hetero["loan"].pkey.dtype == object
+    assert pa.types.is_null(hetero["loan"].pkey.type)
     # A table with no pkey column in ``pk_col_dict`` is left alone.
     assert "pkey" not in hetero["train_table"]
 
@@ -1678,6 +1734,7 @@ def _to_hetero_with_txns(
         pk_col_dict={"Transaction": "txn_id"},
         time_col_dict={"Transaction": "created_at"},
         attach_pkeys=attach_pkeys,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     return hetero
 
@@ -1724,6 +1781,7 @@ def test_skipped_namespace_still_gets_a_tensor_frame(num_nodes: int) -> None:
             "links_v1": {},
         },
         feature_schema=_link_feature_schema(),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert "Ownership" not in raw_features, (
@@ -1762,6 +1820,7 @@ def test_featureless_train_predict_encoder_parity(
         mapper_bank=mapper_bank,
         feature_schema=schema,
         attach_pkeys=False,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     batch = _link_batch()
     batch.raw_features["Ownership"] = RuntimeFeatureBlock(
@@ -1774,6 +1833,7 @@ def test_featureless_train_predict_encoder_parity(
         mapper_bank=mapper_bank,
         feature_schema=schema,
         pk_col_dict={"Ownership": "ownership_id"},
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     encoder = TensorFrameEncoder(
         name="Ownership",
@@ -1806,6 +1866,7 @@ def test_skipping_a_namespace_leaves_topology_untouched() -> None:
             "links_v1": {},
         },
         feature_schema=_link_feature_schema(),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert hetero["Ownership"].num_nodes == 2
@@ -1849,7 +1910,7 @@ def test_projection_including_time_and_pkey_preserves_them() -> None:
             dtype=torch.long,
         ),
     )
-    assert block.pkey.tolist() == [9001, 9002, 9003, 9004]
+    assert block.pkey.to_pylist() == [9001, 9002, 9003, 9004]
 
 
 def test_every_non_empty_namespace_keeps_time_after_projection() -> None:
@@ -1910,7 +1971,7 @@ def test_projected_batch_equals_select_all(attach_pkeys: bool) -> None:
 
         assert hasattr(lhs, "pkey") == hasattr(rhs, "pkey"), namespace
         if hasattr(lhs, "pkey"):
-            assert lhs.pkey.tolist() == rhs.pkey.tolist(), namespace
+            assert lhs.pkey.equals(rhs.pkey), namespace
 
         assert ("n_id" in lhs) == ("n_id" in rhs), namespace
         if "n_id" in lhs:

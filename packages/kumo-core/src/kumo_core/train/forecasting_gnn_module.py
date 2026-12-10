@@ -517,7 +517,7 @@ class ForecastingGNNLightningModule(BaseNodeLightningModule):
             out = self.loss.to_prediction(out)
 
         assert isinstance(out, Tensor)
-        self.update_metrics(TrainingStage.TRAIN, out, y)
+        self.update_metrics(TrainingStage.TRAIN, out, y, batch=batch)
 
         return loss
 
@@ -557,7 +557,11 @@ class ForecastingGNNLightningModule(BaseNodeLightningModule):
         self.update_metrics(
             stage,
             self.loss.to_prediction(out)
-            if isinstance(self.loss, MultiQuantileLoss) else out, y)
+            if isinstance(self.loss, MultiQuantileLoss)
+            else out,
+            y,
+            batch=batch,
+        )
 
         return dict(pkey=pkey, time=time, logits=out, target=y,
                     prob=distribution)

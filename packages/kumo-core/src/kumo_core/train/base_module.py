@@ -15,21 +15,17 @@ from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from typing import Any, Literal
 
-import kumo_core.modeling.context as modeling_context
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytorch_lightning as pl
 import torch
-from kumo_core.train.checkpoint import load_kumo_checkpoint
-from kumo_core.types import TaskType, TrainModuleOutput
 from kumoapi.train import TrainingStage
-from kumo_core.explain.base import Explainer
-from kumo_core.evaluation.suite import MetricStore
-from kumo_core.encoders.target.base import TargetEncoder
 from pytorch_lightning.trainer.states import TrainerFn
 from torch import Tensor
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import _LRScheduler as LRScheduler
+from torch.utils._pytree import tree_map_only
 from torch.utils.hooks import RemovableHandle
 from torch_geometric.data import HeteroData
 from torch_geometric.nn.resolver import (
@@ -38,6 +34,14 @@ from torch_geometric.nn.resolver import (
 )
 from torchmetrics import MetricCollection
 from torchmetrics.utilities.data import dim_zero_cat
+
+import kumo_core.modeling.context as modeling_context
+from kumo_core.diskgraph.packed_loader import _copy_packed_tensors
+from kumo_core.encoders.target.base import TargetEncoder
+from kumo_core.evaluation.suite import MetricStore
+from kumo_core.explain.base import Explainer
+from kumo_core.train.checkpoint import load_kumo_checkpoint
+from kumo_core.types import TaskType, TrainModuleOutput
 
 DEFAULT_OPTIMIZER = 'Adam'
 DEFAULT_LR_SCHEDULER = 'cosine_with_warmup_restarts'
@@ -66,11 +70,21 @@ def _config_hparams(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
-def _to_cpu(out: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value.detach().cpu() if isinstance(value, Tensor) else value
-        for key, value in out.items()
-    }
+def _to_cpu(out: dict[str, Any], batch: object = None) -> dict[str, Any]:
+    """Detach retained outputs, copying only CPU views into packed batch buffers.
+
+    Args:
+        out: Output values, including nested distribution tensors.
+        batch: Input graph or graphs whose packed buffers must be released.
+
+    Returns:
+        CPU outputs with independent storage for any packed input views.
+    """
+    return tree_map_only(
+        Tensor,
+        lambda value: value.detach().cpu(),
+        _copy_packed_tensors(out, batch),
+    )
 
 
 class BaseLightningModule(pl.LightningModule, ABC):
@@ -161,6 +175,9 @@ class BaseLightningModule(pl.LightningModule, ABC):
             train the model.
         disable_eval_metrics (bool): Whether to disable metrics during
             evaluation step. (default: :obj:`False`)
+        binary_threshold (float): The probability above which binary and
+            multilabel predictions count as positive in thresholded metrics.
+            (default: :obj:`0.5`)
     """
     #: Optimizer settings for a shallow RHS lookup embedding, which only the
     #: link-prediction subclasses that own such an embedding set. Declared
@@ -181,6 +198,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
         max_epochs_for_lr_scheduler: int = 100,
         disable_eval_metrics: bool = False,
         enable_compile: bool = False,
+        binary_threshold: float = 0.5,
     ) -> None:
         super().__init__()
 
@@ -200,7 +218,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
 
         # Register metric store ###############################################
 
-        self.metric_store = MetricStore(task_type, target_encoder)
+        self.metric_store = MetricStore(task_type, target_encoder,
+                                        binary_threshold=binary_threshold)
 
         # Helper attributes ###################################################
 
@@ -447,6 +466,13 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     # Concatenate step outputs to single tensors:
                     self.outputs[key] = torch.cat(
                         [out[key] for out in step_outputs], dim=0)
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    self.outputs[key] = pa.chunked_array(
+                        [chunk for out in step_outputs
+                         for chunk in (out[key].chunks if isinstance(
+                             out[key], pa.ChunkedArray) else [out[key]])],
+                        type=value.type,
+                    )
                 elif isinstance(value, np.ndarray):
                     self.outputs[key] = np.concatenate(
                         [out[key] for out in step_outputs], axis=0)
@@ -601,6 +627,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
         stage: TrainingStage,
         pred: Tensor,
         target: Tensor | tuple[Tensor, Tensor],
+        *,
+        batch: object = None,
         **kwargs,
     ) -> None:
         r"""Accumulates all defined metrics for a given mini-batch prediction.
@@ -609,6 +637,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             stage (TrainingStage): The split for which metrics are updated.
             pred (torch.Tensor): The prediction.
             target (torch.Tensor): The target.
+            batch: Input graph or graphs owning any packed target buffers.
             kwargs: Any additional information passed to the metric, *e.g.*,
                 weighting coefficients.
         """
@@ -622,6 +651,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             target = target.nonzero().t()
             _, pred = pred.topk(min(metric.max_k, pred.size(-1)), dim=-1)
 
+        pred, target, kwargs = _copy_packed_tensors((pred, target, kwargs), batch)
         metric.update(pred, target, **kwargs)  # type: ignore
 
     @torch.no_grad()
@@ -947,7 +977,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
             )
 
         if self.explainers or not self.is_fitting:
-            self._validation_step_outputs.append(_to_cpu(out))
+            self._validation_step_outputs.append(_to_cpu(out, batch))
 
     def on_validation_epoch_end(self):
         outputs = self.evaluation_epoch_end(
@@ -1028,7 +1058,7 @@ class BaseLightningModule(pl.LightningModule, ABC):
                 batch_idx=batch_idx,
             )
 
-        self._test_step_outputs.append(_to_cpu(out))
+        self._test_step_outputs.append(_to_cpu(out, batch))
 
     def on_test_epoch_end(self):
         outputs = self.evaluation_epoch_end(
@@ -1117,6 +1147,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
                 batch_idx=batch_idx,
             )
 
+        out.update(_copy_packed_tensors(out, batch))
+
         torch.set_grad_enabled(False)
 
     def on_predict_end(self):
@@ -1133,6 +1165,13 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     outputs[key] = torch.cat(
                         [out[key] for out in step_outputs],
                         dim=0,
+                    )
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    outputs[key] = pa.chunked_array(
+                        [chunk for out in step_outputs
+                         for chunk in (out[key].chunks if isinstance(
+                             out[key], pa.ChunkedArray) else [out[key]])],
+                        type=value.type,
                     )
                 elif isinstance(value, np.ndarray):
                     outputs[key] = np.concatenate(
@@ -1197,6 +1236,8 @@ class BaseLightningModule(pl.LightningModule, ABC):
                     values = values.detach().cpu()
                 if hasattr(values, "tolist"):
                     out = values.tolist()
+                elif isinstance(values, (pa.Array, pa.ChunkedArray)):
+                    out = values.to_pylist()
                 elif hasattr(values, "to_numpy"):
                     out = values.to_numpy().tolist()
                 elif isinstance(values, (list, tuple)):

@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run the shared small lifecycle in isolated processes inside a real notebook."""
+"""Run the shared small lifecycle with the Databricks notebook package environment."""
 
 
 def execute(config, dbutils):
     import hashlib
+    import importlib.metadata
     import importlib.util
     import json
     import os
@@ -22,7 +23,10 @@ def execute(config, dbutils):
     payload, evidence, lifecycle = root / 'payload', root / 'evidence', root / 'lifecycle'
     payload.mkdir()
     evidence.mkdir()
+    package_environment = config['package_environment']
+    native = package_environment == 'native'
     report = dict(
+        package_environment=package_environment,
         status='failed', attempt=config['attempt'],
         source_commit=config['source_commit'],
         wheel_sha256=config['candidate']['wheel_sha256'], identity=None,
@@ -44,6 +48,12 @@ def execute(config, dbutils):
             dict(status='not implemented',
                  reason='Full epoch history is not available in model exports'),
         })
+    custom = config.get('workload')
+    if custom is not None:
+        report['workload'] = custom
+        report['required_gaps'] = {
+            'native_ui': report['required_gaps']['native_ui']
+        }
     try:
         from databricks.sdk import WorkspaceClient
 
@@ -54,7 +64,8 @@ def execute(config, dbutils):
         assert os.environ.get('DATABRICKS_RUNTIME_VERSION')
         workspace = WorkspaceClient()
         user = workspace.current_user.me().user_name
-        assert user == config['expected_user'], 'Notebook identity differs from the configured test principal'
+        assert user == config[
+            'expected_user'], 'Notebook identity differs from the configured test principal'
         authorization = workspace.config.authenticate()['Authorization']
         assert authorization.startswith('Bearer ')
         runtime_token = authorization.removeprefix('Bearer ')
@@ -75,40 +86,77 @@ def execute(config, dbutils):
         helpers = importlib.util.module_from_spec(helper_spec)
         helper_spec.loader.exec_module(helpers)
         wheel = payload / config['candidate']['wheel_file']
-        python = root / 'venv/bin/python'
-        with (evidence / 'venv.log').open('w') as log:
-            subprocess.run([
-                sys.executable, '-m', 'venv', '--without-pip',
-                str(root / 'venv')
-            ], check=True, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-        with (evidence / 'install.log').open('w') as log:
-            install = [
-                sys.executable, '-I', '-m', 'pip', '--isolated', '--python',
-                str(python), 'install', '--index-url',
-                'https://pypi.org/simple', 'pip',
-                str(wheel) + '[databricks,mlflow,s3]'
-            ]
-            if helpers.execute(install, root, log, 900):
-                raise RuntimeError(
-                    'Clean environment installation failed; see install.log')
-        with (evidence / 'pip-check.log').open('w') as log:
-            subprocess.run(
-                [str(python), '-I', '-m', 'pip', '--isolated', 'check'],
-                check=True, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-        report['pip_check_returncode'] = 0
+        python = sys.executable
+        flag = '-Ps' if native else '-I'
+        pip_env = dict(os.environ)
+        pip_env.pop('DATABRICKS_TOKEN', None)
+        baseline = None
+        if native:
+            baseline_directory = (Path(tempfile.gettempdir()) /
+                                  ('kumo-databricks-pip-' + config['attempt']))
+            baseline = evidence / 'pip-check-before.log'
+            shutil.copyfile(baseline_directory / baseline.name, baseline)
+            stderr = baseline_directory / 'pip-check-before.stderr.log'
+            if stderr.exists():
+                shutil.copyfile(stderr, evidence / stderr.name)
+            shutil.rmtree(baseline_directory)
+            # Forward the managed notebook's package directory to fresh workers.
+            notebook_site = Path(importlib.metadata.distribution(
+                'kumo-engine').locate_file('')).resolve()
+            env['PYTHONPATH'] = str(notebook_site)
+            pip_env['PYTHONPATH'] = str(notebook_site)
+        else:
+            venv = root / 'venv'
+            subprocess.run([sys.executable, '-I', '-m', 'venv', '--without-pip',
+                            str(venv)], env=pip_env, check=True, timeout=120)
+            python = str(venv / 'bin/python')
+            with (evidence / 'install.log').open('w') as log:
+                install = [
+                    sys.executable, '-I', '-m', 'pip', '--isolated', '--python',
+                    python, 'install', '--index-url', 'https://pypi.org/simple',
+                    'pip', str(wheel) +
+                    '[databricks,mlflow,s3,pytorch]'
+                ]
+                if custom is not None:
+                    install += [str(payload / name) for name in custom['wheels']]
+                if config.get('accelerator') == 'gpu':
+                    tools_spec = importlib.util.spec_from_file_location(
+                        'workload_tools', payload / 'wheel_mlops_workload.py')
+                    tools = importlib.util.module_from_spec(tools_spec)
+                    tools_spec.loader.exec_module(tools)
+                    install += tools.pytorch_install_args('gpu')
+                if helpers.execute(install, root, log, 900, env=pip_env):
+                    raise RuntimeError('Isolated wheel installation failed')
+            subprocess.run([python, flag, '-c', 'import kumo.pytorch'],
+                           env=pip_env, check=True, timeout=120)
+        log = evidence / ('native-pip-check.log' if native else 'isolated-pip-check.log')
+        pip_returncode = helpers.capture_pip_check(python, flag, log, env=pip_env)
+        conflicts = helpers.pip_conflicts(log, baseline=baseline, platform='databricks')
+        report['pip_check_returncode'] = int(bool(conflicts) or (not native and pip_returncode))
+        if native:
+            report['environment'] = helpers.check_install(
+                wheel, config['candidate']['expected_version'], managed=True)
+            import transformers
+
+            import kumo.pytorch
+
+            report['native_imports'] = dict(pytorch=kumo.pytorch.__name__,
+                                            transformers=transformers.__version__)
+        if report['pip_check_returncode']:
+            raise RuntimeError('Package conflicts: ' + '; '.join(conflicts))
         profile = dict(platform='databricks', catalog='kumo_test_catalogue',
                        schema='kumo_test', cluster_id=config['cluster_id'],
                        artifact_root=config['artifact_root'],
                        experiment=config['experiment'],
                        model_prefix='KUMO_TEST_MLOPS', identity='ambient',
-                       accelerator='cpu', execution_context='databricks',
-                       environment='venv')
+                       accelerator=config.get('accelerator', 'cpu'), execution_context='databricks',
+                       environment='managed' if native else 'venv')
         if config.get('denied_artifact_root'):
             profile['denied_artifact_root'] = config['denied_artifact_root']
         profile_path = root / 'profile.json'
         profile_path.write_text(json.dumps(profile))
         command = [
-            str(python), '-I',
+            python, flag,
             str(payload / 'wheel_mlops_lifecycle.py'), '--execute-platform',
             '--platform-config',
             str(profile_path), '--attempt', config['attempt'], '--wheel',
@@ -116,14 +164,20 @@ def execute(config, dbutils):
             config['candidate']['expected_version'], '--output-dir',
             str(lifecycle), '--phase-timeout', '600'
         ]
+        if baseline is not None:
+            command += ['--pip-check-baseline', str(baseline)]
+        if custom is not None:
+            command += ['--workload', str(payload / custom['file'])]
         with (evidence / 'lifecycle.log').open('w') as log:
             helpers.execute(command, root, log, 3000, env=env)
         summary = json.loads((lifecycle / 'summary.json').read_text())
         report['lifecycle_status'] = summary['status']
         report['phases'] = summary['phases']
+        expected_phases = ({'platform-prerequisite', *custom['phases']} if
+                           custom else {'fit', 'score', 'evaluate', 'negative'})
         report['engine_checks'] = (
-            'passed' if report['lifecycle_status'] in ('passed', 'blocked') and
-            set(report['phases']) == {'fit', 'score', 'evaluate', 'negative'}
+            'passed' if report['lifecycle_status'] in ('passed', 'blocked')
+            and set(report['phases']) == expected_phases
             and all(p['status'] == 'passed'
                     for p in report['phases'].values()) else 'incomplete')
         report['status'] = (

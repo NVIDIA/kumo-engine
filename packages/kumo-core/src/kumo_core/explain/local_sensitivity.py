@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import pyarrow as pa
 import torch
 from kumo_core.encoders.fused.numerical import FusedNumericalEncoder
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
@@ -84,6 +85,10 @@ class OriginalCapture:
 
 
 def _plain(value: Any) -> Any:
+    if isinstance(value, pa.Scalar):
+        return _plain(value.as_py())
+    if isinstance(value, (pa.Array, pa.ChunkedArray)):
+        return _plain(value.to_pylist())
     if isinstance(value, torch.Tensor):
         return _plain(value.detach().cpu().tolist())
     if isinstance(value, np.ndarray):

@@ -35,7 +35,8 @@ class ADLSConnector(Connector):
     """
     def __init__(self, *, root_dir: Optional[str] = None,
                  identity: Optional[ADLSIdentity] = None) -> None:
-        super().__init__(identity=identity)
+        super().__init__(
+            identity=identity if identity is not None else ADLSIdentity())
         if root_dir is None:
             target = ADLSAnyURIConnectorTarget()
         else:
@@ -53,6 +54,11 @@ class ADLSConnector(Connector):
         self.prefix = getattr(target, 'prefix', None)
         self.endpoint_suffix = getattr(target, 'endpoint_suffix', None)
 
+        self._constructor_settings = {
+            'root_dir': root_dir,
+            'identity': self.identity,
+        }
+
     @property
     def source_type(self) -> DataSourceType:
         return DataSourceType.ADLS
@@ -64,12 +70,12 @@ class ADLSConnector(Connector):
     @cached_property
     def source_backend(self):
         backend = import_provider('kumo_adls.backend', 'adls').ADLSSourceBackend
-        return backend(identity=self.identity)
+        return backend(identity=self._principal)
 
     @cached_property
     def sink_backend(self):
         backend = import_provider('kumo_adls.sink', 'adls').ADLSSinkBackend
-        return backend(identity=self.identity)
+        return backend(identity=self._principal)
 
     def source_table_for(self, table_name: str):
         return self.source_backend.get_table_config(self,

@@ -163,7 +163,7 @@ class Manifest(Record):
     reconstructed: Optional[bool] = omit_none()
     location: Optional[str] = omit_none()
 
-    EMBED_OMITS = ()
+    EMBED_OMITS: ClassVar[Tuple[str, ...]] = ()
     IS_DATASET: ClassVar[bool] = False
     URI_TAG: ClassVar[Optional[str]] = None
     NOUN: ClassVar[Optional[str]] = None
@@ -342,10 +342,19 @@ class TrainingTableParents(Record):
 
 
 @dataclass(frozen=True, kw_only=True)
+class PreparedTrainingTableBundle(Record):
+    """Native JSON sidecars and required stages for restoring prepared row exports."""
+
+    files: Dict[str, str]
+    required_stages: List[str]
+
+
+@dataclass(frozen=True, kw_only=True)
 class TrainingTableManifest(Manifest):
     """The snapshot, query and rows of a training table."""
 
     kind: str = 'training_table'
+    EMBED_OMITS = ('prepared_bundle',)
     IS_DATASET: ClassVar[bool] = True
     parents: Optional[TrainingTableParents] = None
     query: Optional[str] = None
@@ -353,6 +362,7 @@ class TrainingTableManifest(Manifest):
     task_type: Optional[str] = None
     split_seed: Optional[int] = None
     build: Optional[BuildCost] = omit_none()
+    prepared_bundle: Optional[PreparedTrainingTableBundle] = omit_none()
 
 
 @dataclass(frozen=True, kw_only=True)

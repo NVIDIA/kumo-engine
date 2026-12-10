@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare a clean product environment before the actual notebook starts."""
+"""Install the candidate into the SageMaker Distribution interpreter."""
 import hashlib
 import importlib.util
 import json
@@ -14,6 +14,20 @@ from contextlib import contextmanager
 from pathlib import Path
 
 STAGING_SECONDS = 300
+
+REGISTER_KERNEL = '''
+import sys
+
+from ipykernel.kernelspec import write_kernel_spec
+from jupyter_client.kernelspec import KernelSpecManager
+
+path = write_kernel_spec(
+    sys.argv[1],
+    overrides={'display_name': 'Kumo test candidate'},
+    python_arguments=['-I'],
+)
+KernelSpecManager().install_kernel_spec(path, kernel_name=sys.argv[2], user=True)
+'''
 
 
 @contextmanager
@@ -100,38 +114,66 @@ def prepare(config, session=None):
     budget_spec.loader.exec_module(budget)
     (root / 'execution-deadline.json').write_text(
         json.dumps(work_started + budget.WORK_SECONDS))
-    python = root / 'venv/bin/python'
-    with (evidence / 'venv.log').open('w') as log:
-        subprocess.run(
-            [sys.executable, '-m', 'venv', '--without-pip',
-             str(root / 'venv')], stdout=log, stderr=subprocess.STDOUT,
-            timeout=budget.remaining(root, 120), check=True)
-    for name, requirements in [
-        ('kernel-install',
-         ['--require-hashes', '-r',
-          str(payload / 'kernel-requirements.txt')]),
-        ('product-install',
-         [str(payload / config['candidate']['wheel_file']) + '[sagemaker]']),
-    ]:
-        with (evidence / (name + '.log')).open('w') as log:
+    package_environment = config['package_environment']
+    python = sys.executable
+    if package_environment == 'isolated':
+        venv = root / 'venv'
+        subprocess.run([python, '-I', '-m', 'venv', '--without-pip',
+                        str(venv)], check=True, timeout=budget.remaining(root, 120))
+        python = str(venv / 'bin/python')
+        with (evidence / 'kernel-install.log').open('w') as log:
             command = [
                 sys.executable, '-I', '-m', 'pip', '--isolated', '--python',
-                str(python), 'install', '--index-url',
-                'https://pypi.org/simple', *requirements
+                python, 'install', '--index-url', 'https://pypi.org/simple',
+                '--require-hashes', '-r', str(payload / 'kernel-requirements.txt')
             ]
             if helpers.execute(command, root, log, budget.remaining(root, 1200)):
-                raise RuntimeError(name + ' failed')
-    with (evidence / 'pip-check.log').open('w') as log:
-        subprocess.run([str(python), '-I', '-m', 'pip', '--isolated', 'check'],
-                       check=True, stdout=log, stderr=subprocess.STDOUT,
-                       timeout=budget.remaining(root, 120))
+                raise RuntimeError('Isolated kernel installation failed')
+    baseline = None
+    if package_environment == 'native':
+        baseline = evidence / 'pip-check-before.log'
+        helpers.capture_pip_check(python, '-I', baseline,
+                                  timeout=budget.remaining(root, 120))
+        print('Native dependencies before install', baseline.read_text(), flush=True)
+    with (evidence / 'product-install.log').open('w') as log:
+        custom = config.get('workload')
+        extras = '[sagemaker,pytorch]' if custom is not None else '[sagemaker]'
+        requirements = [str(payload / config['candidate']['wheel_file']) + extras]
+        if custom is not None:
+            requirements += [str(payload / name) for name in custom['wheels']]
+        if package_environment == 'isolated' and config.get('accelerator') == 'gpu':
+            tools_spec = importlib.util.spec_from_file_location(
+                'workload_tools', payload / 'wheel_mlops_workload.py')
+            tools = importlib.util.module_from_spec(tools_spec)
+            tools_spec.loader.exec_module(tools)
+            requirements += tools.pytorch_install_args('gpu')
+        command = [
+            sys.executable, '-I', '-m', 'pip', '--isolated', '--python',
+            python, 'install', '--index-url',
+            'https://pypi.org/simple', *requirements
+        ]
+        if helpers.execute(command, root, log, budget.remaining(root, 1200)):
+            raise RuntimeError('Product installation failed')
+    log = evidence / 'pip-check.log'
+    pip_returncode = helpers.capture_pip_check(python, '-I', log,
+                                               timeout=budget.remaining(root, 120))
+    if baseline is not None:
+        print('Native dependencies after install', log.read_text(), flush=True)
+    conflicts = helpers.pip_conflicts(log, baseline=baseline, platform='sagemaker')
+    if conflicts or (baseline is None and pip_returncode):
+        raise RuntimeError('Package conflicts: ' + '; '.join(conflicts))
     subprocess.run([
-        str(python), '-m', 'ipykernel', 'install', '--user', '--name',
-        config['kernel'], '--display-name', 'Kumo test candidate'
+        python, '-I', '-c', REGISTER_KERNEL, str(root / 'kernel-spec'),
+        config['kernel']
     ], check=True, timeout=budget.remaining(root, 120))
     (evidence / 'installation.json').write_text(
         json.dumps(
-            dict(pip_check_returncode=0, interpreter=str(python),
-                 identity=identity['Arn'],
-                 version=config['candidate']['expected_version'],
-                 wheel_sha256=config['candidate']['wheel_sha256']), indent=2))
+            dict(
+                pip_check_returncode=0, interpreter=str(python),
+                identity=identity['Arn'],
+                version=config['candidate']['expected_version'],
+                wheel_sha256=config['candidate']['wheel_sha256'],
+                workload_wheels={
+                    name: config['assets'][name]['sha256']
+                    for name in config.get('workload', {}).get('wheels', [])
+                }), indent=2))

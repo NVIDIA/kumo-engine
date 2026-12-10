@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 import torch
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
@@ -46,14 +47,20 @@ def _batch():
 
 
 @pytest.mark.parametrize('scoring_graph', [True, False])
-def test_graph_retention(tmp_path, scoring_graph):
+@pytest.mark.parametrize('arrow_keys', [False, True])
+def test_graph_retention(tmp_path, scoring_graph, arrow_keys):
     module, datamodule = _regression_module(), SimpleNamespace()
     capture = LocalSensitivity(str(tmp_path), {'run_id': 'test'},
                                scoring_graph=scoring_graph)
     capture.explain_start(module, datamodule, None)
     output = {'logits': torch.tensor([[1.]]), 'pkey': ['customer'],
               'time': None}
-    capture.explain_post_step(_batch(), module, datamodule, output, None, 0)
+    batch = _batch()
+    if arrow_keys:
+        output['pkey'] = pa.array(output['pkey'])
+        for table in batch.node_types:
+            batch[table].pkey = pa.chunked_array([batch[table].pkey])
+    capture.explain_post_step(batch, module, datamodule, output, None, 0)
     capture.explain_end(module, datamodule, {}, None)
 
     row = json.loads((tmp_path / 'index.jsonl').read_text())

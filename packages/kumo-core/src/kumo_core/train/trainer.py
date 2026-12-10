@@ -5,6 +5,7 @@
 import copy
 import functools
 import gc
+import importlib.util
 import logging
 import logging as std_logging
 import math
@@ -12,40 +13,34 @@ import os.path as osp
 import re
 import sys
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
 from functools import wraps
-from typing import IO, Any, Literal, Optional, Sequence
+from typing import IO, Any, Literal
 
-import kumo_core.modeling.context as modeling_context
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytorch_lightning as pl
 import torch
-from kumoapi.encoder import TextEmbedding
 from kumoapi.explain.common import EntityMappings
 from kumoapi.model_plan import WeightMode
 from kumoapi.train import TrainingStage
 from pytorch_lightning.profilers import AdvancedProfiler, SimpleProfiler
 from torch import Tensor
-from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.sampler.base import NumNeighbors, SubgraphType
 from torch_geometric.typing import EdgeType, EdgeTypeStr
 
+import kumo_core.modeling.context as modeling_context
 from kumo_core.callbacks import (
     CudaOOMHandler,
     EarlyStopping,
-    PredictionProgressLogger,
-    TrainerProgress,
     TrainingProgressLogger,
 )
 from kumo_core.diskgraph.metadata import DiskgraphSchema
 from kumo_core.embedding_models import (
     EmbeddingModelStore,
     require_encoder_models,
-    resolve_encoder,
 )
 from kumo_core.encoders.config import EncodersConfig
 from kumo_core.encoders.sequence.base import SequenceEncoder
@@ -71,9 +66,6 @@ from kumo_core.io.csv import save_csv
 from kumo_core.io.filesystem import fsspec_mangle
 from kumo_core.io.json import json_safe_float, load_json, save_json
 from kumo_core.job_config import (
-    ModuleSize,
-    SubgraphSize,
-    TextEmbeddingSize,
     TrialStatus,
 )
 from kumo_core.modeling.gnn.hetero import HeteroGNN
@@ -99,7 +91,7 @@ from kumo_core.train.loss import (
 )
 from kumo_core.train.mapping import NODE_INDEX_COLUMN
 from kumo_core.train.node_gnn_module import NodeGNNLightningModule
-from kumo_core.train.output import EvalFrames, EvalOutput, PredOutput
+from kumo_core.train.output import EvalFrames, EvalOutput
 from kumo_core.training.config import (
     RHS_NUM_EMB_SIZE_LIMIT,
     FitMode,
@@ -121,7 +113,6 @@ from kumo_core.types import ExplainMethod, TaskType
 from kumo_core.utils.config_mixin import PortableConfigMixin
 from kumo_core.utils.names import get_table_name
 from kumo_core.utils.registry import register
-from kumo_core.utils.time import MAX_PSEUDO_TIME
 from kumo_core.version import get_kumo_version
 
 from .forecasting_gnn_module import ForecastingGNNLightningModule
@@ -182,6 +173,19 @@ _TRAINER_COMPONENT_OWNERS: dict[str, type[Any]] = {
      'YearOverYearEncoder'):
     YearOverYearEncoder,
 }
+
+
+@functools.cache
+def _tensorboard_usable() -> bool:
+    if importlib.util.find_spec('tensorboard') is None:
+        return False
+    try:
+        import torch.utils.tensorboard  # noqa: F401  (imports TensorBoard's writer)
+    except Exception as error:  # an optional logger must not fail training
+        warnings.warn(f'TensorBoard is installed but unusable ({error}). '
+                      'Training will continue without TensorBoard logs.')
+        return False
+    return True
 
 
 def _trainer_component_from_config(value: Any, field_name: str) -> Any:
@@ -366,18 +370,12 @@ class Trainer(PortableConfigMixin):
 
     The default log directory for fit mode is `{root_dir}/{task_name}`, under
     which `config.json` is also stored.
-    If we use refit_trainval or refit_full modes, the log direcotry is shifted
+    If we use refit_trainval or refit_full modes, the log directory is shifted
     to `{root_dir}/{task_name}_refit_trainval` and
-    `{root_dir}/{task_name}_refit_full`, respectively. All tensorboard and
-    checkpoints will be written-in/read-from the respective directory.
-
-    `TensorBoard <https://www.tensorflow.org/tensorboard>`_ support
-    available via:
-
-    .. code-block::
-
-        tensorboard --logdir {root_dir}/{task_name}
-        open http://localhost:6006
+    `{root_dir}/{task_name}_refit_full`, respectively. Checkpoints are written
+    to and read from the respective directory. When TensorBoard is installed,
+    training also writes TensorBoard logs to its `tensorboard/` subdirectory:
+    `tensorboard --logdir {root_dir}`.
 
     Args:
         task (TaskConfig): The KUMO task object.
@@ -516,7 +514,6 @@ class Trainer(PortableConfigMixin):
         metrics_client_job_name: str | None = None,
         raise_fake_trial_error_msg: str | None = None,
         trial: TrialStatus | None = None,
-        overwrite_train_table_edge: bool | None = True,
         majority_sampling_ratio: float | None = None,
         weight_mode: WeightMode | None = None,
         random_state_seed: int | None = None,
@@ -687,7 +684,6 @@ class Trainer(PortableConfigMixin):
         self.distance_measure = distance_measure
         self._raise_fake_trial_error_msg = raise_fake_trial_error_msg
         self.trial = trial
-        self.overwrite_train_table_edge = overwrite_train_table_edge
         self.enable_compile = enable_compile
         self.weight_mode = weight_mode
         self.random_state_seed = random_state_seed
@@ -708,7 +704,6 @@ class Trainer(PortableConfigMixin):
         # Indicate whether a trainer is used for the prediction_mode. A trainer
         # that is used for the prediction_mode cannot be used for training.
         self._prediction_mode = False
-        self._prediction_model_weight_loaded = False
 
         # Log commit to track the version of the code used by the trainer.
         self.kumo_version = get_kumo_version()
@@ -912,119 +907,6 @@ class Trainer(PortableConfigMixin):
 
             head.validate()
 
-    def get_module_size(self) -> ModuleSize:
-        assert self._fully_initialized
-
-        def get_num_params(module: torch.nn.Module) -> int:
-            params = [p for p in module.parameters() if p.requires_grad]
-            return sum([p.numel() for p in params])
-
-        def get_num_bytes(module: torch.nn.Module) -> int:
-            num_bytes = 0
-            for p in module.parameters():
-                num_bytes += p.numel() * p.element_size()
-            for b in module.buffers():
-                num_bytes += b.numel() * b.element_size()
-            return num_bytes
-
-        text_models: set[tuple[str, str]] = set()
-        text_embedding_sizes: list[TextEmbeddingSize] = []
-        for table_encoders in self.encoders.values():
-            for encoder in table_encoders.values():
-                if not isinstance(encoder, TextEmbedding):
-                    continue
-                model = resolve_encoder(encoder)
-                key = (model.family, model.fingerprint())
-                if key in text_models:
-                    continue
-                text_models.add(key)
-                text_embedding_sizes.append(
-                    TextEmbeddingSize(
-                        model_name=encoder.model,
-                        num_tokens=len(model.vocabulary()),
-                        embedding_dim=model.dim,
-                    ))
-
-        # TODO: add GraphTransformer model stats
-        return ModuleSize(
-            encoder_num_params=get_num_params(self.pl_model.encoder),
-            model_num_params=get_num_params(self.pl_model.model),
-            head_num_params=get_num_params(self.pl_model.head),
-            total_num_params=get_num_params(self.pl_model),
-            encoder_num_bytes=get_num_bytes(self.pl_model.encoder),
-            model_num_bytes=get_num_bytes(self.pl_model.model),
-            head_num_bytes=get_num_bytes(self.pl_model.head),
-            total_num_bytes=get_num_bytes(self.pl_model),
-            channels=self.pl_model.model.channels,
-            num_aggrs=len(self.pl_model.model.aggr) if hasattr(
-                self.pl_model.model, 'aggr') else 0,
-            num_hops=self.sampler_kwargs.num_neighbors.num_hops,
-            text_embedding_sizes=text_embedding_sizes,
-        )
-
-    def get_subgraph_size(self) -> SubgraphSize:
-        loader = self.datamodule.val_dataloader()
-        batch_size = min(loader.batch_size, len(loader.dataset))
-        batches = loader(torch.arange(batch_size))
-
-        if not isinstance(batches, (tuple, list)):
-            batches = (batches, )  # `HyperEdgeGNN` returns a tuple.
-
-        num_features = num_feature_bytes = 0
-        for batch in batches:
-            if batch.num_nodes is None or batch.num_edges is None:
-                raise ValueError(
-                    'Batch of data was not sampled successfully, most '
-                    'likely due to a Graph Engine failure.')
-            for tf in batch.tf_dict.values():
-                for feat in tf.feat_dict.values():
-                    if isinstance(feat, (
-                            MultiNestedTensor,
-                            MultiEmbeddingTensor,
-                    )):
-                        feat = feat.values
-                    assert isinstance(feat, Tensor)
-                    num_features += feat.numel()
-                    num_feature_bytes += feat.numel() * feat.element_size()
-
-        num_rhs_feature_bytes = None
-        if (isinstance(self.pl_model, ShallowRHSLinkGNNLightningModule)
-                and self.module_kwargs.rhs_emb_mode.use_rhs_feature):
-            rhs_name = self.feature_store.entity_table_names[-1]
-            num_samples = min(1_000, self.pl_model.num_rhs_nodes)
-            tf = self.feature_store[rhs_name, 'tf', torch.arange(num_samples)]
-
-            num_rhs_feature_bytes = 0
-            for feat in tf.feat_dict.values():
-                if isinstance(feat, (
-                        MultiNestedTensor,
-                        MultiEmbeddingTensor,
-                )):
-                    feat = feat.values
-                assert isinstance(feat, Tensor)
-                num_rhs_feature_bytes += feat.numel() * feat.element_size()
-
-            # A featureless RHS table yields an empty feature frame
-            # (len(tf) == 0); a zero byte estimate is correct and avoids a
-            # divide-by-zero in this OOM-diagnostic-only value.
-            if len(tf) == 0:
-                num_rhs_feature_bytes = 0
-            else:
-                num_rhs_feature_bytes = int(
-                    num_feature_bytes * self.pl_model.num_rhs_nodes / len(tf))
-
-        assert batch.num_nodes is not None
-        assert batch.num_edges is not None
-
-        return SubgraphSize(
-            num_nodes=batch.num_nodes,
-            num_edges=batch.num_edges,
-            num_features=num_features,
-            num_feature_bytes=num_feature_bytes,
-            num_rhs_feature_bytes=num_rhs_feature_bytes,
-            batch_size=batch_size,
-        )
-
     def create_pl_model(
         self,
         entity_table_names: list[str],
@@ -1208,13 +1090,21 @@ class Trainer(PortableConfigMixin):
                             f" For task {self.task.name}")
 
     @property
+    def target_dtype(self) -> pa.DataType | None:
+        """Return the saved target type, defaulting legacy target labels to strings."""
+        encoders = self.encoders
+        target = encoders.target if encoders is not None else None
+        return (target.arrow_dtype or pa.string()) if target is not None else None
+
+    @property
     def target_encoder(self) -> TargetEncoder | None:
         if self.encoders.target is None or self.encoders.target.encoder is None:
             return None
         if self._target_encoder is not None:
             return self._target_encoder
         self._target_encoder = TargetEncoder.from_encoder(
-            self.task.task_type, self.encoders.target.encoder)
+            self.task.task_type, self.encoders.target.encoder,
+            target_dtype=self.target_dtype)
         return self._target_encoder
 
     def create_pl_trainer(self):
@@ -1291,10 +1181,12 @@ class Trainer(PortableConfigMixin):
         if self.fit_mode.is_refit:
             limit_val_batches = 0
 
-        pl_logger = self.kwargs.get("logger", None)
-        if pl_logger is None:
+        local_log_dir = self.get_log_dir(local=True)
+        pl_logger = self.kwargs.get('logger')
+        self._kumo_tensorboard = pl_logger is None and _tensorboard_usable()
+        if self._kumo_tensorboard:
             pl_logger = pl.loggers.TensorBoardLogger(
-                save_dir=self.get_log_dir(local=True),
+                save_dir=local_log_dir,
                 name='',
                 version='',
                 sub_dir='tensorboard',
@@ -1309,17 +1201,22 @@ class Trainer(PortableConfigMixin):
             plugins = [plugins]
         plugins.append(KumoCheckpointIO())
 
+        forwarded = {k: v for k, v in self.kwargs.items() if k != 'logger'}
+        forwarded.setdefault(
+            'default_root_dir',
+            str(fsutil.local_path(local_log_dir)),
+        )
         # Prediction workers can pin a device with ``devices=[i]``.
         placement = {
             'strategy': 'auto',
             'devices': 1,
-            **self.kwargs,
+            **forwarded,
         }
 
         self.pl_trainer = pl.Trainer(
             accelerator=self.accelerator,
             max_epochs=max_epochs,
-            logger=pl_logger,
+            logger=pl_logger if pl_logger is not None else False,
             callbacks=callbacks,
             plugins=plugins,
             log_every_n_steps=_LOG_EVERY_N_STEPS,
@@ -1614,11 +1511,13 @@ class Trainer(PortableConfigMixin):
             remote_path = self.get_log_dir(original=True, local=False)
             save_json(self.config(), osp.join(remote_path, 'config.json'))
 
-        if not fsutil.is_local(self.log_dir):  # Copy tensorboard directory.
+        if not fsutil.is_local(self.log_dir) and getattr(
+                self, '_kumo_tensorboard', False):
             local_dir = osp.join(self.get_log_dir(local=True), 'tensorboard')
-            remote_dir = osp.join(self.log_dir, 'tensorboard')
-            logger.info(f"Copying {local_dir} to {remote_dir}")
-            fsutil.copy(local_dir, remote_dir, overwrite=True)
+            if fsutil.local_path(local_dir).is_dir():
+                remote_dir = osp.join(self.log_dir, 'tensorboard')
+                logger.info(f'Copying {local_dir} to {remote_dir}')
+                fsutil.copy(local_dir, remote_dir, overwrite=True)
 
         return self
 
@@ -2399,11 +2298,12 @@ class Trainer(PortableConfigMixin):
 
         Implementation details:
         Each `Trainer` has the original log directory (like `version_xx/`)
-        where `config.json` as well as tensorboard/checkpoints/results for
-        `fit()` stage are saved. Then, when we call
-        `trainer.refit(fit_mode = ...)`, we spin out a new sibling log
-        directory (like `version_xx_refit_trainval/`), where tensorboard/model
-        checkpoints, performance results for `refit` are all saved.
+        where `config.json` as well as checkpoints/results (and TensorBoard
+        logs when TensorBoard is installed) for `fit()` stage are saved. Then,
+        when we call `trainer.refit(fit_mode = ...)`, we spin out a new sibling
+        log directory (like `version_xx_refit_trainval/`), where model
+        checkpoints (and TensorBoard logs when TensorBoard is installed),
+        performance results for `refit` are all saved.
         Once `refit` is done, we update `version_xx/config.json` to save the
         the fact that refit is done. So `version_xx/config.json` is always the
         source of truth for the current state of `Trainer`, regardless of
@@ -2459,7 +2359,7 @@ class Trainer(PortableConfigMixin):
 
         return top_k
 
-    # Batch prediction ########################################################
+    # Fit mode selection ######################################################
 
     def published_fit_mode(self) -> FitMode | None:
         r"""The fit mode predictions use by default: the model trained on the
@@ -2481,576 +2381,12 @@ class Trainer(PortableConfigMixin):
             self._check_readiness_for_prediction(fit_mode_to_use)
         self.fit_mode = fit_mode_to_use
 
-    def predict_setup(self, fit_mode_to_use: FitMode | None = None) -> None:
-        r"""Sets up for batch prediction.
-
-        Args:
-            fit_mode_to_use (FitMode, optional): We will use the model fitted
-                with the specified `fit_mode`. If `None`, we will use the
-                trained model fitted with the most data.
-        """
-        self._prediction_mode = True
-        self._set_fit_mode_to_use(fit_mode_to_use=fit_mode_to_use)
-        # Prediction table never has a target attribute:
-        self.feature_store._target_attr = None
-
-        if not self._fully_initialized:
-            self.init()
-
-    def predict_setup_dataloader(
-        self,
-        pos: int | None,
-        length: int | None,
-        top_k: int | None,
-        valid_rhs_node_idx: Tensor | None,
-    ) -> tuple[Tensor | None, bool | None, pd.DataFrame | None, Tensor]:
-        r"""Sets a new dataloader to datamodule in-place for batch prediction.
-
-        Args:
-            pos: The position of the first row to predict.
-            length: The length of the rows to predict.
-            top_k: The top k to predict.
-            valid_rhs_node_idx: The valid RHS node indices to predict.
-        """
-        entity_table_names = self.feature_store.entity_table_names
-        train_table_name = self.feature_store.train_table_name
-        fkeys = self.feature_store[train_table_name, 'fkey', :].t()
-        pred_time: Tensor | None = None
-        if self.feature_store.has_train_table_time_col:
-            pred_time = self.feature_store[train_table_name, 'time', :]
-
-        if self.task.task_type == TaskType.STATIC_LINK_PREDICTION:
-            pred_time = torch.ones(fkeys.size(1),
-                                   dtype=torch.long) * MAX_PSEUDO_TIME
-
-        if pos is not None:
-            assert length is not None
-            fkeys = fkeys[:, pos:pos + length]
-            if pred_time is not None:
-                pred_time = pred_time[pos:pos + length]
-
-        datamodule = self.datamodule
-        rhs_index_map: pd.DataFrame | None = None
-        use_rhs_lookup: bool | None = None
-        if self.task.task_type.is_link_pred:
-            # NOTE Due to the current format of the link prediction BP table,
-            # either LHS or RHS nodes are padded. We need to de-duplicate here
-            # appropriately. Note that `unique()` may not preserve ordering, so
-            # we need to gracefully handle this downstream.
-            lhs_node_idx = fkeys[0].unique()
-
-            rhs_name = entity_table_names[-1]
-            num_rhs_nodes = self.feature_store.get_tensor_size(rhs_name)[0]
-            # We require the full RHS index map in two scenarios:
-            # 1) We use lookup RHS embeddings
-            # 2) We return predictions
-            use_rhs_lookup = (isinstance(self.pl_model,
-                                         ShallowRHSLinkGNNLightningModule)
-                              and self.pl_model.rhs_emb_mode.use_rhs_lookup)
-            return_predictions = (top_k is not None and top_k > 0)
-            if use_rhs_lookup or return_predictions:
-                with self.feature_store.safe_batch_mode(batch_size=50_000):
-                    rhs_index = self.feature_store[rhs_name, 'pkey', :]
-                rhs_index_map = pd.DataFrame(index=rhs_index)
-                rhs_index_map[NODE_INDEX_COLUMN] = range(len(rhs_index_map))
-
-            if self.module_kwargs.module.use_lhs_node_loader:
-                if pred_time is not None:
-                    if not torch.eq(pred_time[0], pred_time).all():
-                        raise ValueError("Link prediction requires predicting "
-                                         "a single timestamp")
-
-                def predict_dataloader():
-                    return datamodule.dataloader(
-                        input_nodes=lhs_node_idx,
-                        input_time=pred_time,
-                        shuffle=False,
-                        **datamodule.eval_loader_kwargs,
-                    )
-
-                datamodule.predict_dataloader = predict_dataloader
-            else:
-
-                def lhs_dataloader_fn():
-                    return datamodule.node_dataloader(
-                        input_nodes=(entity_table_names[0], lhs_node_idx),
-                        input_time=pred_time,
-                    )
-
-                datamodule.predict_dataloader = lhs_dataloader_fn
-
-                def rhs_dataloader_fn():
-                    return datamodule.rhs_dataloader(
-                        input_nodes=valid_rhs_node_idx,
-                        input_time=pred_time,
-                    )
-
-                datamodule.rhs_predict_dataloader = rhs_dataloader_fn
-
-            # Set rhs node indices to make BP. Note that we need to
-            # explicitly pass it here since :obj:`fkeys` inside this function
-            # are partitioned and hence :obj:`fkeys[:,1].unique()` does not
-            # give us the entire RHS node indices.
-            if valid_rhs_node_idx is not None:
-                assert len(valid_rhs_node_idx) <= num_rhs_nodes
-                assert valid_rhs_node_idx.min() >= 0
-                assert valid_rhs_node_idx.max() < num_rhs_nodes
-                assert torch.isin(fkeys[1], valid_rhs_node_idx).all()
-
-                # Only set valid RHS nodes if it is actually a subset:
-                if len(valid_rhs_node_idx) < num_rhs_nodes:
-                    self.pl_model.valid_rhs_node_idx = valid_rhs_node_idx
-                else:
-                    self.pl_model.valid_rhs_node_idx = None
-            else:
-                self.pl_model.valid_rhs_node_idx = None
-
-        elif self.task.task_type == TaskType.FORECASTING:
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_nodes=fkeys.view(-1),
-                input_time=pred_time,
-                node_sampler=datamodule.eval_graph_sampler,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        elif len(entity_table_names) == 1:
-            input_pred = (entity_table_names[0], fkeys.view(-1))
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_nodes=input_pred,
-                input_time=pred_time,
-                node_sampler=datamodule.eval_graph_sampler,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        else:
-            assert len(entity_table_names) > 1
-            input_fkeys = [
-                (entity_table_name, fkey)
-                for entity_table_name, fkey, in zip(entity_table_names, fkeys)
-            ]
-            datamodule.predict_dataloader = lambda: datamodule.dataloader(
-                input_fkeys=input_fkeys,
-                input_time=pred_time,
-                shuffle=False,
-                **datamodule.eval_loader_kwargs,
-            )
-
-        return pred_time, use_rhs_lookup, rhs_index_map, fkeys
-
-    @handle_gpu_oom
-    def predict_v2(
-        self,
-        top_k: int | None = None,
-        valid_rhs_node_idx: Tensor = None,
-        progress_log_dir: str = None,
-        *,
-        return_embeddings: bool = False,
-        job_start_time: datetime | None = None,
-        ignore_time_col: bool = False,
-        pred_time_col_name: str | None = None,
-        pos: int | None = None,
-        length: int | None = None,
-        progress_log_id: int = 0,
-    ) -> PredOutput:
-        r"""Predicts the output given a prediction table. It supports
-        predicting a subset of the prediction table from
-        `pos` to `pos` + `length`. To call this function, `predict_setup` must
-        be called to materialize the prediction table edges.
-
-        Args:
-            top_k (int, optional): If not :obj:`None`, only the :obj:`top_k`
-                classes/links with the highest prediction probabilities are
-                returned per entity. :obj:`top_k` is only valid for ranking or
-                multi-class/multi-label classification tasks. For temporal link
-                prediction :obj:`top_k` is required. (default :obj:`None`)
-            valid_rhs_node_idx (Tensor, optional): Valid RHS node indices for
-                link prediction, passed from :obj:`kumo-pred`. Used for target
-                BP filtering of RHS nodes. If :obj:`None`, we will make
-                prediction over the entire RHS nodes.
-            job_start_time (datetime, optional): If provided, the prediction
-                table will contain a new column with name 'JOB_TIMESTAMP' and
-                the value will be the provided `job_start_time`.
-                NOTE: Applicable only for predictions, not embeddings.
-            ignore_time_col (bool, optional): If :obj:`True`, the time column
-                will be removed from the prediction output.
-                NOTE: Applicable only for predictions, not embeddings.
-                (default :obj:`False`)
-            pred_time_col_name (str, optional): If provided, the time column
-                will be renamed to the provided name in the prediction output.
-                NOTE: Applicable only for predictions, not embeddings.
-                (default :obj:`None`)
-            pos (int, optional): If provided, `length` must be provided as
-                will. The prediction will predict the sub data
-                [pos: pos + length].
-            length (int, optional): It must be provided with `pos`. The
-                prediction will predict the sub data [pos: pos + length].
-            progress_log_id (int): The prediction progress log id.
-        """
-        top_k = self._preprocess_top_k(top_k)
-        train_table_name = self.feature_store.train_table_name
-        time_col = self.feature_store.get_time_col_name(train_table_name)
-        fkey_names = self.feature_store.train_fkey_names
-        entity_table_names = self.feature_store.entity_table_names
-        datamodule = self.datamodule
-
-        # Register a new prediction dataloader ================================
-
-        pred_time, use_rhs_lookup, rhs_index_map, fkeys = self.predict_setup_dataloader(
-            pos=pos,
-            length=length,
-            top_k=top_k,
-            valid_rhs_node_idx=valid_rhs_node_idx,
-        )
-
-        if self.task.task_type.is_link_pred:
-            if return_embeddings:
-                if self.module_kwargs.module == LinkPredModuleType.ID:
-                    # TODO (matthias) Enable embedding code path for ID-GNN.
-                    logger.warning(
-                        "Disabling embeddings for ID-GNN: embedding output "
-                        "is not supported for the ID link-prediction module.")
-                    return_embeddings = False
-                if self.module_kwargs.module == LinkPredModuleType.HYBRID:
-                    logger.warning(
-                        "Embeddings produced by Hybrid GNN do not perfectly "
-                        "align with the predicted ranking.")
-            else:
-                if self.module_kwargs.module == LinkPredModuleType.TWO_TOWER:
-                    logger.info("Enabling embeddings for link two-tower GNN")
-                    return_embeddings = True
-
-        # Run batch prediction ================================================
-
-        if return_embeddings:
-            # In case there was there is an OOM, this entire method will be
-            # restarted. Therefore, we need to reset the embedding hook before
-            # registering a new one.
-            if self.pl_model.has_embedding_hook():
-                self.pl_model.reset_embedding_hook()
-            self.pl_model.register_embedding_hook(TrainingStage.PRED)
-
-        callbacks = []
-        if progress_log_dir is not None:
-            progress_callback = PredictionProgressLogger(
-                progress_log_dir, progress_log_id,
-                total_iterations=len(datamodule.predict_dataloader()))
-            callbacks.append(progress_callback)
-
-        if self.task.task_type.is_ranking:
-            self.pl_model.pred_top_k = top_k
-
-        # Reorder the shallow embeddings in either shallow RHS or forecasting
-        # modules by the new index map, since it may be different from the
-        # index map used at training time:
-        if self.task.task_type.is_link_pred and use_rhs_lookup:
-            self.pl_model.set_rhs_index_map(rhs_index_map)
-
-        if (isinstance(self.pl_model, ForecastingGNNLightningModule)
-                and not self.head.handle_new_entities):
-            entity_table_name = self.feature_store.entity_table_names[0]
-            with self.feature_store.safe_batch_mode(batch_size=50_000):
-                entity_index = self.feature_store[entity_table_name, 'pkey', :]
-            index_map = pd.DataFrame(index=entity_index)
-            index_map[NODE_INDEX_COLUMN] = range(len(index_map))
-            self.pl_model.set_index_map(index_map)
-
-        from kumo_core.diskgraph.lightning_data import (
-            suppress_lightning_leafspec_warning,
-        )
-        with suppress_lightning_leafspec_warning():
-            with temporary_callbacks(self.pl_trainer, callbacks):
-                step_outputs = self.pl_trainer.predict(
-                    model=self.pl_model, datamodule=datamodule,
-                    ckpt_path=(fsspec_mangle(self.best_ckpt)
-                               if not self._prediction_model_weight_loaded
-                               else None))
-                self._prediction_model_weight_loaded = True
-            self.pl_trainer.predict_loop.setup_data()
-
-        # Post-processing =====================================================
-
-        outs = {}
-        for key, value in step_outputs[0].items():
-            if value is None:
-                continue
-            elif isinstance(value, Tensor):
-                outs[key] = torch.cat([out[key] for out in step_outputs], dim=0)
-            elif isinstance(value, np.ndarray):
-                outs[key] = np.concatenate([out[key] for out in step_outputs],
-                                           axis=0)
-            else:
-                raise NotImplementedError
-
-        del step_outputs
-
-        if ignore_time_col:
-            with_time_col = False
-        else:
-            with_time_col = (pred_time is not None and self.task.task_type
-                             != TaskType.STATIC_LINK_PREDICTION)
-
-        if self.task.task_type.is_link_pred:
-            embeddings_df: pd.DataFrame | None = None
-            predictions_df: pd.DataFrame = pd.DataFrame()
-
-            embeddings: Tensor | None = None
-            if return_embeddings:
-                embeddings = self.pl_model.get_embeddings()
-                lhs_emb = embeddings[self.pl_model.lhs_emb_name]
-                rhs_emb = embeddings[self.pl_model.rhs_emb_name]
-
-                # NOTE LHS embeddings already respect partitioning from
-                # `kumo-pred`. However, RHS embeddings hold the full set of
-                # embeddings based on `valid_rhs_node_idx` for every partition.
-                # To (mostly) avoid duplicates in embedding outputs across
-                # partitions, we can instead rely on `fkeys[1].unique` when
-                # returning embeddings.
-                # As such, we mask out any embeddings that are not valid in the
-                # given partition, but without modifying their ordering.
-                if valid_rhs_node_idx is None:
-                    rhs_nodes = fkeys[1].unique(sorted=True)
-                    rhs_emb = rhs_emb[rhs_nodes]
-                else:
-                    mask = torch.isin(valid_rhs_node_idx, fkeys[1].unique())
-                    rhs_emb = rhs_emb[mask]
-                    rhs_nodes = valid_rhs_node_idx[mask]
-
-                rhs_name = entity_table_names[-1]
-                with self.feature_store.safe_batch_mode(batch_size=50_000):
-                    rhs_pkey = self.feature_store[rhs_name, 'pkey', rhs_nodes]
-
-                embeddings_df = create_lp_embedding_output(
-                    lhs_emb=lhs_emb,
-                    rhs_emb=rhs_emb,
-                    entity_table_names=entity_table_names,
-                    fkey_names=fkey_names,
-                    lhs_pkey=outs['pkey'],
-                    rhs_pkey=rhs_pkey,
-                    time=pred_time if with_time_col else None,
-                    time_col=pred_time_col_name or time_col
-                    if with_time_col else None,
-                )
-
-            return_predictions = (top_k is not None and top_k > 0)
-            if return_predictions:
-                predictions_df = create_lp_prediction_output(
-                    outs=outs,
-                    lhs_fkey_name=fkey_names[0],
-                    rhs_index_map=rhs_index_map,
-                    time=pred_time if with_time_col else None,
-                    time_col=pred_time_col_name or time_col
-                    if with_time_col else None,
-                )
-
-                if job_start_time is not None:
-                    start_time = pd.Timestamp(job_start_time).tz_localize(None)
-                    predictions_df['JOB_TIMESTAMP'] = start_time
-
-            return PredOutput(predictions_df, embeddings_df)
-
-        # Convert/decode predictions into a `pandas.DataFrame`:
-
-        pred = outs.get('pred')
-
-        quantiles = None
-        quantile_names = None
-        if isinstance(self.pl_model.loss, DistributionLoss):
-            pred = self.pl_model.loss.to_prediction(pred)
-            quantiles = outs.get('prob')
-            quantile_names = self.pl_model.loss.distribution.quantiles
-            quantile_names = [str(n) for n in quantile_names]
-        elif isinstance(self.pl_model.loss, MultiQuantileLoss):
-            quantiles = outs.get('prob')
-            quantile_names = [str(n) for n in self.pl_model.loss.quantiles]
-
-        pkey = outs['pkey']
-        pkey = pkey.reshape(1, -1) if pkey.ndim == 1 else pkey.transpose()
-        df = pd.DataFrame({
-            fkey_name: pkey[i]
-            for i, fkey_name in enumerate(fkey_names)
-        })
-
-        if pred_time is not None and not ignore_time_col:
-            ser = pred_time.numpy().astype('datetime64[ns]')
-            if pred_time_col_name is not None:
-                df[pred_time_col_name] = ser
-            else:
-                assert time_col is not None
-                df[time_col] = ser
-
-        if job_start_time is not None:
-            start_time = pd.Timestamp(job_start_time).tz_localize(None)
-            df['JOB_TIMESTAMP'] = start_time
-
-        main_df = df.copy()
-
-        out_timestamps = None
-        if self.task.task_type == TaskType.FORECASTING:
-            out_timestamps = self.pl_model.get_future_unix(pred_time).flatten()
-
-        if self.task.task_type == TaskType.MULTICLASS_CLASSIFICATION:
-            assert top_k is not None
-            df = create_multiclass_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outs['prob'],
-                top_k=top_k,
-            )
-        elif self.task.task_type == TaskType.MULTILABEL_RANKING:
-            df = create_multilabel_ranking_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outs['prob'],
-                target=None,
-                top_k=top_k,
-            )
-        elif self.task.task_type == TaskType.MULTILABEL_CLASSIFICATION:
-            df = create_multilabel_classification_prediction_output(
-                df=df,
-                target_encoder=self.target_encoder,
-                prob=outs['prob'],
-                pred=outs['pred'],
-                target=None,
-                top_k=top_k or self.target_encoder.num_categories,
-            )
-        else:
-            df = format_prediction(
-                df=df,
-                target_col_name='TARGET',
-                target_encoder=self.target_encoder,
-                task_type=self.task.task_type,
-                pred=pred,
-                prob=outs.get('prob'),
-                quantiles=quantiles,
-                quantile_names=quantile_names,
-                top_k=top_k,
-                time_col_name=pred_time_col_name or time_col,
-                out_timestamps=out_timestamps,
-                array_targets=allow_array_targets(),
-            )
-
-        pred_output = PredOutput(df)
-        if return_embeddings:
-            embeddings = self.pl_model.get_embeddings()
-            assert len(embeddings) == 1
-            embedding = list(embeddings.values())[0].numpy()
-            embedding = format_embeddings(embedding, main_df)
-            pred_output = PredOutput(df, embedding)
-
-        logger.info(f'Save batch prediction scores to {self.log_dir}.')
-        pred_output.save(folder=self.log_dir)
-
-        return pred_output
-
-    def predict(
-        self,
-        fit_mode_to_use: FitMode | None = None,
-        top_k: int | None = None,
-        valid_rhs_node_idx: Tensor = None,
-        progress_log_dir: str = None,
-        *,
-        return_embeddings: bool = False,
-        job_start_time: datetime | None = None,
-        ignore_time_col: bool = False,
-        pred_time_col_name: str | None = None,
-    ) -> PredOutput:
-        r"""Predicts the output of a :class:`kumo.Task` on a given
-
-        Args:
-            fit_mode_to_use (FitMode, optional): We will use the model fitted
-                with the specified `fit_mode`. If `None`, we will use the
-                trained model fitted with the most data.
-            top_k (int, optional): If not :obj:`None`, only the :obj:`top_k`
-                classes/links with the highest prediction probabilities are
-                returned per entity. :obj:`top_k` is only valid for ranking or
-                multi-class/multi-label classification tasks. For temporal link
-                prediction :obj:`top_k` is required. (default :obj:`None`)
-            valid_rhs_node_idx (Tensor, optional): Valid RHS node indices for
-                link prediction, passed from :obj:`kumo-pred`. Used for target
-                BP filtering of RHS nodes. If :obj:`None`, we will make
-                prediction over the entire RHS nodes.
-            job_start_time (datetime, optional): If provided, the prediction
-                table will contain a new column with name 'JOB_TIMESTAMP' and
-                the value will be the provided `job_start_time`.
-                NOTE: Applicable only for predictions, not embeddings.
-            ignore_time_col (bool, optional): If :obj:`True`, the time column
-                will be removed from the prediction output.
-                NOTE: Applicable only for predictions, not embeddings.
-                (default :obj:`False`)
-            pred_time_col_name (str, optional): If provided, the time column
-                will be renamed to the provided name in the prediction output.
-                NOTE: Applicable only for predictions, not embeddings.
-                (default :obj:`None`)
-        """
-        self.predict_setup(fit_mode_to_use)
-        return self.predict_v2(
-            top_k=top_k,
-            valid_rhs_node_idx=valid_rhs_node_idx,
-            progress_log_dir=progress_log_dir,
-            return_embeddings=return_embeddings,
-            job_start_time=job_start_time,
-            ignore_time_col=ignore_time_col,
-            pred_time_col_name=pred_time_col_name,
-        )
-
-    def print_summary(self, force_init: bool = False):
-        r"""Print a summary of the :class:`Trainer` instance.
-        """
-        if not self._fully_initialized:
-            if force_init:
-                self.init()
-            else:
-                logger.warning(
-                    "The trainer has not been initialized, and so a summary "
-                    "cannot be produced. Please initialize the trainer with "
-                    "`trainer.init()` or use `force_init=True`.")
-                return
-
-        from tabulate import tabulate
-        header = ["name", "shape"]
-
-        print(f'Model task type: {self.task.task_type}')
-        print("Encoder parameters:")
-        data = []
-        for name, param in self.pl_model.encoder.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-        print("Model parameters:")
-        data = []
-        for name, param in self.pl_model.model.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-        print("Head parameters:")
-        data = []
-        for name, param in self.pl_model.head.named_parameters():
-            data.append([name, param.shape])
-        print(tabulate(data, headers=header, tablefmt='psql'))
-
-    @staticmethod
-    def get_progress(log_dir: str) -> TrainerProgress:
-        r"""
-        Gets the current progress of the trainer by reading the logs in
-        :obj:`log_dir`. The progress contains train and validation metrics,
-        time taken per epoch etc.
-        """
-        path = osp.join(log_dir, TrainingProgressLogger.FILE_NAME)
-
-        # If training hasn't started there won't be any progress log.
-        if not fsutil.exists(path):
-            return TrainerProgress()
-
-        return load_json(path, cls=TrainerProgress)
-
     # Configuration utilities #################################################
 
     def compare_config(
         self,
         other: 'Trainer',
-        file: Optional[IO] = None,
+        file: IO | None = None,
     ) -> None:
         file = file if file is not None else sys.stdout
         print('Trainer configuration: ', file=file)
@@ -3311,7 +2647,9 @@ def _train_result_json_path(log_dir: str) -> str:
     return osp.join(log_dir, 'train_result.json')
 
 
-def save_encoders(root_dir: str, encoders: EncodersConfig):
+def save_encoders(root_dir: str, encoders: EncodersConfig) -> None:
+    """Save fitted encoders and their target dtype as metadata version 2."""
+    encoders.schema_version = 2
     save_json(encoders, osp.join(root_dir, 'encoders.json'))
 
 

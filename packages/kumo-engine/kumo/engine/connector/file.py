@@ -266,6 +266,10 @@ class FileConnector(Connector):
             raise ValueError('root_dir must be a directory.')
         self._config = FileConnectorConfig(str(root))
 
+        self._constructor_settings = {
+            'root_dir': str(root),
+        }
+
     @property
     def source_type(self) -> Literal['LOCAL_FILE']:
         return 'LOCAL_FILE'

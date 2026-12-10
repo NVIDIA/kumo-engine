@@ -32,7 +32,7 @@ def test_read_configuration_reaches_the_cached_backend(staging_uri,
     backend = connector.source_backend
 
     assert connector.source_backend is backend
-    assert backend._identity is identity
+    assert backend._connection.identity == identity.principal
     assert backend.staging_uri == staging_uri
     assert backend.mode is expected_mode
 
@@ -63,7 +63,7 @@ def test_sink_backend_is_cached_and_carries_configuration():
 
     assert connector.sink_backend is sink
     assert isinstance(sink, BigQuerySinkBackend)
-    assert sink._identity is identity
+    assert sink._connection.identity == identity.principal
     assert sink.staging_uri == 'gs://staging/kumo'
 
 

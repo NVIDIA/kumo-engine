@@ -26,6 +26,9 @@ import pytorch_lightning as pl
 import torch
 from diskgraph.runtime_batch import (
     RuntimeBatch,
+    RuntimeEdge,
+    RuntimeEdgeCounts,
+    RuntimeEdgeType,
     RuntimeFeatureBlock,
     RuntimeGraph,
     RuntimeTask,
@@ -36,6 +39,7 @@ from diskgraph.sampling_options import (
     WeightedSeedSampling,
 )
 from diskgraph.sampling_plan import LayerSpec, SamplingPlan
+from kumo_core.diskgraph import packed_loader
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     DiskgraphTaskBatchIterable,
@@ -43,12 +47,15 @@ from kumo_core.diskgraph.lightning_data import (
     DiskgraphValidRHS,
     _ShuffleStreamState,
 )
+from kumo_core.diskgraph.packed_loader import _PackedCollate, _PackedHeteroData
+from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.encoders.tensor_mapper import (
     CategoricalTensorMapper,
     NumericalTensorMapper,
     TensorMapper,
 )
 from torch.utils.data import DataLoader, IterableDataset
+from torch_frame import TensorFrame
 from torch_geometric.data import HeteroData
 
 
@@ -428,6 +435,7 @@ def _run_shutdown_probe_consumer(ready_fd: int, release_fd: int) -> None:
             eval_batch_size=1,
             num_workers=2,
             prefetch_factor=2,
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
         dm._pk_col_dict = {"User": "pk"}
         dm._time_col_dict = {}
@@ -632,6 +640,7 @@ def test_constructor_reads_train_table_name_and_schema() -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert dm._train_table_name == "my_train"
     assert dm._feature_schema["node_types"]["User"]["mapper_key"] == "users_v1"
@@ -656,6 +665,7 @@ def test_split_info_bounds_drive_native_stage_times(tmp_path) -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert dm._stage_time_dict == {
@@ -698,6 +708,7 @@ def test_constructor_rejects_missing_train_table_name() -> None:
             sampling_plan=SamplingPlan(),
             train_batch_size=2,
             eval_batch_size=1,
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
 
 
@@ -715,6 +726,7 @@ def test_set_shuffle_stream_id_propagates_to_task_iterator(
         train_batch_size=2,
         eval_batch_size=1,
         base_seed=10,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     dm.set_shuffle_stream_id(7)
     list(dm.train_dataloader())
@@ -761,6 +773,7 @@ def test_train_dataloader_len_honors_max_steps_per_epoch(tmp_path, ) -> None:
         train_batch_size=10,
         eval_batch_size=1,
         max_steps_per_epoch=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert len(dm.train_dataloader()) == 3
 
@@ -777,6 +790,7 @@ def test_train_dataloader_iteration_stops_at_max_steps_per_epoch(
         train_batch_size=10,
         eval_batch_size=1,
         max_steps_per_epoch=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert len(list(dm.train_dataloader())) == 3
     assert len(calls["history"]) == 1
@@ -800,6 +814,7 @@ def test_lightning_fit_reopens_train_iterator_with_new_shuffle_stream(
         train_batch_size=2,
         eval_batch_size=1,
         max_steps_per_epoch=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     model = _fit_smoke_model(dm)
@@ -820,6 +835,7 @@ def test_lightning_epoch_ends_after_configured_train_batches(
         train_batch_size=10,
         eval_batch_size=1,
         max_steps_per_epoch=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     model = _fit_smoke_model(dm)
@@ -841,6 +857,7 @@ def test_epoch_cap_does_not_change_wheel_training_population(
         train_batch_size=10,
         eval_batch_size=1,
         max_steps_per_epoch=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     model = _fit_smoke_model(dm, max_epochs=1)
@@ -861,6 +878,7 @@ def test_train_dataloader_len_honors_min_steps_per_epoch(tmp_path, ) -> None:
         train_batch_size=10,
         eval_batch_size=1,
         min_steps_per_epoch=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert len(dm.train_dataloader()) == 3
 
@@ -897,6 +915,7 @@ def test_train_iter_replays_wheel_when_natural_lt_max_batches(
         train_batch_size=10,
         eval_batch_size=1,
         min_steps_per_epoch=5,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # Advertised length.
     assert len(dm.train_dataloader()) == 5
@@ -928,6 +947,7 @@ def test_val_dataloader_does_not_replay_wheel_iterator(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     batches = list(dm.val_dataloader())
     assert len(batches) == 2
@@ -957,6 +977,7 @@ def test_eval_dataloader_honors_max_steps_without_replay(
         train_batch_size=2,
         eval_batch_size=2,
         **{f"max_{stage}_steps": max_steps},
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = getattr(dm, f"{stage}_dataloader")
 
@@ -977,6 +998,7 @@ def test_predict_dataloader_len_counts_local_worker_shards(tmp_path) -> None:
         train_batch_size=1024,
         eval_batch_size=1024,
         num_workers=16,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     assert len(dm.predict_dataloader()) == 208
@@ -1003,6 +1025,7 @@ def test_train_dataloader_chains_refit_stages(
         train_batch_size=1,
         eval_batch_size=1,
         train_stages=("train", "val"),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     batches = list(dm.train_dataloader())
@@ -1036,6 +1059,7 @@ def test_capped_refit_interleaves_all_training_stages(
         eval_batch_size=1,
         max_steps_per_epoch=10,
         train_stages=("train", "val"),
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     batches = list(dm.train_dataloader().dataset)
@@ -1065,6 +1089,7 @@ def test_runtime_options_are_passed_to_wheel_iterator(
             "disjoint": False,
             "adaptive": True
         },
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.train_dataloader())
@@ -1113,6 +1138,7 @@ def test_binary_weighted_seed_sampling_sets_train_epoch_length_and_runtime_optio
             "false_weight": 1.0,
             "true_weight": 9.0,
         },
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     loader = dm.train_dataloader()
@@ -1179,6 +1205,7 @@ def test_weighted_seed_sampling_allocates_across_refit_stages(
             "false_weight": 1.0,
             "true_weight": 9.0,
         },
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     batches = list(dm.train_dataloader().dataset)
@@ -1224,6 +1251,7 @@ def test_weighted_seed_sampling_validates_every_refit_stage(tmp_path, ) -> None:
                 "false_weight": 1.0,
                 "true_weight": 9.0,
             },
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
 
 
@@ -1265,6 +1293,7 @@ def test_binary_weighted_seed_sampling_rejects_drop_last_train(
             "false_weight": 1.0,
             "true_weight": 9.0,
         },
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     with pytest.raises(ValueError, match="drop_last_train=True"):
@@ -1355,6 +1384,7 @@ def test_weighted_seed_sampling_uses_row_weight_mass_for_epoch_length(
         max_steps_per_epoch=4,
         min_steps_per_epoch=1,
         weighted_seed_sampling={"use_sample_weights": True},
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.train_dataloader())
@@ -1418,6 +1448,7 @@ def test_weighted_seed_sampling_combines_row_and_class_weight_mass(
             "false_weight": 1.0,
             "true_weight": 2.0,
         },
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.train_dataloader())
@@ -1445,6 +1476,7 @@ def test_each_stage_method_passes_correct_stage(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     _ = list(getattr(dm, method_name)())
     assert calls["kwargs"]["stage"] == stage
@@ -1459,6 +1491,7 @@ def test_dataloader_yields_hetero_from_task_batch_iterator(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     batches = list(dm.train_dataloader())
     assert len(batches) == 1
@@ -1478,6 +1511,7 @@ def test_explain_selection_capture_returns_stage_node_ids() -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=2,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     dm.begin_explain_selection_capture("test")
@@ -1499,6 +1533,7 @@ def test_stage_inputs_requires_explain_selection_capture() -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=2,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     with pytest.raises(RuntimeError, match="explain selection capture"):
@@ -1516,6 +1551,7 @@ def test_explain_dataloader_uses_selected_stage_node_ids(
         eval_batch_size=2,
         num_workers=3,
         persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     loader = dm.explain_dataloader("test", torch.tensor([10, 12]))
@@ -1539,6 +1575,7 @@ def test_explain_dataloader_maps_pred_stage_to_predict_runtime_stage(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=2,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.explain_dataloader("pred", torch.tensor([10, 12])))
@@ -1557,6 +1594,7 @@ def test_explain_dataloader_pred_resolves_only_entity(
         eval_batch_size=2,
         resolve_entity_node_type="User",
         resolve_target_node_type="Article",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.explain_dataloader("test", torch.tensor([10, 12])))
@@ -1593,6 +1631,7 @@ def test_explain_selection_capture_forces_single_worker_eval_loader() -> None:
         eval_batch_size=2,
         num_workers=4,
         persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     dm.begin_explain_selection_capture("test")
@@ -1613,6 +1652,7 @@ def test_pred_explain_selection_capture_forces_single_worker_predict_loader(
         eval_batch_size=2,
         num_workers=4,
         persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     dm.begin_explain_selection_capture("pred")
@@ -1635,6 +1675,7 @@ def test_dataloader_passes_through_loader_kwargs(
         num_workers=2,
         pin_memory=True,
         persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     assert loader.num_workers == 2
@@ -1653,8 +1694,16 @@ def test_dataloader_passes_through_prefetch_factor(
         eval_batch_size=1,
         num_workers=2,
         prefetch_factor=4,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert dm.train_dataloader().prefetch_factor == 4
+
+
+def _probe_graph(value: int | str) -> HeteroData:
+    """Build a graph payload for worker lifecycle probes."""
+    graph = HeteroData()
+    graph.value = value
+    return graph
 
 
 def _worker_pool_loader(
@@ -1666,6 +1715,7 @@ def _worker_pool_loader(
 ) -> DataLoader:
     return dldm._WorkerPoolDataLoader(
         _WorkerProbeIterable(advertised_batches),
+        collate_fn=_PackedCollate(_probe_graph),
         phase=phase,
         registry=registry,
         batch_size=None,
@@ -1690,7 +1740,7 @@ class _LifecycleProbeLoader:
 class _LifecycleProbeIterator:
     def __init__(self, shutdown: Any = None) -> None:
         self._workers = (types.SimpleNamespace(pid=101), )
-        self._batches = iter(['final-batch'])
+        self._batches = iter([_probe_graph('final-batch')])
         self._shutdown = shutdown or (lambda: None)
 
     def __next__(self) -> Any:
@@ -2046,7 +2096,7 @@ def test_final_batch_survives_private_shutdown_thread_construction_failure(
     monkeypatch.setattr(dldm, '_WORKER_COOPERATIVE_GRACE_SECONDS', 0.0)
     monkeypatch.setattr(dldm, '_WORKER_TERM_GRACE_SECONDS', 0.0)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic private construction failure'):
@@ -2073,7 +2123,7 @@ def test_final_batch_survives_private_shutdown_thread_start_failure(
     monkeypatch.setattr(dldm, '_WORKER_COOPERATIVE_GRACE_SECONDS', 0.0)
     monkeypatch.setattr(dldm, '_WORKER_TERM_GRACE_SECONDS', 0.0)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic private start failure'):
@@ -2094,7 +2144,7 @@ def test_final_batch_survives_cleanup_polling_exception(
 
     monkeypatch.setattr(handle, 'exited', _fail_poll)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
     with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                        match='synthetic pidfd polling failure'):
         iterator.close()
@@ -2121,7 +2171,7 @@ def test_final_batch_survives_cleanup_signaling_exception(
     monkeypatch.setattr(dldm, '_WORKER_SHUTDOWN_DEADLINE_SECONDS', 1.0)
 
     try:
-        assert next(iterator) == 'final-batch'
+        assert next(iterator).value == 'final-batch'
         with pytest.raises(dldm.DataLoaderWorkerShutdownError,
                            match='synthetic pidfd signaling failure'):
             iterator.close()
@@ -2233,7 +2283,7 @@ def test_successful_final_batch_does_not_start_cleanup(
 
     monkeypatch.setattr(threading.Thread, 'start', _record_start)
 
-    assert next(iterator) == 'final-batch'
+    assert next(iterator).value == 'final-batch'
 
     assert iterator.state is dldm._WorkerPoolState.ACTIVE
     assert handle.alive
@@ -2424,6 +2474,7 @@ def test_worker_pool_callback_closes_truncated_and_failed_phases(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     phases = []
     monkeypatch.setattr(dm, 'shutdown_dataloader_workers', phases.append)
@@ -2447,6 +2498,7 @@ def test_predict_callback_deferral_does_not_skip_writer_owned_barrier(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     events = []
     monkeypatch.setattr(
@@ -2472,6 +2524,7 @@ def test_predict_worker_shutdown_deferral_is_nested_and_base_exception_safe(
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     with pytest.raises(KeyboardInterrupt, match='synthetic cancellation'):
@@ -2490,6 +2543,7 @@ def test_worker_pool_callback_reaps_processes_on_exception() -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = _worker_pool_loader(
         dm._worker_pool_registry,
@@ -2614,6 +2668,7 @@ def test_setup_does_not_duplicate_explicit_worker_lifecycle_callback() -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     callback = dm.worker_pool_lifecycle_callback()
     dm.trainer = types.SimpleNamespace(callbacks=[callback])
@@ -2636,6 +2691,7 @@ def test_prefetch_factor_is_not_set_without_workers(
         eval_batch_size=1,
         num_workers=0,
         prefetch_factor=4,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert dm.train_dataloader().prefetch_factor is None
 
@@ -2653,6 +2709,7 @@ def test_prefetch_factor_below_one_is_rejected_early(bad: int) -> None:
             eval_batch_size=1,
             num_workers=2,
             prefetch_factor=bad,
+            target_encoder=NumericalTargetEncoder(0, 1),
         )
 
 
@@ -2843,6 +2900,7 @@ def _rhs_dm(
         train_batch_size=2,
         eval_batch_size=eval_batch_size,
         task_type="temporal_link_prediction",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
 
@@ -3291,6 +3349,7 @@ def test_temporal_lp_train_loader_enables_grouping(
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
     list(dm.train_dataloader())
@@ -3325,6 +3384,7 @@ def test_static_lp_with_lhs_loader_and_temporal_rhs_groups(
         eval_batch_size=10,
         task_type="static_link_prediction",
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     list(dm.train_dataloader())
     assert calls["history"]
@@ -3346,6 +3406,7 @@ def test_non_lp_task_never_groups(
         eval_batch_size=10,
         task_type="regression",
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     list(dm.train_dataloader())
     assert calls["history"]
@@ -3369,6 +3430,7 @@ def test_two_tower_no_lhs_loader_does_not_group(
         task_type=_TEMPORAL_LP,
         rhs_node_type="products",
         use_lhs_node_loader=False,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     list(dm.train_dataloader())
     assert calls["history"]
@@ -3439,6 +3501,7 @@ def test_atemporal_rhs_temporal_lp_train_loader_does_not_group(
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
         rhs_node_type="products",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # Fake manifest has no index metadata -> time_col_dict empty ->
     # _rhs_is_temporal is False.
@@ -3468,6 +3531,7 @@ def test_temporal_rhs_temporal_lp_train_loader_groups(
         task_type=_TEMPORAL_LP,
         rhs_node_type="products",
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # Simulate a temporal RHS: products has a create-time column.
     monkeypatch.setattr(type(dm), "time_col_dict",
@@ -3492,6 +3556,7 @@ def test_rhs_is_temporal_end_time_only(
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
         rhs_node_type="products",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # No create-time column, but an end-time column is present.
     monkeypatch.setattr(type(dm), "time_col_dict", property(lambda self: {}))
@@ -3509,6 +3574,7 @@ def test_rhs_is_temporal_false_without_rhs_node_type(tmp_path, ) -> None:
         train_batch_size=10,
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert dm._rhs_is_temporal is False
 
@@ -3534,6 +3600,7 @@ def test_grouped_train_len_uses_true_batch_count_not_ceil(
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     # __len__ is the true grouped batch count (5), strictly greater than the
@@ -3549,6 +3616,7 @@ def test_grouped_train_len_uses_true_batch_count_not_ceil(
         train_batch_size=10,
         eval_batch_size=10,
         task_type="static_link_prediction",
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     assert len(flat_dm.train_dataloader()) == 2
 
@@ -3572,6 +3640,7 @@ def test_grouped_train_iter_does_not_truncate(
         eval_batch_size=10,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     advertised = len(loader)
@@ -3602,6 +3671,7 @@ def test_grouped_train_len_honors_step_caps(
         min_steps_per_epoch=2,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     assert len(loader) == 3
@@ -3628,6 +3698,7 @@ def test_grouped_num_samples_not_divided_by_batch_size(
         eval_batch_size=128,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     # If counts were treated as a single row count it would be //128 -> 0/1.
     assert len(dm.train_dataloader()) == 7
@@ -3755,6 +3826,7 @@ def test_grouped_multistage_refit_spans_all_stages(
         train_stages=("train", "val"),
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     # __len__ == capped(global train+val grouped count) = 3 + 5 = 8.
@@ -3812,6 +3884,7 @@ def test_grouped_global_cap_distributed_across_workers(
         max_steps_per_epoch=6,
         task_type=_TEMPORAL_LP,
         use_lhs_node_loader=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     # __len__ is the GLOBAL capped count (6), exactly as the flat path would
@@ -3857,6 +3930,7 @@ def test_grouped_global_cap_min_steps_distributed(
         num_workers=2,
         min_steps_per_epoch=8,  # bites: floors global 4 -> 8
         task_type=_TEMPORAL_LP,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     assert len(loader) == 8  # global floored to min, then advertised
@@ -4011,6 +4085,7 @@ def test_train_dataloader_sets_fork_context_when_workers(tmp_path) -> None:
         train_batch_size=10,
         eval_batch_size=1,
         num_workers=4,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     context = loader.multiprocessing_context
@@ -4030,6 +4105,7 @@ def test_train_dataloader_no_context_when_single_process(tmp_path) -> None:
         train_batch_size=10,
         eval_batch_size=1,
         num_workers=0,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     loader = dm.train_dataloader()
     assert loader.multiprocessing_context is None
@@ -4239,6 +4315,7 @@ def _projection_datamodule(
         sampling_plan=SamplingPlan([LayerSpec(fanouts={})]),
         train_batch_size=2,
         eval_batch_size=2,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
 
 
@@ -4521,6 +4598,7 @@ def test_feature_projection_is_empty_without_a_schema(tmp_path) -> None:
         sampling_plan=SamplingPlan(),
         train_batch_size=2,
         eval_batch_size=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
     )
     dm._feature_schema = {"node_types": {}}
 
@@ -4609,6 +4687,384 @@ def test_schema_time_column_widens_index_time_projection(tmp_path: Any) -> None:
     assert set(projection["Transaction"]) == {"amount", "created_at", "event_time"}
 
 
+def _install_packed_test_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_diskgraph(monkeypatch)
+    original = _runtime_batch
+
+    def runtime_with_features(input_ids: list[int] | None = None) -> RuntimeBatch:
+        batch = original(input_ids)
+        rows = len(batch.task.input_ids)
+        batch.raw_features = {
+            "User": RuntimeFeatureBlock(
+                record_batches=[
+                    pa.record_batch(
+                        {
+                            "pk": [str(row) for row in range(rows)],
+                            "age": [18.0] * rows,
+                        }
+                    )
+                ],
+                node_ids=batch.graphs["main"].node_ids["User"],
+            )
+        }
+        return batch
+
+    monkeypatch.setattr(sys.modules[__name__], "_runtime_batch", runtime_with_features)
+
+
+@pytest.mark.parametrize("phase", ["train", "val", "test", "predict"])
+@pytest.mark.parametrize("workers", [0, 1, 2])
+def test_local_loader_packed_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    workers: int,
+) -> None:
+    """Real worker loaders return model-ready graphs in every supported phase."""
+    _install_packed_test_runtime(monkeypatch)
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=workers,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    dm._pk_col_dict = {"User": "pk"}
+    dm._time_col_dict = {}
+    loader = getattr(dm, f"{phase}_dataloader")()
+    assert isinstance(loader.collate_fn, _PackedCollate) is (workers > 0)
+    batches = list(loader)
+    assert batches
+    assert all(isinstance(batch, HeteroData) for batch in batches)
+    assert ("pkey" in batches[0]["User"]) is (phase != "train")
+    assert dm.active_dataloader_worker_pids == ()
+
+
+def test_worker_iterator_returns_native_graph_without_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Managed iteration returns the same native graph that PyTorch delivered."""
+    _install_packed_test_runtime(monkeypatch)
+    dm = DiskgraphLightningDataModule(
+        _manifest(), _mapper_bank(), sampling_plan=SamplingPlan(),
+        train_batch_size=2, eval_batch_size=2, num_workers=1,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    iterator = iter(dm.train_dataloader())
+    raw_type = type(iterator._iterator)
+    original_next = raw_type.__next__
+    received: list[HeteroData] = []
+
+    def record_next(raw: object) -> HeteroData:
+        data = original_next(raw)
+        assert isinstance(data, HeteroData)
+        received.append(data)
+        return data
+
+    monkeypatch.setattr(raw_type, "__next__", record_next)
+    batch = next(iterator)
+    assert batch is received[0]
+    assert type(batch) is _PackedHeteroData
+    assert batch["User"].n_id.is_shared()
+    assert iterator.fetched == 1
+    dm.shutdown_dataloader_workers()
+    assert dm.active_dataloader_worker_pids == ()
+
+
+@pytest.mark.filterwarnings("ignore:.*LeafSpec.*:FutureWarning")
+@pytest.mark.parametrize("workers", [1, 2])
+def test_packed_lightning_train_validation_repeated_epochs(
+    monkeypatch: pytest.MonkeyPatch,
+    workers: int,
+) -> None:
+    """Exercise actual DataModule collators with worker IPC across two epochs."""
+    _install_packed_test_runtime(monkeypatch)
+
+    class PackedSmokeModel(_SmokeModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.validation_batches = 0
+
+        def validation_step(self, batch: HeteroData, batch_idx: int) -> None:
+            assert isinstance(batch, HeteroData)
+            assert isinstance(batch["User"].pkey, pa.Array)
+            self.validation_batches += 1
+
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=workers,
+        persistent_workers=True,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    dm._pk_col_dict = {"User": "pk"}
+    dm._time_col_dict = {}
+    model = PackedSmokeModel()
+    trainer = pl.Trainer(
+        accelerator="cpu",
+        devices=1,
+        max_epochs=2,
+        logger=False,
+        enable_checkpointing=False,
+        enable_model_summary=False,
+        enable_progress_bar=False,
+        num_sanity_val_steps=0,
+    )
+    trainer.fit(model, datamodule=dm)
+    assert set(model.step_epochs) == {0, 1}
+    assert model.validation_batches == 2 * workers
+    assert dm.active_dataloader_worker_pids == ()
+
+
+def test_packed_collate_error_closes_real_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker encoding failures surface and close their managed worker pool."""
+    _install_fake_diskgraph(monkeypatch)
+
+    def reject_encoding(
+        self: DiskgraphLightningDataModule,
+        batch: RuntimeBatch,
+        *,
+        attach_pkeys: bool = True,
+    ) -> HeteroData:
+        raise ValueError("worker encoding sentinel")
+
+    monkeypatch.setattr(DiskgraphLightningDataModule, "_to_hetero", reject_encoding)
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=1,
+    )
+    iterator = iter(dm.train_dataloader())
+    pids = dm.active_dataloader_worker_pids
+    with pytest.raises(ValueError, match="worker encoding sentinel"):
+        next(iterator)
+    assert dm.active_dataloader_worker_pids == ()
+    _assert_processes_gone(pids)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--shutdown-probe-consumer":
         _run_shutdown_probe_consumer(int(sys.argv[2]), int(sys.argv[3]))
+
+
+@pytest.mark.parametrize('pin_memory', [False, True])
+def test_feeder_packing_error_closes_real_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    pin_memory: bool,
+) -> None:
+    """Deferred packing failures reach the phase owner and close its worker pool."""
+    _install_packed_test_runtime(monkeypatch)
+
+    def reject_packing(
+        batch: HeteroData,
+        *,
+        shared_memory_limit: int | None = None,
+    ) -> HeteroData:
+        assert shared_memory_limit is not None
+        assert threading.current_thread().name == "QueueFeederThread"
+        raise RuntimeError("feeder allocation sentinel")
+
+    monkeypatch.setattr(packed_loader, "coalesce_hetero_batch", reject_packing)
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=1,
+        pin_memory=pin_memory,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    iterator = iter(dm.train_dataloader())
+    pids = dm.active_dataloader_worker_pids
+    with pytest.raises(RuntimeError, match="feeder allocation sentinel"):
+        next(iterator)
+    assert iterator.fetched == 0
+    assert dm.active_dataloader_worker_pids == ()
+    _assert_processes_gone(pids)
+
+
+def test_shared_memory_budget_failure_closes_real_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An oversized packed batch reaches the reader and closes both workers."""
+    _install_packed_test_runtime(monkeypatch)
+    monkeypatch.setattr(packed_loader, "_dev_shm_bytes", lambda: 0)
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=2,
+        prefetch_factor=4,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    iterator = iter(dm.train_dataloader())
+    pids = dm.active_dataloader_worker_pids
+    assert len(pids) == 2
+
+    with pytest.raises(RuntimeError, match="shared memory.*0-byte budget"):
+        next(iterator)
+
+    assert iterator.fetched == 0
+    assert dm.active_dataloader_worker_pids == ()
+    _assert_processes_gone(pids)
+
+
+def test_shared_memory_budget_refreshes_when_pool_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reused loader objects observe current free SHM on each new worker pool."""
+    _install_packed_test_runtime(monkeypatch)
+    free_bytes = [1024**3]
+    monkeypatch.setattr(packed_loader, "_dev_shm_bytes", lambda: free_bytes[0])
+    dm = DiskgraphLightningDataModule(
+        _manifest(),
+        _mapper_bank(),
+        sampling_plan=SamplingPlan(),
+        train_batch_size=2,
+        eval_batch_size=2,
+        num_workers=2,
+        prefetch_factor=3,
+        target_encoder=NumericalTargetEncoder(0, 1),
+    )
+    loader = dm.train_dataloader()
+    free_bytes[0] = 2 * 1024**3
+    for _ in range(2):
+        iterator = iter(loader)
+        assert isinstance(loader.collate_fn, _PackedCollate)
+        assert loader.collate_fn.shared_memory_limit == (free_bytes[0] * 9 // 10) // 8
+        list(iterator)
+        assert dm.active_dataloader_worker_pids == ()
+        free_bytes[0] //= 2
+
+
+@pytest.mark.parametrize("phase", ["train", "val", "test", "predict"])
+def test_two_worker_datamodule_matches_direct_batches(
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    """Compare every public field and private directional tensor after real IPC."""
+    _install_packed_test_runtime(monkeypatch)
+    original_runtime = _runtime_batch
+    relation = RuntimeEdgeType("User", "follows", "User")
+
+    def rich_batch(input_ids: list[int] | None = None) -> RuntimeBatch:
+        batch = original_runtime(input_ids)
+        ids = batch.task.input_ids.to_pylist()
+        batch.task.seed_timestamps = pa.array([1000 + value for value in ids])
+        batch.graphs["main"].edge_index_dict = [
+            RuntimeEdge(
+                relation,
+                pa.array([0], type=pa.uint64()),
+                pa.array([1], type=pa.uint64()),
+            )
+        ]
+        batch.graphs["main"].num_sampled_edges_dict = [
+            RuntimeEdgeCounts(relation, pa.array([1], type=pa.uint64()))
+        ]
+        batch.raw_features["User"].record_batches = [
+            pa.record_batch(
+                {
+                    "pk": [f"user-{value}" for value in ids],
+                    "age": [20.0 + value for value in ids],
+                }
+            )
+        ]
+        return batch
+
+    def sharded_iter(
+        runtime: object,
+        options: SamplingOptions,
+    ) -> tuple[_FakeTaskIterator, int]:
+        ids = [
+            [2 * value, 2 * value + 1]
+            for value in range(options.worker_id, 4, options.num_workers)
+        ]
+        return _FakeTaskIterator(batch_input_ids=ids), 8
+
+    monkeypatch.setattr(sys.modules[__name__], "_runtime_batch", rich_batch)
+    monkeypatch.setattr(vars(sys.modules["diskgraph"])["RuntimeIndex"], "iter", sharded_iter)
+    monkeypatch.setattr(
+        DiskgraphTaskManifest,
+        "stage_counts",
+        property(
+            lambda manifest: {stage: 8 for stage in ("train", "val", "test", "predict")}
+        ),
+    )
+    results = []
+    for workers in (0, 2):
+        dm = DiskgraphLightningDataModule(
+            _manifest(),
+            _mapper_bank(),
+            sampling_plan=SamplingPlan(),
+            train_batch_size=2,
+            eval_batch_size=2,
+            num_workers=workers,
+            shuffle_train=False,
+            bidirectional_output=True,
+            target_encoder=NumericalTargetEncoder(0, 1),
+        )
+        dm._pk_col_dict = {"User": "pk"}
+        dm._time_col_dict = {}
+        loader = getattr(dm, f"{phase}_dataloader")()
+        iterator = iter(loader)
+        assert len(dm.active_dataloader_worker_pids) == workers
+        batches = list(iterator)
+        assert len(batches) == 4
+        assert dm.active_dataloader_worker_pids == ()
+        assert all(
+            isinstance(batch, _PackedHeteroData) is (workers == 2) for batch in batches
+        )
+        results.append(
+            sorted(batches, key=lambda batch: batch["User"].input_id.tolist())
+        )
+
+    direct, packed = results
+    assert [batch["User"].input_id.tolist() for batch in packed] == [
+        [10, 11],
+        [12, 13],
+        [14, 15],
+        [16, 17],
+    ]
+    for expected, actual in zip(direct, packed, strict=True):
+        assert actual.metadata() == expected.metadata()
+        assert actual["User", "follows", "User"].edge_index.shape == (2, 2)
+        assert actual["User", "follows", "User"]._orig_edge_index.shape == (2, 1)
+        for expected_store, actual_store in zip(
+            expected.stores, actual.stores, strict=True
+        ):
+            assert set(actual_store.keys()) == set(expected_store.keys())
+            for field, value in expected_store.items():
+                other = actual_store[field]
+                if isinstance(value, TensorFrame):
+                    assert other.col_names_dict == value.col_names_dict
+                    assert other.num_rows == value.num_rows
+                    torch.testing.assert_close(other.feat_dict, value.feat_dict)
+                elif isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(other, value)
+                elif isinstance(value, (pa.Array, pa.ChunkedArray)):
+                    assert other.equals(value)
+                else:
+                    assert other == value
+            expected_private = {
+                key: value
+                for key, value in vars(expected_store).items()
+                if isinstance(value, torch.Tensor)
+            }
+            actual_private = {
+                key: value
+                for key, value in vars(actual_store).items()
+                if isinstance(value, torch.Tensor)
+            }
+            torch.testing.assert_close(actual_private, expected_private)

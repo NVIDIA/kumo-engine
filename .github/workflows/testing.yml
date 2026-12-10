@@ -570,7 +570,7 @@ jobs:
           PY
 
   pyarrow-range:
-    # DiskGraph accepts pyarrow>=16,<25 and every other job runs the locked
+    # DiskGraph accepts pyarrow>=16,<27 and every other job runs the locked
     # version. Run the DiskGraph, kumo-core and kumo-adls suites at both ends.
     name: pyarrow-range (pyarrow${{ matrix.pyarrow }})
     needs: [diskgraph-wheel]
@@ -589,7 +589,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pyarrow: ['==16.1.0', '<25']
+        pyarrow: ['==16.1.0', '<27']
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
@@ -831,8 +831,8 @@ jobs:
           uv pip install --no-deps -e packages/kumo-core -e packages/kumo-s3 -e packages/kumo-gcs -e packages/kumo-snowflake -e packages/kumo-databricks -e packages/kumo-bigquery -e packages/kumo-sdk
           uv pip install pytest-mock requests-mock
           python -c "import kumo_core, kumo_s3, kumo_gcs, kumo_snowflake, kumo_databricks, kumo_bigquery, kumoai_studio"
-          # snowflake-connector caps pyarrow<24 on 3.14; kumo-core pins <25 and
-          # this venv resolves 24, so its import guard warns. Only skew, not a bug.
+          # snowflake-connector caps pyarrow<24 on 3.14; kumo-core pins <27 and
+          # this venv resolves 26, so its import guard warns. Only skew, not a bug.
           cd packages/kumo-sdk && python -m pytest -rs \
             -W "ignore:You have an incompatible version of 'pyarrow' installed:UserWarning"
 

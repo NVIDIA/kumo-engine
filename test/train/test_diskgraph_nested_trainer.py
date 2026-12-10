@@ -10,14 +10,18 @@ in the smoke test against a real task-dataset bundle.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Mapping
+from typing import Any
 
 import kumo_core.train.diskgraph_nested_trainer as dg_nested_mod
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 import torch
 from diskgraph import RuntimeBatch, RuntimeTask
@@ -346,7 +350,8 @@ def _bank_feature_schema() -> dict[str, Any]:
 def test_mapper_bank_drops_null_encoded_columns() -> None:
     """``Null`` maps to a ZERO-WIDTH ``UnsupportedTensorMapper``.
 
-    ``_build_mapper_bank_from_encoders`` filters out Null encoders and drops it from the bank -- consumers
+    ``_build_mapper_bank_from_encoders`` filters out Null encoders and drops
+    them from the bank. Consumers
     (``DiskgraphLightningDataModule._feature_projection``, ``attach_tensor_frames``)
     then read the bank at face value, since keeping it would put a column that
     contributes no feature into the contract ``_record_batch_to_tf`` enforces
@@ -551,7 +556,7 @@ def _run_init(
         rhs_node_ids = getattr(stub, 'rhs_node_ids', range(len(stub.rhs_pkeys)))
         return iter([(
             np.asarray(rhs_node_ids, dtype=np.uint64),
-            np.asarray(stub.rhs_pkeys),
+            pa.array(np.asarray(stub.rhs_pkeys)),
         )])
 
     monkeypatch.setattr(
@@ -1017,9 +1022,10 @@ def test_load_rebinds_class_and_sets_bundle_dir(
     dir. This is the mechanism that makes ``trainer.init()`` resolve
     to the TT-NG override on a freshly loaded best trainer."""
     from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
+    from kumo_core.train.trainer import Trainer
+
     # Stand-in for the legacy load result. Plain Trainer instance
     # without going through the heavy constructor.
-    from kumo_core.train.trainer import Trainer
     fake_base = Trainer.__new__(Trainer)
 
     captured: dict[str, Any] = {}
@@ -1693,77 +1699,91 @@ def test_init_skips_runtime_filter_for_dense_canonical_catalog(
 
 def test_rhs_primary_key_index_map_rejects_duplicate_catalog() -> None:
     with pytest.raises(RuntimeError, match="duplicates"):
-        _rhs_primary_key_index_map(np.asarray(["dup", "dup"]),
+        _rhs_primary_key_index_map(pa.array(["dup", "dup"]),
                                    np.asarray([0, 1]), 2)
 
 
 def test_rhs_primary_key_index_map_preserves_sparse_node_ids() -> None:
-    catalog = np.asarray(["item-c", "item-a", "item-b"])
+    catalog = pa.array(["item-c", "item-a", "item-b"])
 
     index_map = _rhs_primary_key_index_map(catalog, np.asarray([0, 2, 4]), 5)
 
-    assert list(index_map.index) == list(catalog)
+    assert list(index_map.index) == catalog.to_pylist()
     assert index_map.index.name == TTNG_RHS_PRIMARY_KEY_INDEX_NAME
     assert list(index_map[NODE_INDEX_COLUMN]) == [0, 2, 4]
 
 
 def test_rhs_primary_key_index_map_rejects_unsorted_node_ids() -> None:
     with pytest.raises(RuntimeError, match="not ordered"):
-        _rhs_primary_key_index_map(np.asarray(["a", "b", "c"]),
+        _rhs_primary_key_index_map(pa.array(["a", "b", "c"]),
                                    np.asarray([0, 4, 2]), 5)
 
 
 def test_rhs_primary_key_catalog_reads_bounded_batches_without_sampling(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     calls: list[tuple[Any, ...]] = []
+    key_batches = [pa.array([11, 12], type=pa.int64()), pa.array([13], type=pa.int64())]
 
     def _batches(*args: Any, **kwargs: Any) -> Any:
         calls.append((*args, kwargs))
-        yield np.asarray([0, 2], dtype=np.uint64), np.asarray([11, 12],
-                                                              dtype=np.int64)
-        yield np.asarray([4], dtype=np.uint64), np.asarray([13], dtype=np.int64)
+        yield np.asarray([0, 2], dtype=np.uint64), key_batches[0]
+        yield np.asarray([4], dtype=np.uint64), key_batches[1]
 
     monkeypatch.setattr(dg_nested_mod, 'iter_primary_key_batches', _batches)
 
-    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5,
-                                                 batch_size=2)
+    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5, batch_size=2)
 
     assert node_ids.tolist() == [0, 2, 4]
     assert node_ids.dtype == np.int64
-    assert catalog.tolist() == [11, 12, 13]
-    assert calls == [('/index', 'items', {
-        'stop': 5,
-        'batch_size': 2,
-    })]
+    assert catalog.type == pa.int64()
+    assert catalog.num_chunks == 2
+    assert catalog.to_pylist() == [11, 12, 13]
+    for source, chunk in zip(key_batches, catalog.chunks):
+        assert chunk.buffers()[1].address == source.buffers()[1].address
+    assert calls == [
+        (
+            '/index',
+            'items',
+            {
+                'stop': 5,
+                'batch_size': 2,
+            },
+        )
+    ]
 
 
 def test_rhs_primary_key_catalog_preserves_decimal_values(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def _batches(*_args: Any, **_kwargs: Any) -> Any:
-        yield np.asarray([0, 2], dtype=np.uint64), np.asarray(
-            [Decimal('1.00'), Decimal('-2.50')], dtype=object)
-        yield np.asarray([4], dtype=np.uint64), np.asarray(
-            [Decimal('12345678901234567890.1234')], dtype=object)
+        yield (
+            np.asarray([0, 2], dtype=np.uint64),
+            pa.array([Decimal('1.00'), Decimal('-2.50')], type=pa.decimal128(30, 4)),
+        )
+        yield (
+            np.asarray([4], dtype=np.uint64),
+            pa.array([Decimal('12345678901234567890.1234')], type=pa.decimal128(30, 4)),
+        )
 
     monkeypatch.setattr(dg_nested_mod, 'iter_primary_key_batches', _batches)
 
-    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5,
-                                                 batch_size=2)
+    node_ids, catalog = _rhs_primary_key_catalog('/index', 'items', 5, batch_size=2)
     index_map = _rhs_primary_key_index_map(catalog, node_ids, 5)
 
     assert node_ids.tolist() == [0, 2, 4]
-    assert catalog.dtype == object
-    assert catalog.tolist() == [
+    assert catalog.type == pa.decimal128(30, 4)
+    assert catalog.to_pylist() == [
         Decimal('1.00'),
         Decimal('-2.50'),
         Decimal('12345678901234567890.1234'),
     ]
-    assert list(index_map.index) == catalog.tolist()
+    assert list(index_map.index) == catalog.to_pylist()
     assert list(index_map[NODE_INDEX_COLUMN]) == [0, 2, 4]
 
 
 def test_rhs_primary_key_index_map_rejects_scale_equivalent_decimals() -> None:
-    catalog = np.asarray([Decimal('1.0'), Decimal('1.00')], dtype=object)
+    catalog = pa.array([Decimal('1.0'), Decimal('1.00')])
 
     with pytest.raises(RuntimeError, match='duplicates'):
         _rhs_primary_key_index_map(catalog, np.asarray([0, 1]), 2)
@@ -1807,14 +1827,14 @@ def test_rhs_canonical_node_ids_match_the_primary_key_catalog(
 @pytest.mark.parametrize(
     'batch,error',
     [
-        (np.asarray(['a', None], dtype=object), 'contains nulls'),
-        (np.asarray([1.5, 2.5]), 'unsupported.*dtype'),
-        (np.asarray([object()], dtype=object), 'unsupported.*object dtype'),
+        (pa.array(['a', None]), 'contains nulls'),
+        (pa.array([1.5, 2.5]), 'unsupported.*dtype'),
+        (pa.array([{'value': 1}]), 'unsupported.*dtype'),
     ],
 )
 def test_rhs_primary_key_catalog_rejects_invalid_values(
     monkeypatch: pytest.MonkeyPatch,
-    batch: np.ndarray,
+    batch: pa.Array,
     error: str,
 ) -> None:
     monkeypatch.setattr(
@@ -1991,7 +2011,7 @@ def _bc_outputs(n: int = 3, *, with_time: bool = True) -> dict[str, Any]:
     dict a BC eval pass produces."""
     import torch
 
-    pkey = np.array([f"cust_{i}" for i in range(n)], dtype=object)
+    pkey = pa.array([f"cust_{i}" for i in range(n)])
     pred = torch.tensor([i % 2 == 0 for i in range(n)], dtype=torch.bool)
     # prob shape is pred.shape + (2,) for BC (see format_prediction
     # sanity checks): [P(False), P(True)] per row.
@@ -2052,6 +2072,7 @@ def test_eval_df_uses_adapter_normalized_seed_time() -> None:
     hetero, _, _ = runtime_batch_to_hetero(
         batch,
         train_table_name="train_table",
+        target_encoder=_reg_target_encoder(),
         index_np_time_unit="s",
     )
     seed_time = hetero["train_table"].time
@@ -2062,7 +2083,7 @@ def test_eval_df_uses_adapter_normalized_seed_time() -> None:
 
     outputs = _bc_outputs(n=2, with_time=False)
     outputs["time"] = seed_time
-    outputs["pkey"] = np.array(["cust_0", "cust_1"], dtype=object)
+    outputs["pkey"] = pa.array(["cust_0", "cust_1"])
     outputs["pred"] = torch.tensor([True, False], dtype=torch.bool)
     outputs["prob"] = torch.tensor([[0.2, 0.8], [0.7, 0.3]])
     outputs["target"] = torch.tensor([[1], [0]], dtype=torch.long)
@@ -2084,7 +2105,7 @@ def test_build_eval_df_regression_formats_predictions() -> None:
         target_encoder=_reg_target_encoder(),
     )
     outputs = {
-        "pkey": np.array(["cust_0", "cust_1"], dtype=object),
+        "pkey": pa.array(["cust_0", "cust_1"]),
         "time": torch.tensor([1_592_956_800, 1_593_043_200]),
         "target": torch.tensor([[1.0], [2.0]]),
         "pred": torch.tensor([[1.5], [2.5]]),
@@ -2116,7 +2137,7 @@ def test_build_eval_df_forecasting_passes_future_timestamps() -> None:
     )
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         # adapter-normalized canonical ns (2020-06-24 / 2020-06-25)
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
@@ -2189,7 +2210,7 @@ def test_build_eval_df_multilabel_numeric_classes_skips_target_decode() -> None:
     )
     stub.num_targets = 2
     outputs = {
-        "pkey": np.array(["cust_0", "cust_1"], dtype=object),
+        "pkey": pa.array(["cust_0", "cust_1"]),
         "time": torch.tensor([1_592_956_800, 1_593_043_200]),
         "target": torch.tensor([[1, 0], [0, 1]], dtype=torch.long),
         "pred": torch.tensor([[1, 0], [1, 1]], dtype=torch.long),
@@ -2215,7 +2236,7 @@ def test_build_eval_df_multilabel_ranking_matches_legacy_long_format() -> None:
     stub.num_targets = 3
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
                      dtype=torch.long),
@@ -2256,7 +2277,7 @@ def test_build_eval_df_multilabel_ranking_numeric_classes_skips_target_decode(
     stub.num_targets = 2
     outputs = {
         "pkey":
-        np.array(["cust_0", "cust_1"], dtype=object),
+        pa.array(["cust_0", "cust_1"]),
         "time":
         torch.tensor([1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
                      dtype=torch.long),
@@ -2378,10 +2399,10 @@ def test_predict_honors_output_options_and_progress(tmp_path) -> None:
     assert (tmp_path / "out" / "predictions.parquet" /
             "part-00002-00000.parquet").exists()
     assert not hasattr(stub.pl_model, '_kumo_return_predict_embeddings')
-    assert "ANCHOR_TIMESTAMP" not in out.df.columns
-    assert "JOB_TIMESTAMP" in out.df.columns
-    assert "EMBEDDING" in out.embedding.columns
-    assert list(out.embedding["CUSTOMER_ID"]) == ["cust_0", "cust_1"]
+    assert "ANCHOR_TIMESTAMP" not in out.table.column_names
+    assert "JOB_TIMESTAMP" in out.table.column_names
+    assert "EMBEDDING" in out.embedding.column_names
+    assert out.embedding.column("CUSTOMER_ID").to_pylist() == ["cust_0", "cust_1"]
 
 
 @pytest.mark.parametrize(
@@ -2398,7 +2419,7 @@ def test_predict_non_lp_embeddings_only_omits_predictions(tmp_path,
 
     prediction = {
         'pkey':
-        np.array(['cust_0', 'cust_1'], dtype=object),
+        pa.array(['cust_0', 'cust_1']),
         'time':
         torch.tensor(
             [1_592_956_800_000_000_000, 1_593_043_200_000_000_000],
@@ -2452,10 +2473,10 @@ def test_predict_non_lp_embeddings_only_omits_predictions(tmp_path,
     )
 
     assert init_calls == [True]
-    assert out.df.empty
-    assert list(out.embedding['CUSTOMER_ID']) == ['cust_0', 'cust_1']
+    assert out.table.num_rows == 0
+    assert out.embedding.column('CUSTOMER_ID').to_pylist() == ['cust_0', 'cust_1']
     np.testing.assert_array_equal(
-        np.stack(out.embedding['EMBEDDING']),
+        np.stack(out.embedding.column('EMBEDDING').to_pylist()),
         np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32),
     )
     assert not (tmp_path / 'out' / 'predictions.parquet').exists()
@@ -2479,7 +2500,7 @@ def test_predict_non_lp_embeddings_only_chunks_without_prediction_artifact(
     import torch
 
     outputs = [{
-        'pkey': np.array([f'cust_{i}'], dtype=object),
+        'pkey': pa.array([f'cust_{i}']),
         'time': torch.tensor([1_592_956_800_000_000_000 + i]),
         'embedding': torch.tensor([[float(i), 0.0]]),
     } for i in range(3)]
@@ -2566,6 +2587,7 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
         tmp_path, extra_fields) -> None:
     import torch
     from kumo_core.prediction_options import resolve_prediction_time_options
+    from kumo_core.score_counts import Counts
 
     day_ns = 86_400 * 1_000_000_000
     times = torch.tensor(
@@ -2583,7 +2605,7 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
         callbacks=[],
         predict=lambda **_:
         [{
-            'pkey': np.array(['cust_0', 'cust_1'], dtype=object),
+            'pkey': pa.array(['cust_0', 'cust_1']),
             'time': times,
             'pred': values,
             'prob': None,
@@ -2610,12 +2632,14 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
 
     time_options = resolve_prediction_time_options(
         TaskType.FORECASTING, {'PREDICTIONS': extra_fields})
-    DiskgraphNestedTrainer.predict(
+    counts = Counts({'target': (0.0, 1.5, 2.5, 3.5, 5.0)})
+    result = DiskgraphNestedTrainer.predict(
         stub,  # type: ignore[arg-type]
         output_dir=str(output_dir),
         task=SimpleNamespace(train_table=SimpleNamespace(
             foreign_key_columns=('CUSTOMER_ID', ))),
         return_embeddings=True,
+        prediction_counts=counts,
         job_start_time=pd.Timestamp('2026-06-04T12:00:00'),
         ignore_time_col=time_options.ignore_time_col,
         pred_time_col_name=time_options.pred_time_col_name,
@@ -2658,6 +2682,11 @@ def test_forecasting_predict_writes_horizon_and_requested_metadata(
     if 'JOB_TIMESTAMP' in extra_fields:
         assert predictions['JOB_TIMESTAMP'].nunique() == 1
         assert embeddings['JOB_TIMESTAMP'].nunique() == 1
+
+    assert isinstance(result, dg_nested_mod.PredOutput)
+    assert result.table.column('TARGET_PRED').to_pylist() == [1.0, 2.0, 3.0, 4.0]
+    assert counts.arrays['TARGET_PRED_h1'].tolist() == [0, 1, 0, 1, 0, 0]
+    assert counts.arrays['TARGET_PRED_h2'].tolist() == [0, 0, 1, 0, 1, 0]
 
 
 def test_predict_chunks_predictions_and_embeddings_without_returning_predictions(
@@ -2763,8 +2792,8 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
             "part-00003-00000.parquet").exists()
     assert not hasattr(stub.pl_trainer.chunk_writer, "saved_outputs")
     assert stub.pl_trainer.chunk_writer.saved_output_count == 2
-    assert len(out.df) == 1
-    assert "EMBEDDING" in out.embedding.columns
+    assert out.table.num_rows == 1
+    assert "EMBEDDING" in out.embedding.column_names
     assert shutdown_events == [
         ('defer-enter', 'predict'),
         ('shutdown', 'predict', True),
@@ -2773,11 +2802,28 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
     ]
 
 
+@pytest.mark.parametrize("keys", [
+    pa.array(["cust_0", "cust_1", "cust_2"]),
+    pa.chunked_array([["cust_0", None], ["cust_2"]]),
+    pa.array(["cust_0", None, "cust_2"]),
+    pa.array([7, None, 2**63 + 11], type=pa.uint64()),
+    pa.array([2**53 + 3, None, -9], type=pa.int64()),
+    pa.array(["cust_0", None, "cust_2"], type=pa.large_string()),
+])
+@pytest.mark.parametrize("binary_labels", [True, False])
+@pytest.mark.parametrize("collect_counts", [True, False])
+@pytest.mark.parametrize("capture", [False, True])
 def test_predict_streams_multiple_batches_into_single_partition(
-        tmp_path) -> None:
+    tmp_path: Path, keys: pa.Array | pa.ChunkedArray,
+    binary_labels: bool, collect_counts: bool, capture: bool,
+) -> None:
+    """Preserve streamed Arrow keys, labels and counts across prediction batches."""
+    from kumo_core.train.loss import BinaryCrossEntropyLoss
+
     class _PLModel:
         eval_top_k = None
-        loss = object()
+        loss = BinaryCrossEntropyLoss(TaskType.BINARY_CLASSIFICATION)
+        explainers = []
 
     class _PLTrainer:
         def __init__(self) -> None:
@@ -2790,7 +2836,7 @@ def test_predict_streams_multiple_batches_into_single_partition(
                 if callback.__class__.__name__ == '_ChunkedPredictionWriter')
             for batch_idx in range(3):
                 prediction = _bc_outputs(n=1)
-                prediction['pkey'] = np.asarray([f'cust_{batch_idx}'])
+                prediction['pkey'] = keys.slice(batch_idx, 1)
                 pred = prediction.pop('pred')
                 prob = prediction.pop('prob')
                 prediction['logits'] = np.asarray([0.0])
@@ -2804,12 +2850,19 @@ def test_predict_streams_multiple_batches_into_single_partition(
                 prediction.pop('logits')
                 prediction['pred'] = pred
                 prediction['prob'] = prob
+                if capture:
+                    prediction['prediction_id'] = [str(batch_idx) * 64]
+                    prediction['evidence_task_row_id'] = [2 - batch_idx]
+                    prediction['evidence_cutoff_ns'] = [
+                        [None, 0, 1_700_000_000_123_456_789][batch_idx]]
+                    prediction['embedding'] = torch.tensor([[batch_idx, 1.]])
             for callback in list(self.callbacks):
                 if hasattr(callback, 'on_predict_end'):
                     callback.on_predict_end(self, kwargs['model'])
 
     trainer = _PLTrainer()
     datamodule = SimpleNamespace(
+        eval_loader_kwargs={'batch_size': 16},
         _seed_node_type='customers',
         time_col_dict={'customers': 'created_at'},
         predict_dataloader=lambda: [object(), object(),
@@ -2829,15 +2882,49 @@ def test_predict_streams_multiple_batches_into_single_partition(
     task = SimpleNamespace(train_table=SimpleNamespace(
         foreign_key_columns=('CUSTOMER_ID', )))
 
-    DiskgraphNestedTrainer.predict(
+    from kumo_core.score_counts import PROBABILITY_EDGES, Counts
+
+    counts = Counts({"score": PROBABILITY_EDGES}) if collect_counts else None
+    result = DiskgraphNestedTrainer.predict(
         stub,  # type: ignore[arg-type]
         output_dir=str(tmp_path / 'out'),
         task=task,
         ignore_time_col=True,
+        binary_labels=binary_labels,
+        prediction_counts=counts,
+        return_embeddings=capture,
+        local_sensitivity=({'root': str(tmp_path / 'evidence'),
+                            'provenance': {'run_id': 'test'},
+                            'on_unsupported': 'record'} if capture else None),
     )
 
-    output = pd.read_parquet(tmp_path / 'out' / 'predictions.parquet')
-    assert list(output['CUSTOMER_ID']) == ['cust_0', 'cust_1', 'cust_2']
+    output = pq.read_table(tmp_path / 'out' / 'predictions.parquet')
+    expected = keys.to_pylist()
+    assert output.column('CUSTOMER_ID').to_pylist() == expected
+    assert result is trainer.writer.last_output
+    assert isinstance(result, dg_nested_mod.PredOutput)
+    assert result.table.column('CUSTOMER_ID').to_pylist() == expected[-1:]
+    assert result.table.schema.field('CUSTOMER_ID').type == keys.type
+    assert output.column('TARGET_PRED').null_count == (0 if binary_labels else 3)
+    assert output.schema.field('TARGET_PRED').type == pa.bool_()
+    for name, probability in [('False_PROB', 0.3), ('True_PROB', 0.7)]:
+        assert output.schema.field(name).type == pa.float32()
+        assert output.column(name).to_pylist() == pytest.approx([probability] * 3)
+    if counts is not None:
+        assert counts.arrays['predicted_positive'] == 3
+        assert counts.arrays['True_PROB'].sum() == 3
+    if capture:
+        for name, dtype, values in [
+            ('PREDICTION_ID', pa.string(), [str(i) * 64 for i in range(3)]),
+            ('TASK_ROW_ID', pa.int64(), [2, 1, 0]),
+            ('CUTOFF_NS', pa.int64(), [None, 0, 1_700_000_000_123_456_789]),
+        ]:
+            assert output.schema.field(name).type == dtype
+            assert output.column(name).to_pylist() == values
+        embeddings = pq.read_table(tmp_path / 'out' / 'embeddings.parquet')
+        assert embeddings.column('CUSTOMER_ID').to_pylist() == expected
+        assert embeddings.column('EMBEDDING').to_pylist() == [[i, 1.] for i in range(3)]
+        assert datamodule.eval_loader_kwargs['batch_size'] == 16
     assert trainer.writer.batch_count == 3
     assert not hasattr(trainer.writer, 'step_outputs')
 
@@ -2858,7 +2945,7 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
         def predict(self, **_: Any) -> list[dict[str, Any]]:
             return [{
                 "pkey":
-                np.array(["cust_0", "cust_1"], dtype=object),
+                pa.array(["cust_0", "cust_1"]),
                 "time":
                 torch.tensor([
                     1_592_956_800_000_000_000,
@@ -2902,18 +2989,21 @@ def test_predict_multilabel_ranking_matches_legacy_long_format(
     )
 
     assert list(
-        out.df.columns) == ["CUSTOMER_ID", "created_at", "CLASS", "SCORE"]
-    assert list(
-        out.df["CUSTOMER_ID"]) == ["cust_0", "cust_0", "cust_1", "cust_1"]
-    assert list(out.df["CLASS"]) == ["A", "B", "B", "C"]
-    assert list(out.df["SCORE"]) == pytest.approx([0.8, 0.7, 0.9, 0.3])
+        out.table.column_names) == ["CUSTOMER_ID", "created_at", "CLASS", "SCORE"]
+    assert out.table.column("CUSTOMER_ID").to_pylist() == ["cust_0", "cust_0", "cust_1", "cust_1"]
+    assert out.table.column("CLASS").to_pylist() == ["A", "B", "B", "C"]
+    assert out.table.column("SCORE").to_pylist() == pytest.approx([0.8, 0.7, 0.9, 0.3])
     assert (tmp_path / "out" / "predictions.parquet" /
             "part-00000-00000.parquet").exists()
     assert (tmp_path / "out" /
             "embeddings.parquet").exists() is return_embeddings
 
 
-def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any]) -> Any:
+def _lp_stub(
+    pl_model: Any,
+    *,
+    rhs_pkeys: list[Any] | np.ndarray | pa.Array | pa.ChunkedArray,
+) -> Any:
     """Build a stub trainer for ``_predict_lp`` with a fake RHS dataloader."""
     rhs_name = "items"
 
@@ -2946,7 +3036,9 @@ def _lp_stub(pl_model: Any, *, rhs_pkeys: list[Any]) -> Any:
         pl_trainer=SimpleNamespace(callbacks=[]),
         best_ckpt="/tmp/ckpt",
         init=lambda **_: None,
-        _rhs_primary_key_catalog=np.asarray(rhs_pkeys),
+        _rhs_primary_key_catalog=(
+            rhs_pkeys if isinstance(rhs_pkeys, (pa.Array, pa.ChunkedArray))
+            else pa.array(np.asarray(rhs_pkeys), from_pandas=True)),
         _rhs_primary_key_node_ids=np.arange(len(rhs_pkeys), dtype=np.uint64),
     )
 
@@ -3021,18 +3113,51 @@ class _LPCallbackTrainer:
         return None
 
 
-def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
+@pytest.mark.parametrize('lhs_key_type', [pa.int64(), pa.uint64(), pa.large_string()])
+@pytest.mark.parametrize(
+    'rhs_pkeys',
+    [
+        np.array(['item_a', 'item_b', 'item_c']),
+        np.array(['item_a', 'item_b', 'item_c'], dtype=object),
+        np.array([2**63 + 1, 2**63 + 2, 2**63 + 3], dtype=np.uint64),
+        np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=object),
+        np.array([2**53 + 1, 2**53 + 2, 2**53 + 3], dtype=np.uint64),
+        np.array([-1, 0, 1], dtype=np.int32),
+        np.array([-(2**63), -1, 2**63 - 1], dtype=np.int64),
+        pa.chunked_array([["item_a"], ["item_b", "item_c"]], type=pa.large_string()),
+    ],
+)
+def test_predict_lp_emits_embeddings_when_requested(
+    tmp_path: Path,
+    rhs_pkeys: np.ndarray | pa.ChunkedArray,
+    lhs_key_type: pa.DataType,
+) -> None:
+    """Keep matching embedding ID types and stringify mismatched entity key types."""
     import torch
 
-    step_outputs = [{
-        "pkey": torch.tensor([10, 11]),  # 2 LHS anchors
-        "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
-        "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
-        "time": torch.tensor([1700000000, 1700000001]),
-        "lhs_embedding": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
-    }]
+    lhs_values: list[int | str] = (
+        [-10, -11]
+        if pa.types.is_signed_integer(lhs_key_type)
+        else [2**63 + 10, 2**63 + 11]
+        if pa.types.is_unsigned_integer(lhs_key_type)
+        else ["user_a", "user_b"]
+    )
+    rhs_values = (
+        rhs_pkeys.to_pylist()
+        if isinstance(rhs_pkeys, pa.ChunkedArray)
+        else rhs_pkeys.tolist()
+    )
+    step_outputs = [
+        {
+            "pkey": pa.array(lhs_values, type=lhs_key_type),  # 2 LHS anchors
+            "target": torch.tensor([[0, 1], [2, 0]]),  # (N, k=2) dense RHS ids
+            "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
+            "time": torch.tensor([1700000000, 1700000001]),
+            "lhs_embedding": torch.tensor([[1.0, 1.0], [2.0, 2.0]]),
+        }
+    ]
     model = _TwoTowerStubModel(step_outputs)
-    stub = _lp_stub(model, rhs_pkeys=["item_a", "item_b", "item_c"])
+    stub = _lp_stub(model, rhs_pkeys=rhs_pkeys)
     stub.pl_trainer.predict = lambda **_: step_outputs
     shutdown_events = []
 
@@ -3045,14 +3170,16 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
             shutdown_events.append(('defer-exit', phase))
 
     def shutdown_workers(phase):
-        output_exists = (tmp_path / 'out' / 'predictions.parquet' /
-                         'part-00000-00000.parquet').exists()
+        output_exists = (
+            tmp_path / 'out' / 'predictions.parquet' / 'part-00000-00000.parquet'
+        ).exists()
         shutdown_events.append(('shutdown', phase, output_exists))
 
     stub.datamodule.defer_dataloader_worker_shutdown = defer_shutdown
     stub.datamodule.shutdown_dataloader_workers = shutdown_workers
-    task = SimpleNamespace(train_table=SimpleNamespace(
-        foreign_key_columns=("USER_ID", "ITEM_ID")))
+    task = SimpleNamespace(
+        train_table=SimpleNamespace(foreign_key_columns=("USER_ID", "ITEM_ID"))
+    )
 
     out = DiskgraphNestedTrainer._predict_lp(
         stub,  # type: ignore[arg-type]
@@ -3063,27 +3190,96 @@ def test_predict_lp_emits_embeddings_when_requested(tmp_path) -> None:
 
     # Predictions still written:
     assert (tmp_path / "out" / "predictions.parquet").exists()
-    assert list(out.df["CLASS"]) == ["item_a", "item_b", "item_c", "item_a"]
-    # Embeddings written + passed to PredOutput:
+    assert isinstance(out, dg_nested_mod.PredOutput)
+    assert out.table.column("CLASS").to_pylist() == [*rhs_values, rhs_values[0]]
+    # Embeddings written and returned as Arrow:
     assert model._got is False
     assert out.embedding is not None
     assert (tmp_path / "out" / "embeddings.parquet").exists()
-    assert list(out.embedding.columns[:2]) == ["ID", "TYPE"]
+    assert out.embedding.column_names[:2] == ["ID", "TYPE"]
     assert shutdown_events == [
         ('defer-enter', 'predict'),
         ('shutdown', 'predict', True),
         ('defer-exit', 'predict'),
     ]
-    assert "EMBEDDING" in out.embedding.columns
+    assert "EMBEDDING" in out.embedding.column_names
     # The returned value is the final bounded model batch; the persisted stream
     # contains all LHS anchors followed by the partition's RHS catalog.
-    embedding_df = pd.read_parquet(tmp_path / "out" / "embeddings.parquet")
-    assert list(embedding_df["ID"].astype(str)) == [
-        "10", "11", "item_a", "item_b", "item_c"
+    embedding_table = pq.read_table(tmp_path / "out" / "embeddings.parquet")
+    same_type = lhs_key_type == stub._rhs_primary_key_catalog.type
+    expected_type = lhs_key_type if same_type else pa.string()
+    assert embedding_table.schema.field('ID').type == expected_type
+    assert out.embedding.schema.field('ID').type == expected_type
+    expected_ids = [*lhs_values, *rhs_values]
+    if not same_type:
+        expected_ids = [str(value) for value in expected_ids]
+    assert embedding_table.column("ID").to_pylist() == expected_ids
+    assert embedding_table.column("TYPE").to_pylist() == [
+        "users",
+        "users",
+        "items",
+        "items",
+        "items",
     ]
-    assert list(
-        embedding_df["TYPE"]) == ["users", "users", "items", "items", "items"]
-    assert len(out.embedding["EMBEDDING"].iloc[0]) == 2
+    assert len(out.embedding.column("EMBEDDING")[0].as_py()) == 2
+
+
+@pytest.mark.parametrize("key_type", [pa.decimal128(10, 2), pa.decimal256(40, 2)])
+@pytest.mark.parametrize("same_type", [False, True])
+def test_predict_lp_decimal_lhs_embeddings_preserve_ids(
+    tmp_path: Path,
+    key_type: pa.DataType,
+    same_type: bool,
+) -> None:
+    """Preserve matching decimal types and stringify decimal/integer pairs."""
+    keys = pa.array([Decimal("1.25"), None, Decimal("-2.50")], type=key_type)
+    prediction = {
+        "pkey": keys,
+        "target": torch.tensor([[0], [1], [2]]),
+        "score": torch.tensor([[0.9], [0.8], [0.7]]),
+        "lhs_embedding": torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]),
+    }
+    model = _TwoTowerStubModel([prediction])
+    rhs_keys = (
+        pa.chunked_array(
+            [
+                pa.array([Decimal("100.00")], type=key_type),
+                pa.array([Decimal("-200.00"), Decimal("300.00")], type=key_type),
+            ]
+        )
+        if same_type
+        else pa.array([100, -200, 300], type=pa.int64())
+    )
+    stub = _lp_stub(model, rhs_pkeys=rhs_keys)
+    stub.pl_trainer = _LPCallbackTrainer([prediction])
+
+    output = DiskgraphNestedTrainer._predict_lp(
+        stub,
+        output_dir=str(tmp_path),
+        task=SimpleNamespace(
+            train_table=SimpleNamespace(foreign_key_columns=("USER_ID", "ITEM_ID"))
+        ),
+        return_embeddings=True,
+    )
+
+    assert output.table.column("USER_ID").combine_chunks().equals(keys)
+    assert output.embedding is not None
+    expected_type = key_type if same_type else pa.string()
+    assert output.embedding.schema.field("ID").type == expected_type
+    expected_lhs = keys if same_type else keys.cast(pa.string())
+    assert output.embedding.column("ID").combine_chunks().equals(expected_lhs)
+    if same_type:
+        assert (
+            output.embedding.column("ID").chunk(0).buffers()[1].address
+            == keys.buffers()[1].address
+        )
+    embeddings = pq.read_table(tmp_path / "embeddings.parquet")
+    assert embeddings.schema.field("ID").type == expected_type
+    expected_ids = keys.to_pylist() + rhs_keys.to_pylist()
+    if not same_type:
+        expected_ids = [None if value is None else str(value) for value in expected_ids]
+    assert embeddings.column("ID").to_pylist() == expected_ids
+    assert embeddings.column("TYPE").to_pylist() == ["users"] * 3 + ["items"] * 3
 
 
 @pytest.mark.parametrize('top_k', [None, 0, 5])
@@ -3094,7 +3290,7 @@ def test_predict_lp_embeddings_only_never_enters_mips(tmp_path, top_k,
     import torch
 
     step_outputs = [{
-        'pkey': np.array(['user_a'], dtype=object),
+        'pkey': pa.array(['user_a']),
         'time': torch.tensor([1_700_000_000_000_000_000]),
         'lhs_embedding': torch.tensor([[1.0, 2.0]]),
     }]
@@ -3129,9 +3325,9 @@ def test_predict_lp_embeddings_only_never_enters_mips(tmp_path, top_k,
         top_k=top_k,
     )
 
-    assert out.df.empty
+    assert out.table.num_rows == 0
     assert out.embedding is not None
-    assert list(out.embedding.columns) == ['ID', 'TYPE', 'EMBEDDING']
+    assert out.embedding.column_names == ['ID', 'TYPE', 'EMBEDDING']
     assert not (tmp_path / 'out' / 'predictions.parquet').exists()
     embedding_df = pd.read_parquet(tmp_path / 'out' / 'embeddings.parquet')
     assert list(embedding_df.columns) == ['ID', 'TYPE', 'EMBEDDING']
@@ -3145,7 +3341,7 @@ def test_predict_lp_embeddings_only_uses_exact_temporal_rhs_catalog(
     import torch
 
     step_outputs = [{
-        'pkey': np.array(['user_a'], dtype=object),
+        'pkey': pa.array(['user_a']),
         'time': torch.tensor([1_700_000_000_000_000_000]),
         'lhs_embedding': torch.tensor([[1.0, 2.0]]),
     }]
@@ -3181,11 +3377,14 @@ def test_predict_lp_embeddings_only_uses_exact_temporal_rhs_catalog(
     )
 
 
-@pytest.mark.parametrize('rhs_keys', [
-    ['item_a', 'item_b', 'item_c'],
-    [2**60 + 1, 2**60 + 2, 2**60 + 3],
-    [2**63 + 1, 2**63 + 2, 2**63 + 3],
-])
+@pytest.mark.parametrize(
+    'rhs_keys',
+    [
+        ['item_a', 'item_b', 'item_c'],
+        [2**60 + 1, 2**60 + 2, 2**60 + 3],
+        [2**63 + 1, 2**63 + 2, 2**63 + 3],
+    ],
+)
 @pytest.mark.parametrize('pad_last', [False, True])
 @pytest.mark.parametrize('return_embeddings', [False, True])
 @pytest.mark.parametrize(
@@ -3193,30 +3392,28 @@ def test_predict_lp_embeddings_only_uses_exact_temporal_rhs_catalog(
     [(None, 7, 3), (2, None, 2), (5, None, 3)],
 )
 def test_predict_lp_prediction_outputs_preserve_top_k_behavior(
-        tmp_path, return_embeddings, top_k, model_top_k, expected_top_k,
-        rhs_keys, pad_last) -> None:
+    tmp_path, return_embeddings, top_k, model_top_k, expected_top_k, rhs_keys, pad_last
+) -> None:
     import torch
 
-    step_outputs = [{
-        'pkey':
-        torch.tensor([10]),
-        'target':
-        torch.arange(expected_top_k).reshape(1, -1),
-        'score':
-        torch.linspace(0.9, 0.7, expected_top_k).reshape(1, -1),
-        'time':
-        torch.tensor([1_700_000_000_000_000_000]),
-        'lhs_embedding':
-        torch.tensor([[1.0, 2.0]]),
-    }]
+    step_outputs = [
+        {
+            'pkey': pa.array([10]),
+            'target': torch.arange(expected_top_k).reshape(1, -1),
+            'score': torch.linspace(0.9, 0.7, expected_top_k).reshape(1, -1),
+            'time': torch.tensor([1_700_000_000_000_000_000]),
+            'lhs_embedding': torch.tensor([[1.0, 2.0]]),
+        }
+    ]
     if pad_last:
         step_outputs[0]['target'][0, -1] = -1
     model = _TwoTowerStubModel(step_outputs)
     model.pred_top_k = model_top_k
     stub = _lp_stub(model, rhs_pkeys=rhs_keys)
     stub.pl_trainer = _LPCallbackTrainer(step_outputs)
-    task = SimpleNamespace(train_table=SimpleNamespace(
-        foreign_key_columns=('USER_ID', 'ITEM_ID')))
+    task = SimpleNamespace(
+        train_table=SimpleNamespace(foreign_key_columns=('USER_ID', 'ITEM_ID'))
+    )
 
     DiskgraphNestedTrainer._predict_lp(
         stub,  # type: ignore[arg-type]
@@ -3228,8 +3425,9 @@ def test_predict_lp_prediction_outputs_preserve_top_k_behavior(
     )
 
     assert model.pred_top_k == expected_top_k
-    assert (tmp_path / 'out' / 'predictions.parquet' /
-            'part-00000-00000.parquet').exists()
+    assert (
+        tmp_path / 'out' / 'predictions.parquet' / 'part-00000-00000.parquet'
+    ).exists()
     predictions = pd.read_parquet(tmp_path / 'out' / 'predictions.parquet')
     assert len(predictions) == expected_top_k
     assert predictions['CLASS'].isna().sum() == int(pad_last)
@@ -3238,8 +3436,7 @@ def test_predict_lp_prediction_outputs_preserve_top_k_behavior(
     if isinstance(rhs_keys[0], int):
         expected_dtype = 'UInt64' if rhs_keys[0] >= 2**63 else 'Int64'
         assert str(predictions['CLASS'].dtype) == expected_dtype
-    assert (tmp_path / 'out' /
-            'embeddings.parquet').exists() is (return_embeddings)
+    assert (tmp_path / 'out' / 'embeddings.parquet').exists() is (return_embeddings)
 
 
 @pytest.mark.parametrize('return_embeddings', [False, True])
@@ -3282,7 +3479,7 @@ def test_predict_lp_no_embeddings_when_not_requested(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3310,7 +3507,7 @@ def test_predict_lp_queues_raw_rhs_catalog_for_checkpoint_reorder(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10]),
+        "pkey": pa.array([10]),
         "target": torch.tensor([[0, 2]]),
         "score": torch.tensor([[0.9, 0.7]]),
         "time": torch.tensor([1700000000]),
@@ -3340,7 +3537,7 @@ def test_predict_lp_exception_aborts_already_closed_partial_output(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3371,7 +3568,7 @@ def test_predict_lp_cleanup_failure_aborts_closed_output(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3408,7 +3605,7 @@ def test_predict_lp_cleanup_base_exception_preserves_prediction_error(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3447,7 +3644,7 @@ def test_predict_lp_writes_requested_partition_id(tmp_path) -> None:
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3477,7 +3674,7 @@ def test_predict_lp_slices_rhs_embeddings_for_single_assigned_output_partition(
     import torch
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0], [1]]),
         "score": torch.tensor([[0.9], [0.8]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3535,19 +3732,19 @@ def test_predict_lp_writes_assigned_output_partitions(tmp_path) -> None:
 
     step_outputs = [
         {
-            "pkey": torch.tensor([10]),
+            "pkey": pa.array([10]),
             "target": torch.tensor([[0]]),
             "score": torch.tensor([[0.9]]),
             "time": torch.tensor([1700000000]),
         },
         {
-            "pkey": torch.tensor([11]),
+            "pkey": pa.array([11]),
             "target": torch.tensor([[1]]),
             "score": torch.tensor([[0.8]]),
             "time": torch.tensor([1700000001]),
         },
         {
-            "pkey": torch.tensor([12]),
+            "pkey": pa.array([12]),
             "target": torch.tensor([[2]]),
             "score": torch.tensor([[0.7]]),
             "time": torch.tensor([1700000002]),
@@ -3585,17 +3782,17 @@ def test_predict_lp_chunks_lhs_and_rhs_embeddings_by_output_partition(
 
     step_outputs = [
         {
-            "pkey": torch.tensor([10]),
+            "pkey": pa.array([10]),
             "time": torch.tensor([1700000000]),
             "lhs_embedding": torch.tensor([[10.0, 0.0]]),
         },
         {
-            "pkey": torch.tensor([11]),
+            "pkey": pa.array([11]),
             "time": torch.tensor([1700000001]),
             "lhs_embedding": torch.tensor([[11.0, 0.0]]),
         },
         {
-            "pkey": torch.tensor([12]),
+            "pkey": pa.array([12]),
             "time": torch.tensor([1700000002]),
             "lhs_embedding": torch.tensor([[12.0, 0.0]]),
         },
@@ -3645,7 +3842,7 @@ def test_predict_lp_chunks_lhs_and_rhs_embeddings_by_output_partition(
     assert list(pd.read_parquet(part_1)["ID"].astype(str)) == [
         "12", "item_d", "item_e"
     ]
-    assert list(out.embedding["ID"].astype(str)) == ["12"]
+    assert out.embedding.column("ID").to_pylist() == ["12"]
 
 
 def test_predict_lp_rejects_embeddings_when_family_has_no_embedding_hook(
@@ -3657,7 +3854,7 @@ def test_predict_lp_rejects_embeddings_when_family_has_no_embedding_hook(
             return None  # ID-GNN / hybrid: no embedding hook
 
     step_outputs = [{
-        "pkey": torch.tensor([10, 11]),
+        "pkey": pa.array([10, 11]),
         "target": torch.tensor([[0, 1], [2, 0]]),
         "score": torch.tensor([[0.9, 0.8], [0.7, 0.6]]),
         "time": torch.tensor([1700000000, 1700000001]),
@@ -3728,16 +3925,16 @@ def test_seed_time_to_datetime64_ns_moves_tensor_to_cpu() -> None:
             self.detached = False
             self.moved_to_cpu = False
 
-        def detach(self) -> "_AcceleratorTensor":
+        def detach(self) -> _AcceleratorTensor:
             self.detached = True
             return self
 
-        def cpu(self) -> "torch.Tensor":
+        def cpu(self) -> torch.Tensor:
             assert self.detached
             self.moved_to_cpu = True
             return torch.tensor([_NS_2014_07_23])
 
-        def numpy(self) -> "np.ndarray":
+        def numpy(self) -> np.ndarray:
             raise AssertionError("numpy() called before cpu()")
 
     time = _AcceleratorTensor()
@@ -3807,8 +4004,9 @@ def test_predict_bc_timestamp_is_ns_not_overflowed(tmp_path) -> None:
         task=task,
     )
 
-    assert out.df["created_at"].iloc[0] == pd.Timestamp("2014-07-23 00:00:00")
-    assert out.df["created_at"].iloc[1] == pd.Timestamp("2014-07-24 00:00:00")
+    assert out.table.column("created_at").to_pylist() == [
+        pd.Timestamp("2014-07-23 00:00:00"), pd.Timestamp("2014-07-24 00:00:00")
+    ]
 
 
 def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
@@ -3818,7 +4016,7 @@ def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
 
     step_outputs = [{
         "pkey":
-        torch.tensor([10, 11]),
+        pa.array([10, 11]),
         "target":
         torch.tensor([[0, 1], [2, 0]]),
         "score":
@@ -3838,7 +4036,10 @@ def test_predict_lp_timestamp_is_ns_not_overflowed(tmp_path) -> None:
         task=task,
     )
 
-    assert (out.df["created_at"] == pd.Timestamp("2014-07-23 00:00:00")).all()
+    assert isinstance(out, dg_nested_mod.PredOutput)
+    assert out.table.column("created_at").to_pylist() == [
+        pd.Timestamp("2014-07-23 00:00:00")
+    ] * 4
 
 
 class _MetricListTrainer:
@@ -3971,7 +4172,7 @@ def _mc_target_encoder(classes: list[Any]) -> Any:
 
 def _chunked_eval_case(task: str, n: int = 7) -> tuple[Any, dict[str, Any]]:
     g = torch.Generator().manual_seed(0)
-    pkey = np.array([f'cust_{i}' for i in range(n)], dtype=object)
+    pkey = pa.array([f'cust_{i}' for i in range(n)])
     time = torch.arange(n) * 86_400_000_000_000 + 1_592_956_800_000_000_000
     if task == 'binary':
         return _EvalDFStub(), _bc_outputs(n)
@@ -4070,7 +4271,9 @@ def test_build_eval_frames_memory_does_not_grow_with_rows(monkeypatch):
 
 
 @pytest.mark.parametrize('failure', ['constructor', 'dataloader', 'forward'])
-def test_predict_restores_capture_state_on_failure(tmp_path, failure):
+@pytest.mark.parametrize('existing_embedding_flag', [False, True])
+def test_predict_restores_capture_state_on_failure(
+        tmp_path, failure, existing_embedding_flag):
     import kumo_core.modeling.context as modeling_context
     from kumo_core.train.loss import MSELoss
 
@@ -4087,6 +4290,8 @@ def test_predict_restores_capture_state_on_failure(tmp_path, failure):
         **_worker_shutdown_stub())
     model = SimpleNamespace(loss=MSELoss(TaskType.REGRESSION),
                             explainers=old_explainers)
+    if existing_embedding_flag:
+        model._kumo_return_predict_embeddings = False
     stub = _PredictionStub(
         task=SimpleNamespace(task_type=TaskType.REGRESSION),
         datamodule=datamodule, pl_model=model,
@@ -4108,4 +4313,7 @@ def test_predict_restores_capture_state_on_failure(tmp_path, failure):
     assert datamodule.eval_loader_kwargs['batch_size'] == 16
     assert model.explainers is old_explainers
     assert torch.is_grad_enabled() == original_grad
-    assert not hasattr(model, '_kumo_return_predict_embeddings')
+    if existing_embedding_flag:
+        assert model._kumo_return_predict_embeddings is False
+    else:
+        assert not hasattr(model, '_kumo_return_predict_embeddings')
