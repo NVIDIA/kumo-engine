@@ -2441,13 +2441,12 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             raise SamplingContractError(
                 "DataModule seed differs from sampler engine seed"
             )
-        # Remote retrieval identifies catalog rows by node ID.
-        attach_pkeys = backend is None
+        # Retrieval identifies catalog rows by node ID.
         iterable = DiskgraphTaskBatchIterable(
             manifest_path=self.task_manifest.runtime_manifest_path,
             stage=rhs_open_stage,
             sampling_plan=self.sampling_plan,
-            projections=self._feature_projection(attach_pkeys=attach_pkeys),
+            projections=self._feature_projection(attach_pkeys=False),
             batch_size=batch_size,
             shuffle=False,
             drop_last=False,
@@ -2461,7 +2460,6 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             sampling_prefetch_factor=(
                 self.prefetch_factor if self.prefetch_factor is not None else 2
             ),
-            attach_pkeys=attach_pkeys,
         )
         collate_fn = partial(self._rhs_to_hetero, target_node_type=target_node_type)
         if backend is not None:
@@ -2486,7 +2484,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         self, batch: RuntimeBatch | HeteroData, *, target_node_type: str
     ) -> HeteroData:
         """Expose the encoded NodeRange seed time on the RHS node block."""
-        hetero = self._to_hetero(batch)
+        hetero = self._to_hetero(batch, attach_pkeys=False)
         seed_time = hetero[self._train_table_name].get("seed_time")
         if seed_time is not None and target_node_type in hetero.node_types:
             hetero[target_node_type].seed_time = seed_time

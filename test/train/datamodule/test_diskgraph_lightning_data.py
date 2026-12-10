@@ -3043,12 +3043,12 @@ def test_rhs_dataloader_covers_node_ids_with_seed_time_and_bs(
     # emit in NodeRange mode (the fake iterator yields the base batch shape).
     orig_to_hetero = dm._to_hetero
 
-    def _collate(batch: Any) -> Any:
+    def _collate(batch: RuntimeBatch, *, attach_pkeys: bool) -> HeteroData:
         seed_count = len(batch.task.input_ids)
         batch.task.seed_timestamps = pa.array([3] * seed_count, type=pa.int64())
-        return orig_to_hetero(batch)
+        return orig_to_hetero(batch, attach_pkeys=attach_pkeys)
 
-    dm._to_hetero = _collate  # type: ignore[method-assign]
+    monkeypatch.setattr(dm, "_to_hetero", _collate)
 
     seen_stage_ids: list[int] = []
     for hetero in dm.rhs_test_dataloader():
@@ -3087,16 +3087,16 @@ def test_rhs_dataloader_seed_time_on_distinct_target_type(
     # so rewrite the graph channel + seed_timestamps to the target type.
     orig_to_hetero = dm._to_hetero
 
-    def _collate(batch: Any) -> Any:
+    def _collate(batch: RuntimeBatch, *, attach_pkeys: bool) -> HeteroData:
         ids = batch.task.input_ids.to_pylist()
         batch.task.seed_timestamps = pa.array([3] * len(ids), type=pa.int64())
         main = batch.graphs["main"]
         main.node_ids = {"Item": main.node_ids.pop("User")}
         main.batch_dict = {"Item": main.batch_dict.pop("User")}
         main.num_sampled_nodes_dict = {"Item": main.num_sampled_nodes_dict.pop("User")}
-        return orig_to_hetero(batch)
+        return orig_to_hetero(batch, attach_pkeys=attach_pkeys)
 
-    dm._to_hetero = _collate  # type: ignore[method-assign]
+    monkeypatch.setattr(dm, "_to_hetero", _collate)
 
     for hetero in dm.rhs_test_dataloader():
         assert "Item" in hetero.node_types

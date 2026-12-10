@@ -285,9 +285,11 @@ def test_remote_rhs_samples_catalog_with_active_anchor_loader(
     backend = module.sampling_backend
     module.sampling_backend = None
     try:
+        local_loader = make_rhs()
+        local_source = cast(DiskgraphTaskBatchIterable, local_loader.dataset)
         local = {
             tuple(batch["orders"].n_id[: batch["orders"].batch_size].tolist()): batch
-            for batch in make_rhs()
+            for batch in local_loader
         }
     finally:
         module.sampling_backend = backend
@@ -313,6 +315,7 @@ def test_remote_rhs_samples_catalog_with_active_anchor_loader(
             assert not request.attach_pkeys
             projections = request.options.projections
             assert projections is not None
+            assert projections == local_source.projections
             assert "user_id" not in projections["users"]
             assert "order_id" in projections["orders"]  # Also a model feature.
             assert "order_time" in projections["orders"]
@@ -330,7 +333,7 @@ def test_remote_rhs_samples_catalog_with_active_anchor_loader(
         assert key not in seen
         seen.add(key)
         reference = local[key]["orders"]
-        assert "pkey" in reference
+        assert "pkey" not in reference
         assert "pkey" not in target
         torch.testing.assert_close(target.seed_time, reference.seed_time)
         torch.testing.assert_close(target.tf.feat_dict, reference.tf.feat_dict)
