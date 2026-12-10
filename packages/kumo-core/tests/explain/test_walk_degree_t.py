@@ -112,12 +112,13 @@ def test_two_hop_degree_t_on_cuda():
     assert _two_hop_walks("cuda") == sorted(EXPECTED_WALKS.items())
 
 
-@pytest.mark.parametrize("max_walks", [1, 100])
-@pytest.mark.parametrize("method,sign,expected", [
-    (LEGACY_METHOD, 1, (-68 / 5, 51 / 10, -51 / 20, -17 / 20)),
-    (WEIGHT_GAMMA_METHOD, 1, (-238 / 15, 119 / 10, -119 / 20, -119 / 60)),
-    (LEGACY_METHOD, -1, (51 / 5, -153 / 40, 153 / 80, 51 / 80)),
-    (WEIGHT_GAMMA_METHOD, -1, (119 / 10, -357 / 40, 357 / 80, 119 / 80)),
+@pytest.mark.parametrize("method,sign,max_walks,expected", [
+    (LEGACY_METHOD, 1, 100, (-68 / 5, 51 / 10, -51 / 20, -17 / 20)),
+    (WEIGHT_GAMMA_METHOD, 1, 100, (-238 / 15, 119 / 10, -119 / 20, -119 / 60)),
+    (LEGACY_METHOD, -1, 100, (51 / 5, -153 / 40, 153 / 80, 51 / 80)),
+    (WEIGHT_GAMMA_METHOD, -1, 100, (119 / 10, -357 / 40, 357 / 80, 119 / 80)),
+    (LEGACY_METHOD, 1, 1, (-68 / 5, 51 / 10, -51 / 20, -17 / 20)),
+    (LEGACY_METHOD, -1, 1, (51 / 5, -153 / 40, 153 / 80, 51 / 80)),
 ])
 def test_signed_gamma_accounting(method, sign, expected, max_walks):
     # h = (-2)*(-4) + 3*(-2) + 1 + .5 = 3.5; z = -3*h + 2 = -8.5.

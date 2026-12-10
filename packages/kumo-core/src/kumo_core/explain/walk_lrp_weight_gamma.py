@@ -23,9 +23,10 @@ traversal, folding, bias and epsilon arithmetic, accounting and row checks
 are the shared LRP skeleton of `walk_lrp_reference`, so rows of both LRP
 rules are built and validated identically. The rules coincide whenever every
 rule input is nonnegative; ReLU hidden activations alone do not guarantee
-nonnegative encoded inputs. They differ on signed inputs, where the paper validates
-neither form. Relevance is conservative LRP of the selected logit, never a
-degree-T decomposition, and a closed ledger is accounting, not faithfulness.
+nonnegative encoded inputs. With positive gamma, they can differ on signed inputs,
+where the paper validates neither form. Relevance is conservative LRP of the
+selected logit, never a degree-T decomposition, and a closed ledger is accounting,
+not faithfulness.
 
 Rows also carry static denominator diagnostics (see `denominator_diagnostics`)
 because `gamma > 0` can give the output layer a denominator of the opposite

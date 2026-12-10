@@ -4075,6 +4075,9 @@ def test_predict_restores_capture_state_on_failure(tmp_path, failure):
     from kumo_core.train.loss import MSELoss
 
     def fail(*args, **kwargs):
+        if failure == 'forward':
+            modeling_context.set_explaining(False)
+            torch.set_grad_enabled(not original_grad)
         raise RuntimeError('capture setup failed')
 
     old_explainers = []
