@@ -272,7 +272,7 @@ class AutoTrainer:
             best checkpoint from another run `Trainer.best_ckpt`.
             The `space` object must be compatible with the checkpoint
             i.e has the same exact model architecture as the checkpoint.
-        home_dir: The home directory used to resolve ``root_dir`` and to
+        home_dir: The home directory for resolving ``root_dir`` and
             load/save :class:`TrainStatus`. If ``None``, the runtime supplies
             its default.
         bias_options: Engine-local

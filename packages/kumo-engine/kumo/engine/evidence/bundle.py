@@ -142,6 +142,13 @@ def _files(root):
             yield path
 
 
+def _export_destination(source: Path, destination: Path) -> Path:
+    destination = destination.parent.resolve() / destination.name
+    if destination.resolve().is_relative_to(source.resolve()):
+        raise EvidenceValidationError('Output must be outside source evidence')
+    return destination
+
+
 def _copy_tree(source, destination):
     if source.is_symlink():
         raise EvidenceValidationError('Evidence symlinks are forbidden')
@@ -213,6 +220,8 @@ class PredictionEvidenceSource:
     def export(self, destination: str | Path, *,
                source_records=None) -> PredictionEvidenceBundle:
         destination = Path(destination).absolute()
+        if self.run_root is not None:
+            destination = _export_destination(self.run_root / 'xai', destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         lock = destination.with_name(destination.name + '.lock')
         descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -723,6 +732,7 @@ class PredictionEvidenceBundle:
         """Copy all retained bytes, including derived methods, without recomputing."""
         self.validate()
         destination = Path(destination).absolute()
+        destination = _export_destination(self.root, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         lock = destination.with_name(destination.name + '.lock')
         descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -744,6 +754,7 @@ class PredictionEvidenceBundle:
         """Write the prototype's xai tree into a new directory, never in place."""
         self.validate()
         destination = Path(destination)
+        destination = _export_destination(self.root, destination)
         destination.mkdir(parents=True, exist_ok=False)
         _copy_tree(self.root / 'xai', destination / 'xai')
         return destination
@@ -752,6 +763,8 @@ class PredictionEvidenceBundle:
                        member_column=None):
         """Create an immutable child bundle using a compatible calibrator."""
         self.validate()
+        destination = Path(output).absolute()
+        destination = _export_destination(self.root, destination)
         manifest = self.manifest
         native = manifest['native_provenance']
         provenance = manifest['provenance']
@@ -768,7 +781,6 @@ class PredictionEvidenceBundle:
                                                 or not member_column):
             raise ValueError(
                 'Block intervals require explicit block/member columns')
-        destination = Path(output).absolute()
         destination.parent.mkdir(parents=True, exist_ok=True)
         lock = destination.with_name(destination.name + '.lock')
         descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -850,6 +862,7 @@ class PredictionEvidenceBundle:
         if selected == set():
             raise ValueError('Select at least one prediction')
         destination = Path(output).absolute()
+        destination = _export_destination(self.root, destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         lock = destination.with_name(destination.name + '.lock')
         descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

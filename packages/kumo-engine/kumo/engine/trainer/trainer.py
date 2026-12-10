@@ -2333,7 +2333,7 @@ class Trainer:
         Its text columns need the same word-embedding models it was trained
         with, registered in ``embedding_models`` under any name or installed.
         ``accelerator`` selects the device for this instance, defaulting to
-        ``auto`` independently of the device used to train the model.
+        ``auto`` independently of the model training device.
         On native Windows, ``auto`` selects CPU.
         ``matmul_precision`` is this instance's float32 matmul precision (see
         :class:`Trainer`); the precision a bundle was trained under is

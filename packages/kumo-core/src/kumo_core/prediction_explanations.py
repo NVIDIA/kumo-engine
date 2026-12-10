@@ -131,7 +131,7 @@ def explain_prediction(
 
     Call after scoring succeeds. ``output_dir`` is the run's ``xai`` directory;
     producer outputs use the ``pred`` stage. A fresh, unsharded trainer reads
-    exactly the prediction task bundle and published checkpoint used to score.
+    exactly the prediction task bundle and published scoring checkpoint.
     Writes no prediction outputs. Cohort and graph row budgets are independent.
     ``model_dir`` must be a per-run copy, because collector staging uses it.
     ``matmul_precision`` is the float32 matmul precision used for scoring.

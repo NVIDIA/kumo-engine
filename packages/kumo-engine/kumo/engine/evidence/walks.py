@@ -22,6 +22,7 @@ from typing import Any
 from .bundle import (
     EvidenceValidationError,
     _digest,
+    _export_destination,
     _identifier,
     _json,
     _lines,
@@ -242,6 +243,8 @@ def attribute_bundle(bundle, *, model, config, output):
     if not isinstance(config, WalkAttributionConfig):
         raise TypeError('config must be WalkAttributionConfig')
     bundle.validate()
+    destination = Path(output).absolute()
+    destination = _export_destination(bundle.root, destination)
     provenance = bundle.manifest['native_provenance']
     task_type = provenance.get('model_reconstruction', {}).get(
         'task', {}).get('task_type', 'regression')
@@ -263,7 +266,6 @@ def attribute_bundle(bundle, *, model, config, output):
     replay = (_V2Replay(module, config, numerics, mode, task_type)
               if schema == SCHEMA_V2 else None)
     expected_rows = sum(1 for _ in bundle.iter_predictions())
-    destination = Path(output).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     lock = destination.with_name(destination.name + '.lock')
     descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

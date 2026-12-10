@@ -140,6 +140,52 @@ def test_complete_bundle_without_retained_graphs(tmp_path):
     with pytest.raises(EvidenceValidationError, match='not retained'):
         bundle.scoring_graph(PREDICTION_ID)
     assert PredictionEvidenceBundle.load(bundle.root).root == bundle.root
+    before = set(bundle.root.rglob('*'))
+    assert bundle.export(tmp_path / 'copy').validate()['valid']
+    escaped = bundle.root / 'new' / '..' / '..' / 'normalized'
+    assert bundle.export(escaped).validate()['valid']
+    assert set(bundle.root.rglob('*')) == before
+    assert bundle.export_legacy(tmp_path / 'legacy').is_dir()
+    assert bundle.validate()['valid']
+
+
+@pytest.mark.parametrize('operation', [
+    'source', 'copy', 'legacy', 'intervals', 'perturb', 'walks',
+])
+@pytest.mark.parametrize('location', ['same', 'nested', 'alias'])
+def test_nested_publication_preserves_source(tmp_path, operation, location):
+    from kumo_core.explain.perturbation import RecordRemovalPlan
+    from kumo_core.explain.walk_attribution import WalkAttributionConfig
+
+    source = _retained_run(tmp_path, retention=False)
+    bundle = source.export(tmp_path / 'evidence')
+    root = source.run_root / 'xai' if operation == 'source' else bundle.root
+    if location == 'alias':
+        alias = tmp_path / 'alias'
+        alias.symlink_to(root, target_is_directory=True)
+        destination = alias / 'new' / 'child'
+    else:
+        destination = root if location == 'same' else root / 'new' / 'child'
+    before = {str(path.relative_to(root)): path.read_bytes() if path.is_file()
+              else None for path in root.rglob('*')}
+    with pytest.raises(EvidenceValidationError, match='outside source evidence'):
+        if operation == 'source':
+            source.export(destination)
+        elif operation == 'copy':
+            bundle.export(destination)
+        elif operation == 'legacy':
+            bundle.export_legacy(destination)
+        elif operation == 'intervals':
+            bundle.with_intervals(None, output=destination)
+        elif operation == 'perturb':
+            bundle.perturb(model=None, plan=RecordRemovalPlan((), (), ()),
+                           output=destination)
+        else:
+            bundle.attribute_walks(model=None, config=WalkAttributionConfig(),
+                                   output=destination)
+    assert {str(path.relative_to(root)): path.read_bytes() if path.is_file()
+            else None for path in root.rglob('*')} == before
+    assert bundle.validate()['valid']
 
 
 @pytest.mark.parametrize('retention,sample_sha256,error', [

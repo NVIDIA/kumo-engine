@@ -202,7 +202,7 @@ class PredictionIntervalCalibrator:
         excluded_prediction_ids: Iterable[str] = (),
         expected_block_members: Iterable[str] | None = None
     ) -> 'PredictionIntervalCalibrator':
-        """Calibrate with explicitly aligned, previously unused outcomes.
+        """Calibrate with explicitly aligned outcomes not yet consumed by calibration.
 
         Row fields are ``prediction_id`` and ``prediction``. Block mode also
         requires ``block_id`` and ``member_id``; every block must contain the
