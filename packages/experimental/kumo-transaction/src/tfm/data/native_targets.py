@@ -88,7 +88,7 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             for name, table in self.tables.items()
         }
         numeric_tables = {item[3] for _hop, item in self.groups}
-        source.ensure_numbers(
+        self._load_numeric_fields(
             {
                 name: tuple(field for _column, field in fields)
                 for name, fields in self.targets.items()
@@ -113,6 +113,10 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         self._readers: list[sqlite3.Connection] = []
         self._lock = RLock()
         self._closed = False
+
+    def _load_numeric_fields(self, fields: dict[str, tuple[str, ...]]) -> None:
+        """Load reference numbers; optimized teachers may own another numeric store."""
+        self.source.ensure_numbers(fields)
 
     def _membership(self, code: int, end: int) -> dict[tuple[str, int], int]:
         root = self.db.execute(
@@ -166,8 +170,15 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             valid.append(True)
             if known is not None:
                 available = max(available, known + self.delay)
+            if not count:
+                for _ in self.targets[child]:
+                    values.extend((0.0,) * 6)
+                    valid.extend((True, True, False, False, False, False))
+                continue
             for _, field in self.targets[child]:
-                query = "SELECT v.value FROM future_terminal t JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
+                # Start from the selected terminals, then use the full numeric
+                # primary key. An ordinary JOIN may scan a whole table per field.
+                query = "SELECT v.value FROM future_terminal t CROSS JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
                 parameters = child, field
                 n = self.db.execute("SELECT COUNT(*) FROM (" + query + ")", parameters).fetchone()[
                     0
