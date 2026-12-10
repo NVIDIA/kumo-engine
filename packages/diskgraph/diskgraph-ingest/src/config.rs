@@ -158,7 +158,7 @@ pub struct IngestOptions {
     pub parallel: bool,
     pub index_mem_budget_bytes: Option<u64>,
     pub peak_mem_stats: Option<Arc<PeakMemStats>>,
-    /// Attach encoded node values after topology construction in a fresh local Parquet build.
+    /// Attach encoded node values after topology construction in a fresh Parquet build with local output.
     pub defer_row_encoding: bool,
     /// Collect per-column statistics during the encode stage.
     pub col_stats: bool,

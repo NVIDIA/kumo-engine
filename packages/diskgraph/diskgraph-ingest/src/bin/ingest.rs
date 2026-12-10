@@ -82,7 +82,7 @@ struct Args {
     /// Fail the ingest if stats publishing fails.
     #[arg(long, default_value_t = false)]
     stats_required: bool,
-    /// Defer row encoding until after topology construction (fresh local Parquet builds).
+    /// Defer row encoding until after topology construction (fresh Parquet build with local output).
     #[arg(long)]
     defer_row_encoding: bool,
     /// Collect per-column statistics during encode.

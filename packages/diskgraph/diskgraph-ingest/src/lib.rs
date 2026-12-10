@@ -2211,6 +2211,7 @@ mod tests_repopulate_helpers {
         num_shards: usize,
     ) -> IngestContext {
         IngestContext {
+            replay_plans: HashMap::new(),
             defer_row_encoding: false,
             source,
             target,
@@ -3118,6 +3119,7 @@ mod dst_degree_bitmap_budget_tests {
 }
 
 struct IngestContext {
+    replay_plans: HashMap<String, deferred_rows::ReplayPlan>,
     defer_row_encoding: bool,
     source: GraphConfig,
     target: std::sync::Arc<OutputTarget>,
@@ -5280,15 +5282,9 @@ impl Iterator for BoundedParquetBatchReader {
                             ));
                         }
                         if self.track_origin {
-                            let ResidentSource::Local(path) = &self.resident.source else {
-                                anyhow::bail!("parallel replay requires local parquet");
-                            };
                             let schema = batch.schema();
                             let mut tags = schema.metadata.clone();
-                            tags.insert(
-                                "diskgraph.source.path",
-                                path.to_str().context("non-UTF8 source")?,
-                            );
+                            tags.insert("diskgraph.source.path", self.resident.path.as_str());
                             tags.insert("diskgraph.source.row", self.next_file_row.to_string());
                             self.next_file_row += batch.num_rows() as u64;
                             return Ok(batch.with_schema(Arc::new(Schema::new_with_metadata(
@@ -5736,6 +5732,7 @@ impl ResidentSource {
 }
 
 struct ResidentFile {
+    path: String,
     source: ResidentSource,
     parquet_metadata: Option<ArrowReaderMetadata>,
 }
@@ -5867,6 +5864,7 @@ impl ResidentFile {
             None
         };
         Ok(Self {
+            path: path.to_owned(),
             source,
             parquet_metadata,
         })
@@ -5950,6 +5948,14 @@ fn catch_source_worker_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
             .unwrap_or("unknown panic");
         Err(anyhow!("resident Parquet loader panicked: {detail}"))
     })
+}
+
+fn resident_object_budget(
+    transfer: Option<&CloudTransfer>,
+) -> Result<Option<Arc<source_memory::ByteBudget>>> {
+    transfer
+        .map(|t| source_memory::ByteBudget::new(t.stats_handle().snapshot().budget_max_bytes))
+        .transpose()
 }
 
 struct ResidentParquetWorkStream {
@@ -7804,6 +7810,7 @@ impl IngestContext {
             target,
             profile_dir: options.profile_dir,
             parallel: options.parallel,
+            replay_plans: HashMap::new(),
             defer_row_encoding: options.defer_row_encoding,
             source_loader_threads: options.source_loader_threads,
             source_encoder_threads: options.source_encoder_threads,
@@ -8068,14 +8075,7 @@ impl IngestContext {
                         } else {
                             1
                         };
-                        let resident_budget = input_transfer
-                            .as_ref()
-                            .map(|transfer| {
-                                crate::source_memory::ByteBudget::new(
-                                    transfer.stats_handle().snapshot().budget_max_bytes,
-                                )
-                            })
-                            .transpose()?;
+                        let resident_budget = resident_object_budget(input_transfer.as_ref())?;
                         TableSourceStreamInner::Parquet(ResidentParquetWorkStream::open(
                             table,
                             input_transfer.as_ref(),
@@ -8158,6 +8158,9 @@ impl IngestContext {
                     // leaves the encode stream untouched. Other sources consume
                     // their input destructively, so they still learn from the
                     // prefix they are about to encode.
+                    let plan = self.defer_row_encoding
+                        .then(|| deferred_rows::ReplayPlan::capture(table, input_transfer.as_ref()))
+                        .transpose()?;
                     let strided = sample_context_batches(
                         table,
                         input_transfer.as_ref(),
@@ -8306,12 +8309,12 @@ impl IngestContext {
                     } else {
                         None
                     };
-                    let source_rows = if self.defer_row_encoding {
+                    let source_rows = if let Some(plan) = &plan {
                         ensure!(
                             prefix.is_empty() && remainder.is_none(),
                             "parallel replay requires a strided Parquet context"
                         );
-                        Some(deferred_rows::source_starts(table)?)
+                        Some(plan.starts()?)
                     } else {
                         None
                     };
@@ -8383,6 +8386,9 @@ impl IngestContext {
                             }
                         },
                     )?;
+                    if let Some(plan) = plan {
+                        self.replay_plans.insert(table.name.clone(), plan);
+                    }
                     let mut total_rows = 0u64;
                     let mut node_data_dropped = 0u64;
                     let mut oversized_rows = 0u64;
@@ -12463,11 +12469,15 @@ impl IngestContext {
             .as_ref()
             .map(|_| std::sync::Arc::new(IndexEdgeBufferPool::new(mem_budget.clone())));
         fs::create_dir_all(&root)?;
-        let metadata_path = root.join("index_metadata.json");
-        let metadata_file = fs::File::create(&metadata_path)?;
-        let mut metadata_writer = BufWriter::new(metadata_file);
-        serde_json::to_writer_pretty(&mut metadata_writer, builder.metadata())?;
-        metadata_writer.flush()?;
+        // Ordinary builds persist topology for resume. Deferred builds are fresh-only:
+        // expose reader metadata in finalize_metadata only after every pinned read succeeds.
+        if !self.defer_row_encoding {
+            let metadata_path = root.join("index_metadata.json");
+            let metadata_file = fs::File::create(&metadata_path)?;
+            let mut metadata_writer = BufWriter::new(metadata_file);
+            serde_json::to_writer_pretty(&mut metadata_writer, builder.metadata())?;
+            metadata_writer.flush()?;
+        }
         let prepared = builder.prepare_resumable_jobs_with_pool(edge_buffer_pool)?;
         let adapter = self
             .progress

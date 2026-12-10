@@ -10,7 +10,7 @@ use std::io::BufReader;
 
 mod source;
 mod writer;
-pub(super) use source::{batch_start, origin_path, source_starts};
+pub(super) use source::{batch_start, origin_path, ReplayPlan};
 
 pub(super) fn validate(source: &GraphConfig, options: &IngestOptions) -> Result<()> {
     ensure!(
@@ -19,10 +19,13 @@ pub(super) fn validate(source: &GraphConfig, options: &IngestOptions) -> Result<
     );
     for table in &source.tables {
         ensure!(
-            matches!(&table.source, graph_config::DataSource::Parquet { paths } if paths.iter().all(|p| Path::new(p).is_file()))
-                && table.edge_table.is_none()
+            matches!(
+                &table.source,
+                graph_config::DataSource::Parquet { .. }
+                    | graph_config::DataSource::ObjectStoreParquet { .. }
+            ) && table.edge_table.is_none()
                 && !table.group_by_timestamp,
-            "local node Parquet tables only"
+            "deferred encoding requires ungrouped Parquet node tables"
         );
     }
     Ok(())

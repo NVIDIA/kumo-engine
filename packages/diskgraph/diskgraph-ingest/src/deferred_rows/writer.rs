@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use super::source::{encode_group, encoding_keys, row_groups, Payloads};
+use super::source::{encode_group, encoding_keys, Payloads};
 use super::*;
 use rayon::prelude::*;
 use std::sync::mpsc::sync_channel;
@@ -67,7 +67,13 @@ pub(super) fn attach_table(
     layouts: &[RelationLayout],
     mut cutoff: Option<&mut cutoff_col_stats::CutoffTable>,
 ) -> Result<Option<col_stats::FileColStats>> {
-    let groups = row_groups(table)?;
+    let plan = ctx
+        .replay_plans
+        .get(&table.name)
+        .context("missing deferred source plan")?;
+    plan.check_local_files()?;
+    let groups = &plan.groups;
+    let transfer = restricted_input_transfer_for_table(table)?;
     let collecting_stats = ctx.col_stats || cutoff.is_some();
     let keyspecs = encoding_keys(ctx, table, encoder, collecting_stats)?;
     let started = std::time::Instant::now();
@@ -154,7 +160,6 @@ pub(super) fn attach_table(
             position = span.end;
         }
     }
-    let mut order: Vec<_> = (0..groups.len()).collect();
     let mut ready: Vec<Option<Payloads>> = (0..starts.len()).map(|_| None).collect();
     let parallelism = rayon::current_num_threads();
     let producer_threads = parallelism
@@ -166,10 +171,6 @@ pub(super) fn attach_table(
     } else {
         producer_threads
     };
-    // Keep source order for a single statistics observer.
-    if !collecting_stats || producer_threads > 1 {
-        order.sort_by_key(|&i| (priority[i], i));
-    }
     let categories = ctx.table_category_counts(table);
     let mut observers: Vec<_> = (0..producer_threads)
         .map(|_| {
@@ -192,38 +193,47 @@ pub(super) fn attach_table(
     let merged = std::thread::scope(|scope| {
         let producer = scope.spawn(move || {
             producers.install(|| -> Result<_> {
-                for window in order.chunks(producer_threads) {
-                    window
-                        .par_iter()
-                        .zip(observers.par_iter_mut())
-                        .try_for_each(|(&idx, (full, sinks))| {
-                            let publish = |chunk| {
-                                tx.send(chunk)
-                                    .map_err(|_| anyhow!("attachment consumer stopped"))
-                            };
-                            macro_rules! encode {
-                                ($observer:expr) => {
-                                    encode_group(
-                                        &groups[idx],
-                                        table,
-                                        ctx.source.timestamp_unit,
-                                        encoder,
-                                        &keyspecs,
-                                        CHUNK_ROWS,
-                                        $observer,
-                                        publish,
-                                    )
+                let loaders = ctx.source_loader_threads.unwrap_or(producer_threads).max(1);
+                plan.replay(transfer.as_ref(), loaders, |range, first, residents| {
+                    let mut order: Vec<_> = range.collect();
+                    if !collecting_stats || producer_threads > 1 {
+                        order.sort_by_key(|&i| (priority[i], i));
+                    }
+                    for window in order.chunks(producer_threads) {
+                        window
+                            .par_iter()
+                            .zip(observers.par_iter_mut())
+                            .try_for_each(|(&idx, (full, sinks))| {
+                                let publish = |chunk| {
+                                    tx.send(chunk)
+                                        .map_err(|_| anyhow!("attachment consumer stopped"))
                                 };
-                            }
-                            if let Some(stats) = full {
-                                encode!(stats)
-                            } else if let Some(stats) = sinks {
-                                encode!(stats)
-                            } else {
-                                encode!(&mut diskgraph_rowpack::NoOpObserver)
-                            }
-                        })?;
-                }
+                                macro_rules! encode {
+                                    ($observer:expr) => {
+                                        encode_group(
+                                            &groups[idx],
+                                            &residents[groups[idx].file - first],
+                                            table,
+                                            ctx.source.timestamp_unit,
+                                            encoder,
+                                            &keyspecs,
+                                            CHUNK_ROWS,
+                                            $observer,
+                                            publish,
+                                        )
+                                    };
+                                }
+                                if let Some(stats) = full {
+                                    encode!(stats)
+                                } else if let Some(stats) = sinks {
+                                    encode!(stats)
+                                } else {
+                                    encode!(&mut diskgraph_rowpack::NoOpObserver)
+                                }
+                            })?;
+                    }
+                    Ok(())
+                })?;
                 let mut merged = None;
                 for (full, sinks) in observers {
                     if let Some(mut stats) = full {
@@ -295,6 +305,7 @@ pub(super) fn attach_table(
         started.elapsed().as_secs_f64(),
         peak
     );
+    plan.check_local_files()?;
     Ok(merged)
 }
 
