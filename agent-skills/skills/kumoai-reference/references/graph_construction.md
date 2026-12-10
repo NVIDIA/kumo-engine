@@ -183,6 +183,56 @@ Rules:
 - Both `dtype` and `stype` must be resolved before a table is used in a `PredictiveQuery`;
   `infer_metadata()` resolves whatever is missing.
 
+### How a semantic type is inferred
+
+For a column with no declared type, `infer_metadata()` reads, in order: its role (a primary key
+is `ID`, a time column `timestamp`), its physical type (date, time, boolean and list types decide
+on their own), its **name**, and then its **values**, in a sample of up to 10,000 rows. The first
+that decides wins. The name and value rules below can contradict what a column means; the graph
+gate reports each selected column they match (router Node 1c, *Column types*), and a confirmed
+correction is declared with `with_column`.
+
+- **A name can make a column `ID`.** An integer or string column is typed `ID` by its name alone,
+  before any value is read, when the name ends in `id` (a few words such as `paid` or `fluid`
+  excepted) or contains `_id_`; has `code`, `key`, `hash`, `no`, `class`, `label`, `cate` or
+  `category` as an underscore-separated word at its start, middle or end (`discount_code`,
+  `dept_no`, `fraud_label`); or merely starts or ends with `key` or `code` (`keyword_count`,
+  `barcode`). Float columns are exempt. A measurement, a count or a class label with such a name
+  becomes an identifier: its values stop being magnitudes, and `SUM` or `AVG` over it fails the
+  query (`kumoai-reference/references/troubleshooting_signals.md` §3). Report it as
+  `Kumo: ID (named *_code)` beside the type its meaning calls for. A column that a `SUM` or `AVG`
+  target aggregates is declared `numerical` whenever its name matches — the request already says
+  it is a quantity — including a float column, which the rule exempts today but would not after
+  a change of physical type; say so at the gate.
+- **A code stored as a number is typed `numerical`.** An integer column is typed `numerical`
+  when its name contains `num` or `number` as a prefix, a suffix or an underscore-separated word
+  (`store_number`), or when it has more than 4,000 distinct sampled values or more than 5% of the
+  sampled rows are distinct. A postal code, a store or branch number, a SKU or an area code then
+  reads as a magnitude — neighbouring codes look "close", and a larger code looks "more" — and a
+  code held as a number has already lost any leading zeros, which no type declaration restores.
+  Kumo reports nothing. For every selected integer column whose name or role reads as a code,
+  report `Kumo: numerical (integer, many distinct values)` — or `(named *_number)` — and ask the
+  user: keep it `numerical`, declare it `categorical` (up to 4,000 distinct values; above that,
+  `ID`), or store it upstream as text with its zeros. Do not change the type without that answer.
+  (An integer named `*_code` is typed `ID` by name instead.)
+- **A list in a string is split on a separator Kumo picks.** In a string column's sampled values,
+  Kumo looks for `,` `|` `;` and tab, and takes the one found in the most rows (at least 1% of
+  them; ties in that order) — never a colon, and never inside a `[...]` list. It types the column
+  `multicategorical` when splitting leaves far fewer distinct labels than distinct values, and no
+  more than 500. A comma also splits values such as `Smith, John`, and a column that holds
+  several separators is split on one only. A column that holds several labels per row —
+  keywords, categories, skills, genres — is a list, not free text: do not exclude it as text.
+  Report it at the gate, as a `Column types` line even when Kumo will type it
+  `multicategorical` on its own, with the separator you expect Kumo to split on and that a comma or a
+  mixed separator would mis-split, and ask the user to confirm the separator or turn splitting
+  off. Declare the answer:
+  `with_column('<col>', stype=Stype.multicategorical, multicategorical_delimiter='|')` (one of
+  `','`, `'|'`, `';'`, `'\t'`), or `stype=Stype.categorical` for no splitting. The notebook
+  prints each such column's resolved `stype` and `multicategorical_delimiter` from
+  `.definition.cols`.
+
+Source: shipped package (`kumo_core.stype_inference`, `kumo.engine.table`)
+
 ---
 
 ## Step 4: build the graph
@@ -273,7 +323,8 @@ Leakage causes to screen for:
 - An event timestamp marks the start of a period while another column summarizes what happened
   by the end of that period.
 - A supposedly static entity column is overwritten over time, so the historical value is not
-  recoverable.
+  recoverable. Flagged at the graph gate (`kumo-data-science/SKILL.md` Node 1c, current-state
+  attributes); the user decides.
 - Training and holdout periods overlap or are ordered incorrectly.
 
 Fix the source timeline or drop the leaking field. Do not compensate with model tuning.
