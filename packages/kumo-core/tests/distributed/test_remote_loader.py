@@ -4,6 +4,7 @@
 """Completion-order, credit ownership, and cancellation at the Ray boundary."""
 
 from collections.abc import Generator
+from contextlib import closing
 from dataclasses import dataclass
 from threading import Condition, Event, Thread
 from types import SimpleNamespace
@@ -515,3 +516,92 @@ def test_invalid_remote_prefetch_limit_fails_before_submission(
     with pytest.raises(ValueError, match="positive integer"):
         iter(source)
     assert not transport.submitted
+
+
+@pytest.mark.parametrize(
+    "error_type", [KeyError, AssertionError, IndexError, Exception]
+)
+def test_unexpected_scheduler_failure_cannot_shorten_an_epoch(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    """Partial delivery must still report errors outside the former catch list."""
+    transport = _Transport(monkeypatch)
+    source = _Source(transport.config)
+    original = source.iter_requests
+    error = error_type("scheduler failed after partial delivery")
+
+    def fail_schedule() -> Generator[BatchRequest, None, None]:
+        """Raise an unexpected scheduler error partway through eight batches."""
+        with closing(original()) as requests:
+            for request in requests:
+                if request.batch_ordinal == 4:
+                    raise error
+                yield request
+
+    monkeypatch.setattr(source, "iter_requests", fail_schedule)
+    received: list[HeteroData] = []
+    with RemoteDataLoader(source) as loader:
+        with pytest.raises(error_type) as failure:
+            received.extend(loader)
+        assert failure.value is error
+        assert len(received) == 2
+        active = source._remote_iterator
+        assert active is not None and active._close_complete
+        assert not active._dispatcher.is_alive()
+    assert source.finalized.is_set()
+
+
+def test_unexpected_drain_failure_retains_cleanup_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plain barrier-submission exception cannot mark native work as drained."""
+    transport = _Transport(monkeypatch)
+    transport.pause = True
+    loader = RemoteDataLoader(_Source(transport.config))
+    iter(loader)
+    transport.await_submitted(3)
+    transport.drain.side_effect = Exception("barrier submission failed")
+    with pytest.raises(Exception, match="barrier submission failed"):
+        loader.close()
+    active = loader._batch_dataset._remote_iterator
+    assert active is not None
+    assert active._drain_error is not None
+    assert not active._close_complete
+
+    transport.drain.side_effect = lambda: _Ref(None)
+    loader.close()
+    assert active._close_complete
+    assert active._drain_error is None
+    assert not active._dispatcher.is_alive()
+
+
+def test_scheduler_error_survives_secondary_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Preserve the original epoch failure when native cleanup also fails."""
+    transport = _Transport(monkeypatch)
+    transport.drain.side_effect = Exception("cleanup failed")
+    source = _Source(transport.config)
+    original = source.iter_requests
+    error = KeyError("missing stage metadata")
+
+    def fail_schedule() -> Generator[BatchRequest, None, None]:
+        """Raise after requests are pending, requiring an actor drain."""
+        with closing(original()) as requests:
+            for request in requests:
+                if request.batch_ordinal == 2:
+                    raise error
+                yield request
+
+    monkeypatch.setattr(source, "iter_requests", fail_schedule)
+    loader = RemoteDataLoader(source)
+    try:
+        with pytest.raises(KeyError) as failure:
+            next(iter(loader))
+        assert failure.value is error
+        assert "Remote cleanup failed" in caplog.text
+        active = source._remote_iterator
+        assert active is not None and not active._close_complete
+    finally:
+        transport.drain.side_effect = lambda: _Ref(None)
+        loader.close()

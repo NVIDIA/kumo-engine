@@ -186,8 +186,10 @@ builds on the driver and workers. A shared volume can hold the artifact root:
 After configuration, use the same snapshot, training-table, and `Trainer.fit()`
 calls above. Samplers return HeteroData directly through Ray. A registered tensor
 codec exposes each tensor's logical CPU bytes through NumPy, avoiding PyTorch
-storage pickling and graph packing. Received tensors must be treated as read-only;
-clone before in-place writes. Matching builds are required across the cluster.
+storage pickling and graph packing. On receipt, each tensor copies its logical
+bytes into private, writable CPU storage. Retained metric targets do not pin Ray
+batch buffers, and in-place writes cannot modify stored objects. Matching builds
+are required across the cluster.
 Built-in text vocabularies accompany fitted encoders so samplers
 can tokenize without trainer-local model files or embedding vectors. Engine
 negatives retain native default randomness unless an explicit negative seed is set.

@@ -246,3 +246,31 @@ def test_receiving_graph_does_not_change_trainer_serialization(
     received = tensor_ray.get(tensor_ray.put(tensor))
     assert received.requires_grad
     torch.testing.assert_close(received, tensor)
+
+
+def test_received_mutations_do_not_change_ray_objects(tensor_ray: ModuleType) -> None:
+    """Plasma-sized tensors are private across repeated reads of a live object."""
+
+    def send() -> HeteroData:
+        """Create a tensor payload large enough to use Ray's object store."""
+        from kumo_core.ray_tensor_serialization import register_ray_tensor_serializer
+
+        register_ray_tensor_serializer()
+        graph = HeteroData()
+        graph["nodes"].x = torch.arange(256 * 1024, dtype=torch.float32)
+        graph["nodes"].y = torch.tensor([0, 1])
+        graph.shared = graph["nodes"].x
+        return graph
+
+    reference = tensor_ray.remote(send).remote()
+    with patch(
+        "torch.storage._load_from_bytes", side_effect=AssertionError("Torch pickle")
+    ):
+        first = tensor_ray.get(reference)
+        first["nodes"].x.zero_()
+        first["nodes"].y.fill_(7)
+        second = tensor_ray.get(reference)
+    assert first.shared is first["nodes"].x
+    assert torch.count_nonzero(first.shared) == 0
+    torch.testing.assert_close(second["nodes"].x, torch.arange(256 * 1024).float())
+    assert second["nodes"].y.tolist() == [0, 1]

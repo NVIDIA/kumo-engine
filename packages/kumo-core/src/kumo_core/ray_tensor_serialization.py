@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Ray sampler transport for read-only CPU tensors using NumPy byte views."""
+"""Ray sampler tensor transport with private, writable CPU storage on receipt."""
 
 import math
 from typing import TypeAlias
@@ -31,7 +31,7 @@ def _serialize_tensor(tensor: torch.Tensor) -> _TensorPayload:
 
 
 def _deserialize_tensor(payload: _TensorPayload) -> torch.Tensor:
-    """Rebuild a tensor view retaining the received NumPy buffer's owner."""
+    """Copy logical bytes into writable CPU storage independent of Ray buffers."""
     array, dtype, shape = payload
     if (
         array.dtype != np.uint8
@@ -43,11 +43,11 @@ def _deserialize_tensor(payload: _TensorPayload) -> torch.Tensor:
         raise ValueError("Ray tensor bytes do not match their dtype and shape")
     if not array.size:
         return torch.empty(shape, dtype=dtype, device="cpu")
-    return torch.from_numpy(array).view(dtype).reshape(shape)
+    return torch.from_numpy(array.copy()).view(dtype).reshape(shape)
 
 
 def register_ray_tensor_serializer() -> None:
-    """Register zero-copy CPU tensor reconstruction in this Ray process.
+    """Register NumPy-backed CPU tensor transport in this Ray process.
 
     Call in sampler actors after Ray initialization. Ray includes the
     reconstruction callback with each tensor; receivers only need this module
@@ -57,9 +57,11 @@ def register_ray_tensor_serializer() -> None:
     registration replaces the same codec and is safe after Ray reinitialization.
 
     The codec uses Ray's existing NumPy out-of-band transport, including on Ray
-    2.37. Received tensors must be treated as read-only: clone before in-place
-    modification. NumPy views retain their Ray object-store ownership. Network
-    transfer and insertion into the object store can still copy bytes.
+    2.37. Each received tensor copies its logical bytes into private, writable
+    CPU storage. Retaining targets or output views therefore does not pin entire
+    batches in Ray's object store, and in-place writes cannot mutate stored
+    objects. NumPy transport avoids Torch storage pickling; receiver ownership
+    requires one copy per tensor.
 
     Raises:
         ModuleNotFoundError: Ray is not installed.

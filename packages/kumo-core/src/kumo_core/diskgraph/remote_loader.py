@@ -11,7 +11,6 @@ from collections.abc import Generator, Iterator
 from queue import Empty, Queue
 from threading import Event, Lock, Semaphore, Thread
 
-from diskgraph import DiskgraphConfigError
 from torch_geometric.data import HeteroData
 
 from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
@@ -75,9 +74,21 @@ class _RemoteIterator(Iterator[HeteroData]):
                     self._credits.release()
                     self._credit_available.set()
                     return batch
-        except BaseException:
+        except BaseException as error:
             # Includes consumer interruption: no iterator may abandon owned RPCs.
-            self.close()
+            try:
+                self.close()
+            except Exception as cleanup_error:
+                if isinstance(error, StopIteration):
+                    raise
+                error.add_note(
+                    f"Remote sampling cleanup also failed: {cleanup_error!r}"
+                )
+                logger.warning(
+                    "Remote cleanup failed while handling %s",
+                    type(error).__name__,
+                    exc_info=True,
+                )
             raise
 
     def _dispatch(self) -> None:
@@ -86,6 +97,7 @@ class _RemoteIterator(Iterator[HeteroData]):
         pending: dict[ObjectRef[HeteroBatchPayload], tuple[BatchRequest, int]] = {}
         retries: deque[tuple[BatchRequest, int]] = deque()
         exhausted = False
+        # Uncaught thread failures would otherwise look like normal exhaustion.
         try:
             while not self.closed:
                 while self.samplers.available and not self.closed:
@@ -141,33 +153,32 @@ class _RemoteIterator(Iterator[HeteroData]):
                     self._ready.put(payload)
                 del payload, result
                 ready.clear()
-        except (
-            DiskgraphConfigError,
-            RuntimeError,
-            ValueError,
-            TypeError,
-            OSError,
-            self.samplers.ray.exceptions.RayError,
-        ) as error:
+        except Exception as error:
             if self.closed:
                 logger.debug("Remote receiver stopped during cancellation: %s", error)
             else:
+                logger.exception("Remote sampling receiver failed")
                 self._ready.put(error)
         finally:
             try:
                 self.samplers.close()
-            except (
-                RuntimeError,
-                OSError,
-                self.samplers.ray.exceptions.RayError,
-            ) as error:
+            except Exception as error:
+                logger.warning(
+                    "Remote sampling drain failed; retaining cleanup ownership",
+                    exc_info=True,
+                )
                 self._drain_error = error
                 self._ready.put(error)
             finally:
                 try:
                     self.requests.close()
-                except (RuntimeError, ValueError, OSError) as error:
-                    self._ready.put(error)
+                except Exception as error:
+                    if self.closed:
+                        logger.warning(
+                            "Remote request schedule cleanup failed", exc_info=True
+                        )
+                    else:
+                        self._ready.put(error)
                 finally:
                     self._ready.put(None)
 

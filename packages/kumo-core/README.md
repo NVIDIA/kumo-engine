@@ -139,7 +139,9 @@ packing operation in the feeder from silently dropping a queued result.
 The optional [Ray Core sampling backend](docs/distributed-sampling.md) shares
 native seed schedules across explicitly placed sampler actors. Every actor samples
 and encodes; the trainer receives HeteroData directly through Ray, using a custom
-zero-copy CPU tensor codec backed by Ray's NumPy transport. `DiskgraphLightningDataModule` can use an asynchronous
+CPU tensor codec backed by Ray's NumPy transport. Each received tensor owns
+private, writable storage, so retained metric targets cannot pin a whole Ray
+batch. `DiskgraphLightningDataModule` can use an asynchronous
 in-process loader for remote training, validation, test, and prediction.
 Auxiliary RHS and explanation loaders retain their local paths.
 

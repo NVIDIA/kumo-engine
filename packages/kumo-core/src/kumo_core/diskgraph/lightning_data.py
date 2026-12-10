@@ -36,9 +36,9 @@ from torch._utils import ExceptionWrapper
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from torch_geometric.data import HeteroData
 
-from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.diskgraph.batch_contract import BatchRequest, SamplingContractError
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
+from kumo_core.diskgraph.packed_loader import _PackedCollate
 from kumo_core.diskgraph.ray_sampling import RayBackendConfig, RayRuntimeIndex
 from kumo_core.diskgraph.remote_loader import _RemoteIterator
 from kumo_core.diskgraph.runtime_adapter import (

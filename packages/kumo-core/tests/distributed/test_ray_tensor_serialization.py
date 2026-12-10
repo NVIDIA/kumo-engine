@@ -4,6 +4,7 @@
 """Check tensor values, storage ownership, and opt-in Ray codec registration."""
 
 import gc
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 from kumo_core import ray_tensor_serialization as codec
+from numpy.typing import NDArray
 
 
 @pytest.mark.parametrize(
@@ -34,7 +36,7 @@ def test_round_trip_preserves_values_dtype_shape(tensor: torch.Tensor) -> None:
     assert torch.equal(received, tensor)
     assert payload[0].nbytes == tensor.numel() * tensor.element_size()
     if tensor.numel():
-        assert received.data_ptr() == payload[0].ctypes.data
+        assert received.data_ptr() != payload[0].ctypes.data
 
 
 def test_contiguous_tensor_uses_its_original_bytes() -> None:
@@ -46,7 +48,7 @@ def test_contiguous_tensor_uses_its_original_bytes() -> None:
 
 
 def test_tensor_keeps_received_buffer_alive() -> None:
-    """The reconstructed tensor retains its storage after payload owners expire."""
+    """Private tensor storage remains valid after transport payloads expire."""
     tensor = torch.arange(10)
     payload = codec._serialize_tensor(tensor)
     received = codec._deserialize_tensor(payload)
@@ -103,10 +105,46 @@ def test_registration_is_explicit_and_repeatable() -> None:
     )
 
 
-def test_empty_receive_ignores_ambient_default_device() -> None:
-    """Even an empty remote CPU tensor stays on CPU under a device context."""
+@pytest.mark.parametrize("rows", [0, 4])
+def test_receive_ignores_ambient_default_device(rows: int) -> None:
+    """Empty and copied remote tensors stay on CPU under a device context."""
     with torch.device("meta"):
         result = codec._deserialize_tensor(
-            (np.empty(0, dtype=np.uint8), torch.float32, (0, 2))
+            (np.empty(rows * 8, dtype=np.uint8), torch.float32, (rows, 2))
         )
-    assert result.device.type == "cpu" and result.shape == (0, 2)
+    assert result.device.type == "cpu" and result.shape == (rows, 2)
+
+
+def test_received_tensor_is_writable_and_independent() -> None:
+    """Decoding does not expose read-only transport buffers to in-place writes."""
+    array = np.arange(256 * 1024, dtype=np.uint8)
+    array.flags.writeable = False
+    payload = (array, torch.uint8, (len(array),))
+    first = codec._deserialize_tensor(payload)
+    second = codec._deserialize_tensor(payload)
+
+    first.fill_(7)
+
+    assert torch.all(first == 7)
+    np.testing.assert_array_equal(array, np.arange(len(array), dtype=np.uint8))
+    torch.testing.assert_close(second, torch.from_numpy(array.copy()))
+
+
+def test_cpu_metrics_release_transport_buffers() -> None:
+    """Retained metric targets own only their tensor bytes, not transport owners."""
+    from kumo_core.evaluation.classification import BinaryAUROC
+
+    metric = BinaryAUROC()
+    buffers: list[weakref.ReferenceType[NDArray[np.uint8]]] = []
+    for _ in range(32):
+        array = np.tile(np.array([0, 1], dtype=np.int64), 128).view(np.uint8)
+        array.flags.writeable = False
+        buffers.append(weakref.ref(array))
+        target = codec._deserialize_tensor((array, torch.int64, (256,)))
+        metric.update(torch.linspace(0, 1, 256), target)
+        del array, target
+    gc.collect()
+
+    assert all(buffer() is None for buffer in buffers)
+    assert len(metric.target) == 32
+    assert torch.isfinite(metric.compute())

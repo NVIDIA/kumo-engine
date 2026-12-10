@@ -13,9 +13,9 @@ All participants need the DiskGraph-owned `SamplingPlan`, `SamplingOptions`, and
 Every remote actor samples and encodes a batch, returning `HeteroData` directly.
 Ray pickles graph containers and attributes. A custom `torch.Tensor` serializer
 exposes each tensor's logical bytes through a NumPy view; Ray's existing NumPy
-transport handles the buffers. The deserializer rebuilds read-only CPU tensor
-views without `torch.load`. There is no custom graph envelope or dtype-coalesced
-packing step. Local DiskGraph iteration still returns typed runtime batches for
+transport handles the buffers. The deserializer copies each tensor's logical
+bytes into private, writable CPU storage without `torch.load`. There is no custom
+graph envelope or dtype-coalesced packing step. Local DiskGraph iteration still returns typed runtime batches for
 local collation, and local subprocess serialization is unchanged.
 
 ## Actors and encoding
@@ -33,9 +33,10 @@ Ray's public `register_serializer` API. Ray includes the reconstruction callback
 with each tensor, so the trainer's serializer registry remains unchanged. All
 processes need the same Kumo build. This works on Databricks' bundled Ray 2.37
 without a Ray upgrade or feature flag. Tensors must be detached, dense CPU tensors;
-noncontiguous tensors are made contiguous. Received tensors retain Ray buffer
-ownership and must be cloned before in-place writes. Object-store insertion,
-network transfer, GPU transfer and pinning can still copy bytes.
+noncontiguous tensors are made contiguous. Receipt copies each tensor once, so
+in-place writes cannot modify object-store data and retained targets cannot pin
+an entire Ray batch. Object-store insertion, network transfer, GPU transfer and
+pinning can also copy bytes.
 
 The launcher owns artifact distribution, file-checksum verification, consistent
 local paths, and snapshot leases. `ReplicaConfig.verify()` checks snapshot/task
@@ -75,8 +76,8 @@ fail clearly when Ray is uninitialized instead of triggering implicit startup.
 `iter(options)` returns a synchronous `HeteroData` iterator and sample/bucket
 count. The trainer associates each response with its pending Ray request; the
 response does not echo request metadata. Ray invokes the registered tensor
-reconstruction callback using `torch.from_numpy`; the trainer runs no feature encoders. The former `iter_hetero`
-entry point is unnecessary because every response is encoded.
+reconstruction callback using `torch.from_numpy` on a private NumPy copy; the
+trainer runs no feature encoders. The former `iter_hetero` entry point is unnecessary because every response is encoded.
 
 `iter_requests(options)` enumerates logical requests without issuing sampling
 RPCs. The synchronous reference iterator issues one call at a time. Neither
@@ -223,11 +224,15 @@ Distinct tensor views transmit their logical bytes rather than their entire
 backing allocation. Repeated references retain ordinary pickle memoization.
 
 The NumPy view shares CPU tensor memory on the sender when already contiguous.
-The receiver uses `torch.from_numpy` and dtype/shape views, retaining the Ray
-buffer owner. Empty tensors retain their shape and dtype. Tensors must be dense,
-detached and on CPU; sparse, quantized, nested and gradient-requiring tensors fail
-explicitly. Clone received tensors before in-place writes. Zero-copy receipt does
-not eliminate object-store insertion, network or GPU transfers.
+The receiver copies each tensor's logical bytes once into a writable NumPy
+allocation and uses `torch.from_numpy` with dtype/shape views. These private CPU
+allocations do not retain Ray object-store buffers. Keeping a target or output
+view therefore retains only that tensor's allocation, and in-place writes do not
+modify stored objects. This ownership boundary applies to all received tensors,
+without metric-specific handling. Empty tensors retain their shape and dtype.
+Tensors must be dense, detached and on CPU; sparse, quantized, nested and
+gradient-requiring tensors fail explicitly. Receipt includes a CPU copy; network,
+object-store insertion, pinning and GPU transfer may also copy bytes.
 
 Request wire version 6 requires matching implementations on all participants.
 The receiver accepts HeteroData and rejects raw runtime batches or old packed
@@ -243,6 +248,11 @@ Cancellation fences local submission/delivery, then cancels outstanding Ray refs
 A cancelled ref may become ready before native execution exits. `close()` waits
 for serial actor drain barriers before permitting replica reuse. A drain timeout
 retains ownership; retry close before replacing iterators or releasing snapshots.
+Ordinary receiver-thread failures, including unexpected scheduler exceptions,
+are forwarded to the consumer rather than becoming a successful short epoch.
+Any drain exception retains cleanup ownership until a later close succeeds;
+secondary cleanup failures do not replace the original sampling error.
+
 Only confirmed actor death/object loss permits bounded retry of the same logical
 request. There are no remote admission tokens or per-batch control RPCs.
 
@@ -288,4 +298,6 @@ An earlier 16-worker Databricks Runtime 19 / bundled Ray 2.37 comparison measure
 139 GB fraud graph. This measures sampling, encoding, transfer, and trainer CPU
 batch receipt. It establishes comparable batch-delivery throughput; GPU transfer,
 model computation, and GPU-fit speedup were not measured. Batch-delivery throughput
-is the accepted performance scope; these results predate the two-thread default.
+is the accepted performance scope; these results predate the two-thread default
+and private-storage receipt. The receive-copy change has not been throughput
+benchmarked.
