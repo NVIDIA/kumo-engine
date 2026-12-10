@@ -7,6 +7,7 @@ from kumo_core.sources.lazy_exports import module_dir, module_getattr
 
 _LAZY_EXPORTS = {
     'HFSourceBackend': 'backend',
+    'HFSinkBackend': 'sink',
 }
 __all__ = sorted(_LAZY_EXPORTS)
 __getattr__ = module_getattr(__name__, _LAZY_EXPORTS)
