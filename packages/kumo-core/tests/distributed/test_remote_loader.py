@@ -428,6 +428,26 @@ def test_remote_loader_requires_a_remote_dataset(
         RemoteDataLoader(source)
 
 
+def test_remote_loader_context_keeps_consumer_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report a failed drain without hiding an RHS model error.
+
+    Args:
+        monkeypatch: Fixture for the transport and loader cleanup mocks.
+    """
+    transport = _Transport(monkeypatch)
+    loader = RemoteDataLoader(_Source(transport.config))
+    cleanup = Mock(side_effect=TimeoutError("drain timed out"))
+    monkeypatch.setattr(loader, "close", cleanup)
+
+    with pytest.raises(ValueError, match="RHS forward failed") as failure, loader:
+        raise ValueError("RHS forward failed")
+
+    cleanup.assert_called_once_with()
+    assert "drain timed out" in failure.value.__notes__[0]
+
+
 @pytest.mark.parametrize("stage", ["val", "test", "predict"])
 @pytest.mark.parametrize("remote", [False, True])
 @pytest.mark.parametrize("prefetch_factor", [None, 1, 4])

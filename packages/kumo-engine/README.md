@@ -169,9 +169,10 @@ and prediction own sampler pools for their full execution; prediction publishes
 its own ingested extension bound to the selected snapshot. Cluster prediction
 currently requires `Trainer.predict(..., num_workers=1)`: this is one scorer
 process using all sampler actors. Additional scorer subprocesses are rejected.
-Auxiliary RHS loaders and explanations retain their local paths, so graph artifacts
-must remain available on the driver. Without ComputeCluster, local loader worker
-settings are preserved. Final actor disposal attempts every owned sampler and
+Two-tower RHS catalog sampling uses the same actors as its evaluation or prediction
+phase. Explanations run locally and require graph artifacts on the driver.
+Without ComputeCluster, local loader worker settings are preserved.
+Final actor disposal attempts every owned sampler and
 waits for termination independently of other workloads' CPU reservations. Disposal
 failures log warnings and leave successful results or original training errors
 intact. A producer whose sampling state cannot be released is marked for replacement

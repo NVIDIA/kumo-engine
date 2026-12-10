@@ -13,8 +13,13 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
+import kumo.engine as kumo
 import pytest
 from diskgraph.runtime_batch import RuntimeBatch
+from kumo.engine import _sampling
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import ComputeCluster
+from kumo.engine._scratch import get_scratch_dir
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     DiskgraphTaskBatchIterable,
@@ -24,12 +29,6 @@ from kumo_core.task_dataset import TaskDatasetMaterializeResult
 from kumo_core.train.diskgraph_nested_trainer import _sampling_context
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 from torch_geometric.data import HeteroData
-
-import kumo.engine as kumo
-from kumo.engine import _sampling
-from kumo.engine._artifact_repository import ArtifactHandle
-from kumo.engine._compute_cluster import ComputeCluster
-from kumo.engine._scratch import get_scratch_dir
 
 
 @pytest.fixture
@@ -409,7 +408,7 @@ def test_public_fit_uses_remote_sampling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fit and predict remotely; RHS construction keeps its existing local path."""
+    """Fit and predict remotely, including the two-tower RHS catalog."""
     import ray
     from kumoapi.model_plan import ModelPlan
     from ray.cluster_utils import Cluster
@@ -461,6 +460,7 @@ def test_public_fit_uses_remote_sampling(
     pools: set[tuple[SamplerActor, ...]] = set()
     training_stages: set[tuple[str, ...]] = set()
     remote_stages: set[str] = set()
+    rhs_passes: list[str] = []
     free_cpus: list[dict[str, int]] = []
     original_cpus = _sampling.available_node_cpus
     original_context = _sampling.sampling_context
@@ -489,9 +489,11 @@ def test_public_fit_uses_remote_sampling(
     def remote_only(
         self: DiskgraphTaskBatchIterable,
     ) -> Iterator[RuntimeBatch | HeteroData]:
-        if not self.runtime_options.get("rhs_seed_node_type"):
-            assert self.sampling_backend is not None
-            assert self.sampling_backend.num_threads == 2
+        assert self.sampling_backend is not None
+        assert self.sampling_backend.num_threads == 2
+        if rhs_type := self.runtime_options.get("rhs_seed_node_type"):
+            rhs_passes.append(rhs_type)
+        else:
             remote_stages.update(self.stages)
             if "train" in self.stages:
                 training_stages.add(self.stages)
@@ -533,12 +535,16 @@ def test_public_fit_uses_remote_sampling(
             ("train", "val", "test"),
         }
         assert trainer.result is not None and trainer.result.metrics
+        fit_rhs_passes = len(rhs_passes)
         predictions = trainer.predict(
             snapshot,
             num_classes_to_return=3 if model_module == "two_tower" else None,
         )
         assert predictions.num_rows > 0
         assert {"train", "val", "test", "predict"} <= remote_stages
+        if model_module == "two_tower":
+            assert 0 < fit_rhs_passes < len(rhs_passes)
+            assert set(rhs_passes) == {"items"}
         cluster = kumo.compute_cluster()
         assert cluster is not None
         for actors in pools:

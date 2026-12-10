@@ -23,6 +23,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from multiprocessing import queues as mp_queues
 from multiprocessing.reduction import ForkingPickler
 from typing import Any, Self, cast
@@ -44,7 +45,6 @@ from kumo_core.diskgraph.remote_loader import _RemoteIterator
 from kumo_core.diskgraph.runtime_adapter import (
     FeatureSchema,
     MapperBank,
-    engine_int64_to_ns,
     runtime_batch_to_hetero,
 )
 from kumo_core.encoders.target.base import TargetEncoder
@@ -1841,13 +1841,23 @@ class RemoteDataLoader(DataLoader[HeteroData]):
         """Return a loader whose requests will be drained on context exit."""
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(
+        self, _exc_type: object, error: BaseException | None, _traceback: object
+    ) -> None:
         """Close the loader on normal exit or an exception.
 
         Args:
-            *_exc: Context manager exception information.
+            _exc_type: Type of the exception raised in the context.
+            error: Exception raised in the context, if any.
+            _traceback: Traceback for the exception.
         """
-        self.close()
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            if error is None:
+                raise
+            error.add_note(f"Remote sampling cleanup also failed: {cleanup_error!r}")
+            logger.warning("Remote loader cleanup failed", exc_info=True)
 
 
 def _exit_when_parent_exits() -> None:
@@ -2426,6 +2436,11 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             'rhs_seed_time': rhs_seed_time,
             **self._pseudo_time_options(stage),
         }
+        backend = self.sampling_backend
+        if backend is not None and backend.engine_seed != self.base_seed:
+            raise SamplingContractError(
+                "DataModule seed differs from sampler engine seed"
+            )
         iterable = DiskgraphTaskBatchIterable(
             manifest_path=self.task_manifest.runtime_manifest_path,
             stage=rhs_open_stage,
@@ -2441,40 +2456,39 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             max_batches=None,
             replay=False,
             runtime_options=runtime_options,
+            sampling_backend=backend,
+            sampling_prefetch_factor=(
+                self.prefetch_factor if self.prefetch_factor is not None else 2
+            ),
+            attach_pkeys=True,
         )
-        # Lightning opens the main stage iterator before the RHS pass starts.
-        # Run inline to avoid overlapping its worker pool.
+        collate_fn = partial(self._rhs_to_hetero, target_node_type=target_node_type)
+        if backend is not None:
+            # The anchor iterator may already be prefetching on these actors.
+            # Keep its requests active while the RHS pass builds the index.
+            iterable._remote_loaders = self._remote_loaders
+            return RemoteDataLoader(
+                iterable, collate_fn=collate_fn, pin_memory=self.pin_memory
+            )
+
+        # Avoid overlapping the main stage's local subprocess pool.
         return DataLoader(
             iterable,
             batch_size=None,
             num_workers=0,
             pin_memory=self.pin_memory,
             persistent_workers=False,
-            collate_fn=lambda batch: self._rhs_to_hetero(batch, target_node_type),
+            collate_fn=collate_fn,
         )
 
-    def _rhs_to_hetero(self, batch: RuntimeBatch, target_node_type: str) -> Any:
-        """Collate a NodeRange RHS batch, stamping ``seed_time`` onto the TARGET
-        block. The shared adapter mirrors ``seed_time`` only onto the LHS seed
-        type, but ``init_mips_structure`` reads it off ``batch[rhs_name]`` (the
-        target type), which differs from the LHS seed type in real two-tower
-        topologies (e.g. User -> Item)."""
-        import pyarrow as pa
-
+    def _rhs_to_hetero(
+        self, batch: RuntimeBatch | HeteroData, *, target_node_type: str
+    ) -> HeteroData:
+        """Expose the encoded NodeRange seed time on the RHS node block."""
         hetero = self._to_hetero(batch)
-        seed_ts = batch.task.seed_timestamps
-        if seed_ts is not None and target_node_type in hetero.node_types:
-            block = hetero[target_node_type]
-            if "seed_time" not in block:
-                if isinstance(seed_ts, pa.ChunkedArray):
-                    seed_ts = seed_ts.combine_chunks()
-                if isinstance(seed_ts, pa.Array):
-                    # Engine-unit -> ns (Kumo canonical), matching the seed_time
-                    # the shared adapter stamps on the LHS seed block.
-                    seed_ts = engine_int64_to_ns(seed_ts,
-                                                 self.index_np_time_unit)
-                    seed_ts = seed_ts.to_numpy(zero_copy_only=False)
-                block.seed_time = torch.as_tensor(seed_ts, dtype=torch.long)
+        seed_time = hetero[self._train_table_name].get("seed_time")
+        if seed_time is not None and target_node_type in hetero.node_types:
+            hetero[target_node_type].seed_time = seed_time
         return hetero
 
     def _make_dataloader(

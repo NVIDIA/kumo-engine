@@ -4,22 +4,13 @@
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import torch
 import torch.nn.functional as F
-from kumo_core.train.base_link_module import (
-    DEFAULT_LR_SCHEDULER,
-    DEFAULT_LR_SCHEDULER_INTERVAL,
-    DEFAULT_OPTIMIZER,
-    BaseLinkLightningModule,
-)
-from kumo_core.types import TaskType
 from kumoapi.model_plan import WeightMode
 from kumoapi.train import TrainingStage
-from kumo_core.modeling.heads.link_prediction import LinkPredHead
-from kumo_core.modeling.heads.link_prediction import LinkPredHeadOutput
-from kumo_core.modeling.retrieval.mips import require_faiss
 from torch import Tensor
 from torch_frame import TensorFrame
 from torch_geometric import is_torch_instance
@@ -27,6 +18,17 @@ from torch_geometric.data import HeteroData
 from torch_geometric.metrics.link_pred import LinkPredMetricData
 from torch_geometric.typing import EdgeType, NodeType
 from torch_geometric.utils.map import map_index
+
+from kumo_core.diskgraph.lightning_data import RemoteDataLoader
+from kumo_core.modeling.heads.link_prediction import LinkPredHead, LinkPredHeadOutput
+from kumo_core.modeling.retrieval.mips import require_faiss
+from kumo_core.train.base_link_module import (
+    DEFAULT_LR_SCHEDULER,
+    DEFAULT_LR_SCHEDULER_INTERVAL,
+    DEFAULT_OPTIMIZER,
+    BaseLinkLightningModule,
+)
+from kumo_core.types import TaskType
 
 logger = logging.getLogger(__name__)
 
@@ -174,28 +176,29 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
         emb: Tensor | None = None
         seen = torch.zeros(num_rhs_nodes, dtype=torch.bool, device=self.device)
         num_seeds = 0
-        for batch in loader:
-            # Fixed RHS seed time (set by rhs_dataloader), not the train-table time.
-            batch = batch.to(self.device)
-            rhs = batch[self.rhs_name]
-            seed_time: Tensor | None = None
-            if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
-                seed_time = rhs.seed_time
-            batch_size = rhs.batch_size
-            out_dict = self(
-                batch.tf_dict,
-                batch.collect('edge_index', allow_empty=True),
-                batch.collect('time', allow_empty=True),
-                batch.batch_dict,
-                seed_time=seed_time,
-            )
-            out = self.head.rhs_forward(out_dict[self.rhs_name][:batch_size])
-            node_ids = rhs.n_id[:batch_size]
-            if emb is None:
-                emb = out.new_empty((num_rhs_nodes, out.size(1)))
-            emb.index_copy_(0, node_ids, out)
-            seen.index_fill_(0, node_ids, True)
-            num_seeds += node_ids.numel()
+        with loader if isinstance(loader, RemoteDataLoader) else nullcontext():
+            for batch in loader:
+                # NodeRange uses a fixed catalog seed time for this stage.
+                batch = batch.to(self.device)
+                rhs = batch[self.rhs_name]
+                seed_time: Tensor | None = None
+                if self.task_type == TaskType.TEMPORAL_LINK_PREDICTION:
+                    seed_time = rhs.seed_time
+                batch_size = rhs.batch_size
+                out_dict = self(
+                    batch.tf_dict,
+                    batch.collect('edge_index', allow_empty=True),
+                    batch.collect('time', allow_empty=True),
+                    batch.batch_dict,
+                    seed_time=seed_time,
+                )
+                out = self.head.rhs_forward(out_dict[self.rhs_name][:batch_size])
+                node_ids = rhs.n_id[:batch_size]
+                if emb is None:
+                    emb = out.new_empty((num_rhs_nodes, out.size(1)))
+                emb.index_copy_(0, node_ids, out)
+                seen.index_fill_(0, node_ids, True)
+                num_seeds += node_ids.numel()
 
         if emb is None or num_seeds != num_rhs_nodes or not seen.all().item():
             raise RuntimeError(
