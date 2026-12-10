@@ -4,7 +4,10 @@
 import pytest
 import torch
 from kumo_core.explain import walk_degree_t
-from kumo_core.explain.walk_attribution import DEGREE_T_METHOD, WalkAttributionConfig
+from kumo_core.explain.walk_attribution import (
+    DEGREE_T_METHOD, LEGACY_METHOD, WEIGHT_GAMMA_METHOD,
+    WalkAttributionConfig, method_module,
+)
 from kumo_core.explain.walk_binary import Selection
 from kumo_core.explain.walk_enumerate import enumerate_walks
 from kumo_core.explain.walk_graph import GraphCapture
@@ -41,7 +44,7 @@ EXPECTED_WALKS = {
 }
 
 
-def _two_hop_walks(device):
+def _two_hop_walks(device, max_walks=100):
     features = {
         table: torch.tensor(values, device=device)
         for table, values in {
@@ -90,15 +93,78 @@ def _two_hop_walks(device):
     rule = walk_degree_t.make_rule(
         computation, Selection("regression", 0, 1, None), config
     )
-    result = enumerate_walks(computation, rule, max_walks=100)
-    assert result.complete
+    result = enumerate_walks(computation, rule, max_walks=max_walks)
+    assert sum(w.relevance for w in result.walks) + sum(
+        p.mass for p in result.prefixes) == pytest.approx(output.item())
+    assert result.complete == (max_walks == 100)
     return sorted((walk_key(walk.steps), walk.relevance) for walk in result.walks)
 
 
-def test_two_hop_degree_t():
-    assert _two_hop_walks("cpu") == sorted(EXPECTED_WALKS.items())
+@pytest.mark.parametrize("max_walks", [1, 6, 100])
+def test_two_hop_degree_t(max_walks):
+    walks = _two_hop_walks("cpu", max_walks)
+    if max_walks == 100:
+        assert walks == sorted(EXPECTED_WALKS.items())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_two_hop_degree_t_on_cuda():
     assert _two_hop_walks("cuda") == sorted(EXPECTED_WALKS.items())
+
+
+@pytest.mark.parametrize("max_walks", [1, 100])
+@pytest.mark.parametrize("method,sign,expected", [
+    (LEGACY_METHOD, 1, (-68 / 5, 51 / 10, -51 / 20, -17 / 20)),
+    (WEIGHT_GAMMA_METHOD, 1, (-238 / 15, 119 / 10, -119 / 20, -119 / 60)),
+    (LEGACY_METHOD, -1, (51 / 5, -153 / 40, 153 / 80, 51 / 80)),
+    (WEIGHT_GAMMA_METHOD, -1, (119 / 10, -357 / 40, 357 / 80, 119 / 80)),
+])
+def test_signed_gamma_accounting(method, sign, expected, max_walks):
+    # h = (-2)*(-4) + 3*(-2) + 1 + .5 = 3.5; z = -3*h + 2 = -8.5.
+    # Expected values are (self walk, relation walk, MP bias, MP stabilizer)
+    # for gamma=epsilon=1, including the sign folded into the head weights.
+    features = {"customer": torch.tensor([[-2.]], dtype=torch.float64),
+                "transactions": torch.tensor([[3.]], dtype=torch.float64)}
+    edges = {FK: torch.tensor([[0], [0]])}
+    module = torch.nn.Module()
+    module.entity_table_name = "customer"
+    module.model = HeteroGNN(1, 1, metadata=(list(features), list(edges)),
+                           aggr=["mean"], norm=None, act=None, bias=True)
+    module.head = NodePredHead(1, 1, num_layers=1, norm=None, param_keys=[])
+    module.double().eval()
+    with torch.no_grad():
+        root = module.model.root_skips[0].lin_dict["customer"]
+        root.weight.fill_(-4)
+        root.bias.fill_(1)
+        relation = module.model.hetero_convs[0][FK].lin
+        relation.weight.fill_(-2)
+        relation.bias.fill_(0.5)
+        module.head.mlp.lins[0].weight.fill_(-3)
+        module.head.mlp.lins[0].bias.fill_(2)
+        config = WalkAttributionConfig(method=method, gamma=1, epsilon=1)
+        with GraphCapture(module, config) as capture:
+            output = module.head(module.model(features, edges)["customer"])
+    assert output.item() == -8.5
+    computation = capture.computation()
+    rule = method_module(method).make_rule(
+        computation, Selection("regression", 0, sign, None), config)
+    result = enumerate_walks(computation, rule, max_walks=max_walks)
+    head_bias, head_stabilizer = ((68 / 15, -17 / 15) if sign == 1
+                                else (-17 / 20, 17 / 40))
+    assert result.bias["head"] == pytest.approx(head_bias)
+    assert result.stabilizer["head"] == pytest.approx(head_stabilizer)
+    if max_walks == 100:
+        assert result.complete
+        assert [w.relevance for w in result.walks] == pytest.approx(expected[:2])
+        assert result.bias["message_passing"] == pytest.approx(expected[2])
+        assert result.stabilizer["message_passing"] == pytest.approx(expected[3])
+    else:
+        assert not result.complete and not result.walks
+        assert len(result.prefixes) == 1
+        assert result.prefixes[0].mass == pytest.approx(sum(expected))
+        assert result.bias["message_passing"] == 0
+        assert result.stabilizer["message_passing"] == 0
+    assert (sum(w.relevance for w in result.walks)
+            + sum(p.mass for p in result.prefixes)
+            + sum(result.bias.values()) + sum(result.stabilizer.values())) == pytest.approx(
+                sign * output.item())

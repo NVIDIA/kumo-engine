@@ -1434,7 +1434,9 @@ class DiskgraphNestedTrainer(Trainer):
                 progress_log_id=progress_log_id, partition_id=partition_id,
                 total_partitions=total_partitions,
                 output_partition_ids=output_partition_ids, top_k=top_k,
-                task_manifest=task_manifest, batch_size=batch_size)
+                task_manifest=task_manifest)
+            if batch_size is not None:
+                link_prediction_kwargs['batch_size'] = batch_size
             if artifact_stats_collector is not None:
                 link_prediction_kwargs["artifact_stats_collector"] = (
                     artifact_stats_collector)
@@ -1446,14 +1448,17 @@ class DiskgraphNestedTrainer(Trainer):
             top_k = self._preprocess_top_k(top_k)
         self.predict_setup(task_manifest=task_manifest)
         self.pl_model.eval_top_k = None
-        original_batch_size = self.datamodule.eval_loader_kwargs['batch_size']
+        override_batch = batch_size is not None or local_sensitivity is not None
+        original_batch_size = (self.datamodule.eval_loader_kwargs['batch_size']
+                               if override_batch else None)
         if batch_size is not None:
             if type(batch_size) is not int or batch_size < 1:
                 raise ValueError('batch_size must be a positive integer')
-            self.datamodule.eval_loader_kwargs['batch_size'] = batch_size
         if local_sensitivity is not None:
+            import kumo_core.modeling.context as modeling_context
             old_explainers = self.pl_model.explainers
             old_grad_enabled = torch.is_grad_enabled()
+            old_explaining = modeling_context.is_explaining()
             from kumo_core.explain.local_sensitivity import LocalSensitivity
             from kumo_core.train.loss import BinaryCrossEntropyLoss, MSELoss
             if self.task.task_type == TaskType.BINARY_CLASSIFICATION:
@@ -1464,18 +1469,10 @@ class DiskgraphNestedTrainer(Trainer):
             elif (self.task.task_type != TaskType.REGRESSION
                     or not isinstance(self.pl_model.loss, MSELoss)):
                 raise ValueError('local_sensitivity requires scalar MSE regression')
-            self.datamodule.eval_loader_kwargs['batch_size'] = 1
-            self.pl_model.explainers = [LocalSensitivity(**local_sensitivity)]
+            capture = LocalSensitivity(**local_sensitivity)
         output_partition_ids = output_partition_ids or [partition_id]
 
         callbacks = []
-        if progress_log_dir is not None:
-            callbacks.append(
-                PredictionProgressLogger(
-                    progress_log_dir,
-                    progress_log_id,
-                    total_iterations=len(self.datamodule.predict_dataloader()),
-                ))
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
@@ -1715,18 +1712,28 @@ class DiskgraphNestedTrainer(Trainer):
                     StreamingPredOutputWriter.cleanup_partition(
                         output_dir, part_id)
 
-        total_batches = len(self.datamodule.predict_dataloader())
-        flush_every_batches = max(
-            1, math.ceil(total_batches / len(output_partition_ids)))
-        writer = _ChunkedPredictionWriter(output_partition_ids,
-                                          flush_every_batches)
-        callbacks.append(writer)
+        writer = None
         had_flag = hasattr(self.pl_model, '_kumo_return_predict_embeddings')
         old_flag = getattr(self.pl_model, '_kumo_return_predict_embeddings',
                            None)
-        if emit_embeddings:
-            self.pl_model._kumo_return_predict_embeddings = True
         try:
+            if override_batch:
+                self.datamodule.eval_loader_kwargs['batch_size'] = (
+                    1 if local_sensitivity is not None else batch_size)
+            if local_sensitivity is not None:
+                self.pl_model.explainers = [capture]
+            if emit_embeddings:
+                self.pl_model._kumo_return_predict_embeddings = True
+            total_batches = len(self.datamodule.predict_dataloader())
+            if progress_log_dir is not None:
+                callbacks.append(PredictionProgressLogger(
+                    progress_log_dir, progress_log_id,
+                    total_iterations=total_batches))
+            flush_every_batches = max(
+                1, math.ceil(total_batches / len(output_partition_ids)))
+            writer = _ChunkedPredictionWriter(output_partition_ids,
+                                              flush_every_batches)
+            callbacks.append(writer)
             with _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, callbacks), \
                      suppress_iterable_len_warning(), \
@@ -1750,7 +1757,8 @@ class DiskgraphNestedTrainer(Trainer):
                 # that omit callbacks use this idempotent fallback.
                 _shutdown_predict_workers(self.datamodule)
         except BaseException:
-            _abort_prediction_writer(writer)
+            if writer is not None:
+                _abort_prediction_writer(writer)
             try:
                 _shutdown_predict_workers(self.datamodule)
             except BaseException:
@@ -1758,16 +1766,13 @@ class DiskgraphNestedTrainer(Trainer):
                     'Failed to close prediction DataLoader after error')
             raise
         finally:
-            self.datamodule.eval_loader_kwargs['batch_size'] = original_batch_size
-            if local_sensitivity is not None:
-                import kumo_core.modeling.context as modeling_context
-                modeling_context.set_explaining(False)
-                torch.set_grad_enabled(old_grad_enabled)
-                for explainer in self.pl_model.explainers:
-                    if isinstance(explainer, LocalSensitivity):
-                        explainer.close()
-                self.pl_model.explainers = old_explainers
+            if override_batch:
                 self.datamodule.eval_loader_kwargs['batch_size'] = original_batch_size
+            if local_sensitivity is not None:
+                modeling_context.set_explaining(old_explaining)
+                torch.set_grad_enabled(old_grad_enabled)
+                capture.close()
+                self.pl_model.explainers = old_explainers
             if emit_embeddings:
                 if had_flag:
                     self.pl_model._kumo_return_predict_embeddings = old_flag

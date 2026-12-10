@@ -22,8 +22,8 @@ Only the per-route modified contribution is specific to this method; the
 traversal, folding, bias and epsilon arithmetic, accounting and row checks
 are the shared LRP skeleton of `walk_lrp_reference`, so rows of both LRP
 rules are built and validated identically. The rules coincide whenever every
-rule input is nonnegative, which holds for Engine models with ReLU
-activations; they differ only on signed inputs, where the paper validates
+rule input is nonnegative; ReLU hidden activations alone do not guarantee
+nonnegative encoded inputs. They differ on signed inputs, where the paper validates
 neither form. Relevance is conservative LRP of the selected logit, never a
 degree-T decomposition, and a closed ledger is accounting, not faithfulness.
 

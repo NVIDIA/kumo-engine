@@ -868,3 +868,13 @@ def test_every_scorer_counts_its_scores_into_one_file(
             np.sum((0 <= values) & (values < 1)), np.sum(values >= 1)]
         assert counts.arrays['TARGET_PRED/sum'] == pytest.approx(values.sum())
         assert counts.extents['TARGET_PRED'] == (values.min(), values.max())
+
+
+@pytest.mark.parametrize('loss', [None, 'huber_loss', 'mse_loss', 'mae_loss'])
+def test_original_capture_support_matches_resolved_regression_loss(loss):
+    from kumo_core.train.loss import MSELoss, loss_resolver
+
+    task = SimpleNamespace(task_type=prediction.TaskType.REGRESSION)
+    expected = isinstance(loss_resolver(task.task_type, loss), MSELoss)
+    assert prediction._original_capture_support(
+        task, SimpleNamespace(loss=loss)) == (expected, expected)

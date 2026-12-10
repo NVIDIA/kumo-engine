@@ -566,7 +566,8 @@ def _original_capture_support(task: Any, trainer: Any) -> tuple[bool, bool]:
     """
     task_type = task.task_type.value
     if task_type == 'regression':
-        supported = trainer.loss in (None, 'mse', 'mse_loss')
+        from kumo_core.train.loss import MSELoss, loss_resolver
+        supported = isinstance(loss_resolver(task.task_type, trainer.loss), MSELoss)
         return supported, supported
     if task_type == 'binary_classification':
         return False, trainer.loss in (None, 'binary_cross_entropy_loss')

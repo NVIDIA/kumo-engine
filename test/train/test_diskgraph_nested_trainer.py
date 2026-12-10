@@ -4067,3 +4067,42 @@ def test_build_eval_frames_memory_does_not_grow_with_rows(monkeypatch):
     monkeypatch.setattr(dg_nested_mod, '_EVAL_CHUNK_ROWS', 1_000)
 
     assert _build_frames_peak(40_000) < 1.5 * _build_frames_peak(4_000)
+
+
+@pytest.mark.parametrize('failure', ['constructor', 'dataloader', 'forward'])
+def test_predict_restores_capture_state_on_failure(tmp_path, failure):
+    import kumo_core.modeling.context as modeling_context
+    from kumo_core.train.loss import MSELoss
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('capture setup failed')
+
+    old_explainers = []
+    datamodule = SimpleNamespace(
+        eval_loader_kwargs={'batch_size': 16},
+        predict_dataloader=fail if failure == 'dataloader' else lambda: [None],
+        **_worker_shutdown_stub())
+    model = SimpleNamespace(loss=MSELoss(TaskType.REGRESSION),
+                            explainers=old_explainers)
+    stub = _PredictionStub(
+        task=SimpleNamespace(task_type=TaskType.REGRESSION),
+        datamodule=datamodule, pl_model=model,
+        pl_trainer=SimpleNamespace(callbacks=[], predict=fail), best_ckpt='/tmp/model',
+        init=lambda **kwargs: None, _preprocess_top_k=lambda value: value)
+    options = {'root': str(tmp_path / 'evidence'), 'provenance': {'run_id': 'test'}}
+    if failure == 'constructor':
+        options['invalid_parameter'] = True
+    original_grad = torch.is_grad_enabled()
+    with modeling_context.explaining():
+        with pytest.raises((TypeError, RuntimeError),
+                           match='invalid_parameter|capture setup failed'):
+            DiskgraphNestedTrainer.predict(
+                stub, output_dir=str(tmp_path / 'out'),
+                task=SimpleNamespace(train_table=SimpleNamespace(
+                    foreign_key_columns=('ENTITY',))),
+                local_sensitivity=options, batch_size=1, return_embeddings=True)
+        assert modeling_context.is_explaining()
+    assert datamodule.eval_loader_kwargs['batch_size'] == 16
+    assert model.explainers is old_explainers
+    assert torch.is_grad_enabled() == original_grad
+    assert not hasattr(model, '_kumo_return_predict_embeddings')

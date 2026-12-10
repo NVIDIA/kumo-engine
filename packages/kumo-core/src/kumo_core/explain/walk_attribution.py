@@ -145,6 +145,8 @@ class WalkCapture:
         model, head = self.module.model, self.module.head
         if type(model) is not HeteroGNN or type(head) is not NodePredHead:
             raise UnsupportedWalkAttribution('Requires HeteroGNN and NodePredHead')
+        if self.config.output_index >= head.out_channels:
+            raise UnsupportedWalkAttribution('Output selector outside head shape')
         if any(m.training for m in self.module.modules()):
             raise UnsupportedWalkAttribution('Attribution requires evaluation mode')
         for m in (model, head):

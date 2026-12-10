@@ -177,6 +177,31 @@ def test_relevant_walks_match_ordinary_prediction_and_replay(
     assert list(replayed.glob('subgraph_json/*.json'))
 
 
+@pytest.mark.parametrize('method', [
+    'hetero_lrp_gamma_reference_v1', 'hetero_gnn_lrp_weight_gamma_v1',
+    'hetero_gnn_gi_degree_t_v1',
+])
+@pytest.mark.parametrize('policy', ['raise', 'record'])
+def test_scalar_walk_selector_preserves_other_evidence(regression, method,
+                                                       policy, tmp_path):
+    config = EvidenceConfig(
+        walk_attribution=WalkAttributionConfig(method=method, output_index=1),
+        on_unsupported=policy)
+    if policy == 'raise':
+        with pytest.raises(ValueError, match='Output selector outside head shape'):
+            regression.predict(batch_size=1, relevant_walks=config)
+        return
+    result = regression.predict(batch_size=1, relevant_walks=config)
+    bundle = result.evidence.export(tmp_path / 'evidence')
+    rows = list(bundle.iter_numerical_evidence())
+    assert len(rows) == 2
+    for row in rows:
+        assert row['status'] in ('available', 'zero_signal')
+        assert row['graph_status'] == 'available'
+        assert row['walk_attribution']['status'] == 'unsupported'
+        assert 'Output selector outside head shape' in row['walk_attribution']['reason']
+
+
 def test_gradients_without_retained_graphs(regression, tmp_path):
     result = regression.predict(batch_size=1,
                                 relevant_walks=EvidenceConfig(

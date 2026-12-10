@@ -117,6 +117,8 @@ def resolve_selection(module, config):
                 'Regression walk evidence requires MSE with a numerical target encoder')
         if config.selected_class is not None:
             raise UnsupportedWalkAttribution('selected_class requires binary classification')
+        if config.output_index >= module.head.out_channels:
+            raise UnsupportedWalkAttribution('Output selector outside head shape')
         return Selection('regression', config.output_index, 1, None)
     if task == TaskType.BINARY_CLASSIFICATION:
         if config.output_index != 0:

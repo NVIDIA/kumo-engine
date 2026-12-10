@@ -210,8 +210,7 @@ class LocalSensitivity:
             from kumo_core.explain.walk_binary import resolve_selection
             try:
                 self.record_selection = resolve_selection(
-                    module, WalkAttributionConfig(
-                        output_index=0 if self.config is None else self.config.output_index))
+                    module, WalkAttributionConfig())
             except UnsupportedWalkAttribution as error:
                 if self.on_unsupported == 'raise':
                     raise
