@@ -11,6 +11,9 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Arc};
 
+mod seed_manifest;
+pub use seed_manifest::weighted_sampling_json;
+
 mod batch;
 pub use batch::{RuntimeBatch, RuntimeHistory};
 
@@ -1561,13 +1564,12 @@ impl RuntimeBatchIterator {
                 .filter_map(|i| stage_table_arc.shard_id_range(i))
                 .collect()
         };
-        let stage_key = if let Some(rhs_type) = rhs_seed_node_type.as_ref() {
-            rhs_type.clone()
-        } else if group_by_timestamp || weighted_seed_sampling_json.is_some() {
-            stage_catalog_key.clone()
-        } else {
-            stage_table.clone()
-        };
+        let stage_key = SeedScheduleConfig::stage_key(
+            &stage_table,
+            &namespace,
+            rhs_seed_node_type.as_deref(),
+            group_by_timestamp || weighted_seed_sampling_json.is_some(),
+        );
         let bucket_extension_root = if group_by_timestamp {
             Some(
                 reader

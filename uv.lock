@@ -3054,6 +3054,7 @@ dev = [
     { name = "pytest-timeout" },
     { name = "pytorch-frame" },
     { name = "pytorch-lightning" },
+    { name = "ray" },
     { name = "yapf" },
 ]
 drawing = [
@@ -3124,6 +3125,7 @@ test = [
     { name = "pytest-timeout" },
     { name = "pytorch-frame" },
     { name = "pytorch-lightning" },
+    { name = "ray" },
 ]
 tracing = [
     { name = "opentelemetry-api" },
@@ -3282,6 +3284,8 @@ requires-dist = [
     { name = "pytorch-lightning", marker = "extra == 'dev'", specifier = "==2.6.6" },
     { name = "pytorch-lightning", marker = "extra == 'test'", specifier = "==2.6.6" },
     { name = "pyyaml", specifier = "==6.0.2" },
+    { name = "ray", marker = "extra == 'dev'", specifier = ">=2.40,<3" },
+    { name = "ray", marker = "extra == 'test'", specifier = ">=2.40,<3" },
     { name = "readerwriterlock", marker = "extra == 'full'", specifier = "==1.0.9" },
     { name = "readerwriterlock", marker = "extra == 'rest'", specifier = "==1.0.9" },
     { name = "requests", specifier = "==2.33.1" },
@@ -3485,6 +3489,9 @@ faiss-cpu = [
 faiss-gpu = [
     { name = "faiss-gpu" },
 ]
+ray = [
+    { name = "ray" },
+]
 test = [
     { name = "faiss-gpu" },
     { name = "packaging" },
@@ -3524,6 +3531,7 @@ requires-dist = [
     { name = "pytest-cov", marker = "extra == 'test'", specifier = ">=5" },
     { name = "pytorch-frame", specifier = "==0.3.0" },
     { name = "pytorch-lightning", specifier = "==2.6.6" },
+    { name = "ray", marker = "extra == 'ray'" },
     { name = "scikit-learn", specifier = ">=1.6.1" },
     { name = "sqlglot", specifier = "==30.17.*" },
     { name = "tabulate", specifier = ">=0.8.10,<1" },
@@ -3533,7 +3541,7 @@ requires-dist = [
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.23" },
     { name = "typing-extensions", specifier = ">=4.12.2" },
 ]
-provides-extras = ["faiss-cpu", "faiss-gpu", "text", "test", "dev"]
+provides-extras = ["ray", "faiss-cpu", "faiss-gpu", "text", "test", "dev"]
 
 [[package]]
 name = "kumo-databricks"

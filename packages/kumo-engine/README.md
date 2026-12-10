@@ -37,7 +37,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `text` | Encoding for free-text columns, such as descriptions or reviews, with GloVe 6B 50d word vectors |
 | `mlflow` | MLflow run tracking and model registry |
 | `sagemaker` | SageMaker managed MLflow |
-| `cluster` | Ray for remote snapshot and training-table preparation |
+| `cluster` | Ray for remote preparation, sampling, and feature encoding |
 | `pytorch` | (Experimental) `kumo.pytorch`, for training your own PyTorch models on your tables |
 
 Kumo Engine defaults to CPU for training and model loading on native Windows; use WSL2 for NVIDIA GPU workloads. On other platforms it selects an NVIDIA GPU or an Apple silicon GPU when available, and CPU otherwise. To choose the device explicitly, pass `accelerator="gpu"`, `"mps"`, or `"cpu"` to `Trainer`.
@@ -147,6 +147,60 @@ and restored on each targeted node before sampling/task materialization proceeds
 Generation itself performs no ingestion. Without ComputeCluster, fit retains
 its normal local ingestion path. Model training and tracking remain on the caller.
 
+With ComputeCluster configured, each fit and refit starts one sampler actor per
+available Ray CPU on each eligible remote node. Actors load the published native extension, bind the
+task manifest to node-local paths, and sample and encode batches using that
+trial's fitted feature and target encoders. The trainer receives encoded batches
+as workers finish. Fit-owned sampler actors stop on success and failure; Ray
+remains active.
+By default, a node with C whole available Ray CPUs runs C actors with two native
+threads each, for 2C native sampling threads. Each actor reserves one Ray CPU.
+Available CPUs already exclude the producer's retained CPU and other reservations. Set
+`ComputeClusterConfig(mlops=cfg, sampling_threads=4)` to override the native threads
+per actor while retaining the same actor count. Use an explicit thread count for
+controlled performance comparisons. Seeded uniform neighbor sampling does not
+include thread count in its random seed. When no other remote CPU is free, the
+serial preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its
+sampler state and retains the preparation actor for subsequent operations.
+Training, validation, test, and prediction use remote sampling with zero
+DataLoader subprocess workers and completion-order delivery. Evaluation and
+prediction batches retain their primary keys and timestamps. Standalone evaluation
+and prediction own sampler pools for their full execution; prediction publishes
+its own ingested extension bound to the selected snapshot. Cluster prediction
+currently requires `Trainer.predict(..., num_workers=1)`: this is one scorer
+process using all sampler actors. Additional scorer subprocesses are rejected.
+Auxiliary RHS loaders and explanations retain their local paths, so graph artifacts
+must remain available on the driver. Without ComputeCluster, local loader worker
+settings are preserved. Final actor disposal attempts every owned sampler and
+waits for termination independently of other workloads' CPU reservations. Disposal
+failures log warnings and leave successful results or original training errors
+intact. A producer whose sampling state cannot be released is marked for replacement
+before the next operation. Sampling failures and drain failures after an otherwise
+successful phase still fail the operation; a drain failure during error handling
+is logged without replacing the original error.
+
+On Databricks, initialize Ray on the intended compute before calling
+`kumo.configure`. Install matching `kumo-engine[cluster,databricks]` and native
+builds on the driver and workers. A shared volume can hold the artifact root:
+`cfg = kumo.MLOps((databricks, "/Volumes/main/kumo/artifacts"), on_error="raise")`.
+After configuration, use the same snapshot, training-table, and `Trainer.fit()`
+calls above. Samplers return HeteroData directly through Ray. A registered tensor
+codec exposes each tensor's logical CPU bytes through NumPy, avoiding PyTorch
+storage pickling and graph packing. On receipt, each tensor copies its logical
+bytes into private, writable CPU storage. Retained metric targets do not pin Ray
+batch buffers, and in-place writes cannot modify stored objects. Matching builds
+are required across the cluster.
+Built-in text vocabularies accompany fitted encoders so samplers
+can tokenize without trainer-local model files or embedding vectors. Engine
+negatives retain native default randomness unless an explicit negative seed is set.
+CPU smoke validation at `3589706c21` passed on Databricks Runtime 17.3 LTS ML
+with three `i3.xlarge` workers and one `i3.xlarge` driver, using Ray 2.60.0 and
+Torch 2.7.0. It covered sampling and encoding on all three workers, both refits,
+sampler cleanup, and prediction from the reloaded model. The test selected
+`faiss-cpu==1.14.3` in place of the wheel's Linux GPU Faiss dependency and retained
+conflicts among preinstalled image packages. Other runtime and GPU profiles
+require separate validation.
+
 Matching concurrent snapshot and fit-ingestion requests share work. Valid publications are
 reused on retries. Snapshot identity includes timestamp precision and source
 recording; unknown source versions select fresh snapshots. The snapshot export
@@ -166,10 +220,12 @@ cluster. For subsequent Ray tasks, pass `cluster.handle` and
 that joined after publication. Call `kumo.shutdown_compute_cluster()` to stop
 owned actors and clear configuration. Ray and stored artifacts are retained.
 
-The opt-in smoke test starts a local Ray cluster with multiple logical nodes:
+The integration tests start a local Ray cluster with multiple logical nodes.
+Ray is included in the repository test dependencies and installed by `uv sync`:
 
 ```bash
-KUMO_RAY_INTEGRATION=1 .venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+.venv/bin/python -m pytest packages/kumo-engine/test/test_compute_cluster.py -k multinode
+.venv/bin/python -m pytest packages/kumo-engine/test/test_remote_sampling.py
 ```
 
 ## Next Steps
