@@ -23,6 +23,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from multiprocessing import queues as mp_queues
 from multiprocessing.reduction import ForkingPickler
 from typing import Any, Self, cast
@@ -44,7 +45,6 @@ from kumo_core.diskgraph.remote_loader import _RemoteIterator
 from kumo_core.diskgraph.runtime_adapter import (
     FeatureSchema,
     MapperBank,
-    engine_int64_to_ns,
     runtime_batch_to_hetero,
 )
 from kumo_core.encoders.target.base import TargetEncoder
@@ -1841,13 +1841,23 @@ class RemoteDataLoader(DataLoader[HeteroData]):
         """Return a loader whose requests will be drained on context exit."""
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(
+        self, _exc_type: object, error: BaseException | None, _traceback: object
+    ) -> None:
         """Close the loader on normal exit or an exception.
 
         Args:
-            *_exc: Context manager exception information.
+            _exc_type: Type of the exception raised in the context.
+            error: Exception raised in the context, if any.
+            _traceback: Traceback for the exception.
         """
-        self.close()
+        try:
+            self.close()
+        except Exception as cleanup_error:
+            if error is None:
+                raise
+            error.add_note(f"Remote sampling cleanup also failed: {cleanup_error!r}")
+            logger.warning("Remote loader cleanup failed", exc_info=True)
 
 
 def _exit_when_parent_exits() -> None:
@@ -2314,10 +2324,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
     # RHS dataloaders for the two-tower MIPS structure: seed [0, num_rhs) of the
     # target type at the stage's FIXED query time via the engine's NodeRange mode.
     #
-    # MIPS-ordering contract: init_mips_structure cats batches in order assuming
-    # row i == node-id i, so seeds must be [0, num_rhs) with no gaps/reorder/drop
-    # (num_workers=0, no shuffle/drop_last/replay; enforced by
-    # _assert_rhs_loader_ordering).
+    # Every catalog node must be seeded once. MIPS places embeddings by node ID.
 
     def rhs_val_dataloader(self) -> DataLoader:
         """RHS MIPS dataloader for VAL — fixed seed time = ``val_time``."""
@@ -2398,32 +2405,10 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         ns = int(seed_time.reshape(-1)[0].item())
         return ns // _NP_UNIT_TO_NS_DIVISOR[self.index_np_time_unit]
 
-    @staticmethod
-    def _assert_rhs_loader_ordering(loader: DataLoader) -> None:
-        """Guard the MIPS-ordering contract (row i == node-id i): single worker,
-        no shuffle, no dropped tail."""
-        if loader.num_workers != 0:
-            raise AssertionError(
-                "RHS MIPS dataloader requires num_workers=0 (in-order, single "
-                f"shard) for the position==node-id contract; got "
-                f"{loader.num_workers}")
-        ds = loader.dataset
-        if getattr(ds, "shuffle", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not shuffle (position==node-id)")
-        if getattr(ds, "drop_last", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not drop the last partial batch "
-                "(it would truncate the RHS index)")
-        if getattr(ds, "replay", False):
-            raise AssertionError(
-                "RHS MIPS dataloader must not use the train replay path")
-
     def _make_rhs_dataloader(self, seed_time: "Any | None",
                              stage: str) -> DataLoader:
         """Build a NodeRange RHS dataloader seeding ``[0, num_rhs)`` of the
-        target node type at a fixed ``seed_time``. See the MIPS-ordering
-        contract block above."""
+        target node type at a fixed ``seed_time``."""
         target_node_type = self.task_manifest.target_node_type
         num_rhs = _num_nodes_for_type(self.task_manifest.graph_runtime_metadata,
                                       target_node_type)
@@ -2451,12 +2436,17 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             'rhs_seed_time': rhs_seed_time,
             **self._pseudo_time_options(stage),
         }
+        backend = self.sampling_backend
+        if backend is not None and backend.engine_seed != self.base_seed:
+            raise SamplingContractError(
+                "DataModule seed differs from sampler engine seed"
+            )
+        # Retrieval identifies catalog rows by node ID.
         iterable = DiskgraphTaskBatchIterable(
             manifest_path=self.task_manifest.runtime_manifest_path,
             stage=rhs_open_stage,
             sampling_plan=self.sampling_plan,
-            # NodeRange RHS collates through ``_to_hetero`` (attach_pkeys=True).
-            projections=self._feature_projection(attach_pkeys=True),
+            projections=self._feature_projection(attach_pkeys=False),
             batch_size=batch_size,
             shuffle=False,
             drop_last=False,
@@ -2466,41 +2456,38 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
             max_batches=None,
             replay=False,
             runtime_options=runtime_options,
+            sampling_backend=backend,
+            sampling_prefetch_factor=(
+                self.prefetch_factor if self.prefetch_factor is not None else 2
+            ),
         )
-        loader = DataLoader(
+        collate_fn = partial(self._rhs_to_hetero, target_node_type=target_node_type)
+        if backend is not None:
+            # The anchor iterator may already be prefetching on these actors.
+            # Keep its requests active while the RHS pass builds the index.
+            iterable._remote_loaders = self._remote_loaders
+            return RemoteDataLoader(
+                iterable, collate_fn=collate_fn, pin_memory=self.pin_memory
+            )
+
+        # Avoid overlapping the main stage's local subprocess pool.
+        return DataLoader(
             iterable,
             batch_size=None,
             num_workers=0,
             pin_memory=self.pin_memory,
             persistent_workers=False,
-            collate_fn=lambda batch: self._rhs_to_hetero(
-                batch, target_node_type),
+            collate_fn=collate_fn,
         )
-        self._assert_rhs_loader_ordering(loader)
-        return loader
 
-    def _rhs_to_hetero(self, batch: RuntimeBatch, target_node_type: str) -> Any:
-        """Collate a NodeRange RHS batch, stamping ``seed_time`` onto the TARGET
-        block. The shared adapter mirrors ``seed_time`` only onto the LHS seed
-        type, but ``init_mips_structure`` reads it off ``batch[rhs_name]`` (the
-        target type), which differs from the LHS seed type in real two-tower
-        topologies (e.g. User -> Item)."""
-        import pyarrow as pa
-
-        hetero = self._to_hetero(batch)
-        seed_ts = batch.task.seed_timestamps
-        if seed_ts is not None and target_node_type in hetero.node_types:
-            block = hetero[target_node_type]
-            if "seed_time" not in block:
-                if isinstance(seed_ts, pa.ChunkedArray):
-                    seed_ts = seed_ts.combine_chunks()
-                if isinstance(seed_ts, pa.Array):
-                    # Engine-unit -> ns (Kumo canonical), matching the seed_time
-                    # the shared adapter stamps on the LHS seed block.
-                    seed_ts = engine_int64_to_ns(seed_ts,
-                                                 self.index_np_time_unit)
-                    seed_ts = seed_ts.to_numpy(zero_copy_only=False)
-                block.seed_time = torch.as_tensor(seed_ts, dtype=torch.long)
+    def _rhs_to_hetero(
+        self, batch: RuntimeBatch | HeteroData, *, target_node_type: str
+    ) -> HeteroData:
+        """Expose the encoded NodeRange seed time on the RHS node block."""
+        hetero = self._to_hetero(batch, attach_pkeys=False)
+        seed_time = hetero[self._train_table_name].get("seed_time")
+        if seed_time is not None and target_node_type in hetero.node_types:
+            hetero[target_node_type].seed_time = seed_time
         return hetero
 
     def _make_dataloader(

@@ -142,8 +142,8 @@ and encodes; the trainer receives HeteroData directly through Ray, using a custo
 CPU tensor codec backed by Ray's NumPy transport. Each received tensor owns
 private, writable storage, so retained metric targets cannot pin a whole Ray
 batch. `DiskgraphLightningDataModule` can use an asynchronous
-in-process loader for remote training, validation, test, and prediction.
-Auxiliary RHS and explanation loaders retain their local paths.
+in-process loader for remote training, validation, test, prediction, and
+two-tower RHS catalog sampling. Explanation loaders run locally.
 
 ## Development and validation
 
