@@ -628,11 +628,13 @@ row per event read for a sample:
 - `key`: the source primary key in its declared Arrow type, or, for a
   keyless table, the engine's row ID. Keyless IDs are stable for one index
   on one engine, not across engines. When the components of one input key
-  their tables with different types, keys are strings.
+  their tables with different types, keys are strings, with binary keys in
+  hex.
 - `time`: the event time, in `Batch.metadata["timestamp_unit"]`
   (seconds when absent).
 - `excluded`: true for an event the engine returned but the input left
-  out under its `max_events`/`keep` limit or `missing="skip_event"`.
+  out under its `max_events`/`keep` limit or `missing="skip_event"`,
+  or whose every token a `Flatten` history dropped.
 
 Included events come first, ordered by `row`. Events an engine never read,
 for example those beyond an `EventSpec` `limit`, are not listed.

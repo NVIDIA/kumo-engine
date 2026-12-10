@@ -296,3 +296,91 @@ def test_unsupported_routes_are_refused(tmp_path, options, message):
         with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
             with pytest.raises(ValueError, match=message):
                 task.batches(**{"provenance": True, **options})
+
+
+@pytest.mark.parametrize("engine,output_format", ROUTES)
+def test_events_that_lose_every_token_are_excluded(tmp_path, engine, output_format):
+    (batch,) = _batches(_contract(), engine, tmp_path, output_format=output_format, provenance=True)
+    events = batch.metadata["provenance"].events["stream"]
+    included = events.filter(pa.compute.invert(events["excluded"]))
+    # Flatten(max_tokens=7) drops whole events; only events with a token stay included.
+    assert set(included["row"].to_pylist()) == set(
+        batch.inputs["stream"]["source_event_indices"].tolist()
+    )
+    # Both users' 11 events are read; the 7-token budget keeps 3 per user.
+    assert (events.num_rows, included.num_rows) == (11, 6)
+
+
+def _keyed(tmp_path, engine, keys: dict[str, pa.Array], types: dict[str, api.DType]):
+    """The base contract with ``orders`` and ``visits`` re-keyed."""
+    tables = {
+        name: table.set_column(0, "id", keys[name]) if name in keys else table
+        for name, table in TABLES.items()
+    }
+    schema = api.DataSchema(
+        tables=(
+            next(table for table in SCHEMA.tables if table.name == "users"),
+            *(
+                api.TableSpec(
+                    name, "id", {**_event_columns("string"), "id": types[name]}, time_column="time"
+                )
+                for name in ("orders", "visits")
+            ),
+        ),
+        relations=SCHEMA.relations,
+    )
+    contract = api.DataLoaderSpec(schema, SAMPLE, _contract().batch)
+    if engine == "in_memory":
+        dataset = api.Dataset({n: api.InMemoryRows(t.to_pylist()) for n, t in tables.items()})
+        anchors = api.AnchorTable(
+            api.InMemoryRows([{"id": 1, "at": AT}, {"id": 2, "at": AT}]), "id", "at"
+        )
+        bound = api.InMemoryEngine()
+    else:
+        pytest.importorskip("diskgraph")
+        sources = {}
+        for name, table in tables.items():
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+            sources[name] = api.Parquet(str(tmp_path / f"{name}.parquet"))
+        pq.write_table(pa.table({"id": [1, 2], "at": [AT, AT]}), tmp_path / "anchors.parquet")
+        anchors = api.AnchorTable(api.Parquet(str(tmp_path / "anchors.parquet")), "id", "at")
+        dataset, bound = api.Dataset(sources), api.DiskGraphEngine(num_threads=1, num_shards=1)
+    return contract, dataset, anchors, bound
+
+
+@pytest.mark.parametrize("engine,output_format", ROUTES)
+def test_uint64_keys_keep_their_type(tmp_path, engine, output_format):
+    big = [2**63 + i for i in range(8)]
+    keys = {
+        "orders": pa.array(big, pa.uint64()),
+        "visits": pa.array([2**64 - 3, 2**64 - 2, 2**64 - 1], pa.uint64()),
+    }
+    uint64 = api.DType("uint64")
+    contract, dataset, anchors, bound = _keyed(
+        tmp_path, engine, keys, {"orders": uint64, "visits": uint64}
+    )
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.batches(output_format=output_format, provenance=True)
+    events = batch.metadata["provenance"].events["history"]
+    assert events.schema.field("key").type == pa.uint64()
+    assert set(events["key"].to_pylist()) <= set(big) | set(keys["visits"].to_pylist())
+
+
+def test_mixed_binary_keys_are_hex_strings(tmp_path):
+    # DiskGraph has no binary keys.
+    engine, output_format = "in_memory", "inspectable"
+    keys = {"orders": pa.array([f"o{i}".encode() for i in range(8)], pa.binary())}
+    contract, dataset, anchors, bound = _keyed(
+        tmp_path,
+        engine,
+        keys,
+        {"orders": api.DType("bytes"), "visits": api.DType("int64")},
+    )
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.batches(output_format=output_format, provenance=True)
+    rows = batch.metadata["provenance"].events["history"].to_pylist()
+    orders = {bytes.fromhex(row["key"]) for row in rows if row["table"] == "orders"}
+    assert orders <= {f"o{i}".encode() for i in range(8)} and orders
+    assert {row["key"] for row in rows if row["table"] == "visits"} <= {"100", "101", "102"}

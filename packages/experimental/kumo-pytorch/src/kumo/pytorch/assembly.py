@@ -189,11 +189,15 @@ def _identity(*parts: str) -> str:
 class _RowOrigin:
     """Every event row an input read, before its own limits, for provenance.
 
-    ``retained`` maps each retained row of the owning `_Rows` to its read row.
+    ``components`` indexes ``names``. ``keys`` is a list with one key per read
+    row, or a tuple with one Arrow array per name when rows are grouped by
+    component in ``names`` order. ``retained`` maps each retained row of the
+    owning `_Rows` to its read row.
     """
 
     owners: np.ndarray
     components: np.ndarray
+    names: tuple[str, ...]
     keys: Any
     times: Any
     retained: np.ndarray
@@ -233,23 +237,52 @@ class _Rows:
         )
 
 
-def _concat_keys(parts: Sequence[Any]) -> Any:
-    """One key array; components keyed by different types fall back to strings."""
+def _key_strings(keys: Any) -> Any:
+    """Keys as strings, binary keys as hex, so `Task.source_rows` can decode them."""
     import pyarrow as pa
 
-    parts = [part.combine_chunks() if isinstance(part, pa.ChunkedArray) else part for part in parts]
-    if len({part.type for part in parts}) > 1:
-        parts = [part.cast(pa.string()) for part in parts]
-    return pa.concat_arrays(parts) if parts else pa.array([], type=pa.null())
+    if pa.types.is_binary(keys.type) or pa.types.is_large_binary(keys.type):
+        return pa.array(
+            [None if key is None else key.hex() for key in keys.to_pylist()], pa.string()
+        )
+    return keys.cast(pa.string())
 
 
-def _key_array(keys: Sequence[Any]) -> Any:
+def _typed_keys(origin: _RowOrigin, take: np.ndarray | None, types: Sequence[Any]) -> Any:
+    """Keys of the ``take`` read rows, each in its component's declared type.
+
+    ``types`` gives the Arrow key type per ``origin.names`` entry, or ``None``
+    to infer it. Components keyed by different types give strings.
+    """
     import pyarrow as pa
+    import pyarrow.compute as pc
 
-    try:
-        return pa.array(keys)
-    except (pa.ArrowInvalid, pa.ArrowTypeError):
-        return pa.array([None if key is None else str(key) for key in keys], type=pa.string())
+    mixed = len({str(item) for item in types}) > 1
+    if isinstance(origin.keys, tuple):
+        parts = [
+            part.cast(dtype) if dtype is not None and part.type != dtype else part
+            for part, dtype in zip(origin.keys, types, strict=True)
+        ]
+        if mixed:
+            parts = [_key_strings(part) for part in parts]
+        if not parts:
+            return pa.array([], type=pa.null())
+        keys = pa.concat_arrays(parts) if len(parts) > 1 else parts[0]
+        return keys if take is None else pc.take(keys, pa.array(take))
+    rows = np.arange(len(origin.owners)) if take is None else take
+    if not mixed:
+        return pa.array([origin.keys[row] for row in rows.tolist()], type=types[0])
+    codes = origin.components[rows]
+    order, parts = [], []
+    for code, dtype in enumerate(types):
+        where = np.flatnonzero(codes == code)
+        order.append(where)
+        parts.append(
+            _key_strings(pa.array([origin.keys[row] for row in rows[where].tolist()], type=dtype))
+        )
+    inverse = np.empty(len(rows), dtype=np.int64)
+    inverse[np.concatenate(order)] = np.arange(len(rows))
+    return pc.take(pa.concat_arrays(parts), pa.array(inverse))
 
 
 def _record_rows(
@@ -296,22 +329,24 @@ def _record_rows(
                 (event for event in events if event.source in source.events),
                 key=lambda event: (event.timestamp, source.events.index(event.source)),
             )
-            first = len(read)
             if provenance:
+                span = range(len(read), len(read) + len(events))
                 read.extend((owner, event) for event in events)
-            span = range(len(events))
+                if source.max_events is not None:
+                    span = (
+                        span[-source.max_events :]
+                        if source.keep == "last"
+                        else span[: source.max_events]
+                    )
+                retained.extend(span[::-1] if source.order == "descending" else span)
             if source.max_events is not None:
-                span = (
-                    span[-source.max_events :]
+                events = (
+                    events[-source.max_events :]
                     if source.keep == "last"
-                    else span[: source.max_events]
+                    else events[: source.max_events]
                 )
-                events = events[span.start : span.stop]
             if source.order == "descending":
                 events.reverse()
-                span = span[::-1]
-            if provenance:
-                retained.extend(first + index for index in span)
             rows = [(event.source, event.fields) for event in events]
         lengths.append(len(rows))
         for name, row in rows:
@@ -347,10 +382,14 @@ def _record_rows(
         )
     origin = None
     if provenance and isinstance(source, EventSource):
+        codes: dict[str, int] = {}
         origin = _RowOrigin(
             owners=np.asarray([owner for owner, _ in read], dtype=np.int64),
-            components=np.asarray([event.source for _, event in read], dtype=object),
-            keys=_key_array([event.key for _, event in read]),
+            components=np.asarray(
+                [codes.setdefault(event.source, len(codes)) for _, event in read], dtype=np.int64
+            ),
+            names=tuple(codes),
+            keys=[event.key for _, event in read],
             times=pa.array([event.timestamp for _, event in read], type=pa.int64()),
             retained=np.asarray(retained, dtype=np.int64),
         )
@@ -370,16 +409,21 @@ def _model_origin(
     import pyarrow as pa
 
     owners, components, keys, times = [], [], [], []
-    for name, sequence in sequences:
+    for code, (_name, sequence) in enumerate(sequences):
         counts = np.diff(sequence.offsets.to_numpy(zero_copy_only=False).astype(np.int64))
         owners.append(np.repeat(np.arange(batch_size), counts))
-        components.append(np.full(len(sequence.timestamps), name, dtype=object))
-        keys.append(pa.nulls(len(sequence.timestamps)) if sequence.keys is None else sequence.keys)
+        components.append(np.full(len(sequence.timestamps), code, dtype=np.int64))
+        # DiskGraph defers decoding keys until provenance asks for them.
+        read = sequence.keys() if callable(sequence.keys) else sequence.keys
+        if read is None:
+            read = pa.nulls(len(sequence.timestamps))
+        keys.append(read.combine_chunks() if isinstance(read, pa.ChunkedArray) else read)
         times.append(sequence.timestamps.cast(pa.int64()))
     return _RowOrigin(
         owners=np.concatenate(owners) if owners else np.empty(0, dtype=np.int64),
-        components=np.concatenate(components) if components else np.empty(0, dtype=object),
-        keys=_concat_keys(keys),
+        components=np.concatenate(components) if components else np.empty(0, dtype=np.int64),
+        names=tuple(name for name, _ in sequences),
+        keys=tuple(keys),
         times=pa.concat_arrays(times) if times else pa.array([], type=pa.int64()),
         retained=np.asarray(retained, dtype=np.int64),
     )
@@ -438,7 +482,7 @@ def _model_rows(
                     )
                 )
             counts = np.diff(boundaries)
-            take = np.arange(len(times))
+            take = None
             if source.max_events is not None and bool((counts > source.max_events).any()):
                 kept = np.minimum(counts, source.max_events)
                 starts = boundaries[:-1] + (
@@ -457,7 +501,11 @@ def _model_rows(
                 boundaries=boundaries,
                 columns=columns,
                 sources=np.full(int(boundaries[-1]), name, dtype=object),
-                origin=_model_origin(sequences, values.batch_size, take) if provenance else None,
+                origin=_model_origin(
+                    sequences, values.batch_size, np.arange(len(times)) if take is None else take
+                )
+                if provenance
+                else None,
             )
     merge_key = (tuple(source.events), source.max_events, source.keep, source.order)
     premerged = getattr(values, "merged_events", {}).get(merge_key)
@@ -1444,57 +1492,55 @@ def _masked_layout(targets, boundaries, layout, *, source_indices=None):
             targets[name]["offsets"] = torch.from_numpy(boundaries.copy())
 
 
-def _event_provenance(rows: _Rows, tables: Mapping[str, tuple[str | None, Any]]) -> Any:
-    """One row per event read for a sample: retained events by row, then excluded."""
+def _event_provenance(
+    rows: _Rows, tables: Mapping[str, tuple[str | None, Any]], alive: np.ndarray | None = None
+) -> Any:
+    """One row per event read for a sample: retained events by row, then excluded.
+
+    ``alive`` marks the retained rows that kept at least one token; the others
+    count as excluded.
+    """
     import pyarrow as pa
     import pyarrow.compute as pc
 
     origin = rows.origin
     lengths = np.diff(rows.boundaries)
-    excluded = np.setdiff1d(np.arange(len(origin.owners)), origin.retained)
-    excluded = excluded[
-        np.lexsort(
-            (
-                excluded,
-                origin.components[excluded].astype(str),
-                pa.array(origin.times).to_numpy(zero_copy_only=False)[excluded],
-                origin.owners[excluded],
+    row = np.arange(rows.size)
+    sample = np.repeat(np.arange(len(lengths)), lengths)
+    position = row - np.repeat(rows.boundaries[:-1], lengths)
+    kept = origin.retained
+    if alive is not None and not alive.all():
+        row, sample, position, kept = row[alive], sample[alive], position[alive], kept[alive]
+    excluded = np.ones(len(origin.owners), dtype=bool)
+    excluded[kept] = False
+    excluded = np.flatnonzero(excluded)
+    if len(excluded):
+        times = pa.array(origin.times).to_numpy(zero_copy_only=False)
+        excluded = excluded[
+            np.lexsort(
+                (excluded, origin.components[excluded], times[excluded], origin.owners[excluded])
             )
-        )
-    ]
-    take = pa.array(np.concatenate((origin.retained, excluded)).astype(np.int64))
+        ]
+        take = np.concatenate((kept, excluded))
+    else:
+        take = None if np.array_equal(kept, np.arange(len(kept))) else kept
+    codes = origin.components if take is None else origin.components[take]
+    hidden = np.zeros(len(codes), dtype=bool)
+    hidden[len(kept) :] = True
     missing = np.zeros(len(excluded), dtype=np.int64)
-    hidden = np.concatenate((np.zeros(rows.size, dtype=bool), np.ones(len(excluded), dtype=bool)))
-    components = origin.components[take.to_numpy()]
-    keys = pc.take(origin.keys, take)
-    key_types = {tables.get(component, (None, None))[1] for component in set(components)}
-    if len(key_types) == 1 and None not in key_types and keys.type != next(iter(key_types)):
-        try:
-            keys = keys.cast(next(iter(key_types)))
-        except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
-            pass
+    names = pa.array(origin.names, type=pa.string())
+    sources = pa.array([tables.get(name, (None, None))[0] for name in origin.names], pa.string())
+    key_types = [tables.get(name, (None, None))[1] for name in origin.names]
+    indices = pa.array(codes)
     return pa.table(
         {
-            "sample": pa.array(
-                np.concatenate(
-                    (np.repeat(np.arange(len(lengths)), lengths), origin.owners[excluded])
-                ),
-                type=pa.int64(),
-            ),
-            "row": pa.array(np.concatenate((np.arange(rows.size), missing)), mask=hidden),
-            "position": pa.array(
-                np.concatenate(
-                    (np.arange(rows.size) - np.repeat(rows.boundaries[:-1], lengths), missing)
-                ),
-                mask=hidden,
-            ),
-            "component": pa.array(components.tolist(), type=pa.string()),
-            "table": pa.array(
-                [tables.get(component, (None, None))[0] for component in components],
-                type=pa.string(),
-            ),
-            "key": keys,
-            "time": pc.take(origin.times, take),
+            "sample": pa.array(np.concatenate((sample, origin.owners[excluded])), pa.int64()),
+            "row": pa.array(np.concatenate((row, missing)), mask=hidden),
+            "position": pa.array(np.concatenate((position, missing)), mask=hidden),
+            "component": pc.take(names, indices),
+            "table": pc.take(sources, indices),
+            "key": _typed_keys(origin, take, key_types),
+            "time": origin.times if take is None else pc.take(origin.times, pa.array(take)),
             "excluded": pa.array(hidden),
         }
     )
@@ -1514,15 +1560,24 @@ def _token_output(
     epoch=0,
     field_slots: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Encode one token input; ``field_slots`` receives its per-token field index."""
+    """Encode one token input.
+
+    ``field_slots`` receives its per-token field index and, for a flattened
+    history, the rows that kept a token.
+    """
     group = prepared.spec.representation
     tokens = _token_rows(name, prepared, rows, state, model=model)
 
-    def record_slots(tokens: TokenRows, layout: Any) -> None:
+    def record_slots(tokens: TokenRows, layout: Any, flattened: bool = False) -> None:
         if field_slots is not None:
-            field_slots[name] = layout_array(
+            slots = layout_array(
                 torch.from_numpy(tokens.slots.copy()), tokens.boundaries, layout, fill=-1
             )
+            alive = None
+            if flattened:
+                alive = np.zeros(rows.size, dtype=bool)
+                alive[tokens.events[tokens.events >= 0]] = True
+            field_slots[name] = (slots, alive)
 
     space_name = (
         group.row.id_space if isinstance(group.row, Composite) else group.fields[0].id_space
@@ -1588,7 +1643,7 @@ def _token_output(
             answers["values"][~answers["valid"]] = -100
             targets[target_name] = answers
             tokens = tokens.select(indices, new_bounds)
-        record_slots(tokens, prepared.spec.layout)
+        record_slots(tokens, prepared.spec.layout, flattened=True)
         return tokens.output(
             prepared.spec.layout,
             pad=pad,
@@ -2600,11 +2655,16 @@ class PreparedBatchPlan:
 
     def _provenance(self, rows: Mapping[str, _Rows], field_slots: Mapping[str, Any]) -> Provenance:
         tables = self._provenance_tables()
-        events = {
-            name: _event_provenance(rows[name], tables)
-            for name in self._prepared_inputs
-            if name in rows and rows[name].origin is not None
-        }
+        events, built = {}, {}
+        for name in self._prepared_inputs:
+            if name not in rows or rows[name].origin is None:
+                continue
+            alive = field_slots.get(name, (None, None))[1]
+            # An input and its `EventsOf` followers share rows: build their table once.
+            key = (id(rows[name]), None if alive is None else name)
+            if key not in built:
+                built[key] = _event_provenance(rows[name], tables, alive)
+            events[name] = built[key]
         tokens = {
             name: TokenProvenance(
                 field_slots=slots,
@@ -2613,14 +2673,19 @@ class PreparedBatchPlan:
                 ),
                 columns=self._provenance_columns(name, tables),
             )
-            for name, slots in field_slots.items()
+            for name, (slots, _alive) in field_slots.items()
         }
         return Provenance(events=events, tokens=tokens)
 
     def _provenance_tables(self) -> dict[str, tuple[str | None, Any]]:
         """Each event component's source table and primary-key Arrow type."""
+        import pyarrow as pa
+
         from kumo.pytorch.contract.sample import destination_table
 
+        cached = self.__dict__.get("_provenance_tables_cache")
+        if cached is not None:
+            return cached
         schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
         result: dict[str, tuple[str | None, Any]] = {}
         for specs in (self.sample.events, self.sample.current_events):
@@ -2629,9 +2694,12 @@ class PreparedBatchPlan:
                 if schema is not None:
                     table = destination_table(schema, self.sample.entity.table, event.rows.path)
                     definition = next(item for item in schema.tables if item.name == table)
-                    if definition.primary_key is not None:
+                    if definition.primary_key is None:
+                        key_type = pa.int64()  # the engine's row ID
+                    elif definition.columns.get(definition.primary_key) is not None:
                         key_type = definition.columns[definition.primary_key].to_arrow()
                 result.setdefault(component, (table, key_type))
+        self.__dict__["_provenance_tables_cache"] = result
         return result
 
     def _provenance_columns(

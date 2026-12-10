@@ -15,6 +15,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace as dataclass_replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1839,7 +1840,9 @@ class DiskGraphSource:
             primary_keys = (
                 self._result_column(columns, output.primary_key)
                 if output.primary_key is not None
-                else sequence["node_ids"]
+                else np.asarray(sequence["node_ids"])
+                if sequence.get("node_ids") is not None
+                else None
             )
             for anchor, cutoff in enumerate(cutoffs):
                 start, stop = offsets[anchor : anchor + 2]
@@ -1872,7 +1875,6 @@ class DiskGraphSource:
                     timestamp = timestamps[row]
                     if timestamp is None:
                         raise RuntimeError("event sequence row has no timestamp")
-                    key = primary_keys[row]
                     event = Event(
                         output.logical_name,
                         int(timestamp),
@@ -1886,7 +1888,7 @@ class DiskGraphSource:
                                 self.schema, spec.entity.table, output.spec.rows.path
                             ),
                         ),
-                        key=key.as_py() if hasattr(key, "as_py") else key,
+                        key=primary_keys[row],
                     )
                     events[anchor].append(
                         (
@@ -1984,8 +1986,10 @@ class DiskGraphSource:
                     else self._model_field(field, batch, offsets, timestamps, cutoffs, table)
                 )
             if output.kind == "event":
+                # Decoded only when provenance reads them.
                 keys = (
-                    self._decode_decimal_array(
+                    partial(
+                        self._decode_decimal_array,
                         table,
                         output.primary_key,
                         batch.column(batch.schema.get_field_index(output.primary_key)),
