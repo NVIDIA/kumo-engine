@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from kumoapi.plugin import SnapshotStore, _Handle
 
 from kumo._managed_paths import _ManagedIndexPaths, _SnapshotPaths
+from kumo_core.diskgraph.metadata import resolve_index_metadata_path
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +133,8 @@ class LocalSnapshotStore:
                 raise ValueError("snapshot reference must name an index_build_id")
             paths = _ManagedIndexPaths(build_id, root=Path(self.config.root))
             if paths.index_dir.exists():
-                metadata = _read_json_object(paths.index_dir / "index_metadata.json")
+                metadata = _read_json_object(
+                    resolve_index_metadata_path(paths.index_dir))
                 if metadata.get("index_build_id") != build_id:
                     raise ValueError("managed index build ID mismatch")
                 return str(paths.index_dir)
@@ -193,7 +195,8 @@ class LocalSnapshotStore:
             raise ValueError("imported snapshot has an invalid index_build_id")
         path = _ManagedIndexPaths(build_id, root=Path(self.config.root)).index_dir
         try:
-            if _read_json_object(path / "index_metadata.json").get("index_build_id") != build_id:
+            if _read_json_object(
+                    resolve_index_metadata_path(path)).get("index_build_id") != build_id:
                 return None
             self._verify_path(str(path))
         except (DiskgraphCorruptionError, DiskgraphSnapshotError,
@@ -214,7 +217,8 @@ class LocalSnapshotStore:
 
         source = Path(result.index_path)
         self._verify_path(str(source))
-        build_id = _read_json_object(source / "index_metadata.json").get("index_build_id")
+        build_id = _read_json_object(
+            resolve_index_metadata_path(source)).get("index_build_id")
         if build_id is None:
             if source != Path(self.staging_path(handle)):
                 raise ValueError("Import cannot replace a completed legacy snapshot or an ingest checkpoint in place")
@@ -266,7 +270,7 @@ class LocalSnapshotStore:
         """
         self._publication_reference(handle)
         source = Path(result.index_path)
-        metadata = _read_json_object(source / "index_metadata.json")
+        metadata = _read_json_object(resolve_index_metadata_path(source))
         build_id = metadata.get("index_build_id")
         if not isinstance(build_id, str) or not build_id:
             raise DiskgraphSnapshotError("New snapshot has no index_build_id")
@@ -549,7 +553,7 @@ def validate_cached_source_times(output_dir: str) -> None:
     Malformed shapes in the inspected metadata fields are invalid caches.
     No source data is rescanned or cached artifacts modified here.
     """
-    metadata_path = Path(output_dir) / 'index_metadata.json'
+    metadata_path = resolve_index_metadata_path(output_dir)
     if not metadata_path.is_file():
         return  # Structural/missing-artifact validation is a separate check.
     metadata = _read_json_object(metadata_path)

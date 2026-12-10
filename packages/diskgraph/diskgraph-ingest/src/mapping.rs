@@ -429,9 +429,9 @@ pub fn key_type_for_external_parent(
     parent_index_path: &std::path::Path,
     dst_table: &str,
 ) -> Result<KeyType> {
-    use diskgraph_core::metadata::DatasetMetadata;
+    use diskgraph_core::metadata::{resolve_metadata_path, DatasetMetadata};
 
-    let metadata_path = parent_index_path.join("index_metadata.json");
+    let metadata_path = resolve_metadata_path(&parent_index_path.join("index_metadata.json"));
     let bytes = std::fs::read(&metadata_path).map_err(|e| {
         anyhow!(
             "read parent index metadata {}: {e}",
@@ -586,9 +586,9 @@ impl RefResolver {
         parent_index_path: &std::path::Path,
         dst_tables: &[String],
     ) -> Result<Self> {
-        use diskgraph_core::metadata::DatasetMetadata;
+        use diskgraph_core::metadata::{resolve_metadata_path, DatasetMetadata};
 
-        let meta_path = parent_index_path.join("index_metadata.json");
+        let meta_path = resolve_metadata_path(&parent_index_path.join("index_metadata.json"));
         let bytes = std::fs::read(&meta_path)
             .map_err(|e| anyhow!("RefResolver: read parent metadata {}: {e}", meta_path.display()))?;
         let meta: DatasetMetadata = serde_json::from_slice(&bytes)
@@ -753,7 +753,7 @@ impl PkMembershipVerifier {
 
 /// The ingest-side [`Key`] and `diskgraph_index::pkmap::Key` are structurally
 /// identical but distinct types; bridge them for verification.
-fn to_index_key(key: &Key) -> diskgraph_index::pkmap::Key {
+pub(crate) fn to_index_key(key: &Key) -> diskgraph_index::pkmap::Key {
     use diskgraph_index::pkmap::Key as IndexKey;
     match key {
         Key::Int(v) => IndexKey::Int(*v),

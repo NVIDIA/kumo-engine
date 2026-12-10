@@ -22,7 +22,7 @@ from kumo.engine._artifact_repository import (
 from kumo.engine._mlops import MLOps, resolve
 from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
-from kumo.engine.graph import GraphSnapshot
+from kumo.engine.graph import _DEFAULT_MAX_VERSIONS_PER_NODE, GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
@@ -187,21 +187,49 @@ class _Producer:
         return handle
 
     def snapshot(
-        self, graph: Any, precision: str, record_sources: bool
+        self,
+        graph: Any,
+        precision: str,
+        record_sources: bool,
+        history: Any = None,
+        history_mode: str = "versions",
+        allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
+        mem_budget_mb: int | None = None,
     ) -> ArtifactHandle:
         self.pending.clear()
         targets = dict(self.register())
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             artifact = graph._snapshot_in_root(
-                precision, record_sources, self.settings, (), self._notify
+                precision,
+                record_sources,
+                self.settings,
+                (),
+                self._notify,
+                history=history,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
             )
         return self._finish(artifact, targets)
 
-    def table(self, query: Any, snapshot: ArtifactHandle, plan: Any) -> ArtifactHandle:
+    def table(
+        self,
+        query: Any,
+        snapshot: ArtifactHandle,
+        plan: Any,
+        history_semantics: str = "window_end",
+    ) -> ArtifactHandle:
         replica = self.replica_for(_ray().get_runtime_context().get_node_id())
         local_snapshot = _ray().get(replica.load.remote(snapshot))
 
-        artifact = query._generate_training_table(local_snapshot, plan, self.settings)
+        artifact = query._generate_training_table(
+            local_snapshot,
+            plan,
+            self.settings,
+            history_semantics=history_semantics,
+        )
         handle = ArtifactRepository(self.settings).publish_tt_rows(artifact)
         self.rows[handle] = replace(artifact, _artifact_handle=handle)
         return handle
@@ -437,18 +465,60 @@ class ComputeCluster:
         precision: str,
         record_sources: bool,
         mlops: MLOps | None = None,
+        *,
+        history: Any = None,
+        history_mode: str = "versions",
+        allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
+        mem_budget_mb: int | None = None,
     ) -> Any:
+        from kumo.engine.graph import _normalize_history, _validate_history_options
+
         _validate_generation_mlops(mlops)
+        _validate_history_options(
+            history,
+            history_mode,
+            allow_mutable_fkeys,
+            max_versions_per_node,
+            mem_budget_mb,
+        )
         self._recover()
+        history_key = _normalize_history(history)
         return self._coalesce(
-            ("snapshot", graph.id, precision, record_sources),
+            (
+                "snapshot",
+                graph.id,
+                precision,
+                record_sources,
+                history_key,
+                history_mode,
+                bool(allow_mutable_fkeys),
+                max_versions_per_node,
+            ),
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.snapshot.remote(graph, precision, record_sources))
+                _ray().get(
+                    producer.snapshot.remote(
+                        graph,
+                        precision,
+                        record_sources,
+                        history,
+                        history_mode,
+                        allow_mutable_fkeys,
+                        max_versions_per_node,
+                        mem_budget_mb,
+                    )
+                )
             ),
         )
 
     def table(
-        self, query: Any, snapshot: Any, plan: Any, mlops: MLOps | None = None
+        self,
+        query: Any,
+        snapshot: Any,
+        plan: Any,
+        mlops: MLOps | None = None,
+        *,
+        history_semantics: str = "window_end",
     ) -> Any:
         _validate_generation_mlops(mlops)
         query._require_matching_snapshot(snapshot)
@@ -459,7 +529,9 @@ class ComputeCluster:
         return self._coalesce(
             None,
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.table.remote(query, handle, plan))
+                _ray().get(
+                    producer.table.remote(query, handle, plan, history_semantics)
+                )
             ),
         )
 

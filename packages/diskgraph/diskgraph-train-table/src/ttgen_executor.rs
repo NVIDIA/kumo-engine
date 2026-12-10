@@ -24,7 +24,7 @@ use diskgraph_core::accumulators::{
 };
 use diskgraph_core::time::{dur_from_unit, Abs, Dur, TimeUnit, UnitSystem};
 use diskgraph_core::tt_builder::*;
-use diskgraph_index::graph::GraphIndexReader;
+use diskgraph_index::graph::{GraphIndexReader, TableReader};
 #[cfg(test)]
 use parquet::arrow::ArrowWriter;
 use rayon::prelude::*;
@@ -47,8 +47,9 @@ use crate::split_decider::{
 use crate::split_stats::TargetHistogram;
 use crate::ttgen_accumulator::{hash_i64, hash_str, hash_value, Accumulator};
 use crate::ttgen_filter::{
-    compare_values, eval_row_filter, eval_stage_filter, is_nullish_filter_value,
-    resolve_remote_node,
+    compare_values, eval_row_filter_at_checked, eval_row_filter_on_row_at_checked,
+    eval_stage_filter_at_checked, is_nullish_filter_value, resolve_remote_node_at,
+    visit_matching_versions_anytime_in_window,
 };
 use crate::ttgen_output::{
     BatchMessage, ChannelBatchWriter, ExtraColumnOutput, ExtraValueRef, OutputMode,
@@ -1850,33 +1851,29 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         .and_then(|idx| read_column_i64(&plan.entity_table, entity_node, idx))
         .map(Abs::<U>::from_raw);
 
-    // 2. Pre-resolve entity column values (for filter RHS EntityColumn)
-    let entity_cols: Vec<Option<Value>> = plan
-        .entity_col_indices
-        .iter()
-        .map(|(_, col_idx)| read_column_number(&plan.entity_table, entity_node, *col_idx))
-        .collect();
-    let split_value = plan
-        .split_projection
-        .as_ref()
-        .and_then(|projection| projection.entity_col_idx)
-        .map(|col_idx| {
-            read_column_value_nullable(&plan.entity_table, entity_node, col_idx)
-                .flatten()
-                .unwrap_or_else(|| Value::Str("None".to_string()))
-        });
-
     // 3. Entity-level filter
     //    When lag_timesteps > 0, don't skip entities that fail the filter.
     //    Instead, emit rows with entity_include_bit = false (needed for
     //    autoregressive lag features in the ML model).
-    let entity_include_bit = match plan.entity_filter {
-        Some(ref filter) => eval_row_filter(filter, entity_node, &plan.entity_table, &entity_cols),
-        None => true,
+    let base = node_row(&plan.entity_table, entity_node);
+    let mut entity_rows = if plan.entity_table.has_versions() {
+        VersionedRow::new(&plan.entity_table, entity_node, base)?
+    } else {
+        None
     };
-    if !entity_include_bit && plan.lag_timesteps <= 0 {
-        return Ok(());
-    }
+    let filter_uses_versioned_data = plan
+        .entity_filter
+        .as_ref()
+        .is_some_and(row_filter_uses_versioned_data);
+    let mut seed = if filter_uses_versioned_data {
+        None
+    } else {
+        let s = entity_seed(plan, entity_node, base, None)?;
+        if entity_rows.is_none() && !s.include && plan.lag_timesteps <= 0 {
+            return Ok(());
+        }
+        Some(s)
+    };
 
     if !plan.has_temporal {
         // Non-temporal: single row per entity.
@@ -1893,13 +1890,29 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
         if !plan.fits_clock(Abs::<U>::from_raw(0)) {
             return Ok(());
         }
+        let mut row = base;
+        let has_entity_rows = entity_rows.is_some();
+        if let Some(rows) = &mut entity_rows {
+            row = rows.row(rows.version(ts.raw())?)?;
+        }
+        if has_entity_rows || filter_uses_versioned_data {
+            let s = entity_seed(plan, entity_node, row, Some(ts.raw()))?;
+            if !s.include && plan.lag_timesteps <= 0 {
+                return Ok(());
+            }
+            seed = Some(s);
+        }
+        let seed = seed.as_ref().expect("entity seed initialized");
         link_frequencies.clear();
         link_split_values.clear();
         if execute_stages(
             plan,
             entity_node,
-            &entity_cols,
+            row,
+            &seed.cols,
+            &seed.cols,
             None,
+            Some(ts.raw()),
             aliases,
             link_frequencies,
             link_split_values,
@@ -1911,8 +1924,8 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
                 aliases,
                 link_frequencies,
                 link_split_values.as_slice(),
-                split_value.as_ref(),
-                entity_include_bit,
+                seed.split_value.as_ref(),
+                seed.include,
                 target_is_numerical,
                 target_is_categorical,
                 target_stype,
@@ -1947,15 +1960,46 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     };
 
     // 5. Iterate valid timestamps
+    let mut seed_version = 0;
     for &ts in timestamps.iter().take(last_valid).skip(first_valid) {
+        let mut row = base;
+        let mut label_cols = None;
+        if let Some(rows) = &mut entity_rows {
+            let version = rows.version(ts.raw())?;
+            if seed.is_none() || version != seed_version || filter_uses_versioned_data {
+                seed = Some(entity_seed(
+                    plan,
+                    entity_node,
+                    rows.row(version)?,
+                    Some(ts.raw()),
+                )?);
+                seed_version = version;
+            }
+            if !seed.as_ref().expect("entity seed initialized").include && plan.lag_timesteps <= 0 {
+                continue;
+            }
+            let label_version = rows.version(plan.label_end(ts).raw())?;
+            row = rows.row(label_version)?;
+            label_cols = (label_version != version).then(|| entity_columns(plan, row));
+        } else if filter_uses_versioned_data {
+            let s = entity_seed(plan, entity_node, base, Some(ts.raw()))?;
+            if !s.include && plan.lag_timesteps <= 0 {
+                continue;
+            }
+            seed = Some(s);
+        }
+        let current_seed = seed.as_ref().expect("entity seed initialized");
         // Execute all stages for this (entity, timestamp)
         link_frequencies.clear();
         link_split_values.clear();
         if execute_stages(
             plan,
             entity_node,
-            &entity_cols,
+            row,
+            &current_seed.cols,
+            label_cols.as_deref().unwrap_or(&current_seed.cols),
             Some(ts),
+            Some(ts.raw()),
             aliases,
             link_frequencies,
             link_split_values,
@@ -1967,8 +2011,8 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
                 aliases,
                 link_frequencies,
                 link_split_values.as_slice(),
-                split_value.as_ref(),
-                entity_include_bit,
+                current_seed.split_value.as_ref(),
+                current_seed.include,
                 target_is_numerical,
                 target_is_categorical,
                 target_stype,
@@ -1983,6 +2027,47 @@ fn execute_entity<U: UnitSystem, D: SplitDecider<U>>(
     }
 
     Ok(())
+}
+
+struct EntitySeed {
+    cols: Vec<Option<Value>>,
+    split_value: Option<Value>,
+    include: bool,
+}
+
+fn entity_seed<U: UnitSystem>(
+    plan: &ResolvedPlan<U>,
+    entity_node: u64,
+    row: Option<&[u8]>,
+    tau: Option<i64>,
+) -> TTGenResult<EntitySeed> {
+    let table = &plan.entity_table;
+    let cols = entity_columns(plan, row);
+    let split_value = plan
+        .split_projection
+        .as_ref()
+        .and_then(|projection| projection.entity_col_idx)
+        .map(|col_idx| {
+            row_column_value(table, row, col_idx).unwrap_or_else(|| Value::Str("None".to_string()))
+        });
+    let include = match plan.entity_filter.as_ref() {
+        Some(filter) => {
+            eval_row_filter_on_row_at_checked(filter, entity_node, table, row, &cols, tau)?
+        }
+        None => true,
+    };
+    Ok(EntitySeed {
+        cols,
+        split_value,
+        include,
+    })
+}
+
+fn entity_columns<U: UnitSystem>(plan: &ResolvedPlan<U>, row: Option<&[u8]>) -> Vec<Option<Value>> {
+    plan.entity_col_indices
+        .iter()
+        .map(|(_, col_idx)| row_column_number(&plan.entity_table, row, *col_idx))
+        .collect()
 }
 
 /// Write the target value(s) for one (entity, timestamp) pair.
@@ -2520,32 +2605,74 @@ fn max_opt_i64(current: Option<i64>, value: i64) -> Option<i64> {
 /// Keep missing values distinguishable until the zero-offset training target
 /// is extracted. Sequence outputs convert their remaining gaps to NaN later.
 fn execute_target_sequence<U: UnitSystem>(
-    _plan: &ResolvedPlan<U>,
+    plan: &ResolvedPlan<U>,
     entity_node: u64,
     entity_cols: &[Option<Value>],
     base_ts: Abs<U>,
     agg: &ResolvedAggregate<U>,
     offsets: &[Dur<U>],
-) -> Vec<Option<Value>> {
+) -> TTGenResult<Vec<Option<Value>>> {
     let mut results = Vec::with_capacity(offsets.len());
-    let can_optimize =
-        agg.path.len() == 1 && matches!(agg.window, Some(ResolvedWindow::Fixed { .. }));
+    let uses_versions = agg.virtual_versions
+        || agg.dst_table.has_versions()
+        || agg
+            .path
+            .iter()
+            .any(|e| e.src_table.edge_versions_for_relation(e.relation_idx).is_some())
+        || agg
+            .row_filter
+            .as_ref()
+            .is_some_and(row_filter_uses_versioned_data)
+        || (plan.entity_table.has_versions()
+            && agg
+                .row_filter
+                .as_ref()
+                .is_some_and(row_filter_uses_entity_column));
+    let can_optimize = !uses_versions
+        && agg.path.len() == 1
+        && matches!(agg.window, Some(ResolvedWindow::Fixed { .. }));
 
     if !can_optimize {
+        let mut entity_scratch = Vec::new();
         for &offset in offsets {
-            let val_opt = base_ts.checked_add(offset).and_then(|shifted_ts| {
-                execute_aggregate(
-                    entity_node,
-                    agg,
-                    entity_cols,
-                    Some(shifted_ts),
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                )
-            });
+            let val_opt = match base_ts.checked_add(offset) {
+                Some(shifted_ts) => {
+                    let shifted_cols_owned = if plan.entity_table.has_versions()
+                        && !plan.entity_col_indices.is_empty()
+                        && agg.row_filter.is_some()
+                    {
+                        let eval_ts = agg
+                            .window
+                            .as_ref()
+                            .and_then(|w| w.bounds(shifted_ts))
+                            .map_or(shifted_ts.raw(), |(_, hi)| hi.raw());
+                        let erow = read_versioned_row_at(
+                            &plan.entity_table,
+                            entity_node,
+                            Some(eval_ts),
+                            &mut entity_scratch,
+                        )?;
+                        Some(entity_columns(plan, erow))
+                    } else {
+                        None
+                    };
+                    let cols_ref = shifted_cols_owned.as_deref().unwrap_or(entity_cols);
+                    execute_aggregate(
+                        plan,
+                        entity_node,
+                        agg,
+                        cols_ref,
+                        Some(shifted_ts),
+                        Some(shifted_ts.raw()),
+                        &mut Vec::new(),
+                        &mut Vec::new(),
+                    )?
+                }
+                None => None,
+            };
             results.push(val_opt);
         }
-        return results;
+        return Ok(results);
     }
 
     let window = agg.window.as_ref().unwrap();
@@ -2554,18 +2681,19 @@ fn execute_target_sequence<U: UnitSystem>(
         .map(|&offset| window.sort_keys(base_ts.checked_add(offset)?))
         .collect::<Option<Vec<SortKeyWindow>>>()
     else {
-        return vec![None; offsets.len()];
+        return Ok(vec![None; offsets.len()]);
     };
     let min_lo = windows.iter().map(|w| w.0).min().unwrap();
     let max_hi = windows.iter().map(|w| w.1).max().unwrap();
     let edge_ref = &agg.path[0];
-    let edges = iter_edge(
+    let edges = iter_edge_at_checked(
         &edge_ref.src_table,
         edge_ref.relation_idx,
         &edge_ref.layout,
         entity_node,
         Some((min_lo, max_hi)),
-    );
+        Some(base_ts.raw()),
+    )?;
     let dst_table = &edge_ref.dst_table;
     let col_idx = agg.target_col_idx.unwrap_or(0);
 
@@ -2590,7 +2718,13 @@ fn execute_target_sequence<U: UnitSystem>(
                 let mut oldest = None;
                 for e in slice.iter().rev() {
                     if let Some(ref f) = agg.row_filter {
-                        if !eval_row_filter(f, e.dst_node, dst_table, entity_cols) {
+                        if !eval_row_filter_at_checked(
+                            f,
+                            e.dst_node,
+                            dst_table,
+                            entity_cols,
+                            Some(base_ts.raw()),
+                        )? {
                             continue;
                         }
                     }
@@ -2605,7 +2739,13 @@ fn execute_target_sequence<U: UnitSystem>(
                 let mut newest = None;
                 for e in slice {
                     if let Some(ref f) = agg.row_filter {
-                        if !eval_row_filter(f, e.dst_node, dst_table, entity_cols) {
+                        if !eval_row_filter_at_checked(
+                            f,
+                            e.dst_node,
+                            dst_table,
+                            entity_cols,
+                            Some(base_ts.raw()),
+                        )? {
                             continue;
                         }
                     }
@@ -2620,7 +2760,13 @@ fn execute_target_sequence<U: UnitSystem>(
                 let mut acc = Accumulator::new(agg.func, agg.limit);
                 for e in slice {
                     if let Some(ref f) = agg.row_filter {
-                        if !eval_row_filter(f, e.dst_node, dst_table, entity_cols) {
+                        if !eval_row_filter_at_checked(
+                            f,
+                            e.dst_node,
+                            dst_table,
+                            entity_cols,
+                            Some(base_ts.raw()),
+                        )? {
                             continue;
                         }
                     }
@@ -2671,7 +2817,7 @@ fn execute_target_sequence<U: UnitSystem>(
             }
         }
     }
-    results
+    Ok(results)
 }
 
 /// Execute all stages for an (entity, timestamp) pair.
@@ -2683,15 +2829,20 @@ fn execute_target_sequence<U: UnitSystem>(
 ///
 /// `link_frequencies` is populated with occurrence counts when a `ListDistinct`
 /// aggregation runs. Only the last ListDistinct's counts are kept (the target).
+#[allow(clippy::too_many_arguments)]
 fn execute_stages<U: UnitSystem>(
     plan: &ResolvedPlan<U>,
     entity_node: u64,
+    entity_row: Option<&[u8]>,
+    seed_cols: &[Option<Value>],
     entity_cols: &[Option<Value>],
     observation_ts: Option<Abs<U>>,
+    anchor_tau: Option<i64>,
     aliases: &mut [Option<Value>],
     link_frequencies: &mut Vec<i64>,
     link_split_values: &mut Vec<Value>,
 ) -> TTGenResult<bool> {
+    let stage_tau = observation_ts.map(|t| t.raw()).or(anchor_tau);
     for stage in &plan.stages {
         let mut position = 0;
         while position < stage.ops.len() {
@@ -2733,12 +2884,13 @@ fn execute_stages<U: UnitSystem>(
                             let (lower, upper) = enclosing_numeric_windows(&windows)
                                 .expect("nonempty aggregate group");
                             let edge = &aggregate.path[0];
-                            let edges = crate::ttgen_traversal::iter_edge_checked(
+                            let edges = iter_edge_at_checked(
                                 &edge.src_table,
                                 edge.relation_idx,
                                 &edge.layout,
                                 root,
                                 Some((lower, upper)),
+                                None,
                             )?;
                             let ranges = windows
                                 .iter()
@@ -2767,14 +2919,21 @@ fn execute_stages<U: UnitSystem>(
                     // A declined group must fall back once per operation, not
                     // retry each shrinking suffix and decode the same rows again.
                     for aggregate in &group {
+                        let op_cols = if plan.label_aliases.contains(&aggregate.alias_idx) {
+                            entity_cols
+                        } else {
+                            seed_cols
+                        };
                         aliases[aggregate.alias_idx] = execute_aggregate(
+                            plan,
                             entity_node,
                             aggregate,
-                            entity_cols,
+                            op_cols,
                             observation_ts,
+                            anchor_tau,
                             link_frequencies,
                             link_split_values,
-                        );
+                        )?;
                     }
                     position += group.len();
                     continue;
@@ -2782,20 +2941,59 @@ fn execute_stages<U: UnitSystem>(
             }
             let op = &stage.ops[position];
             let result = match op {
-                ResolvedOp::Aggregate(agg) => execute_aggregate(
-                    entity_node,
-                    agg,
-                    entity_cols,
-                    observation_ts,
-                    link_frequencies,
-                    link_split_values,
-                ),
+                ResolvedOp::Aggregate(agg) => {
+                    let op_cols = if plan.label_aliases.contains(&agg.alias_idx) {
+                        entity_cols
+                    } else {
+                        seed_cols
+                    };
+                    execute_aggregate(
+                        plan,
+                        entity_node,
+                        agg,
+                        op_cols,
+                        observation_ts,
+                        anchor_tau,
+                        link_frequencies,
+                        link_split_values,
+                    )?
+                }
                 ResolvedOp::HasEdges(has_edges) => {
-                    execute_has_edges(plan, entity_node, has_edges, entity_cols, observation_ts)
+                    let op_cols = if plan.label_aliases.contains(&has_edges.alias_idx) {
+                        entity_cols
+                    } else {
+                        seed_cols
+                    };
+                    execute_has_edges(
+                        plan,
+                        entity_node,
+                        has_edges,
+                        op_cols,
+                        observation_ts,
+                        anchor_tau,
+                    )?
                 }
                 ResolvedOp::Column(col) => {
-                    match resolve_remote_node(&col.path, entity_node) {
+                    let col_tau = match observation_ts {
+                        Some(ts) if plan.label_aliases.contains(&col.alias_idx) => {
+                            Some(plan.label_end(ts).raw())
+                        }
+                        Some(ts) => Some(ts.raw()),
+                        None => anchor_tau,
+                    };
+                    let mut col_scratch = Vec::new();
+                    match resolve_remote_node_at(&col.path, entity_node, col_tau)? {
                         Some(column_node) => {
+                            let row = if col.path.is_empty() && !col.table.has_versions() {
+                                entity_row
+                            } else {
+                                read_versioned_row_at(
+                                    &col.table,
+                                    column_node,
+                                    col_tau,
+                                    &mut col_scratch,
+                                )?
+                            };
                             // Route A direct-target read site (kumo#28400). For
                             // multicat sources, emit `Value::List(tokens)` so the
                             // downstream alias consumer (the writer) sees the row's
@@ -2804,9 +3002,9 @@ fn execute_stages<U: UnitSystem>(
                                 col.target_semantic_type.as_deref() == Some("multicategorical");
                             if is_multicat {
                                 let mut tokens: Vec<Value> = Vec::new();
-                                let outcome = dispatch_multicat_source(
+                                let outcome = dispatch_multicat_row(
                                     &col.table,
-                                    column_node,
+                                    row,
                                     col.col_idx,
                                     true,
                                     |tok| {
@@ -2824,7 +3022,7 @@ fn execute_stages<U: UnitSystem>(
                                     None
                                 }
                             } else {
-                                read_column_number(&col.table, column_node, col.col_idx)
+                                row_column_number(&col.table, row, col.col_idx)
                             }
                         }
                         None => None,
@@ -2895,7 +3093,7 @@ fn execute_stages<U: UnitSystem>(
                             base_ts,
                             agg,
                             &active_offsets,
-                        );
+                        )?;
                         if pad_target && !results.is_empty() {
                             aliases[plan.primary_target_alias_idx()] = results.remove(0);
                         }
@@ -2920,7 +3118,7 @@ fn execute_stages<U: UnitSystem>(
                                 base_ts,
                                 agg,
                                 &seq.future_offsets,
-                            )
+                            )?
                             .into_iter()
                             .map(|value| value.unwrap_or(Value::Float(f64::NAN)))
                             .collect(),
@@ -2935,13 +3133,14 @@ fn execute_stages<U: UnitSystem>(
         }
 
         if let Some(ref filter) = stage.filter {
-            if !eval_stage_filter(
+            if !eval_stage_filter_at_checked(
                 filter,
                 aliases,
-                entity_cols,
+                seed_cols,
                 &plan.entity_table,
                 entity_node,
-            ) {
+                stage_tau,
+            )? {
                 return Ok(false);
             }
         }
@@ -2949,41 +3148,218 @@ fn execute_stages<U: UnitSystem>(
     Ok(true)
 }
 
+// ─── Unified History-Aware Row Visitor ───────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn visit_matching_rows<U, F>(
+    plan: &ResolvedPlan<U>,
+    entity_node: u64,
+    path: &[ResolvedEdge],
+    dst_table: &Arc<TableReader>,
+    virtual_versions: bool,
+    virtual_ascending: bool,
+    window: Option<&ResolvedWindow<U>>,
+    row_filter: Option<&ResolvedRowFilter>,
+    entity_cols: &[Option<Value>],
+    observation_ts: Option<Abs<U>>,
+    anchor_tau: Option<i64>,
+    anytime_scan_changed_versions: bool,
+    mut on_row: F,
+) -> TTGenResult<bool>
+where
+    U: UnitSystem,
+    F: FnMut(u64, Option<&[u8]>, Option<i64>, u64) -> TTGenResult<bool>,
+{
+    let obs = observation_ts.unwrap_or(Abs::<U>::from_raw(0));
+    let (win_lo, win_hi, sort_key_window) = match window {
+        Some(w) => {
+            let Some((lo_abs, hi_abs)) = w.bounds(obs) else {
+                return Ok(false);
+            };
+            let sk_win = if virtual_versions {
+                None
+            } else {
+                match w.sort_keys(obs) {
+                    Some(sw) => Some(sw),
+                    None => return Ok(false),
+                }
+            };
+            (lo_abs.map(|t| t.raw()), hi_abs.raw(), sk_win)
+        }
+        None => {
+            let hi = observation_ts.map(|t| t.raw()).or(anchor_tau).unwrap_or(0);
+            (None, hi, None)
+        }
+    };
+
+    let mut row_scratch = Vec::new();
+    let mut visit_seq = 0u64;
+
+    if virtual_versions {
+        let mut ticks = Vec::new();
+        collect_virtual_version_ticks(dst_table, entity_node, win_lo, win_hi, &mut ticks)?;
+        if virtual_ascending {
+            ticks.reverse();
+        }
+        for &t in &ticks {
+            let row = read_versioned_row_at(dst_table, entity_node, Some(t), &mut row_scratch)?;
+            if let Some(f) = row_filter {
+                if !eval_row_filter_on_row_at_checked(
+                    f,
+                    entity_node,
+                    dst_table,
+                    row,
+                    entity_cols,
+                    Some(t),
+                )? {
+                    continue;
+                }
+            }
+            visit_seq += 1;
+            if !on_row(entity_node, row, Some(t), visit_seq)? {
+                break;
+            }
+        }
+        return Ok(true);
+    }
+
+    let semantics = if plan.has_temporal {
+        plan.history_semantics
+    } else {
+        HistorySemantics::WindowEnd
+    };
+
+    match semantics {
+        HistorySemantics::WindowEnd => {
+            let read_tau = if observation_ts.is_some() || anchor_tau.is_some() {
+                Some(win_hi)
+            } else {
+                None
+            };
+            traverse_and_accumulate_at_checked(
+                entity_node,
+                path,
+                sort_key_window,
+                true,
+                read_tau,
+                &mut |dst, _sk| {
+                    let row = read_versioned_row_at(dst_table, dst, read_tau, &mut row_scratch)?;
+                    if let Some(f) = row_filter {
+                        if !eval_row_filter_on_row_at_checked(
+                            f,
+                            dst,
+                            dst_table,
+                            row,
+                            entity_cols,
+                            read_tau,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    visit_seq += 1;
+                    on_row(dst, row, None, visit_seq)
+                },
+            )?;
+        }
+        HistorySemantics::FactTime => {
+            traverse_fact_time_checked(
+                entity_node,
+                path,
+                sort_key_window,
+                win_lo,
+                win_hi,
+                &mut |dst, _sk, fact_ts| {
+                    let row =
+                        read_versioned_row_at(dst_table, dst, Some(fact_ts), &mut row_scratch)?;
+                    if let Some(f) = row_filter {
+                        if !eval_row_filter_on_row_at_checked(
+                            f,
+                            dst,
+                            dst_table,
+                            row,
+                            entity_cols,
+                            Some(fact_ts),
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    visit_seq += 1;
+                    on_row(dst, row, None, visit_seq)
+                },
+            )?;
+        }
+        HistorySemantics::AnytimeInWindow => {
+            let mut matched_dsts: HashSet<u64> = HashSet::new();
+            traverse_anytime_in_window_checked(
+                entity_node,
+                path,
+                sort_key_window,
+                true,
+                win_lo,
+                win_hi,
+                &mut |dst, _sk, sub_lo, sub_hi| {
+                    if !anytime_scan_changed_versions && matched_dsts.contains(&dst) {
+                        return Ok(true);
+                    }
+                    visit_seq += 1;
+                    let cur_visit = visit_seq;
+                    visit_matching_versions_anytime_in_window(
+                        row_filter,
+                        dst,
+                        dst_table,
+                        entity_cols,
+                        sub_lo,
+                        sub_hi,
+                        anytime_scan_changed_versions,
+                        &mut row_scratch,
+                        |row| {
+                            if !anytime_scan_changed_versions {
+                                matched_dsts.insert(dst);
+                            }
+                            on_row(dst, row, None, cur_visit)
+                        },
+                    )
+                },
+            )?;
+        }
+    }
+
+    Ok(true)
+}
+
 // ─── Fast Existence Check (Null Emitting Target Logic) ───────────────────────
 
 fn execute_has_edges<U: UnitSystem>(
-    _plan: &ResolvedPlan<U>,
+    plan: &ResolvedPlan<U>,
     entity_node: u64,
     has_edges: &ResolvedHasEdges<U>,
     entity_cols: &[Option<Value>],
     observation_ts: Option<Abs<U>>,
-) -> Option<Value> {
-    let obs = observation_ts.unwrap_or(Abs::<U>::from_raw(0));
-    let window = match &has_edges.window {
-        Some(window) => Some(window.sort_keys(obs)?),
-        None => None,
-    };
-
-    let dst_table = &has_edges.path.last().unwrap().dst_table;
+    anchor_tau: Option<i64>,
+) -> TTGenResult<Option<Value>> {
     let mut traversed = false;
-
-    traverse_and_accumulate(
+    let in_clock = visit_matching_rows(
+        plan,
         entity_node,
         &has_edges.path,
-        window,
-        true,
-        &mut |dst, _sk| {
-            if let Some(ref f) = has_edges.row_filter {
-                if !eval_row_filter(f, dst, dst_table, entity_cols) {
-                    return true;
-                }
-            }
+        &has_edges.dst_table,
+        has_edges.virtual_versions,
+        false,
+        has_edges.window.as_ref(),
+        has_edges.row_filter.as_ref(),
+        entity_cols,
+        observation_ts,
+        anchor_tau,
+        false,
+        |_dst, _row, _tick, _visit_id| {
             traversed = true;
-            false
+            Ok(false)
         },
-    );
-
-    Some(Value::Bool(traversed))
+    )?;
+    if !in_clock {
+        return Ok(None);
+    }
+    Ok(Some(Value::Bool(traversed)))
 }
 
 // ─── Aggregate execution (match-once monomorphization) ───────────────────────
@@ -3014,15 +3390,63 @@ fn enclosing_numeric_windows(windows: &[(Option<u64>, u64)]) -> Option<(Option<u
     })
 }
 
+fn col_is_changed(table: &TableReader, col_idx: usize) -> bool {
+    let changed = table.changed_columns();
+    !changed.is_empty()
+        && table
+            .node_data_decoder()
+            .and_then(|d| d.context().columns.get(col_idx))
+            .is_some_and(|c| changed.iter().any(|name| name == &c.name))
+}
+
+fn row_filter_uses_changed_local_col(filter: &ResolvedRowFilter, table: &TableReader) -> bool {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, .. } => match lhs {
+            ResolvedRowFilterLhs::Column { col_idx, .. } => col_is_changed(table, *col_idx),
+            ResolvedRowFilterLhs::Remote { .. } => false,
+        },
+        ResolvedRowFilter::And(fs) | ResolvedRowFilter::Or(fs) => {
+            fs.iter().any(|f| row_filter_uses_changed_local_col(f, table))
+        }
+        ResolvedRowFilter::Not(f) => row_filter_uses_changed_local_col(f, table),
+    }
+}
+
+fn aggregate_uses_changed_columns<U: UnitSystem>(agg: &ResolvedAggregate<U>) -> bool {
+    agg.target_col_idx
+        .is_some_and(|idx| col_is_changed(&agg.dst_table, idx))
+        || agg.row_filter.as_ref().is_some_and(|f| {
+            row_filter_uses_changed_local_col(f, &agg.dst_table)
+                || row_filter_uses_versioned_data(f)
+        })
+}
+
 pub fn same_numeric_input<U: UnitSystem>(
     a: &ResolvedAggregate<U>,
     b: &ResolvedAggregate<U>,
 ) -> bool {
-    if a.path.len() != 1 || b.path.len() != 1 {
+    if a.virtual_versions
+        || b.virtual_versions
+        || a.path.len() != 1
+        || b.path.len() != 1
+    {
         return false;
     }
     let left = &a.path[0];
     let right = &b.path[0];
+    if aggregate_uses_changed_columns(a)
+        || aggregate_uses_changed_columns(b)
+        || left
+            .src_table
+            .edge_versions_for_relation(left.relation_idx)
+            .is_some()
+        || right
+            .src_table
+            .edge_versions_for_relation(right.relation_idx)
+            .is_some()
+    {
+        return false;
+    }
     if left.src_table.node_type() != right.src_table.node_type()
         || left.relation_idx != right.relation_idx
     {
@@ -3236,83 +3660,103 @@ where
     Ok(Some(result))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_aggregate<U: UnitSystem>(
+    plan: &ResolvedPlan<U>,
     entity_node: u64,
     agg: &ResolvedAggregate<U>,
     entity_cols: &[Option<Value>],
     observation_ts: Option<Abs<U>>,
+    anchor_tau: Option<i64>,
     link_frequencies: &mut Vec<i64>,
     link_split_values: &mut Vec<Value>,
-) -> Option<Value> {
-    // Compute window bounds (sort key space).
-    // Kumo uses half-open interval (start, end]: exclusive lower, inclusive upper.
-    // encode_upper sets all weight bits to 1, giving the max sort key for that
-    // timestamp bucket. Combined with the (lo, hi] search in iter_edge, this
-    // ensures edges exactly at the lower boundary are excluded and edges exactly
-    // at the upper boundary are included.
-    let obs = observation_ts.unwrap_or(Abs::<U>::from_raw(0));
-    let window = match &agg.window {
-        Some(window) => Some(window.sort_keys(obs)?),
-        None => None,
-    };
-
-    // Get the destination table for column reads
-    let dst_table = &agg.path.last().unwrap().dst_table;
+) -> TTGenResult<Option<Value>> {
+    let dst_table = &agg.dst_table;
+    let target_col_is_changed = !agg.virtual_versions
+        && agg
+            .target_col_idx
+            .is_some_and(|col_idx| col_is_changed(dst_table, col_idx));
 
     match agg.func {
         AggFunc::Count | AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max => {
             let mut state = Accumulator::new(agg.func, agg.limit);
-            traverse_and_accumulate(entity_node, &agg.path, window, true, &mut |dst, _sk| {
-                if agg
-                    .row_filter
-                    .as_ref()
-                    .is_some_and(|filter| !eval_row_filter(filter, dst, dst_table, entity_cols))
-                {
-                        return true;
-                    }
-                let value = if agg.func == AggFunc::Count {
-                    None
-                } else {
-                    agg.target_col_idx
-                        .and_then(|column| read_column_f64(dst_table, dst, column))
-                };
-                state.observe_numeric_row(value, false);
-                true
-            });
-            state.finalize()
+            let in_clock = visit_matching_rows(
+                plan,
+                entity_node,
+                &agg.path,
+                dst_table,
+                agg.virtual_versions,
+                false,
+                agg.window.as_ref(),
+                agg.row_filter.as_ref(),
+                entity_cols,
+                observation_ts,
+                anchor_tau,
+                false,
+                |_dst, dst_row, tick, _visit_id| {
+                    let value = if agg.func == AggFunc::Count {
+                        None
+                    } else if agg.virtual_target_is_changed_at {
+                        tick.map(|t| t as f64)
+                    } else {
+                        agg.target_col_idx
+                            .and_then(|column| row_column_f64(dst_table, dst_row, column))
+                    };
+                    state.observe_numeric_row(value, false);
+                    Ok(true)
+                },
+            )?;
+            if !in_clock {
+                return Ok(None);
+            }
+            Ok(state.finalize())
         }
         AggFunc::CountDistinct => {
-            // Multicat: hash per token (not per cell). Output is the count of
-            // distinct tokens across the window.
             let is_multicat = agg.target_semantic_type.as_deref() == Some("multicategorical");
             let mut set = HashSet::new();
-            traverse_and_accumulate(entity_node, &agg.path, window, true, &mut |dst, _sk| {
-                if let Some(ref f) = agg.row_filter {
-                    if !eval_row_filter(f, dst, dst_table, entity_cols) {
-                        return true;
+            let in_clock = visit_matching_rows(
+                plan,
+                entity_node,
+                &agg.path,
+                dst_table,
+                agg.virtual_versions,
+                false,
+                agg.window.as_ref(),
+                agg.row_filter.as_ref(),
+                entity_cols,
+                observation_ts,
+                anchor_tau,
+                target_col_is_changed,
+                |_dst, dst_row, tick, _visit_id| {
+                    if agg.virtual_target_is_changed_at {
+                        if let Some(t) = tick {
+                            set.insert(hash_i64(t));
+                        }
+                        return Ok(true);
                     }
-                }
-                let Some(col_idx) = agg.target_col_idx else {
-                    return true;
-                };
-                if is_multicat {
-                    // COUNT_DISTINCT only needs the hash; never materialize
-                    // a Value (zero allocations on every observation).
-                    let _ = dispatch_multicat_source(dst_table, dst, col_idx, true, |tok| {
-                        let h = match tok {
-                            MulticatToken::Str(s) => hash_str(s),
-                            MulticatToken::Int(n) => hash_i64(n),
-                            MulticatToken::Legacy(ref v) => hash_value(v),
-                        };
-                        set.insert(h);
-                        true
-                    });
-                } else if let Some(val) = read_column_value(dst_table, dst, col_idx) {
-                    set.insert(hash_value(&val));
-                }
-                true
-            });
-            Some(Value::Int(set.len() as i64))
+                    let Some(col_idx) = agg.target_col_idx else {
+                        return Ok(true);
+                    };
+                    if is_multicat {
+                        let _ = dispatch_multicat_row(dst_table, dst_row, col_idx, true, |tok| {
+                            let h = match tok {
+                                MulticatToken::Str(s) => hash_str(s),
+                                MulticatToken::Int(n) => hash_i64(n),
+                                MulticatToken::Legacy(ref v) => hash_value(v),
+                            };
+                            set.insert(h);
+                            true
+                        });
+                    } else if let Some(val) = row_column_value(dst_table, dst_row, col_idx) {
+                        set.insert(hash_value(&val));
+                    }
+                    Ok(true)
+                },
+            )?;
+            if !in_clock {
+                return Ok(None);
+            }
+            Ok(Some(Value::Int(set.len() as i64)))
         }
         AggFunc::ListDistinct => {
             let mut seen: HashMap<u64, usize> = HashMap::new();
@@ -3321,10 +3765,6 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
             let mut split_values = Vec::new();
             let limit = agg.limit.unwrap_or(u32::MAX) as usize;
             let pk_filter = agg.target_pk_table.as_ref();
-            // Temporal validity filtering requires both an observation timestamp
-            // and pre-resolved temporal column indices on the target entity table.
-            // Without observation_ts (non-temporal plans), fall back to PK-only check.
-            // Created by the window end, as for ranked candidates (`RHSTime`).
             let temporal_ref_ts = match observation_ts {
                 Some(ts)
                     if agg.target_temporal_create_col_idx.is_some()
@@ -3340,172 +3780,172 @@ pub(crate) fn execute_aggregate<U: UnitSystem>(
                 _ => None,
             };
             let mut rowpack_scratch = diskgraph_rowpack::RowPackDecodeScratch::default();
-
             let is_multicat = agg.target_semantic_type.as_deref() == Some("multicategorical");
+            let dedup_per_row = plan.has_temporal
+                && plan.history_semantics == HistorySemantics::AnytimeInWindow
+                && target_col_is_changed;
+            let mut row_seen_pairs: HashSet<(u64, u64)> = HashSet::new();
 
-            // PK / temporal-validity filter: only meaningful for FK-shaped LP
-            // ListDistinct (`target_pk_table` is set). Multicat sources are
-            // never FK columns, so the filter is unreachable on the multicat
-            // branch.
-            //
-            // Hot-path discipline: hash the borrowed token first; only
-            // materialize `Value::Str(String)` on the Vacant branch. Repeated
-            // tokens hit Occupied and never allocate.
-
-            traverse_and_accumulate(entity_node, &agg.path, window, true, &mut |dst, _sk| {
-                if let Some(ref f) = agg.row_filter {
-                    if !eval_row_filter(f, dst, dst_table, entity_cols) {
-                        return true;
+            let in_clock = visit_matching_rows(
+                plan,
+                entity_node,
+                &agg.path,
+                dst_table,
+                agg.virtual_versions,
+                false,
+                agg.window.as_ref(),
+                agg.row_filter.as_ref(),
+                entity_cols,
+                observation_ts,
+                anchor_tau,
+                target_col_is_changed,
+                |dst, dst_row, tick, _visit_id| {
+                    if agg.virtual_target_is_changed_at {
+                        if let Some(t) = tick {
+                            let h = hash_i64(t);
+                            match seen.entry(h) {
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    counts[*e.get()] += 1;
+                                }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(values.len());
+                                    values.push(Value::Int(t));
+                                    counts.push(1i64);
+                                }
+                            }
+                        }
+                        return Ok(values.len() < limit);
                     }
-                }
-                let Some(col_idx) = agg.target_col_idx else {
-                    return values.len() < limit;
-                };
+                    let Some(col_idx) = agg.target_col_idx else {
+                        return Ok(values.len() < limit);
+                    };
 
-                if is_multicat {
-                    let _ = dispatch_multicat_source(dst_table, dst, col_idx, true, |tok| {
-                        let h = match &tok {
-                            MulticatToken::Str(s) => hash_str(s),
-                            MulticatToken::Int(n) => hash_i64(*n),
-                            MulticatToken::Legacy(v) => hash_value(v),
-                        };
+                    if is_multicat {
+                        let _ = dispatch_multicat_row(dst_table, dst_row, col_idx, true, |tok| {
+                            let h = match &tok {
+                                MulticatToken::Str(s) => hash_str(s),
+                                MulticatToken::Int(n) => hash_i64(*n),
+                                MulticatToken::Legacy(v) => hash_value(v),
+                            };
+                            if dedup_per_row && !row_seen_pairs.insert((dst, h)) {
+                                return values.len() < limit;
+                            }
+                            match seen.entry(h) {
+                                std::collections::hash_map::Entry::Occupied(e) => {
+                                    counts[*e.get()] += 1;
+                                }
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(values.len());
+                                    values.push(match tok {
+                                        MulticatToken::Str(s) => Value::Str(s.to_string()),
+                                        MulticatToken::Int(n) => Value::Int(n),
+                                        MulticatToken::Legacy(v) => v,
+                                    });
+                                    counts.push(1i64);
+                                }
+                            }
+                            values.len() < limit
+                        });
+                        return Ok(values.len() < limit);
+                    }
+
+                    if let Some(val) = row_column_value(dst_table, dst_row, col_idx) {
+                        if let Some(pk_table) = pk_filter {
+                            if let Some((create_ref_ts, end_ref_ts)) = temporal_ref_ts {
+                                if !pk_table.contains_pk_value_valid_between(
+                                    &val,
+                                    create_ref_ts,
+                                    end_ref_ts,
+                                    agg.target_temporal_create_col_idx,
+                                    agg.target_temporal_end_col_idx,
+                                    &mut rowpack_scratch,
+                                ) {
+                                    return Ok(true);
+                                }
+                            } else if !pk_table.contains_pk_value(&val) {
+                                return Ok(true);
+                            }
+                        }
+                        let h = hash_value(&val);
+                        if dedup_per_row && !row_seen_pairs.insert((dst, h)) {
+                            return Ok(values.len() < limit);
+                        }
                         match seen.entry(h) {
                             std::collections::hash_map::Entry::Occupied(e) => {
                                 counts[*e.get()] += 1;
                             }
                             std::collections::hash_map::Entry::Vacant(e) => {
                                 e.insert(values.len());
-                                values.push(match tok {
-                                    MulticatToken::Str(s) => Value::Str(s.to_string()),
-                                    MulticatToken::Int(n) => Value::Int(n),
-                                    MulticatToken::Legacy(v) => v,
-                                });
+                                if let Some(split_col_idx) = agg.link_split_col_idx {
+                                    split_values.push(
+                                        row_column_value(dst_table, dst_row, split_col_idx)
+                                            .unwrap_or_else(|| Value::Str("None".to_string())),
+                                    );
+                                }
+                                values.push(val);
                                 counts.push(1i64);
                             }
                         }
-                        values.len() < limit
-                    });
-                    return values.len() < limit;
-                }
-
-                // Legacy whole-cell path (FK ListDistinct, scalar ListDistinct).
-                if let Some(val) = read_column_value(dst_table, dst, col_idx) {
-                    // Skip orphan FKs and targets invalid for the window.
-                    if let Some(pk_table) = pk_filter {
-                        if let Some((create_ref_ts, end_ref_ts)) = temporal_ref_ts {
-                            if !pk_table.contains_pk_value_valid_between(
-                                &val,
-                                create_ref_ts,
-                                end_ref_ts,
-                                agg.target_temporal_create_col_idx,
-                                agg.target_temporal_end_col_idx,
-                                &mut rowpack_scratch,
-                            ) {
-                                return true;
-                            }
-                        } else if !pk_table.contains_pk_value(&val) {
-                            return true;
-                        }
                     }
-                    let h = hash_value(&val);
-                    match seen.entry(h) {
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            counts[*e.get()] += 1;
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(values.len());
-                            if let Some(split_col_idx) = agg.link_split_col_idx {
-                                split_values.push(
-                                    read_column_value_nullable(dst_table, dst, split_col_idx)
-                                        .flatten()
-                                        .unwrap_or_else(|| Value::Str("None".to_string())),
-                                );
-                            }
-                            values.push(val);
-                            counts.push(1i64);
-                        }
-                    }
-                }
-                values.len() < limit
-            });
-            // Store frequency counts for link prediction output
+                    Ok(values.len() < limit)
+                },
+            )?;
+            if !in_clock {
+                return Ok(None);
+            }
             link_frequencies.clear();
             link_frequencies.extend_from_slice(&counts);
             link_split_values.clear();
             link_split_values.extend(split_values);
-            Some(Value::List(values))
+            Ok(Some(Value::List(values)))
         }
-        AggFunc::First => {
-            // Edges iterate DESCENDING by sort key (newest first),
-            // so "first" (earliest) = keep overwriting, last encountered wins.
-            //
-            // Multicat semantic shift: the slot stores `Value::List(tokens)`
-            // (the row's full token set), not the cell value.
+        AggFunc::First | AggFunc::Last => {
             let is_multicat = agg.target_semantic_type.as_deref() == Some("multicategorical");
+            let virtual_ascending = agg.func == AggFunc::First && agg.virtual_versions;
+            let stop_on_first = agg.func == AggFunc::Last || virtual_ascending;
             let mut val: Option<Value> = None;
-            traverse_and_accumulate(entity_node, &agg.path, window, true, &mut |dst, _sk| {
-                if let Some(ref f) = agg.row_filter {
-                    if !eval_row_filter(f, dst, dst_table, entity_cols) {
-                        return true;
-                    }
-                }
-                if let Some(col_idx) = agg.target_col_idx {
-                    if is_multicat {
-                        let mut tokens: Vec<Value> = Vec::new();
-                        let _ = dispatch_multicat_source(dst_table, dst, col_idx, true, |tok| {
-                            tokens.push(match tok {
-                                MulticatToken::Str(s) => Value::Str(s.to_string()),
-                                MulticatToken::Int(n) => Value::Int(n),
-                                MulticatToken::Legacy(v) => v,
-                            });
-                            true
-                        });
-                        val = Some(Value::List(tokens));
+            let in_clock = visit_matching_rows(
+                plan,
+                entity_node,
+                &agg.path,
+                dst_table,
+                agg.virtual_versions,
+                virtual_ascending,
+                agg.window.as_ref(),
+                agg.row_filter.as_ref(),
+                entity_cols,
+                observation_ts,
+                anchor_tau,
+                false,
+                |dst, dst_row, tick, _visit_id| {
+                    if agg.virtual_target_is_changed_at {
+                        val = tick.map(Value::Int);
+                    } else if let Some(col_idx) = agg.target_col_idx {
+                        if is_multicat {
+                            let mut tokens: Vec<Value> = Vec::new();
+                            let _ =
+                                dispatch_multicat_row(dst_table, dst_row, col_idx, true, |tok| {
+                                    tokens.push(match tok {
+                                        MulticatToken::Str(s) => Value::Str(s.to_string()),
+                                        MulticatToken::Int(n) => Value::Int(n),
+                                        MulticatToken::Legacy(v) => v,
+                                    });
+                                    true
+                                });
+                            val = Some(Value::List(tokens));
+                        } else {
+                            val = row_column_number(dst_table, dst_row, col_idx);
+                        }
                     } else {
-                        val = read_column_number(dst_table, dst, col_idx);
+                        val = Some(Value::Int(dst as i64));
                     }
-                } else {
-                    val = Some(Value::Int(dst as i64));
-                }
-                true // keep going — earliest is last in descending order
-            });
-            val
-        }
-        AggFunc::Last => {
-            // Edges iterate DESCENDING by sort key (newest first),
-            // so "last" (latest) = first encountered, stop early.
-            //
-            // Multicat semantic shift: same as `First` — slot stores
-            // `Value::List(tokens)` of the chosen row's full token set.
-            let is_multicat = agg.target_semantic_type.as_deref() == Some("multicategorical");
-            let mut val: Option<Value> = None;
-            traverse_and_accumulate(entity_node, &agg.path, window, true, &mut |dst, _sk| {
-                if let Some(ref f) = agg.row_filter {
-                    if !eval_row_filter(f, dst, dst_table, entity_cols) {
-                        return true;
-                    }
-                }
-                if let Some(col_idx) = agg.target_col_idx {
-                    if is_multicat {
-                        let mut tokens: Vec<Value> = Vec::new();
-                        let _ = dispatch_multicat_source(dst_table, dst, col_idx, true, |tok| {
-                            tokens.push(match tok {
-                                MulticatToken::Str(s) => Value::Str(s.to_string()),
-                                MulticatToken::Int(n) => Value::Int(n),
-                                MulticatToken::Legacy(v) => v,
-                            });
-                            true
-                        });
-                        val = Some(Value::List(tokens));
-                    } else {
-                        val = read_column_number(dst_table, dst, col_idx);
-                    }
-                } else {
-                    val = Some(Value::Int(dst as i64));
-                }
-                false // stop after first match — latest in descending order
-            });
-            val
+                    Ok(!stop_on_first)
+                },
+            )?;
+            if !in_clock {
+                return Ok(None);
+            }
+            Ok(val)
         }
     }
 }

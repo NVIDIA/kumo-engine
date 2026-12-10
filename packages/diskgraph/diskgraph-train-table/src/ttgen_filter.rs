@@ -7,15 +7,17 @@
 use diskgraph_core::tt_builder::{CompareOp, Value};
 use std::sync::Arc;
 
+use diskgraph_index::edge_versions::EdgeVersionDirection;
 use diskgraph_index::graph::TableReader;
 
+use crate::errors::{TTGenError, TTGenResult};
 use crate::ttgen_resolve::{
-    ResolvedRowFilter, ResolvedRowFilterLhs, ResolvedRowFilterRhs,
-    ResolvedStageFilter, ResolvedStageFilterRhs, ResolvedEdge,
+    row_filter_uses_versioned_data, ResolvedEdge, ResolvedRowFilter, ResolvedRowFilterLhs,
+    ResolvedRowFilterRhs, ResolvedStageFilter, ResolvedStageFilterRhs,
 };
 use crate::ttgen_traversal::{
-    dispatch_multicat_row, node_row, read_column_number, row_column_number, row_column_value,
-    MulticatDispatchOutcome, MulticatToken,
+    dispatch_multicat_row, edge_version_override, node_row, read_versioned_row_at,
+    row_column_number, row_column_value, sidecar_error, MulticatDispatchOutcome, MulticatToken,
 };
 
 pub(crate) fn is_nullish_filter_value(value: &Option<Value>) -> bool {
@@ -38,8 +40,371 @@ pub fn eval_row_filter(
     current_table: &Arc<TableReader>,
     entity_cols: &[Option<Value>],
 ) -> bool {
-    let row = node_row(current_table, current_node);
-    eval_row_filter_on_row(filter, current_node, current_table, row, entity_cols)
+    eval_row_filter_at_checked(filter, current_node, current_table, entity_cols, None)
+        .unwrap_or(false)
+}
+
+/// Fallible point-in-time counterpart to [`eval_row_filter`] that splices
+/// `current_table` at `tau` when versioned and propagates sidecar/reader errors.
+pub(crate) fn eval_row_filter_at_checked(
+    filter: &ResolvedRowFilter,
+    current_node: u64,
+    current_table: &Arc<TableReader>,
+    entity_cols: &[Option<Value>],
+    tau: Option<i64>,
+) -> TTGenResult<bool> {
+    let mut scratch = Vec::new();
+    let row = read_versioned_row_at(current_table, current_node, tau, &mut scratch)?;
+    eval_row_filter_on_row_at_checked(filter, current_node, current_table, row, entity_cols, tau)
+}
+
+/// Evaluate `filter` on a single version subinterval `[valid_from, valid_to)` clipped to
+/// `[lo_in, win_hi]`, checking all remote transition ticks when `has_remote_versions` is true.
+#[allow(clippy::too_many_arguments)]
+fn eval_row_filter_on_subinterval(
+    filter: &ResolvedRowFilter,
+    current_node: u64,
+    current_table: &TableReader,
+    row: Option<&[u8]>,
+    entity_cols: &[Option<Value>],
+    has_remote_versions: bool,
+    lo_in: i64,
+    win_hi: i64,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+) -> TTGenResult<bool> {
+    let sub_lo_in = valid_from.map_or(lo_in, |vf| vf.max(lo_in));
+    let sub_hi = valid_to.map_or(win_hi, |vt| vt.saturating_sub(1).min(win_hi));
+    if sub_lo_in > sub_hi {
+        return Ok(false);
+    }
+    let v_tau = valid_from.unwrap_or(win_hi).clamp(sub_lo_in, sub_hi);
+    if eval_row_filter_on_row_at_checked(
+        filter,
+        current_node,
+        current_table,
+        row,
+        entity_cols,
+        Some(v_tau),
+    )? {
+        return Ok(true);
+    }
+    if !has_remote_versions {
+        return Ok(false);
+    }
+    let sub_lo = (sub_lo_in > i64::MIN).then(|| sub_lo_in - 1);
+    let mut sample_ticks = Vec::new();
+    sample_ticks.push(sub_hi);
+    sample_ticks.push(sub_lo_in);
+    collect_remote_filter_sample_ticks(
+        filter,
+        current_node,
+        sub_lo,
+        sub_lo_in,
+        sub_hi,
+        &mut sample_ticks,
+    )?;
+    sample_ticks.sort_unstable();
+    sample_ticks.dedup();
+    for t in sample_ticks {
+        if t == v_tau {
+            continue;
+        }
+        if eval_row_filter_on_row_at_checked(
+            filter,
+            current_node,
+            current_table,
+            row,
+            entity_cols,
+            Some(t),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Unified `AnytimeInWindow` version visitor for a single destination node.
+///
+/// - When `scan_all_versions` is `true` (e.g., `COUNT_DISTINCT` / `LIST_DISTINCT` over a changed
+///   column), invokes `on_match(row_bytes)` for EVERY overlapping version of `current_node` whose
+///   subinterval satisfies `filter` (including remote edge/node transitions via
+///   `collect_remote_filter_sample_ticks`).
+/// - When `scan_all_versions` is `false`, invokes `on_match(row_bytes)` at most once (on the
+///   first matching version).
+/// - Returns `Ok(false)` iff `on_match` requested an outer early exit; `Ok(true)` otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn visit_matching_versions_anytime_in_window<F>(
+    filter: Option<&ResolvedRowFilter>,
+    current_node: u64,
+    current_table: &TableReader,
+    entity_cols: &[Option<Value>],
+    win_lo: Option<i64>,
+    win_hi: i64,
+    scan_all_versions: bool,
+    scratch: &mut Vec<u8>,
+    mut on_match: F,
+) -> TTGenResult<bool>
+where
+    F: FnMut(Option<&[u8]>) -> TTGenResult<bool>,
+{
+    if win_lo.is_some_and(|l| l >= win_hi) {
+        return Ok(true);
+    }
+    let has_remote_versions = filter.is_some_and(row_filter_uses_versioned_data);
+    if !scan_all_versions && !current_table.has_versions() && !has_remote_versions {
+        let base = node_row(current_table, current_node);
+        if let Some(f) = filter {
+            if !eval_row_filter_on_row_at_checked(
+                f,
+                current_node,
+                current_table,
+                base,
+                entity_cols,
+                Some(win_hi),
+            )? {
+                return Ok(true);
+            }
+        }
+        return on_match(base);
+    }
+
+    let lo_in = win_lo.map_or(i64::MIN, |l| l + 1);
+
+    let matches_subinterval = |row: Option<&[u8]>,
+                               valid_from: Option<i64>,
+                               valid_to: Option<i64>|
+     -> TTGenResult<bool> {
+        match filter {
+            Some(f) => eval_row_filter_on_subinterval(
+                f,
+                current_node,
+                current_table,
+                row,
+                entity_cols,
+                has_remote_versions,
+                lo_in,
+                win_hi,
+                valid_from,
+                valid_to,
+            ),
+            None => {
+                let sub_lo_in = valid_from.map_or(lo_in, |vf| vf.max(lo_in));
+                let sub_hi = valid_to.map_or(win_hi, |vt| vt.saturating_sub(1).min(win_hi));
+                Ok(sub_lo_in <= sub_hi)
+            }
+        }
+    };
+
+    if current_table.has_versions() {
+        if let Some((shard_idx, local)) = current_table.shard_for_node(current_node) {
+            if let Some(sv) = current_table.shard_versions_ref(shard_idx) {
+                if sv.has_version(local).map_err(sidecar_error)? {
+                    let (Some(base), Some(decoder)) = (
+                        node_row(current_table, current_node),
+                        current_table.node_data_decoder(),
+                    ) else {
+                        return Err(sidecar_error(format!(
+                            "node {current_node} has versions but no feature data"
+                        )));
+                    };
+                    let mut outer_stopped = false;
+                    let mut cb_err: Option<TTGenError> = None;
+                    sv.visit_versions_in_range(
+                        local,
+                        win_lo,
+                        win_hi,
+                        base,
+                        decoder,
+                        scratch,
+                        |_, valid_from, valid_to, row_bytes| {
+                            match matches_subinterval(Some(row_bytes), valid_from, valid_to) {
+                                Ok(false) => Ok(true),
+                                Ok(true) => match on_match(Some(row_bytes)) {
+                                    Ok(keep_going) => {
+                                        if !keep_going {
+                                            outer_stopped = true;
+                                            Ok(false)
+                                        } else {
+                                            Ok(scan_all_versions)
+                                        }
+                                    }
+                                    Err(err) => {
+                                        cb_err = Some(err);
+                                        Ok(false)
+                                    }
+                                },
+                                Err(err) => {
+                                    cb_err = Some(err);
+                                    Ok(false)
+                                }
+                            }
+                        },
+                    )
+                    .map_err(sidecar_error)?;
+                    if let Some(err) = cb_err {
+                        return Err(err);
+                    }
+                    return Ok(!outer_stopped);
+                }
+            }
+        }
+    }
+
+    let base = node_row(current_table, current_node);
+    if matches_subinterval(base, None, None)? {
+        return on_match(base);
+    }
+    Ok(true)
+}
+
+fn collect_remote_filter_sample_ticks(
+    filter: &ResolvedRowFilter,
+    current_node: u64,
+    sub_lo: Option<i64>,
+    sub_lo_in: i64,
+    sub_hi: i64,
+    out: &mut Vec<i64>,
+) -> TTGenResult<()> {
+    let mut collect_path = |path: &[ResolvedEdge]| -> TTGenResult<()> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        let mut current_nodes = vec![current_node];
+        let mut next_nodes = Vec::new();
+        let mut fticks = Vec::new();
+
+        for edge in path {
+            next_nodes.clear();
+            for &node in &current_nodes {
+                if let Some((shard_ev, local, _)) =
+                    edge_version_override(&edge.src_table, edge.relation_idx, node, Some(sub_hi))?
+                {
+                    match shard_ev.direction() {
+                        EdgeVersionDirection::Forward => {
+                            // Include NULL_DST transition ticks as well as non-null transitions
+                            // so `WHERE item.col IS NULL` / `NOT (...)` catches `A -> NULL -> B` gaps.
+                            fticks.clear();
+                            shard_ev
+                                .forward_change_ticks_in_range(local, sub_lo, sub_hi, &mut fticks)
+                                .map_err(sidecar_error)?;
+                            for &t in &fticks {
+                                out.push(t.clamp(sub_lo_in, sub_hi));
+                                out.push(t.saturating_sub(1).clamp(sub_lo_in, sub_hi));
+                            }
+                            shard_ev
+                                .forward_visit_in_range(local, sub_lo, sub_hi, |t_start, t_end, dst, _| {
+                                    if t_start != i64::MIN {
+                                        out.push(t_start.clamp(sub_lo_in, sub_hi));
+                                        out.push(t_start.saturating_sub(1).clamp(sub_lo_in, sub_hi));
+                                    }
+                                    if let Some(te) = t_end {
+                                        if te != i64::MAX {
+                                            out.push(te.clamp(sub_lo_in, sub_hi));
+                                            out.push(te.saturating_sub(1).clamp(sub_lo_in, sub_hi));
+                                        }
+                                    }
+                                    next_nodes.push(dst);
+                                    Ok(true)
+                                })
+                                .map_err(sidecar_error)?;
+                        }
+                        EdgeVersionDirection::Reverse => {
+                            shard_ev
+                                .reverse_visit_overlapping(
+                                    local,
+                                    sub_lo,
+                                    sub_hi,
+                                    None,
+                                    None,
+                                    |dst, _, t_start, t_end| {
+                                        if t_start != i64::MIN {
+                                            out.push(t_start.clamp(sub_lo_in, sub_hi));
+                                            out.push(
+                                                t_start.saturating_sub(1).clamp(sub_lo_in, sub_hi),
+                                            );
+                                        }
+                                        if t_end != i64::MAX {
+                                            out.push(t_end.clamp(sub_lo_in, sub_hi));
+                                            out.push(
+                                                t_end.saturating_sub(1).clamp(sub_lo_in, sub_hi),
+                                            );
+                                        }
+                                        next_nodes.push(dst);
+                                        Ok(true)
+                                    },
+                                )
+                                .map_err(sidecar_error)?;
+                        }
+                    }
+                } else {
+                    let view = edge
+                        .src_table
+                        .edges_for_node(node)
+                        .map_err(|e| TTGenError::SystemError(e.to_string()))?;
+                    let segments = view
+                        .relation_segments()
+                        .map_err(|e| TTGenError::SystemError(e.to_string()))?;
+                    if let Some(segment) = segments.get(edge.relation_idx) {
+                        if segment.count == 1 {
+                            let entry_bytes = segment.layout.entry_bytes;
+                            let mut buf = [0u8; 16];
+                            buf[..entry_bytes].copy_from_slice(&segment.data[..entry_bytes]);
+                            let val = u128::from_le_bytes(buf);
+                            let dst = (val & segment.layout.dst_mask as u128) as u64;
+                            next_nodes.push(dst);
+                        }
+                    }
+                }
+            }
+            next_nodes.sort_unstable();
+            next_nodes.dedup();
+            std::mem::swap(&mut current_nodes, &mut next_nodes);
+            if current_nodes.is_empty() {
+                break;
+            }
+        }
+
+        if let Some(last) = path.last() {
+            if last.dst_table.has_versions() {
+                let mut rticks = Vec::new();
+                for dst in current_nodes {
+                    if let Some((sidx, rlocal)) = last.dst_table.shard_for_node(dst) {
+                        if let Some(sv) = last.dst_table.shard_versions_ref(sidx) {
+                            rticks.clear();
+                            sv.change_ticks_in_range(rlocal, sub_lo, sub_hi, &mut rticks)
+                                .map_err(sidecar_error)?;
+                            for &t in &rticks {
+                                out.push(t.clamp(sub_lo_in, sub_hi));
+                                out.push(t.saturating_sub(1).clamp(sub_lo_in, sub_hi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            if let ResolvedRowFilterLhs::Remote { path, .. } = lhs {
+                collect_path(path)?;
+            }
+            if let ResolvedRowFilterRhs::Remote { path, .. } = rhs {
+                collect_path(path)?;
+            }
+            Ok(())
+        }
+        ResolvedRowFilter::And(fs) | ResolvedRowFilter::Or(fs) => {
+            for f in fs {
+                collect_remote_filter_sample_ticks(f, current_node, sub_lo, sub_lo_in, sub_hi, out)?;
+            }
+            Ok(())
+        }
+        ResolvedRowFilter::Not(f) => {
+            collect_remote_filter_sample_ticks(f, current_node, sub_lo, sub_lo_in, sub_hi, out)
+        }
+    }
 }
 
 /// [`eval_row_filter`] on the node's row already fetched with [`node_row`],
@@ -51,7 +416,21 @@ pub fn eval_row_filter_on_row(
     row: Option<&[u8]>,
     entity_cols: &[Option<Value>],
 ) -> bool {
-    eval_row_filter_sql(filter, current_node, current_table, row, entity_cols) == Some(true)
+    eval_row_filter_on_row_at_checked(filter, current_node, current_table, row, entity_cols, None)
+        .unwrap_or(false)
+}
+
+/// Fallible point-in-time counterpart to [`eval_row_filter_on_row`] that
+/// propagates edge-version sidecar and reader failures.
+pub(crate) fn eval_row_filter_on_row_at_checked(
+    filter: &ResolvedRowFilter,
+    current_node: u64,
+    current_table: &TableReader,
+    row: Option<&[u8]>,
+    entity_cols: &[Option<Value>],
+    tau: Option<i64>,
+) -> TTGenResult<bool> {
+    Ok(eval_row_filter_sql(filter, current_node, current_table, row, entity_cols, tau)? == Some(true))
 }
 
 /// SQL three-valued logic: `None` is unknown, from a comparison with NULL.
@@ -62,8 +441,9 @@ fn eval_row_filter_sql(
     current_table: &TableReader,
     row: Option<&[u8]>,
     entity_cols: &[Option<Value>],
-) -> Option<bool> {
-    let eval = |f| eval_row_filter_sql(f, current_node, current_table, row, entity_cols);
+    tau: Option<i64>,
+) -> TTGenResult<Option<bool>> {
+    let eval = |f| eval_row_filter_sql(f, current_node, current_table, row, entity_cols, tau);
     match filter {
         ResolvedRowFilter::Compare { lhs, op, rhs } => {
             // Membership (CONTAINS / NOT CONTAINS) is element-wise over a
@@ -71,40 +451,49 @@ fn eval_row_filter_sql(
             // scalar LHS read (`value_ref_to_value` collapses arrays to Int(0))
             // nor scalar `compare_values`; route it to per-token decode.
             if matches!(op, CompareOp::Contains | CompareOp::NotContains) {
-                let r = resolve_row_rhs(rhs, current_node, current_table, entity_cols)?;
-                return eval_row_membership(lhs, op, &r, current_node, current_table, row);
+                let Some(r) = resolve_row_rhs(rhs, current_node, current_table, entity_cols, tau)? else {
+                    return Ok(None);
+                };
+                return eval_row_membership(lhs, op, &r, current_node, current_table, row, tau);
             }
 
-            let l_opt = resolve_row_lhs(lhs, current_node, current_table, row);
+            let l_opt = resolve_row_lhs(lhs, current_node, current_table, row, tau)?;
 
             match op {
-                CompareOp::IsNull => return Some(is_nullish_filter_value(&l_opt)),
-                CompareOp::IsNotNull => return Some(!is_nullish_filter_value(&l_opt)),
+                CompareOp::IsNull => return Ok(Some(is_nullish_filter_value(&l_opt))),
+                CompareOp::IsNotNull => return Ok(Some(!is_nullish_filter_value(&l_opt))),
                 _ => {}
             }
 
-            let l = l_opt?;
-            let r = resolve_row_rhs(rhs, current_node, current_table, entity_cols)?;
-            Some(compare_values(&l, op, &r))
+            let Some(l) = l_opt else {
+                return Ok(None);
+            };
+            let Some(r) = resolve_row_rhs(rhs, current_node, current_table, entity_cols, tau)? else {
+                return Ok(None);
+            };
+            Ok(Some(compare_values(&l, op, &r)))
         }
         ResolvedRowFilter::And(filters) => sql_fold(filters.iter().map(eval), false),
         ResolvedRowFilter::Or(filters) => sql_fold(filters.iter().map(eval), true),
-        ResolvedRowFilter::Not(f) => eval(f).map(|b| !b),
+        ResolvedRowFilter::Not(f) => Ok(eval(f)?.map(|b| !b)),
     }
 }
 
 /// SQL `AND` (`decisive` false) or `OR` (`decisive` true): `decisive` if any
 /// operand is, else unknown if any operand is unknown.
-fn sql_fold(operands: impl Iterator<Item = Option<bool>>, decisive: bool) -> Option<bool> {
+fn sql_fold(
+    operands: impl Iterator<Item = TTGenResult<Option<bool>>>,
+    decisive: bool,
+) -> TTGenResult<Option<bool>> {
     let mut unknown = false;
     for operand in operands {
-        match operand {
-            Some(b) if b == decisive => return Some(decisive),
+        match operand? {
+            Some(b) if b == decisive => return Ok(Some(decisive)),
             None => unknown = true,
             Some(_) => {}
         }
     }
-    (!unknown).then_some(!decisive)
+    Ok((!unknown).then_some(!decisive))
 }
 
 fn resolve_row_lhs(
@@ -112,13 +501,14 @@ fn resolve_row_lhs(
     current_node: u64,
     current_table: &TableReader,
     row: Option<&[u8]>,
-) -> Option<Value> {
+    tau: Option<i64>,
+) -> TTGenResult<Option<Value>> {
     match lhs {
         ResolvedRowFilterLhs::Column { col_idx, .. } => {
-            row_column_number(current_table, row, *col_idx)
+            Ok(row_column_number(current_table, row, *col_idx))
         }
         ResolvedRowFilterLhs::Remote { path, col_idx } => {
-            resolve_remote_value(path, current_node, *col_idx)
+            resolve_remote_value_at(path, current_node, *col_idx, tau)
         }
     }
 }
@@ -140,7 +530,8 @@ fn eval_row_membership(
     current_node: u64,
     current_table: &TableReader,
     row: Option<&[u8]>,
-) -> Option<bool> {
+    tau: Option<i64>,
+) -> TTGenResult<Option<bool>> {
     let (col_idx, is_multicat) = match lhs {
         ResolvedRowFilterLhs::Column {
             col_idx,
@@ -154,8 +545,10 @@ fn eval_row_membership(
         // test, so route the whole-cell value through `compare_values` (which
         // does `a.contains(b)` for strings) rather than equality.
         ResolvedRowFilterLhs::Remote { path, col_idx } => {
-            let value = resolve_remote_value(path, current_node, *col_idx)?;
-            return Some(compare_values(&value, op, rhs));
+            let Some(value) = resolve_remote_value_at(path, current_node, *col_idx, tau)? else {
+                return Ok(None);
+            };
+            return Ok(Some(compare_values(&value, op, rhs)));
         }
     };
 
@@ -164,8 +557,10 @@ fn eval_row_membership(
     // whole cell and delegate to `compare_values` (`compare_str` does the
     // substring match), matching the behavior of every other scalar op.
     if !is_multicat {
-        let value = row_column_value(current_table, row, col_idx)?;
-        return Some(compare_values(&value, op, rhs));
+        let Some(value) = row_column_value(current_table, row, col_idx) else {
+            return Ok(None);
+        };
+        return Ok(Some(compare_values(&value, op, rhs)));
     }
 
     let mut any_match = false;
@@ -179,13 +574,13 @@ fn eval_row_membership(
     });
 
     if outcome == MulticatDispatchOutcome::SourceNull {
-        return None;
+        return Ok(None);
     }
-    match op {
+    Ok(match op {
         CompareOp::Contains => Some(any_match),
         CompareOp::NotContains => Some(!any_match),
         _ => unreachable!("eval_row_membership only handles Contains/NotContains"),
-    }
+    })
 }
 
 /// One decoded multicat token equals the RHS constant.
@@ -210,30 +605,91 @@ fn resolve_row_rhs(
     current_node: u64,
     _current_table: &TableReader,
     entity_cols: &[Option<Value>],
-) -> Option<Value> {
+    tau: Option<i64>,
+) -> TTGenResult<Option<Value>> {
     match rhs {
-        ResolvedRowFilterRhs::Constant(v) => Some(v.clone()),
+        ResolvedRowFilterRhs::Constant(v) => Ok(Some(v.clone())),
         ResolvedRowFilterRhs::EntityColumn(idx) => {
-            entity_cols.get(*idx).and_then(|v| v.clone())
+            Ok(entity_cols.get(*idx).and_then(|v| v.clone()))
         }
         ResolvedRowFilterRhs::Remote { path, col_idx } => {
-            resolve_remote_value(path, current_node, *col_idx)
+            resolve_remote_value_at(path, current_node, *col_idx, tau)
         }
     }
 }
 
-/// Follow a sub-traversal path from a node, taking the first destination
-/// at each hop (FK direction = many-to-one = exactly one destination).
-pub(crate) fn resolve_remote_node(path: &[ResolvedEdge], start_node: u64) -> Option<u64> {
+/// Follow a sub-traversal path from a node, taking the unique destination at
+/// each hop (FK direction = many-to-one). When a hop has an edge-versions
+/// sidecar and `current` is present in it, resolves the destination at `tau`.
+pub(crate) fn resolve_remote_node_at(
+    path: &[ResolvedEdge],
+    start_node: u64,
+    tau: Option<i64>,
+) -> TTGenResult<Option<u64>> {
     let mut current = start_node;
     for edge in path {
+        if let Some((shard_ev, local, tau)) =
+            edge_version_override(&edge.src_table, edge.relation_idx, current, tau)?
+        {
+            match shard_ev.direction() {
+                EdgeVersionDirection::Forward => {
+                    match shard_ev
+                        .forward_override_at(local, tau)
+                        .map_err(sidecar_error)?
+                    {
+                        Some(Some((dst, _))) => {
+                            current = dst;
+                            continue;
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+                EdgeVersionDirection::Reverse => {
+                    let mut found: Option<u64> = None;
+                    let mut count = 0usize;
+                    shard_ev
+                        .reverse_visit_at(local, tau, None, Some(2), |dst, _| {
+                            count += 1;
+                            if count == 1 {
+                                found = Some(dst);
+                            }
+                            Ok(true)
+                        })
+                        .map_err(sidecar_error)?;
+                    if count != 1 {
+                        if count > 1 {
+                            tracing::error!(
+                                count,
+                                source_node = current,
+                                relation_idx = edge.relation_idx,
+                                "scalar relationship path has multiple destinations; treating value as null"
+                            );
+                        }
+                        return Ok(None);
+                    }
+                    let Some(dst) = found else {
+                        return Ok(None);
+                    };
+                    current = dst;
+                    continue;
+                }
+            }
+        }
+
         // Iterate edges and take first destination (FK = 1:1)
-        let view = edge.src_table.edges_for_node(current).ok()?;
-        let segments = view.relation_segments().ok()?;
-        let segment = segments.get(edge.relation_idx)?;
+        let view = edge
+            .src_table
+            .edges_for_node(current)
+            .map_err(|e| TTGenError::SystemError(e.to_string()))?;
+        let segments = view
+            .relation_segments()
+            .map_err(|e| TTGenError::SystemError(e.to_string()))?;
+        let Some(segment) = segments.get(edge.relation_idx) else {
+            return Ok(None);
+        };
 
         if segment.count == 0 {
-            return None;
+            return Ok(None);
         }
         if segment.count > 1 {
             tracing::error!(
@@ -242,7 +698,7 @@ pub(crate) fn resolve_remote_node(path: &[ResolvedEdge], start_node: u64) -> Opt
                 relation_idx = edge.relation_idx,
                 "scalar relationship path has multiple destinations; treating value as null"
             );
-            return None;
+            return Ok(None);
         }
 
         // Decode first edge entry
@@ -253,18 +709,25 @@ pub(crate) fn resolve_remote_node(path: &[ResolvedEdge], start_node: u64) -> Opt
         let val = u128::from_le_bytes(buf);
         current = (val & segment.layout.dst_mask as u128) as u64;
     }
-    Some(current)
+    Ok(Some(current))
 }
 
-fn resolve_remote_value(
+fn resolve_remote_value_at(
     path: &[ResolvedEdge],
     start_node: u64,
     col_idx: usize,
-) -> Option<Value> {
-    let current = resolve_remote_node(path, start_node)?;
-    // Read column from final destination, preserving NULL as None.
-    let dst_table = &path.last()?.dst_table;
-    read_column_number(dst_table, current, col_idx)
+    tau: Option<i64>,
+) -> TTGenResult<Option<Value>> {
+    let Some(current) = resolve_remote_node_at(path, start_node, tau)? else {
+        return Ok(None);
+    };
+    // Read column from final destination (splicing at `tau` if versioned), preserving NULL as None.
+    let Some(last) = path.last() else {
+        return Ok(None);
+    };
+    let mut scratch = Vec::new();
+    let row = read_versioned_row_at(&last.dst_table, current, tau, &mut scratch)?;
+    Ok(row_column_number(&last.dst_table, row, col_idx))
 }
 
 // ─── Stage filter evaluation (per entity-timestamp, between stages) ──────────
@@ -277,38 +740,81 @@ pub fn eval_stage_filter(
     entity_table: &Arc<TableReader>,
     entity_node: u64,
 ) -> bool {
+    eval_stage_filter_at_checked(filter, aliases, entity_cols, entity_table, entity_node, None)
+        .unwrap_or(false)
+}
+
+/// Fallible point-in-time counterpart to [`eval_stage_filter`] that propagates
+/// edge-version sidecar and reader failures.
+pub(crate) fn eval_stage_filter_at_checked(
+    filter: &ResolvedStageFilter,
+    aliases: &[Option<Value>],
+    entity_cols: &[Option<Value>],
+    entity_table: &Arc<TableReader>,
+    entity_node: u64,
+    tau: Option<i64>,
+) -> TTGenResult<bool> {
     match filter {
         ResolvedStageFilter::Compare { alias_idx, op, rhs } => {
             let l_opt = &aliases[*alias_idx];
 
             match op {
-                CompareOp::IsNull => return is_nullish_filter_value(l_opt),
-                CompareOp::IsNotNull => return !is_nullish_filter_value(l_opt),
+                CompareOp::IsNull => return Ok(is_nullish_filter_value(l_opt)),
+                CompareOp::IsNotNull => return Ok(!is_nullish_filter_value(l_opt)),
                 _ => {}
             }
 
             let l = match l_opt {
                 Some(v) => v,
-                None => return false, // alias not computed = filter fails (unless IsNull)
+                None => return Ok(false), // alias not computed = filter fails (unless IsNull)
             };
-            let r = match resolve_stage_rhs(rhs, aliases, entity_cols, entity_table, entity_node) {
+            let r = match resolve_stage_rhs(rhs, aliases, entity_cols, entity_table, entity_node, tau)? {
                 Some(v) => v,
-                None => return false, // SQL tri-state: op with NULL evaluates to NULL (fails filter)
+                None => return Ok(false), // SQL tri-state: op with NULL evaluates to NULL (fails filter)
             };
-            compare_values(l, op, &r)
+            Ok(compare_values(l, op, &r))
         }
         ResolvedStageFilter::NonEmptyList { alias_idx } => {
-            matches!(&aliases[*alias_idx], Some(Value::List(values)) if !values.is_empty())
+            Ok(matches!(&aliases[*alias_idx], Some(Value::List(values)) if !values.is_empty()))
         }
-        ResolvedStageFilter::And(filters) => filters
-            .iter()
-            .all(|f| eval_stage_filter(f, aliases, entity_cols, entity_table, entity_node)),
-        ResolvedStageFilter::Or(filters) => filters
-            .iter()
-            .any(|f| eval_stage_filter(f, aliases, entity_cols, entity_table, entity_node)),
-        ResolvedStageFilter::Not(f) => {
-            !eval_stage_filter(f, aliases, entity_cols, entity_table, entity_node)
+        ResolvedStageFilter::And(filters) => {
+            for f in filters {
+                if !eval_stage_filter_at_checked(
+                    f,
+                    aliases,
+                    entity_cols,
+                    entity_table,
+                    entity_node,
+                    tau,
+                )? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
+        ResolvedStageFilter::Or(filters) => {
+            for f in filters {
+                if eval_stage_filter_at_checked(
+                    f,
+                    aliases,
+                    entity_cols,
+                    entity_table,
+                    entity_node,
+                    tau,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        ResolvedStageFilter::Not(f) => Ok(!eval_stage_filter_at_checked(
+            f,
+            aliases,
+            entity_cols,
+            entity_table,
+            entity_node,
+            tau,
+        )?),
     }
 }
 
@@ -318,17 +824,18 @@ fn resolve_stage_rhs(
     entity_cols: &[Option<Value>],
     _entity_table: &Arc<TableReader>,
     entity_node: u64,
-) -> Option<Value> {
+    tau: Option<i64>,
+) -> TTGenResult<Option<Value>> {
     match rhs {
-        ResolvedStageFilterRhs::Constant(v) => Some(v.clone()),
+        ResolvedStageFilterRhs::Constant(v) => Ok(Some(v.clone())),
         ResolvedStageFilterRhs::EntityColumn(idx) => {
-            entity_cols.get(*idx).and_then(|v| v.clone())
+            Ok(entity_cols.get(*idx).and_then(|v| v.clone()))
         }
         ResolvedStageFilterRhs::Remote { path, col_idx } => {
-            resolve_remote_value(path, entity_node, *col_idx)
+            resolve_remote_value_at(path, entity_node, *col_idx, tau)
         }
         ResolvedStageFilterRhs::Alias(idx) => {
-            aliases.get(*idx).and_then(|v| v.clone())
+            Ok(aliases.get(*idx).and_then(|v| v.clone()))
         }
     }
 }

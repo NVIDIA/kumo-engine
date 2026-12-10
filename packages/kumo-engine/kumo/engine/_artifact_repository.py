@@ -684,7 +684,7 @@ class ArtifactRepository:
             from kumo.engine._snapshot_io import _index_files
 
             filesystem, root = _location(self.connector, handle.path)
-            _, files, _ = _index_files(
+            _, files, _, _ = _index_files(
                 handle.path, f"{root}/{handle.generation}", manifest, self.connector
             )
             for name, size in files:
@@ -840,8 +840,10 @@ class ArtifactRepository:
                 snapshots._verify(handle.path, cache, manifest)
                 return cache
             _, root = _location(self.connector, handle.path)
-            index_manifest, files, provenance = snapshots._index_files(
-                handle.path, f"{root}/{handle.generation}", manifest, self.connector
+            index_manifest, files, provenance, event_table_graph_config = (
+                snapshots._index_files(
+                    handle.path, f"{root}/{handle.generation}", manifest, self.connector
+                )
             )
             with _file_locks(cache, dict(files)):
                 staging = cache.with_suffix(".staging")
@@ -854,6 +856,10 @@ class ArtifactRepository:
                 snapshots._check_readable(staging, manifest)
                 if provenance is not None:
                     (staging / PROVENANCE_FILE).write_bytes(provenance)
+                if event_table_graph_config is not None:
+                    (staging / snapshots._EVENT_TABLE_GRAPH_CONFIG_FILE).write_bytes(
+                        event_table_graph_config
+                    )
                 (staging / snapshots._EXPORT_IDENTITY).write_text(
                     snapshots.export_identity(manifest)
                 )

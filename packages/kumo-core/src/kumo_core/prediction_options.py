@@ -137,7 +137,11 @@ class PredictionQueryContract(NamedTuple):
 
 
 def prediction_query_contract(
-        query: str, graph_config: Mapping[str, Any]) -> PredictionQueryContract:
+        query: str,
+        graph_config: Mapping[str, Any],
+        *,
+        virtual_versions: Mapping[str, Any] | None = None,
+) -> PredictionQueryContract:
     r"""The parsed fields a prediction query must share with the model."""
     from kumo_core.link_candidates import target_contract
     from kumo_core.pquery import (
@@ -147,7 +151,8 @@ def prediction_query_contract(
     )
 
     graph = normalize_graph(graph_config)
-    parsed = parse_and_validate_query(query, graph)
+    parsed = parse_and_validate_query(
+        query, graph, virtual_versions=virtual_versions)
     paths = tuple(
         tuple(tuple(edge) for edge in path)
         for path in target_to_entity_paths(parsed, graph))
@@ -163,13 +168,24 @@ def prediction_query_contract(
     )
 
 
-def prediction_task_type(training_query: str | None, query: str,
-                         graph_config: Mapping[str, Any]) -> str:
+def prediction_task_type(
+        training_query: str | None,
+        query: str,
+        graph_config: Mapping[str, Any],
+        *,
+        virtual_versions: Mapping[str, Any] | None = None,
+) -> str:
     r"""The task type, if the trained model can score ``query``."""
     if training_query is None:
         raise ValueError("This model has no training query")
-    predicted = prediction_query_contract(query, graph_config)
-    trained = prediction_query_contract(training_query, graph_config)
+    if virtual_versions:
+        predicted = prediction_query_contract(
+            query, graph_config, virtual_versions=virtual_versions)
+        trained = prediction_query_contract(
+            training_query, graph_config, virtual_versions=virtual_versions)
+    else:
+        predicted = prediction_query_contract(query, graph_config)
+        trained = prediction_query_contract(training_query, graph_config)
     for field, expected, actual in zip(predicted._fields, trained, predicted):
         if expected == actual:
             continue

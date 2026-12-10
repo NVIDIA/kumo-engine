@@ -34,6 +34,7 @@ indicatif = "0.17"
 lz4_flex = { version = "0.12", default-features = false, features = ["frame"] }
 half = "2"
 chrono = { workspace = true }
+rayon = "1"
 
 [dev-dependencies]
 tempfile = "3"

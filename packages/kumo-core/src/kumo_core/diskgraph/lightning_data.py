@@ -34,6 +34,10 @@ from diskgraph.sampling_plan import SamplingPlan
 from torch._utils import ExceptionWrapper
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
+from kumo_core.diskgraph.metadata import (
+    read_index_metadata_dict,
+    resolve_index_metadata_path,
+)
 from kumo_core.diskgraph.runtime_adapter import (
     MapperBank,
     engine_int64_to_ns,
@@ -1098,16 +1102,14 @@ def _num_nodes_for_type(
     graph_runtime_metadata: Mapping[str, Any] | None,
     node_type: str,
 ) -> int:
-    """Node capacity (``max_id + 1``) for ``node_type`` from
-    ``index_metadata.json``; ``0`` if missing."""
+    """Node capacity (``max_id + 1``) for ``node_type`` from index metadata
+    (``index_metadata.v2.json`` or ``index_metadata.json``); ``0`` if missing."""
     index_path = (graph_runtime_metadata or {}).get('graph_index_path')
     if not index_path:
         return 0
-    meta_path = os.path.join(index_path, 'index_metadata.json')
-    if not os.path.exists(meta_path):
+    if not resolve_index_metadata_path(index_path).is_file():
         return 0
-    with open(meta_path) as f:
-        idx_meta = json.load(f)
+    idx_meta = read_index_metadata_dict(index_path)
     for entry in idx_meta.get('node_types') or []:
         if entry.get('name') == node_type:
             max_id = entry.get('max_id', -1)
@@ -1152,16 +1154,14 @@ _NP_UNIT_TO_NS_DIVISOR = {
 def _index_np_time_unit(
     graph_runtime_metadata: Mapping[str, Any] | None, ) -> str:
     """numpy datetime64 unit for the wheel's emitted seed times, read from
-    ``index_metadata.json::timestamp_unit``. Falls back to ``'s'`` (the wheel
+    index metadata ``timestamp_unit``. Falls back to ``'s'`` (the wheel
     default) when the index/field is absent or unrecognized."""
     index_path = (graph_runtime_metadata or {}).get('graph_index_path')
     if not index_path:
         return 's'
-    meta_path = os.path.join(index_path, 'index_metadata.json')
-    if not os.path.exists(meta_path):
+    if not resolve_index_metadata_path(index_path).is_file():
         return 's'
-    with open(meta_path) as f:
-        unit = (json.load(f).get('timestamp_unit') or '').lower()
+    unit = (read_index_metadata_dict(index_path).get('timestamp_unit') or '').lower()
     return _DG_UNIT_TO_NP.get(unit, 's')
 
 
@@ -2165,13 +2165,75 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
     # (num_workers=0, no shuffle/drop_last/replay; enforced by
     # _assert_rhs_loader_ordering).
 
+    def _rhs_has_versioned_features(self) -> bool:
+        """Return True iff the backing DiskGraph index has any versioned
+        columns or mutable foreign keys (covering both the RHS table itself
+        and any multi-hop neighbor table sampled by the RHS tower)."""
+        cached = getattr(self, '_rhs_versioned_cache', None)
+        if cached is not None:
+            return cached
+        from kumo_core.diskgraph.stores import index_has_any_versioned_data
+
+        index_path = (self.task_manifest.graph_runtime_metadata
+                      or {}).get('graph_index_path')
+        is_versioned = index_has_any_versioned_data(index_path)
+        self._rhs_versioned_cache = is_versioned
+        return is_versioned
+
+    def _rhs_eval_seed_time(self, stage: "Any") -> "Any | None":
+        """Anchor seed time for VAL/TEST RHS MIPS dataloader construction.
+
+        For non-versioned RHS tables this returns ``_stage_seed_time(stage)``
+        unchanged. When the RHS table has versioned features and the stage spans
+        multiple distinct anchor timestamps (``min != max``), anchors at the
+        stage minimum with a one-time warning to prevent future RHS leakage into
+        earlier eval seeds.
+        """
+        rng = self._stage_time_dict.get(stage)
+        if rng is not None and self._rhs_has_versioned_features():
+            import torch
+
+            min_t, max_t = int(rng[0]), int(rng[1])
+            if min_t != max_t:
+                warned = getattr(self, '_warned_eval_rhs_anchor_stages', None)
+                if warned is None:
+                    warned = set()
+                    self._warned_eval_rhs_anchor_stages = warned
+                if stage not in warned:
+                    warned.add(stage)
+                    target_node_type = (
+                        getattr(self.task_manifest, 'target_node_type', None)
+                        or self._rhs_node_type
+                    )
+                    logger.warning(
+                        "RHS %s MIPS index spans multiple anchor timestamps "
+                        "(%d..%d) for versioned RHS table %r; anchoring the "
+                        "RHS MIPS dataloader to the stage minimum (%d) to "
+                        "prevent future RHS leakage into earlier eval seeds. "
+                        "Use single-anchor evaluation for exact per-seed RHS "
+                        "features.",
+                        getattr(stage, 'value', str(stage)),
+                        min_t,
+                        max_t,
+                        target_node_type,
+                        min_t,
+                    )
+            return torch.tensor([min_t], dtype=torch.long)
+        return self._stage_seed_time(stage)
+
     def rhs_val_dataloader(self) -> DataLoader:
-        """RHS MIPS dataloader for VAL — fixed seed time = ``val_time``."""
-        return self._make_rhs_dataloader(self.val_time, "val")
+        """RHS MIPS dataloader for VAL — fixed seed time = ``val_time``
+        (or stage minimum when RHS has versioned features)."""
+        from kumoapi.train import TrainingStage
+        return self._make_rhs_dataloader(
+            self._rhs_eval_seed_time(TrainingStage.VAL), "val")
 
     def rhs_test_dataloader(self) -> DataLoader:
-        """RHS MIPS dataloader for TEST — fixed seed time = ``test_time``."""
-        return self._make_rhs_dataloader(self.test_time, "test")
+        """RHS MIPS dataloader for TEST — fixed seed time = ``test_time``
+        (or stage minimum when RHS has versioned features)."""
+        from kumoapi.train import TrainingStage
+        return self._make_rhs_dataloader(
+            self._rhs_eval_seed_time(TrainingStage.TEST), "test")
 
     def rhs_predict_dataloader(self) -> DataLoader:
         """RHS MIPS dataloader for PREDICT — fixed seed time = ``predict_time``
@@ -2846,6 +2908,12 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         return torch.tensor([int(_max)], dtype=torch.long)
 
     @property
+    def train_time(self) -> "Any | None":
+        """Per-stage seed time for TRAIN (see ``_stage_seed_time``)."""
+        from kumoapi.train import TrainingStage
+        return self._stage_seed_time(TrainingStage.TRAIN)
+
+    @property
     def val_time(self) -> "Any | None":
         """Per-stage seed time for VAL eval (see ``_stage_seed_time``)."""
         from kumoapi.train import TrainingStage
@@ -3009,11 +3077,9 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
                       or {}).get('graph_index_path')
         if not index_path:
             return {}, {}
-        meta_path = os.path.join(index_path, 'index_metadata.json')
-        if not os.path.exists(meta_path):
+        if not resolve_index_metadata_path(index_path).is_file():
             return {}, {}
-        with open(meta_path) as f:
-            idx_meta = json.load(f)
+        idx_meta = read_index_metadata_dict(index_path)
         pk_dict: dict[str, str] = {}
         time_dict: dict[str, str] = {}
         for entry in idx_meta.get('node_types') or []:
@@ -3049,11 +3115,9 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
                       or {}).get('graph_index_path')
         if not index_path:
             return []
-        meta_path = os.path.join(index_path, 'index_metadata.json')
-        if not os.path.exists(meta_path):
+        if not resolve_index_metadata_path(index_path).is_file():
             return []
-        with open(meta_path) as f:
-            return list(json.load(f).get('node_types') or [])
+        return list(read_index_metadata_dict(index_path).get('node_types') or [])
 
     def _seed_runtime_options(
         self, stage: str, options: Mapping[str, Any],

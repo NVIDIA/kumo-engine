@@ -295,18 +295,23 @@ def _join_labels(out: Dict[str, Any], trainer: Any, pquery: Any,
     labels = (custom_table.entity_column(), custom_table.timestamp_column(),
               custom_table.target_column())
     spill = actuals.parent / f'.spill-{uuid4().hex}'
+    parsed = pquery._parse_for_snapshot(snapshot)
+    history_semantics = getattr(trainer, 'history_semantics', 'window_end')
     try:
         with pquery._label_parts(
-                snapshot, anchors,
-                trainer.training_table_generation_plan) as parts:
+                snapshot,
+                anchors,
+                trainer.training_table_generation_plan,
+                history_semantics=history_semantics,
+        ) as parts:
             out['step'] = 'joining labels with predictions'
             label_columns = parquet.read_schema(parts[0]).names
             shutil.rmtree(actuals, ignore_errors=True)
             spec = _join_spec(task, keys, labels, label_columns, columns,
-                              pquery._parsed.query_type == 'static',
+                              parsed.query_type == 'static',
                               manifest, actuals, spill)
             if task == 'ranking':
-                spec['ks'] = _ks(trainer, pquery._parsed.task_type)
+                spec['ks'] = _ks(trainer, parsed.task_type)
             return json.loads(
                 diskgraph.evaluate_prediction_parquet(files, parts,
                                                       json.dumps(spec)))

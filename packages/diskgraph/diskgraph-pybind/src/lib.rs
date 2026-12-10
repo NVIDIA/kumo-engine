@@ -122,6 +122,10 @@ pub(crate) fn map_anyhow_err(err: anyhow::Error) -> PyErr {
     if let Some(e) = err.downcast_ref::<diskgraph_ingest::errors::KeyParseError>() {
         return DiskgraphDataError::new_err(e.to_string());
     }
+    if let Some(e) = err.downcast_ref::<diskgraph_ingest::versions::VersionsGateError>() {
+        let report = serde_json::to_string(&e.0).unwrap_or_default();
+        return DiskgraphDataError::new_err(format!("{e}\n{report}"));
+    }
     if let Some(e) = err.downcast_ref::<diskgraph_ingest::PublicIngestError>() {
         return DiskgraphSourceValidationError::new_err(e.to_string());
     }
@@ -164,6 +168,7 @@ pub(crate) fn map_py_err<E: std::fmt::Display>(err: E) -> PyErr {
         || msg_lower.contains("invalid downsampling config")
         || msg_lower.contains("invalid kumo config json")
         || msg_lower.contains("invalid config json")
+        || msg_lower.contains("invalid graph config")
         || msg_lower.contains("unknown cat_count_strategy")
         || msg_lower.contains("unsupported time unit")
         || msg_lower.contains("unknown node type")
@@ -1221,11 +1226,16 @@ impl SamplerEngine {
                     )
                 })?
                 .extract()?;
+            let anchor_time: Option<i64> = match dict.get_item("anchor_time")? {
+                Some(val) if !val.is_none() => Some(val.extract()?),
+                _ => None,
+            };
 
             req_batch.push(FeatureRequest {
                 node_type,
                 node_ids,
                 feature_names,
+                anchor_time,
             });
         }
 
@@ -1261,9 +1271,10 @@ impl SamplerEngine {
                         }
                     };
 
-                    if let Err(e) = engine.fetch_features_for_type(
+                    if let Err(e) = engine.fetch_features_for_type_at_time(
                         node_type_id,
                         &feature_req.node_ids,
+                        feature_req.anchor_time,
                         &feature_req.feature_names,
                         &mut handler,
                     ) {
@@ -1677,6 +1688,290 @@ pub fn ingest(
         .map_err(|e| DiskgraphSystemError::new_err(format!("Failed to serialize stats: {e}")))
 }
 
+fn parse_and_validate_config(
+    config_json: &str,
+    validation_context: &str,
+) -> PyResult<diskgraph_ingest::GraphConfig> {
+    let mut config: diskgraph_ingest::GraphConfig = serde_json::from_str(config_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid config JSON: {e}")))?;
+    config.normalize_multicat_pseudo_list();
+    config
+        .validate()
+        .map_err(|e| map_anyhow_err(e.context(validation_context.to_string())))?;
+    Ok(config)
+}
+
+fn validate_event_table_options(
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+) -> PyResult<()> {
+    if table_suffix.trim().is_empty() {
+        return Err(DiskgraphConfigError::new_err(
+            "table_suffix cannot be empty",
+        ));
+    }
+    if partitions == Some(0) {
+        return Err(DiskgraphConfigError::new_err("partitions must be >= 1"));
+    }
+    if mem_budget_mb == Some(0) {
+        return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+    }
+    Ok(())
+}
+
+fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::HistorySpec> {
+    diskgraph_ingest::versions::HistorySpec::from_json(history_json)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("Invalid history JSON: {e:#}")))
+}
+
+#[pyfunction]
+#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false, mem_budget_mb=None, max_versions_per_node=Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE)))]
+fn build_versions(
+    py: Python<'_>,
+    index_dir: &str,
+    history_json: &str,
+    allow_mutable_fkeys: bool,
+    mem_budget_mb: Option<usize>,
+    max_versions_per_node: Option<usize>,
+) -> PyResult<String> {
+    if mem_budget_mb == Some(0) {
+        return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+    }
+    if max_versions_per_node == Some(0) {
+        return Err(DiskgraphConfigError::new_err(
+            "max_versions_per_node must be >= 1 or None",
+        ));
+    }
+    let spec = parse_history(history_json)?;
+    let index_dir = std::path::Path::new(index_dir);
+    let options = diskgraph_ingest::versions::VersionsOptions {
+        allow_mutable_fkeys,
+        mem_budget_mb,
+        max_versions_per_node,
+    };
+    let report = py
+        .detach(|| {
+            diskgraph_ingest::versions::build_versions_with_options(index_dir, &spec, &options)
+        })
+        .map_err(map_anyhow_err)?;
+    serde_json::to_string(&report).map_err(map_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (config_json, history_json, output_dir, *, base_state="latest", table_suffix="__events", partitions=None, mem_budget_mb=None, allow_mutable_fkeys=false))]
+#[allow(clippy::too_many_arguments)]
+fn materialize_event_tables(
+    py: Python<'_>,
+    config_json: &str,
+    history_json: &str,
+    output_dir: &str,
+    base_state: &str,
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
+) -> PyResult<String> {
+    let config = parse_and_validate_config(config_json, "Invalid graph config")?;
+    let spec = parse_history(history_json)?;
+    let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(base_state)
+        .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+    validate_event_table_options(table_suffix, partitions, mem_budget_mb)?;
+    let options = diskgraph_ingest::versions::EventTableOptions {
+        base_state,
+        table_suffix: table_suffix.to_string(),
+        partitions,
+        mem_budget_mb,
+        allow_mutable_fkeys,
+    };
+    let output_dir = std::path::PathBuf::from(output_dir);
+    let materialized = py
+        .detach(|| {
+            diskgraph_ingest::versions::materialize_event_tables(
+                &config,
+                &spec,
+                &output_dir,
+                &options,
+            )
+        })
+        .map_err(map_anyhow_err)?;
+    serde_json::to_string(&serde_json::json!({
+        "config": materialized.config,
+        "report": materialized.report,
+    }))
+    .map_err(map_py_err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    config_json,
+    history_json,
+    output_dir,
+    *,
+    mode="versions",
+    base_state=None,
+    event_tables_dir=None,
+    table_suffix="__events",
+    partitions=None,
+    mem_budget_mb=None,
+    allow_mutable_fkeys=false,
+    max_versions_per_node=Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE),
+    **kwargs
+))]
+#[allow(clippy::too_many_arguments)]
+fn ingest_with_history(
+    py: Python<'_>,
+    config_json: &str,
+    history_json: &str,
+    output_dir: &str,
+    mode: &str,
+    base_state: Option<&str>,
+    event_tables_dir: Option<&str>,
+    table_suffix: &str,
+    partitions: Option<usize>,
+    mem_budget_mb: Option<usize>,
+    allow_mutable_fkeys: bool,
+    max_versions_per_node: Option<usize>,
+    kwargs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<String> {
+    if mode == "versions" {
+        for name in ["output_dataplane_dir", "success_marker_content"] {
+            if kwargs.map_or(Ok(false), |kwargs| kwargs.contains(name))? {
+                return Err(DiskgraphConfigError::new_err(format!(
+                    "ingest_with_history does not take {name}: that option publishes the index before build_versions writes versions/. Run ingest, then build_versions, then publish the index."
+                )));
+            }
+        }
+    }
+    let validation_ctx = if mode == "versions" {
+        "Ingest failed"
+    } else {
+        "Invalid graph config"
+    };
+    let config = parse_and_validate_config(config_json, validation_ctx)?;
+    let spec = parse_history(history_json)?;
+
+    match mode {
+        "versions" => {
+            if let Some(state) = base_state {
+                if state != "latest" {
+                    return Err(DiskgraphConfigError::new_err(
+                        "mode='versions' supports only base_state='latest'",
+                    ));
+                }
+            }
+            if event_tables_dir.is_some() {
+                return Err(DiskgraphConfigError::new_err(
+                    "event_tables_dir is supported only in mode='event_table'",
+                ));
+            }
+            if partitions.is_some() {
+                return Err(DiskgraphConfigError::new_err(
+                    "partitions is supported only in mode='event_table'",
+                ));
+            }
+            if table_suffix != "__events" {
+                return Err(DiskgraphConfigError::new_err(
+                    "table_suffix is supported only in mode='event_table'",
+                ));
+            }
+            if mem_budget_mb == Some(0) {
+                return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+            }
+            if max_versions_per_node == Some(0) {
+                return Err(DiskgraphConfigError::new_err(
+                    "max_versions_per_node must be >= 1 or None",
+                ));
+            }
+            diskgraph_ingest::versions::precheck_history(&config, &spec)
+                .map_err(map_anyhow_err)?;
+            let stats: String = wrap_pyfunction!(ingest, py)?
+                .call((config_json, output_dir), kwargs)?
+                .extract()?;
+            diskgraph_ingest::versions::mark_index_pending_versions(std::path::Path::new(
+                output_dir,
+            ))
+            .map_err(map_anyhow_err)?;
+            let versions = build_versions(
+                py,
+                output_dir,
+                history_json,
+                allow_mutable_fkeys,
+                mem_budget_mb,
+                max_versions_per_node,
+            )?;
+            Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
+        }
+        "event_table" => {
+            if max_versions_per_node
+                != Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE)
+            {
+                return Err(DiskgraphConfigError::new_err(
+                    "max_versions_per_node is supported only in mode='versions'",
+                ));
+            }
+            let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(
+                base_state.unwrap_or("latest"),
+            )
+            .map_err(|e| DiskgraphConfigError::new_err(format!("{e:#}")))?;
+            validate_event_table_options(table_suffix, partitions, mem_budget_mb)?;
+            let options = diskgraph_ingest::versions::EventTableOptions {
+                base_state,
+                table_suffix: table_suffix.to_string(),
+                partitions,
+                mem_budget_mb,
+                allow_mutable_fkeys,
+            };
+            let out_path = std::path::Path::new(output_dir);
+            let _temp_guard: Option<diskgraph_ingest::versions::TempEventTables>;
+            let materialized = match event_tables_dir {
+                Some(dir) => {
+                    _temp_guard = None;
+                    let dir = std::path::PathBuf::from(dir);
+                    py.detach(|| {
+                        diskgraph_ingest::versions::materialize_event_tables(
+                            &config,
+                            &spec,
+                            &dir,
+                            &options,
+                        )
+                    })
+                    .map_err(map_anyhow_err)?
+                }
+                None => {
+                    let parent = out_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .to_path_buf();
+                    let temp = py
+                        .detach(|| {
+                            diskgraph_ingest::versions::materialize_event_tables_in_temp(
+                                &config, &spec, &parent, &options,
+                            )
+                        })
+                        .map_err(map_anyhow_err)?;
+                    let mat = temp.materialized.clone();
+                    _temp_guard = Some(temp);
+                    mat
+                }
+            };
+            let updated_config_json =
+                serde_json::to_string(&materialized.config).map_err(map_py_err)?;
+            let stats: String = wrap_pyfunction!(ingest, py)?
+                .call((updated_config_json.as_str(), output_dir), kwargs)?
+                .extract()?;
+            let report_json = serde_json::to_string(&materialized.report).map_err(map_py_err)?;
+            Ok(format!(
+                r#"{{"ingest":{stats},"event_tables":{report_json},"config":{updated_config_json}}}"#
+            ))
+        }
+        other => Err(DiskgraphConfigError::new_err(format!(
+            "Unknown history mode '{other}' (expected 'versions' or 'event_table')"
+        ))),
+    }
+}
+
 #[pyfunction]
 fn new_index_build_id() -> String {
     diskgraph_core::metadata::new_index_build_id()
@@ -2013,6 +2308,176 @@ fn validated_index_resume_progress(output_dir: &str) -> PyResult<Option<Vec<Stri
         .map_err(|e| DiskgraphCorruptionError::new_err(e.to_string()))
 }
 
+/// Read-only inspection of versioned tables and mutable foreign keys in an index.
+///
+/// Returns JSON `{"tables": {"<tbl>": {"changed_columns": [...], "mutable_fkeys": [...],
+/// "min_changed_at": <i64>?, "max_changed_at": <i64>?, "timestamp_unit": "<unit>"?}}}`.
+/// `min_changed_at`, `max_changed_at`, and `timestamp_unit` are omitted when no change
+/// timestamps are recorded for a table.
+/// If neither `versions/manifest.json` nor `versions/_edges/manifest.json` exists, returns
+/// `{"tables":{}}`.
+#[pyfunction]
+fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
+    use diskgraph_index::edge_versions::{
+        EdgeVersionDirection, EdgeVersionsManifest, EDGE_VERSIONS_DIR,
+        EDGE_VERSIONS_MANIFEST_FILENAME,
+    };
+    use diskgraph_index::versions::{VersionsManifest, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME};
+    use std::collections::BTreeMap;
+
+    #[derive(serde::Serialize, Default)]
+    struct TableInfo {
+        changed_columns: Vec<String>,
+        mutable_fkeys: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min_changed_at: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_changed_at: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timestamp_unit: Option<diskgraph_core::time::TimeUnit>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct Payload {
+        tables: BTreeMap<String, TableInfo>,
+    }
+
+    let root = std::path::Path::new(index_dir);
+    let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
+
+    let mut required_features: Vec<String> = Vec::new();
+    let resolved_meta = diskgraph_core::metadata::resolve_metadata_path(
+        &root.join(diskgraph_core::metadata::INDEX_METADATA_FILENAME),
+    );
+    if let Ok(meta_bytes) = std::fs::read(&resolved_meta) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&meta_bytes) {
+            if let Some(arr) = val.get("required_features").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        required_features.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let requires_versions = required_features
+        .iter()
+        .any(|f| f == diskgraph_core::metadata::FEATURE_VERSIONS_V2);
+    let requires_edge_versions = required_features
+        .iter()
+        .any(|f| f == diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1);
+
+    let versions_manifest_path = root.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
+    match std::fs::read(&versions_manifest_path) {
+        Ok(bytes) => {
+            let manifest: VersionsManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                DiskgraphDataError::new_err(format!(
+                    "failed to parse {}: {e}",
+                    versions_manifest_path.display()
+                ))
+            })?;
+            let unit = manifest.timestamp_unit;
+            for (name, meta) in manifest.tables {
+                let entry = tables.entry(name).or_default();
+                entry.changed_columns = meta.changed_columns;
+                for shard in &meta.shards {
+                    if let Some(t) = shard.min_changed_at {
+                        entry.min_changed_at =
+                            Some(entry.min_changed_at.map_or(t, |v| v.min(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                    if let Some(t) = shard.max_changed_at {
+                        entry.max_changed_at =
+                            Some(entry.max_changed_at.map_or(t, |v| v.max(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if requires_versions {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "index requires feature '{}' but {} is missing",
+                    diskgraph_core::metadata::FEATURE_VERSIONS_V2,
+                    versions_manifest_path.display()
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(DiskgraphSystemError::new_err(format!(
+                "failed to read {}: {err}",
+                versions_manifest_path.display()
+            )));
+        }
+    }
+
+    let edge_manifest_path = root
+        .join(VERSIONS_DIR)
+        .join(EDGE_VERSIONS_DIR)
+        .join(EDGE_VERSIONS_MANIFEST_FILENAME);
+    match std::fs::read(&edge_manifest_path) {
+        Ok(bytes) => {
+            let manifest: EdgeVersionsManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                DiskgraphDataError::new_err(format!(
+                    "failed to parse {}: {e}",
+                    edge_manifest_path.display()
+                ))
+            })?;
+            let unit = manifest.timestamp_unit;
+            for (rel_name, meta) in manifest.relations {
+                if meta.direction != EdgeVersionDirection::Forward {
+                    continue;
+                }
+                let src_prefix = format!("{}_", meta.src_type);
+                let dst_marker = format!("_to_{}_", meta.dst_type);
+                let fk_col = rel_name
+                    .strip_prefix(&src_prefix)
+                    .and_then(|rest| rest.split_once(&dst_marker).map(|(col, _)| col.to_string()))
+                    .filter(|col| !col.is_empty())
+                    .unwrap_or(rel_name);
+                let entry = tables.entry(meta.src_type).or_default();
+                if !entry.mutable_fkeys.contains(&fk_col) {
+                    entry.mutable_fkeys.push(fk_col);
+                }
+                for shard in &meta.shards {
+                    if let Some(t) = shard.min_changed_at {
+                        entry.min_changed_at =
+                            Some(entry.min_changed_at.map_or(t, |v| v.min(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                    if let Some(t) = shard.max_changed_at {
+                        entry.max_changed_at =
+                            Some(entry.max_changed_at.map_or(t, |v| v.max(t)));
+                        entry.timestamp_unit = Some(unit);
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if requires_edge_versions {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "index requires feature '{}' but {} is missing",
+                    diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1,
+                    edge_manifest_path.display()
+                )));
+            }
+        }
+        Err(err) => {
+            return Err(DiskgraphSystemError::new_err(format!(
+                "failed to read {}: {err}",
+                edge_manifest_path.display()
+            )));
+        }
+    }
+
+    for info in tables.values_mut() {
+        info.mutable_fkeys.sort();
+    }
+
+    serde_json::to_string(&Payload { tables })
+        .map_err(|e| DiskgraphSystemError::new_err(format!("failed to serialize versioned_tables_info: {e}")))
+}
+
 #[pymodule]
 #[pyo3(name = "_c")]
 fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -2048,6 +2513,10 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(export_tt_artifacts, m)?)?;
     m.add_function(wrap_pyfunction!(convert_kumo_config, m)?)?;
     m.add_function(wrap_pyfunction!(ingest, m)?)?;
+    m.add_function(wrap_pyfunction!(build_versions, m)?)?;
+    m.add_function(wrap_pyfunction!(materialize_event_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(ingest_with_history, m)?)?;
+    m.add_function(wrap_pyfunction!(versioned_tables_info, m)?)?;
     m.add_function(wrap_pyfunction!(new_index_build_id, m)?)?;
     m.add_class::<ExportConfig>()?;
     m.add_class::<FkeyConfig>()?;
@@ -2113,4 +2582,124 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     token_stream::register(m)?;
     custom_tt_contract::register(m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{map_anyhow_err, DiskgraphDataError};
+    use diskgraph_ingest::versions::{reasons, RefusalSample, VersionsGateError, VersionsReport};
+    use pyo3::Python;
+
+    #[test]
+    fn a_versions_refusal_in_anyhow_context_keeps_its_class_and_report() {
+        let mut report = VersionsReport::new(String::new());
+        let sample = RefusalSample {
+            table: "accounts".into(),
+            column: None,
+            key: None,
+            changed_at: None,
+            detail: "the config has no table accounts".into(),
+        };
+        report.refuse(reasons::UNKNOWN_TABLE, sample);
+        let error = anyhow::Error::from(VersionsGateError(report.clone())).context("Ingest failed");
+        Python::initialize();
+        Python::attach(|py| {
+            let error = map_anyhow_err(error);
+            assert!(error.is_instance_of::<DiskgraphDataError>(py));
+            let message = error.value(py).to_string();
+            let (first, rest) = message.split_once('\n').unwrap();
+            assert_eq!(first, VersionsGateError(report.clone()).to_string());
+            assert_eq!(
+                serde_json::from_str::<VersionsReport>(rest).unwrap(),
+                report
+            );
+        });
+    }
+
+    #[test]
+    fn versioned_tables_info_reads_node_and_edge_manifests() {
+        use super::versioned_tables_info;
+        use diskgraph_core::time::TimeUnit;
+        use diskgraph_index::edge_versions::{
+            write_edge_manifest, EdgeVersionDirection, EdgeVersionsManifest,
+            RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR, EDGE_VERSIONS_FORMAT_VERSION,
+        };
+        use diskgraph_index::versions::{
+            TableVersionsMeta, VersionsManifest, VERSIONS_DIR, VERSIONS_MANIFEST_FILENAME,
+        };
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Absent manifests -> empty tables object
+        let empty: serde_json::Value =
+            serde_json::from_str(&versioned_tables_info(dir.path().to_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(empty, serde_json::json!({"tables": {}}));
+
+        // Write node versions manifest + edge versions manifest
+        let versions_dir = dir.path().join(VERSIONS_DIR);
+        std::fs::create_dir_all(&versions_dir).unwrap();
+        let vm = VersionsManifest {
+            format_version: 2,
+            base_index_build_id: "b1".into(),
+            timestamp_unit: TimeUnit::Seconds,
+            history_spec: serde_json::json!({}),
+            tables: BTreeMap::from([(
+                "tickets".into(),
+                TableVersionsMeta {
+                    changed_columns: vec!["score".into(), "priority".into()],
+                    shards: vec![],
+                },
+            )]),
+        };
+        std::fs::write(
+            versions_dir.join(VERSIONS_MANIFEST_FILENAME),
+            serde_json::to_vec(&vm).unwrap(),
+        )
+        .unwrap();
+
+        let em = EdgeVersionsManifest {
+            format_version: EDGE_VERSIONS_FORMAT_VERSION,
+            base_index_build_id: "b1".into(),
+            timestamp_unit: TimeUnit::Seconds,
+            relations: BTreeMap::from([
+                (
+                    "tickets_group_id_to_groups_group_id".into(),
+                    RelationEdgeVersionsMeta {
+                        direction: EdgeVersionDirection::Forward,
+                        src_type: "tickets".into(),
+                        dst_type: "groups".into(),
+                        has_sort_key: false,
+                        shards: vec![],
+                    },
+                ),
+                (
+                    "tickets_group_id_to_groups_group_id_reverse".into(),
+                    RelationEdgeVersionsMeta {
+                        direction: EdgeVersionDirection::Reverse,
+                        src_type: "groups".into(),
+                        dst_type: "tickets".into(),
+                        has_sort_key: true,
+                        shards: vec![],
+                    },
+                ),
+            ]),
+        };
+        write_edge_manifest(&versions_dir.join(EDGE_VERSIONS_DIR), &em).unwrap();
+
+        let got: serde_json::Value =
+            serde_json::from_str(&versioned_tables_info(dir.path().to_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({
+                "tables": {
+                    "tickets": {
+                        "changed_columns": ["score", "priority"],
+                        "mutable_fkeys": ["group_id"]
+                    }
+                }
+            })
+        );
+    }
 }

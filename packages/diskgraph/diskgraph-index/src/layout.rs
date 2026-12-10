@@ -9,6 +9,11 @@ use diskgraph_rowpack::{
     ColumnContext, ColumnEncoding, IngestedType, RowPackDecodeScratch, RowPackDecoder, ValueRef,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+
+thread_local! {
+    static PK_SCRATCH: RefCell<RowPackDecodeScratch> = RefCell::default();
+}
 
 /// Logical layout version for on-disk shard artifacts.
 /// v4: offset deltas are 16/24/32-bit; node_data_len width stored in header.
@@ -126,12 +131,11 @@ impl<'a> EdgeListView<'a> {
         let Some(col_idx) = pk_column_index(pk, decoder) else {
             return Ok(None);
         };
-        let mut scratch = RowPackDecodeScratch::default();
-        let value = match decoder.decode_column_value(raw, col_idx, &mut scratch) {
-            Ok(value) => value,
-            Err(_) => return Ok(None),
-        };
-        Ok(pk_value_matches(key, &value, &ctx.columns[col_idx]))
+        Ok(PK_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let value = decoder.decode_column_value(raw, col_idx, &mut scratch);
+            pk_value_matches(key, &value.ok()?, &ctx.columns[col_idx])
+        }))
     }
 
     /// Decode each count once, reporting segment ranges relative to the edge payload.

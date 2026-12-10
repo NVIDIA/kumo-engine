@@ -6,6 +6,42 @@ use crate::errors::{DiskgraphError, Result};
 use crate::time::TimeUnit;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub const INDEX_METADATA_FILENAME: &str = "index_metadata.json";
+pub const INDEX_METADATA_V2_FILENAME: &str = "index_metadata.v2.json";
+pub const FEATURE_VERSIONS_V2: &str = "versions/v2";
+pub const FEATURE_EDGE_VERSIONS_V1: &str = "edge_versions/v1";
+pub const SUPPORTED_REQUIRED_FEATURES: &[&str] = &[FEATURE_VERSIONS_V2, FEATURE_EDGE_VERSIONS_V1];
+
+/// Resolve `index_metadata.json` to `index_metadata.v2.json` when a v2 metadata
+/// file is present alongside it (used for fail-closed temporal-history indexes).
+pub fn resolve_metadata_path(metadata_path: &Path) -> PathBuf {
+    if metadata_path.file_name() == Some(OsStr::new(INDEX_METADATA_FILENAME)) {
+        if let Some(parent) = metadata_path.parent() {
+            let v2 = parent.join(INDEX_METADATA_V2_FILENAME);
+            if v2.exists() {
+                return v2;
+            }
+        }
+    }
+    metadata_path.to_path_buf()
+}
+
+/// Fail-closed stub written to `index_metadata.json` on versioned indexes so
+/// older DiskGraph readers that lack temporal-history support reject the index
+/// instead of silently serving latest values.
+pub fn v2_metadata_stub_json(metadata: &DatasetMetadata) -> serde_json::Value {
+    serde_json::json!({
+        "format_version": 2,
+        "metadata_file": INDEX_METADATA_V2_FILENAME,
+        "index_build_id": metadata.index_build_id,
+        "timestamp_unit": metadata.timestamp_unit,
+        "required_features": metadata.required_features,
+        "error": "This DiskGraph index contains temporal history and cannot be opened by older DiskGraph wheels that lack temporal-history support."
+    })
+}
 
 /// Optional compression metadata for node data blobs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +204,9 @@ pub struct DatasetMetadata {
     pub parent_index_build_id: Option<String>,
     #[serde(default)]
     pub timestamp_unit: TimeUnit,
+    /// Features a reader MUST understand to open this index safely.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
     pub node_types: Vec<NodeTypeMetadata>,
     pub edge_relations: Vec<EdgeRelationMetadata>,
 }

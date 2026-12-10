@@ -47,9 +47,12 @@ stale lock behind. MLOps and optional Ray
 preparation share immutable publication through the private artifact repository.
 """
 
+import copy
+import hashlib
 import json
 import logging
 import shutil
+import tempfile
 import threading
 import time
 import warnings
@@ -62,9 +65,12 @@ from typing import (
     Callable,
     Dict,
     List,
+    Literal,
     Mapping,
     Optional,
     Sequence,
+    Tuple,
+    Union,
 )
 
 from kumo_core.artifacts import PROVENANCE_FILE
@@ -127,6 +133,297 @@ def _warn_if_network_scratch(root: Path) -> None:
 
 
 _LOW_FK_MATCH_RATE = 0.5
+_VALID_HISTORY_MODES = frozenset({'versions', 'event_table'})
+_DEFAULT_MAX_VERSIONS_PER_NODE = 50
+_EVENT_TABLE_GRAPH_CONFIG_FILE = '_event_table_graph_config.json'
+
+
+def _validate_history_options(
+    history: Optional[Union[Dict[str, Any], str]],
+    history_mode: Literal['versions', 'event_table'],
+    allow_mutable_fkeys: bool,
+    max_versions_per_node: Optional[int],
+    mem_budget_mb: Optional[int],
+) -> None:
+    if history_mode not in _VALID_HISTORY_MODES:
+        raise ValueError(
+            f"Invalid history_mode {history_mode!r}; expected one of "
+            f"{sorted(_VALID_HISTORY_MODES)}")
+    if max_versions_per_node is not None:
+        if (isinstance(max_versions_per_node, bool)
+                or not isinstance(max_versions_per_node, int)
+                or max_versions_per_node < 1):
+            raise ValueError(
+                "max_versions_per_node must be an integer >= 1 or None; "
+                f"got {max_versions_per_node!r}")
+    if mem_budget_mb is not None:
+        if (isinstance(mem_budget_mb, bool)
+                or not isinstance(mem_budget_mb, int)
+                or mem_budget_mb < 1):
+            raise ValueError(
+                "mem_budget_mb must be an integer >= 1 or None; "
+                f"got {mem_budget_mb!r}")
+    if history is None:
+        if history_mode != 'versions':
+            raise ValueError(
+                "history_mode can only be set when history is provided; "
+                f"got history_mode={history_mode!r} with history=None")
+        if allow_mutable_fkeys:
+            raise ValueError(
+                "allow_mutable_fkeys=True requires history to be provided")
+    elif (history_mode == 'event_table'
+          and max_versions_per_node != _DEFAULT_MAX_VERSIONS_PER_NODE):
+        raise ValueError(
+            "max_versions_per_node is only supported when "
+            "history_mode='versions'")
+
+
+def _normalize_history(
+    history: Optional[Union[Dict[str, Any], str]],
+) -> Optional[str]:
+    if history is None:
+        return None
+    if isinstance(history, str):
+        try:
+            parsed = json.loads(history)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"history JSON is invalid: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("history JSON must decode to a JSON object")
+        return json.dumps(parsed, sort_keys=True, separators=(',', ':'))
+    if isinstance(history, Mapping):
+        return json.dumps(dict(history), sort_keys=True, separators=(',', ':'))
+    raise TypeError(
+        "history must be a mapping or JSON string; "
+        f"got {type(history).__name__}")
+
+
+def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
+    """Collect all file/URI paths referenced by a history specification."""
+    paths: List[str] = []
+
+    def _add_source(section: Any) -> None:
+        if not isinstance(section, Mapping):
+            return
+        raw_paths = section.get('paths')
+        if isinstance(raw_paths, str):
+            paths.append(raw_paths)
+        elif isinstance(raw_paths, Sequence) and not isinstance(
+                raw_paths, (bytes, bytearray)):
+            for item in raw_paths:
+                if isinstance(item, str):
+                    paths.append(item)
+        raw_path = section.get('path')
+        if isinstance(raw_path, str):
+            paths.append(raw_path)
+
+    _add_source(parsed_history.get('audit_log'))
+    tables = parsed_history.get('tables')
+    if isinstance(tables, Mapping):
+        for table_spec in tables.values():
+            if not isinstance(table_spec, Mapping):
+                continue
+            _add_source(table_spec.get('audit_log'))
+            _add_source(table_spec.get('snapshots'))
+    return sorted(set(paths))
+
+
+def _fingerprint_history_files(
+    parsed_history: Mapping[str, Any],
+) -> Tuple[List[List[Any]], bool]:
+    """Stat local files referenced by ``parsed_history`` for cache invalidation.
+
+    Returns ``(entries, has_unknown)`` where ``entries`` is a deterministic
+    list of ``[resolved_path, st_size, st_mtime_ns]`` records and
+    ``has_unknown`` is ``True`` if any referenced path is remote or cannot be
+    stat'd locally (matching ``table_data_versions``'s ``unknown`` behavior).
+    """
+    import glob
+
+    entries: List[List[Any]] = []
+    has_unknown = False
+    for raw_path in _extract_history_paths(parsed_history):
+        if '://' in raw_path:
+            has_unknown = True
+            continue
+        if any(ch in raw_path for ch in ('*', '?', '[')):
+            matched = sorted(glob.glob(raw_path, recursive=True))
+            if not matched:
+                has_unknown = True
+                continue
+            candidates = [Path(m) for m in matched]
+        else:
+            candidates = [Path(raw_path)]
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+                st = resolved.stat()
+            except OSError:
+                has_unknown = True
+                continue
+            if resolved.is_file():
+                entries.append([str(resolved), st.st_size, st.st_mtime_ns])
+            elif resolved.is_dir():
+                dir_files = sorted(
+                    p for p in resolved.rglob('*') if p.is_file()
+                )
+                if not dir_files:
+                    entries.append([str(resolved), 0, st.st_mtime_ns])
+                else:
+                    for fp in dir_files:
+                        try:
+                            fst = fp.stat()
+                        except OSError:
+                            has_unknown = True
+                            continue
+                        entries.append([str(fp), fst.st_size, fst.st_mtime_ns])
+            else:
+                has_unknown = True
+    entries.sort(key=lambda item: item[0])
+    return entries, has_unknown
+
+
+def _format_versions_refusal(
+    operation: str,
+    report: Mapping[str, Any],
+) -> str:
+    refusals = report.get('refusals') or {}
+    if not isinstance(refusals, Mapping) or not refusals:
+        return (f"{operation} refused history "
+                f"(status={report.get('status')!r})")
+    parts: List[str] = []
+    for reason, group in refusals.items():
+        if isinstance(group, Mapping):
+            count = group.get('count', 0)
+            samples = group.get('samples') or []
+            sample_text = ''
+            if samples:
+                rendered = []
+                for sample in samples[:3]:
+                    if isinstance(sample, Mapping):
+                        pieces = [
+                            f"{k}={v!r}"
+                            for k, v in sample.items()
+                            if v is not None
+                        ]
+                        rendered.append('(' + ', '.join(pieces) + ')')
+                    else:
+                        rendered.append(repr(sample))
+                sample_text = f" [samples: {', '.join(rendered)}]"
+            parts.append(f"{reason} (count={count}){sample_text}")
+        else:
+            parts.append(f"{reason}: {group!r}")
+    return f"{operation} refused history: " + '; '.join(parts)
+
+
+def _versions_refusal_error(operation: str, exc: Exception) -> ValueError:
+    message = str(exc)
+    if '\n' in message:
+        _, body = message.split('\n', 1)
+        try:
+            report = json.loads(body)
+        except json.JSONDecodeError:
+            report = None
+        if isinstance(report, Mapping) and (
+                report.get('status') != 'ok' or report.get('refusals')):
+            return ValueError(_format_versions_refusal(operation, report))
+    return ValueError(f"{operation} refused history: {message}")
+
+
+def _rewrite_portable_graph_config_for_event_tables(
+    graph_config: Mapping[str, Any],
+    rewritten_ingest_config: Mapping[str, Any],
+    report: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Mirror DiskGraph's event_table rewrite onto the portable graph_config."""
+    rewritten = copy.deepcopy(dict(graph_config))
+    tables = rewritten.get('tables') or []
+    by_name = {table['table_name']: table for table in tables}
+    dg_by_name = {
+        table['name']: table
+        for table in (rewritten_ingest_config.get('tables') or [])
+    }
+
+    for base_name, summary in sorted((report.get('tables') or {}).items()):
+        base_entry = by_name.get(base_name)
+        if base_entry is None:
+            continue
+        event_table_name = summary['event_table']
+        mutated_columns = list(summary.get('mutated_columns') or ())
+        mutated_set = set(mutated_columns)
+        dg_event_table = dg_by_name.get(event_table_name) or {}
+        event_time_col = str(dg_event_table.get('create_time') or 'changed_at')
+
+        base_cols_by_name = {
+            col['name']: copy.deepcopy(col)
+            for col in base_entry.get('cols', [])
+        }
+        for fk in base_entry.get('fkeys', []):
+            base_cols_by_name.setdefault(
+                fk['name'],
+                {
+                    'name': fk['name'],
+                    'dtype': fk['dtype'],
+                    'stype': fk['stype'],
+                },
+            )
+
+        moved_fkeys: List[Dict[str, Any]] = []
+        kept_fkeys: List[Dict[str, Any]] = []
+        for fk in base_entry.get('fkeys', []):
+            if fk['name'] in mutated_set:
+                moved_fkeys.append(copy.deepcopy(fk))
+            else:
+                kept_fkeys.append(fk)
+
+        base_entry['cols'] = [
+            col for col in base_entry.get('cols', [])
+            if col['name'] not in mutated_set
+        ]
+        base_entry['fkeys'] = kept_fkeys
+
+        pkey = base_entry['pkey']
+        pk_fk_col = {
+            'name': pkey['name'],
+            'dtype': pkey['dtype'],
+            'stype': 'ID',
+        }
+        event_fkeys: List[Dict[str, Any]] = [{
+            **pk_fk_col,
+            'dst_table': base_name,
+            'dst_key': pkey['name'],
+        }]
+        event_fkeys.extend(moved_fkeys)
+
+        event_cols: List[Dict[str, Any]] = [copy.deepcopy(pk_fk_col)]
+        moved_fk_names = {fk['name'] for fk in moved_fkeys}
+        for col_name in mutated_columns:
+            col_spec = base_cols_by_name.get(col_name)
+            if col_spec is None:
+                continue
+            if col_name in moved_fk_names:
+                col_spec['stype'] = 'ID'
+                col_spec.pop('multicategorical_delimiter', None)
+            event_cols.append(col_spec)
+
+        base_source = str(base_entry['source_table_name'])
+        event_entry: Dict[str, Any] = {
+            'table_name': event_table_name,
+            'source_table_name': f'{base_source}__events',
+            'cols': event_cols,
+            'fkeys': event_fkeys,
+            'time_col': {
+                'name': event_time_col,
+                'dtype': 'time',
+                'stype': 'timestamp',
+            },
+        }
+        if 'connector_id' in base_entry:
+            event_entry['connector_id'] = base_entry['connector_id']
+        tables.append(event_entry)
+
+    rewritten['tables'] = tables
+    return rewritten
 
 
 def _warn_low_fk_match_rates(stats: Dict[str, Any],
@@ -494,6 +791,21 @@ class GraphSnapshot:
     def _native_graph(self) -> NativeGraph:
         return normalize_graph(self.graph_config)
 
+    @cached_property
+    def _versioned_tables_cache(self) -> Dict[str, Any]:
+        import diskgraph
+
+        raw = diskgraph.versioned_tables_info(str(self.index_path))
+        tables = json.loads(raw).get('tables') or {}
+        return dict(tables)
+
+    def versioned_tables(self) -> Dict[str, Any]:
+        r"""Return versioned-table metadata for this snapshot.
+
+        Returns an empty dict for unversioned or ``event_table`` snapshots.
+        """
+        return copy.deepcopy(self._versioned_tables_cache)
+
     def export(self, output_config: 'SnapshotOutputConfig') -> str:
         r"""Export the snapshot via ``output_config``; returns its location."""
         from kumo.engine._snapshot_io import export
@@ -821,7 +1133,12 @@ class Graph:
                  timestamp_precision: TimestampPrecision = 'seconds', *,
                  record_sources: bool = True,
                  mlops: Optional[Any] = None,
-                 callbacks: Sequence[Callable[[Event], None]] = ()
+                 callbacks: Sequence[Callable[[Event], None]] = (),
+                 history: Optional[Union[Dict[str, Any], str]] = None,
+                 history_mode: Literal['versions', 'event_table'] = 'versions',
+                 allow_mutable_fkeys: bool = False,
+                 max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+                 mem_budget_mb: Optional[int] = None,
                  ) -> GraphSnapshot:
         r"""Materialize this graph: read each table's connector, run the
         result through `kumo-core` to build column stats and the on-disk
@@ -842,6 +1159,18 @@ class Graph:
             record_sources: if False, record sources without locations or
                 SQL text.
             callbacks: called with each progress `Event`.
+            history: optional audit-log history specification (dict or JSON
+                string) for temporal cell/FK versioning.
+            history_mode: ``"versions"`` (in-place temporal sidecar; default)
+                or ``"event_table"`` (materialized ``T__events`` tables).
+            allow_mutable_fkeys: whether to allow foreign-key mutations in
+                ``history``.
+            max_versions_per_node: maximum versioned changes allowed per node
+                in ``"versions"`` mode (default ``50``); pass ``None`` to
+                disable the cap, or a positive integer ``>= 1`` to adjust it.
+            mem_budget_mb: optional memory budget in MiB for the audit-log
+                spill pass in ``build_versions`` / ``materialize_event_tables``
+                (must be ``>= 1`` when set).
         """
         from kumo.engine._compute_cluster import compute_cluster
 
@@ -851,17 +1180,53 @@ class Graph:
                 raise ValueError(
                     'Cluster snapshot progress uses storage notifications; '
                     'callbacks are not supported.')
-            return cluster.snapshot(self, timestamp_precision, record_sources, mlops)
+            return cluster.snapshot(
+                self,
+                timestamp_precision,
+                record_sources,
+                mlops,
+                history=history,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
+            )
         with scoped_scratch_dir(get_scratch_dir().resolve()):
-            return self._snapshot_in_root(timestamp_precision, record_sources,
-                                          mlops, callbacks)
+            return self._snapshot_in_root(
+                timestamp_precision,
+                record_sources,
+                mlops,
+                callbacks,
+                history=history,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
+            )
 
     def _snapshot_in_root(
-            self, timestamp_precision: TimestampPrecision, record_sources: bool,
-            mlops: Optional[Any], callbacks: Sequence[Callable[[Event], None]],
+            self,
+            timestamp_precision: TimestampPrecision,
+            record_sources: bool,
+            mlops: Optional[Any],
+            callbacks: Sequence[Callable[[Event], None]],
             observer: Optional[Observer] = None,
-            ) -> GraphSnapshot:
+            *,
+            history: Optional[Union[Dict[str, Any], str]] = None,
+            history_mode: Literal['versions', 'event_table'] = 'versions',
+            allow_mutable_fkeys: bool = False,
+            max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+            mem_budget_mb: Optional[int] = None,
+    ) -> GraphSnapshot:
         validate_timestamp_precision(timestamp_precision)
+        _validate_history_options(
+            history,
+            history_mode,
+            allow_mutable_fkeys,
+            max_versions_per_node,
+            mem_budget_mb,
+        )
+        history_json = _normalize_history(history)
         self.validate()
         for table in self._named_tables.values():
             table.connector.validate_scratch_dir(get_scratch_dir())
@@ -893,9 +1258,11 @@ class Graph:
         events.emit('snapshot_started', params={
             'graph': graph_key, 'tables': list(self._named_tables)})
         with _lock(graph_key):
-            if settings is not None and settings.wants('snapshot'):
+            if (settings is not None and settings.wants('snapshot')
+                    and history_json is None):
                 try:
-                    cached = self._cached_snapshot(settings, timestamp_precision,
+                    cached = self._cached_snapshot(settings,
+                                                   timestamp_precision,
                                                    record_sources)
                 except Exception as error:
                     raise_on_error(settings, error, 'Graph.snapshot cache')
@@ -904,10 +1271,19 @@ class Graph:
                         events.emit('snapshot_ended', params={
                             'snapshot_id': cached.id, 'reused': True})
                         return cached
-            snapshot = self._snapshot_no_lock(graph_key, persist_dir,
-                                              timestamp_precision,
-                                              record_sources, events,
-                                              timed=settings is not None)
+            snapshot = self._snapshot_no_lock(
+                graph_key,
+                persist_dir,
+                timestamp_precision,
+                record_sources,
+                events,
+                timed=settings is not None,
+                history_json=history_json,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
+            )
         if settings is not None and settings.wants('snapshot'):
             try:
                 repo = ArtifactRepository(settings, observer)
@@ -953,7 +1329,13 @@ class Graph:
             timestamp_precision: TimestampPrecision = 'seconds',
             record_sources: bool = True,
             events: Optional['_SnapshotEvents'] = None,
-            *, timed: bool = False) -> GraphSnapshot:
+            *,
+            timed: bool = False,
+            history_json: Optional[str] = None,
+            history_mode: Literal['versions', 'event_table'] = 'versions',
+            allow_mutable_fkeys: bool = False,
+            max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+            mem_budget_mb: Optional[int] = None) -> GraphSnapshot:
         r"""`snapshot()`'s body, run under its `FileLock`. Not meant to be
         called on its own -- `persist_dir`, unlike everything else here,
         isn't a pure function of `self` alone (it's `snapshot()`'s lock key,
@@ -964,7 +1346,10 @@ class Graph:
             DiskgraphIngestSpec,
             execute_diskgraph_ingest,
         )
-        from kumo_core.diskgraph.runner import IngestExecutionConfig
+        from kumo_core.diskgraph.runner import (
+            IngestExecutionConfig,
+            persisted_ingest_config_path,
+        )
         from kumo_core.diskgraph.snapshot import (
             DiskgraphIngestResult,
             DiskgraphSnapshotHandle,
@@ -1041,6 +1426,29 @@ class Graph:
             ]
             if timestamp_precision != 'seconds':
                 version_parts.append(timestamp_precision.encode())
+            if history_json is not None:
+                parsed_history = json.loads(history_json)
+                history_files, history_has_unknown = _fingerprint_history_files(
+                    parsed_history)
+                history_fingerprint = hashlib.sha256(
+                    json.dumps(
+                        {
+                            'history_json': history_json,
+                            'history_files': history_files,
+                            'history_mode': history_mode,
+                            'allow_mutable_fkeys': bool(allow_mutable_fkeys),
+                            'max_versions_per_node': max_versions_per_node,
+                        },
+                        sort_keys=True,
+                        separators=(',', ':'),
+                    ).encode('utf-8')
+                ).hexdigest()
+                version_parts.append(history_fingerprint.encode('utf-8'))
+                if history_has_unknown:
+                    logger.info(
+                        'Graph.snapshot: building a new index; one or more '
+                        'history paths could not be fingerprinted locally')
+                    version_parts.append(new_run_id().encode())
             if not record_sources:
                 version_parts.append(b'redacted')
             unknown = sorted(alias
@@ -1054,58 +1462,211 @@ class Graph:
             data_version = fingerprint(*version_parts)
             handle = DiskgraphSnapshotHandle(graph_key=graph_key,
                                              graph_data_version=data_version)
+            effective_graph_config = graph_config
             existing = _loaded(store, handle)
             if existing is not None:
                 result = existing
-            else:
-                output_dir = Path(store.staging_path(handle))
-                # Keep unfinished native checkpoints so ingest can resume and
-                # validate their identity. Clear only non-resumable staging;
-                # published builds remain untouched under the graph lock.
-                if output_dir.exists() and not store.has_resumable_staging(handle):
-                    shutil.rmtree(output_dir)
-                output_dir.mkdir(parents=True, exist_ok=True)
-                # The Rust ingest binary only writes the index's
-                # `_MANIFEST.json` (read later by, e.g., kumo_core.diskgraph.
-                # stores.diskgraph_index_size_bytes) when given a
-                # `success_marker_content` to write atomically on completion.
-                # Predicting the result before running (rather than using the
-                # real one afterward) is what the cloud SDK's own
-                # `create_snapshot` does too -- confirmed by hitting a real
-                # `FileNotFoundError` on `_MANIFEST.json` from a real
-                # `Trainer.fit()` without this.
-                predicted = DiskgraphIngestResult.for_index(output_dir)
-                result = execute_diskgraph_ingest(
-                    graph_config,
-                    DiskgraphIngestSpec(
-                        data_persist_dir=str(persist_dir),
-                        table_data_versions=table_data_versions,
-                        output_dir=str(output_dir),
-                        source_paths=source_paths,
-                        timestamp_precision=timestamp_precision,
-                        execution=IngestExecutionConfig(
-                            success_marker_content=predicted.to_json()),
-                    ),
-                )
+                if history_json is not None and history_mode == 'event_table':
+                    saved_cfg = (
+                        Path(existing.index_path)
+                        / _EVENT_TABLE_GRAPH_CONFIG_FILE
+                    )
+                    if saved_cfg.is_file():
+                        effective_graph_config = json.loads(
+                            saved_cfg.read_text(encoding='utf-8'))
+                    else:
+                        logger.info(
+                            'Graph.snapshot: cached event_table snapshot at '
+                            '%s is missing %s; rebuilding',
+                            existing.index_path,
+                            _EVENT_TABLE_GRAPH_CONFIG_FILE,
+                        )
+                        existing = None
+            private_staging_dir: Optional[Path] = None
+            private_staging_ingest_config: Optional[Path] = None
+            try:
+                if existing is None:
+                    if history_json is not None:
+                        # Build into a private temporary staging dir on the
+                        # same filesystem (never store.staging_path(handle))
+                        # so an interrupted or failed history build can NEVER
+                        # leave a poisoned unversioned snapshot discoverable
+                        # by _loaded(store, handle).
+                        staging_parent = Path(store.staging_path(handle)).parent
+                        staging_parent.mkdir(parents=True, exist_ok=True)
+                        private_staging_dir = Path(
+                            tempfile.mkdtemp(
+                                dir=str(staging_parent),
+                                prefix=f'.{data_version[:16]}.history-staging-',
+                            )
+                        )
+                        private_staging_ingest_config = (
+                            persisted_ingest_config_path(private_staging_dir)
+                        )
+                        output_dir = private_staging_dir
+                    else:
+                        output_dir = Path(store.staging_path(handle))
+                        # Keep unfinished native checkpoints so ingest can
+                        # resume and validate their identity. Clear only
+                        # non-resumable staging; published builds remain
+                        # untouched under the graph lock.
+                        if output_dir.exists() and not store.has_resumable_staging(handle):
+                            shutil.rmtree(output_dir)
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                    # The Rust ingest binary only writes the index's
+                    # `_MANIFEST.json` (read later by, e.g., kumo_core.diskgraph.
+                    # stores.diskgraph_index_size_bytes) when given a
+                    # `success_marker_content` to write atomically on completion.
+                    # Predicting the result before running (rather than using the
+                    # real one afterward) is what the cloud SDK's own
+                    # `create_snapshot` does too -- confirmed by hitting a real
+                    # `FileNotFoundError` on `_MANIFEST.json` from a real
+                    # `Trainer.fit()` without this.
+                    predicted = DiskgraphIngestResult.for_index(output_dir)
+                    if history_json is not None and history_mode == 'event_table':
+                        import diskgraph
+                        from kumo_core.diskgraph.ingest import (
+                            prepare_diskgraph_converter_config,
+                            set_timestamp_precision,
+                            validate_diskgraph_ingest_config,
+                            validate_resolved_diskgraph_inputs,
+                        )
+                        from kumo_core.diskgraph.runner import (
+                            run_ingest_configured,
+                        )
 
-            snapshot_id = _snapshot_id(graph_key, data_version)
-            build = None if started is None or existing is not None else (
-                build_cost(snapshot_id, started,
-                           diskgraph_index_size_bytes(result.index_path)))
-            _write_snapshot_manifest(result, snapshot_id, source_tables,
-                                     record_sources, fresh=existing is None,
-                                     build=build)
-            if existing is None:
-                result = store.publish(handle, result)
+                        validate_resolved_diskgraph_inputs(
+                            graph_config, table_data_versions, source_paths)
+                        converter_config = prepare_diskgraph_converter_config(
+                            graph_config)
+                        base_ingest_config = diskgraph.DiskgraphConfigConverter(
+                            converter_config,
+                            str(persist_dir),
+                            dict(table_data_versions),
+                            source_paths=dict(source_paths),
+                        ).convert()
+                        set_timestamp_precision(
+                            base_ingest_config, timestamp_precision)
+                        validate_diskgraph_ingest_config(base_ingest_config)
 
-            _warn_ingest_data_loss(result, graph_config)
+                        with tempfile.TemporaryDirectory(
+                            dir=str(persist_dir), prefix='event_tables_'
+                        ) as event_tables_dir:
+                            try:
+                                raw_mat = diskgraph.materialize_event_tables(
+                                    json.dumps(base_ingest_config),
+                                    history_json,
+                                    event_tables_dir,
+                                    mem_budget_mb=mem_budget_mb,
+                                    allow_mutable_fkeys=allow_mutable_fkeys,
+                                )
+                            except diskgraph.DiskgraphDataError as exc:
+                                raise _versions_refusal_error(
+                                    'materialize_event_tables', exc) from exc
+                            materialized = json.loads(raw_mat)
+                            report = materialized.get('report') or {}
+                            if report.get('status') != 'ok':
+                                raise ValueError(
+                                    _format_versions_refusal(
+                                        'materialize_event_tables', report))
+                            rewritten_ingest_config = materialized['config']
+                            effective_graph_config = (
+                                _rewrite_portable_graph_config_for_event_tables(
+                                    graph_config,
+                                    rewritten_ingest_config,
+                                    report,
+                                )
+                            )
+                            normalize_graph(effective_graph_config)
+                            run_ingest_configured(
+                                rewritten_ingest_config,
+                                output_dir,
+                                IngestExecutionConfig(
+                                    success_marker_content=predicted.to_json()),
+                            )
+                        result = DiskgraphIngestResult.for_index(output_dir)
+                        missing = result.missing_paths()
+                        if missing:
+                            raise RuntimeError(
+                                'diskgraph ingest completed but missing '
+                                'expected output paths: '
+                                + ', '.join(missing))
+                        (output_dir / _EVENT_TABLE_GRAPH_CONFIG_FILE).write_text(
+                            json.dumps(effective_graph_config, sort_keys=True),
+                            encoding='utf-8',
+                        )
+                    else:
+                        result = execute_diskgraph_ingest(
+                            graph_config,
+                            DiskgraphIngestSpec(
+                                data_persist_dir=str(persist_dir),
+                                table_data_versions=table_data_versions,
+                                output_dir=str(output_dir),
+                                source_paths=source_paths,
+                                timestamp_precision=timestamp_precision,
+                                execution=IngestExecutionConfig(
+                                    success_marker_content=predicted.to_json()),
+                            ),
+                        )
+                        if history_json is not None:
+                            import diskgraph
+
+                            try:
+                                raw_report = diskgraph.build_versions(
+                                    str(output_dir),
+                                    history_json,
+                                    allow_mutable_fkeys=allow_mutable_fkeys,
+                                    mem_budget_mb=mem_budget_mb,
+                                    max_versions_per_node=max_versions_per_node,
+                                )
+                            except diskgraph.DiskgraphDataError as exc:
+                                raise _versions_refusal_error(
+                                    'build_versions', exc) from exc
+                            report = json.loads(raw_report)
+                            if report.get('status') != 'ok':
+                                raise ValueError(
+                                    _format_versions_refusal(
+                                        'build_versions', report))
+                            skipped_rows = report.get('skipped_rows') or 0
+                            if skipped_rows > 0:
+                                logger.warning(
+                                    'Graph.snapshot: build_versions skipped '
+                                    '%d audit row(s) referencing unknown '
+                                    'tables because ignore_unknown_tables=True',
+                                    skipped_rows,
+                                )
+
+                snapshot_id = _snapshot_id(graph_key, data_version)
+                build = None if started is None or existing is not None else (
+                    build_cost(snapshot_id, started,
+                               diskgraph_index_size_bytes(result.index_path)))
+                _write_snapshot_manifest(result, snapshot_id, source_tables,
+                                         record_sources,
+                                         fresh=existing is None,
+                                         build=build)
+                if existing is None:
+                    result = store.publish(handle, result)
+                    if history_json is not None:
+                        store.verify(handle)
+            except BaseException:
+                if private_staging_dir is not None:
+                    shutil.rmtree(private_staging_dir, ignore_errors=True)
+                raise
+            finally:
+                if private_staging_ingest_config is not None:
+                    try:
+                        private_staging_ingest_config.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            _warn_ingest_data_loss(result, effective_graph_config)
             if events is not None:
                 events.emit('snapshot_ended', params={
                     'snapshot_id': snapshot_id, 'reused': existing is not None})
             return GraphSnapshot(
                 id=snapshot_id,
                 index_path=Path(result.index_path),
-                graph_config=graph_config,
+                graph_config=effective_graph_config,
                 record_sources=record_sources,
                 _version=data_version,
             )

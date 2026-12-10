@@ -15,6 +15,7 @@
 //! can be swapped in later without changing callers.
 
 pub mod builder;
+pub mod edge_versions;
 pub mod graph;
 pub mod layout;
 pub mod pkmap;
@@ -25,3 +26,4 @@ mod tests_builder;
 #[cfg(test)]
 mod tests_reader;
 pub mod truncate;
+pub mod versions;

@@ -100,6 +100,22 @@ def split_config_from_descriptor(
     return config, type(split).__name__
 
 
+VALID_HISTORY_SEMANTICS = frozenset({
+    "window_end",
+    "fact_time",
+    "anytime_in_window",
+})
+
+
+def validate_history_semantics(value: str) -> str:
+    """Validate and return a DiskGraph temporal history semantics mode."""
+    if not isinstance(value, str) or value not in VALID_HISTORY_SEMANTICS:
+        raise ValueError(
+            f"Invalid history_semantics {value!r}; expected one of "
+            f"{sorted(VALID_HISTORY_SEMANTICS)}")
+    return value
+
+
 @dataclass(frozen=True)
 class TrainTableRequest:
     query: Any
@@ -125,6 +141,10 @@ class TrainTableRequest:
     compiler_options: Mapping[str, Any] | None = None
     index_path_verified: bool = False
     start_time: int | None = None
+    history_semantics: str = "window_end"
+
+    def __post_init__(self) -> None:
+        validate_history_semantics(self.history_semantics)
 
 
 @dataclass(frozen=True)
@@ -503,6 +523,7 @@ def generate_train_table(
         split=split,
         lp_rhs_entity_table=request.rhs_node_type,
         start_time=request.start_time,
+        history_semantics=request.history_semantics,
         **compile_options,
     )
     is_link_array = task_type in _LINK_TASK_TYPES

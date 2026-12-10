@@ -7,6 +7,7 @@ import re
 from base64 import b64decode
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 from xml.etree import ElementTree
 
@@ -903,3 +904,168 @@ def test_visualize_table_cap_precedes_source_access(count):
             assert len(root.findall(
                 './{http://www.w3.org/2000/svg}g[@data-kumo-card]')) == 30
         backend.assert_not_called()
+
+
+def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
+    from kumo.engine.graph import _fingerprint_history_files
+
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+
+    with pytest.raises(ValueError, match='history_mode can only be set'):
+        graph.snapshot(history=None, history_mode='event_table')
+    with pytest.raises(ValueError, match='allow_mutable_fkeys=True requires history'):
+        graph.snapshot(history=None, allow_mutable_fkeys=True)
+
+    audit_file = tmp_path / 'audit.parquet'
+    audit_file.write_bytes(b'v1')
+    spec = {'tables': {'t': {'audit_log': {'paths': [str(audit_file)]}}}}
+    entries1, unknown1 = _fingerprint_history_files(spec)
+    assert not unknown1 and len(entries1) == 1
+    audit_file.write_bytes(b'v2-modified')
+    entries2, unknown2 = _fingerprint_history_files(spec)
+    assert not unknown2 and entries2 != entries1
+
+    remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
+    _, unknown_remote = _fingerprint_history_files(remote_spec)
+    assert unknown_remote is True
+
+
+@pytest.mark.parametrize('bad_value', [0, -1, True, False, 1.5, '50'])
+def test_snapshot_rejects_invalid_max_versions_per_node(bad_value):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        graph.snapshot(history=history, max_versions_per_node=bad_value)
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        graph.snapshot(history=None, max_versions_per_node=bad_value)
+
+
+@pytest.mark.parametrize('bad_value', [0, -5, True, False, 12.5, '256'])
+def test_snapshot_rejects_invalid_mem_budget_mb(bad_value):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        graph.snapshot(history=history, mem_budget_mb=bad_value)
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        graph.snapshot(history=None, mem_budget_mb=bad_value)
+
+
+@pytest.mark.parametrize('max_versions', [None, 100])
+def test_snapshot_rejects_max_versions_per_node_in_event_table_mode(max_versions):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    with pytest.raises(
+        ValueError,
+        match="max_versions_per_node is only supported when history_mode='versions'",
+    ):
+        graph.snapshot(
+            history=history,
+            history_mode='event_table',
+            max_versions_per_node=max_versions,
+        )
+
+
+def test_snapshot_accepts_valid_max_versions_and_mem_budget_and_forwards(monkeypatch):
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+    captured = []
+
+    def fake_no_lock(self, graph_key, persist_dir, timestamp_precision='seconds',
+                     record_sources=True, events=None, *, timed=False,
+                     history_json=None, history_mode='versions',
+                     allow_mutable_fkeys=False, max_versions_per_node=50,
+                     mem_budget_mb=None):
+        captured.append({
+            'history_json': history_json,
+            'history_mode': history_mode,
+            'max_versions_per_node': max_versions_per_node,
+            'mem_budget_mb': mem_budget_mb,
+        })
+        return SimpleNamespace(id='snap-id')
+
+    monkeypatch.setattr(Graph, '_snapshot_no_lock', fake_no_lock)
+
+    graph.snapshot(history=None)
+    graph.snapshot(history=history, max_versions_per_node=None, mem_budget_mb=256)
+    graph.snapshot(history=history, max_versions_per_node=100, mem_budget_mb=None)
+    graph.snapshot(history=history, history_mode='event_table', mem_budget_mb=256)
+
+    assert captured == [
+        {
+            'history_json': None,
+            'history_mode': 'versions',
+            'max_versions_per_node': 50,
+            'mem_budget_mb': None,
+        },
+        {
+            'history_json': captured[1]['history_json'],
+            'history_mode': 'versions',
+            'max_versions_per_node': None,
+            'mem_budget_mb': 256,
+        },
+        {
+            'history_json': captured[2]['history_json'],
+            'history_mode': 'versions',
+            'max_versions_per_node': 100,
+            'mem_budget_mb': None,
+        },
+        {
+            'history_json': captured[3]['history_json'],
+            'history_mode': 'event_table',
+            'max_versions_per_node': 50,
+            'mem_budget_mb': 256,
+        },
+    ]
+
+
+def test_compute_cluster_snapshot_forwards_max_versions_and_mem_budget(monkeypatch):
+    from kumo.engine import _compute_cluster as cluster_module
+
+    table = _s3_tables()[0]
+    graph = Graph({'t': table})
+    history = {'tables': {'t': {'audit_log': {'paths': ['/tmp/a.parquet']}}}}
+
+    runtime = object.__new__(cluster_module.ComputeCluster)
+    runtime._closed = False
+    runtime._recover = lambda: None
+    recorded = {}
+
+    def fake_coalesce(key, fn):
+        recorded['key'] = key
+        producer = SimpleNamespace(
+            snapshot=SimpleNamespace(
+                remote=lambda *args: recorded.setdefault('remote_args', args)
+            )
+        )
+        handle_runtime = SimpleNamespace(load=lambda value: value)
+        return fn(producer, handle_runtime)
+
+    runtime._coalesce = fake_coalesce
+    monkeypatch.setattr(cluster_module, '_ray', lambda: SimpleNamespace(get=lambda x: x))
+
+    runtime.snapshot(
+        graph,
+        'seconds',
+        True,
+        history=history,
+        history_mode='versions',
+        allow_mutable_fkeys=True,
+        max_versions_per_node=None,
+        mem_budget_mb=256,
+    )
+
+    assert recorded['key'][-1] is None
+    assert recorded['remote_args'][-2:] == (None, 256)
+
+    with pytest.raises(ValueError, match='max_versions_per_node must be'):
+        runtime.snapshot(graph, 'seconds', True, history=history, max_versions_per_node=0)
+    with pytest.raises(ValueError, match='mem_budget_mb must be'):
+        runtime.snapshot(graph, 'seconds', True, history=history, mem_budget_mb=0)

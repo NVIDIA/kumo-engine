@@ -3,11 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """DiskGraph indexed feature reads and training configuration."""
 
+import contextlib
+import contextvars
 import json
 import logging
 import multiprocessing
 import os
 import sys
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 import numpy as np
@@ -17,7 +20,11 @@ import torch
 from kumoapi.encoder import Datetime
 from torch_frame import TensorFrame
 
-from kumo_core.diskgraph.metadata import DiskgraphSchema, load_diskgraph_schema
+from kumo_core.diskgraph.metadata import (
+    DiskgraphSchema,
+    load_diskgraph_schema,
+    resolve_index_metadata_path,
+)
 from kumo_core.encoders.config import EncodersConfig
 from kumo_core.encoders.tensor_frame import get_tf
 from kumo_core.encoders.tensor_mapper import TensorMapper
@@ -340,6 +347,46 @@ class DiskgraphFeatureStore(FeatureStore):
         self._entity_table_names = list(entity_table_names)
         self._index_path = index_path
         self._engine: SamplerEngine | None = None
+        self._ns_per_index_unit: int | None = None
+
+    def _get_ns_per_index_unit(self) -> int:
+        """Return nanoseconds per tick of this snapshot's stored timestamp unit."""
+        if self._ns_per_index_unit is None:
+            unit = "seconds"
+            meta_path = resolve_index_metadata_path(self._index_path)
+            if meta_path.is_file():
+                with open(meta_path) as f:
+                    unit = str(json.load(f).get("timestamp_unit") or "seconds").lower()
+            ns = _INDEX_UNIT_TO_NS.get(unit)
+            if ns is None:
+                raise ValueError(
+                    f"Unsupported DiskGraph timestamp_unit {unit!r} in {meta_path}"
+                )
+            self._ns_per_index_unit = ns
+        return self._ns_per_index_unit
+
+    def current_anchor_ns(self) -> int | None:
+        """Return the active PIT anchor timestamp (ns) for this context, if any."""
+        anchors = _STORE_ANCHORS.get()
+        if anchors is None:
+            return None
+        return anchors.get(id(self))
+
+    @property
+    def _anchor_time_ns(self) -> int | None:
+        return self.current_anchor_ns()
+
+    @contextlib.contextmanager
+    def at_anchor(self, anchor_time_ns: Any | None) -> Iterator[None]:
+        """Anchor feature reads on versioned tables to ``anchor_time_ns``."""
+        current = _STORE_ANCHORS.get()
+        updated = {} if current is None else dict(current)
+        updated[id(self)] = _normalize_anchor_ns(anchor_time_ns)
+        token = _STORE_ANCHORS.set(updated)
+        try:
+            yield
+        finally:
+            _STORE_ANCHORS.reset(token)
 
     def __getstate__(self) -> dict[str, Any]:
         """Return picklable state; workers recreate the native engine lazily."""
@@ -564,16 +611,142 @@ class DiskgraphFeatureStore(FeatureStore):
 
         batches = []
         batch_size = 50_000
+        anchor_ns = self.current_anchor_ns()
+        anchor_tick = (
+            anchor_ns // self._get_ns_per_index_unit()
+            if anchor_ns is not None
+            else None
+        )
         for chunk in node_ids.split(batch_size):
-            request = [
-                {
-                    "node_type": table_name,
-                    "node_ids": chunk.cpu().tolist(),
-                    "feature_names": feature_names,
-                }
-            ]
+            req_entry: dict[str, Any] = {
+                "node_type": table_name,
+                "node_ids": chunk.cpu().tolist(),
+                "feature_names": feature_names,
+            }
+            if anchor_tick is not None:
+                req_entry["anchor_time"] = anchor_tick
+            request = [req_entry]
             for event in self._engine.fetch_features(request):
                 if event["type"] == "feature":
                     batches.append(event["batch"])
 
         return pa.Table.from_batches(batches) if batches else pa.table({})
+
+
+_STORE_ANCHORS: contextvars.ContextVar[dict[int, int | None] | None] = (
+    contextvars.ContextVar("_diskgraph_feature_store_anchors", default=None)
+)
+
+
+_INDEX_UNIT_TO_NS: dict[str, int] = {
+    "ns": 1,
+    "nanosecond": 1,
+    "nanoseconds": 1,
+    "us": 1_000,
+    "microsecond": 1_000,
+    "microseconds": 1_000,
+    "ms": 1_000_000,
+    "millisecond": 1_000_000,
+    "milliseconds": 1_000_000,
+    "s": 1_000_000_000,
+    "sec": 1_000_000_000,
+    "second": 1_000_000_000,
+    "seconds": 1_000_000_000,
+    "m": 60_000_000_000,
+    "min": 60_000_000_000,
+    "minute": 60_000_000_000,
+    "minutes": 60_000_000_000,
+    "h": 3_600_000_000_000,
+    "hour": 3_600_000_000_000,
+    "hours": 3_600_000_000_000,
+    "d": 86_400_000_000_000,
+    "day": 86_400_000_000_000,
+    "days": 86_400_000_000_000,
+}
+
+
+def _normalize_anchor_ns(anchor_time_ns: Any | None) -> int | None:
+    if anchor_time_ns is None:
+        return None
+    if isinstance(anchor_time_ns, torch.Tensor):
+        if anchor_time_ns.numel() == 0:
+            return None
+        flat = anchor_time_ns.reshape(-1)
+        first = flat[0]
+        if flat.numel() > 1 and not bool((flat == first).all()):
+            raise ValueError(
+                "anchored_feature_store requires a single anchor timestamp "
+                f"(got tensor with distinct values: {flat.tolist()[:5]})"
+            )
+        return int(first.item())
+    return int(anchor_time_ns)
+
+
+def anchored_feature_store(
+    feature_store: Any,
+    anchor_time_ns: Any | None,
+) -> AbstractContextManager[None]:
+    """Scope ``feature_store`` reads to a PIT anchor timestamp when supported."""
+    at_anchor = getattr(feature_store, "at_anchor", None)
+    if at_anchor is None:
+        return contextlib.nullcontext()
+    return at_anchor(anchor_time_ns)
+
+
+def table_has_versioned_features(
+    index_path: str | os.PathLike[str] | None,
+    table_name: str | None,
+    *,
+    include_mutable_fkeys: bool = False,
+) -> bool:
+    """Return True iff ``table_name`` has versioned columns (or, optionally,
+    mutable foreign keys) in the DiskGraph index at ``index_path``.
+
+    Fails closed: if ``index_path`` is provided and
+    ``diskgraph.versioned_tables_info`` raises, the error propagates rather
+    than silently falling back to unversioned behavior.
+    """
+    if index_path is None or not table_name:
+        return False
+    index_path_str = os.fspath(index_path)
+    if not isinstance(index_path_str, str) or not index_path_str:
+        return False
+    import diskgraph
+
+    info_fn = getattr(diskgraph, "versioned_tables_info", None)
+    if info_fn is None:
+        return False
+    payload = json.loads(info_fn(index_path_str))
+    entry = (payload.get("tables") or {}).get(table_name)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("changed_columns"):
+        return True
+    if include_mutable_fkeys and entry.get("mutable_fkeys"):
+        return True
+    return False
+
+
+def index_has_any_versioned_data(
+    index_path: str | os.PathLike[str] | None,
+) -> bool:
+    """Return True iff any table in the DiskGraph index at ``index_path`` has
+    versioned columns or mutable foreign keys. Fails closed if
+    ``diskgraph.versioned_tables_info`` raises."""
+    if index_path is None:
+        return False
+    index_path_str = os.fspath(index_path)
+    if not isinstance(index_path_str, str) or not index_path_str:
+        return False
+    import diskgraph
+
+    info_fn = getattr(diskgraph, "versioned_tables_info", None)
+    if info_fn is None:
+        return False
+    payload = json.loads(info_fn(index_path_str))
+    for entry in (payload.get("tables") or {}).values():
+        if isinstance(entry, dict) and (
+            entry.get("changed_columns") or entry.get("mutable_fkeys")
+        ):
+            return True
+    return False

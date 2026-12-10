@@ -76,6 +76,7 @@ class PredictionTable:
     skipped_sample: Tuple[Any, ...] = ()
     skip_reason: Optional[str] = None
     skipped_dir: Optional[Path] = None
+    history_semantics: str = 'window_end'
 
     @property
     def requested_rows(self) -> int:
@@ -119,7 +120,7 @@ class PredictionTable:
                                           run_dir / "source-table")
         request, _ = _build_prediction_table_request(
             snapshot,
-            pq._parsed,
+            pq._parse_for_snapshot(snapshot),
             prediction_time=None,
             run_id=run_id,
             scratch_dir=run_dir,
@@ -164,6 +165,7 @@ def _build_prediction_table_request(
     artifact_dir: Path,
     generation_plan: Optional[TrainingTableGenerationPlan] = None,
     supplied_rows: bool = False,
+    history_semantics: str = 'window_end',
 ) -> Tuple[PredictionTableRequest, str]:
     """Resolve task metadata shared by generated and supplied populations."""
     native_graph = normalize_graph(snapshot.graph_config)
@@ -203,6 +205,7 @@ def _build_prediction_table_request(
             timestamps=timestamps,
             supplied_rows=supplied_rows,
             purpose=TaskPlanPurpose.PREDICTION,
+            history_semantics=history_semantics,
         )
     return PredictionTableRequest(
         query=parsed,
@@ -212,6 +215,7 @@ def _build_prediction_table_request(
         tt_id=f'pred_{run_id}',
         task_dataset=plan.task_dataset,
         compiler_options=plan.train_table.compiler_options,
+        history_semantics=history_semantics,
     ), plan.graph_index_id
 
 
@@ -224,6 +228,7 @@ def _compile_prediction_table(
     scratch_dir: Path,
     artifact_dir: Path,
     generation_plan: Optional[TrainingTableGenerationPlan] = None,
+    history_semantics: str = 'window_end',
 ) -> Tuple[PredictionTableRequest, GeneratedPredictionTable, str]:
     r"""Compile and generate a prediction table against ``snapshot``.
 
@@ -238,6 +243,7 @@ def _compile_prediction_table(
         scratch_dir=scratch_dir,
         artifact_dir=artifact_dir,
         generation_plan=generation_plan,
+        history_semantics=history_semantics,
     )
     generated = generate_prediction_table(request)
     return request, generated, graph_index_id

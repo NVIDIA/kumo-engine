@@ -34,6 +34,7 @@ pub mod success_marker;
 mod tests_unit;
 pub mod ts_grouping;
 pub mod utils;
+pub mod versions;
 
 pub use crate::column_inference::infer_stage_columns;
 use crate::config::PeakMemStats;
@@ -699,7 +700,8 @@ fn recorded_index_build_id(root: &Path) -> Result<Option<String>> {
         && !root
             .join(crate::success_marker::SUCCESS_MARKER_FILENAME)
             .exists();
-    let metadata_path = root.join("index_metadata.json");
+    let metadata_path =
+        diskgraph_core::metadata::resolve_metadata_path(&root.join("index_metadata.json"));
     let metadata_id = match fs::read(&metadata_path) {
         Ok(bytes) => match serde_json::from_slice::<DatasetMetadata>(&bytes) {
             Ok(metadata) => metadata.index_build_id,
@@ -6886,8 +6888,8 @@ pub(crate) enum WeightEncodingKind {
 }
 
 #[derive(Clone, Debug)]
-struct WeightEncodingSpec {
-    dtype: WeightEncodingKind,
+pub(crate) struct WeightEncodingSpec {
+    pub(crate) dtype: WeightEncodingKind,
 }
 
 /// Convert TimeSpec from config to internal encoding spec.
@@ -7028,7 +7030,7 @@ fn timestamp_width_bits(kind: &TimestampEncodingKind) -> u8 {
     }
 }
 
-fn weight_width_bits(kind: &WeightEncodingKind) -> u8 {
+pub(crate) fn weight_width_bits(kind: &WeightEncodingKind) -> u8 {
     match kind {
         WeightEncodingKind::Byte => 8,
         WeightEncodingKind::UInt16 => 16,
@@ -7292,7 +7294,7 @@ fn ordered_f16_bits(value: f32) -> u16 {
     }
 }
 
-fn encode_weight_value(value: Option<f64>, encoding: &WeightEncodingSpec) -> u64 {
+pub(crate) fn encode_weight_value(value: Option<f64>, encoding: &WeightEncodingSpec) -> u64 {
     let val = value.unwrap_or(0.0);
     if !val.is_finite() {
         return 0;
@@ -8423,7 +8425,8 @@ impl IngestContext {
             );
         }
         if let Some(request) = &self.cutoff_col_stats {
-            request.publish(require_local_output(&self.target)?, clock, cutoff_tables)?;
+            let output = require_local_output(&self.target)?;
+            request.publish(output, clock, cutoff_tables, None)?;
         }
         drop(node_senders);
         drop(edge_senders);
@@ -12344,7 +12347,8 @@ impl IngestContext {
     }
 
     fn read_parent_index_metadata_at(parent: &Path) -> Result<DatasetMetadata> {
-        let path = parent.join("index_metadata.json");
+        let path =
+            diskgraph_core::metadata::resolve_metadata_path(&parent.join("index_metadata.json"));
         let bytes = fs::read(&path)
             .with_context(|| format!("read parent metadata {}", path.display()))?;
         serde_json::from_slice(&bytes)
@@ -12583,6 +12587,7 @@ impl IngestContext {
         );
         let index_metadata = DatasetMetadata {
             timestamp_unit: self.source.timestamp_unit,
+            required_features: Vec::new(),
             dataset_name: self.source.dataset_name.clone(),
             index_build_id: Some(self.index_build_id.clone()),
             parent_index_build_id: self.parent_index_build_id.clone(),

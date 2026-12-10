@@ -13,7 +13,8 @@ use crate::errors::{TTGenError, TTGenResult};
 use crate::ttgen_output::PRIMARY_TARGET_COL;
 use crate::ttgen_traversal::SortKeyWindow;
 use arrow_schema::{DataType, Field};
-use diskgraph_core::sortkey::SortKeyEncoder;
+use diskgraph_core::metadata::EdgeSortKeyTimestampKind;
+use diskgraph_core::sortkey::{SortKeyDecoder, SortKeyEncoder};
 use diskgraph_core::time::{add_calendar_months, Abs, Dur, UnitSystem};
 use diskgraph_core::tt_builder::*;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
@@ -127,6 +128,8 @@ pub struct ResolvedPlan<U: UnitSystem> {
     /// no temporal columns or no `custom_target_pk_table`.
     pub custom_target_temporal_create_col_idx: Option<usize>,
     pub custom_target_temporal_end_col_idx: Option<usize>,
+    pub label_aliases: Vec<usize>,
+    pub history_semantics: HistorySemantics,
 }
 
 #[derive(Clone)]
@@ -161,6 +164,8 @@ pub enum ResolvedOp<U: UnitSystem> {
 pub struct ResolvedHasEdges<U: UnitSystem> {
     pub alias_idx: usize,
     pub path: Vec<ResolvedEdge>,
+    pub dst_table: Arc<TableReader>,
+    pub virtual_versions: bool,
     pub window: Option<ResolvedWindow<U>>,
     pub row_filter: Option<ResolvedRowFilter>,
 }
@@ -217,6 +222,9 @@ fn window_fits<U: UnitSystem>(window: &Option<ResolvedWindow<U>>, obs: Abs<U>) -
 pub struct ResolvedAggregate<U: UnitSystem> {
     pub alias_idx: usize,
     pub path: Vec<ResolvedEdge>,
+    pub dst_table: Arc<TableReader>,
+    pub virtual_versions: bool,
+    pub virtual_target_is_changed_at: bool,
     pub func: AggFunc,
     pub target_col_idx: Option<usize>,
     pub window: Option<ResolvedWindow<U>>,
@@ -270,13 +278,18 @@ pub struct ResolvedLogicalOp {
     pub operand_indices: Vec<usize>,
 }
 
-/// A resolved edge hop: relation index + sort key encoder + destination table.
+/// A resolved edge hop: relation index + sort key encoder/decoder + destination table.
 #[derive(Clone)]
 pub struct ResolvedEdge {
     pub src_table: Arc<TableReader>,
     pub relation_idx: usize,
     pub layout: RelationLayout,
     pub encoder: Option<SortKeyEncoder>,
+    pub sort_key_decoder: Option<SortKeyDecoder>,
+    /// When `dest_sort_key` uses a quantized/clamped timestamp encoding (`step != 1` or
+    /// narrow bits `< 64`) and the destination table stores that immutable timestamp column,
+    /// holds its rowpack column index so `FactTime` can read the exact timestamp.
+    pub exact_fact_time_col_idx: Option<usize>,
     pub dst_table: Arc<TableReader>,
 }
 
@@ -290,12 +303,12 @@ pub enum ResolvedWindow<U: UnitSystem> {
     Fixed {
         offset_lo: Option<Dur<U>>,
         offset_hi: Dur<U>,
-        encoder: SortKeyEncoder,
+        encoder: Option<SortKeyEncoder>,
     },
     Calendar {
         lo_months: Option<i32>,
         hi_months: i32,
-        encoder: SortKeyEncoder,
+        encoder: Option<SortKeyEncoder>,
     },
 }
 
@@ -332,6 +345,7 @@ impl<U: UnitSystem> ResolvedWindow<U> {
     pub fn sort_keys(&self, obs: Abs<U>) -> Option<SortKeyWindow> {
         let (ResolvedWindow::Fixed { encoder, .. } | ResolvedWindow::Calendar { encoder, .. }) =
             self;
+        let encoder = encoder.as_ref()?;
         let (lo, hi) = self.bounds(obs)?;
         Some((
             lo.map(|lo| encoder.encode_upper(lo.raw())),
@@ -717,6 +731,8 @@ pub fn resolve_plan<U: UnitSystem>(
         custom_target_pk_table,
         custom_target_temporal_create_col_idx,
         custom_target_temporal_end_col_idx,
+        label_aliases: Vec::new(),
+        history_semantics: plan.history_semantics,
     };
     resolved.timestamps = resolved
         .timestamps
@@ -724,7 +740,422 @@ pub fn resolve_plan<U: UnitSystem>(
         .copied()
         .filter(|&ts| resolved.fits_clock(ts))
         .collect();
+    resolved.label_aliases = label_aliases(&resolved.stages, &resolved.target_alias_indices);
+    refuse_versioned_reads(&resolved)?;
     Ok(resolved)
+}
+
+fn label_aliases<U: UnitSystem>(stages: &[ResolvedStage<U>], targets: &[usize]) -> Vec<usize> {
+    let mut labels = targets.to_vec();
+    let mut next = 0;
+    while let Some(&alias) = labels.get(next) {
+        next += 1;
+        for op in stages.iter().flat_map(|stage| &stage.ops) {
+            let inputs = match op {
+                ResolvedOp::Compare(compare) if compare.alias_idx == alias => {
+                    std::slice::from_ref(&compare.lhs_alias_idx)
+                }
+                ResolvedOp::LogicalOp(logical) if logical.alias_idx == alias => {
+                    logical.operand_indices.as_slice()
+                }
+                _ => &[],
+            };
+            for input in inputs {
+                if !labels.contains(input) {
+                    labels.push(*input);
+                }
+            }
+        }
+    }
+    labels
+}
+
+type EntityColumns<'a> = Option<(&'a TableReader, &'a [(String, usize)])>;
+
+pub(crate) fn refuse_changed_columns(
+    table: &TableReader,
+    columns: &[usize],
+    site: &str,
+) -> TTGenResult<()> {
+    let changed = table.changed_columns();
+    let Some(decoder) = table.node_data_decoder().filter(|_| !changed.is_empty()) else {
+        return Ok(());
+    };
+    match columns
+        .iter()
+        .filter_map(|&index| decoder.context().columns.get(index))
+        .find(|column| changed.contains(&column.name))
+    {
+        Some(column) => Err(TTGenError::InvalidPlan(format!(
+            "cannot read column '{}' of table '{}' in {site}: the column changes over time in the versions sidecar, and only entity seed checks and entity column labels read it at an anchor time",
+            column.name,
+            table.node_type()
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn refuse_changed_remote(path: &[ResolvedEdge], col_idx: usize, site: &str) -> TTGenResult<()> {
+    path.last().map_or(Ok(()), |edge| {
+        refuse_changed_columns(&edge.dst_table, &[col_idx], site)
+    })
+}
+
+fn refuse_changed_entity_column(
+    entity: EntityColumns,
+    index: usize,
+    site: &str,
+) -> TTGenResult<()> {
+    match entity.and_then(|(table, columns)| Some((table, columns.get(index)?.1))) {
+        Some((table, col_idx)) => refuse_changed_columns(table, &[col_idx], site),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn refuse_changed_filter(
+    filter: &ResolvedRowFilter,
+    row_table: Option<&TableReader>,
+    entity: EntityColumns,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            match (lhs, row_table) {
+                (ResolvedRowFilterLhs::Column { col_idx, .. }, Some(table)) => {
+                    refuse_changed_columns(table, &[*col_idx], site)?
+                }
+                (ResolvedRowFilterLhs::Remote { path, col_idx }, _) => {
+                    refuse_changed_remote(path, *col_idx, site)?
+                }
+                _ => {}
+            }
+            match rhs {
+                ResolvedRowFilterRhs::Constant(_) => Ok(()),
+                ResolvedRowFilterRhs::EntityColumn(index) => {
+                    refuse_changed_entity_column(entity, *index, site)
+                }
+                ResolvedRowFilterRhs::Remote { path, col_idx } => {
+                    refuse_changed_remote(path, *col_idx, site)
+                }
+            }
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_changed_filter(filter, row_table, entity, site)),
+        ResolvedRowFilter::Not(filter) => refuse_changed_filter(filter, row_table, entity, site),
+    }
+}
+
+fn refuse_changed_stage_filter(
+    filter: &ResolvedStageFilter,
+    entity: EntityColumns,
+) -> TTGenResult<()> {
+    let site = "a stage filter";
+    match filter {
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::EntityColumn(index),
+            ..
+        } => refuse_changed_entity_column(entity, *index, site),
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::Remote { path, col_idx },
+            ..
+        } => refuse_changed_remote(path, *col_idx, site),
+        ResolvedStageFilter::Compare { .. } | ResolvedStageFilter::NonEmptyList { .. } => Ok(()),
+        ResolvedStageFilter::And(filters) | ResolvedStageFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_changed_stage_filter(filter, entity)),
+        ResolvedStageFilter::Not(filter) => refuse_changed_stage_filter(filter, entity),
+    }
+}
+
+pub(crate) fn refuse_changed_op<U: UnitSystem>(
+    op: &ResolvedOp<U>,
+    entity: EntityColumns,
+    labels: &[usize],
+) -> TTGenResult<()> {
+    let (dst_table, filter) = match op {
+        ResolvedOp::Aggregate(aggregate) => {
+            let target = aggregate
+                .target_col_idx
+                .filter(|_| aggregate.func != AggFunc::Count);
+            let columns: Vec<usize> = target
+                .into_iter()
+                .chain(aggregate.link_split_col_idx)
+                .collect();
+            refuse_changed_columns(&aggregate.dst_table, &columns, "an aggregate")?;
+            (&aggregate.dst_table, &aggregate.row_filter)
+        }
+        ResolvedOp::HasEdges(has_edges) => (&has_edges.dst_table, &has_edges.row_filter),
+        ResolvedOp::Column(column) => {
+            let site = match (column.path.is_empty(), labels.contains(&column.alias_idx)) {
+                (true, true) => return Ok(()),
+                (true, false) => "an entity column op outside the label",
+                (false, _) => "a column op on a related table",
+            };
+            return refuse_changed_columns(&column.table, &[column.col_idx], site);
+        }
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. })
+        | ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            return refuse_changed_op(target_op, entity, &[])
+        }
+        ResolvedOp::Compare(_) | ResolvedOp::LogicalOp(_) => return Ok(()),
+    };
+    let entity = entity.filter(|_| !labels.contains(&op.alias_idx()));
+    match filter {
+        Some(filter) => refuse_changed_filter(filter, Some(dst_table), entity, "a row filter"),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn refuse_versioned_edges(path: &[ResolvedEdge], site: &str) -> TTGenResult<()> {
+    for edge in path {
+        if edge
+            .src_table
+            .edge_versions_for_relation(edge.relation_idx)
+            .is_some()
+        {
+            let rel_name = edge
+                .src_table
+                .relations()
+                .get(edge.relation_idx)
+                .map(|rel| rel.name.as_str())
+                .unwrap_or("<unknown>");
+            return Err(TTGenError::InvalidPlan(format!(
+                "cannot run {site} over mutable foreign-key relation '{rel_name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn refuse_versioned_filter_edges(
+    filter: &ResolvedRowFilter,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            if let ResolvedRowFilterLhs::Remote { path, .. } = lhs {
+                refuse_versioned_edges(path, site)?;
+            }
+            if let ResolvedRowFilterRhs::Remote { path, .. } = rhs {
+                refuse_versioned_edges(path, site)?;
+            }
+            Ok(())
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_versioned_filter_edges(filter, site)),
+        ResolvedRowFilter::Not(filter) => refuse_versioned_filter_edges(filter, site),
+    }
+}
+
+fn path_uses_versioned_edges(path: &[ResolvedEdge]) -> bool {
+    path.iter()
+        .any(|edge| edge.src_table.edge_versions_for_relation(edge.relation_idx).is_some())
+}
+
+fn path_uses_versioned_data(path: &[ResolvedEdge]) -> bool {
+    path_uses_versioned_edges(path)
+        || path.last().is_some_and(|edge| edge.dst_table.has_versions())
+}
+
+pub(crate) fn row_filter_uses_versioned_data(filter: &ResolvedRowFilter) -> bool {
+    match filter {
+        ResolvedRowFilter::Compare { lhs, rhs, .. } => {
+            let lhs_v = matches!(lhs, ResolvedRowFilterLhs::Remote { path, .. } if path_uses_versioned_data(path));
+            let rhs_v = matches!(rhs, ResolvedRowFilterRhs::Remote { path, .. } if path_uses_versioned_data(path));
+            lhs_v || rhs_v
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => {
+            filters.iter().any(row_filter_uses_versioned_data)
+        }
+        ResolvedRowFilter::Not(filter) => row_filter_uses_versioned_data(filter),
+    }
+}
+
+pub(crate) fn row_filter_uses_entity_column(filter: &ResolvedRowFilter) -> bool {
+    match filter {
+        ResolvedRowFilter::Compare { rhs, .. } => {
+            matches!(rhs, ResolvedRowFilterRhs::EntityColumn(_))
+        }
+        ResolvedRowFilter::And(filters) | ResolvedRowFilter::Or(filters) => {
+            filters.iter().any(row_filter_uses_entity_column)
+        }
+        ResolvedRowFilter::Not(filter) => row_filter_uses_entity_column(filter),
+    }
+}
+
+fn refuse_versioned_stage_filter_edges(
+    filter: &ResolvedStageFilter,
+    site: &str,
+) -> TTGenResult<()> {
+    match filter {
+        ResolvedStageFilter::Compare {
+            rhs: ResolvedStageFilterRhs::Remote { path, .. },
+            ..
+        } => refuse_versioned_edges(path, site),
+        ResolvedStageFilter::Compare { .. } | ResolvedStageFilter::NonEmptyList { .. } => Ok(()),
+        ResolvedStageFilter::And(filters) | ResolvedStageFilter::Or(filters) => filters
+            .iter()
+            .try_for_each(|filter| refuse_versioned_stage_filter_edges(filter, site)),
+        ResolvedStageFilter::Not(filter) => refuse_versioned_stage_filter_edges(filter, site),
+    }
+}
+
+fn refuse_versioned_op_edges<U: UnitSystem>(
+    op: &ResolvedOp<U>,
+    has_temporal: bool,
+    forced_site: Option<&str>,
+) -> TTGenResult<()> {
+    match op {
+        ResolvedOp::Aggregate(ResolvedAggregate {
+            path,
+            dst_table,
+            virtual_versions,
+            window,
+            row_filter,
+            ..
+        })
+        | ResolvedOp::HasEdges(ResolvedHasEdges {
+            path,
+            dst_table,
+            virtual_versions,
+            window,
+            row_filter,
+            ..
+        }) => {
+            if *virtual_versions && !has_temporal {
+                return Err(TTGenError::InvalidPlan(format!(
+                    "cannot run a non-temporal query over virtual '{}__versions'; add a temporal anchor",
+                    dst_table.node_type()
+                )));
+            }
+            let site = forced_site.or(if window.is_some() {
+                Some("a windowed aggregation")
+            } else if !has_temporal {
+                Some("a non-temporal aggregation")
+            } else {
+                None
+            });
+            if let Some(site) = site {
+                if *virtual_versions && dst_table.has_forward_edge_versions() {
+                    return Err(TTGenError::InvalidPlan(format!(
+                        "cannot run {site} over virtual '{}__versions' with mutable foreign keys",
+                        dst_table.node_type()
+                    )));
+                }
+                refuse_versioned_edges(path, site)?;
+                if let Some(filter) = row_filter {
+                    refuse_versioned_filter_edges(filter, site)?;
+                }
+            }
+            Ok(())
+        }
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. }) => {
+            refuse_versioned_op_edges(
+                target_op,
+                has_temporal,
+                Some(forced_site.unwrap_or("an autoregression target")),
+            )
+        }
+        ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            refuse_versioned_op_edges(
+                target_op,
+                has_temporal,
+                Some(forced_site.unwrap_or("a future-labels target")),
+            )
+        }
+        ResolvedOp::Column(col) => {
+            let site = forced_site.or((!has_temporal).then_some("a non-temporal column op"));
+            if let Some(site) = site {
+                refuse_versioned_edges(&col.path, site)?;
+            }
+            Ok(())
+        }
+        ResolvedOp::Compare(_) | ResolvedOp::LogicalOp(_) => Ok(()),
+    }
+}
+
+fn refuse_anytime_changed_scalar_agg<U: UnitSystem>(op: &ResolvedOp<U>) -> TTGenResult<()> {
+    match op {
+        ResolvedOp::Aggregate(agg)
+            if !agg.virtual_versions
+                && matches!(
+                    agg.func,
+                    AggFunc::Sum
+                        | AggFunc::Avg
+                        | AggFunc::Min
+                        | AggFunc::Max
+                        | AggFunc::First
+                        | AggFunc::Last
+                ) =>
+        {
+            let Some(col_idx) = agg.target_col_idx else {
+                return Ok(());
+            };
+            let changed = agg.dst_table.changed_columns();
+            if changed.is_empty() {
+                return Ok(());
+            }
+            let Some(decoder) = agg.dst_table.node_data_decoder() else {
+                return Ok(());
+            };
+            let Some(col) = decoder.context().columns.get(col_idx) else {
+                return Ok(());
+            };
+            if changed.iter().any(|c| c == &col.name) {
+                let tbl = agg.dst_table.node_type();
+                return Err(TTGenError::InvalidPlan(format!(
+                    "cannot run scalar aggregation {:?} over changed column '{}' of table '{}' under history_semantics='anytime_in_window' because the column value can vary within the window; use history_semantics='window_end' or 'fact_time', or query the virtual '{}__versions' table",
+                    agg.func, col.name, tbl, tbl
+                )));
+            }
+            Ok(())
+        }
+        ResolvedOp::Autoregression(ResolvedAutoregression { target_op, .. })
+        | ResolvedOp::FutureLabels(ResolvedFutureLabels { target_op, .. }) => {
+            refuse_anytime_changed_scalar_agg(target_op)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn refuse_versioned_reads<U: UnitSystem>(plan: &ResolvedPlan<U>) -> TTGenResult<()> {
+    let entity = plan.entity_table.as_ref();
+    let times: Vec<usize> = plan
+        .entity_time_col_idx
+        .into_iter()
+        .chain(plan.entity_valid_to_col_idx)
+        .collect();
+    refuse_changed_columns(entity, &times, "the entity time columns")?;
+
+    if !plan.has_temporal {
+        if let Some(filter) = &plan.entity_filter {
+            refuse_changed_filter(filter, None, None, "the entity filter")?;
+            refuse_versioned_filter_edges(filter, "a non-temporal entity filter")?;
+        }
+        let columns = Some((entity, plan.entity_col_indices.as_slice()));
+        for stage in &plan.stages {
+            for op in &stage.ops {
+                refuse_changed_op(op, columns, &plan.label_aliases)?;
+                refuse_versioned_op_edges(op, false, None)?;
+            }
+            if let Some(filter) = &stage.filter {
+                refuse_changed_stage_filter(filter, columns)?;
+                refuse_versioned_stage_filter_edges(filter, "a non-temporal stage filter")?;
+            }
+        }
+        return Ok(());
+    }
+
+    if plan.history_semantics == HistorySemantics::AnytimeInWindow {
+        for stage in &plan.stages {
+            for op in &stage.ops {
+                refuse_anytime_changed_scalar_agg(op)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl<U: UnitSystem> ResolvedPlan<U> {
@@ -733,6 +1164,21 @@ impl<U: UnitSystem> ResolvedPlan<U> {
         self.stages
             .iter()
             .all(|stage| stage.ops.iter().all(|op| op.fits_clock(obs)))
+    }
+
+    pub fn label_end(&self, tau: Abs<U>) -> Abs<U> {
+        self.stages
+            .iter()
+            .flat_map(|stage| &stage.ops)
+            .filter(|op| self.label_aliases.contains(&op.alias_idx()))
+            .filter_map(|op| match op {
+                ResolvedOp::Aggregate(aggregate) => aggregate.window.as_ref()?.bounds(tau),
+                ResolvedOp::HasEdges(has_edges) => has_edges.window.as_ref()?.bounds(tau),
+                _ => None,
+            })
+            .map(|(_, end)| end)
+            .max()
+            .unwrap_or(tau)
     }
 
     /// Convenience accessor: the primary (slot 0) ENTITY rowpack column index.
@@ -932,9 +1378,7 @@ fn collect_list_distinct_split_projection_state<U: UnitSystem>(
 ) {
     match op {
         ResolvedOp::Aggregate(agg) if agg.func == AggFunc::ListDistinct => {
-            if let Some(edge) = agg.path.last() {
-                traversed_tables.insert(edge.dst_table.node_type().to_string());
-            }
+            traversed_tables.insert(agg.dst_table.node_type().to_string());
             if agg.link_split_col_idx.is_some() {
                 *has_attached_projection = true;
             }
@@ -1090,9 +1534,89 @@ fn resolve_stage<U: UnitSystem>(
     Ok(ResolvedStage { ops, filter })
 }
 
+fn detect_virtual_versions(
+    path: &[EdgeRef],
+    reader: &GraphIndexReader,
+    entity_table: &Arc<TableReader>,
+) -> Option<Arc<TableReader>> {
+    if path.len() != 1 {
+        return None;
+    }
+    let edge = &path[0];
+    if reader.table(&edge.dst_table).is_some() {
+        return None;
+    }
+    if edge.dst_table.strip_suffix("__versions") != Some(edge.src_table.as_str()) {
+        return None;
+    }
+    let src_table = reader.table(&edge.src_table)?;
+    if !Arc::ptr_eq(&src_table, entity_table) {
+        return None;
+    }
+    if src_table.has_versions() || src_table.has_forward_edge_versions() {
+        Some(src_table)
+    } else {
+        None
+    }
+}
+
+fn rewrite_virtual_edge_path(path: &[EdgeRef], src_table: &str) -> Vec<EdgeRef> {
+    let virtual_name = format!("{src_table}__versions");
+    path.iter()
+        .enumerate()
+        .map(|(i, e)| {
+            if i == 0 && e.src_table == virtual_name {
+                EdgeRef {
+                    src_table: src_table.to_string(),
+                    src_col: e.src_col.clone(),
+                    dst_table: e.dst_table.clone(),
+                    dst_col: e.dst_col.clone(),
+                }
+            } else {
+                e.clone()
+            }
+        })
+        .collect()
+}
+
+fn rewrite_virtual_versions_filter(filter: &RowFilter, src_table: &str) -> RowFilter {
+    match filter {
+        RowFilter::Compare { lhs, op, rhs } => RowFilter::Compare {
+            lhs: match lhs {
+                RowFilterLhs::Column(c) => RowFilterLhs::Column(c.clone()),
+                RowFilterLhs::Remote { path, column } => RowFilterLhs::Remote {
+                    path: rewrite_virtual_edge_path(path, src_table),
+                    column: column.clone(),
+                },
+            },
+            op: *op,
+            rhs: match rhs {
+                RowFilterRhs::Constant(v) => RowFilterRhs::Constant(v.clone()),
+                RowFilterRhs::EntityColumn(c) => RowFilterRhs::EntityColumn(c.clone()),
+                RowFilterRhs::Remote { path, column } => RowFilterRhs::Remote {
+                    path: rewrite_virtual_edge_path(path, src_table),
+                    column: column.clone(),
+                },
+            },
+        },
+        RowFilter::And(fs) => RowFilter::And(
+            fs.iter()
+                .map(|f| rewrite_virtual_versions_filter(f, src_table))
+                .collect(),
+        ),
+        RowFilter::Or(fs) => RowFilter::Or(
+            fs.iter()
+                .map(|f| rewrite_virtual_versions_filter(f, src_table))
+                .collect(),
+        ),
+        RowFilter::Not(f) => RowFilter::Not(Box::new(rewrite_virtual_versions_filter(f, src_table))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_scalar_aggregate<U: UnitSystem>(
     reader: &GraphIndexReader,
+    entity_table: &Arc<TableReader>,
     alias_to_idx: &HashMap<String, usize>,
     entity_col_indices: &[(String, usize)],
     split_request: Option<&SplitProjectionRequest>,
@@ -1106,28 +1630,77 @@ fn resolve_scalar_aggregate<U: UnitSystem>(
     limit: &Option<u32>,
     target_entity_table: &Option<String>,
 ) -> TTGenResult<ResolvedOp<U>> {
-            let alias_idx = alias_to_idx[alias];
-            let resolved_path = resolve_path(path, reader)?;
-
-    let mut aggregate = resolve_aggregate_input(
-        alias_idx,
-        resolved_path,
-        *func,
-        target_col.as_deref(),
-        window.as_ref(),
-        window_unit.as_ref(),
-    )?;
-    let dst_table = &aggregate.path.last().unwrap().dst_table;
-            let dst_ctx = dst_table.node_data_decoder().map(|d| d.context().clone());
-            let target_col_idx = aggregate.target_col_idx;
-
-            // Use plan-level entity_col_indices so positions match the pre-resolved
-            // entity_cols array built in execute_entity.
-            let resolved_filter = row_filter
+    let alias_idx = alias_to_idx[alias];
+    let (mut aggregate, effective_filter) =
+        if let Some(src_table) = detect_virtual_versions(path, reader, entity_table) {
+            let src_ctx = src_table.node_data_decoder().map(|d| d.context().clone());
+            let (target_col_idx, virtual_target_is_changed_at) = match target_col.as_deref() {
+                None => (None, false),
+                Some("changed_at") => match find_col_idx_in_context(&src_ctx, "changed_at") {
+                    Ok(idx) => (Some(idx), false),
+                    Err(_) => (None, true),
+                },
+                Some(col) => (
+                    Some(find_col_idx_in_context(&src_ctx, col).map_err(|e| {
+                        TTGenError::SchemaError(format!(
+                            "resolving virtual versions aggregate target column: {e}"
+                        ))
+                    })?),
+                    false,
+                ),
+            };
+            let resolved_window = resolve_temporal_window_with_encoder::<U>(
+                window.as_ref(),
+                window_unit.as_ref(),
+                None,
+                false,
+            )?;
+            let rewritten_filter = row_filter
                 .as_ref()
-                .map(|f| resolve_row_filter(f, reader, dst_table, &dst_ctx, entity_col_indices))
-                .transpose()
-                .map_err(|e| e.with_context("resolving aggregate row filter"))?;
+                .map(|f| rewrite_virtual_versions_filter(f, src_table.node_type()));
+            (
+                ResolvedAggregate {
+                    alias_idx,
+                    path: Vec::new(),
+                    dst_table: src_table,
+                    virtual_versions: true,
+                    virtual_target_is_changed_at,
+                    func: *func,
+                    target_col_idx,
+                    window: resolved_window,
+                    row_filter: None,
+                    limit: None,
+                    target_pk_table: None,
+                    target_temporal_create_col_idx: None,
+                    target_temporal_end_col_idx: None,
+                    link_split_col_idx: None,
+                    target_semantic_type: None,
+                },
+                rewritten_filter,
+            )
+        } else {
+            let resolved_path = resolve_path(path, reader)?;
+            let agg = resolve_aggregate_input(
+                alias_idx,
+                resolved_path,
+                *func,
+                target_col.as_deref(),
+                window.as_ref(),
+                window_unit.as_ref(),
+            )?;
+            (agg, row_filter.clone())
+        };
+    let dst_table = &aggregate.dst_table;
+    let dst_ctx = dst_table.node_data_decoder().map(|d| d.context().clone());
+    let target_col_idx = aggregate.target_col_idx;
+
+    // Use plan-level entity_col_indices so positions match the pre-resolved
+    // entity_cols array built in execute_entity.
+    let resolved_filter = effective_filter
+        .as_ref()
+        .map(|f| resolve_row_filter(f, reader, dst_table, &dst_ctx, entity_col_indices))
+        .transpose()
+        .map_err(|e| e.with_context("resolving aggregate row filter"))?;
 
             // For LP `ListDistinct`: look up the target entity table whose PK
             // map should be consulted for orphan filtering. The plan's
@@ -1323,6 +1896,7 @@ pub(crate) fn resolve_op<U: UnitSystem>(
                 .map(|hi| (rows.start_seconds.unwrap_or(UNBOUNDED_LOWER_OFFSET), hi));
             resolve_scalar_aggregate(
                 reader,
+                entity_table,
                 alias_to_idx,
                 entity_col_indices,
                 split_request,
@@ -1350,6 +1924,7 @@ pub(crate) fn resolve_op<U: UnitSystem>(
             target_entity_table,
         } => resolve_scalar_aggregate(
             reader,
+            entity_table,
             alias_to_idx,
             entity_col_indices,
             split_request,
@@ -1372,24 +1947,40 @@ pub(crate) fn resolve_op<U: UnitSystem>(
             row_filter,
         } => {
             let alias_idx = alias_to_idx[alias];
-            let resolved_path = resolve_path(path, reader)?;
-            let dst_table = &resolved_path.last().unwrap().dst_table;
+            let (resolved_path, dst_table, virtual_versions, resolved_window, effective_filter) =
+                if let Some(src_table) = detect_virtual_versions(path, reader, entity_table) {
+                    let resolved_window = resolve_temporal_window_with_encoder::<U>(
+                        window.as_ref(),
+                        window_unit.as_ref(),
+                        None,
+                        false,
+                    )?;
+                    let rewritten_filter = row_filter
+                        .as_ref()
+                        .map(|f| rewrite_virtual_versions_filter(f, src_table.node_type()));
+                    (Vec::new(), src_table, true, resolved_window, rewritten_filter)
+                } else {
+                    let resolved_path = resolve_path(path, reader)?;
+                    let dst_table = Arc::clone(&resolved_path.last().unwrap().dst_table);
+                    let resolved_window = resolve_temporal_window::<U>(
+                        window.as_ref(),
+                        window_unit.as_ref(),
+                        &resolved_path,
+                    )?;
+                    (resolved_path, dst_table, false, resolved_window, row_filter.clone())
+                };
             let dst_ctx = dst_table.node_data_decoder().map(|d| d.context().clone());
-
-            let resolved_window = resolve_temporal_window::<U>(
-                window.as_ref(),
-                window_unit.as_ref(),
-                &resolved_path,
-            )?;
-            let resolved_filter = row_filter
+            let resolved_filter = effective_filter
                 .as_ref()
-                .map(|f| resolve_row_filter(f, reader, dst_table, &dst_ctx, entity_col_indices))
+                .map(|f| resolve_row_filter(f, reader, &dst_table, &dst_ctx, entity_col_indices))
                 .transpose()
                 .map_err(|e| e.with_context("resolving has_edges row filter"))?;
 
             Ok(ResolvedOp::HasEdges(ResolvedHasEdges {
                 alias_idx,
                 path: resolved_path,
+                dst_table,
+                virtual_versions,
                 window: resolved_window,
                 row_filter: resolved_filter,
             }))
@@ -1629,9 +2220,13 @@ pub fn resolve_aggregate_input<U: UnitSystem>(
             TTGenError::SchemaError(format!("resolving aggregate target column: {error}"))
         })?;
     let window = resolve_temporal_window(window, window_unit, &path)?;
+    let dst_table = Arc::clone(table);
     Ok(ResolvedAggregate {
         alias_idx,
         path,
+        dst_table,
+        virtual_versions: false,
+        virtual_target_is_changed_at: false,
         func,
         target_col_idx,
         window,
@@ -1655,16 +2250,39 @@ fn resolved_edge(
             "layout not found for relation index {relation_idx}"
         ))
     })?;
-    let encoder = source.relations()[relation_idx]
-        .dest_sort_key
-        .as_ref()
-        .map(SortKeyEncoder::new);
+    let dest_sort_key = source.relations()[relation_idx].dest_sort_key.as_ref();
+    let encoder = dest_sort_key.map(SortKeyEncoder::new);
+    let sort_key_decoder = dest_sort_key.map(SortKeyDecoder::new);
+    let exact_fact_time_col_idx = dest_sort_key
+        .and_then(|sk| sk.timestamp.as_ref())
+        .and_then(|ts_meta| {
+            let is_lossy = ts_meta.encoding.step != 1
+                || ts_meta.encoding.kind != EdgeSortKeyTimestampKind::Int64;
+            if !is_lossy || ts_meta.table != destination.node_type() {
+                return None;
+            }
+            if destination
+                .changed_columns()
+                .iter()
+                .any(|c| c == &ts_meta.column)
+            {
+                return None;
+            }
+            destination.node_data_decoder().and_then(|dec| {
+                dec.context()
+                    .columns
+                    .iter()
+                    .position(|c| c.name == ts_meta.column)
+            })
+        });
     Ok(ResolvedEdge {
         src_table: source,
         dst_table: destination,
         relation_idx,
         layout,
         encoder,
+        sort_key_decoder,
+        exact_fact_time_col_idx,
     })
 }
 
@@ -2096,9 +2714,11 @@ fn lookup_last_agg_col_dtype<U: UnitSystem>(
         .find_map(|op| {
             if let ResolvedOp::Aggregate(a) = op { Some(a) } else { None }
         })?;
+    if last_agg.virtual_target_is_changed_at {
+        return Some(DataType::Int64);
+    }
     let col_idx = last_agg.target_col_idx?;
-    let dst_table = &last_agg.path.last()?.dst_table;
-    let decoder = dst_table.node_data_decoder()?;
+    let decoder = last_agg.dst_table.node_data_decoder()?;
     let col = &decoder.context().columns[col_idx];
     Some(to_arrow(&col.logical_type))
 }
@@ -2135,17 +2755,24 @@ fn resolve_temporal_window<U: UnitSystem>(
     window_unit: Option<&TimeUnit>,
     resolved_path: &[ResolvedEdge],
 ) -> TTGenResult<Option<ResolvedWindow<U>>> {
+    let encoder = resolved_path.first().and_then(|edge| edge.encoder.clone());
+    resolve_temporal_window_with_encoder(window, window_unit, encoder, true)
+}
+
+fn resolve_temporal_window_with_encoder<U: UnitSystem>(
+    window: Option<&(i64, i64)>,
+    window_unit: Option<&TimeUnit>,
+    encoder: Option<SortKeyEncoder>,
+    require_encoder: bool,
+) -> TTGenResult<Option<ResolvedWindow<U>>> {
     let Some((lo, hi)) = window else {
         return Ok(None);
     };
-    let encoder = resolved_path
-        .first()
-        .and_then(|edge| edge.encoder.clone())
-        .ok_or_else(|| {
-            TTGenError::InvalidPlan(
-                "cannot apply time window on edge relation without sort key timestamp".to_string(),
-            )
-        })?;
+    if require_encoder && encoder.is_none() {
+        return Err(TTGenError::InvalidPlan(
+            "cannot apply time window on edge relation without sort key timestamp".to_string(),
+        ));
+    }
     let unit = window_unit.unwrap_or(&TimeUnit::Seconds);
     let unbounded_lo = *lo == UNBOUNDED_LOWER_OFFSET;
 
