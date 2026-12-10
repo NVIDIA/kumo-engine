@@ -20,7 +20,10 @@ import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, overload
+
+if TYPE_CHECKING:
+    from kumo.pytorch.all_row_task_index import AllRowIndex
 
 from kumo.pytorch.anchors import (
     ALL_ANCHORS,
@@ -235,6 +238,7 @@ class Plan:
         inference: bool | None = None,
         encoder_cutoff: str | int | dt.datetime | dt.date | None = LATEST_ANCHOR,
         values: Any = None,
+        task_index: AllRowIndex | None = None,
     ) -> Task:
         """Bind anchors, fit what is still unfitted, and return the task.
 
@@ -266,6 +270,10 @@ class Plan:
         latest anchor time ``fit_split`` selects; ``None`` reads every row. The
         cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
         seconds, a date or a datetime.
+
+        Pass an experimental ``AllRowIndex`` to build or reuse fitted shards
+        containing every row of the participating tables. Read model-format
+        batches from the task. Its ``task_index_info`` identifies the index.
 
         Reused state applies unchanged: nothing refits, grows or renumbers.
         Complete state requires an equal `DataLoaderSpec.fingerprint`;
@@ -468,6 +476,12 @@ class Plan:
             fit=fit,
             has_targets=not input_only,
         )
+        if task_index is not None:
+            try:
+                task_index.attach(task)
+            except BaseException:
+                task.close()
+                raise
         self._tasks.add(task)
         return task
 

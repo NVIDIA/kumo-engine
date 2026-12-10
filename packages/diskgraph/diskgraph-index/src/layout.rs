@@ -108,6 +108,29 @@ impl<'a> EdgeListView<'a> {
         Ok((segments, node_data))
     }
 
+    /// Borrow the complete adjacency block for a topology-preserving rewrite.
+    pub fn payloads(&self) -> Result<(&'a [u8], Option<&'a [u8]>), std::io::Error> {
+        self.walk_record(|_, _, _| {})
+    }
+
+    /// Borrow a single relation's original count prefix, packed entries and row payload.
+    pub fn projected_payload(
+        &self,
+        relation: usize,
+    ) -> std::io::Result<(&'a [u8], &'a [u8], u32, Option<&'a [u8]>)> {
+        let mut header = 0;
+        let mut selected = None;
+        let (edges, row) = self.walk_record(|layout, count, range| {
+            let end = header + crate::builder::count_len(count as usize) as usize;
+            if usize::from(layout.relation_id) == relation {
+                selected = Some((header..end, range, count));
+            }
+            header = end;
+        })?;
+        let (prefix, range, count) = selected.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok((&self.raw[prefix], &edges[range], count, row))
+    }
+
     pub fn node_data(&self) -> Result<Option<&'a [u8]>, std::io::Error> {
         Ok(self.walk_record(|_, _, _| {})?.1)
     }

@@ -1131,7 +1131,7 @@ pub(crate) fn delta_encode_offsets_into(
     Ok(())
 }
 
-struct OffsetChunkWriter {
+pub struct OffsetChunkWriter {
     pub(crate) writer: BufWriter<File>,
     chunk_buf: Vec<u64>,
     scratch: Vec<u8>,
@@ -1141,7 +1141,7 @@ struct OffsetChunkWriter {
 }
 
 impl OffsetChunkWriter {
-    fn try_new(path: &Path, delta_bytes: u8, node_data_len_bytes: u8) -> Result<Self> {
+    pub fn try_new(path: &Path, delta_bytes: u8, node_data_len_bytes: u8) -> Result<Self> {
         // Use a larger buffer to reduce flushes on many small writes.
         let mut writer = BufWriter::with_capacity(32 * 1024 * 1024, File::create(path)?);
         let header_len =
@@ -1159,7 +1159,7 @@ impl OffsetChunkWriter {
         })
     }
 
-    fn push(&mut self, offset: u64) -> Result<()> {
+    pub fn push(&mut self, offset: u64) -> Result<()> {
         self.chunk_buf.push(offset);
         self.total_offsets += 1;
         if self.chunk_buf.len() == DELTA_CHUNK {
@@ -1179,7 +1179,7 @@ impl OffsetChunkWriter {
         Ok(())
     }
 
-    fn finish(mut self, node_count: u64, edge_count: u64) -> Result<u64> {
+    pub fn finish(mut self, node_count: u64, edge_count: u64) -> Result<u64> {
         self.flush_chunk()?;
         self.writer.flush()?;
         let mut header = OffsetFileHeader::new(node_count, self.total_offsets);

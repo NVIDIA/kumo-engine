@@ -1,0 +1,12 @@
+[package]
+name = "pragma-all-row-writer"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+diskgraph-core = { path = "../../../../diskgraph/diskgraph-core" }
+diskgraph-index = { path = "../../../../diskgraph/diskgraph-index" }
+diskgraph-rowpack = { path = "../../../../diskgraph/diskgraph-rowpack" }
+rayon = "1"
+tokenizers = { version = "=0.23.2", default-features = false, features = ["onig"] }
