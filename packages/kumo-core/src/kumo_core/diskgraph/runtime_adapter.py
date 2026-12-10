@@ -593,12 +593,10 @@ def _attach_graph_topology(
     # (endpoints like ``<tt_id>/train_seeds``). Those seed namespaces have no
     # encoder, so back-filling a block for them makes the feature encoder
     # ``enc_dict[node_type]`` KeyError (node-prediction; LP is unaffected, its
-    # supervision rides the entity/RHS blocks). When the caller supplies the
-    # graph schema, use every schema type: disconnected tables have no relation
-    # endpoints but still need empty features and PK metadata for explanations.
-    # ``None`` (legacy) keeps the types inferred from relations.
+    # supervision rides the entity/RHS blocks). Restrict to the schema allow-set
+    # when the caller knows it; ``None`` (legacy) keeps every type.
     if allowed_node_types is not None:
-        schema_node_types = set(allowed_node_types)
+        schema_node_types &= allowed_node_types
     backfilled_node_types: list[str] = []
     for node_type in schema_node_types:
         if node_type in hetero.node_types and "n_id" in hetero[node_type]:

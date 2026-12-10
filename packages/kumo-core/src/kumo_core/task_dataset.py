@@ -326,14 +326,10 @@ class TaskDatasetMaterializeSpec:
             raise ValueError("graph_node_types must be unique")
         if not isinstance(self.feature_schema, Mapping):
             raise ValueError("feature_schema must be a mapping")
-        if set(self.feature_schema) - {"feature_stats"} != {
-                "node_types", "target_encoder_input"}:
+        if set(self.feature_schema) != {"node_types", "target_encoder_input"}:
             raise ValueError(
                 "feature_schema keys must exactly match node_types and "
-                "target_encoder_input, with optional feature_stats provenance")
-        if ("feature_stats" in self.feature_schema
-                and not isinstance(self.feature_schema["feature_stats"], Mapping)):
-            raise ValueError("feature_schema.feature_stats must be a mapping")
+                "target_encoder_input")
         target_input = self.feature_schema["target_encoder_input"]
         if target_input is not None and (
                 not isinstance(target_input, Mapping)

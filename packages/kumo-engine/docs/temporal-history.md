@@ -65,44 +65,6 @@ preds = trainer.predict(pt, snapshot=snapshot)
 metrics = trainer.evaluate(preds, labels_snapshot=snapshot)
 ```
 
-## Fitting Feature Encoders Before a Time Boundary
-
-Native historical sampling controls the values read for each training example.
-Feature encoders also learn statistics, such as numeric means and category
-vocabularies. By default, these statistics describe the full snapshot. Supply an
-exclusive cutoff to fit them from historical values before validation begins:
-
-```python
-result = trainer.fit(
-    tt,
-    snapshot=snapshot,
-    feature_stats_cutoff="2026-09-01T00:00:00Z",
-)
-```
-
-For each table, Engine counts canonical rows created strictly before the cutoff
-and reads their values through native history at the last index tick before it.
-An edit or row creation exactly at the cutoff is excluded. Naive ISO timestamps
-are interpreted as UTC. Tables without a creation-time column include all their
-canonical rows, so their membership must be known to be static. Tables with
-features and no eligible rows raise an error rather than falling back to
-full-snapshot statistics.
-
-This is one global encoder-fitting boundary. It does not select train, validation,
-or test rows, isolate a random split, or fit separately at each example's anchor.
-Use a complete audit log for mutable features and explicit column schemas when
-source metadata inference must also be independent of future values. Features
-whose latest value has no supplied history cannot be reconstructed by the cutoff.
-The selected population is read in bounded native batches; the snapshot is not
-modified.
-Automatic text encoder selection uses the same native text metrics as snapshot
-ingest, sampled from up to 10,000 non-null historical values per text column.
-
-The fitted encoders and `trainer.feature_stats_cutoff` survive export and
-`Trainer.load()`. Warm starts reuse the source model's encoders and preserve its
-cutoff; specifying a new `feature_stats_cutoff` together with `warm_start` raises
-an error.
-
 ## Choosing `history_mode`: `versions` vs. `event_table`
 
 | Aspect | `history_mode="versions"` (default) | `history_mode="event_table"` |

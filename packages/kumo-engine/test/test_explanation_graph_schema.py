@@ -61,8 +61,7 @@ def test_imported_training_explains_source_keys_after_reload(
         if disconnected:
             names.append('unrelated')
         tables = {
-            name:
-            kumo.Table.from_source_table(
+            name: kumo.Table.from_source_table(
                 files[f'{name}.parquet'], primary_key='id',
                 time_column='created'
                 if name in {'items', 'unrelated'} else None)
@@ -131,3 +130,72 @@ def test_imported_training_explains_source_keys_after_reload(
                 assert bool(parent_nodes) is (inheritance_hops == 2)
                 assert {subgraph.nodes[node].pkey
                         for node in parent_nodes} <= {'ci-a', 'ci-b'}
+
+
+def test_forecasting_with_disconnected_table_after_reload(tmp_path):
+    """Explanation collection must not alter forecast batches or horizons."""
+    data = tmp_path / 'data'
+    data.mkdir()
+    rng = np.random.default_rng(0)
+    pd.DataFrame({'id': np.arange(12)}).to_parquet(data / 'users.parquet')
+    pd.DataFrame({
+        'id':
+        np.arange(1200),
+        'user_id':
+        rng.integers(0, 12, 1200),
+        'at':
+        pd.Timestamp('2026-01-01') +
+        pd.to_timedelta(rng.integers(0, 120, 1200), unit='D'),
+        'value':
+        rng.normal(size=1200),
+    }).to_parquet(data / 'events.parquet')
+    pd.DataFrame({
+        'id': ['unrelated'],
+        'value': [7.],
+    }).to_parquet(data / 'unrelated.parquet')
+
+    with scoped_scratch_dir(tmp_path / 'scratch'):
+        files = kumo.FileConnector(root_dir=str(data))
+        graph = kumo.Graph(
+            tables={
+                name: kumo.Table.from_source_table(
+                    files[f'{name}.parquet'], primary_key='id',
+                    time_column='at' if name == 'events' else None)
+                for name in ('users', 'events', 'unrelated')
+            },
+            edges=[Edge(src_table='events', fkey='user_id', dst_table='users')],
+        )
+        snapshot = graph.snapshot()
+        query = kumo.PredictiveQuery(
+            snapshot, 'PREDICT COUNT(events.*, 0, 7, days) '
+            'FORECAST 3 TIMEFRAMES FOR EACH users.id')
+        plan = ModelPlan()
+        plan.training_job.num_experiments = 1
+        plan.training_job.refit_trainval = False
+        plan.training_job.disable_explain = False
+        plan.optimization.max_epochs = 1
+        plan.optimization.max_steps_per_epoch = 2
+        plan.optimization.batch_size = [16]
+        plan.model_architecture.channels = [16]
+        trainer = kumo.Trainer(plan, accelerator='cpu')
+        trained = trainer.fit(query.generate_training_table(snapshot),
+                              snapshot=snapshot)
+        population = query.generate_prediction_table(snapshot)
+        before = trainer.predict(population, snapshot=snapshot)
+        loaded = kumo.Trainer.load(trained.bundle_dir, accelerator='cpu')
+        after = loaded.predict(population, snapshot=snapshot, explanations=True)
+        assert set(after.frame.ENTITY) == set(range(12))
+        assert len(after.frame) == 36
+        assert np.isfinite(after.frame.TARGET_PRED).all()
+        expected_times = (pd.Timestamp(population.timestamps[0], unit='ns') +
+                          pd.to_timedelta([0, 7, 14], unit='D'))
+        for _, rows in after.frame.groupby('ENTITY'):
+            assert rows.TIMESTAMP.sort_values().tolist() == list(expected_times)
+        pd.testing.assert_frame_equal(before.frame, after.frame,
+                                      check_exact=False, atol=0.005, rtol=0)
+        # Forecasting does not support sample subgraphs. Its normal prediction
+        # and explanation-support contract must remain unchanged.
+        samples = after.explanations.availability['samples']
+        assert not samples.available
+        assert samples.reason == 'unsupported'
+        assert samples.generation_failure is None

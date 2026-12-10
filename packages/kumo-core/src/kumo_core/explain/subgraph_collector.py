@@ -189,6 +189,10 @@ class SubgraphCollector(Explainer):
             step_output['logits'] = module.calibrator(step_output['logits'])
 
         for table_name in feature_store.table_names:
+            # Disconnected tables need not occur in the sampled batch. Avoid
+            # creating an empty PyG store with no features or source keys.
+            if table_name not in batch.node_types:
+                continue
             df = pd.DataFrame()
 
             if pkey_name := feature_store.get_pkey_name(table_name):
