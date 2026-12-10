@@ -55,7 +55,7 @@ def _location(connector: Any, path: str) -> Tuple[FileSystem, str]:
     if store is None:
         raise NotImplementedError(
             f'{type(connector).__name__} cannot hold a snapshot export; use '
-            'an S3, GCS or file connector.')
+            'an S3, GCS, Hugging Face bucket or file connector.')
     return store
 
 

@@ -31,6 +31,7 @@ The base package reads and writes local CSV and Parquet files. Optional extras a
 | `s3` | Amazon S3 |
 | `gcs` | Google Cloud Storage |
 | `adls` | Azure Data Lake Storage Gen2 |
+| `hf` | Hugging Face Hub datasets, models and buckets |
 | `bigquery` | BigQuery |
 | `snowflake` | Snowflake, including Snowflake notebooks |
 | `databricks` | Databricks, including Databricks notebooks |

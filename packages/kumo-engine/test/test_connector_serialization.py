@@ -14,6 +14,7 @@ from kumo.engine.connector import (
     DatabricksConnector,
     FileConnector,
     GCSConnector,
+    HFConnector,
     S3Connector,
     S3Identity,
     SnowflakeConnector,
@@ -28,6 +29,7 @@ from kumo.engine.connector import (
         "s3",
         "gcs",
         "adls",
+        "hf",
         "snowflake",
         "bigquery",
         "databricks",
@@ -44,6 +46,7 @@ def test_connector_pickle_reconstructs_without_cached_clients(
             root_dir="gs://bucket/prefix", requester_pays_project="billing"
         ),
         "adls": lambda: ADLSConnector(),
+        "hf": lambda: HFConnector(token="test-token"),
         "snowflake": lambda: SnowflakeConnector(
             warehouse="wh",
             database="db",

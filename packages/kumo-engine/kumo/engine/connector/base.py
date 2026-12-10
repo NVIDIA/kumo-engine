@@ -34,7 +34,11 @@ from kumo_core.sources.principals import Principal
 from kumoapi.data_source import ConnectorResourceConfig, DataSourceType
 from kumoapi.plugin import ArtifactSink, SourceBackend
 
-from kumo.engine._local_schema import FileConnectorConfig, LocalSourceTableType
+from kumo.engine._local_schema import (
+    FileConnectorConfig,
+    HFConnectorConfig,
+    LocalSourceTableType,
+)
 from kumo.engine._scratch import fingerprint
 from kumo.engine.connector.identity import Identity
 
@@ -66,16 +70,18 @@ class Connector(ABC):
 
     @property
     @abstractmethod
-    def source_type(self) -> Union[DataSourceType, Literal['LOCAL_FILE']]:
+    def source_type(self) -> Union[DataSourceType, Literal['LOCAL_FILE', 'HF']]:
         raise NotImplementedError
 
     @property
     @abstractmethod
-    def config(self) -> Union[ConnectorResourceConfig, FileConnectorConfig]:
+    def config(
+        self
+    ) -> Union[ConnectorResourceConfig, FileConnectorConfig, HFConnectorConfig]:
         r"""What this connector points at, in its provider's own terms --
         the provider's `kumoapi.data_source.*ConnectorResourceConfig`, or
-        a local-only `FileConnectorConfig`, held directly rather than
-        round-tripped through a server.
+        a local-only `FileConnectorConfig`/`HFConnectorConfig`, held directly
+        rather than round-tripped through a server.
         """
         raise NotImplementedError
 

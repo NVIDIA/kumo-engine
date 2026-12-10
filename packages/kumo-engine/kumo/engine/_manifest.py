@@ -212,6 +212,7 @@ _SCHEMES = {
     's3': 'S3',
     'gs': 'GCS',
     'abfss': 'ADLS',
+    'hf': 'HF',
     'file': 'LOCAL_FILE',
     '': 'LOCAL_FILE'
 }
@@ -516,7 +517,7 @@ class OutputDestination(Record):
     location: Optional[str]
 
 
-PATH_CONNECTORS = ('LOCAL_FILE', 'S3', 'GCS', 'ADLS')
+PATH_CONNECTORS = ('LOCAL_FILE', 'S3', 'GCS', 'ADLS', 'HF')
 
 
 @dataclass(frozen=True, kw_only=True)

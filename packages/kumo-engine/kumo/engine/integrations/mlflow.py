@@ -1368,6 +1368,9 @@ def _requirement(config: Any, *, manifest: Optional['ModelManifest'] = None,
     if any(location and urlparse(location).scheme == 'abfss'
            for location in locations):
         extras.append('adls')
+    if any(location and urlparse(location).scheme == 'hf'
+           for location in locations):
+        extras.append('hf')
     if config is not None and any(
             isinstance(encoder, TextEmbedding)
             for table in config.encoders.values()
@@ -1510,7 +1513,8 @@ def _dataset_source(entry: Mapping[str, Optional[str]]) -> Any:
                                       for part in parts) or location,
             delta_table_version=int(head) if entry.get('version_kind')
             == 'exact' and head.isdigit() else None)
-    if connector in PATH_CONNECTORS:
+    # MLflow resolves no hf:// URI.
+    if connector in PATH_CONNECTORS and connector != 'HF':
         registry = import_provider('mlflow.data.dataset_source_registry',
                                    'mlflow')
         with warnings.catch_warnings():
