@@ -199,3 +199,49 @@ def test_forecasting_with_disconnected_table_after_reload(tmp_path):
         assert not samples.available
         assert samples.reason == 'unsupported'
         assert samples.generation_failure is None
+
+
+def test_collector_raises_when_connected_table_missing_from_batch(tmp_path):
+    """Only isolated tables may be absent from a sampled batch."""
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+    import torch
+    from kumo_core.diskgraph.metadata import DiskgraphSchema
+    from kumo_core.explain import SubgraphCollector
+    from kumo_core.types import TaskType
+    from kumoapi.train import TrainingStage
+    from torch_frame import TensorFrame
+    from torch_geometric.data import HeteroData
+
+    feature_store = SimpleNamespace(
+        table_names=['users', 'orders', 'unrelated'],
+        get_pkey_name=lambda _: 'id',
+        get_time_col_name=lambda _: None,
+        get_tensor_mapper=lambda *_: None,
+    )
+    schema = DiskgraphSchema(
+        table_names=['users', 'orders', 'unrelated'],
+        pkey_dict={'users': 'id', 'orders': 'id', 'unrelated': 'id'},
+        fk_specs=[('orders.user_id', 'users.id')],
+        raw_edge_types=[('orders', 'orders_user_id_to_users_id', 'users')],
+        edge_types=[
+            ('orders', 'user_id', 'users'),
+            ('users', 'rev_user_id', 'orders'),
+        ],
+        edge_type_remap={},
+        node_types=['users', 'orders', 'unrelated'],
+    )
+    batch = HeteroData()
+    batch['users'].num_nodes = 1
+    batch['users'].batch_size = 1
+    batch['users'].pkey = pa.array([1])
+    batch['users'].tf = TensorFrame({}, {}, num_rows=1)
+    batch['users'].batch = torch.tensor([0])
+    batch['users'].input_id = torch.tensor([0])
+    collector = SubgraphCollector(
+        TaskType.REGRESSION, str(tmp_path), formats=['csv'])
+    datamodule = SimpleNamespace(data=(feature_store, schema))
+    with pytest.raises(KeyError, match="Connected table 'orders'"):
+        collector._collect_batch(
+            batch, torch.nn.Identity(), datamodule, {}, TrainingStage.TEST, 0)
