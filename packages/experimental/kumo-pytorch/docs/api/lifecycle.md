@@ -503,7 +503,9 @@ row for each event (excluded events too) and graph node that
 sample in the batch. Rows appear once each, in the order provenance
 first names them; tables follow the same order. Values are read as
 stored, not as of the sample's time, so a row the engine no longer
-holds is left out. The task must still be open.
+holds is left out. Columns have the bound contract's types, so a
+timestamp whose type was inferred comes back in UTC. The task must
+still be open.
 
 #### `Task.preview`
 

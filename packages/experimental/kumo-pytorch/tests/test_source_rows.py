@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 
 from kumo.pytorch import api
-from tests.test_provenance import TABLES, _binding, _contract
+from tests.test_provenance import ROUTES, TABLES, _binding, _contract, _keyed
 from tests.test_sampled_graph_topology import sampled_plan as sampled_plan
 
 
@@ -61,3 +62,34 @@ def test_source_rows_require_provenance(tmp_path):
             (batch,) = task.batches(provenance=True)
             with pytest.raises(ValueError, match="outside a batch of 2"):
                 task.source_rows(batch, sample=2)
+
+
+def _rows_for_every_sample(contract, dataset, anchors, bound, output_format):
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.batches(output_format=output_format, provenance=True)
+            return [task.source_rows(batch, sample=sample) for sample in range(batch.batch_size)]
+
+
+@pytest.mark.parametrize("engine,output_format", ROUTES)
+def test_source_rows_find_uint64_keys(tmp_path, engine, output_format):
+    keys = {
+        "orders": pa.array([2**63 + i for i in range(8)], pa.uint64()),
+        "visits": pa.array([2**64 - 3, 2**64 - 2, 2**64 - 1], pa.uint64()),
+    }
+    uint64 = api.DType("uint64")
+    found = _rows_for_every_sample(
+        *_keyed(tmp_path, engine, keys, {"orders": uint64, "visits": uint64}), output_format
+    )
+    # The uncapped `stream` input names every order and visit of the two users.
+    for table in ("orders", "visits"):
+        got = [key for rows in found for key in rows[table]["id"].to_pylist()]
+        assert sorted(got) == keys[table].to_pylist()
+
+
+def test_source_rows_decode_mixed_binary_keys(tmp_path):
+    keys = {"orders": pa.array([f"o{i}".encode() for i in range(8)], pa.binary())}
+    types = {"orders": api.DType("bytes"), "visits": api.DType("int64")}
+    found = _rows_for_every_sample(*_keyed(tmp_path, "in_memory", keys, types), "inspectable")
+    orders = [key for rows in found for key in rows["orders"]["id"].to_pylist()]
+    assert sorted(orders) == sorted(keys["orders"].to_pylist())

@@ -46,6 +46,26 @@ from kumo.pytorch.spec import DataLoaderSpec
 __all__ = ["Task", "TaskBatches"]
 
 
+def _declared_keys(keys: Any, definition: Any) -> Any:
+    """Provenance keys in the table's key type, undoing the string form mixed inputs use."""
+    import pyarrow as pa
+
+    keys = keys.combine_chunks() if isinstance(keys, pa.ChunkedArray) else keys
+    if definition.primary_key is None:
+        dtype = pa.int64()
+    elif definition.columns.get(definition.primary_key) is None:
+        return keys
+    else:
+        dtype = definition.columns[definition.primary_key].to_arrow()
+    if keys.type == dtype:
+        return keys
+    if pa.types.is_string(keys.type) and (
+        pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype)
+    ):
+        return pa.array([bytes.fromhex(key) for key in keys.to_pylist()], type=dtype)
+    return keys.cast(dtype)
+
+
 class TaskBatches(Iterator[Batch]):
     """Batches from one pass over a task, resumable from a saved position.
 
@@ -535,7 +555,9 @@ class Task:
         sample in the batch. Rows appear once each, in the order provenance
         first names them; tables follow the same order. Values are read as
         stored, not as of the sample's time, so a row the engine no longer
-        holds is left out. The task must still be open.
+        holds is left out. Columns have the bound contract's types, so a
+        timestamp whose type was inferred comes back in UTC. The task must
+        still be open.
         """
 
         import pyarrow as pa
@@ -546,33 +568,27 @@ class Task:
             raise ValueError("batch has no provenance; build it with provenance=True")
         if not 0 <= sample < batch.batch_size:
             raise ValueError(f"sample {sample} is outside a batch of {batch.batch_size}")
-        named: dict[str, list[Any]] = {}
-        sources = [*provenance.events.values()]
-        sources += [
-            rows.append_column("table", pa.array([table] * len(rows), type=pa.string()))
-            for tables in provenance.nodes.values()
-            for table, rows in tables.items()
-        ]
-        for rows in sources:
-            rows = rows.filter(pc.equal(rows["sample"], sample))
-            for table, key in zip(rows["table"].to_pylist(), rows["key"].to_pylist(), strict=True):
-                if table is not None and key is not None:
-                    named.setdefault(table, []).append(key)
         source = self._assembler._source
         lookup = getattr(source, "source_rows", None)
         if not callable(lookup):
             raise ValueError(f"{type(source).__name__} cannot look up source rows")
         definitions = {table.name: table for table in self.contract.schema.tables}
+        named: dict[str, list[Any]] = {}
+        sources = [*provenance.events.values()]
+        sources += [
+            rows.append_column("table", pa.repeat(pa.scalar(table, pa.string()), len(rows)))
+            for tables in provenance.nodes.values()
+            for table, rows in tables.items()
+        ]
+        for rows in sources:
+            rows = rows.filter(pc.equal(rows["sample"], sample))
+            for table in pc.unique(rows["table"].drop_null()).to_pylist():
+                keys = rows.filter(pc.equal(rows["table"], table))["key"].drop_null()
+                named.setdefault(table, []).append(_declared_keys(keys, definitions[table]))
         result = {}
-        for table, keys in named.items():
-            definition = definitions[table]
-            key_type = (
-                pa.uint64()
-                if definition.primary_key is None
-                else definition.columns[definition.primary_key].to_arrow()
-            )
-            unique = list(dict.fromkeys(keys))
-            result[table] = lookup(table, pa.array(unique).cast(key_type))
+        for table, parts in named.items():
+            keys = pa.concat_arrays(parts)
+            result[table] = lookup(table, pc.unique(keys))
         return result
 
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
