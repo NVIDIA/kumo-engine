@@ -203,9 +203,13 @@ class IDLinkGNNLightningModule(BaseLinkLightningModule):
         self.log_epoch(loss_name, loss, batch_size=y.size(0))
         rhs_pred_index_mat = self.get_rhs_pred_index_mat(
             logits, rhs_pred_index, lhs_pred_batch, lhs_y_batch)
-        self.update_metrics(TrainingStage.TRAIN, rhs_pred_index_mat,
-                            (lhs_y_batch, rhs_y_index),
-                            edge_label_weight=edge_weight)
+        self.update_metrics(
+            TrainingStage.TRAIN,
+            rhs_pred_index_mat,
+            (lhs_y_batch, rhs_y_index),
+            edge_label_weight=edge_weight,
+            batch=batch,
+        )
         return loss
 
     # Evaluation Callbacks ####################################################
@@ -233,9 +237,13 @@ class IDLinkGNNLightningModule(BaseLinkLightningModule):
         if not self.disable_eval_metrics:
             rhs_pred_index_mat = self.get_rhs_pred_index_mat(
                 logits, rhs_pred_index, lhs_pred_batch, lhs_y_batch)
-            self.update_metrics(stage, rhs_pred_index_mat,
-                                (lhs_y_batch, rhs_y_index),
-                                edge_label_weight=edge_weight)
+            self.update_metrics(
+                stage,
+                rhs_pred_index_mat,
+                (lhs_y_batch, rhs_y_index),
+                edge_label_weight=edge_weight,
+                batch=batch,
+            )
 
         if modeling_context.is_explaining() or self.eval_top_k > 0:
             eval_top_k = min(self.eval_top_k, self.num_rhs_nodes)

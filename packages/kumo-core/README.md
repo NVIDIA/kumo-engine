@@ -72,6 +72,68 @@ Scores retain the input dtype, exclusions are applied on MPS, and query
 gradients are computed with PyTorch. This retrieval path does not establish
 support for the full training pipeline on MPS.
 
+## Heterogeneous batch tensor storage
+
+Worker-backed local loaders return `HeteroData` through normal PyG/PyTorch
+pickling. Collation queues a worker-owned graph in a small pending-result
+wrapper. Its multiprocessing reducer runs in the queue feeder, where
+`coalesce_hetero_batch()` copies tensor values into one shared CPU buffer per
+dtype and replaces the graph's tensor leaves with views. The worker can prepare
+the next batch while the feeder packs and serializes the previous one. The main
+process receives the graph directly, without a metadata schema or layout catalog.
+The reducer is scoped to the pending wrapper; ordinary `HeteroData` and tensor
+serialization are unchanged.
+
+```python
+from kumo_core.diskgraph.hetero_batch import coalesce_hetero_batch
+
+data = coalesce_hetero_batch(data)
+```
+
+Buffers are allocated directly in shared memory, avoiding an initial copy of
+an empty private allocation. Coalescing mutates the worker-owned graph in
+place. Repeated tensor references, shared feature containers, private runtime
+tensors such as `_orig_edge_index`, and Arrow metadata are preserved. Distinct
+source views become independent contiguous slices. Sparse, quantized, non-CPU,
+nested and gradient-requiring Torch tensors are rejected. Dictionaries, lists,
+tuples and TorchFrame feature containers are traversed; other metadata retains
+its native pickle behavior. The graph must stay read-only after collation
+until asynchronous delivery completes. Tensor views own the backing storage,
+so there is no external catalog or buffer lease.
+
+The main process marks received batches as `_PackedHeteroData` and records
+receiver-local CPU storage identities. With `pin_memory=True`, PyTorch's
+main-process pinning thread copies each backing storage once and rebinds its
+views, including ragged offsets and original directional edges. This preserves
+aliases without pinning each logical tensor separately. Ownership records are
+refreshed after pinning.
+
+Metrics and saved evaluation/prediction outputs copy CPU tensors only when
+they still reference packed input storage. This prevents a small retained target,
+timestamp or ID tensor from keeping an entire batch buffer alive. Ordinary
+batches, independently computed tensors and GPU tensors avoid this copy.
+
+Training, validation, test and prediction loaders use coalescing when workers
+are enabled. Zero-worker and explanation loaders retain their direct path.
+Pinning remains opt-in. Direct encoder writes into shared buffers and buffer
+pooling are separate optimizations.
+
+On Linux, each worker pool snapshots free `/dev/shm` at iterator startup and
+assigns 90% of it across `num_workers * prefetch_factor + 2` live batches. The two
+extra slots cover the batch being consumed and its replacement. Before allocating
+any shared buffers, packing checks its actual logical tensor sizes, rounds each
+dtype allocation to pages, and allows an extra page per buffer for allocator
+metadata. It also rechecks currently free SHM. Oversized batches fail through the
+normal worker-error cleanup path, with instructions to reduce batch size, worker
+count or prefetch depth, or increase `/dev/shm`. Worker topology is not changed
+implicitly. The 256 MiB startup worker allowance remains a coarse estimate;
+it is not the packed allocation limit. These checks are not an OS reservation
+against unrelated processes or callers retaining additional complete batches.
+
+Packing failures are sent as PyTorch worker exceptions, preserving their
+tracebacks and the managed loader's worker-cleanup path. This prevents a failed
+packing operation in the feeder from silently dropping a queued result.
+
 ## Development and validation
 
 The legacy in-memory feature stores and graph-store abstractions are retired.
