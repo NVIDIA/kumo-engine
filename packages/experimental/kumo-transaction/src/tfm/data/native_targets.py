@@ -88,7 +88,7 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             for name, table in self.tables.items()
         }
         numeric_tables = {item[3] for _hop, item in self.groups}
-        source.ensure_numbers(
+        self._load_numeric_fields(
             {
                 name: tuple(field for _column, field in fields)
                 for name, fields in self.targets.items()
@@ -113,6 +113,10 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         self._readers: list[sqlite3.Connection] = []
         self._lock = RLock()
         self._closed = False
+
+    def _load_numeric_fields(self, fields: dict[str, tuple[str, ...]]) -> None:
+        """Load reference numbers; optimized teachers may own another numeric store."""
+        self.source.ensure_numbers(fields)
 
     def _membership(self, code: int, end: int) -> dict[tuple[str, int], int]:
         root = self.db.execute(

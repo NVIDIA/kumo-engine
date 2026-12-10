@@ -1,0 +1,191 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exact cached labels for shared terminals, arbitrary floats and missingness."""
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from tfm.contracts.graph import utc_us
+from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+from tfm.contracts.table_source import TableSource
+from tfm.data.loaders import SourceLoader, register_loader, resolve_loader
+from tfm.data.native_inputs import NativeInputs
+from tfm.data.native_target_rows import DiskGraphFutureTargets
+from tfm.data.native_targets import NativeFutureTargets
+
+pytest.importorskip("diskgraph")
+pytest.importorskip("kumo.pytorch.api")
+
+AT = datetime(2024, 1, 3, tzinfo=UTC)
+
+
+def fixture(tmp_path, *, delayed=False):
+    tables = {
+        "owners": pa.table({"id": ["a", "b"]}),
+        "groups": pa.table({"id": ["g", "h"]}),
+        "members": pa.table(
+            {
+                "id": ["a1", "a2", "b1", "b2"],
+                "owner": ["a", "a", "b", "b"],
+                "group": ["g", "h", "g", "h"],
+            }
+        ),
+    }
+    rows = []
+    for i, (amount, offset, nullable) in enumerate(
+        [
+            (4.0, 1e16, None),
+            (1e16, 1e16, 1.0),
+            (1.0, 1e16 + 2, float("nan")),
+            (-1e16, 1e16 + 4, float("inf")),
+            (3.0, 2e6, None),
+        ]
+    ):
+        for group in ("g", "h"):
+            at = AT + timedelta(seconds=i - 1)
+            rows.append(
+                {
+                    "id": f"{group}{i}",
+                    "group": group,
+                    "at": at,
+                    "known": at + timedelta(seconds=1 if delayed else 0),
+                    "amount": amount,
+                    "offset": offset,
+                    "nullable": nullable,
+                }
+            )
+    tables["events"] = pa.Table.from_pylist(rows)
+    source_tables = [
+        RelationalTable("owners", ("id",), immutable=True),
+        RelationalTable("groups", ("id",), immutable=True),
+        RelationalTable("members", ("id",), immutable=True),
+        RelationalTable(
+            "events",
+            ("id",),
+            numeric={k: k for k in ("amount", "offset", "nullable")},
+            event_time="at",
+            available_at="known",
+        ),
+    ]
+    roles = (
+        RelationalForeignKey("members_owner", "owners", "members", ("owner",)),
+        RelationalForeignKey("members_group", "groups", "members", ("group",)),
+        RelationalForeignKey("events", "groups", "events", ("group",)),
+    )
+    files = {}
+    for name, table in tables.items():
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(table, path)
+        files[name] = path
+    anchors = tmp_path / "anchors.parquet"
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {"id": "a", "sample_id": "train-a", "cutoff": AT, "split": "train"},
+                {"id": "b", "sample_id": "val-b", "cutoff": AT, "split": "validation"},
+            ]
+        ),
+        anchors,
+    )
+    source = TableSource(
+        tuple(source_tables), roles, files, observed_through=AT + timedelta(seconds=10)
+    )
+    engines = []
+    original = resolve_loader("kumo_pytorch")
+
+    def factory(resources, *, work_dir, num_threads):
+        engine = original.engine_factory(resources, work_dir=work_dir, num_threads=num_threads)
+        engines.append(engine)
+        return engine
+
+    register_loader("future_rows_test", SourceLoader(factory, dict(original.provenance)))
+    inputs = NativeInputs(
+        source,
+        root="owners",
+        loader="future_rows_test",
+        history_paths={},
+        graph_only=True,
+        anchors=anchors,
+        work_dir=tmp_path / "native",
+        max_events=16,
+        batch_size=2,
+        depth=6,
+        fanout=2,
+    )
+    try:
+        inputs.task("graph")
+        return inputs, Path(engines[-1].index)
+    except BaseException:
+        inputs.close()
+        raise
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+@pytest.mark.parametrize("cache_bytes", [0, 4096])
+def test_cached_teacher_matches_global_reference_exactly(tmp_path, delayed, cache_bytes):
+    inputs, index = fixture(tmp_path, delayed=delayed)
+    try:
+        seen = []
+        with DiskGraphFutureTargets(
+            inputs.normalized,
+            index_path=index,
+            root="owners",
+            depth=6,
+            fanout=2,
+            horizon_us=3_000_000,
+            cutoffs=(utc_us(AT), utc_us(AT) + 1_000_000),
+            observed_through_us=utc_us(AT) + 10_000_000,
+            partition_end_us=utc_us(AT) + 10_000_000,
+            cache_bytes=cache_bytes,
+            verify_samples=2,
+            progress=lambda n, seconds: seen.append(n),
+        ) as teacher:
+            for cutoff in (utc_us(AT), utc_us(AT) + 1_000_000):
+                for user in ("a", "b", "a"):
+                    code = inputs.normalized.code("owners", (user,))
+                    actual = teacher._raw(code, cutoff)
+                    expected = NativeFutureTargets._raw(teacher, code, cutoff)
+                    assert actual == expected
+                    assert actual[2] >= cutoff + teacher.horizon_us
+            assert teacher.completed == 6
+            assert len(teacher.verified) == 4
+            assert seen == [1, 2, 3, 4, 5, 6]
+            assert teacher._bytes <= cache_bytes
+            assert len(teacher._terminal) <= teacher._entries
+            if not delayed:
+                assert teacher.native_calls > 0
+            if cache_bytes:
+                assert teacher.cache_hits > 0
+            with pytest.raises(ValueError, match="declared numeric windows"):
+                teacher._raw(0, utc_us(AT) - 1_000_000)
+    finally:
+        inputs.close()
+
+
+def test_numeric_files_are_removed_on_close(tmp_path):
+    inputs, index = fixture(tmp_path)
+    try:
+        teacher = DiskGraphFutureTargets(
+            inputs.normalized,
+            index_path=index,
+            root="owners",
+            depth=6,
+            fanout=1,
+            horizon_us=3_000_000,
+            observed_through_us=utc_us(AT) + 10_000_000,
+            partition_end_us=utc_us(AT) + 10_000_000,
+            verify_samples=0,
+        )
+        path = Path(teacher._directory.name)
+        assert path.is_dir()
+        teacher.close()
+        teacher.close()
+        assert not path.exists()
+    finally:
+        inputs.close()

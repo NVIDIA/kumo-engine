@@ -77,3 +77,30 @@ The selected amount field must have at least one finite value on a
 training-owner event available to a graph-training input cutoff. For FutureSubgraph this excludes SSL validation
 owners and events after the latest training anchor; target-window amounts alone
 do not satisfy the requirement. Individual events may still omit the field.
+
+### Exact cached native future targets
+
+`tfm.data.native_target_rows.DiskGraphFutureTargets` is an opt-in teacher that
+reuses an existing native graph index. It batches uncapped one-hop terminal-row
+requests per relation, parent and window, then deduplicates their union before
+reducing numeric fields. It retains the reference's `math.fsum`, centered sample
+standard deviation, per-field finite counts, masks and availability times.
+Missing values, cancellation and large floating-point offsets do not require
+merging rounded parent statistics. The label definition and historical encoder
+sampling remain unchanged.
+
+Numeric columns use temporary disk-backed float64 arrays. A byte and entry
+budget bounds cached terminal identities, including empty neighborhoods;
+intermediate adjacency has a separate bounded cache. A single uncapped parent
+response can exceed the retained-cache budget. Such a response is processed
+without caching rather than truncated. Independent clocks and self-relations
+retain exact SQL terminal selection while sharing numeric reads and reductions.
+
+Declare `cutoffs` to load only the union of required numeric windows. Requests
+outside that declaration fail. Whole-second native request boundaries remain
+required. `verify_samples` compares the first roots at each cutoff against the
+unchanged reference teacher, including masks and target availability; its
+one-time reference-store cost belongs in preparation timings. A progress
+callback can record completed labels and elapsed time. Close the teacher before
+its source to remove mapped files, caches and native readers. This optimization
+is for label preparation; future terminal rows must never feed model inputs.
