@@ -37,13 +37,21 @@ PLATFORM_ROOTS = frozenset({
     "temporalio",
     "temporalio_commons",
 })
-VENDOR_ROOTS = frozenset(
-    {"azure", "boto3", "botocore", "databricks", "google", "snowflake"})
+VENDOR_ROOTS = frozenset({
+    "azure",
+    "boto3",
+    "botocore",
+    "databricks",
+    "google",
+    "huggingface_hub",
+    "snowflake",
+})
 PROVIDER_ROOTS = frozenset({
     "kumo_bigquery",
     "kumo_databricks",
     "kumo_gcs",
     "kumo_adls",
+    "kumo_hf",
     "kumo_s3",
     "kumo_snowflake",
 })

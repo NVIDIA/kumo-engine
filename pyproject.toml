@@ -54,6 +54,7 @@ members = [
   "packages/kumo-databricks",
   "packages/kumo-gcs",
   "packages/kumo-adls",
+  "packages/kumo-hf",
   "packages/kumo-s3",
   "packages/kumo-engine",
   "packages/kumo-sdk",
@@ -89,6 +90,7 @@ kumo-core = { workspace = true }
 diskgraph = { workspace = true }
 kumo-gcs = { workspace = true }
 kumo-adls = { workspace = true }
+kumo-hf = { workspace = true }
 kumo-s3 = { workspace = true }
 kumo-snowflake = { workspace = true }
 kumo-bigquery = { workspace = true }

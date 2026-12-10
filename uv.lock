@@ -67,6 +67,7 @@ members = [
     "kumo-engine",
     "kumo-gcs",
     "kumo-glove-6b-50d",
+    "kumo-hf",
     "kumo-pql",
     "kumo-pytorch",
     "kumo-s3",
@@ -3610,6 +3611,9 @@ databricks = [
 gcs = [
     { name = "kumo-gcs" },
 ]
+hf = [
+    { name = "kumo-hf" },
+]
 mlflow = [
     { name = "mlflow-skinny" },
     { name = "nvidia-ml-py" },
@@ -3666,6 +3670,7 @@ requires-dist = [
     { name = "kumo-engine", extras = ["mlflow", "s3"], marker = "extra == 'sagemaker'" },
     { name = "kumo-gcs", marker = "extra == 'gcs'", editable = "packages/kumo-gcs" },
     { name = "kumo-glove-6b-50d", marker = "extra == 'text'", editable = "tools/glove-6b-50d" },
+    { name = "kumo-hf", marker = "extra == 'hf'", editable = "packages/kumo-hf" },
     { name = "kumo-pytorch", marker = "extra == 'pytorch'", editable = "packages/experimental/kumo-pytorch" },
     { name = "kumo-s3", marker = "extra == 's3'", editable = "packages/kumo-s3" },
     { name = "kumo-settings", editable = "packages/kumo-settings" },
@@ -3684,7 +3689,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.9,<2.13" },
     { name = "typing-extensions", specifier = ">=4.5.0" },
 ]
-provides-extras = ["cluster", "plots", "cpu", "test", "snowflake", "databricks", "bigquery", "s3", "text", "adls", "gcs", "mlflow", "sagemaker", "pytorch"]
+provides-extras = ["cluster", "plots", "cpu", "test", "snowflake", "databricks", "bigquery", "s3", "text", "adls", "gcs", "hf", "mlflow", "sagemaker", "pytorch"]
 
 [[package]]
 name = "kumo-gcs"
@@ -3724,6 +3729,32 @@ provides-extras = ["test"]
 name = "kumo-glove-6b-50d"
 version = "1.0.0"
 source = { editable = "tools/glove-6b-50d" }
+
+[[package]]
+name = "kumo-hf"
+version = "0.1.0.dev1"
+source = { editable = "packages/kumo-hf" }
+dependencies = [
+    { name = "huggingface-hub" },
+    { name = "kumo-api" },
+    { name = "kumo-core" },
+    { name = "pyarrow" },
+]
+
+[package.optional-dependencies]
+test = [
+    { name = "pytest" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "huggingface-hub", specifier = ">=2.4,<3" },
+    { name = "kumo-api", editable = "packages/kumo-api" },
+    { name = "kumo-core", editable = "packages/kumo-core" },
+    { name = "pyarrow", specifier = ">=14" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.4" },
+]
+provides-extras = ["test"]
 
 [[package]]
 name = "kumo-pql"

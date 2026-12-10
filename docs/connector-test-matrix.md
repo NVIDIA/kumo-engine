@@ -9,7 +9,7 @@ These groups run real Kumo code with generated data and fake cloud responses.
 They need no cloud accounts or Kumo credentials.
 
 Run `python3 scripts/test_public.py --group <name>` from the repository root.
-Use `all` for the 15 groups, or `connectors` for the nine reader groups below.
+Use `all` for the 16 groups, or `connectors` for the ten reader groups below.
 The [runner](../scripts/test_public.py) discovers tests in the directories below.
 
 The `core` group also runs the discovery and socket regressions in
@@ -24,6 +24,7 @@ during a transfer.
 | `s3` | [`packages/kumo-s3/tests`](../packages/kumo-s3/tests) | Covers credentials, errors, sessions, regions, service addresses, connection probes, imports, and downloads that preserve files on failure. |
 | `gcs` | [`packages/kumo-gcs/tests`](../packages/kumo-gcs/tests) | Covers downloads, object versions, credential renewal, concurrent transfers, cleanup, billing configuration, and imports. |
 | `adls` | [`packages/kumo-adls/tests`](../packages/kumo-adls/tests), [`test/io_utils/fsutil/adls`](../test/io_utils/fsutil/adls) | Provider identity binding, CSV/Parquet ingestion, rooted output, version checks, URI fencing, and filesystem preview behavior. |
+| `hf` | [`packages/kumo-hf/tests`](../packages/kumo-hf/tests) | Covers `hf://` addressing, reads pinned to one commit, bucket output, repository commits, and imports. |
 | `bigquery` | [`packages/kumo-bigquery/tests`](../packages/kumo-bigquery/tests) | Covers queries, streamed and staged reads, versions, row counts, errors, cleanup, and rules that enable cloud tests. |
 | `databricks` | [`packages/kumo-databricks/tests`](../packages/kumo-databricks/tests) | Covers catalogs, versions, queries, reads, write helpers, and limits on cloud file downloads called CloudFetch. |
 | `snowflake` | [`packages/kumo-snowflake/tests`](../packages/kumo-snowflake/tests) | Covers catalogs, types, queries, staged reads, concurrent downloads, retries, cleanup, write helpers, and hiding sensitive values. |
@@ -109,6 +110,7 @@ ADC means Application Default Credentials, Google's automatic credential lookup.
 | S3 | The [hosted gate](../kumo/testing/s3.py) accepts an access/secret key pair in AWS environment variables, web-identity role/token variables, container-credential URI variables, or an existing shared credential file. It does not validate credentials during collection. Needs a bucket and object prefix, a region, and an AWS identity. Older version tests assume fixed timestamps. Any nonempty `KUMO_S3_LIVE` value enables the package's [cloud tests](../packages/kumo-s3/tests/live/test_live_conformance.py). |
 | GCS | Hosted tests can start when a configured credential file or `~/.config/gcloud/application_default_credentials.json` exists. Needs a project, identity or ADC, source and staging buckets, and read/write/delete permissions. `GCS_TEST_BUCKET` does not create data or grant permissions ([test setup](../test/rest/integ/gcs_connector_helpers.py)). |
 | ADLS | Needs an Azure tenant, client, subscription, storage account, container, and storage permissions. Existing Azure environment variables or a credential file can enable the [cloud test](../test/io_utils/fsutil/test_adls_arrow_live.py). `KUMO_RUN_ADLS_TESTS=0` does not guarantee that the test stays disabled. |
+| Hugging Face | Requires `KUMO_HF_LIVE=1` and network access; the [test](../packages/kumo-engine/test/test_hf_live.py) reads a public dataset anonymously. Its write test also needs `HF_TOKEN` and `KUMO_HF_LIVE_WRITE_REPO`, a dataset repository the token can write. |
 | Snowflake | Needs an account, database, schema, warehouse, prepared input data, and permission to write output. Requires `KUMO_SNOWFLAKE_LIVE=1`. Set `KUMO_SNOWFLAKE_CREDS` to the path of a JSON file with credentials. There is no default credential path ([tests](../packages/kumo-snowflake/tests/live/test_live_conformance.py)). |
 | Databricks | Needs a workspace, warehouse, catalogs, schemas, prepared data, and storage for staging. Needs permission to manage tokens, volumes, views, and tables. Requires `KUMO_DATABRICKS_LIVE=1`. Set `KUMO_DATABRICKS_CREDS` to the path of a JSON file with credentials ([tests](../packages/kumo-databricks/tests/live/test_live_conformance.py)). |
 | BigQuery | Needs ADC, a billing project, reader source data, GCS staging, and permissions for datasets, tables, views, and objects. The sink creates destination tables and also uses the Storage Write API. Some hosted tests need identities with restricted permissions. Both package [reader](../packages/kumo-bigquery/tests/live/test_live_conformance.py) and [sink](../packages/kumo-bigquery/tests/live/test_live_sink.py) require `KUMO_BIGQUERY_LIVE=1`, `KUMO_BIGQUERY_PROJECT`, and `KUMO_BIGQUERY_STAGING` before credential lookup. |
