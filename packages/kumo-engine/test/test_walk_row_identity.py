@@ -40,31 +40,6 @@ def test_unkeyed_walk_identity(tmp_path, ids):
         capture._sample(batch, module)
 
 
-def test_removing_repeated_unkeyed_row_preserves_equal_valued_peer():
-    from kumo_core.explain.perturbation import RecordRemovalPlan, remove_record
-
-    events = {
-        'num_nodes': 3, 'num_sampled_nodes': [0, 3],
-        'identity_kind': 'snapshot_row', 'pkeys': [5, 9, 5],
-        'node_ids': [5, 9, 5], 'feature_tensors': {},
-        'numerical_features': {'amount': [100, 100, 100]},
-    }
-    relation = ('events', 'customer_id', 'customers')
-    sample = {
-        'seed_table': 'customers', 'entity_table_name': 'customers',
-        'train_table_name': 'task', 'nodes': {'events': events},
-        'edges': [{'type': relation, 'edge_index': [[0, 1, 2], [0, 0, 0]],
-                   'num_sampled_edges': [3]}],
-    }
-    group = {'table': 'events', 'pkey': 5}
-    plan = RecordRemovalPlan((group,), ('events',), (relation,))
-    retained = remove_record(sample, group, plan)
-    remaining = retained['nodes']['events']
-    assert remaining['pkeys'] == remaining['node_ids'] == [9]
-    assert remaining['numerical_features']['amount'] == [100]
-    assert retained['edges'][0]['edge_index'] == [[0], [0]]
-
-
 @pytest.mark.parametrize('policy', ['raise', 'record'])
 def test_unkeyed_numerical_support_policy(tmp_path, policy):
     import json

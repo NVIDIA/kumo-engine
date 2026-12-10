@@ -35,7 +35,7 @@ class NodePredHead(Module, ConfigMixin):
         prediction_time_encodings: If set to :obj:`True`, will use temporal
             encodings of training/prediction table timestamps.
         bias: If set to :obj:`False`, the MLP linears learn no additive bias.
-            Configs saved before this argument existed load as :obj:`True`.
+            Omitting this option defaults to :obj:`True`.
     """
     LAZY_ATTRS = {'in_channels', 'out_channels', 'param_keys'}
 

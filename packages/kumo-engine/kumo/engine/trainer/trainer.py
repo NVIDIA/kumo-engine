@@ -1335,16 +1335,10 @@ class Trainer:
             that run id also names the fit's train-table extension. ``fit``
             raises ``FileExistsError`` before any work if the run directory
             or the extension already exists, so each named run needs a fresh
-            scratch directory. Tested on one host and data-loading layout:
-            with caller-supplied training rows, a fresh scratch directory and
-            ``torch.use_deterministic_algorithms(True)``, fits of the same
-            data, plan, seed and run name in separate processes gave
-            bitwise-identical models. Inferred, not tested inside the native
-            code: random extension names changed DiskGraph's training
-            shuffle. ``PredictiveQuery.generate_training_table`` can return
-            its rows in a different order on each call, which changes the
-            model even with a run name. Prediction run ids stay random, and
-            bundles do not record the name.
+            scratch directory. A run name alone does not guarantee reproducible
+            models: input row order, model seed and deterministic algorithms
+            also affect training. Prediction run ids stay random, and bundles
+            do not record the name.
         matmul_precision: the float32 matrix-multiplication precision that
             fit and predict set with ``torch.set_float32_matmul_precision``
             whenever they build a Lightning trainer: ``'highest'``,

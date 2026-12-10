@@ -11,7 +11,7 @@ import pyarrow as pa
 import pytest
 import torch
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
-from kumo_core.explain.local_sensitivity import LocalSensitivity
+from kumo_core.explain.local_sensitivity import LocalSensitivity, _plain
 from kumo_core.train.loss import MSELoss
 from kumo_core.types import TaskType
 from torch_geometric.data import HeteroData
@@ -47,7 +47,7 @@ def _batch():
 
 
 @pytest.mark.parametrize('scoring_graph', [True, False])
-@pytest.mark.parametrize('arrow_keys', [False, True])
+@pytest.mark.parametrize('arrow_keys', [False, True, 'binary'])
 def test_graph_retention(tmp_path, scoring_graph, arrow_keys):
     module, datamodule = _regression_module(), SimpleNamespace()
     capture = LocalSensitivity(str(tmp_path), {'run_id': 'test'},
@@ -56,6 +56,10 @@ def test_graph_retention(tmp_path, scoring_graph, arrow_keys):
     output = {'logits': torch.tensor([[1.]]), 'pkey': ['customer'],
               'time': None}
     batch = _batch()
+    if arrow_keys == 'binary':
+        output['pkey'] = [b'\x00\xff']
+        batch['customers'].pkey = output['pkey']
+        batch['events'].pkey = [b'\xfe\x00']
     if arrow_keys:
         output['pkey'] = pa.array(output['pkey'])
         for table in batch.node_types:
@@ -71,6 +75,9 @@ def test_graph_retention(tmp_path, scoring_graph, arrow_keys):
     # Gradients are still attempted; this module has no numerical inputs.
     assert row['status'] == 'not_sampled'
     assert row['temporal_validation']['status'] == 'not_applicable'
+    if arrow_keys == 'binary':
+        assert row['entity'] == {'__bytes_hex__': '00ff'}
+        assert row['entity'] != _plain('00ff')
     if scoring_graph:
         assert row['graph_status'] == 'available'
         assert row['sample_sha256'] and len(graphs) == 1
@@ -101,15 +108,15 @@ def test_walks_require_a_retained_graph(tmp_path):
 
 
 def _retained_run(tmp_path, *, retention, graph_status='disabled',
-                  sample_sha256=None):
+                  sample_sha256=None, entity=7):
     """A completed one-row capture, as the scorer and writer leave it."""
     predictions = tmp_path / 'predictions.parquet'
     pd.DataFrame({'PREDICTION_ID': [PREDICTION_ID], 'TARGET_PRED': [2.5],
-                  'ENTITY': [7], 'TASK_ROW_ID': [3]}).to_parquet(predictions)
+                  'ENTITY': [entity], 'TASK_ROW_ID': [3]}).to_parquet(predictions)
     local = tmp_path / 'run' / 'xai' / 'local'
     (local / 'rows').mkdir(parents=True)
     record = {
-        'entity': 7, 'time_ns': None, 'task_row_id': [3],
+        'entity': _plain(entity), 'time_ns': None, 'task_row_id': [3],
         'output_coordinate': 'scalar', 'prediction_id': PREDICTION_ID,
         'prediction': 2.5, 'origin': 'original_forward',
         'sample_sha256': sample_sha256, 'cells': [], 'status': 'available',
@@ -129,8 +136,9 @@ def _retained_run(tmp_path, *, retention, graph_status='disabled',
     return PredictionEvidenceSource((str(predictions), ), tmp_path / 'run')
 
 
-def test_complete_bundle_without_retained_graphs(tmp_path):
-    bundle = _retained_run(tmp_path, retention=False).export(
+@pytest.mark.parametrize('entity', [7, b'\x00\xff', '__bytes_hex__:00ff'])
+def test_complete_bundle_without_retained_graphs(tmp_path, entity):
+    bundle = _retained_run(tmp_path, retention=False, entity=entity).export(
         tmp_path / 'evidence')
 
     assert bundle.manifest['evidence_complete'] is True
@@ -150,11 +158,10 @@ def test_complete_bundle_without_retained_graphs(tmp_path):
 
 
 @pytest.mark.parametrize('operation', [
-    'source', 'copy', 'legacy', 'intervals', 'perturb', 'walks',
+    'source', 'copy', 'legacy', 'walks',
 ])
 @pytest.mark.parametrize('location', ['same', 'nested', 'alias'])
 def test_nested_publication_preserves_source(tmp_path, operation, location):
-    from kumo_core.explain.perturbation import RecordRemovalPlan
     from kumo_core.explain.walk_attribution import WalkAttributionConfig
 
     source = _retained_run(tmp_path, retention=False)
@@ -175,11 +182,6 @@ def test_nested_publication_preserves_source(tmp_path, operation, location):
             bundle.export(destination)
         elif operation == 'legacy':
             bundle.export_legacy(destination)
-        elif operation == 'intervals':
-            bundle.with_intervals(None, output=destination)
-        elif operation == 'perturb':
-            bundle.perturb(model=None, plan=RecordRemovalPlan((), (), ()),
-                           output=destination)
         else:
             bundle.attribute_walks(model=None, config=WalkAttributionConfig(),
                                    output=destination)
@@ -224,3 +226,23 @@ def test_sampling_plan_preserves_weighted_relation(tmp_path):
         'mode': {'temporal_weighted': {
             'weighting': {'exponential_decay': {'lambda': 0.25}}}},
     }
+
+
+def test_parent_destination_does_not_lock_inside_source(tmp_path, monkeypatch):
+    """Resolve a terminal parent reference before creating publication locks."""
+    from pathlib import Path
+
+    bundle = _retained_run(tmp_path, retention=False).export(tmp_path / 'evidence')
+    import os
+    original_open = os.open
+
+    def check_open(path, *args, **kwargs):
+        path = Path(path)
+        if path.name.endswith('.lock'):
+            assert not path.resolve().is_relative_to(bundle.root.resolve())
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', check_open)
+    with pytest.raises((EvidenceValidationError, FileExistsError)):
+        bundle.export(bundle.root / '..')
+    assert bundle.validate()['valid']

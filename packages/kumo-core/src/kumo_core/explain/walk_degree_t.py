@@ -474,7 +474,7 @@ class _Neurons:
 
 
 def gated_neurons(computation, piece):
-    """Relevant gated neurons by kind (contract 6.3, review finding m3).
+    """Relevant gated neurons and their boundary diagnostics.
 
     Relevant: every channel of each (layer, occurrence) from which the seed
     is reachable, the head hidden neurons and the preprocessing neurons of

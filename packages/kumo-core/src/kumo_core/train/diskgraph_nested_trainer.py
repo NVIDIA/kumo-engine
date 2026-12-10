@@ -2025,22 +2025,6 @@ class DiskgraphNestedTrainer(Trainer):
                 pred_top_k = min(int(pred_top_k), num_rhs)
             self.pl_model.pred_top_k = int(pred_top_k)
 
-        # As in the node path, ``batch_size`` applies to this call only.
-        eval_loader_kwargs: dict[str, Any] = {}
-        original_batch_size = None
-        if batch_size is not None:
-            eval_loader_kwargs = self.datamodule.eval_loader_kwargs
-            original_batch_size = eval_loader_kwargs['batch_size']
-            eval_loader_kwargs['batch_size'] = batch_size
-
-        # kumo-pred reads a PredictionProgress file after predict.
-        _cbs = []
-        if progress_log_dir is not None:
-            _cbs.append(
-                PredictionProgressLogger(
-                    progress_log_dir, progress_log_id,
-                    total_iterations=len(self.datamodule.predict_dataloader())))
-
         def _np(x: Any) -> Any:
             if x is None:
                 return None
@@ -2291,18 +2275,32 @@ class DiskgraphNestedTrainer(Trainer):
                     StreamingPredOutputWriter.cleanup_partition(
                         output_dir, part_id)
 
-        total_batches = len(self.datamodule.predict_dataloader())
-        flush_every_batches = max(
-            1, math.ceil(total_batches / len(output_partition_ids)))
-        writer = _LPChunkedPredictionWriter(output_partition_ids,
-                                            flush_every_batches)
-        _cbs.append(writer)
+        # All per-call overrides are protected, including loader/logger setup.
+        eval_loader_kwargs: dict[str, Any] = {}
+        original_batch_size = None
+        if batch_size is not None:
+            eval_loader_kwargs = self.datamodule.eval_loader_kwargs
+            original_batch_size = eval_loader_kwargs['batch_size']
         had_flag = hasattr(self.pl_model, '_kumo_return_predict_embeddings')
         old_flag = getattr(self.pl_model, '_kumo_return_predict_embeddings',
                            None)
-        if emit_embeddings:
-            self.pl_model._kumo_return_predict_embeddings = True
+        writer = None
         try:
+            if batch_size is not None:
+                eval_loader_kwargs['batch_size'] = batch_size
+            if emit_embeddings:
+                self.pl_model._kumo_return_predict_embeddings = True
+            total_batches = len(self.datamodule.predict_dataloader())
+            _cbs = []
+            if progress_log_dir is not None:
+                _cbs.append(PredictionProgressLogger(
+                    progress_log_dir, progress_log_id,
+                    total_iterations=total_batches))
+            flush_every_batches = max(
+                1, math.ceil(total_batches / len(output_partition_ids)))
+            writer = _LPChunkedPredictionWriter(output_partition_ids,
+                                                flush_every_batches)
+            _cbs.append(writer)
             with _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, _cbs), \
                      suppress_iterable_len_warning(), \
@@ -2321,7 +2319,8 @@ class DiskgraphNestedTrainer(Trainer):
                 writer.close()
                 _shutdown_predict_workers(self.datamodule)
         except BaseException:
-            _abort_prediction_writer(writer)
+            if writer is not None:
+                _abort_prediction_writer(writer)
             try:
                 _shutdown_predict_workers(self.datamodule)
             except BaseException:

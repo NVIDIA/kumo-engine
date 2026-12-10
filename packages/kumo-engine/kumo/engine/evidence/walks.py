@@ -231,7 +231,7 @@ def attribute_bundle(bundle, *, model, config, output):
         bind_walk_result,
         load_scoring_module,
     )
-    from kumo_core.explain.perturbation import reconstruct_batch
+    from kumo_core.explain.scoring_graph import reconstruct_batch
     from kumo_core.explain.walk_attribution import (
         UnsupportedWalkAttribution,
         WalkAttributionConfig,
@@ -364,7 +364,7 @@ class _V2Replay:
 
     def row(self, bundle, record):
         import torch
-        from kumo_core.explain.perturbation import reconstruct_batch
+        from kumo_core.explain.scoring_graph import reconstruct_batch
         from kumo_core.explain.walk_binary import (
             emitted_probabilities,
             output_block,

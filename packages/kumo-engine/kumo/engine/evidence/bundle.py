@@ -143,7 +143,10 @@ def _files(root):
 
 
 def _export_destination(source: Path, destination: Path) -> Path:
-    destination = destination.parent.resolve() / destination.name
+    if destination.name in ('.', '..'):
+        destination = destination.resolve()
+    else:
+        destination = destination.parent.resolve() / destination.name
     if destination.resolve().is_relative_to(source.resolve()):
         raise EvidenceValidationError('Output must be outside source evidence')
     return destination
@@ -392,6 +395,8 @@ class PredictionEvidenceBundle:
                 or manifest['schema_version'] != SCHEMA_VERSION
                 or manifest.get('kind') != 'prediction_evidence'):
             raise EvidenceValidationError('Unsupported evidence schema')
+        if any(name in manifest for name in ('intervals', 'perturbations')):
+            raise EvidenceValidationError('Unsupported derived evidence method')
         inventory = _path(self.root, 'inventory.jsonl')
         if _digest(inventory) != manifest['inventory_sha256']:
             raise EvidenceValidationError('Inventory checksum mismatch')
@@ -404,7 +409,6 @@ class PredictionEvidenceBundle:
                     'CREATE TABLE predictions(id TEXT PRIMARY KEY, value REAL, entity TEXT, cutoff INTEGER, task TEXT)'
                 )
                 db.execute('CREATE TABLE evidence(id TEXT PRIMARY KEY)')
-                db.execute('CREATE TABLE intervals(id TEXT PRIMARY KEY)')
                 db.execute(
                     'CREATE TABLE sources(key TEXT PRIMARY KEY, value TEXT)')
                 try:
@@ -472,8 +476,11 @@ class PredictionEvidenceBundle:
                                     raise EvidenceValidationError(
                                         'Nonfinite or nonscalar emitted prediction')
                             import pandas as pd
-                            entity = prediction.get('ENTITY',
-                                                    prediction.get('ENTITY1'))
+                            from kumo_core.explain.local_sensitivity import (
+                                _plain,
+                            )
+                            entity = _plain(prediction.get(
+                                'ENTITY', prediction.get('ENTITY1')))
                             cutoff = prediction.get('CUTOFF_NS')
                             if cutoff is None and prediction.get(
                                     'TIMESTAMP') is not None:
@@ -627,72 +634,6 @@ class PredictionEvidenceBundle:
                                 raise EvidenceValidationError(
                                     'Signed gradient/magnitude mismatch')
                         counts[detail['status']] += 1
-                    interval_count = 0
-                    for interval in self.iter_intervals():
-                        identifier = _identifier(interval['prediction_id'])
-                        db.execute('INSERT INTO intervals VALUES (?)',
-                                   (identifier, ))
-                        match = db.execute(
-                            'SELECT value FROM predictions WHERE id=?',
-                            (identifier, )).fetchone()
-                        if match is None or match[0] != interval.get(
-                                'prediction'):
-                            raise EvidenceValidationError(
-                                'Interval has no matching prediction')
-                        interval_count += 1
-                    if 'intervals' in manifest:
-                        if interval_count != prediction_count:
-                            raise EvidenceValidationError(
-                                'Incomplete interval coverage')
-                        from ..uncertainty import PredictionIntervalCalibrator
-                        calibrator = PredictionIntervalCalibrator.load(
-                            _path(self.root, 'intervals/calibration'))
-                        if calibrator.sha256 != manifest['intervals'][
-                                'calibration_sha256']:
-                            raise EvidenceValidationError(
-                                'Calibration identity mismatch')
-                        expected = calibrator.apply(
-                            self.iter_intervals(),
-                            model_sha256=manifest['provenance'].get(
-                                'model_sha256',
-                                manifest['native_provenance'].get(
-                                    'bundle_sha256')),
-                            scoring_sha256=manifest['provenance']
-                            ['scoring_sha256'])
-                        for actual, calculated in zip(self.iter_intervals(),
-                                                      expected, strict=True):
-                            if actual != calculated:
-                                raise EvidenceValidationError(
-                                    'Interval disagrees with calibration')
-                    response_count = 0
-                    for response in _lines(
-                            _path(self.root, 'perturbations/responses.jsonl')):
-                        identifier = _identifier(response['prediction_id'])
-                        match = db.execute(
-                            'SELECT value FROM predictions WHERE id=?',
-                            (identifier, )).fetchone()
-                        if (response.get('origin') != 'perturbation'
-                                or match is None or
-                                not math.isclose(match[0], response['baseline'],
-                                                 abs_tol=1e-6, rel_tol=1e-6)
-                                or response['signed_change']
-                                != response['baseline'] -
-                                response['perturbed_prediction']
-                                or response['absolute_change'] != abs(
-                                    response['signed_change'])
-                                or response.get('resampled') is not False):
-                            raise EvidenceValidationError(
-                                'Invalid controlled-removal response')
-                        if response[
-                                'original_sample_sha256'] != self.numerical_evidence(
-                                    identifier)['sample_sha256']:
-                            raise EvidenceValidationError(
-                                'Perturbation graph identity mismatch')
-                        response_count += 1
-                    if 'perturbations' in manifest and response_count != manifest[
-                            'perturbations']['responses']:
-                        raise EvidenceValidationError(
-                            'Perturbation coverage mismatch')
                     if dict(counts) != manifest['status_counts']:
                         raise EvidenceValidationError(
                             'Evidence status counts mismatch')
@@ -759,158 +700,8 @@ class PredictionEvidenceBundle:
         _copy_tree(self.root / 'xai', destination / 'xai')
         return destination
 
-    def with_intervals(self, calibrator, *, output, block_column=None,
-                       member_column=None):
-        """Create an immutable child bundle using a compatible calibrator."""
-        self.validate()
-        destination = Path(output).absolute()
-        destination = _export_destination(self.root, destination)
-        manifest = self.manifest
-        native = manifest['native_provenance']
-        provenance = manifest['provenance']
-        model_hash = provenance.get('model_sha256', native.get('bundle_sha256'))
-        scoring_hash = provenance.get('scoring_sha256')
-        if not model_hash or not scoring_hash:
-            raise EvidenceValidationError(
-                'Bundle lacks calibration compatibility identities')
-        if (model_hash != calibrator.spec.model_sha256
-                or scoring_hash != calibrator.spec.scoring_sha256):
-            raise EvidenceValidationError(
-                'Calibration model/scoring identity mismatch')
-        if calibrator.spec.unit == 'block' and (not block_column
-                                                or not member_column):
-            raise ValueError(
-                'Block intervals require explicit block/member columns')
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        lock = destination.with_name(destination.name + '.lock')
-        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError(destination)
-            staging = Path(
-                tempfile.mkdtemp(prefix=destination.name + '.partial-',
-                                 dir=destination.parent))
-            _copy_tree(self.root, staging)
-            interval_root = staging / 'intervals'
-            # A calibration revision is immutable, never replaced in place.
-            if interval_root.exists():
-                raise EvidenceValidationError(
-                    'Bundle already contains intervals')
-            interval_root.mkdir()
-            calibrator.save(interval_root / 'calibration')
-
-            def predictions():
-                import pandas as pd
-                for row in self.iter_predictions():
-                    record = {
-                        'prediction_id':
-                        row.get('PREDICTION_ID', row.get('prediction_id')),
-                        'prediction':
-                        row['TARGET_PRED']
-                    }
-                    timestamp = row.get('TIMESTAMP')
-                    if timestamp is not None:
-                        record['cutoff_ns'] = pd.Timestamp(timestamp).value
-                    if calibrator.spec.unit == 'block':
-                        record['block_id'] = str(row[block_column])
-                        record['member_id'] = str(row[member_column])
-                    yield record
-
-            with (interval_root / 'rows.jsonl').open('wb') as stream:
-                for row in calibrator.apply(predictions(),
-                                            model_sha256=model_hash,
-                                            scoring_sha256=scoring_hash):
-                    stream.write(_json(row) + b'\n')
-            manifest['parent_manifest_sha256'] = _digest(self.root /
-                                                         'manifest.json')
-            manifest['intervals'] = {
-                'calibration_sha256': calibrator.sha256,
-                'rows': 'intervals/rows.jsonl'
-            }
-            _seal(staging, manifest)
-            PredictionEvidenceBundle(staging).validate()
-            os.rename(staging, destination)
-            return PredictionEvidenceBundle(destination)
-        finally:
-            os.close(descriptor)
-            lock.unlink(missing_ok=True)
-
     def iter_source_records(self):
         yield from _lines(_path(self.root, 'source-records.jsonl'))
-
-    def iter_intervals(self):
-        yield from _lines(_path(self.root, 'intervals/rows.jsonl'))
-
-    def perturb(self, *, model, plan, output, prediction_ids=None):
-        """Publish controlled-removal responses in a new immutable bundle.
-
-        The explicit optional ID selection limits computation, never graph capture.
-        Invalid groups or a failed baseline check leave an unpublished partial tree.
-        """
-        from dataclasses import asdict
-
-        from kumo_core.explain.perturbation import RecordRemovalPlan
-
-        from kumo.engine.perturbation import responses_from_trainer
-
-        if not isinstance(plan, RecordRemovalPlan):
-            raise TypeError('plan must be RecordRemovalPlan')
-        self.validate()
-        selected = (None if prediction_ids is None else
-                    {_identifier(value)
-                     for value in prediction_ids})
-        if selected == set():
-            raise ValueError('Select at least one prediction')
-        destination = Path(output).absolute()
-        destination = _export_destination(self.root, destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        lock = destination.with_name(destination.name + '.lock')
-        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            if destination.exists() or destination.is_symlink():
-                raise FileExistsError(destination)
-            staging = Path(
-                tempfile.mkdtemp(prefix=destination.name + '.partial-',
-                                 dir=destination.parent))
-            _copy_tree(self.root, staging)
-            root = staging / 'perturbations'
-            if root.exists():
-                raise EvidenceValidationError(
-                    'Bundle already contains perturbations')
-            root.mkdir()
-            count = 0
-            manifest = self.manifest
-            with (root / 'responses.jsonl').open('wb') as stream:
-                for record in self.iter_numerical_evidence():
-                    identifier = record['prediction_id']
-                    if selected is not None and identifier not in selected:
-                        continue
-                    sample = self.scoring_graph(identifier)
-                    for response in responses_from_trainer(
-                            model, sample, record,
-                            manifest['native_provenance'], plan):
-                        stream.write(_json(response) + b'\n')
-                        count += 1
-                    if selected is not None:
-                        selected.remove(identifier)
-            if selected:
-                raise EvidenceValidationError(
-                    'Selected prediction IDs were not retained')
-            manifest['parent_manifest_sha256'] = _digest(self.root /
-                                                         'manifest.json')
-            manifest['perturbations'] = {
-                'plan': asdict(plan),
-                'responses': count,
-                'origin': 'perturbation',
-                'rows': 'perturbations/responses.jsonl'
-            }
-            _seal(staging, manifest)
-            PredictionEvidenceBundle(staging).validate()
-            os.rename(staging, destination)
-            return PredictionEvidenceBundle(destination)
-        finally:
-            os.close(descriptor)
-            lock.unlink(missing_ok=True)
 
 
 def _emitted_class_probability(prediction):

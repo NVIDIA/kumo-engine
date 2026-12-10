@@ -67,7 +67,6 @@ from kumo.engine.connector import (
 from kumo.engine.evidence import (
     EvidenceConfig,
     PredictionEvidenceBundle,
-    RecordRemovalPlan,
     WalkAttributionBundle,
     WalkAttributionConfig,
 )
@@ -93,10 +92,6 @@ from kumo.engine.trainer import (
     TrainingResult,
     TrainingTableOutputConfig,
 )
-from kumo.engine.uncertainty import (
-    CalibrationSpec,
-    PredictionIntervalCalibrator,
-)
 
 # Load-bearing order: `kumo_core.training.orchestration` imports
 # `torch_geometric.nn`, so this import must follow `_quiet`, which imports PyG
@@ -109,10 +104,7 @@ __all__ = [
     "EvidenceConfig",
     "WalkAttributionConfig",
     "WalkAttributionBundle",
-    "RecordRemovalPlan",
     "PredictionEvidenceBundle",
-    "CalibrationSpec",
-    "PredictionIntervalCalibrator",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",

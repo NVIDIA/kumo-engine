@@ -85,6 +85,9 @@ class OriginalCapture:
 
 
 def _plain(value: Any) -> Any:
+    if isinstance(value, bytes):
+        # Preserve arbitrary binary keys without colliding with string keys.
+        return {'__bytes_hex__': value.hex()}
     if isinstance(value, pa.Scalar):
         return _plain(value.as_py())
     if isinstance(value, (pa.Array, pa.ChunkedArray)):

@@ -4317,3 +4317,34 @@ def test_predict_restores_capture_state_on_failure(
         assert model._kumo_return_predict_embeddings is False
     else:
         assert not hasattr(model, '_kumo_return_predict_embeddings')
+
+
+@pytest.mark.parametrize('failure', ['progress', 'loader'])
+@pytest.mark.parametrize('existing_flag', [False, True])
+def test_predict_lp_setup_failure_restores_call_state(tmp_path, failure,
+                                                    existing_flag):
+    """Restore per-call overrides when progress or loader setup fails."""
+    model = _TwoTowerStubModel([])
+    if existing_flag:
+        model._kumo_return_predict_embeddings = False
+    stub = _lp_stub(model, rhs_pkeys=['item_a', 'item_b', 'item_c'])
+    stub.datamodule.eval_loader_kwargs = {'batch_size': 16}
+    progress = tmp_path / 'progress'
+    progress.write_text('not a directory')
+
+    def fail_loader():
+        raise RuntimeError('loader setup failed')
+
+    if failure == 'loader':
+        stub.datamodule.predict_dataloader = fail_loader
+    task = SimpleNamespace(train_table=SimpleNamespace(
+        foreign_key_columns=('USER_ID', 'ITEM_ID')))
+    with pytest.raises((OSError, RuntimeError)):
+        DiskgraphNestedTrainer._predict_lp(
+            stub, output_dir=str(tmp_path / 'out'), task=task,
+            batch_size=1, return_embeddings=True,
+            progress_log_dir=str(progress) if failure == 'progress' else None)
+    assert stub.datamodule.eval_loader_kwargs['batch_size'] == 16
+    assert hasattr(model, '_kumo_return_predict_embeddings') is existing_flag
+    if existing_flag:
+        assert model._kumo_return_predict_embeddings is False

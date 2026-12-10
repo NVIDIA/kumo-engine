@@ -83,7 +83,7 @@ class WalkAttributionConfig:
     def to_dict(self):
         """The five v1 keys always, added keys only when not at their default.
 
-        Default configurations therefore serialize exactly as v1 did, and
+        Default configurations use the five-key v1 representation, and
         `WalkAttributionConfig(**config.to_dict())` reproduces the config.
         """
         result = {name: getattr(self, name) for name in LEGACY_CONFIG_KEYS}
