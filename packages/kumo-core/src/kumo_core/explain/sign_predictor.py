@@ -264,6 +264,45 @@ def _occurrence_masks(trace, plan, owner_occurrences, owners):
     ]
 
 
+def _estimate_terms(trace, plan, occ, batch_size):
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size <= 0
+    ):
+        raise ValueError("batch_size must be a positive integer")
+    total = plan[1]
+    n = len(occ)
+    first = np.zeros(n)
+    second = np.zeros(n)
+    diag = {
+        "sign_predictor_v_ratio_max": torch.zeros(n, dtype=F64),
+        "sign_predictor_lex_v_channels": torch.zeros(n, dtype=torch.long),
+    }
+    for lo in range(0, n, batch_size):
+        hi = min(n, lo + batch_size)
+        removed = torch.zeros(hi - lo, total, dtype=torch.bool)
+        for k in range(lo, hi):
+            removed[k - lo, occ[k]] = True
+        local = {k: torch.zeros(hi - lo, dtype=v.dtype) for k, v in diag.items()}
+        f, s = _propagate2(trace, plan, removed, local)
+        first[lo:hi] = f.numpy()
+        second[lo:hi] = s.numpy()
+        for k in diag:
+            diag[k][lo:hi] = local[k]
+    sign_predictor = first + second
+    bad = int(
+        (~np.isfinite(sign_predictor)).sum()
+        + (~np.isfinite(first)).sum()
+        + (~np.isfinite(second)).sum()
+    )
+    if bad:
+        raise FloatingPointError(
+            f"{bad} non-finite Sign predictor values; refusing to return them"
+        )
+    return first, second, sign_predictor, diag
+
+
 def explain(
     trace,
     owner_occurrences,
@@ -308,38 +347,11 @@ def explain(
     c1_seconds = time.monotonic() - started
     t0 = time.monotonic()
     plan = nl._plan(trace)
-    total = plan[1]
     owners = base.owners
     occ = _occurrence_masks(trace, plan, owner_occurrences, owners)
     n = len(owners)
-    first = np.zeros(n)
-    second = np.zeros(n)
-    diag = {
-        "sign_predictor_v_ratio_max": torch.zeros(n, dtype=F64),
-        "sign_predictor_lex_v_channels": torch.zeros(n, dtype=torch.long),
-    }
-    for lo in range(0, n, batch_size):
-        hi = min(n, lo + batch_size)
-        removed = torch.zeros(hi - lo, total, dtype=torch.bool)
-        for k in range(lo, hi):
-            removed[k - lo, occ[k]] = True
-        local = {k: torch.zeros(hi - lo, dtype=v.dtype) for k, v in diag.items()}
-        f, s = _propagate2(trace, plan, removed, local)
-        first[lo:hi] = f.numpy()
-        second[lo:hi] = s.numpy()
-        for k in diag:
-            diag[k][lo:hi] = local[k]
-    sign_predictor = first + second
+    first, second, sign_predictor, diag = _estimate_terms(trace, plan, occ, batch_size)
     sign_predictor_seconds = time.monotonic() - t0
-    bad = int(
-        (~np.isfinite(sign_predictor)).sum()
-        + (~np.isfinite(first)).sum()
-        + (~np.isfinite(second)).sum()
-    )
-    if bad:
-        raise FloatingPointError(
-            f"{bad} non-finite Sign predictor values; refusing to return them"
-        )
     c1 = base.scores["c1"]
     scores = {v: base.scores[v] for v in c1_variants if v in variants}
     scores["sign_predictor"] = sign_predictor
@@ -380,6 +392,50 @@ def explain(
     )
     return nl.Explanation(
         owners=owners, scores=scores, diagnostics=diagnostics, summary=summary
+    )
+
+
+def estimate(
+    trace, owner_occurrences, protected_occurrences=(), *, batch_size=64, complete=True
+):
+    """Estimate original-minus-removed raw scores without relevance or a C1 pass.
+
+    Use a trace from capture_original and verified physical-record ownership.
+    The prediction seed is always retained. Other fixed context must be protected.
+    First/second terms and C3 diagnostics are returned in the Explanation format.
+    """
+    started = time.monotonic()
+    if trace.post not in ("ln_gelu", "ln_elu", "identity") or trace.head_post not in (
+        "ln_gelu",
+        "ln_elu",
+        "identity",
+    ):
+        raise nl.UnsupportedArchitecture("unsupported captured post operator")
+    protected = (*protected_occurrences, trace.seed)
+    plan, owners, occ, _, _, unlisted = nl._prepare_owners(
+        trace, owner_occurrences, protected, complete
+    )
+    first, second, effects, diag = _estimate_terms(trace, plan, occ, batch_size)
+    return nl.Explanation(
+        owners=owners,
+        scores={"sign_predictor": effects},
+        diagnostics={
+            "sign_predictor_first": first,
+            "sign_predictor_second": second,
+            **{key: value.numpy() for key, value in diag.items()},
+        },
+        summary={
+            "owners": len(owners),
+            "variants": ["sign_predictor"],
+            "batch_size": batch_size,
+            "unlisted_unprotected_occurrences": len(unlisted),
+            "trace_profile": trace.profile,
+            "trace_checks": trace.checks,
+            "sign_predictor_all_finite": True,
+            "sign_predictor_exact_zero_count": int((effects == 0).sum()),
+            "numeric_policy": "float64 second-order terms at captured primals",
+            "seconds": {"total": time.monotonic() - started},
+        },
     )
 
 

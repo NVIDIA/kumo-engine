@@ -62,6 +62,15 @@ def test_elu_native_capture_and_batch_parity():
     cut, owners, protected = fixture.random_sample(8, torch.float64, 119)
     trace, _ = capture.capture_original(module, cut, profile=profile)
 
+    for batch_size in (1, 64):
+        combined = sp.explain(trace, owners, protected, batch_size=batch_size)
+        standalone = sp.estimate(trace, owners, protected, batch_size=batch_size)
+        np.testing.assert_array_equal(
+            standalone.scores["sign_predictor"], combined.scores["sign_predictor"]
+        )
+        for key, values in standalone.diagnostics.items():
+            np.testing.assert_array_equal(values, combined.diagnostics[key])
+
     a = sp.explain(trace, owners, protected, batch_size=1)
     b = sp.explain(trace, owners, protected, batch_size=64)
     np.testing.assert_allclose(

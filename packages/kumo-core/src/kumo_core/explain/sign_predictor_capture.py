@@ -1077,27 +1077,7 @@ def magnitude_preserving(relevance, result, variant="c1"):
     }
 
 
-def explain(
-    trace,
-    owner_occurrences,
-    protected_occurrences=(),
-    *,
-    batch_size=64,
-    variants=("c1", "c2", "c1_first_tie"),
-    complete=True,
-):
-    """C1/C2 raw-logit presence-effect estimates for every listed owner.
-
-    Inputs are the captured trace and occurrence bookkeeping only.
-    """
-    started = time.monotonic()
-    known = {
-        "c1": ("retained", "min"),
-        "c2": ("original", "min"),
-        "c1_first_tie": ("retained", "first"),
-    }
-    if not variants or any(v not in known for v in variants):
-        raise ValueError(f"variants must be drawn from {sorted(known)}")
+def _prepare_owners(trace, owner_occurrences, protected_occurrences, complete):
     plan = _plan(trace)
     offsets, total = plan[0], plan[1]
     owners = list(owner_occurrences)
@@ -1129,6 +1109,34 @@ def explain(
         raise ValueError(
             f"{len(unlisted_unprotected)} unprotected occurrences belong to no listed owner"
         )
+    return plan, owners, occ, owner_of, unlisted, unlisted_unprotected
+
+
+def explain(
+    trace,
+    owner_occurrences,
+    protected_occurrences=(),
+    *,
+    batch_size=64,
+    variants=("c1", "c2", "c1_first_tie"),
+    complete=True,
+):
+    """C1/C2 raw-logit presence-effect estimates for every listed owner.
+
+    Inputs are the captured trace and occurrence bookkeeping only.
+    """
+    started = time.monotonic()
+    known = {
+        "c1": ("retained", "min"),
+        "c2": ("original", "min"),
+        "c1_first_tie": ("retained", "first"),
+    }
+    if not variants or any(v not in known for v in variants):
+        raise ValueError(f"variants must be drawn from {sorted(known)}")
+    plan, owners, occ, owner_of, unlisted, unlisted_unprotected = _prepare_owners(
+        trace, owner_occurrences, protected_occurrences, complete
+    )
+    total = plan[1]
     # Each unlisted or protected occurrence counts as its own physical record in tie diagnostics.
     owner_of_tie = owner_of.clone()
     owner_of_tie[unlisted] = len(owners) + torch.arange(len(unlisted))
