@@ -994,7 +994,7 @@ pub(super) fn scan_ineligible_or_unknown_tables_only(
     };
     let groups = collect_row_groups(audit)?;
     for (path, metadata, group, _) in groups {
-        let file = File::open(&path).with_context(|| format!("open audit log {path}"))?;
+        let file = File::open(path).with_context(|| format!("open audit log {path}"))?;
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone());
         let root_idx = metadata
             .schema()

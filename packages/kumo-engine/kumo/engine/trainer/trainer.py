@@ -1287,7 +1287,9 @@ class Trainer:
         Each call returns a new `TrainingResult`; `Trainer.result` holds the
         latest.
         """
-        from kumo_core.training.feature_stats import normalize_feature_stats_cutoff
+        from kumo_core.training.feature_stats import (
+            normalize_feature_stats_cutoff,
+        )
 
         feature_stats_cutoff = normalize_feature_stats_cutoff(
             feature_stats_cutoff)
