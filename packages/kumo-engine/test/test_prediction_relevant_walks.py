@@ -203,7 +203,6 @@ def test_gradient_requests(scoring, inputs, graph, replayed):
     assert capture.walk_attribution is None
     assert scoring.replay.call_count == int(replayed)
     assert result.explanations.local_availability.available
-    assert result.evidence.provenance['scoring_sha256']
     assert _record(result)['enabled'] is replayed
 
 

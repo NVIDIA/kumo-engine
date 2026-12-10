@@ -670,7 +670,7 @@ class PredictionEvidenceBundle:
         return attribute_bundle(self, model=model, config=config, output=output)
 
     def export(self, destination):
-        """Copy all retained bytes, including derived methods, without recomputing."""
+        """Copy the validated prediction evidence without recomputing it."""
         self.validate()
         destination = Path(destination).absolute()
         destination = _export_destination(self.root, destination)
@@ -741,21 +741,3 @@ def _validate_v2_walk(bundle, identifier, detail, walk):
                                != detail['prediction']):
         raise EvidenceValidationError(
             'Walk probability not bound to the emitted True_PROB')
-
-
-def _seal(root, manifest):
-    with (root / 'inventory.jsonl').open('wb') as stream:
-        for path in _files(root):
-            if path.relative_to(root).as_posix() in ('manifest.json',
-                                                     '_SUCCESS',
-                                                     'inventory.jsonl'):
-                continue
-            stream.write(
-                _json({
-                    'path': path.relative_to(root).as_posix(),
-                    'bytes': path.stat().st_size,
-                    'sha256': _digest(path)
-                }) + b'\n')
-    manifest['inventory_sha256'] = _digest(root / 'inventory.jsonl')
-    (root / 'manifest.json').write_bytes(_json(manifest))
-    (root / '_SUCCESS').write_text(_digest(root / 'manifest.json'))

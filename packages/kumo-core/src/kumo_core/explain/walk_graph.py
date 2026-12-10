@@ -89,8 +89,8 @@ STRUCTURAL_CODES = ('hetero_gnn', 'node_pred_head', 'eval_mode',
 def structural_qualification(module):
     """Shared operator profile of every walk method; raises before hooks.
 
-    Reuses the v1 checks unchanged (contract section 7) and adds the head
-    shape checks the typed capture relies on. Returns STRUCTURAL_CODES.
+    Check supported operators and the readout shape required by typed
+    capture. Return STRUCTURAL_CODES.
     """
     from kumo_core.explain.walk_attribution import WalkCapture
     try:

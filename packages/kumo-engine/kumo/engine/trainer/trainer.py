@@ -1285,27 +1285,6 @@ def _qualify_capture_task(request: _ExplanationRequest,
     return request
 
 
-def _evidence_provenance(query: str, snapshot_id: str, model_dir: str,
-                         batch_size: Optional[int],
-                         task_type: Any) -> Dict[str, Any]:
-    """Identify the scoring computation that original evidence describes."""
-    from kumo_core.types import TaskType
-
-    scoring = {
-        'query': query,
-        'runtime': json.loads((Path(model_dir) / 'config.json').read_text()),
-        'batch_size': batch_size,
-        'coordinate': ('encoded_positive_class_probability'
-                       if task_type is TaskType.BINARY_CLASSIFICATION else
-                       'decoded_model_output'),
-    }
-    return {
-        'query': query,
-        'snapshot_id': snapshot_id,
-        'scoring_sha256': hashlib.sha256(
-            json.dumps(scoring, sort_keys=True,
-                       default=str).encode()).hexdigest(),
-    }
 
 
 class Trainer:
@@ -2209,9 +2188,9 @@ class Trainer:
             explanations=PredictionExplanations.from_run(
                 run_dir, original_capture=request.capture_state),
             _evidence_reason=request.unavailable_reason,
-            _evidence_provenance=(_evidence_provenance(
-                prediction_table.query, snapshot.id, model_dir, batch_size,
-                task_type) if request.capture_state != 'disabled' else {}))
+            _evidence_provenance=({'query': prediction_table.query,
+                                   'snapshot_id': snapshot.id}
+                                  if request.capture_state != 'disabled' else {}))
         manifest = _run_manifest.start(
             result=result, trainer=self, snapshot=snapshot,
             prediction_table=prediction_table, task_type=task_type,

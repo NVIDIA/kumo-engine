@@ -24,7 +24,7 @@ absolute mass of every intermediate relevance vector and split.
 v2 rows of this rule carry the head sign-inversion diagnostic of ledger D11
 under `diagnostics[METHOD_ID]`, with the field names of the weight-gamma rule:
 `head_output_denominator` and `head_output_flipped` (`head_inversion`).
-v1 rows are unchanged.
+v1 rows omit this diagnostic.
 """
 import math
 
@@ -47,24 +47,12 @@ def lrp_qualify(module, config):
 qualify = lrp_qualify
 
 
-def epsilon_split(contributions, biases, relevance, epsilon):
-    """Redistribute `relevance` over modified contributions and biases.
-
-    `contributions` are gamma-modified `[C_in, C_out]` tensors and `biases`
-    gamma-modified `[C_out]` vectors. The denominator adds `+epsilon` where
-    the total is `>= 0` and `-epsilon` elsewhere, in exact float64. Returns
-    the child relevance vectors, the bias shares and the stabilizer residual
-    `sum(relevance - allocated)`.
-    """
-    children, shares, residual, _ = _epsilon_split(contributions, biases, relevance,
-                                                   epsilon)
-    return children, shares, residual
-
-
 def _epsilon_split(contributions, biases, relevance, epsilon):
-    """`epsilon_split` plus the absolute mass the split formed: every
-    contribution and bias share and the stabilizer residual, in absolute
-    value (ledger D14). The split's arithmetic is unchanged."""
+    """Split relevance across contributions and biases using signed epsilon.
+
+    Return child vectors, bias shares, stabilizer residual and the absolute
+    mass of those allocations for the accounting tolerance.
+    """
     total = torch.zeros_like(relevance)
     for z in contributions:
         total += z.sum(0)

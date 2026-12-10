@@ -138,19 +138,31 @@ def test_file_metadata_uses_hosted_batch_bound_and_preserves_source(tmp_path):
     assert source.read_bytes() == before
 
 
-def test_stamped_columns_keep_the_source_types(tmp_path):
+@pytest.mark.parametrize('rows', [0, 2])
+@pytest.mark.parametrize('project', [False, True])
+def test_stamped_columns_keep_the_source_types(tmp_path, rows, project):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from kumo_core.artifact_export import prepared_artifact_file
 
     source = tmp_path / 'scores.parquet'
-    schema = pa.schema([('ENTITY', pa.int64()), ('TARGET_PRED', pa.bool_()),
-                        ('ANCHOR', pa.timestamp('ns', tz='UTC'))])
-    pq.write_table(pa.table([[1, 2], [None, None], [None, 0]], schema=schema),
-                   source)
-    with prepared_artifact_file(str(source), {'BUNDLE_ID': 'b'}) as staged:
+    schema = pa.schema([('ENTITY', pa.string()), ('TARGET_PRED', pa.bool_()),
+                        ('ANCHOR', pa.timestamp('ns', tz='UTC')),
+                        ('BINARY', pa.binary()), ('VALUES', pa.list_(pa.int64()))])
+    table = pa.table([['a', 'b'], [None, None], [None, 0],
+                      [b'a', b'b'], [[1], [2]]], schema=schema).slice(0, rows)
+    if project:
+        table = table.append_column('CAPTURE_ID', pa.array(['a', 'b'][:rows],
+                                                          type=pa.string()))
+    pq.write_table(table, source)
+    before = source.read_bytes()
+    with prepared_artifact_file(str(source), {'BUNDLE_ID': 'b'},
+                                drop_columns=('CAPTURE_ID',) if project else ()) as staged:
+        assert pq.ParquetFile(staged).metadata.num_rows == rows
         assert pq.read_schema(staged) == schema.append(
             pa.field('BUNDLE_ID', pa.string()))
+    assert source.read_bytes() == before
+    assert not Path(staged).exists()
 
 
 def test_stamping_builds_arrow_columns_not_python_lists(tmp_path, monkeypatch):

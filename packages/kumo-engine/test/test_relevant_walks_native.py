@@ -342,3 +342,65 @@ def test_evidence_and_visualization_share_result(regression, tmp_path,
     assert dict(view['header']['identity'])['Batch'] == result.selection.job_id
     assert any(len(card.get('samples', [])) == 1
                for card in view['tabs'][0]['cards'])
+
+
+@pytest.mark.parametrize('source_type', ['BIGQUERY', 'SNOWFLAKE', 'DATABRICKS'])
+@pytest.mark.parametrize('append', [False, True])
+def test_capture_preserves_warehouse_output_contract(
+        regression, tmp_path, source_type, append):
+    """Warehouse exports match ordinary schemas while retained IDs stay local."""
+    from kumoapi.jobs import WriteMode
+    from test_prediction_table_output import TableSink
+
+    ordinary = regression.predict(batch_size=1)
+    expected = list(ordinary.frame.columns)
+    if append:
+        expected += ['PREDICTION_ID', 'BUNDLE_ID']
+
+    staged_paths = []
+
+    class SchemaSink(TableSink):
+        fail = False
+
+        def write_files(self, connector, destination, files, write_mode, **kwargs):
+            staged_paths.extend(Path(path) for path in files)
+            if self.fail:
+                raise RuntimeError('warehouse unavailable')
+            if source_type == 'BIGQUERY':
+                from kumo_bigquery.write import plan
+                extra = kwargs.get('extra_columns')
+                base = plan([Path(path) for path in ordinary.files], extra,
+                            replace=True, ref=destination)
+                plan([Path(path) for path in files], extra,
+                     SimpleNamespace(schema=base.schema), replace=not append,
+                     ref=destination)
+            result = super().write_files(connector, destination, files,
+                                         write_mode, **kwargs)
+            assert list(self.tables[destination].columns) == expected
+            return result
+
+    sink = SchemaSink()
+    output = kumo.PredictionOutputConfig(
+        connector=SimpleNamespace(source_type=source_type, sink_backend=sink),
+        path='PREDS', write_mode=WriteMode.APPEND if append else WriteMode.OVERWRITE)
+    result = regression.predict(batch_size=1, relevant_walks=EvidenceConfig(
+        walk_attribution=WALKS), output_config=output)
+    retained = result.frame.copy()
+    assert retained['PREDICTION_ID'].nunique() == 2
+    if append:
+        assert set(sink.tables['PREDS']['PREDICTION_ID']) == {result.id}
+    pd.testing.assert_frame_equal(sink.tables['PREDS'][ordinary.frame.columns],
+                                  ordinary.frame, check_exact=False, rtol=1e-6,
+                                  atol=1e-6)
+    result.export(output)
+    assert all(not path.exists() for path in staged_paths)
+    sink.fail = True
+    with pytest.raises(RuntimeError, match='warehouse unavailable'):
+        result.export(output)
+    assert all(not path.exists() for path in staged_paths)
+    pd.testing.assert_frame_equal(result.frame, retained)
+    assert result.evidence.export(tmp_path / 'evidence').validate()['valid']
+    files = kumo.PredictionOutputConfig(
+        connector=kumo.FileConnector(root_dir=str(tmp_path)), path='files/')
+    result.export(files)
+    pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / 'files'), retained)
