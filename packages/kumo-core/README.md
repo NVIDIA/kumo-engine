@@ -72,6 +72,35 @@ Scores retain the input dtype, exclusions are applied on MPS, and query
 gradients are computed with PyTorch. This retrieval path does not establish
 support for the full training pipeline on MPS.
 
+## Optional Triton aggregation
+
+Triton is an opportunistic optimization, not a required dependency. Neither CPU
+nor CUDA execution requires installing it: without Triton, aggregation uses the
+existing PyG implementation. CPU execution never imports Triton.
+
+When Triton is available, CUDA FP32 FK-to-PK layers can fuse a single reduction
+or a concatenated combination of `sum`, `mean`, `min`, `max`, and `std` in any
+order, without repeated operators and with full std gradients. This includes
+both default model-plan choices: `["sum", "mean", "max"]` and
+`["sum", "mean", "min", "max", "std"]`. Use a Triton version compatible with your
+CUDA PyTorch build. The first eligible batch JIT-compiles the kernels and needs
+a working toolchain and writable compiler cache. Compilation and execution
+errors are surfaced rather than silently falling back.
+
+The kernel avoids materializing edge messages and shares a traversal across the
+requested reductions, computing only the statistics they need. It supports
+varying graph sizes and first-order training gradients. It assumes finite
+features; FP32 atomic accumulation is nondeterministic and can change rounding,
+particularly for small variances. Bounds are checked on the GPU before indexed
+memory access. Negative source indices wrap as in PyTorch; invalid indices raise
+a device assertion asynchronously, reported on CUDA synchronization.
+
+CPU, other dtypes, unsupported aggregation configurations, deterministic
+execution, tracing/compilation, and hooked aggregation modules retain the PyG
+path. Training with torch-scatter also retains PyG to preserve its different
+extrema tie gradients. Empty-edge bias behavior and linear projections are
+unchanged.
+
 ## Development and validation
 
 The legacy in-memory feature stores and graph-store abstractions are retired.

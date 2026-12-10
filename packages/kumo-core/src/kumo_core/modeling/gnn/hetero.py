@@ -22,6 +22,7 @@ from torch_geometric.typing import EdgeType, Metadata, NodeType
 from torch_geometric.utils import scatter
 
 from kumo_core.modeling.base import Module
+from kumo_core.modeling.gnn.fused_aggregation import try_fused_aggregation
 
 
 class HeteroPostLayer(torch.nn.Module):
@@ -186,8 +187,10 @@ class ForeignKeyToPrimaryKeyConv(torch.nn.Module):
             out = self.aggr(x_src[edge_index[0][perm]], ptr=ptr,
                             dim_size=x_dst.size(0))
         else:
-            out = self.aggr(x_src[edge_index[0]], edge_index[1],
-                            dim_size=x_dst.size(0))
+            out = try_fused_aggregation(self.aggr, x_src, edge_index, x_dst.size(0))
+            if out is None:
+                out = self.aggr(x_src[edge_index[0]], edge_index[1],
+                                dim_size=x_dst.size(0))
 
         out = self.lin(out)
 
