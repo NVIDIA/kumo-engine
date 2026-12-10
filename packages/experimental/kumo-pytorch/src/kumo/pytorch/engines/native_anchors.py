@@ -443,6 +443,16 @@ class NativeAnchors:
                 # External integer labels use declared ticks, not graph-clock ticks.
                 values = values.cast(pa.int64()).cast(dtype.to_arrow())
             targets[name] = self._source._typed_array(values, dtype).combine_chunks()
+
+        def feature(name, column):
+            if name in getattr(self._source, "_fitted_profile_fields", ()):
+                from kumo.pytorch.fitted_task_index import tag
+
+                return tag(columns[column].combine_chunks())
+            return self._source._typed_array(
+                columns[column], self._feature_types[name]
+            ).combine_chunks()
+
         return ModelSourceBatch(
             sample_ids=tuple(columns[table.sample_id].to_pylist())
             if table.sample_id
@@ -454,9 +464,7 @@ class NativeAnchors:
             entity_type=self._sample.entity.entity_type,
             timestamp_unit=self._source._clock,
             entity_values={
-                name: self._source._typed_array(
-                    columns[column], self._feature_types[name]
-                ).combine_chunks()
+                name: feature(name, column)
                 for name, column in getattr(bound, "features", {}).items()
             },
             events={},

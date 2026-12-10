@@ -311,6 +311,8 @@ class Task:
             config["retrieval_group_size"] = retrieval_group_size
         if model_adapter is not None:
             config["model_adapter"] = type(model_adapter).__qualname__
+        if hasattr(self, "task_index_info") and output_format != "model":
+            raise ValueError("fitted task indexes currently serve model-format batches")
         if output_format not in {"inspectable", "model", "columnar"}:
             raise ValueError("output_format must be 'inspectable', 'model', or 'columnar'")
         if not isinstance(deduplicate_edges, bool):
@@ -378,6 +380,8 @@ class Task:
         supplied (within each rank), subject to padding and ``drop_last``.
         """
 
+        if hasattr(self, "task_index_info"):
+            raise ValueError("fitted task indexes serve their materialized AnchorTable")
         self._validate_batch_rank(rank, world_size)
         if output_format not in {"inspectable", "model"}:
             raise ValueError("output_format must be 'inspectable' or 'model' for request batches")

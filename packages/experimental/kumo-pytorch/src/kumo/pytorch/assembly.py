@@ -997,6 +997,10 @@ def _occurrence_rows(
 def _encoded_column(binding: OutputBinding, column: Any, *, model=False) -> dict[str, Any]:
     import pyarrow as pa
 
+    if pa.types.is_struct(column.type) and column.type.names == ["__diskgraph_fitted_value"]:
+        from kumo.pytorch.fitted_task_index import load
+
+        return load(binding, column)
     if pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
         result = binding.encode_arrow(column.flatten(), model=model)
         result["occurrence_offsets"] = torch.tensor(

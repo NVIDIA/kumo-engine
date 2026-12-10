@@ -2070,9 +2070,14 @@ class DiskGraphSource:
             return self._pa.repeat(
                 self._pa.scalar(field.value, type=field.dtype.to_arrow()), len(timestamps)
             )
-        index = batch.schema.get_field_index(field.column)
+        physical = getattr(self, "_fitted_aliases", {}).get((table, field.column), field.column)
+        index = batch.schema.get_field_index(physical)
         if index < 0:
             raise RuntimeError(f"DiskGraph result has no projected column {field.column!r}")
+        if (table, field.column) in getattr(self, "_fitted_history_fields", ()):
+            from kumo.pytorch.fitted_task_index import tag
+
+            return tag(batch.column(index))
         values = self._typed_array(batch.column(index), value_dtype(self.schema, table, field))
         return self._occurrence_array(values) if field.selection == "all" else values
 
@@ -2654,9 +2659,14 @@ class _TemporalPlanCompiler:
         columns = [primary_key] if primary_key is not None else []
         for field in spec.fields.values():
             if isinstance(field, Field) and field.column is not None:
-                self._physical_column(frame, destination, field.column)
-                if field.column not in columns:
-                    columns.append(field.column)
+                aliases = getattr(self.source, "_fitted_aliases", {})
+                physical = aliases.get((destination, field.column), field.column)
+                if physical == field.column:
+                    self._physical_column(frame, destination, field.column)
+                else:
+                    frame["columns"].add(physical)
+                if physical not in columns:
+                    columns.append(physical)
         if isinstance(spec, EventSpec):
             order = spec.order
             limit = spec.limit
