@@ -22,7 +22,7 @@ from kumo.engine._artifact_repository import (
 from kumo.engine._mlops import MLOps, resolve
 from kumo.engine._scratch import get_scratch_dir, scoped_scratch_dir
 from kumo.engine.connector.base import Connector
-from kumo.engine.graph import GraphSnapshot
+from kumo.engine.graph import _DEFAULT_MAX_VERSIONS_PER_NODE, GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
@@ -194,6 +194,8 @@ class _Producer:
         history: Any = None,
         history_mode: str = "versions",
         allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
+        mem_budget_mb: int | None = None,
     ) -> ArtifactHandle:
         self.pending.clear()
         targets = dict(self.register())
@@ -207,6 +209,8 @@ class _Producer:
                 history=history,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
             )
         return self._finish(artifact, targets)
 
@@ -465,10 +469,19 @@ class ComputeCluster:
         history: Any = None,
         history_mode: str = "versions",
         allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
+        mem_budget_mb: int | None = None,
     ) -> Any:
-        from kumo.engine.graph import _normalize_history
+        from kumo.engine.graph import _normalize_history, _validate_history_options
 
         _validate_generation_mlops(mlops)
+        _validate_history_options(
+            history,
+            history_mode,
+            allow_mutable_fkeys,
+            max_versions_per_node,
+            mem_budget_mb,
+        )
         self._recover()
         history_key = _normalize_history(history)
         return self._coalesce(
@@ -480,6 +493,7 @@ class ComputeCluster:
                 history_key,
                 history_mode,
                 bool(allow_mutable_fkeys),
+                max_versions_per_node,
             ),
             lambda producer, runtime: runtime.load(
                 _ray().get(
@@ -490,6 +504,8 @@ class ComputeCluster:
                         history,
                         history_mode,
                         allow_mutable_fkeys,
+                        max_versions_per_node,
+                        mem_budget_mb,
                     )
                 )
             ),

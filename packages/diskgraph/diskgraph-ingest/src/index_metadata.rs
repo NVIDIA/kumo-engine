@@ -19,7 +19,8 @@ pub enum IndexMetadataError {
 }
 
 pub fn read_index_metadata(index_path: &Path) -> Result<String, IndexMetadataError> {
-    let metadata_path = index_path.join(INDEX_METADATA_FILENAME);
+    let metadata_path =
+        diskgraph_core::metadata::resolve_metadata_path(&index_path.join(INDEX_METADATA_FILENAME));
     let raw = fs::read_to_string(&metadata_path)?;
     let _ = serde_json::from_str::<Value>(&raw)?;
     Ok(raw)

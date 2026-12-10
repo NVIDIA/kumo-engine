@@ -16,6 +16,10 @@ use arrow_buffer::i256;
 use diskgraph_core::accumulators::{
     HyperLogLog, LocalColumnCounts, MulticatInputKind, SharedColumnCounts,
 };
+use diskgraph_core::metadata::{
+    v2_metadata_stub_json, FEATURE_EDGE_VERSIONS_V1, FEATURE_VERSIONS_V2,
+    INDEX_METADATA_FILENAME, INDEX_METADATA_V2_FILENAME,
+};
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
 use diskgraph_index::edge_versions::{
     write_edge_manifest, EdgeVersionsManifest, RelationEdgeVersionsMeta, EDGE_VERSIONS_DIR,
@@ -35,8 +39,8 @@ use half::f16;
 use rayon::prelude::*;
 
 use super::audit::{
-    read_log_streaming, versions_mem_budget_bytes, AuditShardBucket, AuditSpillCollector,
-    AuditTable, FinishedAuditSpill,
+    read_log_streaming, scan_ineligible_or_unknown_tables_only, versions_mem_budget_bytes,
+    AuditShardBucket, AuditSpillCollector, AuditTable, FinishedAuditSpill,
 };
 use super::edge_fold::{FkShardFoldResult, TableEdgeFoldState};
 use super::gate::{prepare_gate, refuse_duplicate_cells, stored_key, PreparedGate, NULL_VALUE};
@@ -69,8 +73,68 @@ const NULL_CELL: CellRef<'static> = CellRef {
     data: &[],
 };
 
+/// Mark an index as requiring `versions/v2` BEFORE running `build_versions` so
+/// that an interrupted or refused first build cannot be opened as a silent
+/// latest-only index on either new or older DiskGraph wheels. `build_versions`
+/// can still open the index via `open_subset_without_versions` to complete the
+/// build without re-ingesting.
+pub fn mark_index_pending_versions(index_dir: &Path) -> Result<()> {
+    let raw = crate::index_metadata::read_index_metadata(index_dir)?;
+    let mut v2_metadata: diskgraph_core::metadata::DatasetMetadata = serde_json::from_str(&raw)?;
+    if !v2_metadata
+        .required_features
+        .iter()
+        .any(|f| f == FEATURE_VERSIONS_V2)
+    {
+        v2_metadata
+            .required_features
+            .push(FEATURE_VERSIONS_V2.to_string());
+    }
+    let v2_bytes = serde_json::to_vec_pretty(&v2_metadata)?;
+    crate::write_durable_file(
+        &index_dir.join(INDEX_METADATA_V2_FILENAME),
+        &v2_bytes,
+        INDEX_METADATA_V2_FILENAME,
+    )?;
+    let stub_bytes = serde_json::to_vec_pretty(&v2_metadata_stub_json(&v2_metadata))?;
+    crate::write_durable_file(
+        &index_dir.join(INDEX_METADATA_FILENAME),
+        &stub_bytes,
+        INDEX_METADATA_FILENAME,
+    )?;
+    Ok(())
+}
+
 pub fn build_versions(index_dir: &Path, spec: &HistorySpec) -> Result<VersionsReport> {
     build_versions_with_options(index_dir, spec, &VersionsOptions::default())
+}
+
+fn cleanup_stale_version_temp_dirs(index_dir: &Path) {
+    let Ok(entries) = fs::read_dir(index_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".versions-audit-spill-")
+            || name.starts_with(".versions-new-")
+            || name.starts_with(".versions-old-")
+            || name.starts_with(".edge-rev-spill-")
+        {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Err(err) = fs::remove_dir_all(&path) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to remove stale versions temp directory"
+                    );
+                }
+            }
+        }
+    }
 }
 
 pub fn build_versions_with_options(
@@ -78,6 +142,7 @@ pub fn build_versions_with_options(
     spec: &HistorySpec,
     options: &VersionsOptions,
 ) -> Result<VersionsReport> {
+    cleanup_stale_version_temp_dirs(index_dir);
     let mem_budget_bytes = versions_mem_budget_bytes(options)?;
     let PreparedGate {
         config,
@@ -86,10 +151,15 @@ pub fn build_versions_with_options(
         mut report,
         targets,
         logs,
+        ineligible_tables,
+        empty_unified_audit,
     } = prepare_gate(index_dir, spec, options)?;
     let clock = index.metadata().timestamp_unit;
 
     // Pass 1: Stream Parquet audit row groups into shard-partitioned LZ4 spill buckets.
+    if let Some(audit) = &empty_unified_audit {
+        scan_ineligible_or_unknown_tables_only(audit, &ineligible_tables, &mut report)?;
+    }
     let table_shards_and_cols: Vec<(usize, usize)> = targets
         .iter()
         .map(|t| {
@@ -121,7 +191,14 @@ pub fn build_versions_with_options(
                 })
                 .collect::<Result<Vec<_>>>()
         };
-        read_log_streaming(audit, members, tables, &collector, &mut report)?;
+        read_log_streaming(
+            audit,
+            members,
+            &ineligible_tables,
+            tables,
+            &collector,
+            &mut report,
+        )?;
     }
 
     let FinishedAuditSpill {
@@ -185,7 +262,8 @@ pub fn build_versions_with_options(
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     let staging_dir = staging_dir.expect("staging_dir exists when no refusals occurred");
     let build_id = &report.base_index_build_id;
-    if !edge_relations.is_empty() {
+    let has_edge_versions = !edge_relations.is_empty();
+    if has_edge_versions {
         let edge_manifest = EdgeVersionsManifest {
             format_version: EDGE_VERSIONS_FORMAT_VERSION,
             base_index_build_id: build_id.clone(),
@@ -208,7 +286,41 @@ pub fn build_versions_with_options(
         table_metas,
         &vocab_bytes,
     )?;
-    relist_manifest_dir(index_dir, VERSIONS_DIR, &[])?;
+    // Publish fail-closed v2 index metadata so older DiskGraph wheels that lack
+    // temporal-history support refuse to open this index instead of silently
+    // returning latest values.
+    let mut v2_metadata = metadata;
+    v2_metadata
+        .required_features
+        .retain(|f| f != FEATURE_VERSIONS_V2 && f != FEATURE_EDGE_VERSIONS_V1);
+    v2_metadata
+        .required_features
+        .push(FEATURE_VERSIONS_V2.to_string());
+    if has_edge_versions {
+        v2_metadata
+            .required_features
+            .push(FEATURE_EDGE_VERSIONS_V1.to_string());
+    }
+    let v2_bytes = serde_json::to_vec_pretty(&v2_metadata)?;
+    crate::write_durable_file(
+        &index_dir.join(INDEX_METADATA_V2_FILENAME),
+        &v2_bytes,
+        INDEX_METADATA_V2_FILENAME,
+    )?;
+    let stub_bytes = serde_json::to_vec_pretty(&v2_metadata_stub_json(&v2_metadata))?;
+    crate::write_durable_file(
+        &index_dir.join(INDEX_METADATA_FILENAME),
+        &stub_bytes,
+        INDEX_METADATA_FILENAME,
+    )?;
+    relist_manifest_dir(
+        index_dir,
+        VERSIONS_DIR,
+        &[
+            INDEX_METADATA_FILENAME.to_string(),
+            INDEX_METADATA_V2_FILENAME.to_string(),
+        ],
+    )?;
     Ok(report)
 }
 
@@ -362,6 +474,8 @@ fn fold_table_streaming(
         }
     }
 
+    let shared_pack = RowPackEncoder::new_for_columns(decoder.context().clone(), Some(changed))?;
+
     let mut table_counts = TableCounts::default();
     let mut shard_metas: Vec<ShardVersionsMeta> = Vec::with_capacity(non_empty_shards.len());
     let mut shard_iter = non_empty_shards.into_iter();
@@ -383,6 +497,7 @@ fn fold_table_streaming(
                     pk_idx,
                     reader,
                     decoder,
+                    &shared_pack,
                     src_shard,
                     bucket,
                     clock,
@@ -390,6 +505,7 @@ fn fold_table_streaming(
                     category_counts.as_deref(),
                     staging_dir,
                     table_edges.as_ref(),
+                    options.max_versions_per_node,
                     pass1_had_refusals,
                     skip_outputs,
                 )
@@ -464,6 +580,7 @@ fn fold_single_shard(
     pk_idx: usize,
     reader: &TableReader,
     decoder: &RowPackDecoder,
+    pack: &RowPackEncoder,
     src_shard: usize,
     bucket: AuditShardBucket,
     clock: TimeUnit,
@@ -471,6 +588,7 @@ fn fold_single_shard(
     category_counts: Option<&TableCategoryCounts>,
     staging_dir: Option<&Path>,
     table_edges: Option<&TableEdgeFoldState<'_>>,
+    max_versions_per_node: Option<usize>,
     pass1_had_refusals: bool,
     skip_outputs: bool,
 ) -> Result<ShardFoldOutcome> {
@@ -539,9 +657,8 @@ fn fold_single_shard(
     let encoded = values
         .par_iter()
         .map_init(
-            || RowEncoder::new(table, decoder).map(|encoder| (encoder, vec![true; width])),
-            |encoder, &(column, id)| {
-                let (encoder, nulls) = encoder.as_mut().map_err(|error| anyhow!("{error:#}"))?;
+            || (RowEncoder::new(table, decoder, pack), vec![true; width]),
+            |(encoder, nulls), &(column, id)| {
                 encoder.cells(decoder, nulls, column, gated.text(column as u32, id))
             },
         )
@@ -592,7 +709,14 @@ fn fold_single_shard(
                     let fold = match acc.fold.as_mut() {
                         Some(fold) => fold,
                         None => acc.fold.insert(TableFold::new(
-                            reader, table, decoder, &gated, &cells, clock, collects,
+                            reader,
+                            table,
+                            decoder,
+                            &gated,
+                            &cells,
+                            clock,
+                            collects,
+                            max_versions_per_node,
                         )),
                     };
                     let mut batch = EntryBatch::default();
@@ -665,7 +789,7 @@ fn fold_single_shard(
         .finish()?;
 
     if let Some(counts_shared) = category_counts {
-        flush_shard_vocab(table, decoder, &gated, &freqs, counts_shared)?;
+        flush_shard_vocab(table, decoder, pack, &gated, &freqs, counts_shared)?;
     }
 
     let fk_results = match table_edges {
@@ -686,6 +810,7 @@ fn fold_single_shard(
 fn flush_shard_vocab(
     table: &TableSpec,
     decoder: &RowPackDecoder,
+    pack: &RowPackEncoder,
     gated: &GatedTable,
     freqs: &[ColumnFreq],
     counts: &TableCategoryCounts,
@@ -699,8 +824,8 @@ fn flush_shard_vocab(
     }
     let width = table.columns.len();
 
-    struct WorkerVocabState {
-        encoder: RowEncoder,
+    struct WorkerVocabState<'a> {
+        encoder: RowEncoder<'a>,
         nulls: Vec<bool>,
         per_col: Vec<WorkerColumnVocab>,
         scratch: LocalColumnCounts,
@@ -709,9 +834,9 @@ fn flush_shard_vocab(
     observed_items
         .par_iter()
         .fold(
-            || -> Result<WorkerVocabState> {
+            || -> Result<WorkerVocabState<'_>> {
                 Ok(WorkerVocabState {
-                    encoder: RowEncoder::new(table, decoder)?,
+                    encoder: RowEncoder::new(table, decoder, pack),
                     nulls: vec![true; width],
                     per_col: (0..width)
                         .map(|_| WorkerColumnVocab::default())
@@ -1040,9 +1165,11 @@ struct TableFold<'a> {
     found: Vec<CellRef<'a>>,
     ticks: Vec<i64>,
     versions: Vec<i64>,
+    max_versions_per_node: Option<usize>,
 }
 
 impl<'a> TableFold<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         reader: &'a TableReader,
         table: &'a TableSpec,
@@ -1051,6 +1178,7 @@ impl<'a> TableFold<'a> {
         cells: &'a [ColumnCells],
         clock: TimeUnit,
         collects: &'a [bool],
+        max_versions_per_node: Option<usize>,
     ) -> Self {
         let pk_idx = table
             .primary_key
@@ -1089,6 +1217,7 @@ impl<'a> TableFold<'a> {
             found: Vec::new(),
             ticks: Vec::new(),
             versions: Vec::new(),
+            max_versions_per_node,
         }
     }
 
@@ -1228,6 +1357,18 @@ impl<'a> TableFold<'a> {
         if self.versions.is_empty() {
             return Ok(());
         }
+        if let Some(limit) = self.max_versions_per_node {
+            if self.versions.len() > limit {
+                return refuse(
+                    reasons::TOO_MANY_VERSIONS_PER_NODE,
+                    at,
+                    format!(
+                        "node has {} versions, exceeding max_versions_per_node={limit}",
+                        self.versions.len()
+                    ),
+                );
+            }
+        }
         let slots = &self.slots;
         let series: Vec<_> = self
             .order
@@ -1281,8 +1422,8 @@ impl<'a> TableFold<'a> {
     }
 }
 
-struct RowEncoder {
-    pack: RowPackEncoder,
+struct RowEncoder<'a> {
+    pack: &'a RowPackEncoder,
     access: RowAccess<'static>,
     key_bufs: Vec<Vec<u8>>,
     state: Vec<ArrayRef>,
@@ -1292,11 +1433,11 @@ struct RowEncoder {
     halves: Vec<f16>,
 }
 
-impl RowEncoder {
-    fn new(table: &TableSpec, decoder: &RowPackDecoder) -> Result<Self> {
+impl<'a> RowEncoder<'a> {
+    fn new(table: &TableSpec, decoder: &RowPackDecoder, pack: &'a RowPackEncoder) -> Self {
         let hints = crate::build_row_access_hints(table);
-        Ok(Self {
-            pack: RowPackEncoder::new(decoder.context().clone())?,
+        Self {
+            pack,
             key_bufs: vec![Vec::new(); hints.len()],
             access: RowAccess::new(hints, RowAccessStats::new(None)).with_clock(decoder.clock()),
             state: vec![text(None); decoder.context().columns.len()],
@@ -1304,7 +1445,7 @@ impl RowEncoder {
             bools: Vec::new(),
             data: Vec::new(),
             halves: Vec::new(),
-        })
+        }
     }
 
     fn encode(

@@ -52,8 +52,8 @@ REGIONS = ["AMER", "EMEA", "APAC", "LATAM"]
 COUNTRIES = ["US", "GB", "DE", "JP", "IN", "SG", "CA", "AU", "FR", "BR", "NL", "IE"]
 DEPARTMENTS = [
     "Infrastructure", "Cloud Engineering", "Database Ops", "Network Security",
-    "Core Banking", "Payments Platform", "Enterprise ERP", "Identity & Access",
-    "Workplace IT", "Site Reliability", "Data Platform", "Customer Care Tech",
+    "Engineering", "Operations", "Enterprise Systems", "Identity & Access",
+    "Workplace IT", "Site Reliability", "Data Platform", "Support",
 ]
 CI_CLASSES = [
     "cmdb_ci_linux_server", "cmdb_ci_win_server", "cmdb_ci_db_instance",
@@ -94,7 +94,7 @@ SCHEDULES = [
     ("CAB Review Window", "Weekly Tuesday/Thursday CAB approval"),
     ("DB Maintenance Window", "Bi-weekly database failover & maintenance"),
     ("Network Core Window", "Monthly backbone router upgrade window"),
-    ("ERP Batch Freeze", "Month-end financial close blackout"),
+    ("Batch Freeze", "Month-end batch processing blackout"),
     ("DR Drill Window", "Quarterly disaster recovery failover test"),
     ("Emergency Override", "24x7 emergency P1 approval schedule"),
 ]
@@ -163,7 +163,7 @@ SHORT_DESCS = [
     "Deploy microservice API v2.4 to production cluster", "Update load balancer TLS 1.3 cipher suite",
     "Expand storage volume capacity on primary SAN", "Modify firewall egress rule for partner API",
     "Rotate service account Kerberos and X.509 certificates", "Migrate queue broker nodes to new AZ",
-    "Tune JVM heap and GC settings on payment gateway", "Replace degraded network interface card",
+    "Tune JVM heap and GC settings on API gateway", "Replace degraded network interface card",
 ]
 DESCRIPTIONS = [
     "Planned maintenance to maintain compliance and remediate critical CVEs across cluster hosts.",
@@ -193,7 +193,7 @@ TEST_PLANS = [
     "Execute synthetic transaction suite and verify P99 latency < 150ms and 0% 5xx responses.",
     "Run automated integration tests in staging plus post-deploy production health endpoints.",
     "Verify failover connectivity, TLS handshake, and replication lag < 1s across all regions.",
-    "Confirm business owner sign-off on checkout, settlement, and reporting workflows.",
+    "Confirm business owner sign-off on primary application and reporting workflows.",
 ]
 RISK_ANALYSES = [
     "Low blast radius due to active-active redundancy; automated rollback completes within 5 min.",
@@ -909,7 +909,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         "owned_by": app_own, "active": app_act,
     }))
 
-    # ---- 9. cmdb_ci_service_business (vendor 70% null + rare audit) ----
+    # ---- 9. cmdb_ci_service_business (vendor ~60% null + rare audit) ----
     n_svc = 800 * scale
     svc_ids = id_gen.next_ids(n_svc)
     ab = ChunkAuditBuilder("cmdb_ci_service_business", svc_ids, rng, base_state)
@@ -921,7 +921,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
     svc_own, _, _ = ab.mutate_pool("owned_by", rng.integers(0, n_usr, n_svc, np.int32), usr_ids, _rare_counts(rng, n_svc, 0.08, 2), t_lo, t_hi)
     svc_act = ab.mutate_bool("active", rng.random(n_svc) < 0.95, _rare_counts(rng, n_svc, 0.05, 2), t_lo, t_hi)
     sink.write_chunk("cmdb_ci_service_business", ab.to_table(), fk_map["cmdb_ci_service_business"])
-    has_vendor = rng.random(n_svc) >= 0.70  # exact ~70% null
+    has_vendor = rng.random(n_svc) >= 0.60  # ~60% null
     svc_vnd = mask_nullable(pc.take(comp_ids, pa.array(rng.integers(0, n_comp, n_svc, np.int32))), has_vendor)
     save_tbl("cmdb_ci_service_business", pa.table({
         "sys_id": svc_ids, "name": make_indexed_names("BizService", n_svc),
@@ -1007,7 +1007,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         chg_pks_chunks.append(pks)
         chg_ct_chunks.append(ct_s)
 
-        is_closed = rng.random(b) >= 0.078  # exact ~7.8% open -> null close_code/work_start/work_end
+        is_closed = rng.random(b) >= 0.10  # ~10% open -> null close_code/work_start/work_end
         dur_s = rng.integers(4 * 3600, 14 * 86_400, b, dtype=np.int64)
         t_close = np.minimum(ct_s + dur_s, AUDIT_HORIZON - 60)
         t_lo = ct_s + 60
@@ -1045,10 +1045,10 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         urg_col, _, _ = ab.mutate_pool("urgency", rng.integers(0, len(LEVELS_3), b, np.int32), lvl_pa, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
         pri_col, _, _ = ab.mutate_pool("priority", rng.integers(0, len(PRIORITIES), b, np.int32), pri_pa, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
 
-        # change_plan / implementation_plan / test_plan (0-2; test_plan 8.9% null)
+        # change_plan / implementation_plan / test_plan (0-2; test_plan ~10% null)
         cp_col, _, _ = ab.mutate_pool("change_plan", rng.integers(0, len(CHANGE_PLANS), b, np.int32), cp_pa, _rare_counts(rng, b, 0.06, 2), t_lo, t_mid_hi)
         ip_col, _, _ = ab.mutate_pool("implementation_plan", rng.integers(0, len(IMPL_PLANS), b, np.int32), ip_pa, _rare_counts(rng, b, 0.06, 2), t_lo, t_mid_hi)
-        has_tp = rng.random(b) >= 0.089
+        has_tp = rng.random(b) >= 0.10
         tp_cnt = np.where(has_tp, _rare_counts(rng, b, 0.06, 2), 0).astype(np.int32)
         tp_mut, _, _ = ab.mutate_pool("test_plan", rng.integers(0, len(TEST_PLANS), b, np.int32), tp_pa, tp_cnt, t_lo, t_mid_hi)
         tp_col = mask_nullable(tp_mut, has_tp)
@@ -1059,8 +1059,8 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         sd_col = ab.mutate_ts_shift("start_date", sd_v0, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
         ed_col = ab.mutate_ts_shift("end_date", ed_v0, _rare_counts(rng, b, 0.08, 2), t_lo, t_mid_hi)
 
-        # close_code / work_start / work_end / active (1x at close for 92.2% closed)
-        cc_vals = pc.take(cc_pa, pa.array(rng.choice(len(CLOSE_CODES), b, p=[0.84, 0.07, 0.09]).astype(np.int32)))
+        # close_code / work_start / work_end / active (1x at close for ~90% closed)
+        cc_vals = pc.take(cc_pa, pa.array(rng.choice(len(CLOSE_CODES), b, p=[0.85, 0.05, 0.10]).astype(np.int32)))
         ws_vals = pa.array(np.maximum(t_lo, t_close - rng.integers(1800, 6 * 3600, b, dtype=np.int64)), pa.timestamp("s"))
         we_vals = pa.array(t_close, pa.timestamp("s"))
         cc_col = ab.mutate_null_to_val_once("close_code", is_closed, cc_vals, t_close)
@@ -1074,12 +1074,12 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
 
         sink.write_chunk("change_request", ab.to_table(), fk_map["change_request"])
 
-        has_ria = rng.random(b) >= 0.051  # exact ~5.1% null
+        has_ria = rng.random(b) >= 0.05  # ~5% null
         ria_col = mask_nullable(take_vocab(RISK_ANALYSES, rng.integers(0, len(RISK_ANALYSES), b, np.int32)), has_ria)
         chg_chunk = pa.table({
             "sys_id": pks, "number": make_numbers(b"CHG", start + 1, b),
             "sys_created_on": pa.array(ct_s, pa.timestamp("s")),
-            "type": take_vocab(CHG_TYPES, rng.choice(3, b, p=[0.68, 0.24, 0.08]).astype(np.int32)),
+            "type": take_vocab(CHG_TYPES, rng.choice(3, b, p=[0.70, 0.20, 0.10]).astype(np.int32)),
             "chg_model": pc.take(chg_mod_ids, pa.array(rng.integers(0, len(CHG_MODELS), b, np.int32))),
             "category": take_vocab(CHG_CATS, rng.integers(0, len(CHG_CATS), b, np.int32)),
             "subcategory": take_vocab(CHG_SUBCATS, rng.integers(0, len(CHG_SUBCATS), b, np.int32)),
@@ -1100,8 +1100,8 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
             "reassignment_count": reass_col,
             "conflict_status": take_vocab(CONFLICT_STATUSES, rng.choice(3, b, p=[0.65, 0.25, 0.10]).astype(np.int32)),
             "conflict_last_run": clr_col,
-            "production_system": pa.array(rng.random(b) < 0.72, pa.bool_()),
-            "outside_maintenance_schedule": pa.array(rng.random(b) < 0.18, pa.bool_()),
+            "production_system": pa.array(rng.random(b) < 0.70, pa.bool_()),
+            "outside_maintenance_schedule": pa.array(rng.random(b) < 0.20, pa.bool_()),
             "active": act_col,
         })
         if chg_w is None:
@@ -1179,7 +1179,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
     for start in range(0, n_inc, 250_000):
         b = min(250_000, n_inc - start)
         pks = id_gen.next_ids(b)
-        is_caused = rng.random(b) < 0.008  # exact ~99.2% null!
+        is_caused = rng.random(b) < 0.01  # ~99% null
         cause_idx = rng.integers(0, n_chg, b, dtype=np.int32)
         ct_s = rng.integers(CHG_CREATE_LO, INC_CREATE_HI, b, dtype=np.int64)
         # Ensure caused-by-change incidents occur strictly AFTER their causing change
@@ -1187,8 +1187,8 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         opened_s = ct_s - rng.integers(0, 300, b, dtype=np.int64)
 
         u_life = rng.random(b)
-        is_resolved = u_life >= 0.009  # exact ~0.9% null resolved_at
-        is_closed = u_life >= 0.011    # exact ~1.1% null closed_at (subset of resolved!)
+        is_resolved = u_life >= 0.01  # ~1% null resolved_at
+        is_closed = u_life >= 0.02    # ~2% null closed_at (subset of resolved)
         t_res = np.minimum(ct_s + rng.integers(1800, 7 * 86_400, b, dtype=np.int64), AUDIT_HORIZON - 3600)
         t_cls = np.minimum(t_res + rng.integers(3600, 5 * 86_400, b, dtype=np.int64), AUDIT_HORIZON - 60)
         t_lo = ct_s + 60
@@ -1222,7 +1222,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
         inc_res = ab.mutate_null_to_val_once("resolved_at", is_resolved, pa.array(t_res, pa.timestamp("s")), t_res)
         inc_cls = ab.mutate_null_to_val_once("closed_at", is_closed, pa.array(t_cls, pa.timestamp("s")), t_cls)
 
-        # caused_by_change (0.8% null -> change_sys_id, FK)
+        # caused_by_change (1% null -> change_sys_id, FK)
         cause_ts = np.minimum(t_lo + rng.integers(60, 86_400, b, dtype=np.int64), t_res)
         inc_cbc = ab.mutate_null_to_val_once("caused_by_change", is_caused, pc.take(chg_ids, pa.array(cause_idx)), cause_ts)
 
@@ -1240,7 +1240,7 @@ def generate_dataset(out_dir: Path, scale: int, seed: int, base_state: str = "la
             "business_service": pc.take(svc_ids, pa.array(rng.integers(0, n_svc, b, np.int32))),
             "assignment_group": inc_grp, "assigned_to": inc_asg,
             "caller_id": pc.take(usr_ids, pa.array(rng.integers(0, n_usr, b, np.int32))),
-            "major_incident": pa.array(rng.random(b) < 0.015, pa.bool_()),
+            "major_incident": pa.array(rng.random(b) < 0.02, pa.bool_()),
             "caused_by_change": inc_cbc,
             "reassignment_count": inc_reass,
             "reopen_count": pa.array(reopened, pa.bool_()),
@@ -1303,17 +1303,17 @@ def verify_dataset(out_dir: Path) -> dict[str, Any]:
     hist_pt = json.loads((out_dir / "history_per_table_non_fk.json").read_text(encoding="utf-8"))
 
     meta_bs = json.loads((out_dir / "dataset_meta.json").read_text(encoding="utf-8")).get("base_state", "latest")
-    # 1. Check blank/null shares on key columns (exact targets apply to latest base state)
+    # 1. Check blank/null shares on key columns (synthetic targets apply to latest base state)
     null_targets = {
-        ("cmdb_ci_service_business", "vendor"): 0.70,
-        ("change_request", "close_code"): 0.078,
-        ("change_request", "test_plan"): 0.089,
-        ("change_request", "risk_impact_analysis"): 0.051,
-        ("change_request", "work_start"): 0.078,
-        ("change_request", "work_end"): 0.078,
-        ("incident", "resolved_at"): 0.009,
-        ("incident", "closed_at"): 0.011,
-        ("incident", "caused_by_change"): 0.992,
+        ("cmdb_ci_service_business", "vendor"): 0.60,
+        ("change_request", "close_code"): 0.10,
+        ("change_request", "test_plan"): 0.10,
+        ("change_request", "risk_impact_analysis"): 0.05,
+        ("change_request", "work_start"): 0.10,
+        ("change_request", "work_end"): 0.10,
+        ("incident", "resolved_at"): 0.01,
+        ("incident", "closed_at"): 0.02,
+        ("incident", "caused_by_change"): 0.99,
     }
     null_report: dict[str, float] = {}
     tmap = {t["name"]: t for t in cfg["tables"]}

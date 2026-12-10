@@ -38,7 +38,11 @@ struct Fixture {
 }
 
 fn mut_fk_opts(mem_budget_mb: Option<usize>) -> VersionsOptions {
-    VersionsOptions { allow_mutable_fkeys: true, mem_budget_mb }
+    VersionsOptions {
+        allow_mutable_fkeys: true,
+        mem_budget_mb,
+        ..Default::default()
+    }
 }
 
 fn table_spec(
@@ -293,11 +297,10 @@ fn collect_files<F: Fn(&Path) -> bool>(root: &Path, filter: &F) -> Result<BTreeM
 }
 
 fn snapshot_base_index_files(index_dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
-    let mut files = collect_files(&index_dir.join("nodes"), &|p| {
+    let files = collect_files(&index_dir.join("nodes"), &|p| {
         matches!(p.file_name().and_then(|n| n.to_str()), Some("edges.bin" | "offsets.bin"))
     })?;
-    files.insert(PathBuf::from("index_metadata.json"), fs::read(index_dir.join("index_metadata.json"))?);
-    assert!(files.len() > 1);
+    assert!(!files.is_empty());
     Ok(files)
 }
 

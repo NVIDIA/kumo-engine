@@ -20,7 +20,11 @@ import torch
 from kumoapi.encoder import Datetime
 from torch_frame import TensorFrame
 
-from kumo_core.diskgraph.metadata import DiskgraphSchema, load_diskgraph_schema
+from kumo_core.diskgraph.metadata import (
+    DiskgraphSchema,
+    load_diskgraph_schema,
+    resolve_index_metadata_path,
+)
 from kumo_core.encoders.config import EncodersConfig
 from kumo_core.encoders.tensor_frame import get_tf
 from kumo_core.encoders.tensor_mapper import TensorMapper
@@ -349,8 +353,8 @@ class DiskgraphFeatureStore(FeatureStore):
         """Return nanoseconds per tick of this snapshot's stored timestamp unit."""
         if self._ns_per_index_unit is None:
             unit = "seconds"
-            meta_path = os.path.join(self._index_path, "index_metadata.json")
-            if os.path.exists(meta_path):
+            meta_path = resolve_index_metadata_path(self._index_path)
+            if meta_path.is_file():
                 with open(meta_path) as f:
                     unit = str(json.load(f).get("timestamp_unit") or "seconds").lower()
             ns = _INDEX_UNIT_TO_NS.get(unit)
@@ -687,3 +691,62 @@ def anchored_feature_store(
     if at_anchor is None:
         return contextlib.nullcontext()
     return at_anchor(anchor_time_ns)
+
+
+def table_has_versioned_features(
+    index_path: str | os.PathLike[str] | None,
+    table_name: str | None,
+    *,
+    include_mutable_fkeys: bool = False,
+) -> bool:
+    """Return True iff ``table_name`` has versioned columns (or, optionally,
+    mutable foreign keys) in the DiskGraph index at ``index_path``.
+
+    Fails closed: if ``index_path`` is provided and
+    ``diskgraph.versioned_tables_info`` raises, the error propagates rather
+    than silently falling back to unversioned behavior.
+    """
+    if index_path is None or not table_name:
+        return False
+    index_path_str = os.fspath(index_path)
+    if not isinstance(index_path_str, str) or not index_path_str:
+        return False
+    import diskgraph
+
+    info_fn = getattr(diskgraph, "versioned_tables_info", None)
+    if info_fn is None:
+        return False
+    payload = json.loads(info_fn(index_path_str))
+    entry = (payload.get("tables") or {}).get(table_name)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("changed_columns"):
+        return True
+    if include_mutable_fkeys and entry.get("mutable_fkeys"):
+        return True
+    return False
+
+
+def index_has_any_versioned_data(
+    index_path: str | os.PathLike[str] | None,
+) -> bool:
+    """Return True iff any table in the DiskGraph index at ``index_path`` has
+    versioned columns or mutable foreign keys. Fails closed if
+    ``diskgraph.versioned_tables_info`` raises."""
+    if index_path is None:
+        return False
+    index_path_str = os.fspath(index_path)
+    if not isinstance(index_path_str, str) or not index_path_str:
+        return False
+    import diskgraph
+
+    info_fn = getattr(diskgraph, "versioned_tables_info", None)
+    if info_fn is None:
+        return False
+    payload = json.loads(info_fn(index_path_str))
+    for entry in (payload.get("tables") or {}).values():
+        if isinstance(entry, dict) and (
+            entry.get("changed_columns") or entry.get("mutable_fkeys")
+        ):
+            return True
+    return False

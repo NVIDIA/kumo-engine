@@ -34,6 +34,8 @@ pub struct AuditLogSpec {
     pub old_value: String,
     pub new_value: String,
     pub changed_at: String,
+    #[serde(default)]
+    pub ignore_unknown_tables: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use diskgraph_core::time::TimeUnit;
 use diskgraph_index::graph::{GraphIndexReader, TableReader};
 use rayon::prelude::*;
 
-use super::audit::{ceil_ticks, cell_text, read_log, AuditTable};
+use super::audit::{
+    ceil_ticks, cell_text, read_log, scan_ineligible_or_unknown_tables_only, AuditTable,
+};
 use super::spec::{AuditLogSpec, HistorySpec, TableHistory};
 use super::{reasons, sample, RefusalSample, TableCounts, VersionsOptions, VersionsReport};
 use crate::errors::VersionsGateError;
@@ -77,6 +79,8 @@ pub(super) struct PreparedGate {
     pub report: VersionsReport,
     pub targets: Vec<PreparedTarget>,
     pub logs: Vec<Vec<usize>>,
+    pub ineligible_tables: HashMap<String, Refusal>,
+    pub empty_unified_audit: Option<AuditLogSpec>,
 }
 
 pub fn read_and_gate(index_dir: &Path, spec: &HistorySpec) -> Result<GatedHistory> {
@@ -95,9 +99,14 @@ pub fn read_and_gate_with_options(
         mut report,
         targets,
         logs,
+        ineligible_tables,
+        empty_unified_audit,
     } = prepare_gate(index_dir, spec, options)?;
     let mut gated = BTreeMap::new();
     let allow_mutable_fkeys = options.allow_mutable_fkeys;
+    if let Some(audit) = &empty_unified_audit {
+        scan_ineligible_or_unknown_tables_only(audit, &ineligible_tables, &mut report)?;
+    }
     for members in logs {
         let audit = &targets[members[0]].audit;
         let tables = || {
@@ -116,7 +125,7 @@ pub fn read_and_gate_with_options(
             members.iter().map(table).collect::<Result<Vec<_>>>()
         };
         let mut logged = vec![GatedTable::default(); members.len()];
-        read_log(audit, tables, &mut logged, &mut report)?;
+        read_log(audit, &ineligible_tables, tables, &mut logged, &mut report)?;
         for (&i, mut table) in members.iter().zip(logged) {
             let target = &targets[i];
             let spec = &config.tables[target.table_idx];
@@ -149,8 +158,8 @@ pub(super) fn prepare_gate(
         "mem_budget_mb must be >= 1"
     );
     ensure!(
-        spec.audit_log.is_none(),
-        "unified top-level audit_log is currently supported only in event_table mode"
+        options.max_versions_per_node != Some(0),
+        "max_versions_per_node must be >= 1 or None"
     );
     let config = read_persisted_config(index_dir)?;
     let metadata: DatasetMetadata = serde_json::from_str(&read_index_metadata(index_dir)?)?;
@@ -166,21 +175,45 @@ pub(super) fn prepare_gate(
         .with_context(|| format!("parse {}", stats_path.display()))?;
 
     let mut report = VersionsReport::new(build_id);
-    let mut audits: Vec<(&String, usize, usize, &AuditLogSpec)> = Vec::new();
-    for (name, history) in &spec.tables {
-        match check_table(name, history, &config, &ingest.stats) {
-            Ok((table, pk_idx, audit)) => {
-                let table_idx = config
-                    .tables
-                    .iter()
-                    .position(|t| std::ptr::eq(t, table))
-                    .expect("checked table is in config.tables");
-                audits.push((name, table_idx, pk_idx, audit));
+    let mut audits: Vec<(String, usize, usize, AuditLogSpec)> = Vec::new();
+    let mut ineligible_tables: HashMap<String, Refusal> = HashMap::new();
+    let unified_audit = spec.audit_log.as_ref().map(|unified| AuditLogSpec {
+        paths: unified.paths.clone(),
+        table: Some(unified.table_column.clone()),
+        key: unified.key.clone(),
+        column: unified.column.clone(),
+        old_value: unified.old_value.clone(),
+        new_value: unified.new_value.clone(),
+        changed_at: unified.changed_at.clone(),
+        ignore_unknown_tables: unified.ignore_unknown_tables,
+    });
+    if let Some(audit) = &unified_audit {
+        for (table_idx, table) in config.tables.iter().enumerate() {
+            match check_table_eligibility(&table.name, &config, &ingest.stats) {
+                Ok((_, pk_idx)) => {
+                    audits.push((table.name.clone(), table_idx, pk_idx, audit.clone()));
+                }
+                Err(refusal) => {
+                    ineligible_tables.insert(table.name.clone(), refusal);
+                }
             }
-            Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
+        }
+    } else {
+        for (name, history) in &spec.tables {
+            match check_table(name, history, &config, &ingest.stats) {
+                Ok((table, pk_idx, audit)) => {
+                    let table_idx = config
+                        .tables
+                        .iter()
+                        .position(|t| std::ptr::eq(t, table))
+                        .expect("checked table is in config.tables");
+                    audits.push((name.clone(), table_idx, pk_idx, audit.clone()));
+                }
+                Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
+            }
         }
     }
-    let mut names: HashSet<String> = audits.iter().map(|(name, _, _, _)| (*name).clone()).collect();
+    let mut names: HashSet<String> = audits.iter().map(|(name, _, _, _)| name.clone()).collect();
     if options.allow_mutable_fkeys {
         for &(_, table_idx, _, _) in &audits {
             for fk in &config.tables[table_idx].fkeys {
@@ -192,15 +225,18 @@ pub(super) fn prepare_gate(
     let index = GraphIndexReader::open_subset_without_versions(&metadata_path, index_dir, &names)?;
     let mut targets = Vec::new();
     for (name, table_idx, pk_idx, audit) in audits {
-        match stored_table(&index, name, &config.tables[table_idx]) {
+        match stored_table(&index, &name, &config.tables[table_idx]) {
             Ok(reader) => targets.push(PreparedTarget {
-                name: name.clone(),
+                name,
                 table_idx,
                 pk_idx,
-                audit: audit.clone(),
+                audit,
                 reader,
             }),
-            Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
+            Err(refusal) if unified_audit.is_some() => {
+                ineligible_tables.insert(name, refusal);
+            }
+            Err((reason, detail)) => report.refuse(reason, table_sample(&name, detail)),
         }
     }
     let mut logs: Vec<Vec<usize>> = Vec::new();
@@ -213,6 +249,11 @@ pub(super) fn prepare_gate(
             None => logs.push(vec![i]),
         }
     }
+    let empty_unified_audit = if logs.is_empty() {
+        unified_audit
+    } else {
+        None
+    };
     Ok(PreparedGate {
         config,
         metadata,
@@ -220,14 +261,23 @@ pub(super) fn prepare_gate(
         report,
         targets,
         logs,
+        ineligible_tables,
+        empty_unified_audit,
     })
 }
 
 pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> {
-    ensure!(
-        spec.audit_log.is_none(),
-        "unified top-level audit_log is currently supported only in event_table mode"
-    );
+    if spec.audit_log.is_some() {
+        let has_eligible = config
+            .tables
+            .iter()
+            .any(|t| check_table_spec(&t.name, config).is_ok());
+        ensure!(
+            has_eligible,
+            "unified top-level audit_log requires at least one node table with a non-float primary key"
+        );
+        return Ok(());
+    }
     let mut report = VersionsReport::new(String::new());
     for (name, history) in &spec.tables {
         if let Err((reason, detail)) = check_config(name, history, config) {
@@ -275,29 +325,45 @@ pub(super) fn check_table_spec<'a>(
     Ok((table, pk_idx))
 }
 
+fn duplicate_pk_count(stats: &IngestStats, name: &str) -> u64 {
+    stats
+        .pk_duplicate_counts
+        .iter()
+        .filter(|(shard, _)| shard.rsplit_once(":shard-").is_some_and(|(t, _)| t == name))
+        .map(|(_, count)| count)
+        .sum()
+}
+
+fn check_table_eligibility<'a>(
+    name: &str,
+    config: &'a GraphConfig,
+    stats: &IngestStats,
+) -> std::result::Result<(&'a TableSpec, usize), Refusal> {
+    let checked = check_table_spec(name, config)?;
+    let oversized = stats.oversized_rows_counts.get(name).copied().unwrap_or(0);
+    if oversized > 0 {
+        let detail = format!("ingest_stats.json counts {oversized} oversized rows");
+        return Err((reasons::OVERSIZED_ROWS, detail));
+    }
+    let duplicates = duplicate_pk_count(stats, name);
+    if duplicates > 0 {
+        let detail = format!("ingest_stats.json counts {duplicates} duplicate primary keys");
+        return Err((reasons::DUPLICATE_PKS, detail));
+    }
+    Ok(checked)
+}
+
 fn check_table<'a>(
     name: &str,
     history: &'a TableHistory,
     config: &'a GraphConfig,
     stats: &IngestStats,
 ) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
-    let checked = check_config(name, history, config)?;
-    let oversized = stats.oversized_rows_counts.get(name).copied().unwrap_or(0);
-    if oversized > 0 {
-        let detail = format!("ingest_stats.json counts {oversized} oversized rows");
-        return Err((reasons::OVERSIZED_ROWS, detail));
-    }
-    let duplicates: u64 = stats
-        .pk_duplicate_counts
-        .iter()
-        .filter(|(shard, _)| shard.rsplit_once(":shard-").is_some_and(|(t, _)| t == name))
-        .map(|(_, count)| count)
-        .sum();
-    if duplicates > 0 {
-        let detail = format!("ingest_stats.json counts {duplicates} duplicate primary keys");
-        return Err((reasons::DUPLICATE_PKS, detail));
-    }
-    Ok(checked)
+    let TableHistory::AuditLog(audit) = history else {
+        return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
+    };
+    let (table, pk_idx) = check_table_eligibility(name, config, stats)?;
+    Ok((table, pk_idx, audit))
 }
 
 fn stored_table(

@@ -514,26 +514,83 @@ def future_count(builder, column):
 
 
 TTGEN_CASES = (
-    ("non-label row filter", "a row filter", non_label_count, "user_id"),
-    ("stage filter", "a stage filter", entity_stage_filter, "user_id"),
-    ("entity column op outside the label", "an entity column op outside the label",
-     non_label_column, "user_id"),
-    ("non-label has_edges row filter", "a row filter", non_label_has_edges, "user_id"),
-    ("autoregression target op", "a row filter", lagged_count, None),
-    ("future_labels target op", "a row filter", future_count, None),
+    ("non-label row filter", non_label_count, "user_id"),
+    ("stage filter", entity_stage_filter, "user_id"),
+    ("entity column op outside the label", non_label_column, "user_id"),
+    ("non-label has_edges row filter", non_label_has_edges, "user_id"),
+    ("autoregression target op", lagged_count, None),
+    ("future_labels target op", future_count, None),
 )
 
 
+def _read_tt_rows(check, table, **where):
+    factor = UNIT_FACTOR[table.schema.field("TIMESTAMP").type.unit]
+    got = {}
+    for user, stamp, target, tier in zip(table.column("ENTITY1").to_pylist(),
+                                         table.column("TIMESTAMP").cast(pa.int64()).to_pylist(),
+                                         table.column("TARGET1").to_pylist(),
+                                         table.column("tier").to_pylist()):
+        key = (user, stamp // factor)
+        check.expect(key in got, False, column="duplicate row", user_id=user, tau=key[1], **where)
+        got[key] = (tier, target)
+    return got
+
+
+def ttgen_case_want(ctx, case):
+    want = {}
+    for user in sorted(ctx.oracle.base):
+        for tau in ctx.anchors:
+            if tau < ctx.signup[user]:
+                continue
+            state = ctx.oracle.state_at(user, tau)
+            tier = seed_value(state)
+            if tier is None:
+                continue
+            amounts = window_amounts(ctx, user, tau)
+            if case == "non-label row filter":
+                if not any(amount < state["score"] for amount in amounts):
+                    continue
+                target = len(amounts)
+            elif case == "stage filter":
+                if not (len(amounts) < state["score"]):
+                    continue
+                target = len(amounts)
+            elif case in ("autoregression target op", "future_labels target op"):
+                target = label_target("score", amounts, ctx.oracle.state_at(user, tau + WINDOW))
+            else:
+                target = len(amounts)
+            want[(user, tau)] = (tier, target)
+    return want
+
+
 def check_ttgen_cases(check, ctx, index_dir, mode):
-    for case, site, extend, twin in TTGEN_CASES:
+    for case, extend, twin in TTGEN_CASES:
         column = twin if mode == "twin" else "score"
         reads = f"users.{column}" if column else "no entity column"
         run = lambda: diskgraph.execute_tt_gen(
             tt_plan(ctx.anchors, active_users(), extend=lambda builder: extend(builder, column)),
             str(index_dir), "versions_e2e_cases")
-        if mode == "refused":
-            expect_refusal(check, f"ttgen, {case} reads {reads}", run,
-                           (diskgraph.DiskgraphConfigError,), f"column 'score' of table 'users' in {site}")
+        if mode == "accepted":
+            try:
+                result = run()
+            except KeyboardInterrupt:
+                raise
+            except BaseException as exc:
+                check.expect(f"{type(exc).__name__}: {exc}", "no error",
+                             case=f"ttgen, {case} reads {reads}")
+                continue
+            check.expect("no error", "no error", case=f"ttgen, {case} reads {reads}")
+            table = pq.read_table(result["tt_parquet_path"])
+            got = _read_tt_rows(check, table, case=case)
+            want = ttgen_case_want(ctx, case)
+            for key in sorted(want.keys() | got.keys()):
+                user, tau = key
+                if check.expect(key in got, key in want, case=case, column="row",
+                                user_id=user, tau=tau):
+                    check.expect(got[key][0], want[key][0], case=case, column="tier",
+                                 user_id=user, tau=tau)
+                    check.expect(got[key][1], want[key][1], case=case, column="TARGET1",
+                                 user_id=user, tau=tau)
         else:
             expect_accepted(check, f"ttgen, {case} reads {reads}", run)
 
@@ -694,7 +751,7 @@ def main():
                 run.check("ttgen.boundary_anchors", check_boundary_anchors, ctx)
                 for name, *spec in TTGEN_LABELS:
                     run.check(f"ttgen.{name}", check_ttgen, ctx, index_dir, name, *spec)
-                run.check("ttgen.cases_refused", check_ttgen_cases, ctx, index_dir, "refused")
+                run.check("ttgen.cases_accepted", check_ttgen_cases, ctx, index_dir, "accepted")
                 run.check("ttgen.twins_accepted", check_ttgen_cases, ctx, index_dir, "twin")
                 if run.check("runtime_index.task_dataset", build_runtime_task, ctx,
                              index_dir).error is None:

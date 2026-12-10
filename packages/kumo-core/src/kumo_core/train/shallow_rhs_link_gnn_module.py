@@ -12,7 +12,10 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
-from kumo_core.diskgraph.stores import anchored_feature_store
+from kumo_core.diskgraph.stores import (
+    anchored_feature_store,
+    table_has_versioned_features,
+)
 from kumo_core.train.base_link_module import (
     DEFAULT_LR_SCHEDULER,
     DEFAULT_LR_SCHEDULER_INTERVAL,
@@ -417,26 +420,21 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
     # Training Callbacks ######################################################
 
     def _rhs_has_versioned_features(self) -> bool:
-        """Return True iff the RHS table has versioned (changed) columns."""
+        """Return True iff the RHS table has versioned (changed) columns.
+
+        Fails closed: if a DiskGraph ``index_path`` is present and
+        ``diskgraph.versioned_tables_info`` raises, the exception propagates
+        rather than silently falling back to non-versioned behavior.
+        """
         cached = getattr(self, '_rhs_versioned_cache', None)
         if cached is not None:
             return cached
-        is_versioned = False
         fs = getattr(self.datamodule, 'feature_store', None)
         index_path = getattr(fs, '_index_path', None)
-        if isinstance(index_path, str):
-            try:
-                import json
-                import diskgraph
-
-                info_fn = getattr(diskgraph, 'versioned_tables_info', None)
-                if info_fn is not None:
-                    payload = json.loads(info_fn(index_path))
-                    entry = (payload.get('tables') or {}).get(self.rhs_name)
-                    if isinstance(entry, dict) and entry.get('changed_columns'):
-                        is_versioned = True
-            except Exception:
-                is_versioned = False
+        is_versioned = (
+            table_has_versioned_features(index_path, self.rhs_name)
+            if isinstance(index_path, str) else False
+        )
         self._rhs_versioned_cache = is_versioned
         return is_versioned
 
@@ -445,6 +443,9 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
 
         Returns ``None`` for static link prediction so unanchored reads of
         changed columns on versioned RHS tables continue to fail closed.
+        For ``VAL`` and ``TEST`` on versioned RHS tables, anchors at the stage
+        minimum (rather than stage maximum) so earlier eval seeds never score
+        against future RHS state.
         """
         if self.task_type != TaskType.TEMPORAL_LINK_PREDICTION:
             return None
@@ -458,10 +459,40 @@ class ShallowRHSLinkGNNLightningModule(BaseLinkLightningModule):
                 if rng is not None:
                     return int(rng[0])
             return getattr(dm, 'train_time', None)
-        if stage == TrainingStage.VAL:
-            return getattr(dm, 'val_time', None)
-        if stage == TrainingStage.TEST:
-            return getattr(dm, 'test_time', None)
+        if stage in (TrainingStage.VAL, TrainingStage.TEST):
+            if self._rhs_has_versioned_features():
+                rng = getattr(dm, '_stage_time_dict', {}).get(stage)
+                if rng is not None:
+                    min_t, max_t = int(rng[0]), int(rng[1])
+                    if min_t != max_t:
+                        warned = getattr(self, '_warned_eval_rhs_anchor_stages',
+                                         None)
+                        if warned is None:
+                            warned = set()
+                            self._warned_eval_rhs_anchor_stages = warned
+                        if stage not in warned:
+                            warned.add(stage)
+                            logger.warning(
+                                "ShallowRHS/Hybrid %s evaluation spans "
+                                "multiple anchor timestamps (%d..%d) for "
+                                "versioned RHS table %r; anchoring RHS "
+                                "features to the stage minimum (%d) to "
+                                "prevent future RHS leakage into earlier eval "
+                                "seeds. Use LinkPredOutputType.TWO_TOWER or "
+                                "single-anchor evaluation for exact per-seed "
+                                "RHS features.",
+                                stage.value,
+                                min_t,
+                                max_t,
+                                self.rhs_name,
+                                min_t,
+                            )
+                    return min_t
+            return getattr(
+                dm,
+                'val_time' if stage == TrainingStage.VAL else 'test_time',
+                None,
+            )
         if stage == TrainingStage.PRED:
             return getattr(dm, 'predict_time', None)
         return None

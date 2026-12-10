@@ -134,7 +134,48 @@ def _warn_if_network_scratch(root: Path) -> None:
 
 _LOW_FK_MATCH_RATE = 0.5
 _VALID_HISTORY_MODES = frozenset({'versions', 'event_table'})
+_DEFAULT_MAX_VERSIONS_PER_NODE = 50
 _EVENT_TABLE_GRAPH_CONFIG_FILE = '_event_table_graph_config.json'
+
+
+def _validate_history_options(
+    history: Optional[Union[Dict[str, Any], str]],
+    history_mode: Literal['versions', 'event_table'],
+    allow_mutable_fkeys: bool,
+    max_versions_per_node: Optional[int],
+    mem_budget_mb: Optional[int],
+) -> None:
+    if history_mode not in _VALID_HISTORY_MODES:
+        raise ValueError(
+            f"Invalid history_mode {history_mode!r}; expected one of "
+            f"{sorted(_VALID_HISTORY_MODES)}")
+    if max_versions_per_node is not None:
+        if (isinstance(max_versions_per_node, bool)
+                or not isinstance(max_versions_per_node, int)
+                or max_versions_per_node < 1):
+            raise ValueError(
+                "max_versions_per_node must be an integer >= 1 or None; "
+                f"got {max_versions_per_node!r}")
+    if mem_budget_mb is not None:
+        if (isinstance(mem_budget_mb, bool)
+                or not isinstance(mem_budget_mb, int)
+                or mem_budget_mb < 1):
+            raise ValueError(
+                "mem_budget_mb must be an integer >= 1 or None; "
+                f"got {mem_budget_mb!r}")
+    if history is None:
+        if history_mode != 'versions':
+            raise ValueError(
+                "history_mode can only be set when history is provided; "
+                f"got history_mode={history_mode!r} with history=None")
+        if allow_mutable_fkeys:
+            raise ValueError(
+                "allow_mutable_fkeys=True requires history to be provided")
+    elif (history_mode == 'event_table'
+          and max_versions_per_node != _DEFAULT_MAX_VERSIONS_PER_NODE):
+        raise ValueError(
+            "max_versions_per_node is only supported when "
+            "history_mode='versions'")
 
 
 def _normalize_history(
@@ -1096,6 +1137,8 @@ class Graph:
                  history: Optional[Union[Dict[str, Any], str]] = None,
                  history_mode: Literal['versions', 'event_table'] = 'versions',
                  allow_mutable_fkeys: bool = False,
+                 max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+                 mem_budget_mb: Optional[int] = None,
                  ) -> GraphSnapshot:
         r"""Materialize this graph: read each table's connector, run the
         result through `kumo-core` to build column stats and the on-disk
@@ -1117,12 +1160,17 @@ class Graph:
                 SQL text.
             callbacks: called with each progress `Event`.
             history: optional audit-log history specification (dict or JSON
-                string) for temporal cell/FK versioning (always built under
-                bounded RAM).
+                string) for temporal cell/FK versioning.
             history_mode: ``"versions"`` (in-place temporal sidecar; default)
                 or ``"event_table"`` (materialized ``T__events`` tables).
             allow_mutable_fkeys: whether to allow foreign-key mutations in
                 ``history``.
+            max_versions_per_node: maximum versioned changes allowed per node
+                in ``"versions"`` mode (default ``50``); pass ``None`` to
+                disable the cap, or a positive integer ``>= 1`` to adjust it.
+            mem_budget_mb: optional memory budget in MiB for the audit-log
+                spill pass in ``build_versions`` / ``materialize_event_tables``
+                (must be ``>= 1`` when set).
         """
         from kumo.engine._compute_cluster import compute_cluster
 
@@ -1140,6 +1188,8 @@ class Graph:
                 history=history,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
             )
         with scoped_scratch_dir(get_scratch_dir().resolve()):
             return self._snapshot_in_root(
@@ -1150,6 +1200,8 @@ class Graph:
                 history=history,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
             )
 
     def _snapshot_in_root(
@@ -1163,20 +1215,17 @@ class Graph:
             history: Optional[Union[Dict[str, Any], str]] = None,
             history_mode: Literal['versions', 'event_table'] = 'versions',
             allow_mutable_fkeys: bool = False,
+            max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+            mem_budget_mb: Optional[int] = None,
     ) -> GraphSnapshot:
         validate_timestamp_precision(timestamp_precision)
-        if history_mode not in _VALID_HISTORY_MODES:
-            raise ValueError(
-                f"Invalid history_mode {history_mode!r}; expected one of "
-                f"{sorted(_VALID_HISTORY_MODES)}")
-        if history is None:
-            if history_mode != 'versions':
-                raise ValueError(
-                    "history_mode can only be set when history is provided; "
-                    f"got history_mode={history_mode!r} with history=None")
-            if allow_mutable_fkeys:
-                raise ValueError(
-                    "allow_mutable_fkeys=True requires history to be provided")
+        _validate_history_options(
+            history,
+            history_mode,
+            allow_mutable_fkeys,
+            max_versions_per_node,
+            mem_budget_mb,
+        )
         history_json = _normalize_history(history)
         self.validate()
         for table in self._named_tables.values():
@@ -1232,6 +1281,8 @@ class Graph:
                 history_json=history_json,
                 history_mode=history_mode,
                 allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+                mem_budget_mb=mem_budget_mb,
             )
         if settings is not None and settings.wants('snapshot'):
             try:
@@ -1282,7 +1333,9 @@ class Graph:
             timed: bool = False,
             history_json: Optional[str] = None,
             history_mode: Literal['versions', 'event_table'] = 'versions',
-            allow_mutable_fkeys: bool = False) -> GraphSnapshot:
+            allow_mutable_fkeys: bool = False,
+            max_versions_per_node: Optional[int] = _DEFAULT_MAX_VERSIONS_PER_NODE,
+            mem_budget_mb: Optional[int] = None) -> GraphSnapshot:
         r"""`snapshot()`'s body, run under its `FileLock`. Not meant to be
         called on its own -- `persist_dir`, unlike everything else here,
         isn't a pure function of `self` alone (it's `snapshot()`'s lock key,
@@ -1293,7 +1346,10 @@ class Graph:
             DiskgraphIngestSpec,
             execute_diskgraph_ingest,
         )
-        from kumo_core.diskgraph.runner import IngestExecutionConfig
+        from kumo_core.diskgraph.runner import (
+            IngestExecutionConfig,
+            persisted_ingest_config_path,
+        )
         from kumo_core.diskgraph.snapshot import (
             DiskgraphIngestResult,
             DiskgraphSnapshotHandle,
@@ -1381,6 +1437,7 @@ class Graph:
                             'history_files': history_files,
                             'history_mode': history_mode,
                             'allow_mutable_fkeys': bool(allow_mutable_fkeys),
+                            'max_versions_per_node': max_versions_per_node,
                         },
                         sort_keys=True,
                         separators=(',', ':'),
@@ -1426,6 +1483,7 @@ class Graph:
                         )
                         existing = None
             private_staging_dir: Optional[Path] = None
+            private_staging_ingest_config: Optional[Path] = None
             try:
                 if existing is None:
                     if history_json is not None:
@@ -1441,6 +1499,9 @@ class Graph:
                                 dir=str(staging_parent),
                                 prefix=f'.{data_version[:16]}.history-staging-',
                             )
+                        )
+                        private_staging_ingest_config = (
+                            persisted_ingest_config_path(private_staging_dir)
                         )
                         output_dir = private_staging_dir
                     else:
@@ -1496,6 +1557,7 @@ class Graph:
                                     json.dumps(base_ingest_config),
                                     history_json,
                                     event_tables_dir,
+                                    mem_budget_mb=mem_budget_mb,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
                                 )
                             except diskgraph.DiskgraphDataError as exc:
@@ -1554,6 +1616,8 @@ class Graph:
                                     str(output_dir),
                                     history_json,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
+                                    mem_budget_mb=mem_budget_mb,
+                                    max_versions_per_node=max_versions_per_node,
                                 )
                             except diskgraph.DiskgraphDataError as exc:
                                 raise _versions_refusal_error(
@@ -1563,6 +1627,14 @@ class Graph:
                                 raise ValueError(
                                     _format_versions_refusal(
                                         'build_versions', report))
+                            skipped_rows = report.get('skipped_rows') or 0
+                            if skipped_rows > 0:
+                                logger.warning(
+                                    'Graph.snapshot: build_versions skipped '
+                                    '%d audit row(s) referencing unknown '
+                                    'tables because ignore_unknown_tables=True',
+                                    skipped_rows,
+                                )
 
                 snapshot_id = _snapshot_id(graph_key, data_version)
                 build = None if started is None or existing is not None else (
@@ -1580,6 +1652,12 @@ class Graph:
                 if private_staging_dir is not None:
                     shutil.rmtree(private_staging_dir, ignore_errors=True)
                 raise
+            finally:
+                if private_staging_ingest_config is not None:
+                    try:
+                        private_staging_ingest_config.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
             _warn_ingest_data_loss(result, effective_graph_config)
             if events is not None:

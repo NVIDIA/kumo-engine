@@ -170,14 +170,28 @@ def test_versions_mutable_foreign_key_end_to_end_pit_traversal(tmp_path):
 
     bv_idx = tmp_path / "ver_build_versions_idx"
     diskgraph.ingest(cfg, str(bv_idx))
-    protected = {"edges.bin", "offsets.bin", "index_metadata.json"}
+    protected = {"edges.bin", "offsets.bin"}
     base_before = _tree_bytes(bv_idx, names=protected)
     assert {p.name for p in base_before} == protected
+    orig_meta = json.loads((bv_idx / "index_metadata.json").read_text())
 
     with pytest.raises(diskgraph.DiskgraphDataError):
         diskgraph.build_versions(str(bv_idx), hist)
     assert json.loads(diskgraph.build_versions(str(bv_idx), hist, allow_mutable_fkeys=True))["status"] == "ok"
     assert _tree_bytes(bv_idx, names=protected, exclude_versions=True) == base_before
+
+    stub = json.loads((bv_idx / "index_metadata.json").read_text())
+    assert stub["format_version"] == 2
+    assert stub["metadata_file"] == "index_metadata.v2.json"
+    assert stub["index_build_id"] == orig_meta["index_build_id"]
+    assert stub["required_features"] == ["versions/v2", "edge_versions/v1"]
+    assert "node_types" not in stub
+
+    v2_meta = json.loads((bv_idx / "index_metadata.v2.json").read_text())
+    assert v2_meta["index_build_id"] == orig_meta["index_build_id"]
+    assert v2_meta["required_features"] == ["versions/v2", "edge_versions/v1"]
+    assert v2_meta["node_types"] == orig_meta["node_types"]
+    assert v2_meta["edge_relations"] == orig_meta["edge_relations"]
 
     iwh_idx = tmp_path / "ver_iwh_idx"
     iwh_res = json.loads(diskgraph.ingest_with_history(cfg, hist, str(iwh_idx), mode="versions", allow_mutable_fkeys=True))

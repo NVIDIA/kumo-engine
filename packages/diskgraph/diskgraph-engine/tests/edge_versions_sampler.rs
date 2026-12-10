@@ -237,6 +237,7 @@ impl EdgeVersionsFixture {
             dataset_name: "edge_versions_sampler".into(),
             index_build_id: Some(BUILD_ID.into()),
             parent_index_build_id: None,
+            required_features: Vec::new(),
             node_types: node_types.clone(),
             edge_relations: edge_relations.clone(),
             timestamp_unit: TimeUnit::Seconds,

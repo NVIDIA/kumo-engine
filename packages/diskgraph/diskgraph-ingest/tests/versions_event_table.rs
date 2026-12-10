@@ -21,7 +21,7 @@ use arrow_buffer::i256;
 use diskgraph_index::graph::GraphIndexReader;
 use diskgraph_ingest::graph_config::{DirectionSpec, GraphConfig, TableSpec};
 use diskgraph_ingest::versions::{
-    materialize_event_tables, precheck_history, read_and_gate, reasons, EventTableBaseState,
+    materialize_event_tables, precheck_history, reasons, EventTableBaseState,
     EventTableOptions, HistorySpec, VersionsGateError, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
@@ -343,8 +343,8 @@ fn unified_multi_table_audit_log_mixed_pk_types_and_ignore_unknown() -> Result<(
     ])?;
 
     let strict_spec = unified_spec(&[&audit_p], false)?;
-    assert!(precheck_history(&config, &strict_spec).unwrap_err().to_string().contains("event_table mode"));
-    assert!(read_and_gate(dir.path(), &strict_spec).unwrap_err().to_string().contains("event_table mode"));
+    // Unified top-level audit_log is now supported in both versions and event_table modes.
+    precheck_history(&config, &strict_spec)?;
     assert_eq!(
         assert_refused(&config, &strict_spec, &dir.path().join("strict_out"), &EventTableOptions::default(), reasons::UNKNOWN_TABLE),
         2

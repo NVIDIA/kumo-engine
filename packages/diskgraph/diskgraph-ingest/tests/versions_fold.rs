@@ -22,7 +22,8 @@ use diskgraph_ingest::snapshot_mirror::{
 };
 use diskgraph_ingest::success_marker::SUCCESS_MARKER_FILENAME;
 use diskgraph_ingest::versions::{
-    build_versions, reasons, HistorySpec, VersionsGateError, VersionsReport, VersionsStatus,
+    build_versions, build_versions_with_options, mark_index_pending_versions, reasons,
+    HistorySpec, VersionsGateError, VersionsOptions, VersionsReport, VersionsStatus,
 };
 use diskgraph_ingest::{ingest_with_stats_from_source, Dest, IngestOptions};
 use diskgraph_rowpack::{ColumnEncoding, RowPackEncoder, RowPackScratch, StringEncoding, ValueRef};
@@ -127,6 +128,14 @@ impl Fixture {
     }
 
     fn build_shared(&self, logs: &[SharedLog]) -> Result<VersionsReport> {
+        self.build_shared_with_ignore(logs, false)
+    }
+
+    fn build_shared_with_ignore(
+        &self,
+        logs: &[SharedLog],
+        ignore_unknown_tables: bool,
+    ) -> Result<VersionsReport> {
         let mut spec = json!({"tables": {}});
         for &(file, tables, rows) in logs {
             let path = self.dir.path().join(file);
@@ -137,6 +146,9 @@ impl Fixture {
             write_parquet(&path, columns)?;
             let mut audit_log = audit_log(&path);
             audit_log["table"] = json!("table_name");
+            if ignore_unknown_tables {
+                audit_log["ignore_unknown_tables"] = json!(true);
+            }
             for &table in tables {
                 spec["tables"][table] = json!({"audit_log": audit_log});
             }
@@ -671,7 +683,18 @@ fn fold_routes_one_shared_audit_log_by_table() -> Result<()> {
         ("staff", (1, "name", Some("anna"), Some("ann"), T1 * 1000)),
         ("staff", (2, "score", Some("2.5"), Some("1.5"), T2 * 1000)),
     ];
-    let report = fx.build_shared(&[("audit.parquet", &["staff", "users"], &rows)])?;
+    // Default fails closed when an audit row names an unrecognized table ("orders").
+    let err = fx
+        .build_shared(&[("audit.parquet", &["staff", "users"], &rows)])
+        .unwrap_err();
+    let refused = err.downcast::<VersionsGateError>()?.0;
+    assert_eq!(refused.status, VersionsStatus::Refused);
+    assert!(refused.refusals.contains_key(reasons::UNKNOWN_TABLE_IN_AUDIT));
+    assert_eq!(refused.refusals[reasons::UNKNOWN_TABLE_IN_AUDIT].count, 1);
+
+    // Explicit opt-in skips unrecognized tables and counts them in skipped_rows.
+    let report =
+        fx.build_shared_with_ignore(&[("audit.parquet", &["staff", "users"], &rows)], true)?;
     let tables = serde_json::to_value(&report.tables)?;
     let want = json!({"staff": {"changes": 2, "nodes": 2}, "users": {"changes": 1, "nodes": 1}});
     assert_eq!(tables, want);
@@ -1125,5 +1148,146 @@ fn fold_counts_replaced_values_across_the_chunks_of_a_shard() -> Result<()> {
         let row = row_at(&accounts, node(&accounts, &id.to_string())?, T1 - 1)?;
         assert_eq!(row["tier"], json!("bronze"), "node {id}");
     }
+    Ok(())
+}
+
+#[test]
+fn fold_writes_fail_closed_v2_metadata_and_refuses_missing_sidecar() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("users")])?;
+    let changes = [(1, "name", Some("anna"), Some("ann"), T1 * 1000)];
+    fx.build("users", &changes)?;
+
+    // Old readers parsing index_metadata.json directly as DatasetMetadata must fail closed.
+    let raw_stub = fs::read(fx.index.join("index_metadata.json"))?;
+    assert!(serde_json::from_slice::<diskgraph_core::metadata::DatasetMetadata>(&raw_stub).is_err());
+    let stub: Value = serde_json::from_slice(&raw_stub)?;
+    assert_eq!(stub["format_version"], json!(2));
+    assert_eq!(stub["required_features"], json!(["versions/v2"]));
+
+    // Full v2 metadata exists and is listed in _MANIFEST.json.
+    let v2 = read_json(&fx.index.join("index_metadata.v2.json"))?;
+    assert_eq!(v2["required_features"], json!(["versions/v2"]));
+    assert_manifest_lists_every_file(&fx.index)?;
+
+    // Removing versions/manifest.json must fail closed instead of silently serving latest values.
+    fs::remove_file(fx.index.join("versions/manifest.json"))?;
+    let err = fx.open().err().expect("missing versions manifest must fail closed");
+    assert!(err.to_string().contains("versions/v2"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn pending_versions_marker_refuses_open_until_build_completes() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("users")])?;
+    mark_index_pending_versions(&fx.index)?;
+    let err = fx.open().err().expect("pending versions index must refuse open");
+    assert!(err.to_string().contains("versions/v2"), "{err:#}");
+
+    // build_versions can still complete the pending index without re-ingesting.
+    let changes = [(1, "name", Some("anna"), Some("ann"), T1 * 1000)];
+    fx.build("users", &changes)?;
+    let reader = fx.open()?;
+    let users = reader.table("users").expect("users table");
+    let row = row_at(&users, node(&users, "1")?, T1 - 1)?;
+    assert_eq!(row["name"], json!("anna"));
+    Ok(())
+}
+
+#[test]
+fn fold_supports_unified_top_level_audit_log() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("staff"), users_table("users")])?;
+    let rows = [
+        ("users", (1, "score", Some("2.0"), Some("1.0"), T1 * 1000)),
+        ("orders", (1, "total", Some("5"), Some("6"), T1 * 1000)),
+        ("staff", (1, "name", Some("anna"), Some("ann"), T1 * 1000)),
+    ];
+    let path = fx.dir.path().join("unified.parquet");
+    let changes: Vec<Change> = rows.iter().map(|r| r.1).collect();
+    let mut columns = audit_columns(&changes);
+    let names: DictionaryArray<Int32Type> = rows.iter().map(|r| r.0).collect();
+    columns.push(("tbl", Arc::new(names)));
+    write_parquet(&path, columns)?;
+
+    let make_spec = |ignore: bool| {
+        json!({
+            "audit_log": {
+                "paths": [path.to_str().unwrap()],
+                "table_column": "tbl",
+                "key": "key",
+                "column": "column_name",
+                "old_value": "old_value",
+                "new_value": "new_value",
+                "changed_at": "changed_at",
+                "ignore_unknown_tables": ignore,
+            }
+        })
+        .to_string()
+    };
+
+    let err = build_versions(&fx.index, &HistorySpec::from_json(&make_spec(false))?).unwrap_err();
+    let refused = err.downcast::<VersionsGateError>()?.0;
+    assert!(refused.refusals.contains_key(reasons::UNKNOWN_TABLE_IN_AUDIT));
+
+    let report = build_versions(&fx.index, &HistorySpec::from_json(&make_spec(true))?)?;
+    assert_eq!(report.skipped_rows, 1);
+    let reader = fx.open()?;
+    let staff = reader.table("staff").expect("staff");
+    let users = reader.table("users").expect("users");
+    assert_eq!(row_at(&staff, node(&staff, "1")?, T1 - 1)?["name"], json!("anna"));
+    assert_eq!(row_at(&users, node(&users, "1")?, T1 - 1)?["score"], json!(2.0));
+    Ok(())
+}
+
+#[test]
+fn fold_enforces_default_max_versions_per_node_and_allows_override() -> Result<()> {
+    let fx = Fixture::new(vec![users_table("users")])?;
+    // 51 distinct change ticks on node 1 ending at stored value "ann".
+    let mut changes: Vec<(i64, &'static str, Option<String>, Option<String>, i64)> = Vec::new();
+    for i in 0..51usize {
+        let old = format!("v{i}");
+        let new = if i == 50 {
+            "ann".to_string()
+        } else {
+            format!("v{}", i + 1)
+        };
+        changes.push((1, "name", Some(old), Some(new), (T1 + i as i64) * 1000));
+    }
+    let path = fx.dir.path().join("many.parquet");
+    let keys = Int64Array::from_iter_values(changes.iter().map(|c| c.0));
+    let cols = strings(changes.iter().map(|c| Some(c.1)).collect());
+    let olds = strings(changes.iter().map(|c| c.2.as_deref()).collect());
+    let news = strings(changes.iter().map(|c| c.3.as_deref()).collect());
+    let times = TimestampMillisecondArray::from_iter_values(changes.iter().map(|c| c.4));
+    write_parquet(
+        &path,
+        vec![
+            ("key", Arc::new(keys) as ArrayRef),
+            ("column_name", cols),
+            ("old_value", olds),
+            ("new_value", news),
+            ("changed_at", Arc::new(times)),
+        ],
+    )?;
+    let spec = HistorySpec::from_json(
+        &json!({"tables": {"users": {"audit_log": audit_log(&path)}}}).to_string(),
+    )?;
+
+    // Default cap (50) refuses 51 versions.
+    let err = build_versions(&fx.index, &spec).unwrap_err();
+    let refused = err.downcast::<VersionsGateError>()?.0;
+    assert_eq!(refused.status, VersionsStatus::Refused);
+    assert!(refused.refusals.contains_key(reasons::TOO_MANY_VERSIONS_PER_NODE));
+
+    // Explicit override (None or Some(60)) succeeds.
+    let opts = VersionsOptions {
+        max_versions_per_node: None,
+        ..Default::default()
+    };
+    let report = build_versions_with_options(&fx.index, &spec, &opts)?;
+    assert_eq!(report.status, VersionsStatus::Ok);
+    let reader = fx.open()?;
+    let users = reader.table("users").expect("users");
+    assert_eq!(row_at(&users, node(&users, "1")?, T1 - 1)?["name"], json!("v0"));
+    assert_eq!(row_at(&users, node(&users, "1")?, T1 + 25)?["name"], json!("v26"));
     Ok(())
 }

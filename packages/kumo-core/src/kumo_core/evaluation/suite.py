@@ -602,27 +602,58 @@ class MetricStore(torch.nn.Module):
                 from kumo_core.diskgraph.stores import (
                     _normalize_anchor_ns,
                     anchored_feature_store,
+                    table_has_versioned_features,
                 )
                 is_temporal_lp = (getattr(module, 'task_type', None)
                                   == TaskType.TEMPORAL_LINK_PREDICTION)
                 stage_anchors: dict[TrainingStage, int | None] = {}
                 if is_temporal_lp:
                     dm = module.datamodule
-                    fallback_anchor = None
-                    for attr in ('train_time', 'val_time', 'test_time'):
-                        cand = getattr(dm, attr, None)
-                        if cand is not None:
-                            fallback_anchor = _normalize_anchor_ns(cand)
-                            break
+                    rhs_is_versioned = table_has_versioned_features(
+                        getattr(feature_store, '_index_path', None),
+                        table_name,
+                    )
+                    stage_time_dict = getattr(dm, '_stage_time_dict', None) or {}
+                    resolved_stage_anchors: dict[TrainingStage, int | None] = {}
                     for stg, attr in (
                         (TrainingStage.TRAIN, 'train_time'),
                         (TrainingStage.VAL, 'val_time'),
                         (TrainingStage.TEST, 'test_time'),
                     ):
-                        cand = getattr(dm, attr, None)
+                        rng = stage_time_dict.get(stg) if rhs_is_versioned else None
+                        if rng is not None:
+                            min_t, max_t = int(rng[0]), int(rng[1])
+                            if (min_t != max_t
+                                    and stg in (TrainingStage.VAL,
+                                                TrainingStage.TEST)):
+                                logger.warning(
+                                    "LinkPredDiversity for %s spans multiple "
+                                    "anchor timestamps (%d..%d) for versioned "
+                                    "RHS table %r; anchoring RHS diversity "
+                                    "features to the stage minimum (%d) to "
+                                    "prevent future RHS leakage into earlier "
+                                    "eval seeds.",
+                                    stg.value,
+                                    min_t,
+                                    max_t,
+                                    table_name,
+                                    min_t,
+                                )
+                            resolved_stage_anchors[stg] = min_t
+                        else:
+                            cand = getattr(dm, attr, None)
+                            resolved_stage_anchors[stg] = (
+                                _normalize_anchor_ns(cand)
+                                if cand is not None else None
+                            )
+                    fallback_anchor = next(
+                        (a for a in resolved_stage_anchors.values()
+                         if a is not None),
+                        None,
+                    )
+                    for stg, anchor in resolved_stage_anchors.items():
                         stage_anchors[stg] = (
-                            _normalize_anchor_ns(cand)
-                            if cand is not None else fallback_anchor
+                            anchor if anchor is not None else fallback_anchor
                         )
                 else:
                     for stg in TrainingStage.list_stages():

@@ -1726,22 +1726,29 @@ fn parse_history(history_json: &str) -> PyResult<diskgraph_ingest::versions::His
 }
 
 #[pyfunction]
-#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false, mem_budget_mb=None))]
+#[pyo3(signature = (index_dir, history_json, allow_mutable_fkeys=false, mem_budget_mb=None, max_versions_per_node=Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE)))]
 fn build_versions(
     py: Python<'_>,
     index_dir: &str,
     history_json: &str,
     allow_mutable_fkeys: bool,
     mem_budget_mb: Option<usize>,
+    max_versions_per_node: Option<usize>,
 ) -> PyResult<String> {
     if mem_budget_mb == Some(0) {
         return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
+    }
+    if max_versions_per_node == Some(0) {
+        return Err(DiskgraphConfigError::new_err(
+            "max_versions_per_node must be >= 1 or None",
+        ));
     }
     let spec = parse_history(history_json)?;
     let index_dir = std::path::Path::new(index_dir);
     let options = diskgraph_ingest::versions::VersionsOptions {
         allow_mutable_fkeys,
         mem_budget_mb,
+        max_versions_per_node,
     };
     let report = py
         .detach(|| {
@@ -1808,6 +1815,7 @@ fn materialize_event_tables(
     partitions=None,
     mem_budget_mb=None,
     allow_mutable_fkeys=false,
+    max_versions_per_node=Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE),
     **kwargs
 ))]
 #[allow(clippy::too_many_arguments)]
@@ -1823,6 +1831,7 @@ fn ingest_with_history(
     partitions: Option<usize>,
     mem_budget_mb: Option<usize>,
     allow_mutable_fkeys: bool,
+    max_versions_per_node: Option<usize>,
     kwargs: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<String> {
     if mode == "versions" {
@@ -1869,21 +1878,38 @@ fn ingest_with_history(
             if mem_budget_mb == Some(0) {
                 return Err(DiskgraphConfigError::new_err("mem_budget_mb must be >= 1"));
             }
+            if max_versions_per_node == Some(0) {
+                return Err(DiskgraphConfigError::new_err(
+                    "max_versions_per_node must be >= 1 or None",
+                ));
+            }
             diskgraph_ingest::versions::precheck_history(&config, &spec)
                 .map_err(map_anyhow_err)?;
             let stats: String = wrap_pyfunction!(ingest, py)?
                 .call((config_json, output_dir), kwargs)?
                 .extract()?;
+            diskgraph_ingest::versions::mark_index_pending_versions(std::path::Path::new(
+                output_dir,
+            ))
+            .map_err(map_anyhow_err)?;
             let versions = build_versions(
                 py,
                 output_dir,
                 history_json,
                 allow_mutable_fkeys,
                 mem_budget_mb,
+                max_versions_per_node,
             )?;
             Ok(format!(r#"{{"ingest":{stats},"versions":{versions}}}"#))
         }
         "event_table" => {
+            if max_versions_per_node
+                != Some(diskgraph_ingest::versions::DEFAULT_MAX_VERSIONS_PER_NODE)
+            {
+                return Err(DiskgraphConfigError::new_err(
+                    "max_versions_per_node is supported only in mode='versions'",
+                ));
+            }
             let base_state = diskgraph_ingest::versions::EventTableBaseState::from_str_name(
                 base_state.unwrap_or("latest"),
             )
@@ -2319,6 +2345,28 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
     let root = std::path::Path::new(index_dir);
     let mut tables: BTreeMap<String, TableInfo> = BTreeMap::new();
 
+    let mut required_features: Vec<String> = Vec::new();
+    let resolved_meta = diskgraph_core::metadata::resolve_metadata_path(
+        &root.join(diskgraph_core::metadata::INDEX_METADATA_FILENAME),
+    );
+    if let Ok(meta_bytes) = std::fs::read(&resolved_meta) {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&meta_bytes) {
+            if let Some(arr) = val.get("required_features").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        required_features.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let requires_versions = required_features
+        .iter()
+        .any(|f| f == diskgraph_core::metadata::FEATURE_VERSIONS_V2);
+    let requires_edge_versions = required_features
+        .iter()
+        .any(|f| f == diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1);
+
     let versions_manifest_path = root.join(VERSIONS_DIR).join(VERSIONS_MANIFEST_FILENAME);
     match std::fs::read(&versions_manifest_path) {
         Ok(bytes) => {
@@ -2346,7 +2394,15 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
                 }
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if requires_versions {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "index requires feature '{}' but {} is missing",
+                    diskgraph_core::metadata::FEATURE_VERSIONS_V2,
+                    versions_manifest_path.display()
+                )));
+            }
+        }
         Err(err) => {
             return Err(DiskgraphSystemError::new_err(format!(
                 "failed to read {}: {err}",
@@ -2397,7 +2453,15 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
                 }
             }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if requires_edge_versions {
+                return Err(DiskgraphDataError::new_err(format!(
+                    "index requires feature '{}' but {} is missing",
+                    diskgraph_core::metadata::FEATURE_EDGE_VERSIONS_V1,
+                    edge_manifest_path.display()
+                )));
+            }
+        }
         Err(err) => {
             return Err(DiskgraphSystemError::new_err(format!(
                 "failed to read {}: {err}",

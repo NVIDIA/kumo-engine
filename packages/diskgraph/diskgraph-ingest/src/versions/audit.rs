@@ -778,6 +778,7 @@ fn decode_spill_records(
 pub(super) fn read_log_streaming<'a>(
     audit: &AuditLogSpec,
     members: &[usize],
+    ineligible: &std::collections::HashMap<String, Refusal>,
     tables: impl Fn() -> Result<Vec<AuditTable<'a>>> + Sync + Send,
     collector: &AuditSpillCollector,
     report: &mut VersionsReport,
@@ -836,6 +837,7 @@ pub(super) fn read_log_streaming<'a>(
                     audit,
                     path,
                     (metadata, *group, *first_row),
+                    ineligible,
                     tables,
                     &acc.member_offsets,
                     &mut acc.local_buckets,
@@ -874,6 +876,7 @@ fn read_group_streaming(
     audit: &AuditLogSpec,
     path: &str,
     (metadata, group, mut row_order): (&ArrowReaderMetadata, usize, u64),
+    ineligible: &std::collections::HashMap<String, Refusal>,
     tables: &mut [AuditTable<'_>],
     member_offsets: &[usize],
     local_buckets: &mut [(usize, Vec<u8>, u64)],
@@ -908,12 +911,15 @@ fn read_group_streaming(
         let plain = (0..arrays.len()).map(|role| tables[0].access.array(role).cloned());
         let plain = plain.collect::<Result<Vec<_>>>()?;
         for row in 0..batch.num_rows() {
-            let target = if audit.table.is_some() {
+            let (target, table_name) = if audit.table.is_some() {
                 let name = text_at(&plain[5], row)
                     .with_context(|| format!("audit log {path} table column"))?;
-                tables.iter().position(|table| Some(table.name) == name)
+                (
+                    tables.iter().position(|table| Some(table.name) == name),
+                    name,
+                )
             } else {
-                Some(0)
+                (Some(0), None)
             };
             match target {
                 Some(i) => {
@@ -939,7 +945,38 @@ fn read_group_streaming(
                         *local_bytes = 0;
                     }
                 }
-                None => report.skipped_rows += 1,
+                None => {
+                    if let Some((reason, detail)) =
+                        table_name.and_then(|name| ineligible.get(name))
+                    {
+                        report.refuse(
+                            reason,
+                            RefusalSample {
+                                table: table_name.unwrap_or("<null>").to_string(),
+                                key: None,
+                                column: None,
+                                changed_at: None,
+                                detail: detail.clone(),
+                            },
+                        );
+                    } else if audit.ignore_unknown_tables {
+                        report.skipped_rows += 1;
+                    } else {
+                        let raw_name = table_name.unwrap_or("<null>");
+                        report.refuse(
+                            reasons::UNKNOWN_TABLE_IN_AUDIT,
+                            RefusalSample {
+                                table: raw_name.to_string(),
+                                key: None,
+                                column: None,
+                                changed_at: None,
+                                detail: format!(
+                                    "audit log {path} row names table '{raw_name}' which is not in the history spec"
+                                ),
+                            },
+                        );
+                    }
+                }
             }
             row_order += 1;
         }
@@ -947,8 +984,69 @@ fn read_group_streaming(
     Ok(())
 }
 
+pub(super) fn scan_ineligible_or_unknown_tables_only(
+    audit: &AuditLogSpec,
+    ineligible: &std::collections::HashMap<String, Refusal>,
+    report: &mut VersionsReport,
+) -> Result<()> {
+    let Some(table_col) = &audit.table else {
+        return Ok(());
+    };
+    let groups = collect_row_groups(audit)?;
+    for (path, metadata, group, _) in groups {
+        let file = File::open(&path).with_context(|| format!("open audit log {path}"))?;
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone());
+        let root_idx = metadata
+            .schema()
+            .index_of(table_col)
+            .with_context(|| format!("audit log {path} has no column {table_col}"))?;
+        let mask = ProjectionMask::roots(builder.parquet_schema(), [root_idx]);
+        let builder = builder.with_row_groups(vec![group]).with_projection(mask);
+        for batch in builder.build()? {
+            let batch = batch.with_context(|| format!("read audit log {path}"))?;
+            let col = batch
+                .column_by_name(table_col)
+                .ok_or_else(|| anyhow!("audit log {path} has no column {table_col}"))?;
+            for row in 0..batch.num_rows() {
+                let table_name =
+                    text_at(col, row).with_context(|| format!("audit log {path} table column"))?;
+                if let Some((reason, detail)) = table_name.and_then(|name| ineligible.get(name)) {
+                    report.refuse(
+                        reason,
+                        RefusalSample {
+                            table: table_name.unwrap_or("<null>").to_string(),
+                            key: None,
+                            column: None,
+                            changed_at: None,
+                            detail: detail.clone(),
+                        },
+                    );
+                } else if audit.ignore_unknown_tables {
+                    report.skipped_rows += 1;
+                } else {
+                    let raw_name = table_name.unwrap_or("<null>");
+                    report.refuse(
+                        reasons::UNKNOWN_TABLE_IN_AUDIT,
+                        RefusalSample {
+                            table: raw_name.to_string(),
+                            key: None,
+                            column: None,
+                            changed_at: None,
+                            detail: format!(
+                                "audit log {path} row names table '{raw_name}' which is not in the history spec"
+                            ),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn read_log<'a>(
     audit: &AuditLogSpec,
+    ineligible: &std::collections::HashMap<String, Refusal>,
     tables: impl Fn() -> Result<Vec<AuditTable<'a>>> + Sync + Send,
     gated: &mut [GatedTable],
     report: &mut VersionsReport,
@@ -986,7 +1084,7 @@ pub(super) fn read_log<'a>(
                 };
                 let mut pair = (std::mem::take(&mut acc.parts), acc.report);
                 let group = (metadata, *group, *first_row);
-                let res = read_group(audit, path, group, tables, &mut pair);
+                let res = read_group(audit, path, group, ineligible, tables, &mut pair);
                 acc.parts = pair.0;
                 acc.report = pair.1;
                 res?;
@@ -1036,6 +1134,7 @@ fn read_group(
     audit: &AuditLogSpec,
     path: &str,
     (metadata, group, mut row_order): (&ArrowReaderMetadata, usize, u64),
+    ineligible: &std::collections::HashMap<String, Refusal>,
     tables: &mut [AuditTable<'_>],
     (parts, report): &mut (Vec<TablePart>, VersionsReport),
 ) -> Result<()> {
@@ -1065,18 +1164,52 @@ fn read_group(
         let plain = (0..arrays.len()).map(|role| tables[0].access.array(role).cloned());
         let plain = plain.collect::<Result<Vec<_>>>()?;
         for row in 0..batch.num_rows() {
-            let target = if audit.table.is_some() {
+            let (target, table_name) = if audit.table.is_some() {
                 let name = text_at(&plain[5], row)
                     .with_context(|| format!("audit log {path} table column"))?;
-                tables.iter().position(|table| Some(table.name) == name)
+                (
+                    tables.iter().position(|table| Some(table.name) == name),
+                    name,
+                )
             } else {
-                Some(0)
+                (Some(0), None)
             };
             match target {
                 Some(i) => tables[i]
                     .row(row, row_order, &plain, &roles, report, &mut parts[i])
                     .with_context(|| format!("audit log {path}"))?,
-                None => report.skipped_rows += 1,
+                None => {
+                    if let Some((reason, detail)) =
+                        table_name.and_then(|name| ineligible.get(name))
+                    {
+                        report.refuse(
+                            reason,
+                            RefusalSample {
+                                table: table_name.unwrap_or("<null>").to_string(),
+                                key: None,
+                                column: None,
+                                changed_at: None,
+                                detail: detail.clone(),
+                            },
+                        );
+                    } else if audit.ignore_unknown_tables {
+                        report.skipped_rows += 1;
+                    } else {
+                        let raw_name = table_name.unwrap_or("<null>");
+                        report.refuse(
+                            reasons::UNKNOWN_TABLE_IN_AUDIT,
+                            RefusalSample {
+                                table: raw_name.to_string(),
+                                key: None,
+                                column: None,
+                                changed_at: None,
+                                detail: format!(
+                                    "audit log {path} row names table '{raw_name}' which is not in the history spec"
+                                ),
+                            },
+                        );
+                    }
+                }
             }
             row_order += 1;
         }
@@ -1399,6 +1532,7 @@ mod tests {
         let err = versions_mem_budget_bytes(&VersionsOptions {
             allow_mutable_fkeys: false,
             mem_budget_mb: Some(0),
+            ..Default::default()
         })
         .unwrap_err();
         assert!(err.to_string().contains("mem_budget_mb must be >= 1"));

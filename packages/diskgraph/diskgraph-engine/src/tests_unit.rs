@@ -1181,6 +1181,7 @@ fn load_finds_lowercase_node_dir() {
 
     let metadata = DatasetMetadata {
         timestamp_unit: diskgraph_core::time::TimeUnit::Seconds,
+        required_features: Vec::new(),
         dataset_name: "test".to_string(),
         index_build_id: None,
         parent_index_build_id: None,

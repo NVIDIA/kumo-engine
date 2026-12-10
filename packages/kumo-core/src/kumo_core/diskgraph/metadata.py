@@ -15,9 +15,34 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+INDEX_METADATA_FILENAME = "index_metadata.json"
+INDEX_METADATA_V2_FILENAME = "index_metadata.v2.json"
 
 EdgeType = Tuple[str, str, str]
+
+
+def resolve_index_metadata_path(index_path: str | Path) -> Path:
+    """Resolve the authoritative DiskGraph index metadata file under ``index_path``.
+
+    Versioned DiskGraph indexes write full ``DatasetMetadata`` to
+    ``index_metadata.v2.json`` and leave a fail-closed v2 stub in
+    ``index_metadata.json``. Prefer ``index_metadata.v2.json`` when present,
+    else fall back to ``index_metadata.json``.
+    """
+    root = Path(index_path)
+    v2 = root / INDEX_METADATA_V2_FILENAME
+    if v2.is_file():
+        return v2
+    return root / INDEX_METADATA_FILENAME
+
+
+def read_index_metadata_dict(index_path: str | Path) -> dict[str, Any]:
+    """Read the authoritative DiskGraph index metadata JSON dict from ``index_path``."""
+    meta_path = resolve_index_metadata_path(index_path)
+    with open(meta_path) as f:
+        return json.load(f)
 
 
 @dataclass
@@ -122,22 +147,20 @@ def normalize_diskgraph_edge_type(
 
 
 def load_diskgraph_schema(index_path: str) -> DiskgraphSchema:
-    """Read ``index_metadata.json`` and derive a full :class:`DiskgraphSchema`.
+    """Read index metadata and derive a full :class:`DiskgraphSchema`.
 
     Parameters
     ----------
     index_path:
         Path to a diskgraph index directory (must contain
-        ``index_metadata.json``).
+        ``index_metadata.v2.json`` or ``index_metadata.json``).
 
     Raises
     ------
     FileNotFoundError
-        If ``index_metadata.json`` does not exist.
+        If neither metadata file exists.
     """
-    meta_path = Path(index_path) / "index_metadata.json"
-    with open(meta_path) as f:
-        meta = json.load(f)
+    meta = read_index_metadata_dict(index_path)
 
     # -- node types / primary keys -----------------------------------------
     table_names: List[str] = []

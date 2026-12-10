@@ -46,12 +46,17 @@ impl<R: BufRead> Read for MultiFrameDecoder<R> {
 /// whether Pass 1 spilled, so near-budget datasets do not fan out across all
 /// shards simultaneously.
 pub(super) fn max_concurrent_shards_for_budget(mem_budget_bytes: usize) -> usize {
-    if mem_budget_bytes <= 8 * 1024 * 1024 {
+    if mem_budget_bytes <= 256 * 1024 * 1024 {
         1
     } else {
-        (mem_budget_bytes / (128 * 1024 * 1024)).clamp(2, 8)
+        (mem_budget_bytes / (256 * 1024 * 1024)).clamp(1, 8)
     }
 }
+
+/// Default per-node version cap enforced during `build_versions` to prevent
+/// hot-node linear scan regressions. Pass `max_versions_per_node = None` to
+/// disable the cap or a higher integer to raise it.
+pub const DEFAULT_MAX_VERSIONS_PER_NODE: usize = 50;
 
 pub use crate::errors::VersionsGateError;
 pub use event_table::{
@@ -59,17 +64,31 @@ pub use event_table::{
     EventTableOptions, EventTableReport, EventTableSummary, MaterializedEventTables,
     TempEventTables,
 };
-pub use fold::{build_versions, build_versions_with_options};
+pub use fold::{build_versions, build_versions_with_options, mark_index_pending_versions};
 pub use gate::{
     precheck_history, read_and_gate, read_and_gate_with_options, CellChange, GatedHistory,
     GatedTable,
 };
 pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionsOptions {
     pub allow_mutable_fkeys: bool,
     pub mem_budget_mb: Option<usize>,
+    /// Maximum number of distinct version ticks allowed on any single node.
+    /// Defaults to `Some(DEFAULT_MAX_VERSIONS_PER_NODE)` (`Some(50)`). Set to
+    /// `None` to disable the cap.
+    pub max_versions_per_node: Option<usize>,
+}
+
+impl Default for VersionsOptions {
+    fn default() -> Self {
+        Self {
+            allow_mutable_fkeys: false,
+            mem_budget_mb: None,
+            max_versions_per_node: Some(DEFAULT_MAX_VERSIONS_PER_NODE),
+        }
+    }
 }
 
 pub mod reasons {
@@ -97,6 +116,10 @@ pub mod reasons {
     pub const OLD_VALUE_MISMATCH: &str = "an old_value differs from the value before the change";
     pub const LAST_VALUE_MISMATCH: &str = "the last new_value differs from the stored row";
     pub const ROW_TOO_LONG: &str = "a version row is over the node-data limit";
+    pub const UNKNOWN_TABLE_IN_AUDIT: &str =
+        "an audit row names a table not in the history spec; fix the table name or set ignore_unknown_tables=true";
+    pub const TOO_MANY_VERSIONS_PER_NODE: &str =
+        "a node exceeds max_versions_per_node; raise or unset max_versions_per_node on Graph.snapshot/build_versions to allow more versions";
 }
 
 const SAMPLES: usize = 5;

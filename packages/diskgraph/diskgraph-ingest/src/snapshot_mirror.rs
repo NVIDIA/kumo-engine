@@ -551,9 +551,22 @@ pub(crate) fn relist_manifest_dir(
     };
     let prefix = format!("{dir}/");
     files.retain(|entry| !entry.rel_path.starts_with(&prefix));
+    let mut updated = std::collections::HashSet::new();
     for entry in &mut files {
         if rewritten.contains(&entry.rel_path) {
             entry.size_bytes = std::fs::metadata(root.join(&entry.rel_path))?.len();
+            updated.insert(entry.rel_path.clone());
+        }
+    }
+    for rel_path in rewritten {
+        if !updated.contains(rel_path) {
+            let full = root.join(rel_path);
+            if full.is_file() {
+                files.push(ManifestEntry {
+                    rel_path: rel_path.clone(),
+                    size_bytes: std::fs::metadata(&full)?.len(),
+                });
+            }
         }
     }
     let mut found = Vec::new();

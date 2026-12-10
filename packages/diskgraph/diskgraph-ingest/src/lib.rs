@@ -700,7 +700,8 @@ fn recorded_index_build_id(root: &Path) -> Result<Option<String>> {
         && !root
             .join(crate::success_marker::SUCCESS_MARKER_FILENAME)
             .exists();
-    let metadata_path = root.join("index_metadata.json");
+    let metadata_path =
+        diskgraph_core::metadata::resolve_metadata_path(&root.join("index_metadata.json"));
     let metadata_id = match fs::read(&metadata_path) {
         Ok(bytes) => match serde_json::from_slice::<DatasetMetadata>(&bytes) {
             Ok(metadata) => metadata.index_build_id,
@@ -12346,7 +12347,8 @@ impl IngestContext {
     }
 
     fn read_parent_index_metadata_at(parent: &Path) -> Result<DatasetMetadata> {
-        let path = parent.join("index_metadata.json");
+        let path =
+            diskgraph_core::metadata::resolve_metadata_path(&parent.join("index_metadata.json"));
         let bytes = fs::read(&path)
             .with_context(|| format!("read parent metadata {}", path.display()))?;
         serde_json::from_slice(&bytes)
@@ -12585,6 +12587,7 @@ impl IngestContext {
         );
         let index_metadata = DatasetMetadata {
             timestamp_unit: self.source.timestamp_unit,
+            required_features: Vec::new(),
             dataset_name: self.source.dataset_name.clone(),
             index_build_id: Some(self.index_build_id.clone()),
             parent_index_build_id: self.parent_index_build_id.clone(),

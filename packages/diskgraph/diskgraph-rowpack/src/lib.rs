@@ -2288,11 +2288,22 @@ impl RowPackScratch {
 
 impl RowPackEncoder {
     pub fn new(ctx: RowPackContext) -> Result<Self> {
+        Self::new_for_columns(ctx, None)
+    }
+
+    /// Build an encoder that only constructs dictionary/alphabet/BPE lookup
+    /// tables for columns marked `true` in `active_columns` (or all columns
+    /// when `active_columns` is `None`). Inactive columns must be passed as
+    /// null when encoding.
+    pub fn new_for_columns(ctx: RowPackContext, active_columns: Option<&[bool]>) -> Result<Self> {
         let mut dict_maps = Vec::with_capacity(ctx.columns.len());
         let mut alphabet_maps = Vec::with_capacity(ctx.columns.len());
         let mut bpe_tries = Vec::with_capacity(ctx.columns.len());
         let mut int_array_target_bits = Vec::with_capacity(ctx.columns.len());
-        for col in &ctx.columns {
+        for (col_idx, col) in ctx.columns.iter().enumerate() {
+            let active = active_columns
+                .and_then(|mask| mask.get(col_idx).copied())
+                .unwrap_or(true);
             int_array_target_bits.push(match col.logical_type {
                 IngestedType::Int8Array
                 | IngestedType::Int16Array
@@ -2302,6 +2313,12 @@ impl RowPackEncoder {
                 }
                 _ => None,
             });
+            if !active {
+                dict_maps.push(None);
+                alphabet_maps.push(None);
+                bpe_tries.push(None);
+                continue;
+            }
             match &col.encoding {
                 ColumnEncoding::String {
                     encoding: StringEncoding::Dict { values },
