@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.compute as pc
+import pyarrow.compute as arrow_compute
 import pyarrow.parquet as pq
 
 from tfm.contracts.graph import STATIC_TIME
@@ -32,6 +32,8 @@ from tfm.data.native_source import NativeSourceFiles
 from tfm.data.native_spec import native_schema
 from tfm.data.native_targets import NativeFutureTargets
 from tfm.extras.kumo_pytorch import native_api
+
+pc: Any = arrow_compute
 
 
 class DiskGraphFutureTargets(NativeFutureTargets):

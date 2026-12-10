@@ -4,6 +4,7 @@
 
 """Exact cached labels for shared terminals, arbitrary floats and missingness."""
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -70,7 +71,7 @@ def fixture(tmp_path, *, delayed=False):
             ("id",),
             numeric={k: k for k in ("amount", "offset", "nullable")},
             event_time="at",
-            available_at="known",
+            available_at="known" if delayed else "at",
         ),
     ]
     roles = (
@@ -104,11 +105,12 @@ def fixture(tmp_path, *, delayed=False):
         engines.append(engine)
         return engine
 
-    register_loader("future_rows_test", SourceLoader(factory, dict(original.provenance)))
+    loader = "future_rows_" + hashlib.sha256(str(tmp_path).encode()).hexdigest()[:12]
+    register_loader(loader, SourceLoader(factory, dict(original.provenance)))
     inputs = NativeInputs(
         source,
         root="owners",
-        loader="future_rows_test",
+        loader=loader,
         history_paths={},
         graph_only=True,
         anchors=anchors,
@@ -116,7 +118,7 @@ def fixture(tmp_path, *, delayed=False):
         max_events=16,
         batch_size=2,
         depth=6,
-        fanout=2,
+        fanout=10,
     )
     try:
         inputs.task("graph")
