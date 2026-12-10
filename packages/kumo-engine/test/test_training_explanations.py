@@ -200,7 +200,7 @@ def test_load_model_does_not_search_for_training_explanations(
             model_plan={}, snapshot_id='snapshot',
             predictive_query='PREDICT users.label FOR EACH users.id',
             training_table_generation={}, graph_config={},
-            timestamp_precision='seconds'))
+            timestamp_precision='seconds', feature_stats_cutoff=None))
     monkeypatch.setattr(
         'kumo.engine.trainer.trainer.trainer_scratch_dir',
         Mock(side_effect=AssertionError('model load must not search scratch')))
