@@ -1285,8 +1285,6 @@ def _qualify_capture_task(request: _ExplanationRequest,
     return request
 
 
-
-
 class Trainer:
     r"""Trains and runs a GNN model in-process.
 

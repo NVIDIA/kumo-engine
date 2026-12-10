@@ -5,15 +5,19 @@ import pytest
 import torch
 from kumo_core.explain import walk_degree_t
 from kumo_core.explain.walk_attribution import (
-    DEGREE_T_METHOD, LEGACY_METHOD, WEIGHT_GAMMA_METHOD,
-    WalkAttributionConfig, method_module,
+    DEGREE_T_METHOD,
+    LEGACY_METHOD,
+    WEIGHT_GAMMA_METHOD,
+    WalkAttributionConfig,
+    method_module,
 )
 from kumo_core.explain.walk_binary import Selection
 from kumo_core.explain.walk_enumerate import enumerate_walks
 from kumo_core.explain.walk_graph import GraphCapture
 from kumo_core.explain.walk_schema import walk_key
-from kumo_core.modeling.gnn.hetero import HeteroGNN
+from kumo_core.modeling.gnn.hetero import HeteroGNN, HeteroLinear
 from kumo_core.modeling.heads.node_prediction import NodePredHead
+from torch_geometric.nn.module_dict import ModuleDict
 
 FK = ("transactions", "customer_id", "customer")
 REVERSE = ("customer", "rev_customer_id", "transactions")
@@ -129,15 +133,20 @@ def test_signed_gamma_accounting(method, sign, expected, max_walks):
     edges = {FK: torch.tensor([[0], [0]])}
     module = torch.nn.Module()
     module.entity_table_name = "customer"
-    module.model = HeteroGNN(1, 1, metadata=(list(features), list(edges)),
-                           aggr=["mean"], norm=None, act=None, bias=True)
+    module.model = HeteroGNN(
+        1, 1, metadata=(list(features), list(edges)),
+        aggr=["mean"], norm=None, act=None, bias=True)
     module.head = NodePredHead(1, 1, num_layers=1, norm=None, param_keys=[])
     module.double().eval()
     with torch.no_grad():
-        root = module.model.root_skips[0].lin_dict["customer"]
+        root_skip = module.model.root_skips[0]
+        assert isinstance(root_skip, HeteroLinear)
+        root = root_skip.lin_dict["customer"]
         root.weight.fill_(-4)
         root.bias.fill_(1)
-        relation = module.model.hetero_convs[0][FK].lin
+        hetero_conv = module.model.hetero_convs[0]
+        assert isinstance(hetero_conv, ModuleDict)
+        relation = hetero_conv[FK].lin
         relation.weight.fill_(-2)
         relation.bias.fill_(0.5)
         module.head.mlp.lins[0].weight.fill_(-3)
@@ -150,8 +159,8 @@ def test_signed_gamma_accounting(method, sign, expected, max_walks):
     rule = method_module(method).make_rule(
         computation, Selection("regression", 0, sign, None), config)
     result = enumerate_walks(computation, rule, max_walks=max_walks)
-    head_bias, head_stabilizer = ((68 / 15, -17 / 15) if sign == 1
-                                else (-17 / 20, 17 / 40))
+    head_bias, head_stabilizer = (
+        (68 / 15, -17 / 15) if sign == 1 else (-17 / 20, 17 / 40))
     assert result.bias["head"] == pytest.approx(head_bias)
     assert result.stabilizer["head"] == pytest.approx(head_stabilizer)
     if max_walks == 100:

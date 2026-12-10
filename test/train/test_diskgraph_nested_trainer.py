@@ -4321,8 +4321,8 @@ def test_predict_restores_capture_state_on_failure(
 
 @pytest.mark.parametrize('failure', ['progress', 'loader'])
 @pytest.mark.parametrize('existing_flag', [False, True])
-def test_predict_lp_setup_failure_restores_call_state(tmp_path, failure,
-                                                    existing_flag):
+def test_predict_lp_setup_failure_restores_call_state(
+        tmp_path, failure, existing_flag):
     """Restore per-call overrides when progress or loader setup fails."""
     model = _TwoTowerStubModel([])
     if existing_flag:
