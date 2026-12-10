@@ -2934,6 +2934,51 @@ impl RowPackEncoder {
         )
     }
 
+    /// Append one date or timestamp to the payload and return its rowpack tag
+    /// (zero for null). Deferred ingestion needs this tag before assigning a node.
+    pub fn encode_clock_column<O: ColumnValueObserver>(
+        &self,
+        access: &RowAccess<'_>,
+        idx: usize,
+        data: &mut Vec<u8>,
+        observer: &mut O,
+    ) -> Result<u8> {
+        let col = &self.ctx.columns[idx];
+        Ok(match col.logical_type {
+            IngestedType::Date => {
+                match access_or_parse_failure(access.get_date(idx), idx, observer) {
+                    None => 0u8,
+                    Some(v) => {
+                        observer.observe_i64(idx, v as i64);
+                        if let ColumnEncoding::Date { varint, bits } = &col.encoding {
+                            encode_int(data, true, *varint, *bits, v as i128)?;
+                            1u8
+                        } else {
+                            return Err(anyhow!("rowpack date encoding mismatch"));
+                        }
+                    }
+                }
+            }
+            IngestedType::Timestamp => match access.get_timestamp(idx) {
+                Ok(None) => 0u8,
+                Ok(Some(secs)) => {
+                    observer.observe_timestamp(idx, secs);
+                    write_varint(zigzag_encode(secs), data);
+                    1u8
+                }
+                Err(err) if err.is::<BeyondClock>() => {
+                    observer.observe_beyond_clock(idx);
+                    0u8
+                }
+                Err(_) => {
+                    observer.observe_parse_failure(idx);
+                    0u8
+                }
+            },
+            _ => return Err(anyhow!("clock column must be a date or timestamp")),
+        })
+    }
+
     /// Generic version of `encode_row_from_access_into_buffers` that accepts a
     /// `ColumnValueObserver`. With `NoOpObserver`, LLVM monomorphizes away all
     /// observer calls — the generated code is identical to the non-generic path.
@@ -3340,36 +3385,9 @@ impl RowPackEncoder {
                         }
                     }
                 }
-                IngestedType::Date => {
-                    match access_or_parse_failure(access.get_date(idx), idx, observer) {
-                        None => 0u8,
-                        Some(v) => {
-                            observer.observe_i64(idx, v as i64);
-                            if let ColumnEncoding::Date { varint, bits } = &col.encoding {
-                                encode_int(data, true, *varint, *bits, v as i128)?;
-                                1u8
-                            } else {
-                                return Err(anyhow!("rowpack date encoding mismatch"));
-                            }
-                        }
-                    }
+                IngestedType::Date | IngestedType::Timestamp => {
+                    self.encode_clock_column(access, idx, data, observer)?
                 }
-                IngestedType::Timestamp => match access.get_timestamp(idx) {
-                    Ok(None) => 0u8,
-                    Ok(Some(secs)) => {
-                        observer.observe_timestamp(idx, secs);
-                        write_varint(zigzag_encode(secs), data);
-                        1u8
-                    }
-                    Err(err) if err.is::<BeyondClock>() => {
-                        observer.observe_beyond_clock(idx);
-                        0u8
-                    }
-                    Err(_) => {
-                        observer.observe_parse_failure(idx);
-                        0u8
-                    }
-                },
                 IngestedType::Decimal128 => {
                     match access_or_parse_failure(access.get_decimal128(idx), idx, observer) {
                         None => 0u8,

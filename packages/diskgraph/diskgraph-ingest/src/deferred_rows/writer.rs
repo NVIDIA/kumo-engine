@@ -65,7 +65,7 @@ pub(super) fn attach_table(
     encoder: &RowPackEncoder,
     dir: &Path,
     layouts: &[RelationLayout],
-) -> Result<()> {
+) -> Result<Option<col_stats::FileColStats>> {
     let groups = row_groups(table)?;
     let keyspecs = encoding_keys(ctx, table, encoder)?;
     let started = std::time::Instant::now();
@@ -153,13 +153,28 @@ pub(super) fn attach_table(
         }
     }
     let mut order: Vec<_> = (0..groups.len()).collect();
-    order.sort_by_key(|&i| (priority[i], i));
     let mut ready: Vec<Option<Payloads>> = (0..starts.len()).map(|_| None).collect();
     let parallelism = rayon::current_num_threads();
     let producer_threads = parallelism
         .div_ceil(3)
         .clamp(1, 16)
         .min(groups.len().max(1));
+    let producer_threads = if ctx.col_stats {
+        producer_threads.min(ctx.encoder_workers())
+    } else {
+        producer_threads
+    };
+    // Keep source order for a single statistics observer.
+    if !ctx.col_stats || producer_threads > 1 {
+        order.sort_by_key(|&i| (priority[i], i));
+    }
+    let categories = ctx.table_category_counts(table);
+    let mut observers: Vec<_> = (0..producer_threads)
+        .map(|_| {
+            ctx.col_stats
+                .then(|| col_stats::FileColStats::for_worker(&table.columns, categories.as_ref()))
+        })
+        .collect();
     let producers = rayon::ThreadPoolBuilder::new()
         .num_threads(producer_threads)
         .build()?;
@@ -167,26 +182,36 @@ pub(super) fn attach_table(
     let mut peak = 0usize;
     let mut retained = 0usize;
     let plan_s = started.elapsed().as_secs_f64();
-    std::thread::scope(|scope| -> Result<()> {
+    let merged = std::thread::scope(|scope| {
         let producer = scope.spawn(move || {
-            producers.install(|| -> Result<()> {
+            producers.install(|| -> Result<_> {
                 for window in order.chunks(producer_threads) {
-                    window.par_iter().try_for_each(|&idx| {
-                        encode_group(
-                            &groups[idx],
-                            table,
-                            ctx.source.timestamp_unit,
-                            encoder,
-                            &keyspecs,
-                            CHUNK_ROWS,
-                            |chunk| {
+                    window
+                        .par_iter()
+                        .zip(observers.par_iter_mut())
+                        .try_for_each(|(&idx, stats)| {
+                            let publish = |chunk| {
                                 tx.send(chunk)
                                     .map_err(|_| anyhow!("attachment consumer stopped"))
-                            },
-                        )
-                    })?;
+                            };
+                            encode_group(
+                                &groups[idx],
+                                table,
+                                ctx.source.timestamp_unit,
+                                encoder,
+                                &keyspecs,
+                                CHUNK_ROWS,
+                                stats.as_mut(),
+                                publish,
+                            )
+                        })?;
                 }
-                Ok(())
+                let mut merged = None;
+                for mut stats in observers.into_iter().flatten() {
+                    stats.flush_categories();
+                    stats.merge_into(&mut merged);
+                }
+                Ok(merged)
             })
         });
         // The queue bounds producer lead. Always accept more completed chunks even
@@ -247,7 +272,7 @@ pub(super) fn attach_table(
         started.elapsed().as_secs_f64(),
         peak
     );
-    Ok(())
+    Ok(merged)
 }
 
 #[cfg(test)]

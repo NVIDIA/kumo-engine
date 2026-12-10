@@ -336,3 +336,79 @@ fn ingest_binary_counts_colliding_categories_apart() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn deferred_stats_match_ordinary_on_rows_that_reach_the_encoder() -> Result<()> {
+    let dir = tempdir()?;
+    let mut paths = Vec::new();
+    for part in 0..2 {
+        let path = dir.path().join(format!("part-{part}.parquet"));
+        let valid_id = (part * 2).to_string();
+        let bad_clock_id = (part * 2 + 1).to_string();
+        let dates = [Some("2024-01-01"), Some("bad-clock"), Some("2024-01-01"), Some("2024-01-01"), None];
+        let ids = [Some(valid_id.as_str()), Some(bad_clock_id.as_str()), None, Some("bad-pk"), Some("99")];
+        let kinds = ["stored", "bad-clock", "no-pk", "bad-pk", "no-clock"];
+        let amounts = [Some("2"), Some("bad-amount"), None, Some("900"), Some("800")];
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(StringArray::from_iter(ids)) as ArrayRef),
+            ("time", Arc::new(StringArray::from_iter(dates))),
+            ("kind", Arc::new(StringArray::from_iter_values(kinds))),
+            ("amount", Arc::new(StringArray::from_iter(amounts))),
+            ("note", Arc::new(StringArray::from_iter_values(["sample text"; 5]))),
+        ])?;
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path)?, batch.schema(), None)?;
+        // Two groups with distinct rows, including a group containing only rejected keys/clocks.
+        writer.write(&batch.slice(0, 2))?;
+        writer.flush()?;
+        writer.write(&batch.slice(2, 3))?;
+        writer.close()?;
+        paths.push(path);
+    }
+    let config = serde_json::json!({"dataset_name": "observed_rows", "num_shards": 2, "tables": [{
+        "name": "events", "primary_key": "id", "create_time": "time", "data_version": "v1",
+        "source": {"type": "parquet", "paths": paths},
+        "columns": [
+            {"name": "id", "ingested_dtype": "int64"},
+            {"name": "time", "ingested_dtype": "timestamp", "semantic_type": "timestamp"},
+            {"name": "kind", "ingested_dtype": "string", "semantic_type": "categorical"},
+            {"name": "amount", "ingested_dtype": "float64", "semantic_type": "numerical"},
+            {"name": "note", "ingested_dtype": "string", "semantic_type": "text"}
+        ]
+    }]});
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    for strategy in [CategoryCountStrategy::None, CategoryCountStrategy::Hybrid] {
+        let ordinary = dir.path().join(format!("{strategy:?}-false"));
+        for deferred in [false, true] {
+            let output = dir.path().join(format!("{strategy:?}-{deferred}"));
+            let (_, ingest) = ingest_with_stats(
+                &config_path,
+                output.to_str().unwrap(),
+                Dest::Local,
+                IngestOptions {
+                    col_stats: true,
+                    defer_row_encoding: deferred,
+                    cat_count_strategy: strategy,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(ingest.node_counts["events"], 2);
+            let summary: serde_json::Value =
+                serde_json::from_slice(&fs::read(output.join("col_stats.json"))?)?;
+            assert_eq!(summary["events"]["time"]["parse_fail_count"], 2);
+            assert_eq!(summary["events"]["amount"]["parse_fail_count"], 2);
+            if strategy == CategoryCountStrategy::Hybrid {
+                assert_eq!(
+                    category_counts(&read_kumo_stats(&output, "events")?, "kind"),
+                    HashMap::from([("stored".into(), 2), ("bad-clock".into(), 2)])
+                );
+            }
+            if deferred {
+                for path in ["col_stats.json", "kumo_col_stats/col_stats_full/events.json", "kumo_col_stats/col_stats_min/events.json"] {
+                    assert_eq!(fs::read(ordinary.join(path))?, fs::read(output.join(path))?, "{path}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -7877,6 +7877,68 @@ impl IngestContext {
         })
     }
 
+    fn encoder_workers(&self) -> usize {
+        if self.parallel {
+            self.source_encoder_threads.unwrap_or_else(edge_writer_workers).max(1)
+        } else {
+            1
+        }
+    }
+
+    fn table_category_counts(
+        &self,
+        table: &TableSpec,
+    ) -> Option<Arc<col_stats::TableCategoryCounts>> {
+        if !self.col_stats || self.cat_count_strategy == col_stats::CategoryCountStrategy::None {
+            return None;
+        }
+        let types: Vec<_> = table
+            .columns
+            .iter()
+            .map(|column| column.semantic_type)
+            .collect();
+        Some(Arc::new(col_stats::TableCategoryCounts::new(
+            self.cat_count_strategy,
+            &types,
+            self.row_subsample,
+        )))
+    }
+
+    fn publish_column_stats(&self, mut stats_by_table: HashMap<String, col_stats::FileColStats>) -> Result<()> {
+        if stats_by_table.is_empty() {
+            return Ok(());
+        }
+        let clock = self.source.timestamp_unit;
+        let mut outputs = Vec::new();
+        for table in &self.source.tables {
+            if let Some(mut stats) = stats_by_table.remove(&table.name) {
+                let column_names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
+                stats.warn_parse_failures(
+                    &column_names,
+                    &table.name,
+                    clock,
+                    table.create_time.as_deref(),
+                );
+                outputs.push(col_stats::ColStatsTable {
+                    name: table.name.clone(),
+                    table_cat: stats.take_category_counts(),
+                    stats: stats.with_clock(clock),
+                    column_names,
+                    ingested_types: table
+                        .columns
+                        .iter()
+                        .map(|c| c.ingested_dtype.clone())
+                        .collect(),
+                    text_sample_stats: self.text_sample_stats.get(&table.name),
+                    data_version: table.data_version.clone(),
+                });
+            }
+        }
+        col_stats::write_col_stats(&self.target, outputs)?;
+        tracing::info!("wrote col_stats.json (and kumo_col_stats/)");
+        Ok(())
+    }
+
     fn build_temp_shards(&mut self) -> Result<()> {
         let root = require_local_output(&self.target)?.to_path_buf();
         let temp_root = root.join(TEMP_DIR_NAME);
@@ -7906,13 +7968,7 @@ impl IngestContext {
             ENCODE_MAX_OVERSIZED_CHUNK_BYTES,
         )?;
         let target = std::sync::Arc::clone(&self.target);
-        let source_encoder_workers = if self.parallel {
-            self.source_encoder_threads
-                .unwrap_or_else(edge_writer_workers)
-                .max(1)
-        } else {
-            1
-        };
+        let source_encoder_workers = self.encoder_workers();
         let node_pool = NodeWritePool::new(std::sync::Arc::clone(&target), edge_writer_workers());
         let edge_pool =
             EdgeSrcWritePool::new(std::sync::Arc::clone(&target), edge_writer_workers());
@@ -7933,15 +7989,10 @@ impl IngestContext {
             );
             request.validate(&tables)?;
         }
-        let cat_count_strategy = self.cat_count_strategy;
-        let row_subsample = self.row_subsample;
+        let collect_during_encode = col_stats_enabled && !self.defer_row_encoding;
         let clock = self.source.timestamp_unit;
 
-        let mut table_cat_counts: HashMap<
-            String,
-            std::sync::Arc<crate::col_stats::TableCategoryCounts>,
-        > = HashMap::new();
-        let mut table_col_stats: HashMap<String, crate::col_stats::FileColStats> = HashMap::new();
+        let mut table_col_stats = HashMap::new();
         let mut cutoff_tables = Vec::new();
         // FK-free LP resolution mode: load the parent pkmap(s) ONCE here, before
         // the parallel encode pass, and share read-only via Arc so each encode
@@ -8242,23 +8293,11 @@ impl IngestContext {
                     );
                     let node_encoder = RowPackEncoder::new(node_context)?;
 
-                    if cat_count_strategy != crate::col_stats::CategoryCountStrategy::None
-                        && col_stats_enabled
-                    {
-                        let stypes = table
-                            .columns
-                            .iter()
-                            .map(|column| column.semantic_type)
-                            .collect::<Vec<_>>();
-                        table_cat_counts.insert(
-                            table.name.clone(),
-                            Arc::new(crate::col_stats::TableCategoryCounts::new(
-                                cat_count_strategy,
-                                &stypes,
-                                row_subsample,
-                            )),
-                        );
-                    }
+                    let table_cat = if collect_during_encode {
+                        self.table_category_counts(table)
+                    } else {
+                        None
+                    };
                     let source_rows = if self.defer_row_encoding {
                         ensure!(
                             prefix.is_empty() && remainder.is_none(),
@@ -8277,7 +8316,6 @@ impl IngestContext {
                                 .map(|batch| Ok(SourceWork::Batch(batch))),
                         )
                         .chain(&mut stream);
-                    let table_cat = table_cat_counts.get(&table.name).cloned();
                     let mut cutoff_table = self
                         .cutoff_col_stats
                         .as_ref()
@@ -8318,15 +8356,11 @@ impl IngestContext {
                                     )?
                                 };
                             }
-                            if col_stats_enabled {
-                                let mut observer = if let Some(categories) = &table_cat {
-                                    crate::col_stats::FileColStats::new_with_categories(
-                                        &encode_table.columns,
-                                        Arc::clone(categories),
-                                    )
-                                } else {
-                                    crate::col_stats::FileColStats::new(&encode_table.columns)
-                                };
+                            if collect_during_encode {
+                                let mut observer = col_stats::FileColStats::for_worker(
+                                    &encode_table.columns,
+                                    table_cat.as_ref(),
+                                );
                                 let node = encode!(&mut observer);
                                 observer.flush_categories();
                                 Ok((node, key_failures, Some(observer), None))
@@ -8344,7 +8378,7 @@ impl IngestContext {
                     let mut node_data_dropped = 0u64;
                     let mut oversized_rows = 0u64;
                     let mut oversized_dropped = 0u64;
-                    let mut merged_stats: Option<crate::col_stats::FileColStats> = None;
+                    let mut merged_stats = None;
                     for (node, key_failures, file_stats, sinks) in results {
                         if let (Some(table), Some(sinks)) = (&mut cutoff_table, sinks) {
                             table.add(sinks);
@@ -8356,12 +8390,8 @@ impl IngestContext {
                         oversized_dropped =
                             oversized_dropped.saturating_add(node.oversized_dropped);
                         self.merge_key_failures(key_failures);
-                        if let Some(mut file_stats) = file_stats {
-                            if let Some(stats) = &mut merged_stats {
-                                stats.merge(&mut file_stats);
-                            } else {
-                                merged_stats = Some(file_stats);
-                            }
+                        if let Some(file_stats) = file_stats {
+                            file_stats.merge_into(&mut merged_stats);
                         }
                     }
                     table_rows.insert(table.name.clone(), total_rows);
@@ -8452,45 +8482,7 @@ impl IngestContext {
                 });
             }
         }
-        // Write col_stats.json if enabled
-        if col_stats_enabled && !table_col_stats.is_empty() {
-            // Check for timestamp parse failures before writing stats
-            for table in &tables {
-                if let Some(stats) = table_col_stats.get(&table.name) {
-                    let col_names: Vec<String> =
-                        table.columns.iter().map(|c| c.name.clone()).collect();
-                    stats.warn_parse_failures(
-                        &col_names,
-                        &table.name,
-                        clock,
-                        table.create_time.as_deref(),
-                    );
-                }
-            }
-            let mut outputs = Vec::new();
-            for table in &tables {
-                if let Some(stats) = table_col_stats.remove(&table.name) {
-                    outputs.push(crate::col_stats::ColStatsTable {
-                        name: table.name.clone(),
-                        stats: stats.with_clock(clock),
-                        column_names: table.columns.iter().map(|c| c.name.clone()).collect(),
-                        ingested_types: table
-                            .columns
-                            .iter()
-                            .map(|c| c.ingested_dtype.clone())
-                            .collect(),
-                        table_cat: table_cat_counts.remove(&table.name),
-                        text_sample_stats: self.text_sample_stats.get(&table.name),
-                        data_version: table.data_version.clone(),
-                    });
-                }
-            }
-            crate::col_stats::write_col_stats(&self.target, outputs)?;
-            tracing::info!(
-                root = %root.display(),
-                "wrote col_stats.json (and kumo_col_stats/)"
-            );
-        }
+        self.publish_column_stats(table_col_stats)?;
         if let Some(request) = &self.cutoff_col_stats {
             request.publish(require_local_output(&self.target)?, clock, cutoff_tables)?;
         }
@@ -9540,7 +9532,7 @@ impl IngestContext {
         node_data.clear();
         if let Some(origin) = origin {
             if let Some(idx) = create_time_col_idx {
-                if access.get_timestamp(idx).ok().flatten().is_none() {
+                if node_encoder.encode_clock_column(access, idx, node_data, observer)? == 0 {
                     *node_data_dropped += 1;
                     *row_id += 1;
                     return Ok(());

@@ -63,13 +63,15 @@ pub(super) struct Payloads {
     pub(super) data: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_group(
     group: &Group,
     table: &TableSpec,
     clock: TimeUnit,
     encoder: &RowPackEncoder,
-    keyspecs: &[(usize, IngestedType)],
+    keyspecs: &[(usize, IngestedType, bool)],
     chunk_rows: usize,
+    mut stats: Option<&mut col_stats::FileColStats>,
     mut publish: impl FnMut(Payloads) -> Result<()>,
 ) -> Result<()> {
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -88,35 +90,64 @@ pub(super) fn encode_group(
     let mut remaining = group.rows;
     let mut ends = Vec::with_capacity(remaining.min(chunk_rows) + 1);
     ends.push(0);
+    // Ordinary ingestion skips a null source clock or an unparseable PK before
+    // invoking its observer. A non-null clock that fails conversion is observed.
+    let clock_idx = table
+        .create_time
+        .as_deref()
+        .map(|name| column_index(table, name))
+        .transpose()?;
     for batch in reader {
         let batch = batch?;
         let cols = build_access_cols(&batch, table, &HashSet::new())?;
+        let clock_array = clock_idx.map(|idx| &cols[idx]);
         access.set_cols(&cols);
         for row in 0..batch.num_rows() {
             access.set_row(row);
-            for (idx, ty) in keyspecs {
+            let mut eligible =
+                stats.is_none() || clock_array.is_none_or(|clock| clock.is_valid(row));
+            for (idx, ty, required) in keyspecs {
                 let key = &mut keys[*idx];
                 key.clear();
                 if key_from_access_into_buf(&mut access, *idx, &table.columns[*idx], ty, key)
                     .is_err()
                 {
                     key.clear();
+                    if *required {
+                        eligible = false;
+                    }
                 }
             }
-            tags.clear();
-            bools.clear();
-            bytes.clear();
-            encoder.encode_row_from_access_into_buffers(
-                &mut access,
-                &mut tags,
-                &mut bools,
-                &mut bytes,
-                &mut floats,
-                &keys,
-            )?;
-            data.extend_from_slice(&tags);
-            data.extend_from_slice(&bools);
-            data.extend_from_slice(&bytes);
+            if eligible {
+                tags.clear();
+                bools.clear();
+                bytes.clear();
+                if let Some(observer) = stats.as_deref_mut() {
+                    encoder.encode_row_observed(
+                        &mut access,
+                        &mut tags,
+                        &mut bools,
+                        &mut bytes,
+                        &mut floats,
+                        &keys,
+                        None,
+                        None,
+                        observer,
+                    )?;
+                } else {
+                    encoder.encode_row_from_access_into_buffers(
+                        &mut access,
+                        &mut tags,
+                        &mut bools,
+                        &mut bytes,
+                        &mut floats,
+                        &keys,
+                    )?;
+                }
+                data.extend_from_slice(&tags);
+                data.extend_from_slice(&bools);
+                data.extend_from_slice(&bytes);
+            }
             ends.push(u32::try_from(data.len()).context("encoded source chunk exceeds 4 GiB")?);
             let rows = ends.len() - 1;
             if rows == chunk_rows || rows == remaining {
@@ -172,11 +203,15 @@ pub(super) fn encoding_keys(
     ctx: &IngestContext,
     table: &TableSpec,
     encoder: &RowPackEncoder,
-) -> Result<Vec<(usize, IngestedType)>> {
+) -> Result<Vec<(usize, IngestedType, bool)>> {
     let mut keyspecs = Vec::new();
     if let Some(name) = &table.primary_key {
         let idx = column_index(table, name)?;
-        keyspecs.push((idx, table.columns[idx].ingested_dtype.clone()));
+        keyspecs.push((
+            idx,
+            table.columns[idx].ingested_dtype.clone(),
+            ctx.col_stats,
+        ));
     }
     for relation in ctx
         .relationships
@@ -189,17 +224,17 @@ pub(super) fn encoding_keys(
             .get(&format!("{}.{}", table.name, relation.src_column))
             .map(|v| v.target_type.clone())
             .unwrap_or_else(|| table.columns[idx].ingested_dtype.clone());
-        keyspecs.push((idx, ty));
+        keyspecs.push((idx, ty, false));
     }
-    // RowPack consults pre-parsed key bytes only for these three logical types.
-    // The structural pass has already performed validation and the FK join.
-    keyspecs.retain(|(idx, _)| {
-        matches!(
-            encoder.context().columns[*idx].logical_type,
-            diskgraph_rowpack::IngestedType::Uuid
-                | diskgraph_rowpack::IngestedType::Uuid256
-                | diskgraph_rowpack::IngestedType::Ip
-        )
+    // Replay needs the PK for stats eligibility and these three types for their packed bytes.
+    keyspecs.retain(|(idx, _, required)| {
+        *required
+            || matches!(
+                encoder.context().columns[*idx].logical_type,
+                diskgraph_rowpack::IngestedType::Uuid
+                    | diskgraph_rowpack::IngestedType::Uuid256
+                    | diskgraph_rowpack::IngestedType::Ip
+            )
     });
     Ok(keyspecs)
 }

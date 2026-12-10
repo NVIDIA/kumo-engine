@@ -37,13 +37,13 @@ fn write_parquet(path: &Path, schema: Schema, columns: Vec<ArrayRef>) -> Result<
 /// Test 1: String time_col with unparseable values → rows dropped.
 #[test]
 fn test_string_timestamp_parse_failure_drops_rows() -> Result<()> {
-    for col_stats in [false, true] {
-        check_string_timestamp_filtering(col_stats)?;
+    for (col_stats, defer_row_encoding) in [(false, false), (true, false), (false, true)] {
+        check_string_timestamp_filtering(col_stats, defer_row_encoding)?;
     }
     Ok(())
 }
 
-fn check_string_timestamp_filtering(col_stats: bool) -> Result<()> {
+fn check_string_timestamp_filtering(col_stats: bool, defer_row_encoding: bool) -> Result<()> {
     let dir = tempdir()?;
     let input_root = dir.path().join("input");
     let output_root = dir.path().join("output");
@@ -141,6 +141,7 @@ fn check_string_timestamp_filtering(col_stats: bool) -> Result<()> {
         Dest::Local,
         IngestOptions {
             col_stats,
+            defer_row_encoding,
             cat_count_strategy: diskgraph_ingest::col_stats::CategoryCountStrategy::None,
             ..IngestOptions::default()
         },
@@ -206,9 +207,9 @@ fn check_string_timestamp_filtering(col_stats: bool) -> Result<()> {
     Ok(())
 }
 
-/// Test 2: Date32 time_col with out-of-range values → rows dropped.
+/// Both builders use the declared clock type to decide which Date32 values survive.
 #[test]
-fn test_date32_out_of_range_drops_rows() -> Result<()> {
+fn test_date32_row_and_edge_parity_for_date_and_timestamp_clocks() -> Result<()> {
     let dir = tempdir()?;
     let input_root = dir.path().join("input");
     let output_root = dir.path().join("output");
@@ -225,24 +226,26 @@ fn test_date32_out_of_range_drops_rows() -> Result<()> {
         &event_path,
         Schema::new(vec![
             Field::new("hub_id", DataType::Int64, false),
-            Field::new("ts", DataType::Date32, false),
+            Field::new("ts", DataType::Date32, true),
             Field::new("value", DataType::Int64, false),
         ]),
         vec![
-            Arc::new(Int64Array::from(vec![1i64, 1, 1, 1, 1])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1i64; 6])) as ArrayRef,
             Arc::new(Date32Array::from(vec![
-                19738,   // 2024-01-15 (valid)
-                446824,  // 3193-05-13 (out of range)
-                19875,   // 2024-06-01 (valid)
-                385314,  // 3024-12-15 (out of range)
-                20453,   // 2025-12-31 (valid)
+                Some(19738),   // 2024-01-15 (valid)
+                Some(446824),  // 3193-05-13 (out of range)
+                Some(19875),   // 2024-06-01 (valid)
+                Some(385314),  // 3024-12-15 (out of range)
+                Some(20453),   // 2025-12-31 (valid)
+                None,
             ])) as ArrayRef,
-            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])) as ArrayRef,
         ],
     )?;
 
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "dataset_name": "date32_range_test",
+        "num_shards": 1,
         "tables": [
             {
                 "name": "Hub",
@@ -269,27 +272,45 @@ fn test_date32_out_of_range_drops_rows() -> Result<()> {
     });
 
     let config_path = dir.path().join("config.json");
-    fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
-
-    let (_metadata, stats) = ingest_with_stats(
-        &config_path,
-        output_root.to_str().unwrap(),
-        Dest::Local,
-        IngestOptions::default(),
-    )?;
-
-    println!("dropped_rows_counts: {:?}", stats.dropped_rows_counts);
-    println!("edge_counts: {:?}", stats.edge_counts);
-    println!("node_counts: {:?}", stats.node_counts);
-
-    let events_dropped = *stats.dropped_rows_counts.get("Events").unwrap_or(&0);
-    assert_eq!(events_dropped, 2, "Should drop 2 rows with out-of-range dates, got {events_dropped}");
-
-    let edge_count = stats.edge_counts.iter()
-        .find(|(k, _)| k.contains("Events") && k.contains("Hub") && !k.contains("reverse"))
-        .map(|(_, v)| *v).unwrap_or(0);
-    assert_eq!(edge_count, 3, "Should have 3 edges (2 dropped), got {edge_count}");
-
+    // The same physical Date32 value can be a valid date outside the timestamp range.
+    for (clock_type, expected_drops) in [("timestamp", 3), ("date", 1)] {
+        config["tables"][1]["columns"][1]["ingested_dtype"] = clock_type.into();
+        fs::write(&config_path, serde_json::to_vec(&config)?)?;
+        let ordinary = output_root.join(clock_type).join("ordinary");
+        let deferred = output_root.join(clock_type).join("deferred");
+        for (root, defer_row_encoding) in [(&ordinary, false), (&deferred, true)] {
+            let (_, stats) = ingest_with_stats(
+                &config_path,
+                root.to_str().unwrap(),
+                Dest::Local,
+                IngestOptions {
+                    defer_row_encoding,
+                    ..IngestOptions::default()
+                },
+            )?;
+            assert_eq!(stats.dropped_rows_counts["Events"], expected_drops);
+            assert_eq!(stats.node_counts["Events"], 6 - expected_drops);
+            if clock_type == "timestamp" {
+                assert_eq!(stats.edge_counts["Events_hub_id_to_Hub_id"], 3);
+            }
+        }
+        // One source batch per table and one shard give these builds identical node IDs.
+        // Compare both ends of the relation, including ordered neighbors and row values.
+        for table in ["events", "hub"] {
+            for file in ["edges.bin", "offsets.bin"] {
+                let path = Path::new("nodes")
+                    .join(table)
+                    .join("shard-00000")
+                    .join(file);
+                assert_eq!(
+                    fs::read(ordinary.join(&path))?,
+                    fs::read(deferred.join(&path))?,
+                    "{clock_type}: {}",
+                    path.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
