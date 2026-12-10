@@ -3,7 +3,38 @@
 This opt-in CPU reference implementation provides physical-record relevance and a second-order sign predictor.
 It does not change `Model.predict`, existing explainers, or prediction outputs.
 The sign predictor is the method evaluated under the research name C3.
-Throughput optimization and production batch integration are subsequent work.
+Standalone C3 is available without computing relevance or a separate first-order pass.
+Production batch integration remains subsequent work.
+
+## Standalone record-removal estimates
+
+Use `sign_predictor.estimate` when the product needs removal effects rather than relevance allocations:
+
+```python
+from kumo_core.explain import sign_predictor, sign_predictor_capture
+
+trace, original_raw = sign_predictor_capture.capture_original(
+    module, cut, profile=sign_predictor_capture.GELU_PROFILE,
+)
+effects = sign_predictor.estimate(
+    trace, owner_occurrences, protected_occurrences,
+)
+raw_effects = effects.scores["sign_predictor"]
+estimated_removed_raw = original_raw - raw_effects
+```
+
+The returned owner order aligns with every score and diagnostic array.
+It retains the first and second terms, curvature ratio and max-tie diagnostics; comparisons with a separate C1 pass are absent.
+No relevance C helper is required for capture or estimation.
+The prediction seed is always protected; callers must protect other fixed context and supply verified physical-record identities covering all sampled occurrences.
+`complete=False` permits a subset of owners, retaining unlisted rows, but does not permit seed removal.
+Ownership cannot be inferred from feature values.
+
+To estimate a probability change, apply the model's **actual fitted output calibration** to both `original_raw` and `estimated_removed_raw`, then subtract the latter probabilities from the former.
+This API returns raw-score effects only: calibration and output/class orientation belong to the caller's model integration.
+These are separate finite-removal approximations, not additive contributions, causal effects or feature-replacement estimates.
+Both standalone and combined APIs use the same capture admission rules and supported profiles described below.
+This change removes duplicated computation; it does not establish a production latency guarantee or broader model support.
 
 ## Build the reference accumulation helper
 
@@ -88,7 +119,8 @@ Mean transport uses retained counts; max transport uses the one-sided removal di
 ELU's second derivative at zero uses the appropriate one-sided branch.
 The result is a finite-change approximation and depends on the stated aggregate-coordinate decomposition.
 It does not guarantee a correct sign or an additive causal explanation.
-The reference currently also computes the first-order pass for diagnostics; this duplication is retained before optimization.
+The combined `explain` API also computes a separate first-order pass for comparison diagnostics.
+The standalone `estimate` API omits that pass without changing the second-order recurrence.
 
 ## Evidence and limits
 

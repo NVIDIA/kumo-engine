@@ -522,3 +522,75 @@ def test_owner_iterators_preserve_second_order_masks():
     actual = c3.explain(trace, {k: iter(v) for k, v in owners.items()}, iter(protected))
     assert actual.owners == expected.owners
     assert (actual.scores["sign_predictor"] == expected.scores["sign_predictor"]).all()
+
+
+def test_standalone_matches_combined_without_first_order_pass(monkeypatch):
+    import numpy as np
+
+    torch.set_num_threads(1)
+    for post in ("identity", "ln_gelu"):
+        prof = t1.profile(5, ("sum", "mean", "max"), post, F64)
+        module = t1.make_module(5, prof.aggr, post, F64, 80)
+        cut, owners, protected = t1.random_sample(5, F64, 81)
+        trace, _ = nl.capture_original(module, cut, profile=prof)
+        for batch_size in (1, 64):
+            expected = c3.explain(
+                trace, owners, protected, batch_size=np.int64(batch_size)
+            )
+            with monkeypatch.context() as patch:
+
+                def forbidden(*args, **kwargs):
+                    raise AssertionError("standalone must not run C1 or a model")
+
+                patch.setattr(nl, "explain", forbidden)
+                patch.setattr(nl, "_propagate", forbidden)
+                patch.setattr(torch.nn.Module, "_call_impl", forbidden)
+                actual = c3.estimate(
+                    trace,
+                    {key: iter(rows) for key, rows in owners.items()},
+                    iter(protected),
+                    batch_size=batch_size,
+                )
+            assert actual.owners == expected.owners
+            assert set(actual.scores) == {"sign_predictor"}
+            np.testing.assert_array_equal(
+                actual.scores["sign_predictor"], expected.scores["sign_predictor"]
+            )
+            for key, values in actual.diagnostics.items():
+                np.testing.assert_array_equal(values, expected.diagnostics[key])
+
+
+def test_standalone_ownership_refusals_and_empty_result():
+    import copy
+    import pytest
+
+    torch.set_num_threads(1)
+    prof = t1.profile(5, ("sum", "mean", "max"), "ln_gelu", F64)
+    module = t1.make_module(5, prof.aggr, "ln_gelu", F64, 90)
+    cut, owners, protected = t1.random_sample(5, F64, 91)
+    trace, _ = nl.capture_original(module, cut, profile=prof)
+    for batch_size in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="batch_size"):
+            c3.estimate(trace, owners, protected, batch_size=batch_size)
+    with pytest.raises(ValueError, match="protected"):
+        c3.estimate(trace, {"target": [trace.seed]}, complete=False)
+    with pytest.raises(ValueError, match="no listed owner"):
+        c3.estimate(trace, dict(list(owners.items())[1:]), protected)
+    first_rows = next(iter(owners.values()))
+    with pytest.raises(ValueError, match="two owners"):
+        c3.estimate(trace, {"a": first_rows, "b": first_rows}, complete=False)
+    with pytest.raises(ValueError, match="outside the cut"):
+        c3.estimate(trace, {"bad": [(trace.seed[0], -1)]}, complete=False)
+    bad = copy.deepcopy(trace)
+    bad.post = "relu"
+    with pytest.raises(nl.UnsupportedArchitecture):
+        c3.estimate(bad, owners, protected)
+    bad = copy.deepcopy(trace)
+    for values in bad.layers[-1].z.values():
+        values[:] = float("nan")
+    with pytest.raises(FloatingPointError):
+        c3.estimate(bad, owners, protected)
+    empty = c3.estimate(trace, {}, complete=False)
+    assert empty.owners == []
+    assert empty.scores["sign_predictor"].size == 0
+    assert empty.summary["sign_predictor_all_finite"]
