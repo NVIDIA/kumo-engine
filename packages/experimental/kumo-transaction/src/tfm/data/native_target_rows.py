@@ -253,6 +253,10 @@ class DiskGraphFutureTargets(NativeFutureTargets):
     def _retrieve(
         self, role_name: str, forward: bool, parents: list[int], cutoff: int, end: int
     ) -> list[tuple[np.ndarray, int]]:
+        role = self.roles[role_name]
+        child = role.child if forward else role.parent
+        if not self.source.counts[child]:
+            return [(np.empty(0, dtype=np.int64), STATIC_TIME) for _ in parents]
         result: dict[int, tuple[np.ndarray, int]] = {}
         for node in parents:
             key = role_name, forward, node, cutoff, end
