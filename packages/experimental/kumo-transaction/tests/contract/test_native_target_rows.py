@@ -26,7 +26,7 @@ pytest.importorskip("kumo.pytorch.api")
 AT = datetime(2024, 1, 3, tzinfo=UTC)
 
 
-def fixture(tmp_path, *, delayed=False):
+def fixture(tmp_path, *, delayed=False, self_link=False):
     tables = {
         "owners": pa.table({"id": ["a", "b"]}),
         "groups": pa.table({"id": ["g", "h"]}),
@@ -61,7 +61,19 @@ def fixture(tmp_path, *, delayed=False):
                     "nullable": nullable,
                 }
             )
+    if self_link:
+        for row in rows:
+            index = int(row["id"][1:])
+            row["previous"] = row["id"][0] + str(index - 1) if index else None
     tables["events"] = pa.Table.from_pylist(rows)
+    tables["empty"] = pa.table(
+        {
+            "id": pa.array([], type=pa.int64()),
+            "group": pa.array([], type=pa.string()),
+            "at": pa.array([], type=pa.timestamp("us", tz="UTC")),
+            "amount": pa.array([], type=pa.float64()),
+        }
+    )
     source_tables = [
         RelationalTable("owners", ("id",), immutable=True),
         RelationalTable("groups", ("id",), immutable=True),
@@ -74,11 +86,19 @@ def fixture(tmp_path, *, delayed=False):
             available_at="known" if delayed else "at",
         ),
     ]
+    source_tables.append(
+        RelationalTable(
+            "empty", ("id",), numeric={"amount": "amount"}, event_time="at", available_at="at"
+        )
+    )
     roles = (
         RelationalForeignKey("members_owner", "owners", "members", ("owner",)),
         RelationalForeignKey("members_group", "groups", "members", ("group",)),
         RelationalForeignKey("events", "groups", "events", ("group",)),
+        RelationalForeignKey("empty", "groups", "empty", ("group",)),
     )
+    if self_link:
+        roles += (RelationalForeignKey("previous", "events", "events", ("previous",)),)
     files = {}
     for name, table in tables.items():
         path = tmp_path / f"{name}.parquet"
@@ -129,9 +149,10 @@ def fixture(tmp_path, *, delayed=False):
 
 
 @pytest.mark.parametrize("delayed", [False, True])
-@pytest.mark.parametrize("cache_bytes", [0, 4096])
-def test_cached_teacher_matches_global_reference_exactly(tmp_path, delayed, cache_bytes):
-    inputs, index = fixture(tmp_path, delayed=delayed)
+@pytest.mark.parametrize("cache_bytes", [0, 64, 4096])
+@pytest.mark.parametrize("self_link", [False, True])
+def test_cached_teacher_matches_global_reference_exactly(tmp_path, delayed, cache_bytes, self_link):
+    inputs, index = fixture(tmp_path, delayed=delayed, self_link=self_link)
     try:
         seen = []
         with DiskGraphFutureTargets(
@@ -162,7 +183,7 @@ def test_cached_teacher_matches_global_reference_exactly(tmp_path, delayed, cach
             assert len(teacher._terminal) <= teacher._entries
             if not delayed:
                 assert teacher.native_calls > 0
-            if cache_bytes:
+            if cache_bytes >= 4096:
                 assert teacher.cache_hits > 0
             with pytest.raises(ValueError, match="declared numeric windows"):
                 teacher._raw(0, utc_us(AT) - 1_000_000)

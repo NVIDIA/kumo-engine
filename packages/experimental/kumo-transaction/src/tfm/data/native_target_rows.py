@@ -73,7 +73,13 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         verify_samples: int = 3,
         progress: Callable[[int, float], None] | None = None,
     ) -> None:
-        if cache_bytes < 0 or adjacency_entries < 0 or request_batch_size < 1 or verify_samples < 0:
+        if (
+            cache_bytes < 0
+            or adjacency_entries < 0
+            or terminal_entries < 0
+            or request_batch_size < 1
+            or verify_samples < 0
+        ):
             raise ValueError("Cache budgets/verification must be nonnegative; batch size positive")
         if (
             horizon_us % 1_000_000
@@ -87,8 +93,6 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         self._terminal: OrderedDict[tuple[str, bool, int, int, int], tuple[np.ndarray, int]] = (
             OrderedDict()
         )
-        if terminal_entries < 0:
-            raise ValueError("Terminal entry budget must be nonnegative")
         self._entries = terminal_entries
         self._bytes, self._budget = 0, cache_bytes
         self._requests, self._verify = request_batch_size, verify_samples
@@ -373,7 +377,8 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         self._adjacent.cache_clear()
         for array in self._numeric.values():
             if isinstance(array, np.memmap):
-                array._mmap.close()
+                mapping: Any = array
+                mapping._mmap.close()
         self._numeric.clear()
         self._directory.cleanup()
 
