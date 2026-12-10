@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -150,3 +152,122 @@ def test_lineage_queries_reproduce_the_aggregates(tmp_path, engine):
     )
     busy = values["busy"].to_pylist()[0]
     assert (busy["kind"], busy["operation"]) == ("compare", "count greater_than 3")
+
+
+def _lineage(engine, tmp_path, entity_values, *, users=USERS, orders=ORDERS, schema=SCHEMA):
+    """One batch over every user, reading ``entity_values`` raw."""
+    inputs = {
+        "user": api.Input(
+            api.EntitySource(),
+            api.Fields(tuple(api.Encode(name, api.Raw()) for name in entity_values)),
+            api.Separate(),
+        )
+    }
+    contract = api.DataLoaderSpec(
+        schema,
+        api.SampleSpec(api.EntitySpec("users"), entity_values=entity_values),
+        api.BatchSpec(inputs=inputs, batching=api.Batching(max_samples=len(users))),
+    )
+    ids = [user["id"] for user in users]
+    if engine == "in_memory":
+        dataset = api.Dataset(
+            {"users": api.InMemoryRows(users), "orders": api.InMemoryRows(orders)}
+        )
+        anchors = api.AnchorTable(
+            api.InMemoryRows([{"id": user, "at": AT} for user in ids]), "id", "at"
+        )
+        bound = api.InMemoryEngine()
+    else:
+        pytest.importorskip("diskgraph")
+        tables = {
+            "users": pa.Table.from_pylist(users, schema=schema_arrow(schema, "users")),
+            "orders": pa.Table.from_pylist(orders, schema=schema_arrow(schema, "orders")),
+        }
+        for name, table in tables.items():
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+        pq.write_table(
+            pa.table({"id": pa.array(ids, tables["users"]["id"].type), "at": [AT] * len(ids)}),
+            tmp_path / "anchors.parquet",
+        )
+        dataset = api.Dataset(
+            {name: api.Parquet(str(tmp_path / f"{name}.parquet")) for name in tables}
+        )
+        anchors = api.AnchorTable(api.Parquet(str(tmp_path / "anchors.parquet")), "id", "at")
+        bound = api.DiskGraphEngine(num_threads=1, num_shards=1)
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.batches(provenance=True)
+    return batch
+
+
+def schema_arrow(schema, name):
+    table = next(table for table in schema.tables if table.name == name)
+    return pa.schema([(column, dtype.to_arrow()) for column, dtype in table.columns.items()])
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_rows_without_a_window_report_the_inherited_clock(tmp_path, engine):
+    batch = _lineage(engine, tmp_path, {"all": api.Aggregate(api.Rows(("orders",)), "count")})
+    observed = batch.inputs["user"]["all"]["values"].tolist()
+    for row in batch.metadata["provenance"].values["all"].to_pylist():
+        assert (row["window_column"], row["start"], row["stop"]) == ("time", None, AT)
+        user = row["key"]
+        matching = [o for o in ORDERS if o["user"] == user and o["time"] <= row["stop"]]
+        assert len(matching) == observed[row["sample"]]
+
+
+def test_active_intervals_appear_in_the_lineage(tmp_path):
+    # DiskGraph refuses active intervals.
+    orders = [{**order, "until": order["time"] + 5 * DAY} for order in ORDERS]
+    table = next(table for table in SCHEMA.tables if table.name == "orders")
+    clock = api.DType("timestamp", unit="s", timezone="UTC")
+    schema = api.DataSchema(
+        tables=(
+            next(table for table in SCHEMA.tables if table.name == "users"),
+            replace(table, columns={**table.columns, "until": clock}),
+        ),
+        relations=SCHEMA.relations,
+    )
+    rows = api.Rows(("orders",), active=api.ActiveInterval("time", "until"))
+    batch = _lineage(
+        "in_memory",
+        tmp_path,
+        {"active": api.Aggregate(rows, "count")},
+        orders=orders,
+        schema=schema,
+    )
+    observed = batch.inputs["user"]["active"]["values"].tolist()
+    for row in batch.metadata["provenance"].values["active"].to_pylist():
+        assert row["filters"] == [
+            "time less_than as_of_time",
+            "until is_null_or_greater_than as_of_time",
+        ]
+        user = row["key"]
+        matching = [o for o in orders if o["user"] == user and o["time"] < AT < o["until"]]
+        assert len(matching) == observed[row["sample"]]
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_uint64_entity_keys_keep_their_type(tmp_path, engine):
+    ids = [2**63, 2**64 - 1]
+    users = [{"id": user, "segment": "a"} for user in ids]
+    table = next(table for table in SCHEMA.tables if table.name == "users")
+    schema = api.DataSchema(
+        tables=(
+            replace(table, columns={**table.columns, "id": api.DType("uint64")}),
+            next(table for table in SCHEMA.tables if table.name == "orders"),
+        ),
+        relations=(),
+    )
+    # DiskGraph needs a row in every table; this order belongs to no user.
+    orders = [{"id": 1, "user": 0, "time": 0, "amount": 1.0}]
+    batch = _lineage(
+        engine,
+        tmp_path,
+        {"segment": api.Field("segment")},
+        users=users,
+        orders=orders,
+        schema=schema,
+    )
+    keys = batch.metadata["provenance"].values["segment"]["key"]
+    assert keys.type == pa.uint64() and keys.to_pylist() == ids

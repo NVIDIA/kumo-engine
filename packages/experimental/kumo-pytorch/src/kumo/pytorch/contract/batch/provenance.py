@@ -87,14 +87,17 @@ class Provenance:
       ``constant``.
     - ``table``, ``path``: the table read and the relations followed from the
       sample entity to reach it.
-    - ``key``: for a field read from the entity row itself, the entity ID.
+    - ``key``: the sample entity's primary key, in its declared Arrow type,
+      where ``path`` starts.
     - ``column``, ``operation``: the column read and its reduction,
       comparison or derived operation.
-    - ``filters``: the declared row filters, as text.
+    - ``filters``: the declared row filters, as text, plus the anchor-time
+      test of an active interval (`Rows.active`).
     - ``group_by``: grouping keys, innermost first, for a grouped aggregate.
     - ``start``, ``stop``: the time window on ``window_column``, in
       ``Batch.metadata["timestamp_unit"]``; ``start`` is exclusive, ``stop``
-      inclusive, and null means open.
+      inclusive, and null means open. Rows without a window use the table's
+      clock up to the sample time, as row selection does.
     - ``inputs``: the values a ``compare`` or ``derived`` value is computed from.
 
     :param events: per event input, an Arrow table of source rows.

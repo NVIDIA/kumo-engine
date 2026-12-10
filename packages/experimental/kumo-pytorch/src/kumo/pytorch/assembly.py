@@ -2782,10 +2782,11 @@ class PreparedBatchPlan:
             events=events, tokens=tokens, nodes=nodes, values=self._value_lineage(metadata)
         )
 
-    def _value_lineage(self, metadata: Mapping[str, Any]) -> dict[str, Any]:
-        """The query behind each entity value an entity input reads."""
-        import pyarrow as pa
-
+    def _value_queries(self) -> tuple[Any, dict[str, dict[str, Any]]]:
+        """The entity key type and, per entity value an input reads, its static query."""
+        cached = self.__dict__.get("_value_queries_cache")
+        if cached is not None:
+            return cached
         from kumo.pytorch.contract.sample import (
             Aggregate,
             Compare,
@@ -2793,14 +2794,17 @@ class PreparedBatchPlan:
             Derived,
             Field,
             GroupBy,
+            TimeWindow,
             destination_table,
         )
+        from kumo.pytorch.contract.schema import table_clock
 
         schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
+        tables = {} if schema is None else {table.name: table for table in schema.tables}
         entity = self.sample.entity.table
         pending = [
             identity[1]
-            for name, prepared in self._prepared_inputs.items()
+            for prepared in self._prepared_inputs.values()
             if isinstance(prepared.spec.source, EntitySource)
             and isinstance(prepared.spec.representation, Fields)
             for use in prepared.spec.representation.fields
@@ -2816,20 +2820,12 @@ class PreparedBatchPlan:
             selected[name] = declared
             if isinstance(declared, Derived):
                 pending.extend(declared.inputs)
-        scale = {"seconds": 1, "milliseconds": 10**3, "microseconds": 10**6, "nanoseconds": 10**9}[
-            metadata.get("timestamp_unit", "seconds")
-        ]
-        as_of = [int(value) for value in metadata["as_of_time"].tolist()]
-        entity_ids = metadata["entity_ids"]
-        entity_ids = (
-            entity_ids.tolist() if isinstance(entity_ids, torch.Tensor) else list(entity_ids)
-        )
 
         def destination(path):
-            return None if schema is None else destination_table(schema, entity, path)
+            return destination_table(schema, entity, path) if tables else None
 
         def describe(declared) -> dict[str, Any]:
-            row = {
+            query = {
                 "kind": type(declared).__name__.lower(),
                 "table": None,
                 "path": None,
@@ -2837,11 +2833,13 @@ class PreparedBatchPlan:
                 "operation": None,
                 "filters": None,
                 "group_by": None,
-                "window": None,
+                "window_column": None,
+                "start": None,
+                "stop": None,
                 "inputs": None,
             }
             if isinstance(declared, Field):
-                row.update(
+                query.update(
                     table=destination(declared.path),
                     path=list(declared.path),
                     column=declared.column,
@@ -2852,78 +2850,104 @@ class PreparedBatchPlan:
                 while isinstance(source, GroupBy):
                     groups.append(list(source.keys))
                     source = source.source
-                row.update(
-                    table=destination(source.path),
+                table = destination(source.path)
+                filters = [
+                    f"{item.column} {item.operation} {item.value!r}"
+                    if item.operation not in {"is_null", "not_null"}
+                    else f"{item.column} {item.operation}"
+                    for item in source.filters
+                ]
+                if source.active is not None:
+                    # The anchor-time test `Rows.active` applies.
+                    filters += [
+                        f"{source.active.start_column} less_than as_of_time",
+                        f"{source.active.end_column} is_null_or_greater_than as_of_time",
+                    ]
+                window = source.time
+                if window is None and table in tables:
+                    # Rows without a window inherit the table's clock, up to the anchor.
+                    clock = table_clock(tables[table])
+                    window = None if clock is None else TimeWindow(clock, None, 0)
+                query.update(
+                    table=table,
                     path=list(source.path),
                     column=declared.column,
                     operation=declared.operation,
-                    filters=[
-                        f"{item.column} {item.operation} {item.value!r}"
-                        if item.operation not in {"is_null", "not_null"}
-                        else f"{item.column} {item.operation}"
-                        for item in source.filters
-                    ],
+                    filters=filters,
                     group_by=[key for keys in reversed(groups) for key in keys] or None,
-                    window=source.time,
                 )
+                if window is not None:
+                    query.update(window_column=window.column, start=window.start, stop=window.stop)
             elif isinstance(declared, Compare):
                 inner = describe(declared.left)
-                row.update({key: value for key, value in inner.items() if key != "kind"})
-                row.update(
+                query.update({key: value for key, value in inner.items() if key != "kind"})
+                query.update(
                     operation=f"{declared.left.operation} {declared.operation} {declared.right!r}"
                 )
             elif isinstance(declared, Derived):
-                row.update(operation=str(declared.operation), inputs=list(declared.inputs))
+                query.update(operation=str(declared.operation), inputs=list(declared.inputs))
             elif isinstance(declared, Constant):
-                row.update(kind="constant")
-            return row
+                query.update(kind="constant")
+            return query
 
-        result = {}
-        for name, declared in selected.items():
-            row = describe(declared)
-            window = row.pop("window")
-            own_row = row["kind"] == "field" and not row["path"]
-            result[name] = pa.table(
+        definition = tables.get(entity)
+        key_type = None
+        if definition is not None and definition.primary_key is not None:
+            dtype = definition.columns.get(definition.primary_key)
+            key_type = None if dtype is None else dtype.to_arrow()
+        cached = (key_type, {name: describe(declared) for name, declared in selected.items()})
+        self.__dict__["_value_queries_cache"] = cached
+        return cached
+
+    def _value_lineage(self, metadata: Mapping[str, Any]) -> dict[str, Any]:
+        """The query behind each entity value an entity input reads, per sample."""
+        import pyarrow as pa
+
+        key_type, queries = self._value_queries()
+        if not queries:
+            return {}
+        scale = {"seconds": 1, "milliseconds": 10**3, "microseconds": 10**6, "nanoseconds": 10**9}[
+            metadata.get("timestamp_unit", "seconds")
+        ]
+        as_of = np.asarray(metadata["as_of_time"], dtype=np.int64)
+        count = len(as_of)
+        ids = metadata["entity_ids"]
+        ids = ids.tolist() if isinstance(ids, torch.Tensor) else list(ids)
+        try:
+            keys = pa.array(ids, type=key_type)
+        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+            keys = pa.array(ids)
+        samples = pa.array(np.arange(count), type=pa.int64())
+        strings, lists = pa.string(), pa.list_(pa.string())
+
+        def repeat(value, dtype):
+            return pa.repeat(pa.scalar(value, type=dtype), count)
+
+        def bound(offset):
+            if offset is None:
+                return pa.nulls(count, pa.int64())
+            return pa.array(as_of + offset * scale, type=pa.int64())
+
+        return {
+            name: pa.table(
                 {
-                    "sample": pa.array(range(len(as_of)), type=pa.int64()),
-                    "kind": pa.array([row["kind"]] * len(as_of), type=pa.string()),
-                    "table": pa.array([row["table"]] * len(as_of), type=pa.string()),
-                    "path": pa.array([row["path"]] * len(as_of), type=pa.list_(pa.string())),
-                    "key": pa.array(
-                        entity_ids if own_row else [None] * len(as_of),
-                        type=None if own_row else pa.null(),
-                    ),
-                    "column": pa.array([row["column"]] * len(as_of), type=pa.string()),
-                    "operation": pa.array([row["operation"]] * len(as_of), type=pa.string()),
-                    "filters": pa.array([row["filters"]] * len(as_of), type=pa.list_(pa.string())),
-                    "group_by": pa.array(
-                        [row["group_by"]] * len(as_of), type=pa.list_(pa.string())
-                    ),
-                    "window_column": pa.array(
-                        [None if window is None else window.column] * len(as_of), type=pa.string()
-                    ),
-                    "start": pa.array(
-                        [
-                            None
-                            if window is None or window.start is None
-                            else time + window.start * scale
-                            for time in as_of
-                        ],
-                        type=pa.int64(),
-                    ),
-                    "stop": pa.array(
-                        [
-                            None
-                            if window is None or window.stop is None
-                            else time + window.stop * scale
-                            for time in as_of
-                        ],
-                        type=pa.int64(),
-                    ),
-                    "inputs": pa.array([row["inputs"]] * len(as_of), type=pa.list_(pa.string())),
+                    "sample": samples,
+                    "kind": repeat(query["kind"], strings),
+                    "table": repeat(query["table"], strings),
+                    "path": repeat(query["path"], lists),
+                    "key": keys,
+                    "column": repeat(query["column"], strings),
+                    "operation": repeat(query["operation"], strings),
+                    "filters": repeat(query["filters"], lists),
+                    "group_by": repeat(query["group_by"], lists),
+                    "window_column": repeat(query["window_column"], strings),
+                    "start": bound(query["start"]),
+                    "stop": bound(query["stop"]),
+                    "inputs": repeat(query["inputs"], lists),
                 }
             )
-        return result
+            for name, query in queries.items()
+        }
 
     def _provenance_keys(self) -> dict[str, Any]:
         """Each table's key Arrow type: its primary key's, or the engine row ID's."""
