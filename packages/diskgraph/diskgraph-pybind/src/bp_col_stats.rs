@@ -29,7 +29,8 @@ use diskgraph_core::accumulators::{
 };
 use diskgraph_core::time::{convert_ceil, TimeUnit};
 use diskgraph_ingest::col_stats::{
-    bytes_hex, write_col_stats, ColStatsTable, FileColStats, StatSet, TableCategoryCounts,
+    bytes_hex, compute_text_sample_stats, write_col_stats, ColStatsTable, FileColStats, StatSet,
+    TableCategoryCounts, TextSampleStats,
 };
 use diskgraph_ingest::graph_config::{ColumnSpec, IngestedType, SemanticType, TimestampUnit};
 use diskgraph_ingest::PublicIngestError;
@@ -93,6 +94,7 @@ impl IntegerRange {
 #[derive(Clone, Debug)]
 pub struct ColStatsOptions {
     pub summary_stats_by_class: bool,
+    pub text_sample_stats: bool,
     pub stat_sets: Option<Vec<StatSet>>,
     pub histograms: bool,
     /// Statistics of each column's maximum per run of equal key values.
@@ -106,6 +108,7 @@ impl Default for ColStatsOptions {
     fn default() -> Self {
         Self {
             summary_stats_by_class: true,
+            text_sample_stats: false,
             stat_sets: None,
             histograms: true,
             max_per: Vec::new(),
@@ -1445,6 +1448,65 @@ struct Accumulated<'a> {
     fixed: Vec<(usize, FixedHistogram)>,
 }
 
+/// Match ingest's text statistics on the first 10K non-null values per column.
+/// Path, row-group and row order are stable; parallel scalar aggregation does
+/// not choose the sample. Project only text columns and stop at the sample cap.
+fn parquet_text_sample_stats(
+    paths: &[&Path],
+    columns: &[ColumnSpec],
+) -> Result<HashMap<String, TextSampleStats>> {
+    const SAMPLE_LIMIT: usize = 10_000;
+    let names: Vec<&str> = columns
+        .iter()
+        .filter(|column| column.semantic_type == Some(SemanticType::Text))
+        .map(|column| column.name.as_str())
+        .collect();
+    let mut samples = vec![Vec::<String>::new(); names.len()];
+    for path in paths {
+        if samples.iter().all(|sample| sample.len() == SAMPLE_LIMIT) {
+            break;
+        }
+        let builder = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+        let indices = names
+            .iter()
+            .map(|name| builder.schema().index_of(name))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let projection = ProjectionMask::roots(builder.parquet_schema(), indices);
+        let reader = builder
+            .with_projection(projection)
+            .with_batch_size(1024)
+            .build()?;
+        for batch in reader {
+            let batch = batch?;
+            for (name, sample) in names.iter().zip(&mut samples) {
+                if sample.len() == SAMPLE_LIMIT {
+                    continue;
+                }
+                let array = cast(batch.column(batch.schema().index_of(name)?), &DataType::Utf8)?;
+                sample.extend(
+                    array
+                        .as_string::<i32>()
+                        .iter()
+                        .flatten()
+                        .take(SAMPLE_LIMIT - sample.len())
+                        .map(str::to_owned),
+                );
+            }
+            if samples.iter().all(|sample| sample.len() == SAMPLE_LIMIT) {
+                break;
+            }
+        }
+    }
+    Ok(names
+        .into_iter()
+        .zip(samples)
+        .map(|(name, sample)| {
+            let values: Vec<&str> = sample.iter().map(String::as_str).collect();
+            (name.to_owned(), compute_text_sample_stats(&values))
+        })
+        .collect())
+}
+
 /// Full and min Kumo-format statistics of prediction parquet files.
 pub fn compute_parquet_col_stats_with_options(
     parquet_paths: &[&Path],
@@ -1453,16 +1515,23 @@ pub fn compute_parquet_col_stats_with_options(
     max_categories: u64,
     options: &ColStatsOptions,
 ) -> Result<(String, String)> {
+    if options.text_sample_stats && !options.max_per.is_empty() {
+        bail!("text_sample_stats cannot be combined with max_per");
+    }
     let (acc, table_cat, run) =
         accumulate_parquet_col_stats(parquet_paths, columns, max_categories, options)?;
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     let types: Vec<IngestedType> = columns.iter().map(|c| c.ingested_dtype.clone()).collect();
+    let text_stats = options
+        .text_sample_stats
+        .then(|| parquet_text_sample_stats(parquet_paths, columns))
+        .transpose()?;
     let mut kumo = acc.into_kumo_stats(
         "prediction",
         &names,
         &types,
         Some(table_cat),
-        None,
+        text_stats.as_ref(),
         data_version,
     )?;
     let mut full = std::mem::take(&mut kumo.stats);

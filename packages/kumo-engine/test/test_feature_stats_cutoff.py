@@ -603,3 +603,103 @@ def test_explicit_cutoff_cannot_refit_warm_start_encoders():
         Trainer(ModelPlan()).fit(None, snapshot=None,
                                  warm_start=Trainer(ModelPlan()),
                                  feature_stats_cutoff=CUTOFF)
+
+
+def test_text_encoder_uses_historical_text_statistics(tmp_path):
+    schemas = []
+    long_text = ' '.join(['the cat is here'] * 10)
+    for number, future_text in enumerate(['123456', long_text * 100]):
+        root = tmp_path / str(number)
+        root.mkdir()
+        path, audit, index = (root / 'rows.parquet', root / 'audit.parquet',
+                              root / 'index')
+        pq.write_table(
+            pa.table({
+                'id':
+                list(range(11)),
+                'created':
+                pa.array([1] * 10 + [100], pa.timestamp('s')),
+                'text': [future_text] + ['the cat is here'] * 9 + [future_text],
+                'label': [bool(i % 2) for i in range(11)],
+            }), path)
+        pq.write_table(
+            pa.table({
+                'key': [0],
+                'column': ['text'],
+                'old': [long_text],
+                'new': [future_text],
+                'at': pa.array([100], pa.timestamp('s')),
+            }), audit)
+        columns = [
+            NativeGraphColumn('id', 'int64', 'ID'),
+            NativeGraphColumn('created', 'time', 'timestamp'),
+            NativeGraphColumn('text', 'string', 'text'),
+            NativeGraphColumn('label', 'bool', 'categorical')
+        ]
+        diskgraph.ingest(
+            json.dumps({
+                'dataset_name':
+                'text',
+                'timestamp_unit':
+                'seconds',
+                'num_shards':
+                2,
+                'tables': [{
+                    'name':
+                    'items',
+                    'primary_key':
+                    'id',
+                    'create_time':
+                    'created',
+                    'data_version':
+                    'text-v1',
+                    'columns': [{
+                        'name':
+                        col.name,
+                        'semantic_type':
+                        col.stype.lower(),
+                        'ingested_dtype':
+                        'timestamp' if col.dtype == 'time' else col.dtype
+                    } for col in columns],
+                    'source': {
+                        'type': 'parquet',
+                        'paths': [str(path)]
+                    },
+                }],
+            }), str(index), col_stats=True)
+        diskgraph.build_versions(
+            str(index),
+            json.dumps({
+                'tables': {
+                    'items': {
+                        'audit_log': {
+                            'paths': [str(audit)],
+                            'key': 'key',
+                            'column': 'column',
+                            'old_value': 'old',
+                            'new_value': 'new',
+                            'changed_at': 'at'
+                        },
+                    }
+                }
+            }))
+        graph = NativeGraph((NativeGraphTable('items', 'items', tuple(columns),
+                                              'id', 'created', None, ()), ))
+        schema = _schema(index, graph, CUTOFF)
+        spec = next(col for col in schema['node_types']['items']['column_specs']
+                    if col['column_name'] == 'text')
+        assert spec['encoder']['name'] == 'TextEmbedding'
+        assert spec['stats']['STRING_AVG_TOKENS'] == pytest.approx(7.6)
+        assert spec['stats']['STRING_MAX_TOKENS'] == 40
+        assert spec['stats']['STRING_GLOVE_OVERLAP'] == pytest.approx(1.)
+        assert spec['stats']['STRING_AVG_NON_CHAR'] == 0.
+        encoders = EncodersConfig(encoders={
+            'items': {
+                'text': _materialize_encoder(ResolvedEncoderInput(**spec))
+            }
+        })
+        saved = root / 'encoders.json'
+        save_json(encoders, str(saved))
+        assert load_json(str(saved), EncodersConfig) == encoders
+        schemas.append(spec)
+    assert schemas[0] == schemas[1]

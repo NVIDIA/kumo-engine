@@ -2093,6 +2093,9 @@ fn estimate_ingest_size(py: Python<'_>, config_json: &str) -> PyResult<u64> {
 ///     data_version: version string stamped into every emitted entry.
 ///     summary_stats_by_class: emit ``SUMMARY_STATS_BY_CLASS``.
 ///     histograms: emit ``HISTOGRAM`` statistics (a second read).
+///     text_sample_stats: emit ingest-compatible text metrics from the first
+///         10,000 non-null values per text column, in supplied path and row
+///         order. Defaults to false; cannot be combined with ``max_per``.
 ///     max_per: statistics of each column's maximum per run of equal values
 ///         of these columns.
 ///     fixed_edges: column -> bin edges, for ``FIXED_HISTOGRAM``.
@@ -2115,6 +2118,7 @@ fn estimate_ingest_size(py: Python<'_>, config_json: &str) -> PyResult<u64> {
     *,
     summary_stats_by_class=true,
     histograms=true,
+    text_sample_stats=false,
     max_per=None,
     fixed_edges=None,
     quantiles=None,
@@ -2129,6 +2133,7 @@ fn compute_col_stats_for_parquet(
     data_version: &str,
     summary_stats_by_class: bool,
     histograms: bool,
+    text_sample_stats: bool,
     max_per: Option<Vec<String>>,
     fixed_edges: Option<HashMap<String, Vec<f64>>>,
     quantiles: Option<HashMap<String, Vec<f64>>>,
@@ -2208,6 +2213,7 @@ fn compute_col_stats_for_parquet(
         stat_sets: None,
         summary_stats_by_class,
         histograms,
+        text_sample_stats,
         max_per: max_per.unwrap_or_default(),
         fixed_edges: fixed_edges.unwrap_or_default(),
         quantiles: quantiles.unwrap_or_default(),

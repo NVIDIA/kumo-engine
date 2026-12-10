@@ -95,6 +95,8 @@ source metadata inference must also be independent of future values. Features
 whose latest value has no supplied history cannot be reconstructed by the cutoff.
 The selected population is read in bounded native batches; the snapshot is not
 modified.
+Automatic text encoder selection uses the same native text metrics as snapshot
+ingest, sampled from up to 10,000 non-null historical values per text column.
 
 The fitted encoders and `trainer.feature_stats_cutoff` survive export and
 `Trainer.load()`. Warm starts reuse the source model's encoders and preserve its

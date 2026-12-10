@@ -10,6 +10,7 @@ import json
 import diskgraph
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 
 SPECS = json.dumps([
     {"name": "SCORE", "stype": "numerical", "dtype": "float64"},
@@ -59,3 +60,43 @@ def test_default_output_is_unchanged(tmp_path):
                 "fa558d0618f794a7ae3ddb25c6764d9a")
     assert hashlib.sha256(full.encode()).hexdigest() == expected
     assert hashlib.sha256(min_.encode()).hexdigest() == expected
+
+
+def test_text_samples_are_opt_in_bounded_and_skip_nulls(tmp_path):
+    first, second = tmp_path / "first.parquet", tmp_path / "second.parquet"
+    values = [None, ""] + ["the cat is here"] * 9998
+    pq.write_table(pa.table({
+        "text": values, "empty": pa.array([None] * len(values), pa.string())
+    }), first, row_group_size=777)
+    # Reordered columns and another string representation in the next file.
+    pq.write_table(pa.table({
+        "empty": pa.array([None, None], pa.string()),
+        "text": pa.array(["the cat is here", "123456 " * 100], pa.large_string()),
+    }), second)
+    specs = json.dumps([{"name": name, "stype": "text", "dtype": "string"}
+                        for name in ("text", "empty")])
+    paths = [str(first), str(second)]
+    default = diskgraph.compute_col_stats_for_parquet(paths, specs, "v1")
+    assert default == diskgraph.compute_col_stats_for_parquet(
+        paths, specs, "v1", text_sample_stats=False)
+    assert not any("STRING_AVG_TOKENS" in key for key in json.loads(default[0]))
+    with pytest.raises(diskgraph.DiskgraphSystemError,
+                       match="text_sample_stats cannot be combined with max_per"):
+        diskgraph.compute_col_stats_for_parquet(
+            paths, specs, "v1", text_sample_stats=True, max_per=["text"])
+
+    full, minimal = diskgraph.compute_col_stats_for_parquet(
+        paths, specs, "v1", text_sample_stats=True)
+    for payload in (full, minimal):
+        stats = json.loads(payload)
+        value = lambda column, stat: stats[f"{column}__kumo.text__{stat}__True"]["value"]
+        assert value("text", "STRING_AVG_TOKENS") == pytest.approx(3.9996)
+        assert value("text", "STRING_MAX_TOKENS") == 4
+        assert value("text", "STRING_AVG_NON_CHAR") == 0.
+        assert value("text", "STRING_GLOVE_OVERLAP") == pytest.approx(1.)
+        for stat in ("STRING_AVG_TOKENS", "STRING_MAX_TOKENS",
+                     "STRING_AVG_NON_CHAR", "STRING_GLOVE_OVERLAP"):
+            assert value("empty", stat) == 0
+    reordered, _ = diskgraph.compute_col_stats_for_parquet(
+        paths[::-1], specs, "v1", text_sample_stats=True)
+    assert json.loads(reordered)["text__kumo.text__STRING_MAX_TOKENS__True"]["value"] == 100

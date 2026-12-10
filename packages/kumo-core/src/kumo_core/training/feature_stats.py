@@ -211,6 +211,7 @@ class HistoricalFeatureStats:
                 f'{self.index_build_id}:before:{self.cutoff}',
                 summary_stats_by_class=False,
                 histograms=False,
+                text_sample_stats=True,
                 timestamp_unit=self.clock,
             )
         self.row_counts[table.name] = rows
