@@ -373,6 +373,22 @@ class DiskGraphFutureTargets(NativeFutureTargets):
             self._progress(self.completed, time.monotonic() - self._started)
         return result
 
+    def profile(self) -> dict[str, Any]:
+        """Return preparation counters without exposing source values or identities."""
+        return {
+            "backend": "diskgraph-exact-terminal-rows-v1",
+            "completed": self.completed,
+            "native_calls": self.native_calls,
+            "sql_terminal_calls": self.sql_calls,
+            "cache_hits": self.cache_hits,
+            "cached_terminal_bytes": self._bytes,
+            "cached_terminal_entries": len(self._terminal),
+            "numeric_disk_bytes": sum(value.nbytes for value in self._numeric.values()),
+            "adjacency_cache": self._adjacent.cache_info()._asdict(),
+            "verified_samples": len(self.verified),
+            "seconds": time.monotonic() - self._started,
+        }
+
     def _release(self) -> None:
         if self._native is not None:
             self._native.close()

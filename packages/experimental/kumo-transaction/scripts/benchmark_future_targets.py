@@ -50,7 +50,12 @@ def main() -> None:
                 {
                     "id": i,
                     "group": i % args.groups,
-                    "at": pa.array([at + timedelta(seconds=int(j % 100) + 1) for j in i]),
+                    "at": pa.array(
+                        [
+                            at + timedelta(seconds=-1 if j < args.groups else int(j % 100) + 1)
+                            for j in i
+                        ]
+                    ),
                     "amount": (i % 31 - 15).astype(float),
                     "offset": 1e16 + 2 * (i % 4),
                     "nullable": pa.array(
