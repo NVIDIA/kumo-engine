@@ -65,9 +65,11 @@ pub(super) fn attach_table(
     encoder: &RowPackEncoder,
     dir: &Path,
     layouts: &[RelationLayout],
+    mut cutoff: Option<&mut cutoff_col_stats::CutoffTable>,
 ) -> Result<Option<col_stats::FileColStats>> {
     let groups = row_groups(table)?;
-    let keyspecs = encoding_keys(ctx, table, encoder)?;
+    let collecting_stats = ctx.col_stats || cutoff.is_some();
+    let keyspecs = encoding_keys(ctx, table, encoder, collecting_stats)?;
     let started = std::time::Instant::now();
     let mut starts = Vec::new();
     let mut owners = Vec::new();
@@ -159,22 +161,27 @@ pub(super) fn attach_table(
         .div_ceil(3)
         .clamp(1, 16)
         .min(groups.len().max(1));
-    let producer_threads = if ctx.col_stats {
+    let producer_threads = if collecting_stats {
         producer_threads.min(ctx.encoder_workers())
     } else {
         producer_threads
     };
     // Keep source order for a single statistics observer.
-    if !ctx.col_stats || producer_threads > 1 {
+    if !collecting_stats || producer_threads > 1 {
         order.sort_by_key(|&i| (priority[i], i));
     }
     let categories = ctx.table_category_counts(table);
     let mut observers: Vec<_> = (0..producer_threads)
         .map(|_| {
-            ctx.col_stats
-                .then(|| col_stats::FileColStats::for_worker(&table.columns, categories.as_ref()))
+            let full = ctx
+                .col_stats
+                .then(|| col_stats::FileColStats::for_worker(&table.columns, categories.as_ref()));
+            Ok((
+                full,
+                cutoff.as_ref().map(|table| table.sinks()).transpose()?,
+            ))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let producers = rayon::ThreadPoolBuilder::new()
         .num_threads(producer_threads)
         .build()?;
@@ -189,27 +196,43 @@ pub(super) fn attach_table(
                     window
                         .par_iter()
                         .zip(observers.par_iter_mut())
-                        .try_for_each(|(&idx, stats)| {
+                        .try_for_each(|(&idx, (full, sinks))| {
                             let publish = |chunk| {
                                 tx.send(chunk)
                                     .map_err(|_| anyhow!("attachment consumer stopped"))
                             };
-                            encode_group(
-                                &groups[idx],
-                                table,
-                                ctx.source.timestamp_unit,
-                                encoder,
-                                &keyspecs,
-                                CHUNK_ROWS,
-                                stats.as_mut(),
-                                publish,
-                            )
+                            macro_rules! encode {
+                                ($observer:expr) => {
+                                    encode_group(
+                                        &groups[idx],
+                                        table,
+                                        ctx.source.timestamp_unit,
+                                        encoder,
+                                        &keyspecs,
+                                        CHUNK_ROWS,
+                                        $observer,
+                                        publish,
+                                    )
+                                };
+                            }
+                            if let Some(stats) = full {
+                                encode!(stats)
+                            } else if let Some(stats) = sinks {
+                                encode!(stats)
+                            } else {
+                                encode!(&mut diskgraph_rowpack::NoOpObserver)
+                            }
                         })?;
                 }
                 let mut merged = None;
-                for mut stats in observers.into_iter().flatten() {
-                    stats.flush_categories();
-                    stats.merge_into(&mut merged);
+                for (full, sinks) in observers {
+                    if let Some(mut stats) = full {
+                        stats.flush_categories();
+                        stats.merge_into(&mut merged);
+                    }
+                    if let (Some(table), Some(sinks)) = (cutoff.as_deref_mut(), sinks) {
+                        table.add(sinks);
+                    }
                 }
                 Ok(merged)
             })

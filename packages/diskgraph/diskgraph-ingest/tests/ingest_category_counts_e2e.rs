@@ -345,7 +345,8 @@ fn deferred_stats_match_ordinary_on_rows_that_reach_the_encoder() -> Result<()> 
         let path = dir.path().join(format!("part-{part}.parquet"));
         let valid_id = (part * 2).to_string();
         let bad_clock_id = (part * 2 + 1).to_string();
-        let dates = [Some("2024-01-01"), Some("bad-clock"), Some("2024-01-01"), Some("2024-01-01"), None];
+        let valid_time = ["2024-01-01", "2024-01-02"][part];
+        let dates = [Some(valid_time), Some("bad-clock"), Some("2024-01-01"), Some("2024-01-01"), None];
         let ids = [Some(valid_id.as_str()), Some(bad_clock_id.as_str()), None, Some("bad-pk"), Some("99")];
         let kinds = ["stored", "bad-clock", "no-pk", "bad-pk", "no-clock"];
         let amounts = [Some("2"), Some("bad-amount"), None, Some("900"), Some("800")];
@@ -407,6 +408,37 @@ fn deferred_stats_match_ordinary_on_rows_that_reach_the_encoder() -> Result<()> 
                 for path in ["col_stats.json", "kumo_col_stats/col_stats_full/events.json", "kumo_col_stats/col_stats_min/events.json"] {
                     assert_eq!(fs::read(ordinary.join(path))?, fs::read(output.join(path))?, "{path}");
                 }
+            }
+        }
+    }
+    // The first cutoff excludes all rows, the second includes its boundary,
+    // and the unbounded cutoff still excludes malformed keys and clocks.
+    for deferred in [false, true] {
+        let output = dir.path().join(format!("cutoff-{deferred}"));
+        let request = serde_json::from_value(serde_json::json!({
+            "cutoffs": [1704067199, 1704067200, null], "dirs": ["before", "at", "all"],
+            "columns": {"events": {"kind": ["categorical"], "amount": ["numerical"]}}
+        }))?;
+        ingest_with_stats(
+            &config_path,
+            output.to_str().unwrap(),
+            Dest::Local,
+            IngestOptions {
+                col_stats: false,
+                cutoff_col_stats: Some(request),
+                defer_row_encoding: deferred,
+                ..Default::default()
+            },
+        )?;
+        for (name, count) in [("before", 0), ("at", 1), ("all", 2)] {
+            let path = Path::new("col_stats").join(name).join("events.col_stats.json");
+            let read = |dir: &Path| -> Result<serde_json::Value> {
+                Ok(serde_json::from_slice(&fs::read(dir.join(&path))?)?)
+            };
+            let stats = read(&output)?;
+            assert_eq!(stats["events"]["amount"]["count"], count);
+            if deferred {
+                assert_eq!(stats, read(&dir.path().join("cutoff-false"))?, "{name}");
             }
         }
     }

@@ -14,10 +14,8 @@ pub(super) use source::{batch_start, origin_path, source_starts};
 
 pub(super) fn validate(source: &GraphConfig, options: &IngestOptions) -> Result<()> {
     ensure!(
-        options.cutoff_col_stats.is_none()
-            && options.parent_index_path.is_none()
-            && options.resolve_columns.is_empty(),
-        "only fresh base graphs without cutoff column statistics supported"
+        options.parent_index_path.is_none() && options.resolve_columns.is_empty(),
+        "only fresh base graphs supported"
     );
     for table in &source.tables {
         ensure!(
@@ -256,6 +254,7 @@ impl Shard {
 
 pub(super) fn attach(ctx: &IngestContext, root: &Path, meta: &DatasetMetadata) -> Result<()> {
     let mut stats = HashMap::new();
+    let mut cutoff_tables = Vec::new();
     for table in &ctx.source.tables {
         let dir = root.join("nodes").join(table.name.to_lowercase());
         let row_ctx =
@@ -268,9 +267,19 @@ pub(super) fn attach(ctx: &IngestContext, root: &Path, meta: &DatasetMetadata) -
             .cloned()
             .collect();
         let layouts = compute_relation_layouts(&relations, &meta.node_types)?;
-        if let Some(merged) = writer::attach_table(ctx, root, table, &encoder, &dir, &layouts)? {
+        let mut cutoff = ctx
+            .cutoff_col_stats
+            .as_ref()
+            .and_then(|req| req.table(table));
+        if let Some(merged) =
+            writer::attach_table(ctx, root, table, &encoder, &dir, &layouts, cutoff.as_mut())?
+        {
             stats.insert(table.name.clone(), merged);
         }
+        cutoff_tables.extend(cutoff);
+    }
+    if let Some(request) = &ctx.cutoff_col_stats {
+        request.publish(root, ctx.source.timestamp_unit, cutoff_tables)?;
     }
     ctx.publish_column_stats(stats)
 }

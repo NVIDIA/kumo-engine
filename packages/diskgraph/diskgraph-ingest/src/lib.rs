@@ -7533,6 +7533,14 @@ mod encode_memory_budget_tests {
     }
 }
 
+fn encoded_clock_is_null(tags: &[u8], clock: Option<usize>) -> bool {
+    // The row pack stores a two-bit tag for each column. Zero denotes null.
+    clock.is_some_and(|idx| {
+        tags.get(idx / 4)
+            .is_some_and(|byte| (byte >> (2 * (idx % 4))) & 3 == 0)
+    })
+}
+
 impl IngestContext {
     fn make_pool<S: Default + Send + 'static>(&self, threads: Option<usize>) -> TaskPool<S> {
         TaskPool::new(self.worker_threads(threads))
@@ -8319,6 +8327,7 @@ impl IngestContext {
                     let mut cutoff_table = self
                         .cutoff_col_stats
                         .as_ref()
+                        .filter(|_| !self.defer_row_encoding)
                         .and_then(|request| request.table(table));
                     let stage_tables = self.parent_index_path.is_some();
                     let encode_table: &TableSpec = table;
@@ -9555,22 +9564,11 @@ impl IngestContext {
                 observer,
             )?;
             {
-                // Drop row if time_col was encoded as null (tag bits == 0).
-                // This catches: Arrow null that slipped past Phase 2, string parse
-                // failures, and out-of-range dates (Change A in access.rs).
-                if let Some(ts_idx) = create_time_col_idx {
-                    let bit_offset = ts_idx * 2; // 2 tag bits per column
-                    let byte_idx = bit_offset / 8;
-                    let bit_pos = (bit_offset % 8) as u8;
-                    if byte_idx < node_tags.len() {
-                        let tag_val = (node_tags[byte_idx] >> bit_pos) & 0b11;
-                        if tag_val == 0 {
-                            observer.finish_row(false);
-                            *node_data_dropped = node_data_dropped.saturating_add(1);
-                            *row_id = row_id.saturating_add(1);
-                            return Ok(());
-                        }
-                    }
+                if encoded_clock_is_null(node_tags, create_time_col_idx) {
+                    observer.finish_row(false);
+                    *node_data_dropped = node_data_dropped.saturating_add(1);
+                    *row_id = row_id.saturating_add(1);
+                    return Ok(());
                 }
                 let row_len = |lens: diskgraph_rowpack::RowPackRowLens| {
                     lens.tag_bytes

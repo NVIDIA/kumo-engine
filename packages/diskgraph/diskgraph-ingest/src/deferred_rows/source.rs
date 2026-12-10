@@ -64,14 +64,14 @@ pub(super) struct Payloads {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn encode_group(
+pub(super) fn encode_group<O: diskgraph_rowpack::ColumnValueObserver>(
     group: &Group,
     table: &TableSpec,
     clock: TimeUnit,
     encoder: &RowPackEncoder,
     keyspecs: &[(usize, IngestedType, bool)],
     chunk_rows: usize,
-    mut stats: Option<&mut col_stats::FileColStats>,
+    observer: &mut O,
     mut publish: impl FnMut(Payloads) -> Result<()>,
 ) -> Result<()> {
     let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
@@ -104,8 +104,7 @@ pub(super) fn encode_group(
         access.set_cols(&cols);
         for row in 0..batch.num_rows() {
             access.set_row(row);
-            let mut eligible =
-                stats.is_none() || clock_array.is_none_or(|clock| clock.is_valid(row));
+            let mut eligible = clock_array.is_none_or(|clock| clock.is_valid(row));
             for (idx, ty, required) in keyspecs {
                 let key = &mut keys[*idx];
                 key.clear();
@@ -122,27 +121,27 @@ pub(super) fn encode_group(
                 tags.clear();
                 bools.clear();
                 bytes.clear();
-                if let Some(observer) = stats.as_deref_mut() {
-                    encoder.encode_row_observed(
-                        &mut access,
-                        &mut tags,
-                        &mut bools,
-                        &mut bytes,
-                        &mut floats,
-                        &keys,
-                        None,
-                        None,
-                        observer,
-                    )?;
-                } else {
-                    encoder.encode_row_from_access_into_buffers(
-                        &mut access,
-                        &mut tags,
-                        &mut bools,
-                        &mut bytes,
-                        &mut floats,
-                        &keys,
-                    )?;
+                if observer.wants_create_time() {
+                    observer.start_row(
+                        clock_idx.and_then(|idx| access.get_timestamp(idx).ok().flatten()),
+                    );
+                }
+                encoder.encode_row_observed(
+                    &mut access,
+                    &mut tags,
+                    &mut bools,
+                    &mut bytes,
+                    &mut floats,
+                    &keys,
+                    None,
+                    None,
+                    observer,
+                )?;
+                if observer.wants_create_time() {
+                    observer.finish_row(
+                        !encoded_clock_is_null(&tags, clock_idx)
+                            && tags.len() + bools.len() + bytes.len() <= MAX_NODE_DATA_LEN,
+                    );
                 }
                 data.extend_from_slice(&tags);
                 data.extend_from_slice(&bools);
@@ -203,6 +202,7 @@ pub(super) fn encoding_keys(
     ctx: &IngestContext,
     table: &TableSpec,
     encoder: &RowPackEncoder,
+    collecting_stats: bool,
 ) -> Result<Vec<(usize, IngestedType, bool)>> {
     let mut keyspecs = Vec::new();
     if let Some(name) = &table.primary_key {
@@ -210,7 +210,7 @@ pub(super) fn encoding_keys(
         keyspecs.push((
             idx,
             table.columns[idx].ingested_dtype.clone(),
-            ctx.col_stats,
+            collecting_stats,
         ));
     }
     for relation in ctx
