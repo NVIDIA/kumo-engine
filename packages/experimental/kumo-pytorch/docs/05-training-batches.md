@@ -271,6 +271,53 @@ print(first.to("cpu").inputs["user"]["segment"]["values"].device)
 cpu
 ```
 
+## Tracing inputs to source rows
+
+To explain a prediction, you need the source row behind each input value.
+Pass `provenance=True` to `Task.batches`, `Task.request_batches` or
+`ServingAssembler.assemble`. The batch then carries a
+`kp.Provenance` in `metadata["provenance"]`. Inputs and targets don't change,
+and nothing extra is computed when the flag is off.
+
+`provenance.events` has one Arrow table per event input, with a row for each
+event an engine read for a sample. `row` is the same index as the input's
+`source_event_indices` and `owner`, and `position` is the place in the sample's
+history:
+
+```python
+traced = next(task.batches(split="train", provenance=True))
+events = traced.metadata["provenance"].events["recent"]
+print(events.column_names)
+for row in events.slice(0, 3).select(["sample", "position", "table", "key", "time"]).to_pylist():
+    print(row)
+```
+
+<!-- test: output -->
+```text
+['sample', 'row', 'position', 'component', 'table', 'key', 'time', 'excluded']
+{'sample': 0, 'position': 0, 'table': 'purchases', 'key': 106, 'time': 522000}
+{'sample': 0, 'position': 1, 'table': 'purchases', 'key': 107, 'time': 608400}
+{'sample': 0, 'position': 2, 'table': 'purchases', 'key': 108, 'time': 694800}
+```
+
+`key` is the primary key, in the column's declared type. `time` is the event
+time. A keyless table gets the engine's row ID instead of a key; that ID is
+stable for one index on one engine. An event the input read but left out, under
+`max_events` or `missing="skip_event"`, has `excluded=True` and no `row`.
+DiskGraph applies some limits while reading, so it can list fewer excluded
+events than the in-memory engine; never treat the excluded rows as a complete
+list of older history.
+
+For a token input, `provenance.tokens[name].field_slots` has the shape of
+`value_ids`. Each value indexes `fields` (and the matching `columns`, its
+source column for each event declaration), or is `-1` for a token that encodes
+no field. With `source_event_indices`, that names the row and column of every
+token. A token budget (`max_tokens`) can drop some tokens of an included
+event; `excluded` only covers events dropped as a whole.
+
+Provenance holds source keys, so it carries the same access controls as your
+source data.
+
 ## Self-supervised targets
 
 Some targets are derived from an input rather than from future rows:

@@ -400,6 +400,7 @@ Task.batches(
     model_adapter: Any = None,
     output_format: Literal['inspectable', 'model', 'columnar'] = 'inspectable',
     deduplicate_edges: bool = False,
+    provenance: bool = False,
 ) -> TaskBatches
 ```
 
@@ -452,6 +453,11 @@ may repeat across native chunks. `deduplicate_edges=True` is available
 only for columnar output: it allocates edge arrays to retain the first
 occurrence of each pair per relation, preserving example isolation.
 
+`provenance=True` adds `Provenance` to `Batch.metadata["provenance"]`:
+the source table, key and time of every event behind each event input.
+It leaves inputs and targets unchanged, and costs nothing when off. It
+is refused with columnar output and with `retrieval_group_size > 1`.
+
 #### `Task.request_batches`
 
 ```python
@@ -466,6 +472,7 @@ Task.request_batches(
     world_size: int = 1,
     drop_last: bool | None = None,
     output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
 ) -> TaskBatches
 ```
 
@@ -480,6 +487,7 @@ use `Task.batches` with `output_format="model"`.
 
 Without shuffling or length bucketing, requests are visited in the order
 supplied (within each rank), subject to padding and `drop_last`.
+`provenance` is as for `Task.batches`.
 
 #### `Task.preview`
 
@@ -683,6 +691,7 @@ PreparedBatchPlan.batches(
     world_size=1,
     drop_last=None,
     output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
 )
 ```
 

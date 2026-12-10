@@ -222,6 +222,7 @@ class Task:
         model_adapter: Any = None,
         output_format: Literal["inspectable", "model", "columnar"] = "inspectable",
         deduplicate_edges: bool = False,
+        provenance: bool = False,
     ) -> TaskBatches:
         """Emit batches over this task's materialized `AnchorTable`.
 
@@ -271,6 +272,11 @@ class Task:
         may repeat across native chunks. ``deduplicate_edges=True`` is available
         only for columnar output: it allocates edge arrays to retain the first
         occurrence of each pair per relation, preserving example isolation.
+
+        ``provenance=True`` adds `Provenance` to ``Batch.metadata["provenance"]``:
+        the source table, key and time of every event behind each event input.
+        It leaves inputs and targets unchanged, and costs nothing when off. It
+        is refused with columnar output and with ``retrieval_group_size > 1``.
         """
 
         if isinstance(self._anchors, RequestAnchors):
@@ -317,6 +323,14 @@ class Task:
             raise ValueError("deduplicate_edges must be a bool")
         if deduplicate_edges and output_format != "columnar":
             raise ValueError("deduplicate_edges requires columnar output")
+        if not isinstance(provenance, bool):
+            raise ValueError("provenance must be a bool")
+        if provenance and output_format == "columnar":
+            raise ValueError("provenance is not available for columnar output")
+        if provenance and retrieval_group_size > 1:
+            raise ValueError("provenance is not available with retrieval_group_size > 1")
+        if provenance:
+            config["provenance"] = True
         if output_format == "columnar":
             config["deduplicate_edges"] = deduplicate_edges
             validate = getattr(self._anchors, "validate_columnar", None)
@@ -348,6 +362,7 @@ class Task:
                 drop_last=drop_last,
                 output_format=output_format,
                 deduplicate_edges=deduplicate_edges,
+                provenance=provenance,
             )
 
         return TaskBatches(produce, task_fingerprint=self.fingerprints["task"], config=config)
@@ -364,6 +379,7 @@ class Task:
         world_size: int = 1,
         drop_last: bool | None = None,
         output_format: Literal["inspectable", "model"] = "inspectable",
+        provenance: bool = False,
     ) -> TaskBatches:
         """Batch explicitly supplied Python requests using this task's fitted state.
 
@@ -376,6 +392,7 @@ class Task:
 
         Without shuffling or length bucketing, requests are visited in the order
         supplied (within each rank), subject to padding and ``drop_last``.
+        ``provenance`` is as for `Task.batches`.
         """
 
         self._validate_batch_rank(rank, world_size)
@@ -396,6 +413,10 @@ class Task:
             "drop_last": drop_last,
             "output_format": output_format,
         }
+        if not isinstance(provenance, bool):
+            raise ValueError("provenance must be a bool")
+        if provenance:
+            config["provenance"] = True
 
         def produce() -> Iterator[Batch]:
             return request_batches(
@@ -409,6 +430,7 @@ class Task:
                 world_size=world_size,
                 drop_last=drop_last,
                 output_format=output_format,
+                provenance=provenance,
             )
 
         return TaskBatches(produce, task_fingerprint=self.fingerprints["task"], config=config)
@@ -442,6 +464,7 @@ class Task:
         deduplicate_edges: bool = False,
         retrieval_group_size: int = 1,
         model_adapter: Any = None,
+        provenance: bool = False,
     ) -> Iterator[Batch]:
         anchors = self._anchors
         view = getattr(anchors, "iteration_anchors", None)
@@ -459,6 +482,7 @@ class Task:
                     else {}
                 ),
                 **({"model_adapter": model_adapter} if model_adapter is not None else {}),
+                **({"provenance": True} if provenance else {}),
                 batch_size=batch_size,
                 epoch=epoch,
                 seed=seed,
@@ -497,6 +521,7 @@ class Task:
                 seed=seed,
                 drop_last=drop_last if following is None else False,
                 output_format=output_format,
+                provenance=provenance,
             ):
                 yield _surface_padding(batch)
             current = following
@@ -562,6 +587,7 @@ def request_batches(
     world_size: int,
     drop_last: bool | None,
     output_format: Literal["inspectable", "model"] = "inspectable",
+    provenance: bool = False,
 ) -> Iterator[Batch]:
     """Batches over requests built in code, through ``assembler``'s fitted state."""
 
@@ -593,6 +619,7 @@ def request_batches(
         seed=seed,
         drop_last=drop_last,
         output_format=output_format,
+        provenance=provenance,
     ):
         yield _surface_padding(batch)
 

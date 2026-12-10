@@ -15,6 +15,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace as dataclass_replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1839,7 +1840,9 @@ class DiskGraphSource:
             primary_keys = (
                 self._result_column(columns, output.primary_key)
                 if output.primary_key is not None
-                else sequence["node_ids"]
+                else np.asarray(sequence["node_ids"])
+                if sequence.get("node_ids") is not None
+                else None
             )
             for anchor, cutoff in enumerate(cutoffs):
                 start, stop = offsets[anchor : anchor + 2]
@@ -1885,6 +1888,7 @@ class DiskGraphSource:
                                 self.schema, spec.entity.table, output.spec.rows.path
                             ),
                         ),
+                        key=primary_keys[row],
                     )
                     events[anchor].append(
                         (
@@ -1951,12 +1955,18 @@ class DiskGraphSource:
     ) -> ModelSourceBatch:
         if isinstance(result, RuntimeHistory):
             sequences = {
-                item.name: (item.batch, item.offsets, item.timestamps) for item in result.sequences
+                item.name: (item.batch, item.offsets, item.timestamps, item.node_ids)
+                for item in result.sequences
             }
             aggregates = {item.name: item.values for item in result.aggregates}
         else:
             sequences = {
-                item["name"]: (item["batch"], item["offsets"], item["timestamps"])
+                item["name"]: (
+                    item["batch"],
+                    item["offsets"],
+                    item["timestamps"],
+                    item.get("node_ids"),
+                )
                 for item in result["sequences"]
             }
             aggregates = {item["name"]: item["values"] for item in result["aggregates"]}
@@ -1965,7 +1975,7 @@ class DiskGraphSource:
         row_targets: dict[str, ModelRowTarget] = {}
 
         for native_name, output in compiled.sequences.items():
-            batch, offsets, timestamps = sequences[native_name]
+            batch, offsets, timestamps, node_ids = sequences[native_name]
             table = destination_table(self.schema, spec.entity.table, output.spec.rows.path)
             fields = {}
             for name in _value_evaluation_order(output.spec.fields):
@@ -1976,7 +1986,18 @@ class DiskGraphSource:
                     else self._model_field(field, batch, offsets, timestamps, cutoffs, table)
                 )
             if output.kind == "event":
-                sequence = ModelSequence(offsets, timestamps, fields, output.order)
+                # Decoded only when provenance reads them.
+                keys = (
+                    partial(
+                        self._decode_decimal_array,
+                        table,
+                        output.primary_key,
+                        batch.column(batch.schema.get_field_index(output.primary_key)),
+                    )
+                    if output.primary_key in batch.schema.names
+                    else node_ids
+                )
+                sequence = ModelSequence(offsets, timestamps, fields, output.order, keys)
                 events.setdefault(output.logical_name, sequence)
                 ordered_events[output.logical_name, output.order] = sequence
             else:
