@@ -993,6 +993,108 @@ fn validate_empty_column_name() {
     assert_err_contains(meta, "table User has empty column name");
 }
 
+fn sort_key_config(owner: &str, patch: &serde_json::Value) -> GraphConfig {
+    let source = serde_json::json!({"type": "parquet", "paths": ["t.parquet"]});
+    let columns = |names: &[&str]| -> serde_json::Value {
+        names
+            .iter()
+            .map(|name| serde_json::json!({"name": name, "ingested_dtype": "int64"}))
+            .collect()
+    };
+    let mut config = serde_json::json!({"dataset_name": "sort_keys", "tables": [
+        {"name": "User", "primary_key": "id", "columns": columns(&["id"]), "source": source},
+        {"name": "Device", "primary_key": "id", "columns": columns(&["id"]), "source": source},
+        {"name": "Order", "columns": columns(&["user_id"]),
+         "fkeys": [{"src_column": "user_id", "dst_table": "User"}], "source": source},
+        {"name": "Owns", "columns": columns(&["user_id", "device_id"]), "source": source,
+         "edge_table": {"src_fk": {"edge_column": "user_id", "ref_table": "User"},
+                        "dst_fk": {"edge_column": "device_id", "ref_table": "Device"}}}
+    ]});
+    let table = config["tables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|table| table["name"] == owner)
+        .unwrap();
+    let relation = if table["edge_table"].is_object() {
+        &mut table["edge_table"]
+    } else {
+        &mut table["fkeys"][0]
+    };
+    for (key, value) in patch.as_object().unwrap() {
+        relation[key] = value.clone();
+    }
+    serde_json::from_value(config).unwrap()
+}
+
+#[test]
+fn validate_sort_key_tables() {
+    let spec = |time: &str, weight: &str| {
+        serde_json::json!({
+            "time": {"table": time, "column": "at", "unit": "s"},
+            "weight": {"table": weight, "expr": "w", "dtype": "float32"}
+        })
+    };
+    let fkey = |direction: &str, kind: &str, named: &str, node: &str| {
+        format!(
+            "table Order fkey user_id {direction} {kind} sort key names table {named}, but for \
+             the {direction} edge, ingest reads this value at the destination node in table \
+             {node}. Name table {node}."
+        )
+    };
+    let edge = |fk: &str, direction: &str, kind: &str, named: &str, node: &str| {
+        format!(
+            "edge table Owns fkey {fk} {direction} {kind} sort key names table {named}, but for \
+             the {direction} edge, ingest reads this value at the edge row in table Owns or at \
+             the destination node in table {node}. Name table Owns or {node}."
+        )
+    };
+    let cases = [
+        (
+            "Order",
+            serde_json::json!({"forward": spec("user", "Owns"), "reverse": spec("Order", "User")}),
+            vec![
+                fkey("forward", "time", "user", "User"),
+                fkey("forward", "weight", "Owns", "User"),
+                fkey("reverse", "weight", "User", "Order"),
+            ],
+        ),
+        (
+            "Order",
+            serde_json::json!({"bidirectional": false, "forward": spec("Order", "User"),
+                               "reverse": spec("User", "User")}),
+            vec![fkey("forward", "time", "Order", "User")],
+        ),
+        (
+            "Order",
+            serde_json::json!({"dst_table": "Users", "forward": spec("User", "User")}),
+            vec!["table Order fkey user_id references missing table Users".to_string()],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"forward": spec("User", "User"), "reverse": spec("owns", "Owns")}),
+            vec![
+                edge("user_id", "reverse", "time", "owns", "User"),
+                edge("device_id", "forward", "time", "User", "Device"),
+                edge("device_id", "forward", "weight", "User", "Device"),
+            ],
+        ),
+        (
+            "Owns",
+            serde_json::json!({"dst_fk": {"edge_column": "device_id", "ref_table": "Devices"},
+                               "forward": spec("Device", "Device")}),
+            vec!["edge table Owns references missing table Devices".to_string()],
+        ),
+    ];
+    for (owner, patch, expected) in cases {
+        let actual: Vec<String> = match sort_key_config(owner, &patch).validate() {
+            Ok(()) => Vec::new(),
+            Err(error) => error.to_string().lines().map(String::from).collect(),
+        };
+        assert_eq!(actual, expected, "{owner} {patch}");
+    }
+}
+
 // ============================================================================
 // Tests for new schema types: DataSource, TimeSpec, WeightSpec, DirectionSpec,
 // FKeySpec
