@@ -123,6 +123,11 @@ class PredictionOutputConfig:
         with ExitStack() as staging:
             if not is_file_destination(self.connector, destination):
                 from kumo_core.artifact_export import prepared_artifact_file
+                from kumo_core.artifact_staging import (
+                    selected_local_parquet_files,
+                )
+
+                files = [str(path) for path in selected_local_parquet_files(files)]
                 from pyarrow import parquet
 
                 evidence_columns = ('PREDICTION_ID', 'TASK_ROW_ID', 'CUTOFF_NS')

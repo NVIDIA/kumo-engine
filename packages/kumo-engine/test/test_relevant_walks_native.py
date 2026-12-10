@@ -400,7 +400,46 @@ def test_capture_preserves_warehouse_output_contract(
     assert all(not path.exists() for path in staged_paths)
     pd.testing.assert_frame_equal(result.frame, retained)
     assert result.evidence.export(tmp_path / 'evidence').validate()['valid']
+    source = Path(result.files[0])
+    saved = tmp_path / 'saved.parquet'
+    source.rename(saved)
+    source.symlink_to(saved)
+    sink.fail = False
+    try:
+        with pytest.raises(ValueError, match='symlink'):
+            result.export(output)
+    finally:
+        source.unlink()
+        saved.rename(source)
     files = kumo.PredictionOutputConfig(
         connector=kumo.FileConnector(root_dir=str(tmp_path)), path='files/')
     result.export(files)
     pd.testing.assert_frame_equal(pd.read_parquet(tmp_path / 'files'), retained)
+
+
+def test_embeddings_only_capture_policy_preserves_requested_output(
+        regression, tmp_path, monkeypatch):
+    """Record unsupported capture while preserving embeddings; raise pre-score."""
+    connector = kumo.FileConnector(root_dir=str(tmp_path))
+
+    def output(name):
+        return kumo.PredictionOutputConfig(
+            connector=connector, output_paths={'embeddings': name + '/'})
+
+    ordinary = regression.predict(batch_size=1, output_config=output('ordinary'))
+    recorded = regression.predict(
+        batch_size=1, output_config=output('record'), relevant_walks=EvidenceConfig(
+            walk_attribution=WALKS, on_unsupported='record'))
+    pd.testing.assert_frame_equal(recorded.frame, ordinary.frame)
+    assert _record(recorded)['original_capture'] == 'unsupported'
+    assert recorded.evidence.provenance[
+        'original_evidence_unavailable_reason'] == 'unsupported_output'
+
+    def forbid_score(**kwargs):
+        pytest.fail('raise policy reached scoring')
+
+    monkeypatch.setattr('kumo_core.prediction.score_prediction', forbid_score)
+    with pytest.raises(ValueError, match='prediction output'):
+        regression.predict(batch_size=1, output_config=output('raise'),
+                           relevant_walks=EvidenceConfig(walk_attribution=WALKS))
+    assert not (tmp_path / 'raise').exists()

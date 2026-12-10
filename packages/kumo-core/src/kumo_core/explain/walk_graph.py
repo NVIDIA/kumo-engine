@@ -308,10 +308,9 @@ class GraphCapture:
     failures are recorded, never raised, so predictions continue.
     """
 
-    def __init__(self, module, config=None, *, qualify=True):
+    def __init__(self, module, config=None):
         self.module = module
         self.config = config
-        self.qualify = qualify
         self.qualification = None
         self.handles = []
         self.failure = None
@@ -328,13 +327,12 @@ class GraphCapture:
         self.output = None
 
     def __enter__(self):
-        if self.qualify:
-            if self.config is None:
-                self.qualification = structural_qualification(self.module)
-            else:
-                from kumo_core.explain.walk_attribution import method_module
-                self.qualification = list(method_module(self.config.method).qualify(
-                    self.module, self.config))
+        if self.config is None:
+            self.qualification = structural_qualification(self.module)
+        else:
+            from kumo_core.explain.walk_attribution import method_module
+            self.qualification = list(method_module(self.config.method).qualify(
+                self.module, self.config))
         self._reset()
         self.failure = None
         model, head = self.module.model, self.module.head
@@ -598,10 +596,6 @@ class WalkComputation:
         return relevant
 
     # Protocol ----------------------------------------------------------------
-    def destinations(self, t):
-        """Destination rows per table at layer t (after trimming)."""
-        return {table: root.n_dst for table, root in self.roots[t].items()}
-
     def relevant_nodes(self, t):
         """Sorted occurrences of `H[t]` (0 = message-passing input) from which
         the seed is reachable through the remaining layers."""
@@ -610,17 +604,6 @@ class WalkComputation:
     def captured_input(self, t):
         """`H[t-1]` rows as captured, float64; t = 1 gives the MP input."""
         return self.hidden[t - 1]
-
-    def captured_pre_activation(self, t):
-        """`a[t]` rows as captured, float64; ReLU masks are `a > 0`."""
-        return self.pre_activation[t]
-
-    def gate_mask(self, t, node):
-        """Captured activation pattern at `H[t, node]` as a float64 vector."""
-        table, occurrence = node
-        if self.activation is None:
-            return torch.ones(self.channels, dtype=F64)
-        return (self.pre_activation[t][table][occurrence] > 0).to(F64)
 
     def incoming(self, t, node):
         """Canonical `Incoming` of `node` at layer t (cached)."""

@@ -7,8 +7,7 @@ A derived bundle holds one schema, declared by its manifest:
 `walk_attribution/v1` for the legacy rule on regression defaults (format
 frozen) or `walk_attribution/v2` otherwise. Offline replay applies the
 float32 matmul precision recorded by the native capture (`numerics`), for
-both schemas; bundles produced before that record replay at the process
-precision, as before.
+both schemas. Without a numerics record, replay uses the process precision.
 """
 import math
 import os

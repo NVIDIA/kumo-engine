@@ -2098,6 +2098,11 @@ class Trainer:
                          task_type, binary_classification_threshold))
         request = _qualify_capture_task(request, task_type)
         artifacts = _requested_artifacts(output_config)
+        if (request.capture is not None
+                and PredictionArtifactType.PREDICTIONS not in artifacts):
+            request = request.without_capture(
+                'unsupported_output',
+                'Original scoring evidence requires prediction output')
         artifact_type = (PredictionArtifactType.PREDICTIONS
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
