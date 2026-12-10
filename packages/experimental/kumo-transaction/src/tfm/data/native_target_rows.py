@@ -114,11 +114,6 @@ class DiskGraphFutureTargets(NativeFutureTargets):
                 partition_end_us=partition_end_us,
                 label_delay_us=label_delay_us,
             )
-            self._fields = {
-                name: tuple(field for _, field in fields)
-                for name, fields in self.targets.items()
-                if name in {item[3] for _, item in self.groups}
-            }
             self._tables = {table.name: table for table in source.source.tables}
             self._api = native_api()
             schema = native_schema(source.source)
@@ -135,6 +130,9 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         tables = {table.name: table for table in self.source.source.tables}
         self.source.assert_direct_sources()
         for name, aliases in fields.items():
+            aliases = tuple(dict.fromkeys(aliases))
+            if not aliases:
+                continue
             table = tables[name]
             size = self.source.counts[name]
             if not size:
@@ -395,6 +393,7 @@ class DiskGraphFutureTargets(NativeFutureTargets):
             self._native.close()
             self._native = None
         self._terminal.clear()
+        self._bytes = 0
         self._adjacent.cache_clear()
         for array in self._numeric.values():
             if isinstance(array, np.memmap):

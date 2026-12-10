@@ -27,7 +27,7 @@ pytest.importorskip("kumo.pytorch.api")
 AT = datetime(2024, 1, 3, tzinfo=UTC)
 
 
-def fixture(tmp_path, *, delayed=False, self_link=False, noise=0):
+def fixture(tmp_path, *, delayed=False, self_link=False, noise=0, repeated_alias=False):
     tables = {
         "owners": pa.table({"id": ["a", "b"]}),
         "groups": pa.table({"id": ["g", "h"]}),
@@ -132,8 +132,26 @@ def fixture(tmp_path, *, delayed=False, self_link=False, noise=0):
         ),
         anchors,
     )
+    targets = (
+        None
+        if not repeated_alias
+        else {
+            "events": {
+                "raw:amount": "amount",
+                "copy": "amount",
+                "raw:offset": "offset",
+                "raw:nullable": "nullable",
+                "raw:zero": "zero",
+            },
+            "empty": {"raw:amount": "amount"},
+        }
+    )
     source = TableSource(
-        tuple(source_tables), roles, files, observed_through=AT + timedelta(seconds=10)
+        tuple(source_tables),
+        roles,
+        files,
+        observed_through=AT + timedelta(seconds=10),
+        future_numeric=targets,
     )
     engines = []
     original = resolve_loader("kumo_pytorch")
@@ -232,9 +250,12 @@ def test_numeric_files_are_removed_on_close(tmp_path):
         )
         path = Path(teacher._directory.name)
         assert path.is_dir()
+        teacher._raw(0, utc_us(AT))
+        assert teacher.profile()["cached_terminal_bytes"] > 0
         teacher.close()
         teacher.close()
         assert not path.exists()
+        assert teacher.profile()["cached_terminal_bytes"] == 0
     finally:
         inputs.close()
 
@@ -268,5 +289,27 @@ def test_reference_numeric_lookup_does_not_scan_unrelated_rows(tmp_path):
                 teacher.db.set_progress_handler(None, 0)
             assert instructions < 500_000
             assert teacher._raw(0, utc_us(AT)) == expected
+    finally:
+        inputs.close()
+
+
+def test_repeated_target_aliases_share_numeric_storage(tmp_path):
+    inputs, index = fixture(tmp_path, repeated_alias=True)
+    try:
+        with DiskGraphFutureTargets(
+            inputs.normalized,
+            index_path=index,
+            root="owners",
+            depth=6,
+            fanout=2,
+            horizon_us=3_000_000,
+            observed_through_us=utc_us(AT) + 10_000_000,
+            partition_end_us=utc_us(AT) + 10_000_000,
+        ) as teacher:
+            actual = teacher._raw(0, utc_us(AT))
+            assert actual == NativeFutureTargets._raw(teacher, 0, utc_us(AT))
+            first = teacher.columns.index("3/groups/events/events/raw:amount/sum")
+            second = teacher.columns.index("3/groups/events/events/copy/sum")
+            assert actual[0][first] == actual[0][second] == 2.0
     finally:
         inputs.close()
