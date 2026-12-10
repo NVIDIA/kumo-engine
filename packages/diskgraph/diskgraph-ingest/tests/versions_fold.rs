@@ -1242,7 +1242,8 @@ fn fold_supports_unified_top_level_audit_log() -> Result<()> {
 fn fold_enforces_default_max_versions_per_node_and_allows_override() -> Result<()> {
     let fx = Fixture::new(vec![users_table("users")])?;
     // 51 distinct change ticks on node 1 ending at stored value "ann".
-    let mut changes: Vec<(i64, &'static str, Option<String>, Option<String>, i64)> = Vec::new();
+    type Change = (i64, &'static str, Option<String>, Option<String>, i64);
+    let mut changes: Vec<Change> = Vec::new();
     for i in 0..51usize {
         let old = format!("v{i}");
         let new = if i == 50 {

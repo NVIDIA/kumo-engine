@@ -34,10 +34,15 @@ fn spec_takes_one_kind_of_history() {
     for history in [audit_log, snapshots] {
         let one_kind = json!({"tables": {"users": history}});
         let spec = HistorySpec::from_json(&one_kind.to_string()).expect("one kind parses");
+        let mut expected = one_kind;
+        if let Some(audit) = expected["tables"]["users"].get_mut("audit_log") {
+            audit["ignore_unknown_tables"] = json!(false);
+        }
         assert_eq!(
             serde_json::to_value(&spec).expect("spec serializes"),
-            one_kind
+            expected
         );
+        assert_eq!(HistorySpec::from_json(&expected.to_string()).unwrap(), spec);
     }
 }
 

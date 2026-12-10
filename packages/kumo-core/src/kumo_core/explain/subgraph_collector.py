@@ -6,6 +6,7 @@ from __future__ import annotations
 import os.path as osp
 import shutil
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime
 from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal
@@ -61,6 +62,23 @@ FORMAT = Literal['csv', 'nested_json', 'output', 'historical_items', 'rfm']
 
 # Max length for the extraction of sequence stype column
 SEQUENCE_MAX_LENGTH = 2
+
+
+def _connected_tables(
+    graph_schema: DiskgraphSchema,
+    table_names: Iterable[str],
+) -> set[str]:
+    connected: set[str] = set()
+    for src_table in table_names:
+        for _, dst_table in graph_schema.get_foreign_keys(src_table):
+            connected.add(src_table)
+            connected.add(dst_table)
+    edge_types = getattr(graph_schema, 'edge_types', None)
+    if isinstance(edge_types, (list, tuple, set, frozenset)):
+        for src_table, _, dst_table in edge_types:
+            connected.add(src_table)
+            connected.add(dst_table)
+    return connected
 
 
 class SubgraphCollector(Explainer):
@@ -188,7 +206,20 @@ class SubgraphCollector(Explainer):
         if hasattr(module, 'calibrator') and module.calibrator.is_fitted:
             step_output['logits'] = module.calibrator(step_output['logits'])
 
+        connected_tables = _connected_tables(
+            graph_schema, feature_store.table_names)
         for table_name in feature_store.table_names:
+            # Isolated tables (no incident edges) need not occur in the
+            # sampled batch. Avoid creating an empty PyG store, but fail
+            # loudly if a connected table is unexpectedly missing.
+            if table_name not in batch.node_types:
+                if table_name in connected_tables:
+                    raise KeyError(
+                        f"Connected table '{table_name}' is missing from "
+                        f"sampled batch (present node types: "
+                        f"{sorted(batch.node_types)})"
+                    )
+                continue
             df = pd.DataFrame()
 
             if pkey_name := feature_store.get_pkey_name(table_name):
@@ -197,6 +228,11 @@ class SubgraphCollector(Explainer):
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
+                # Inheritance can make a primary key a foreign key as well.
+                # Its source value is already known, even if the referenced
+                # parent was not sampled; topology must not replace it.
+                if fkey_name == pkey_name:
+                    continue
                 df[fkey_name] = torch.full(  # Fill with dummy values.
                     (batch[table_name].num_nodes, ),
                     fill_value=-1,

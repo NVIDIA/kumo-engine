@@ -472,7 +472,10 @@ class ComputeCluster:
         max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
         mem_budget_mb: int | None = None,
     ) -> Any:
-        from kumo.engine.graph import _normalize_history, _validate_history_options
+        from kumo.engine.graph import (
+            _normalize_history,
+            _validate_history_options,
+        )
 
         _validate_generation_mlops(mlops)
         _validate_history_options(

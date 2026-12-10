@@ -99,6 +99,7 @@ def _patch_history_diskgraph(monkeypatch, tmp_path, *, build_versions_fn=None,
                              materialize_fn=None, ingest_fn=None):
     import json
     import sys
+
     from kumo_core.diskgraph.runner import persisted_ingest_config_path
 
     staging_root = tmp_path / 'store' / 'snapshots' / 'graph-key'
@@ -287,6 +288,7 @@ def test_history_versions_no_warning_when_skipped_rows_zero(
 def test_history_event_table_forwards_mem_budget_and_cleans_ingest_config(
         tmp_path, monkeypatch):
     import json
+
     from kumo_core.diskgraph.runner import persisted_ingest_config_path
 
     mat_calls = []
