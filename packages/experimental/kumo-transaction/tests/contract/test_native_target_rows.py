@@ -5,6 +5,7 @@
 """Exact cached labels for shared terminals, arbitrary floats and missingness."""
 
 import hashlib
+import struct
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -42,10 +43,11 @@ def fixture(tmp_path, *, delayed=False, self_link=False):
     for i, (amount, offset, nullable) in enumerate(
         [
             (4.0, 1e16, None),
-            (1e16, 1e16, 1.0),
+            (7.0, 1.0, 1.0),
+            (1e16, 1e16, None),
             (1.0, 1e16 + 2, float("nan")),
             (-1e16, 1e16 + 4, float("inf")),
-            (3.0, 2e6, None),
+            (3.0, 2e6, 5.0),
         ]
     ):
         for group in ("g", "h"):
@@ -59,6 +61,7 @@ def fixture(tmp_path, *, delayed=False, self_link=False):
                     "amount": amount,
                     "offset": offset,
                     "nullable": nullable,
+                    "zero": -0.0,
                 }
             )
     if self_link:
@@ -81,7 +84,7 @@ def fixture(tmp_path, *, delayed=False, self_link=False):
         RelationalTable(
             "events",
             ("id",),
-            numeric={k: k for k in ("amount", "offset", "nullable")},
+            numeric={k: k for k in ("amount", "offset", "nullable", "zero")},
             event_time="at",
             available_at="known" if delayed else "at",
         ),
@@ -175,6 +178,13 @@ def test_cached_teacher_matches_global_reference_exactly(tmp_path, delayed, cach
                     actual = teacher._raw(code, cutoff)
                     expected = NativeFutureTargets._raw(teacher, code, cutoff)
                     assert actual == expected
+                    assert [struct.pack("!d", value) for value in actual[0]] == [
+                        struct.pack("!d", value) for value in expected[0]
+                    ]
+                    if not delayed and cutoff == utc_us(AT):
+                        column = teacher.columns.index("3/groups/events/events/raw:amount/sum")
+                        assert actual[0][column] == 2.0  # cancellation must retain both units
+
                     assert actual[2] >= cutoff + teacher.horizon_us
             assert teacher.completed == 6
             assert len(teacher.verified) == 4

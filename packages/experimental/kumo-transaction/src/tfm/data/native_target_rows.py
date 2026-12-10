@@ -175,9 +175,10 @@ class DiskGraphFutureTargets(NativeFutureTargets):
                     values = pc.cast(
                         block.column(table.numeric[alias]), pa.float64(), safe=False
                     ).to_numpy(zero_copy_only=False)
-                    self._numeric[name, alias][codes] = np.where(
-                        np.isfinite(values), values, np.nan
-                    )
+                    finite = np.where(np.isfinite(values), values, np.nan)
+                    # SQLite REAL canonicalizes signed zero in the reference store.
+                    finite[finite == 0] = 0.0
+                    self._numeric[name, alias][codes] = finite
 
     def _read_adjacent(self, role_name: str, forward: bool, node: int, end: int) -> tuple[int, ...]:
         role = self.roles[role_name]
