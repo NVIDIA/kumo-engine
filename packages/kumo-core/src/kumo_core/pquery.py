@@ -1519,7 +1519,12 @@ def _feature_schema(
     *,
     lag_timesteps: int | None,
     year_over_year: bool,
+    feature_stats_cutoff: str | None = None,
 ) -> dict[str, Any]:
+    from .training.feature_stats import HistoricalFeatureStats
+
+    historical = (None if feature_stats_cutoff is None else
+                  HistoricalFeatureStats(index_path, feature_stats_cutoff))
     excluded_targets = query.query.get_exclude_cols_dict()
     result = {}
     for table in graph.tables:
@@ -1531,8 +1536,11 @@ def _feature_schema(
             end_time_column=table.end_time_column,
             excluded=excluded_targets.get(table.name, ()),
         )
-        stats = (_table_stats(index_path, table.name)
-                 if feature_columns else {})
+        stats = {}
+        if feature_columns:
+            stats = (historical.table_stats(table, feature_columns)
+                     if historical is not None else
+                     _table_stats(index_path, table.name))
         result[table.name] = {
             "feature_columns":
             feature_columns,
@@ -1574,7 +1582,10 @@ def _feature_schema(
             "time_column": None,
             "column_specs": sequence_inputs,
         }
-    return {"node_types": result, "target_encoder_input": None}
+    schema = {"node_types": result, "target_encoder_input": None}
+    if historical is not None:
+        schema["feature_stats"] = historical.provenance()
+    return schema
 
 
 def _graph_task_dataset_fields(
@@ -1584,6 +1595,7 @@ def _graph_task_dataset_fields(
     graph_index_path: str,
     lag_timesteps: int | None,
     year_over_year: bool,
+    feature_stats_cutoff: str | None = None,
 ) -> dict[str, Any]:
     """Resolve the task fields owned by one selected graph and query."""
 
@@ -1600,6 +1612,7 @@ def _graph_task_dataset_fields(
             graph_index_path,
             lag_timesteps=lag_timesteps,
             year_over_year=year_over_year,
+            feature_stats_cutoff=feature_stats_cutoff,
         ),
         "graph_node_types": tuple(table.name for table in graph.tables),
         "graph_edge_types": tuple(
@@ -1621,6 +1634,7 @@ def build_generated_training_task_dataset(
     required_stages: tuple[str, ...],
     lag_timesteps: int | None,
     year_over_year: bool,
+    feature_stats_cutoff: str | None = None,
 ) -> TaskDatasetMaterializeSpec:
     """Build selected-graph task metadata for existing generated rows."""
 
@@ -1647,6 +1661,7 @@ def build_generated_training_task_dataset(
             graph_index_path=graph_index_path,
             lag_timesteps=lag_timesteps,
             year_over_year=year_over_year,
+            feature_stats_cutoff=feature_stats_cutoff,
         ),
     )
 

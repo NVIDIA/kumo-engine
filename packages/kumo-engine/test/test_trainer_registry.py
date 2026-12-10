@@ -851,3 +851,28 @@ def test_training_spec_round_trips_history_semantics(
     else:
         assert read_training_spec(bundle).history_semantics == semantics
         assert Trainer.load(bundle).history_semantics == semantics
+
+
+def test_training_spec_round_trips_feature_stats_cutoff(tmp_path):
+    bundle = _fake_published_bundle(tmp_path)
+    cutoff = '2026-09-01T00:00:00Z'
+    write_training_spec(bundle, predictive_query='PREDICT COUNT(*)',
+                        model_plan=ModelPlan(), snapshot_id='snap-123',
+                        training_table_generation=_generation_plan(),
+                        feature_stats_cutoff=cutoff)
+    assert read_training_spec(bundle).feature_stats_cutoff == cutoff
+    assert Trainer.load(bundle).feature_stats_cutoff == cutoff
+
+
+def test_legacy_training_spec_has_no_feature_stats_cutoff(tmp_path):
+    bundle = _fake_published_bundle(tmp_path)
+    write_training_spec(bundle, predictive_query='PREDICT COUNT(*)',
+                        model_plan=ModelPlan(), snapshot_id='snap-123',
+                        training_table_generation=_generation_plan())
+    path = bundle / SPEC_FILE
+    spec = json.loads(path.read_text())
+    spec.pop('feature_stats_cutoff', None)
+    path.write_text(json.dumps(spec))
+    add_bundle_file(bundle, 'training_spec', SPEC_FILE)
+    assert read_training_spec(bundle).feature_stats_cutoff is None
+    assert Trainer.load(bundle).feature_stats_cutoff is None

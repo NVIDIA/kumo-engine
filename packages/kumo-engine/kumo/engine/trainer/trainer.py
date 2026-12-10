@@ -1183,6 +1183,7 @@ class Trainer:
         self._graph_config: Optional[Dict[str, Any]] = None
         self._timestamp_precision = 'seconds'
         self._history_semantics: str = 'window_end'
+        self._feature_stats_cutoff: Optional[str] = None
         self._training_query: Optional[str] = None
         self._training_table_generation_plan: Optional[
             TrainingTableGenerationPlan] = None
@@ -1191,6 +1192,11 @@ class Trainer:
     def history_semantics(self) -> str:
         """Temporal history evaluation semantics saved by the last fit/load."""
         return self._history_semantics
+
+    @property
+    def feature_stats_cutoff(self) -> Optional[str]:
+        """Exclusive feature-statistics fitting boundary saved by the last fit/load."""
+        return self._feature_stats_cutoff
 
     @property
     def model_plan(self) -> ModelPlan:
@@ -1236,6 +1242,7 @@ class Trainer:
         export_config: Optional[ModelOutputConfig] = None,
         scoring_defaults: Optional[ScoringDefaults] = None,
         warm_start: Optional[Self] = None,
+        feature_stats_cutoff: Optional[str] = None,
         mlops: Optional[Any] = None,
         callbacks: Sequence[Callable[[Event], None]] = (),
     ) -> TrainingResult:
@@ -1267,6 +1274,12 @@ class Trainer:
                 may contain an AutoML search space instead of the fitted
                 architecture; they support prediction but are unreliable
                 warm-start sources.
+            feature_stats_cutoff: optional exclusive UTC timestamp for fitting
+                feature encoders. Uses native historical values just before
+                this boundary and rows created before it; undated table
+                membership must be static. Does not select training splits
+                or change per-example sampling anchors. Use explicit schemas
+                when source metadata inference must also exclude future data.
             mlops: a `kumo.MLOps`; with MLOps on (this or a `kumo.mlops`
                 block), the bundle is also stored and the fit tracked.
             callbacks: called with each progress `Event`.
@@ -1274,6 +1287,13 @@ class Trainer:
         Each call returns a new `TrainingResult`; `Trainer.result` holds the
         latest.
         """
+        from kumo_core.training.feature_stats import normalize_feature_stats_cutoff
+
+        feature_stats_cutoff = normalize_feature_stats_cutoff(
+            feature_stats_cutoff)
+        if warm_start is not None and feature_stats_cutoff is not None:
+            raise ValueError(
+                'feature_stats_cutoff cannot refit warm-start encoders')
         if export_config is not None:
             _require_publisher(export_config)
         from kumo.engine._mlops import raise_on_error, resolve
@@ -1292,14 +1312,13 @@ class Trainer:
         fit_start = time.monotonic()
         events.emit('fit_started', params=_fit_identity(snapshot, train_table))
         try:
-            result = self._fit(train_table, snapshot=snapshot,
-                               export_config=export_config,
-                               scoring_defaults=scoring_defaults,
-                               warm_start=warm_start, run_id=run_id,
-                               events=events, tracking=session,
-                               deps=deps, model_name=None if (
-                                   settings is None or settings.registry is
-                                   None) else settings.registry.model_name)
+            result = self._fit(
+                train_table, snapshot=snapshot, export_config=export_config,
+                scoring_defaults=scoring_defaults, warm_start=warm_start,
+                run_id=run_id, feature_stats_cutoff=feature_stats_cutoff,
+                events=events, tracking=session, deps=deps, model_name=None if
+                (settings is None or settings.registry is None) else
+                settings.registry.model_name)
         except BaseException as error:
             events.emit('fit_ended', params={
                 'status': 'failed',
@@ -1356,6 +1375,7 @@ class Trainer:
         tracking: TrackingSession,
         deps: Dependencies,
         model_name: Optional[str] = None,
+        feature_stats_cutoff: Optional[str] = None,
     ) -> TrainingResult:
         from kumo_core.artifacts import bundle_task_type
         from kumo_core.automl.runtime import validate_warm_start_task_type
@@ -1401,8 +1421,9 @@ class Trainer:
         sampling_table = train_table
         if cluster is not None and train_table._ingested_path is None:
             sampling_table = cluster.ingest(train_table, snapshot, f'tt-{run_id}')
-        materialized = self._materialize_training(workflow, sampling_table,
-                                                  run_dir, effective_plan)
+        materialized = self._materialize_training(
+            workflow, sampling_table, run_dir, effective_plan,
+            feature_stats_cutoff=feature_stats_cutoff)
         tracking.start(lambda: fit_spec(FitContext(
             query=train_table.query,
             model_plan=to_json_dict(materialized.model_plan),
@@ -1425,6 +1446,8 @@ class Trainer:
             history_semantics=getattr(train_table, 'history_semantics',
                                       'window_end'),
             graph_config=snapshot.graph_config,
+            feature_stats_cutoff=(feature_stats_cutoff if warm_start is None
+                                  else warm_start.feature_stats_cutoff),
             training_table_generation=train_table.generation_plan,
             export_config=export_config,
             scoring_defaults=scoring_defaults,
@@ -1443,9 +1466,10 @@ class Trainer:
             deps=deps,
         )
 
-    def _materialize_training(self, workflow: TrainingWorkflowRequest,
-                              train_table: TrainingTable, run_dir: Path,
-                              effective_plan: ModelPlan) -> Any:
+    def _materialize_training(
+            self, workflow: TrainingWorkflowRequest, train_table: TrainingTable,
+            run_dir: Path, effective_plan: ModelPlan, *,
+            feature_stats_cutoff: Optional[str] = None) -> Any:
         from kumo_core.training.table import (
             TrainTableIngestResult,
             ingest_train_table,
@@ -1472,6 +1496,7 @@ class Trainer:
                 lag_timesteps=(None if lag_timesteps is None else
                                int(lag_timesteps)),
                 year_over_year=bool(year_over_year),
+                feature_stats_cutoff=feature_stats_cutoff,
             )
         require_embedding_models(
             self._embedding_models, task_dataset.feature_schema,
@@ -1576,6 +1601,7 @@ class Trainer:
         snapshot_id: str,
         timestamp_precision: str = 'seconds',
         history_semantics: str = 'window_end',
+        feature_stats_cutoff: Optional[str] = None,
         training_table_generation: TrainingTableGenerationPlan,
         export_config: Optional[ModelOutputConfig],
         graph_config: Optional[Dict[str, Any]] = None,
@@ -1597,6 +1623,7 @@ class Trainer:
             graph_config=graph_config,
             timestamp_precision=timestamp_precision,
             history_semantics=history_semantics,
+            feature_stats_cutoff=feature_stats_cutoff,
         )
         if scoring_defaults is not None:
             write_scoring_defaults(training_result.bundle_dir,
@@ -1632,6 +1659,7 @@ class Trainer:
         self._graph_config = graph_config
         self._timestamp_precision = timestamp_precision
         self._history_semantics = history_semantics
+        self._feature_stats_cutoff = feature_stats_cutoff
         self._training_query = predictive_query
         self._training_table_generation_plan = training_table_generation
 
@@ -2137,6 +2165,7 @@ class Trainer:
         trainer._timestamp_precision = spec.timestamp_precision
         trainer._history_semantics = getattr(spec, 'history_semantics',
                                              'window_end')
+        trainer._feature_stats_cutoff = spec.feature_stats_cutoff
         trainer._training_query = spec.predictive_query
         trainer._training_table_generation_plan = from_json_dict(
             spec.training_table_generation, TrainingTableGenerationPlan)

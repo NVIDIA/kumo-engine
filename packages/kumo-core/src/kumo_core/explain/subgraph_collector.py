@@ -197,6 +197,11 @@ class SubgraphCollector(Explainer):
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
+                # Inheritance can make a primary key a foreign key as well.
+                # Its source value is already known, even if the referenced
+                # parent was not sampled; topology must not replace it.
+                if fkey_name == pkey_name:
+                    continue
                 df[fkey_name] = torch.full(  # Fill with dummy values.
                     (batch[table_name].num_nodes, ),
                     fill_value=-1,

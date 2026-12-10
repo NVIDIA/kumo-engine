@@ -46,6 +46,7 @@ class TrainingSpec:
     graph_config: Optional[Dict[str, Any]] = None
     timestamp_precision: str = 'seconds'
     history_semantics: str = 'window_end'
+    feature_stats_cutoff: Optional[str] = None
 
 
 def write_training_spec(
@@ -58,6 +59,7 @@ def write_training_spec(
     graph_config: Optional[Dict[str, Any]] = None,
     timestamp_precision: str = 'seconds',
     history_semantics: str = 'window_end',
+    feature_stats_cutoff: Optional[str] = None,
 ) -> None:
     r"""Write an integrity-covered training spec into a completed bundle."""
     from kumo_core.artifacts import add_bundle_file
@@ -74,6 +76,7 @@ def write_training_spec(
         graph_config=graph_config,
         timestamp_precision=timestamp_precision,
         history_semantics=history_semantics,
+        feature_stats_cutoff=feature_stats_cutoff,
     )
     spec_path = bundle_dir / SPEC_FILE
     atomic_write_bytes(
@@ -119,6 +122,7 @@ def read_training_spec(bundle_dir: Path) -> TrainingSpec:
         graph_config=data.get('graph_config'),
         timestamp_precision=data.get('timestamp_precision', 'seconds'),
         history_semantics=history_semantics,
+        feature_stats_cutoff=data.get('feature_stats_cutoff'),
     )
 
 
