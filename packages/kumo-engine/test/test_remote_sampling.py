@@ -13,13 +13,8 @@ from types import ModuleType, SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
 
-import kumo.engine as kumo
 import pytest
 from diskgraph.runtime_batch import RuntimeBatch
-from kumo.engine import _sampling
-from kumo.engine._artifact_repository import ArtifactHandle
-from kumo.engine._compute_cluster import ComputeCluster
-from kumo.engine._scratch import get_scratch_dir
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphLightningDataModule,
     DiskgraphTaskBatchIterable,
@@ -29,6 +24,12 @@ from kumo_core.task_dataset import TaskDatasetMaterializeResult
 from kumo_core.train.diskgraph_nested_trainer import _sampling_context
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
 from torch_geometric.data import HeteroData
+
+import kumo.engine as kumo
+from kumo.engine import _sampling
+from kumo.engine._artifact_repository import ArtifactHandle
+from kumo.engine._compute_cluster import ComputeCluster
+from kumo.engine._scratch import get_scratch_dir
 
 
 @pytest.fixture
