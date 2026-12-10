@@ -288,7 +288,9 @@ def test_omitted_regression_loss_records_unsupported(scratch, tmp_path):
     bundle = result.evidence.export(tmp_path / 'evidence')
     assert not list(bundle.iter_numerical_evidence())
     assert bundle.manifest['evidence_complete'] is False
-    assert result.explanations.local_availability.reason == 'unsupported'
+    manifest = result.explanations.local_sensitivity_manifest()
+    assert manifest['status'] == 'unsupported'
+    assert manifest['reason'] == 'requires_mse_regression_or_bce_binary_classification'
 
 
 def test_degree_t_replay(scratch, tmp_path):
