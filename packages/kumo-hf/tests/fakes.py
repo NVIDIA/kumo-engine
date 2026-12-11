@@ -11,8 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx2
-from fsspec.implementations.dirfs import DirFileSystem
-from fsspec.implementations.local import LocalFileSystem
+from fsspec.spec import AbstractFileSystem
 from huggingface_hub import CommitOperationAdd
 from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
@@ -81,15 +80,50 @@ class Hub:
         return SimpleNamespace(oid=self.repo(repo, changes, branch))
 
 
-class HubFileSystem(DirFileSystem):
+class HubFileSystem(AbstractFileSystem):
+    """Synchronous, unlike fsspec's DirFileSystem, whose event loop opens a
+    socket pair that the public runner refuses."""
+
+    cachable = False
+
     def __init__(self, root: Path) -> None:
-        super().__init__(path=str(root), fs=LocalFileSystem())
+        super().__init__()
+        self.root = root
+
+    def _local(self, path: str) -> Path:
+        return self.root / self._strip_protocol(path).strip('/')
 
     def info(self, path, **kwargs):
-        info = super().info(path, **kwargs)
-        if info['type'] == 'file' and path.startswith('buckets/'):
-            info['xet_hash'] = hashlib.sha256(self.cat_file(path)).hexdigest()
+        local, name = self._local(path), self._strip_protocol(path).strip('/')
+        if not local.exists():
+            raise FileNotFoundError(path)
+        if local.is_dir():
+            return {'name': name, 'size': 0, 'type': 'directory'}
+        info = {'name': name, 'size': local.stat().st_size, 'type': 'file'}
+        if name.startswith('buckets/'):
+            info['xet_hash'] = hashlib.sha256(local.read_bytes()).hexdigest()
         return info
+
+    def ls(self, path, detail=True, **kwargs):
+        local, name = self._local(path), self._strip_protocol(path).strip('/')
+        infos = [
+            self.info(f'{name}/{child.name}')
+            for child in sorted(local.iterdir())
+        ] if local.is_dir() else [self.info(path)]
+        return infos if detail else [info['name'] for info in infos]
+
+    def get_file(self, rpath, lpath, **kwargs):
+        shutil.copyfile(self._local(rpath), lpath)
+
+    def _open(self, path, mode='rb', **kwargs):
+        local = self._local(path)
+        if 'w' in mode:
+            local.parent.mkdir(parents=True, exist_ok=True)
+        return open(local, mode)
+
+    def _rm(self, path):
+        local = self._local(path)
+        (local.rmdir if local.is_dir() else local.unlink)()
 
 
 def install(monkeypatch, tmp_path: Path) -> Hub:
