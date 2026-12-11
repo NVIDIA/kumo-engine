@@ -27,6 +27,7 @@ OPTIONAL_THIRD_PARTY = (
     'google',
     'azure',
     'gcsfs',
+    'huggingface_hub',
     'mlflow',
 )
 PROVIDER_PACKAGES = (
@@ -36,6 +37,7 @@ PROVIDER_PACKAGES = (
     'kumo_gcs',
     'kumo_adls',
     'kumo_bigquery',
+    'kumo_hf',
 )
 FORBIDDEN_AT_IMPORT = PROVIDER_PACKAGES + OPTIONAL_THIRD_PARTY
 
@@ -101,6 +103,7 @@ _BARE_INSTALL = textwrap.dedent('''
             (engine.S3Connector, 's3'),
             (engine.GCSConnector, 'gcs'),
             (engine.BigQueryConnector, 'bigquery'),
+            (engine.HFConnector, 'hf'),
     ):
         for attr in ('source_backend', 'sink_backend'):
             prop = cls.__dict__.get(attr)

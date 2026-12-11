@@ -1368,6 +1368,9 @@ def _requirement(config: Any, *, manifest: Optional['ModelManifest'] = None,
     if any(location and urlparse(location).scheme == 'abfss'
            for location in locations):
         extras.append('adls')
+    if any(location and urlparse(location).scheme == 'hf'
+           for location in locations):
+        extras.append('hf')
     if config is not None and any(
             isinstance(encoder, TextEmbedding)
             for table in config.encoders.values()

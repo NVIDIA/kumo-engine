@@ -43,6 +43,7 @@ PACKAGES=(
   "packages/kumo-databricks:src:kumo_databricks::databricks|kumoapi|pydantic"
   "packages/kumo-gcs:src:kumo_gcs::kumoapi|google"
   "packages/kumo-adls:src:kumo_adls::"
+  "packages/kumo-hf:src:kumo_hf::"
   "packages/kumo-s3:src:kumo_s3::botocore|kumoapi|pydantic"
   "packages/kumo-settings:src:kumo::"
 )

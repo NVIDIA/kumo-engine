@@ -50,6 +50,7 @@ FIRST_PARTY_DISTRIBUTIONS = {
     "kumo-databricks",
     "kumo-gcs",
     "kumo-adls",
+    "kumo-hf",
     "kumo-pql",
     "kumo-s3",
     "kumo-settings",

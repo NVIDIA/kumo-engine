@@ -27,6 +27,7 @@ from kumo.engine.connector.bigquery import BigQueryConnector
 from kumo.engine.connector.databricks import DatabricksConnector
 from kumo.engine.connector.file import FileConnector
 from kumo.engine.connector.gcs import GCSConnector
+from kumo.engine.connector.hf import HFConnector
 from kumo.engine.connector.identity import (
     ADLSIdentity,
     BigQueryIdentity,
@@ -53,10 +54,12 @@ def connector_for_root(uri: str) -> Connector:
         return GCSConnector(root_dir=uri)
     if parsed.scheme == 'abfss':
         return ADLSConnector(root_dir=uri)
+    if parsed.scheme == 'hf':
+        return HFConnector(root_dir=uri)
     if parsed.scheme not in ('', 'file'):
         raise ValueError(
-            f'{uri!r} is not s3://, gs://, abfss://, file:// or a local '
-            f'path.')
+            f'{uri!r} is not s3://, gs://, abfss://, hf://, file:// or a '
+            f'local path.')
     return FileConnector(
         root_dir=url2pathname(parsed.path) if parsed.scheme else uri)
 
@@ -85,6 +88,7 @@ __all__ = [
     "ADLSIdentity",
     "Connector",
     "FileConnector",
+    "HFConnector",
     "SnowflakeConnector",
     "S3Connector",
     "GCSConnector",
