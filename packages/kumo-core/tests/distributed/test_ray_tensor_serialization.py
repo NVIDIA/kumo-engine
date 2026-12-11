@@ -15,6 +15,7 @@ from kumo_core import ray_tensor_serialization as codec
 from numpy.typing import NDArray
 
 
+@pytest.mark.parametrize("pin_memory", [False, True])
 @pytest.mark.parametrize(
     "tensor",
     [
@@ -28,15 +29,23 @@ from numpy.typing import NDArray
         torch.arange(20)[4:10],
     ],
 )
-def test_round_trip_preserves_values_dtype_shape(tensor: torch.Tensor) -> None:
+def test_round_trip_preserves_values_dtype_shape(
+    tensor: torch.Tensor, pin_memory: bool
+) -> None:
     """Logical values survive scalar, empty, sliced, and non-NumPy dtypes."""
+    if pin_memory and not torch.cuda.is_available():
+        pytest.skip("Pinned allocation requires CUDA")
     payload = codec._serialize_tensor(tensor)
-    received = codec._deserialize_tensor(payload)
+    payload[0].flags.writeable = False
+    with codec._pin_received_tensors(pin_memory):
+        received = codec._deserialize_tensor(payload)
     assert received.dtype == tensor.dtype and received.shape == tensor.shape
     assert torch.equal(received, tensor)
     assert payload[0].nbytes == tensor.numel() * tensor.element_size()
     if tensor.numel():
         assert received.data_ptr() != payload[0].ctypes.data
+        assert received.is_pinned() is pin_memory
+    assert not codec._deserialize_tensor(payload).is_pinned()
 
 
 def test_contiguous_tensor_uses_its_original_bytes() -> None:

@@ -26,7 +26,6 @@ from diskgraph.sampling_plan import FanoutSpec, LayerSpec, SamplingPlan
 from kumo_core.diskgraph.batch_contract import (
     WIRE_VERSION,
     BatchRequest,
-    HeteroBatchPayload,
     SamplingContractError,
 )
 from kumo_core.diskgraph.ray_sampling import (
@@ -123,7 +122,7 @@ def _encode_batch(batch: RuntimeBatch) -> HeteroData:
     return graph
 
 
-def _payload(request: BatchRequest) -> HeteroBatchPayload:
+def _payload(request: BatchRequest) -> HeteroData:
     return _encode_batch(_batch(request))
 
 
@@ -423,7 +422,7 @@ class _CancellationReplica(_SamplerReplica):
     def __init__(self, gate: ActorHandle[_CancellationGate]) -> None:
         self.gate = gate
 
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+    def sample(self, request: BatchRequest) -> HeteroData:
         """Hold native capacity independently of the returned ObjectRef state."""
         import ray
 
@@ -457,8 +456,8 @@ def test_request_rejects_mutable_or_noninteger_identity(
 class _EncodedReplica:
     """Return encoded graphs with no coordinator calls."""
 
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
-        """Return the requested dictionary/NumPy tuple."""
+    def sample(self, request: BatchRequest) -> HeteroData:
+        """Return the encoded graph for the requested batch."""
         return _payload(request)
 
     def drain(self) -> None:
@@ -466,7 +465,7 @@ class _EncodedReplica:
 
 
 class _FailingReplica(_EncodedReplica):
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+    def sample(self, request: BatchRequest) -> HeteroData:
         """Simulate confirmed actor death."""
         import os
 
@@ -505,12 +504,12 @@ def test_real_actor_tracking_and_encoded_delivery(ray_cluster: ModuleType) -> No
         with pytest.raises(SamplingUnavailableError, match="consume a result"):
             pool.submit(_request())
         second_actor = pool.pending[two]
-        received = cast(HeteroBatchPayload, pool.get(two))
+        received = pool.get(two)
         assert received["nodes"].n_id.tolist() == [9, 14]
         three = pool.submit(_request())
         assert pool.pending[three] == second_actor
-        cast(HeteroBatchPayload, pool.get(one))
-        cast(HeteroBatchPayload, pool.get(three))
+        pool.get(one)
+        pool.get(three)
         assert not pool.pending and len(pool.available) == 2
     finally:
         pool.close()
@@ -544,7 +543,7 @@ def test_direct_call_has_no_control_rpcs() -> None:
     config = RayBackendConfig((actor,), "task", 42, 2)
     with patch("kumo_core.diskgraph.ray_sampling.get_ray", return_value=ray):
         pool = _SamplerPool(config)
-        cast(HeteroBatchPayload, pool.get(pool.submit(_request())))
+        pool.get(pool.submit(_request()))
         pool.close()
     actor.sample.remote.assert_called_once_with(_request())
     ray.get.assert_called_once_with(ref, timeout=config.request_timeout)
@@ -609,7 +608,7 @@ def test_cancellation_drains_native_work_before_reuse(
         with pytest.raises(SamplingUnavailableError):
             pool.get(result)
         restarted = _SamplerPool(_backend((replica,)))
-        cast(HeteroBatchPayload, restarted.get(restarted.submit(_request())))
+        restarted.get(restarted.submit(_request()))
         restarted.close()
     finally:
         ray.get(gate.release.remote(), timeout=10)

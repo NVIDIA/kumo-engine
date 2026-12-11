@@ -290,8 +290,8 @@ class LoaderKwargs(CastMixin):
     batch_size: int = 1024
     num_workers: int = -1
     filter_per_worker: bool = True
-    # Pairs with the non-blocking transfer in BaseLightningModule.
-    pin_memory: bool = False
+    # DataLoader disables pinning when no accelerator is available.
+    pin_memory: bool = True
     # Keeps workers and their sampler state alive across epochs.
     persistent_workers: bool = False
     # Local: batches per worker. Remote: buffered batches per loader. Default 2.

@@ -1,14 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Immutable sampling requests and encoded graph payload types."""
+"""Immutable sampling requests and validation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from diskgraph.sampling_options import SamplingOptions
-from torch_geometric.data import HeteroData
 
 WIRE_VERSION = 6
 SAMPLING_VERSION = 1
@@ -95,6 +94,3 @@ class BatchRequest:
             raise SamplingContractError("feeder options cannot own a seed schedule")
         if len(self.seed_ids) > options.batch_size:
             raise SamplingContractError("request exceeds native batch size")
-
-
-HeteroBatchPayload = HeteroData

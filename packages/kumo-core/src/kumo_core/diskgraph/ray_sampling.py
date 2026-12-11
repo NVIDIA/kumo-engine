@@ -30,7 +30,6 @@ from torch_geometric.data import HeteroData
 
 from kumo_core.diskgraph.batch_contract import (
     BatchRequest,
-    HeteroBatchPayload,
     SamplingContractError,
 )
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
@@ -59,7 +58,7 @@ class SamplerActor(Protocol):
     """Only the remote operations required from an owned sampler actor."""
 
     @property
-    def sample(self) -> RemoteMethod[[BatchRequest], HeteroBatchPayload]:
+    def sample(self) -> RemoteMethod[[BatchRequest], HeteroData]:
         """Sample an explicit batch request."""
         ...
 
@@ -168,12 +167,12 @@ class _SamplerPool:
         self.config = config
         self.replicas = config.replicas
         self.available = deque(range(len(self.replicas)))
-        self.pending: dict[ObjectRef[HeteroBatchPayload], int] = {}
+        self.pending: dict[ObjectRef[HeteroData], int] = {}
         self.lock = Lock()
         self.close_lock = Lock()
         self.closed = False
 
-    def submit(self, request: BatchRequest) -> ObjectRef[HeteroBatchPayload]:
+    def submit(self, request: BatchRequest) -> ObjectRef[HeteroData]:
         """Submit directly to an idle actor; callers bound their request window.
 
         Args:
@@ -205,7 +204,7 @@ class _SamplerPool:
             self.pending[result] = replica_id
             return result
 
-    def get(self, result: ObjectRef[HeteroBatchPayload]) -> HeteroBatchPayload:
+    def get(self, result: ObjectRef[HeteroData]) -> HeteroData:
         """Receive a result and make only its completed actor available again.
 
         Args:
@@ -224,10 +223,7 @@ class _SamplerPool:
             if result not in self.pending:
                 raise SamplingContractError("unknown sampling result")
         try:
-            payload = cast(
-                HeteroBatchPayload,
-                self.ray.get(result, timeout=self.config.request_timeout),
-            )
+            payload: object = self.ray.get(result, timeout=self.config.request_timeout)
         except self.ray.exceptions.ActorDiedError:
             self._finished(result, failed=True)
             raise
@@ -244,7 +240,7 @@ class _SamplerPool:
         return payload
 
     def _finished(
-        self, result: ObjectRef[HeteroBatchPayload], failed: bool = False
+        self, result: ObjectRef[HeteroData], failed: bool = False
     ) -> None:
         with self.lock:
             if not self.closed:
@@ -320,7 +316,7 @@ class _SamplerReplica:
     def drain(self) -> None:
         """Acknowledge that earlier sampling on this serial actor has exited."""
 
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+    def sample(self, request: BatchRequest) -> HeteroData:
         """Sample and encode a CPU graph for Ray's registered tensor serializer."""
         if request.engine_seed != self.config.engine_seed or (
             request.num_threads is not None
@@ -524,7 +520,7 @@ class RayRuntimeIndex:
             raise SamplingContractError("sampler did not return HeteroData")
         return payload
 
-    def _receive(self, request: BatchRequest) -> HeteroBatchPayload:
+    def _receive(self, request: BatchRequest) -> HeteroData:
         ray = get_ray()
         for attempt in range(self.config.max_retries + 1):
             ref = self.samplers.submit(request)

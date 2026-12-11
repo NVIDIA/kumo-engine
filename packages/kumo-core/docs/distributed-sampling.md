@@ -51,8 +51,8 @@ Actor restart and automatic method retries are disabled.
 
 ## Requests and consumption
 
-`batch_contract.py` defines explicit seed requests,
-and `HeteroBatchPayload`, an alias for `HeteroData` (request wire version 6). DiskGraph owns sampling configuration and raw runtime
+`batch_contract.py` defines explicit seed requests (request wire version 6).
+Samplers return `HeteroData` directly. DiskGraph owns sampling configuration and raw runtime
 records; kumo-core defines no duplicate native batch schemas or JSON option
 adapters. Manifest digests stay directly in replica/backend configuration and
 are not repeated in batch requests. Local manifests are verified during initialization.
@@ -224,15 +224,20 @@ Distinct tensor views transmit their logical bytes rather than their entire
 backing allocation. Repeated references retain ordinary pickle memoization.
 
 The NumPy view shares CPU tensor memory on the sender when already contiguous.
-The receiver copies each tensor's logical bytes once into a writable NumPy
-allocation and uses `torch.from_numpy` with dtype/shape views. These private CPU
-allocations do not retain Ray object-store buffers. Keeping a target or output
+The receiver copies each tensor's logical bytes once into writable CPU storage.
+With CUDA available and `RemoteDataLoader` pinning enabled, the receive thread
+copies directly into a PyTorch pinned allocation. Lightning enqueues
+non-blocking per-tensor copies on the current CUDA stream. With
+`pin_memory=False`, on CPU-only hosts, or through the synchronous reference
+iterator, decoding uses the ordinary writable NumPy copy and
+`torch.from_numpy`. These private CPU allocations do not retain Ray
+object-store buffers. Keeping a target or output
 view therefore retains only that tensor's allocation, and in-place writes do not
 modify stored objects. This ownership boundary applies to all received tensors,
 without metric-specific handling. Empty tensors retain their shape and dtype.
 Tensors must be dense, detached and on CPU; sparse, quantized, nested and
-gradient-requiring tensors fail explicitly. Receipt includes a CPU copy; network,
-object-store insertion, pinning and GPU transfer may also copy bytes.
+gradient-requiring tensors fail explicitly. Network transfer, object-store
+insertion, and GPU transfer may also copy bytes.
 
 Request wire version 6 requires matching implementations on all participants.
 The receiver accepts HeteroData and rejects raw runtime batches or old packed

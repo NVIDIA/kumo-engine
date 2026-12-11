@@ -7,6 +7,7 @@ import gc
 from collections.abc import Iterator
 from dataclasses import replace
 from types import ModuleType
+from typing import cast
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -274,3 +275,70 @@ def test_received_mutations_do_not_change_ray_objects(tensor_ray: ModuleType) ->
     assert torch.count_nonzero(first.shared) == 0
     torch.testing.assert_close(second["nodes"].x, torch.arange(256 * 1024).float())
     assert second["nodes"].y.tolist() == [0, 1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("pin_memory", [False, True])
+def test_remote_loader_decodes_pinned_tensors_before_collation(
+    tensor_ray: ModuleType, pin_memory: bool
+) -> None:
+    """Exercise the Ray receive thread, loader opt-out, and CUDA transfer hook."""
+    from diskgraph.runtime_batch import RuntimeBatch
+    from kumo_core.diskgraph.batch_contract import BatchRequest
+    from kumo_core.diskgraph.lightning_data import (
+        DiskgraphLightningDataModule,
+        RemoteDataLoader,
+    )
+    from kumo_core.diskgraph.ray_sampling import RayBackendConfig, SamplerActor
+    from kumo_core.ray_tensor_serialization import register_ray_tensor_serializer
+    from tests.distributed.test_remote_loader import _Source
+
+    class Replica:
+        """Sample a minimal graph using the ordinary tensor codec."""
+
+        def __init__(self) -> None:
+            register_ray_tensor_serializer()
+
+        def sample(self, request: BatchRequest) -> HeteroData:
+            """Return independent tensor fields for the requested seed."""
+            graph = HeteroData()
+            graph["nodes"].x = torch.tensor(request.seed_ids)
+            graph["nodes"].y = torch.tensor([17])
+            return graph
+
+        def drain(self) -> None:
+            """Acknowledge preceding requests before loader shutdown."""
+
+    def collate(graph: RuntimeBatch | HeteroData) -> HeteroData:
+        assert isinstance(graph, HeteroData)
+        assert graph["nodes"].x.is_pinned() is pin_memory
+        assert graph["nodes"].y.is_pinned() is pin_memory
+        return graph
+
+    actor = tensor_ray.remote(Replica).remote()
+    config = RayBackendConfig((cast(SamplerActor, actor),), "task", 42, 1)
+    module = object.__new__(DiskgraphLightningDataModule)
+    module.pin_memory = pin_memory
+    try:
+        with RemoteDataLoader(
+            _Source(config, count=1), collate_fn=collate, pin_memory=pin_memory
+        ) as loader:
+            (batch,) = loader
+            x, y = batch["nodes"].x, batch["nodes"].y
+            assert x.untyped_storage().data_ptr() != y.untyped_storage().data_ptr()
+            if pin_memory:
+                with patch.object(
+                    HeteroData, "to", autospec=True, side_effect=HeteroData.to
+                ) as to:
+                    received = module.transfer_batch_to_device(
+                        batch, torch.device("cuda"), 0
+                    )
+                to.assert_called_once_with(
+                    batch, torch.device("cuda"), non_blocking=True
+                )
+                assert received["nodes"].y.is_cuda
+                torch.testing.assert_close(
+                    received["nodes"].y.cpu(), torch.tensor([17])
+                )
+    finally:
+        tensor_ray.kill(actor, no_restart=True)

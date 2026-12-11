@@ -13,12 +13,13 @@ from threading import Event, Lock, Semaphore, Thread
 
 from torch_geometric.data import HeteroData
 
-from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
+from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.ray_sampling import (
     RayBackendConfig,
     SamplingUnavailableError,
     _SamplerPool,
 )
+from kumo_core.ray_tensor_serialization import _pin_received_tensors
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +30,15 @@ class _RemoteIterator(Iterator[HeteroData]):
         requests: Generator[BatchRequest, None, None],
         config: RayBackendConfig,
         sampling_prefetch_factor: int = 2,
+        *,
+        pin_memory: bool = False,
     ) -> None:
         if type(sampling_prefetch_factor) is not int or sampling_prefetch_factor < 1:
             raise ValueError("sampling_prefetch_factor must be a positive integer")
         self.samplers = _SamplerPool(config)
         self.requests = requests
         self.depth = sampling_prefetch_factor
+        self._pin_memory = pin_memory
         self._credits = Semaphore(self.depth)
         self._credit_available = Event()
         self._stop = Event()
@@ -43,7 +47,7 @@ class _RemoteIterator(Iterator[HeteroData]):
         self._iteration_lock = Lock()
         self._close_complete = False
         self._drain_error: Exception | None = None
-        self._ready: Queue[HeteroBatchPayload | Exception | None] = Queue()
+        self._ready: Queue[HeteroData | Exception | None] = Queue()
         self._dispatcher = Thread(
             target=self._dispatch, name="remote-sampling-receiver", daemon=True
         )
@@ -94,7 +98,7 @@ class _RemoteIterator(Iterator[HeteroData]):
     def _dispatch(self) -> None:
         from ray import ObjectRef
 
-        pending: dict[ObjectRef[HeteroBatchPayload], tuple[BatchRequest, int]] = {}
+        pending: dict[ObjectRef[HeteroData], tuple[BatchRequest, int]] = {}
         retries: deque[tuple[BatchRequest, int]] = deque()
         exhausted = False
         # Uncaught thread failures would otherwise look like normal exhaustion.
@@ -136,7 +140,8 @@ class _RemoteIterator(Iterator[HeteroData]):
                 result = ready[0]
                 request, attempts = pending.pop(result)
                 try:
-                    payload = self.samplers.get(result)
+                    with _pin_received_tensors(self._pin_memory):
+                        payload = self.samplers.get(result)
                 except (
                     self.samplers.ray.exceptions.ActorDiedError,
                     self.samplers.ray.exceptions.ObjectLostError,

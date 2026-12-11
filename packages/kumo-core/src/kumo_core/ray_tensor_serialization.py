@@ -4,6 +4,9 @@
 """Ray sampler tensor transport with private, writable CPU storage on receipt."""
 
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TypeAlias
 
 import numpy as np
@@ -13,6 +16,24 @@ from numpy.typing import NDArray
 from kumo_core.ray_runtime import get_ray
 
 _TensorPayload: TypeAlias = tuple[NDArray[np.uint8], torch.dtype, tuple[int, ...]]
+_PIN_RECEIVED_TENSORS = ContextVar("pin_received_ray_tensors", default=False)
+
+
+@contextmanager
+def _pin_received_tensors(enabled: bool) -> Iterator[None]:
+    """Select pinned CPU allocation for tensor decoding in the current context.
+
+    Args:
+        enabled: Whether this CUDA-capable receiver requested pinned storage.
+
+    Yields:
+        A scope in which the Ray tensor decoder honors the requested setting.
+    """
+    token = _PIN_RECEIVED_TENSORS.set(enabled)
+    try:
+        yield
+    finally:
+        _PIN_RECEIVED_TENSORS.reset(token)
 
 
 def _serialize_tensor(tensor: torch.Tensor) -> _TensorPayload:
@@ -43,6 +64,10 @@ def _deserialize_tensor(payload: _TensorPayload) -> torch.Tensor:
         raise ValueError("Ray tensor bytes do not match their dtype and shape")
     if not array.size:
         return torch.empty(shape, dtype=dtype, device="cpu")
+    if _PIN_RECEIVED_TENSORS.get():
+        tensor = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+        np.copyto(tensor.reshape(-1).view(torch.uint8).numpy(), array)
+        return tensor
     return torch.from_numpy(array.copy()).view(dtype).reshape(shape)
 
 
@@ -58,10 +83,10 @@ def register_ray_tensor_serializer() -> None:
 
     The codec uses Ray's existing NumPy out-of-band transport, including on Ray
     2.37. Each received tensor copies its logical bytes into private, writable
-    CPU storage. Retaining targets or output views therefore does not pin entire
-    batches in Ray's object store, and in-place writes cannot mutate stored
-    objects. NumPy transport avoids Torch storage pickling; receiver ownership
-    requires one copy per tensor.
+    CPU storage, optionally pinned by the receiver for CUDA transfer. Retained
+    targets and in-place writes are independent of Ray's object-store buffers.
+    NumPy transport avoids Torch storage pickling; receiver ownership requires
+    one copy per tensor.
 
     Raises:
         ModuleNotFoundError: Ray is not installed.

@@ -53,7 +53,7 @@ def test_loader_kwargs_defaults():
     assert default.batch_size == 1024
     assert default.num_workers == 0
     assert default.filter_per_worker is True
-    assert default.pin_memory is False
+    assert default.pin_memory is True
 
     # Partial override keeps the resolved ``num_workers`` default.
     partial = LoaderKwargs(batch_size=512)
@@ -64,3 +64,9 @@ def test_loader_kwargs_defaults():
     cast = LoaderKwargs.cast({})
     assert cast.batch_size == 1024
     assert cast.num_workers == 0
+
+
+def test_loader_kwargs_pinning_can_be_disabled() -> None:
+    """Preserve an explicit pinning opt-out through construction and casting."""
+    assert LoaderKwargs(pin_memory=False).pin_memory is False
+    assert LoaderKwargs.cast({'pin_memory': False}).pin_memory is False
