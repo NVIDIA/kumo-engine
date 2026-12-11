@@ -489,6 +489,24 @@ Without shuffling or length bucketing, requests are visited in the order
 supplied (within each rank), subject to padding and `drop_last`.
 `provenance` is as for `Task.batches`.
 
+#### `Task.source_rows`
+
+```python
+Task.source_rows(batch: Batch, *, sample: int) -> dict[str, Any]
+```
+
+The stored source rows behind one sample of a `provenance=True` batch.
+
+Returns an Arrow table per source table with every declared column, one
+row for each event (excluded events too) and graph node that
+`batch.metadata["provenance"]` names for `sample`, the index of the
+sample in the batch. Rows appear once each, in the order provenance
+first names them; tables follow the same order. Values are read as
+stored, not as of the sample's time, so a row the engine no longer
+holds is left out. Columns have the bound contract's types, so a
+timestamp whose type was inferred comes back in UTC. The task must
+still be open.
+
 #### `Task.preview`
 
 ```python

@@ -2515,6 +2515,27 @@ class DiskGraphSource:
             return self._typed_array(values, dtype)
         return values
 
+    def source_rows(self, table: str, keys: Any) -> Any:
+        """Stored rows of ``table`` by primary key, or by node ID for a keyless table."""
+        definition = self._tables[table]
+        if definition.primary_key is None:
+            ids = [int(key) for key in keys.to_pylist()]
+        else:
+            ids = [
+                int(node) for node in self._sampler.lookup_node_ids(table, keys) if node is not None
+            ]
+        names = list(definition.columns)
+        arrays = self._feature_arrays(table, ids, names)
+        return self._pa.table(
+            {
+                name: self._typed_array(
+                    self._decode_decimal_array(table, name, arrays[name]),
+                    definition.columns[name],
+                )
+                for name in names
+            }
+        )
+
     def _feature_arrays(
         self,
         table: str,
