@@ -25,7 +25,7 @@ test-smoke:
 # on their generated fixtures, and the v2 lab series runs in smoke mode.
 test-notebooks:
 	env -u TFM_PRAGMATIQ_ROOT -u TFM_TABFORMER_ROOT -u TFM_V2_CHECKPOINT \
-		TFM_NOTEBOOK_SMOKE=1 uv run pytest --nbmake notebooks examples/pragma_like/explain_masked_amount.ipynb -q
+		TFM_NOTEBOOK_SMOKE=1 uv run pytest --nbmake notebooks -q
 
 # The documentation site; needs `uv sync --extra docs`. --strict fails on a
 # broken link or a missing page, as CI does.

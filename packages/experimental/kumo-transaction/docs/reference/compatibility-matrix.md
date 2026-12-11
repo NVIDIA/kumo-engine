@@ -88,7 +88,7 @@ milestone status is in [roadmap.md](roadmap.md).
 | History-window fraud probe | `experimental` | contract | CPU / CUDA | One row per labelled event with its own history, plus a single-event control |
 | Next-event surprise (`tfm.evaluation.surprise`) | `experimental` | contract (prefix-only, row independence) | CPU / CUDA | `evaluation.surprise` on `next_event_fields` models |
 | 2-D and 3-D projection (`project`, `project_2d`) | `reference` | unit | CPU | PCA, or UMAP via the `umap` extra; inspection only |
-| PRAGMA-like masked-token and churn explanations | `experimental` | unit, contract, notebook smoke | CPU verified | AttnLRP explains one logit or customer coordinate. TreeSHAP explains the fitted churn margin. [Example notebook](../../examples/pragma_like/explain_masked_amount.ipynb) |
+| PRAGMA-like masked-token and churn explanations | `experimental` | synthetic CPU notebook walkthrough | CPU verified | AttnLRP explains one logit or customer coordinate. TreeSHAP explains the fitted churn margin. [Example notebook](../../examples/pragma_like/explain_masked_amount.ipynb) |
 | Lab notebook assets (`tfm.runtime.lab`) | `experimental` | unit, nbmake in smoke mode | CUDA; CPU smoke | The final-sweep checkpoint (`LAB_CONFIG`); a 2.0.0a1 checkpoint's config is migrated on load; download URLs are placeholders until hosted |
 
 ## Removed

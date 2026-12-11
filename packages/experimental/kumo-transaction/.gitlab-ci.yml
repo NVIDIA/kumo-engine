@@ -110,7 +110,7 @@ notebooks:
   script:
     - python -m pip install --quiet uv==0.13.8
     - uv sync --frozen --extra dev --extra notebooks --extra baselines --extra umap
-    - env -u TFM_PRAGMATIQ_ROOT -u TFM_TABFORMER_ROOT -u TFM_V2_CHECKPOINT uv run pytest --nbmake --nbmake-timeout=600 notebooks examples/pragma_like/explain_masked_amount.ipynb -x -v
+    - env -u TFM_PRAGMATIQ_ROOT -u TFM_TABFORMER_ROOT -u TFM_V2_CHECKPOINT uv run pytest --nbmake --nbmake-timeout=600 notebooks -x -v
 
 docs:
   stage: test
