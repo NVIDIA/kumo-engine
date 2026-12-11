@@ -153,35 +153,53 @@ It never filters or writes, and nothing it reads reaches the graph. Use `connect
 the check sees the same rows as Kumo; never fall back to the active Snowpark session.
 
 ```python
-def q(name):
-    return '"' + name.replace('"', '""') + '"'
-
-graph.validate()    # reject incompatible key types before SQL can coerce them into a match
 LINKS = [('<child>', '<fk>', '<parent>', '<pk>')]    # every confirmed link, names as in the catalog
-ACCEPTED_LINK_COUNTS = {}   # (child, fk, parent, pk): (non_null, matched), only after user approval
-for child, fk, parent, pk in LINKS:
+# (account, database, schema, child, fk, parent, pk): (non_null, matched), only after user approval
+ACCEPTED_LINK_COUNTS = {}
+
+def check_links():
+    graph.validate()    # reject incompatible key types before SQL can coerce them into a match
+
+    def q(name):
+        return '"' + name.replace('"', '""') + '"'
+
     try:
-        r = connector.session().sql(
-            f'SELECT COUNT(*) AS N, COUNT(c.{q(fk)}) AS NON_NULL, '
-            f'COALESCE(COUNT_IF(c.{q(fk)} IS NOT NULL AND p.K IS NULL), 0) AS UNMATCHED, '
-            f'COUNT(DISTINCT IFF(p.K IS NULL, c.{q(fk)}, NULL)) AS UNMATCHED_VALUES '
-            f'FROM {DATABASE}.{SCHEMA}.{q(child)} c LEFT JOIN '
-            f'(SELECT DISTINCT {q(pk)} AS K FROM {DATABASE}.{SCHEMA}.{q(parent)}) p '
-            f'ON c.{q(fk)} = p.K').collect()[0]
-    except Exception as err:                       # e.g. the two sides hold different types
-        raise RuntimeError(
-            f'LINK CHECK {child}.{fk} -> {parent}.{pk}: unresolved comparison: {err}'
-        ) from err
-    matched = r['NON_NULL'] - r['UNMATCHED']
-    share = matched / r['NON_NULL'] if r['NON_NULL'] else 0.0
-    print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
-          f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
-          f'unmatched values; {r["N"] - r["NON_NULL"]} null')
-    link, counts = (child, fk, parent, pk), (r['NON_NULL'], matched)
-    if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
-            and ACCEPTED_LINK_COUNTS.get(link) != counts):
-        raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
-                           f'unreviewed counts {counts}; stopped before snapshot/training.')
+        reader = connector.session()
+        organization, account = reader.sql(
+            'SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()').collect()[0]
+        database, schema = connector.database, connector.schema_name
+        if not all(isinstance(part, str) and part for part in (organization, account, database, schema)):
+            raise ValueError('source account, database and schema must all be known')
+        source_scope = (f'{organization}.{account}', database, schema)
+    except Exception as err:
+        raise RuntimeError(f'LINK CHECK: unresolved source scope: {err}') from err
+    print('LINK CHECK source scope:', source_scope)
+    for child, fk, parent, pk in LINKS:
+        try:
+            r = reader.sql(
+                f'SELECT COUNT(*) AS N, COUNT(c.{q(fk)}) AS NON_NULL, '
+                f'COALESCE(COUNT_IF(c.{q(fk)} IS NOT NULL AND p.K IS NULL), 0) AS UNMATCHED, '
+                f'COUNT(DISTINCT IFF(p.K IS NULL, c.{q(fk)}, NULL)) AS UNMATCHED_VALUES '
+                f'FROM {database}.{schema}.{q(child)} c LEFT JOIN '
+                f'(SELECT DISTINCT {q(pk)} AS K FROM {database}.{schema}.{q(parent)}) p '
+                f'ON c.{q(fk)} = p.K').collect()[0]
+        except Exception as err:
+            raise RuntimeError(
+                f'LINK CHECK {child}.{fk} -> {parent}.{pk}: unresolved comparison: {err}'
+            ) from err
+        matched = r['NON_NULL'] - r['UNMATCHED']
+        share = matched / r['NON_NULL'] if r['NON_NULL'] else 0.0
+        print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
+              f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
+              f'unmatched values; {r["N"] - r["NON_NULL"]} null')
+        link, counts = (*source_scope, child, fk, parent, pk), (r['NON_NULL'], matched)
+        if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
+                and ACCEPTED_LINK_COUNTS.get(link) != counts):
+            raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
+                               f'unreviewed counts {counts} for {source_scope}; '
+                               'stopped before snapshot/training.')
+
+check_links()
 ```
 
 **Read its output before anything else the run reports.** Every link's line goes into your reply
@@ -191,8 +209,13 @@ parent rows missing from the parent table, values that differ in format (`007` v
 link when few or none match — and ask the user to choose: fix the source upstream, correct the
 link, or continue knowing those rows get no edge. Stop there; a fix to an unrelated code error
 waits for their answer. Only after the user accepts this measured loss, record that link's exact
-`(non_null, matched)` counts in `ACCEPTED_LINK_COUNTS`; never populate it automatically from the
-current results. Changed counts or another link require a new decision, even above 50% coverage.
+`(non_null, matched)` counts in `ACCEPTED_LINK_COUNTS`, keyed by the printed account/database/schema
+and full relationship. Never populate approvals automatically from current results. The account
+is organization-qualified (`CURRENT_ORGANIZATION_NAME()` plus `CURRENT_ACCOUNT_NAME()`) through
+the connector's reader, and the SQL and approval key both
+use the connector's database/schema, not unrelated session defaults or output locations. Missing
+scope stops; legacy relationship-only approvals do not authorize loss. Another account, database,
+schema, link or changed counts requires a new decision, even above 50% coverage.
 Live-source approvals do not approve an older reused snapshot build; apply the snapshot reuse
 guard in `kumoai-reference/references/kumo_finetuning_sdk.md` §7 before training. For a fresh
 capture's warning review, retain its handle/evidence and rerun only the review and continuation

@@ -831,6 +831,56 @@ graph = kumo.Graph(
 )
 graph.validate()
 
+# Every confirmed relationship; approval is recorded only after its printed scope/counts are reviewed.
+LINKS = [
+    ('transaction_events', 'account_id', 'account_profile', 'account_id'),
+    ('transaction_events', 'location_id', 'location_profile', 'location_id'),
+]
+# (account, database, schema, child, fk, parent, pk): (non_null, matched), only after user approval
+ACCEPTED_LINK_COUNTS = {}
+
+def check_links():
+    graph.validate()    # reject incompatible key types before SQL can coerce them into a match
+
+    def q(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    try:
+        reader = connector.session()
+        organization, account = reader.sql(
+            'SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()').collect()[0]
+        database, schema = connector.database, connector.schema_name
+        if not all(isinstance(part, str) and part for part in (organization, account, database, schema)):
+            raise ValueError('source account, database and schema must all be known')
+        source_scope = (f'{organization}.{account}', database, schema)
+    except Exception as err:
+        raise RuntimeError(f'LINK CHECK: unresolved source scope: {err}') from err
+    print('LINK CHECK source scope:', source_scope)
+    for child, fk, parent, pk in LINKS:
+        try:
+            r = reader.sql(
+                f'SELECT COUNT(*) AS N, COUNT(c.{q(fk)}) AS NON_NULL, '
+                f'COALESCE(COUNT_IF(c.{q(fk)} IS NOT NULL AND p.K IS NULL), 0) AS UNMATCHED, '
+                f'COUNT(DISTINCT IFF(p.K IS NULL, c.{q(fk)}, NULL)) AS UNMATCHED_VALUES '
+                f'FROM {database}.{schema}.{q(child)} c LEFT JOIN '
+                f'(SELECT DISTINCT {q(pk)} AS K FROM {database}.{schema}.{q(parent)}) p '
+                f'ON c.{q(fk)} = p.K').collect()[0]
+        except Exception as err:
+            raise RuntimeError(
+                f'LINK CHECK {child}.{fk} -> {parent}.{pk}: unresolved comparison: {err}'
+            ) from err
+        matched = r['NON_NULL'] - r['UNMATCHED']
+        share = matched / r['NON_NULL'] if r['NON_NULL'] else 0.0
+        print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
+              f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
+              f'unmatched values; {r["N"] - r["NON_NULL"]} null')
+        link, counts = (*source_scope, child, fk, parent, pk), (r['NON_NULL'], matched)
+        if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
+                and ACCEPTED_LINK_COUNTS.get(link) != counts):
+            raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
+                               f'unreviewed counts {counts} for {source_scope}; '
+                               'stopped before snapshot/training.')
+
 # 4. Query — validate, then confirm the inferred task type.
 pquery = kumo.PredictiveQuery(
     graph=graph,
@@ -846,8 +896,13 @@ if type_warnings:
 
 ```
 
-**5A — capture cell.** Keep the required pre-snapshot probes before this cell. Capture once;
-no table generation or training happens here. `PREDICTION_TIME` is a naive, confirmed anchor.
+**5A — capture cell.** The executable `check_links()` helper runs again immediately before the
+snapshot, checking every relationship above. Any unmatched rows (including 60/100 matched) stop
+before the snapshot unless that source account/database/schema, relationship and exact counts
+were explicitly approved in `ACCEPTED_LINK_COUNTS`. Edit only those approved literals and retry
+capture; never fill the map automatically from probe output. Keep any other required unprobed
+key/event checks before capture too. No table generation/training happens here.
+`PREDICTION_TIME` is a naive, confirmed anchor.
 
 ```python
 snapshot_capture = None   # invalidate old evidence even if this attempt fails
@@ -856,6 +911,7 @@ from collections import namedtuple
 from uuid import uuid4
 
 PREDICTION_TIME = datetime(2026, 8, 1)
+check_links()   # executable source-scoped approval gate; must pass before graph.snapshot()
 SnapshotCapture = namedtuple('SnapshotCapture',
     'token graph graph_id snapshot snapshot_id index_path warnings completion')
 DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
@@ -1044,8 +1100,9 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
       as invalid; record confirmation of the full source-table/FK/parent-table/PK relationship,
       not only the source column (`troubleshooting_signals.md` §2).
 - [ ] Every link's match rate probed after graph validation and before `graph.snapshot()`;
-      unmatched rows require approval of that link's exact non-null and matched counts, even
-      above 50% coverage. Changed approved counts require a new decision. If the measured source
+      unmatched rows require approval of the source account/database/schema, full relationship
+      and exact non-null/matched counts, even above 50% coverage. Source scope comes from the
+      connector's reader and configuration, not output locations or unrelated session defaults. Changed approved counts require a new decision. If the measured source
       state cannot be pinned for the snapshot, re-run the probe in the snapshot cell immediately
       before `graph.snapshot()`, retaining the reviewed counts. Changes after that final read
       are not detected; this is not an atomic consistent-read guarantee. Live counts also do

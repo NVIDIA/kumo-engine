@@ -131,8 +131,9 @@ Snowflake examples to Unity Catalog SQL executed with `run_sql`, on `WAREHOUSE_I
 
 Print each link's counts and unmatched values' distinct count before asking the user to fix the
 source, correct the link or explicitly accept its measured loss. Keep continuation approvals
-per link with the exact non-null and matched counts the user reviewed; changed counts require
-a new decision. Preserve §0.1's default stops and confirmation requirements. When a query fails,
+per source workspace/catalog/schema and full link, with the exact non-null and matched counts
+the user reviewed. Use the confirmed source reader/configuration, not output locations. Another
+source or changed counts requires a new decision; never reuse a relationship-only approval. Preserve §0.1's default stops and confirmation requirements. When a query fails,
 returns no usable counts, or lacks permission, name the unresolved check and raise before
 snapshot/training; never report success or train on `coverage: not measured yet`. The notebook
 contains executable adapted checks, not a request for the user to write SQL. Live counts do not

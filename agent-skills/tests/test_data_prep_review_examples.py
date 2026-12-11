@@ -2,6 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Execute documented guard cells with local readers; no SDK, cloud or GPU required."""
+import ast
 import contextlib
 import io
 import re
@@ -15,6 +16,11 @@ from types import SimpleNamespace
 
 SKILLS = Path(__file__).resolve().parents[1] / 'skills'
 REFERENCE = SKILLS / 'kumoai-reference' / 'references'
+SOURCE_SCOPE = ('ORG_A.ACCOUNT_A', 'DB', 'SC')
+
+
+def source_connector(reader):
+    return SimpleNamespace(session=lambda: reader, database=reader.database, schema_name=reader.schema)
 
 
 def block(path, heading):
@@ -35,18 +41,21 @@ class CountIf:
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, *, organization='ORG_A', account='ACCOUNT_A', database='DB', schema='SC'):
+        self.database, self.schema = database, schema
         self.db = sqlite3.connect(':memory:')
         weakref.finalize(self, self.db.close)
         self.db.row_factory = sqlite3.Row
         self.db.create_aggregate('COUNT_IF', 1, CountIf)
         self.db.create_function('IFF', 3, lambda cond, yes, no: yes if cond else no)
+        self.db.create_function('CURRENT_ORGANIZATION_NAME', 0, lambda: organization)
+        self.db.create_function('CURRENT_ACCOUNT_NAME', 0, lambda: account)
         self.db.create_function('TO_VARCHAR', 1, lambda x: None if x is None else str(x))
         self.db.create_function('LPAD', 3, lambda s, w, c: None if s is None or w is None
                                 else s.rjust(w, c)[:w])
 
     def sql(self, query):
-        rows = self.db.execute(query.replace('DB.SC.', '')).fetchall()
+        rows = self.db.execute(query.replace(f'{self.database}.{self.schema}.', '')).fetchall()
         return SimpleNamespace(collect=lambda: rows)
 
     def table(self, name, column, values):
@@ -58,7 +67,7 @@ class DataPrepExamplesTest(unittest.TestCase):
     def run_cell(self, code, **env):
         output = io.StringIO()
         if 'session' in env and 'connector' not in env:
-            env['connector'] = SimpleNamespace(session=lambda: env['session'])
+            env['connector'] = source_connector(env['session'])
         env.setdefault('graph', SimpleNamespace(validate=lambda: None))
         with contextlib.redirect_stdout(output):
             exec(compile(code, '<documented cell>', 'exec'), env)
@@ -71,11 +80,11 @@ class DataPrepExamplesTest(unittest.TestCase):
             code = code.replace('ACCEPTED_LINK_COUNTS = {}', f'ACCEPTED_LINK_COUNTS = {accepted!r}')
         return code
 
-    def link_env(self, child, parent):
-        reader = Session()
+    def link_env(self, child, parent, **scope):
+        reader = Session(**scope)
         reader.table('<child>', '<fk>', child)
         reader.table('<parent>', '<pk>', parent)
-        return dict(connector=SimpleNamespace(session=lambda: reader), DATABASE='DB', SCHEMA='SC')
+        return dict(connector=source_connector(reader), DATABASE='DB', SCHEMA='SC')
 
     def test_fully_matched_link_uses_connector_session(self):
         # No active `session` is provided: using it would fail.
@@ -89,29 +98,60 @@ class DataPrepExamplesTest(unittest.TestCase):
         self.assertIn('0 unmatched rows', out)
 
     def test_partial_link_reports_unmatched_and_null_after_specific_approval(self):
-        link = ('<child>', '<fk>', '<parent>', '<pk>')
+        link = SOURCE_SCOPE + ('<child>', '<fk>', '<parent>', '<pk>')
         out = self.run_cell(self.link_cell({link: (2, 1)}), **self.link_env(['a', 'x', None], ['a']))
         self.assertIn('1 of 2 non-null rows matched (50.0%)', out)
         self.assertIn('1 unmatched rows, 1 distinct unmatched values; 1 null', out)
 
     def test_snowflake_sixty_percent_link_requires_exact_count_approval(self):
-        link = ('<child>', '<fk>', '<parent>', '<pk>')
+        link = SOURCE_SCOPE + ('<child>', '<fk>', '<parent>', '<pk>')
         child = ['a'] * 60 + ['x'] * 40
         for approved in [{}, {link: (100, 59)}, {link: (101, 60)},
-                         {('other', '<fk>', '<parent>', '<pk>'): (100, 60)}]:
+                         {SOURCE_SCOPE + ('other', '<fk>', '<parent>', '<pk>'): (100, 60)}]:
             with self.subTest(approved=approved):
                 with self.assertRaisesRegex(RuntimeError, 'unreviewed counts.*stopped before snapshot'):
                     self.run_cell(self.link_cell(approved), **self.link_env(child, ['a']))
         self.assertIn('60 of 100 non-null rows matched (60.0%)', self.run_cell(
             self.link_cell({link: (100, 60)}), **self.link_env(child, ['a'])))
 
+    def test_link_approval_is_bound_to_account_database_and_schema(self):
+        relationship = ('<child>', '<fk>', '<parent>', '<pk>')
+        approved = {SOURCE_SCOPE + relationship: (100, 60)}
+        child = ['a'] * 60 + ['x'] * 40
+        for changed in [dict(organization='ORG_B'), dict(account='ACCOUNT_B'),
+                        dict(database='OTHER_DB'), dict(schema='OTHER_SCHEMA')]:
+            with self.subTest(source=changed):
+                env = self.link_env(child, ['a'], **changed)
+                with self.assertRaisesRegex(RuntimeError, 'unreviewed counts'):
+                    self.run_cell(self.link_cell(approved), **env)
+                scope = (f'{changed.get("organization", "ORG_A")}.{changed.get("account", "ACCOUNT_A")}',
+                         changed.get('database', 'DB'), changed.get('schema', 'SC'))
+                # Also proves SQL uses connector scope, not the old DATABASE/SCHEMA globals in env.
+                self.assertIn('60 of 100 non-null rows matched', self.run_cell(
+                    self.link_cell({scope + relationship: (100, 60)}), **env))
+
+    def test_legacy_relationship_only_link_approval_does_not_authorize_loss(self):
+        legacy = {('<child>', '<fk>', '<parent>', '<pk>'): (100, 60)}
+        with self.assertRaisesRegex(RuntimeError, 'unreviewed counts'):
+            self.run_cell(self.link_cell(legacy), **self.link_env(['a'] * 60 + ['x'] * 40, ['a']))
+
+    def test_missing_source_scope_stops_instead_of_reusing_approval(self):
+        for missing in [dict(organization=None), dict(account=None), dict(database=None),
+                        dict(schema=None), dict(account='')]:
+            with self.subTest(source=missing):
+                with self.assertRaisesRegex(RuntimeError, 'unresolved source scope'):
+                    self.run_cell(self.link_cell(), **self.link_env(['a'], ['a'], **missing))
+
     def test_failed_comparison_preserves_cause_and_names(self):
         error = ValueError('incompatible columns')
 
-        def sql(_):
+        def sql(query):
+            if query.startswith('SELECT CURRENT_ORGANIZATION_NAME()'):
+                return SimpleNamespace(collect=lambda: [('ORG_A', 'ACCOUNT_A')])
             raise error
 
-        connector = SimpleNamespace(session=lambda: SimpleNamespace(sql=sql))
+        connector = SimpleNamespace(session=lambda: SimpleNamespace(sql=sql),
+                                    database='DB', schema_name='SC')
         with self.assertRaisesRegex(RuntimeError, '<child>.<fk> -> <parent>.<pk>') as caught:
             self.run_cell(self.link_cell(), connector=connector, DATABASE='DB', SCHEMA='SC')
         self.assertIs(caught.exception.__cause__, error)
@@ -132,7 +172,7 @@ class DataPrepExamplesTest(unittest.TestCase):
         def unavailable():
             raise ValueError('unavailable')
 
-        with self.assertRaisesRegex(RuntimeError, 'unresolved comparison'):
+        with self.assertRaisesRegex(RuntimeError, 'unresolved source scope'):
             self.run_cell(self.link_cell(), connector=SimpleNamespace(session=unavailable),
                           session=Session(), DATABASE='DB', SCHEMA='SC')
 
@@ -153,6 +193,25 @@ class DataPrepExamplesTest(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             exec(compile(code, '<documented notebook cell>', 'exec'), env)
         return output.getvalue()
+
+    def complete_link_setup(self):
+        setup = ast.parse(block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example'))
+        nodes = [node for node in setup.body
+                 if (isinstance(node, ast.FunctionDef) and node.name == 'check_links')
+                 or (isinstance(node, ast.Assign) and any(
+                     isinstance(target, ast.Name) and target.id in {'LINKS', 'ACCEPTED_LINK_COUNTS'}
+                     for target in node.targets))]
+        self.assertEqual(len(nodes), 3)
+        return compile(ast.Module(body=nodes, type_ignores=[]), '<complete example link setup>', 'exec')
+
+    def complete_link_reader(self, non_null=100, matched=100, **scope):
+        reader = Session(**scope)
+        reader.table('account_profile', 'account_id', ['a'])
+        reader.table('location_profile', 'location_id', ['l'])
+        reader.db.execute('CREATE TABLE transaction_events (account_id TEXT, location_id TEXT)')
+        reader.db.executemany('INSERT INTO transaction_events VALUES (?, ?)',
+                              [('a' if i < matched else 'unmatched', 'l') for i in range(non_null)])
+        return reader
 
     def snapshot_state(self, messages, *, reused=False, completion=True, completion_count=1,
                        event_id='build-1', links=True):
@@ -177,11 +236,14 @@ class DataPrepExamplesTest(unittest.TestCase):
             materialized.append(('prediction', handle))
             return object()
 
-        graph = SimpleNamespace(id='graph-1', snapshot=snapshot, edges=[object()] if links else [])
+        graph = SimpleNamespace(id='graph-1', snapshot=snapshot, validate=lambda: None,
+                                edges=[object()] if links else [])
         query = SimpleNamespace(generate_training_table=generate_training_table,
                                 generate_prediction_table=generate_prediction_table)
         env = dict(graph=graph, pquery=query, datetime=datetime,
+                   connector=source_connector(self.complete_link_reader()),
                    PREDICTION_TIME=datetime(2026, 8, 1), DATA_LOSS_ACCEPTED=True)
+        exec(self.complete_link_setup(), env)
         return env, calls, materialized
 
     def reviewed_cell(self, code, token, accepted):
@@ -211,6 +273,80 @@ class DataPrepExamplesTest(unittest.TestCase):
         for message in messages:
             self.assertIn(message, out)
         return out
+
+    def test_runtime_and_complete_example_use_the_same_executable_link_guard(self):
+        runtime = ast.parse(self.link_cell())
+        example = ast.parse(block(REFERENCE / 'kumo_finetuning_sdk.md', '## 10. Complete verified example'))
+        guards = [next(node for node in tree.body
+                       if isinstance(node, ast.FunctionDef) and node.name == 'check_links')
+                  for tree in [runtime, example]]
+        self.assertEqual(ast.dump(guards[0]), ast.dump(guards[1]))
+
+    def test_complete_example_sixty_percent_link_stops_before_snapshot_and_training(self):
+        cells = next(cells for heading, cells in self.snapshot_cells() if heading.startswith('## 10.'))
+        capture, review, continuation = cells
+        env, calls, materialized = self.snapshot_state([])
+        env['connector'] = source_connector(self.complete_link_reader(100, 60))
+        with self.assertRaisesRegex(RuntimeError, 'unreviewed counts'):
+            self.execute_notebook_cell(capture, env)
+        self.assertIsNone(env['snapshot_capture'])
+        self.assertFalse(calls)
+        self.assertFalse(materialized)
+        self.assertEqual(env['ACCEPTED_LINK_COUNTS'], {})
+        approved = {SOURCE_SCOPE + ('transaction_events', 'account_id', 'account_profile', 'account_id'):
+                    (100, 60)}
+        env['ACCEPTED_LINK_COUNTS'] = approved.copy()
+        self.execute_notebook_cell(capture, env)
+        self.execute_notebook_cell(review, env)
+        self.execute_notebook_cell(continuation, env)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(materialized), 2)
+        self.assertEqual(env['ACCEPTED_LINK_COUNTS'], approved)
+
+    def test_complete_example_checks_the_second_confirmed_link_too(self):
+        cells = next(cells for heading, cells in self.snapshot_cells() if heading.startswith('## 10.'))
+        capture, review, continuation = cells
+        env, calls, materialized = self.snapshot_state([])
+        reader = self.complete_link_reader()
+        reader.db.execute("UPDATE transaction_events SET location_id = 'unmatched' WHERE rowid > 60")
+        env['connector'] = source_connector(reader)
+        with self.assertRaisesRegex(RuntimeError, 'transaction_events.location_id.*unreviewed counts'):
+            self.execute_notebook_cell(capture, env)
+        self.assertFalse(calls)
+        self.assertFalse(materialized)
+        env['ACCEPTED_LINK_COUNTS'] = {
+            SOURCE_SCOPE + ('transaction_events', 'location_id', 'location_profile', 'location_id'):
+            (100, 60)}
+        self.execute_notebook_cell(capture, env)
+        self.execute_notebook_cell(review, env)
+        self.execute_notebook_cell(continuation, env)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(materialized), 2)
+
+    def test_complete_capture_rechecks_links_and_invalidates_stale_capture(self):
+        capture, _, _ = next(cells for heading, cells in self.snapshot_cells()
+                             if heading.startswith('## 10.'))
+        env, calls, materialized = self.snapshot_state([])
+        self.execute_notebook_cell(capture, env)
+        self.assertEqual(len(calls), 1)
+        env['connector'] = source_connector(self.complete_link_reader(100, 60))
+        with self.assertRaisesRegex(RuntimeError, 'unreviewed counts'):
+            self.execute_notebook_cell(capture, env)
+        self.assertIsNone(env['snapshot_capture'])
+        self.assertEqual(len(calls), 1)  # The failed recheck must not call snapshot again.
+        self.assertFalse(materialized)
+
+    def test_complete_example_approval_cannot_carry_to_a_different_database(self):
+        capture, _, _ = next(cells for heading, cells in self.snapshot_cells()
+                             if heading.startswith('## 10.'))
+        env, calls, materialized = self.snapshot_state([])
+        env['ACCEPTED_LINK_COUNTS'] = {
+            SOURCE_SCOPE + ('transaction_events', 'account_id', 'account_profile', 'account_id'): (100, 60)}
+        env['connector'] = source_connector(self.complete_link_reader(100, 60, database='OTHER_DB'))
+        with self.assertRaisesRegex(RuntimeError, 'unreviewed counts'):
+            self.execute_notebook_cell(capture, env)
+        self.assertFalse(calls)
+        self.assertFalse(materialized)
 
     def test_snapshot_guards_clean_warning_and_accepted_paths(self):
         message = 'Snapshot contains 2 duplicate primary-key row(s) for orders.id'
@@ -471,25 +607,25 @@ class DataPrepExamplesTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '2 would match zero-padded'):
             self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
 
-    def run_link_counts(self, non_null, matched, approved):
+    def run_link_counts(self, non_null, matched, approved, **scope):
         code = block(REFERENCE / 'troubleshooting_signals.md',
                      '### Symptom: an edge is declared but the model learns nothing from it')
         self.assertIn('ACCEPTED_LINK_COUNTS = {}', code)
         code = code.replace('ACCEPTED_LINK_COUNTS = {}', f'ACCEPTED_LINK_COUNTS = {approved!r}')
-        reader = Session()
+        reader = Session(**scope)
         reader.table('<src_table>', '<fkey>', ['a'] * matched + ['x'] * (non_null - matched))
         reader.table('<dst_table>', '<pkey>', ['a'])
         return self.run_cell(code, session=reader, DATABASE='DB', SCHEMA='SC')
 
     def test_unchanged_approved_counts_can_continue(self):
-        link = ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
+        link = SOURCE_SCOPE + ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
         for counts in [(3, 1), (101, 1), (3, 2)]:
             with self.subTest(counts=counts):
                 self.assertIn(f'{counts[1]} of {counts[0]} rows match',
                               self.run_link_counts(*counts, {link: counts}))
 
     def test_changed_counts_require_new_approval(self):
-        link = ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
+        link = SOURCE_SCOPE + ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
         # Two of three unmatched must not approve 100 of 101 unmatched (or changed matched counts).
         for counts in [(101, 1), (3, 2), (4, 2), (3, 3)]:
             with self.subTest(counts=counts):
@@ -497,12 +633,22 @@ class DataPrepExamplesTest(unittest.TestCase):
                     self.run_link_counts(*counts, {link: (3, 1)})
 
     def test_missing_or_other_link_approval_stops_even_above_half_coverage(self):
-        other = ('other_table', '<fkey>', '<dst_table>', '<pkey>')
+        other = SOURCE_SCOPE + ('other_table', '<fkey>', '<dst_table>', '<pkey>')
         for approved in [{}, {other: (3, 1)}]:
             for counts in [(3, 1), (3, 2)]:
                 with self.subTest(approved=approved, counts=counts):
                     with self.assertRaisesRegex(RuntimeError, 'review and approve these counts'):
                         self.run_link_counts(*counts, approved)
+
+    def test_shared_link_probe_rejects_approval_from_another_source_scope(self):
+        relationship = ('<src_table>', '<fkey>', '<dst_table>', '<pkey>')
+        approved = {SOURCE_SCOPE + relationship: (100, 60)}
+        for changed in [dict(account='ACCOUNT_B'), dict(database='OTHER_DB'), dict(schema='OTHER_SCHEMA')]:
+            with self.subTest(source=changed):
+                with self.assertRaisesRegex(RuntimeError, 'review and approve these counts'):
+                    self.run_link_counts(100, 60, approved, **changed)
+        with self.assertRaisesRegex(RuntimeError, 'review and approve these counts'):
+            self.run_link_counts(100, 60, {relationship: (100, 60)})
 
     def test_fully_matched_unapproved_link_does_not_need_loss_acceptance(self):
         self.assertIn('3 of 3 rows match', self.run_link_counts(3, 3, {}))

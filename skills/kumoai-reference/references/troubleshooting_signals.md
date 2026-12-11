@@ -54,7 +54,7 @@ lossless integer widening rather than imposing exact source-type equality:
 | Check | Required result and action |
 |---|---|
 | Primary keys not probed in preflight (§1) | Report total, non-null and distinct counts. Stop on missing or repeated keys; report an empty table separately. Test only shared id-like scope columns, requiring both columns non-null and one distinct pair per row, before suggesting a combined key upstream. |
-| Every confirmed link (§2) | Report non-null child rows, matched rows and share, unmatched rows, distinct unmatched values and nulls. Use distinct parent keys so duplicate parent rows cannot multiply counts. Report key-type incompatibility before comparing; do not coerce it into a match. Any unmatched rows stop for a user decision by default, even above 50% coverage; only explicit acceptance of that link's exact non-null and matched counts permits continuation. Changed approved counts require a new decision. |
+| Every confirmed link (§2) | Report non-null child rows, matched rows and share, unmatched rows, distinct unmatched values and nulls. Use distinct parent keys so duplicate parent rows cannot multiply counts. Report key-type incompatibility before comparing; do not coerce it into a match. Any unmatched rows stop for a user decision by default, even above 50% coverage; only explicit acceptance of that source scope, full link and exact non-null/matched counts permits continuation. Another source or changed approved counts requires a new decision. |
 | Leading-zero diagnosis (§2) | Compare string representations only in diagnostic results, never model inputs. Count hypothetical zero-padded matches only for child values no longer than the parent width; never truncate longer values into a match. Report the counts, without padding or casting the source supplied to the graph. |
 | Unprobed event links (§2) | Report non-null and distinct foreign-key counts. If all non-null values are unique, ask whether that relationship is intended; retain it after recording specific confirmation, rather than rejecting it solely for uniqueness. |
 
@@ -199,19 +199,31 @@ def q(name):                                   # a quoted Snowflake identifier
     return '"' + name.replace('"', '""') + '"'
 
 graph.validate()    # reject incompatible key types before measuring coverage
+try:
+    reader = connector.session()
+    organization, account = reader.sql(
+        'SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()').collect()[0]
+    database, schema = connector.database, connector.schema_name
+    if not all(isinstance(part, str) and part for part in (organization, account, database, schema)):
+        raise ValueError('source account, database and schema must all be known')
+    source_scope = (f'{organization}.{account}', database, schema)
+except Exception as err:
+    raise RuntimeError(f'LINK CHECK: unresolved source scope: {err}') from err
+print('LINK CHECK source scope:', source_scope)
 LINKS = [('<src_table>', '<fkey>', '<dst_table>', '<pkey>')]   # every confirmed link
-ACCEPTED_LINK_COUNTS = {}   # (src, fk, dst, pk): (non_null, matched), only after user approval
+# (account, database, schema, src, fk, dst, pk): (non_null, matched), only after user approval
+ACCEPTED_LINK_COUNTS = {}
 for src, fk, dst, pk in LINKS:
-    n, matched, padded = connector.session().sql(
-        f'WITH p AS (SELECT DISTINCT TO_VARCHAR({q(pk)}) AS k FROM {DATABASE}.{SCHEMA}.{q(dst)}), '
+    n, matched, padded = reader.sql(
+        f'WITH p AS (SELECT DISTINCT TO_VARCHAR({q(pk)}) AS k FROM {database}.{schema}.{q(dst)}), '
         f'w AS (SELECT MAX(LENGTH(k)) AS w FROM p) '
         f'SELECT COUNT(f.{q(fk)}), COUNT(a.k), COUNT(b.k) '
-        f'FROM {DATABASE}.{SCHEMA}.{q(src)} f CROSS JOIN w '
+        f'FROM {database}.{schema}.{q(src)} f CROSS JOIN w '
         f'LEFT JOIN p a ON a.k = TO_VARCHAR(f.{q(fk)}) '
         f'LEFT JOIN p b ON LENGTH(TO_VARCHAR(f.{q(fk)})) <= w.w '
         f'AND b.k = LPAD(TO_VARCHAR(f.{q(fk)}), w.w, \'0\')').collect()[0]
     print(f'{src}.{fk} -> {dst}.{pk}: {matched} of {n} rows match; {padded} if zero-padded')
-    link, measurement = (src, fk, dst, pk), (n, matched)
+    link, measurement = (*source_scope, src, fk, dst, pk), (n, matched)
     if ((matched < n or link in ACCEPTED_LINK_COUNTS)
             and ACCEPTED_LINK_COUNTS.get(link) != measurement):
         raise RuntimeError(f'{src}.{fk} matched {matched} of {n} rows to {dst}.{pk} '
@@ -219,8 +231,10 @@ for src, fk, dst, pk in LINKS:
                            'Ask the user to review and approve these counts before continuing.')
 ```
 The probe only diagnoses; it never feeds the graph. Report the counts and put the choice to the
-user before training. In `ACCEPTED_LINK_COUNTS`, record only the particular link and exact
-`(non_null, matched)` counts the user reviewed and accepted. For example, approving two unmatched
+user before training. In `ACCEPTED_LINK_COUNTS`, record the printed organization-qualified account,
+connector database/schema, full link and exact `(non_null, matched)` counts reviewed and accepted.
+The diagnostic SQL uses that same connector scope, never unrelated session defaults. Unknown
+scope stops. Legacy link-only keys or approval from another account/database/schema do not apply. For example, approving two unmatched
 rows out of three records `(3, 1)`; it does not approve a later `(101, 1)` measurement with 100
 unmatched rows. Never fill the mapping automatically from probe output. A generic go-ahead or
 confirmation of the link's identity is not acceptance of unmatched rows. Missing approval,
