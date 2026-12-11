@@ -717,6 +717,53 @@ in-memory rows; decimals stay exact, and nothing is inferred from the supplied
 rows. The complete list of checks is under
 [`ServingAssembler.assemble`](api/artifacts-and-serving.md#servingassemblerassemble).
 
+### What-if variants of one request
+
+Explanations ask how a score changes when the data behind it changes: without
+this purchase, or if this user were in another segment. `perturb` takes one
+request and a list of edit sets, applies each set to that request's rows, and
+rebuilds the sample from the edited rows. The purchase count, the last 8
+purchases and the encoders all see the edit, so a deleted purchase lets the
+ninth-newest one into the history. Sample 0 is the unedited request:
+
+```python
+user_3 = rows_for(3, SCORE_AT)
+request = kp.SampleRequest("user-3-at-34", entity_id=3, as_of_time=SCORE_AT)
+by_time = sorted(user_3["purchases"], key=lambda row: row["at"])
+variants = [
+    [kp.DeleteRows("purchases", [by_time[-1]["purchase_id"]])],
+    [kp.SetCell("users", 3, "segment", "dormant")],
+    [kp.ShiftTime("purchases", [by_time[0]["purchase_id"]], "60d")],
+]
+(batch,) = server.perturb(user_3, request, variants)
+with torch.no_grad():
+    scores = torch.sigmoid(model(batch)).tolist()
+for variant, score in zip(batch.metadata["variants"], scores):
+    print(f"variant {variant}: {score:.3f}")
+for edit in batch.metadata["edits"].to_pylist():
+    print(edit["variant"], edit["kind"], edit["applied"], edit["reason"])
+```
+
+<!-- test: output -->
+```text
+variant 0: 0.647
+variant 1: 0.889
+variant 2: 0.094
+variant 3: 0.757
+1 DeleteRows True None
+2 SetCell True None
+3 ShiftTime True moved after the as-of time, so dropped: 2
+```
+
+Shifting a purchase past the cutoff drops it, since the model may not see rows
+after the cutoff; the `edits` table says so. An edit whose key matches no row
+the request reads, or whose variant builds the same sample as sample 0, is
+reported as not applied. On a task, `task.perturb(request, variants)` does the
+same without `rows`: it reads the request's rows from the engine once, including
+rows a window or limit leaves out, so an edit can bring them in. A keyless
+table's rows are addressed by the row ID provenance reports. Graph
+neighborhoods and candidate sets aren't supported yet.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases

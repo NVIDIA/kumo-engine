@@ -104,6 +104,11 @@ class InMemorySampleBuilder:
     favors plain code over speed.
     """
 
+    # Event field values per (row, declarations, cutoff, event time), for rows
+    # that read only their own columns. ``perturb`` turns it on: its variants
+    # share every row object no edit replaced.
+    _event_cache: dict[tuple, tuple] | None = None
+
     def __init__(
         self,
         schema: DataSchema,
@@ -138,6 +143,7 @@ class InMemorySampleBuilder:
                 )
             self._tables[name] = tuple(rows)
         self._indices: dict[tuple[str, str], dict[Any, tuple[_Row, ...]]] = {}
+        self._orders: dict[int, tuple[Mapping[str, Any], tuple[str, ...]]] = {}
         self._validate_primary_keys()
 
     def build(
@@ -808,10 +814,26 @@ class InMemorySampleBuilder:
         *,
         seed: tuple[FieldValue, ...] = (),
     ) -> tuple[FieldValue, ...]:
+        cache = self._event_cache if not seed else None
+        if cache is not None:
+            key = (id(row), id(declarations), cutoff, timestamp)
+            hit = cache.get(key)
+            if hit is not None and hit[0] is row and hit[1] is declarations:
+                return hit[2]
         values = list(seed)
-        scope = {field.key: Constant(field.value, field.dtype) for field in seed}
-        scope.update(declarations)
-        for field_name in _value_evaluation_order(scope):
+        if seed:
+            scope = {field.key: Constant(field.value, field.dtype) for field in seed}
+            scope.update(declarations)
+            order = _value_evaluation_order(scope)
+        else:
+            known = self._orders.get(id(declarations))
+            if known is None or known[0] is not declarations:
+                known = self._orders[id(declarations)] = (
+                    declarations,
+                    _value_evaluation_order(declarations),
+                )
+            order = known[1]
+        for field_name in order:
             if field_name not in declarations:
                 continue
             field = declarations[field_name]
@@ -831,4 +853,9 @@ class InMemorySampleBuilder:
                 result = self._derived(values, field_name, field)
                 if result is not None:
                     values.append(result)
-        return tuple(values[len(seed) :])
+        result = tuple(values[len(seed) :])
+        if cache is not None and all(
+            not isinstance(item, Field) or not item.path for item in declarations.values()
+        ):
+            cache[key] = (row, declarations, result)
+        return result

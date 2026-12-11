@@ -507,6 +507,33 @@ holds is left out. Columns have the bound contract's types, so a
 timestamp whose type was inferred comes back in UTC. The task must
 still be open.
 
+#### `Task.perturb`
+
+```python
+Task.perturb(
+    request: SampleRequest,
+    variants: Sequence[Sequence[Any]],
+    *,
+    batch_size: int | None = None,
+    provenance: bool = False,
+    seed: int = 0,
+) -> list[Batch]
+```
+
+Inference batches of `request` unedited, then once per edit set in `variants`.
+
+Reads the rows the request's anchor may read once, through this
+task's engine, and builds every variant from them as
+`ServingAssembler.perturb` does: sample 0 is unedited and sample `k`
+applies `variants[k - 1]`. The rows fetched are those the sample's
+relation paths reach, up to the as-of time and without the contract's
+window starts, row limits or filters, so an edit can let the next row
+fill a limit or move an older row into a window. Rows after the as-of
+time are never read. A keyless table's rows are addressed by the row
+ID provenance reports. Graph neighborhoods and candidate sets are not
+supported yet. See `ServingAssembler.perturb` for the `variants` and
+`edits` metadata.
+
 #### `Task.preview`
 
 ```python
