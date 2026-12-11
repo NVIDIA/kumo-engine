@@ -138,6 +138,89 @@ Snowflake destination before the session ends. Never describe a scratch path as 
 plan a workflow that reads an artifact back in a later session without first confirming storage
 lifetime.
 
+### 3.2 Link check — a read-only cell after graph validation
+
+The snapshot warns about a link only when **fewer than half** of its rows match
+(`kumoai-reference/references/troubleshooting_signals.md` §1a), so a link that loses a few percent
+of its rows passes silently. Every training notebook therefore carries this cell after building
+and validating the confirmed graph, before `graph.snapshot()` or training: one line per confirmed
+link, written verbatim from the proposal. `graph.validate()` must succeed before any coverage is
+reported: it rejects incompatible key types (such as numeric `7` versus text `007`) while allowing
+lossless integer widening. An implicit SQL conversion must never count as evidence of a healthy
+link. Report any validation error with the key columns and types; do not cast them to proceed.
+The cell prints diagnostic counts and raises if a comparison cannot run, before snapshot/training.
+It never filters or writes, and nothing it reads reaches the graph. Use `connector.session()` so
+the check sees the same rows as Kumo; never fall back to the active Snowpark session.
+
+```python
+LINKS = [('<child>', '<fk>', '<parent>', '<pk>')]    # every confirmed link, names as in the catalog
+# (account, database, schema, child, fk, parent, pk): (non_null, matched), only after user approval
+ACCEPTED_LINK_COUNTS = {}
+
+def check_links():
+    graph.validate()    # reject incompatible key types before SQL can coerce them into a match
+
+    def q(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    try:
+        reader = connector.session()
+        organization, account = reader.sql(
+            'SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()').collect()[0]
+        database, schema = connector.database, connector.schema_name
+        if not all(isinstance(part, str) and part for part in (organization, account, database, schema)):
+            raise ValueError('source account, database and schema must all be known')
+        source_scope = (f'{organization}.{account}', database, schema)
+    except Exception as err:
+        raise RuntimeError(f'LINK CHECK: unresolved source scope: {err}') from err
+    print('LINK CHECK source scope:', source_scope)
+    for child, fk, parent, pk in LINKS:
+        try:
+            r = reader.sql(
+                f'SELECT COUNT(*) AS N, COUNT(c.{q(fk)}) AS NON_NULL, '
+                f'COALESCE(COUNT_IF(c.{q(fk)} IS NOT NULL AND p.K IS NULL), 0) AS UNMATCHED, '
+                f'COUNT(DISTINCT IFF(p.K IS NULL, c.{q(fk)}, NULL)) AS UNMATCHED_VALUES '
+                f'FROM {database}.{schema}.{q(child)} c LEFT JOIN '
+                f'(SELECT DISTINCT {q(pk)} AS K FROM {database}.{schema}.{q(parent)}) p '
+                f'ON c.{q(fk)} = p.K').collect()[0]
+        except Exception as err:
+            raise RuntimeError(
+                f'LINK CHECK {child}.{fk} -> {parent}.{pk}: unresolved comparison: {err}'
+            ) from err
+        matched = r['NON_NULL'] - r['UNMATCHED']
+        share = matched / r['NON_NULL'] if r['NON_NULL'] else 0.0
+        print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
+              f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
+              f'unmatched values; {r["N"] - r["NON_NULL"]} null')
+        link, counts = (*source_scope, child, fk, parent, pk), (r['NON_NULL'], matched)
+        if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
+                and ACCEPTED_LINK_COUNTS.get(link) != counts):
+            raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
+                               f'unreviewed counts {counts} for {source_scope}; '
+                               'stopped before snapshot/training.')
+
+check_links()
+```
+
+**Read its output before anything else the run reports.** Every link's line goes into your reply
+with its share. A link with any unmatched rows is a finding about the data, not a code problem:
+lead the reply with the table, column, unmatched rows and distinct values, say the likely cause —
+parent rows missing from the parent table, values that differ in format (`007` vs `7`), or a wrong
+link when few or none match — and ask the user to choose: fix the source upstream, correct the
+link, or continue knowing those rows get no edge. Stop there; a fix to an unrelated code error
+waits for their answer. Only after the user accepts this measured loss, record that link's exact
+`(non_null, matched)` counts in `ACCEPTED_LINK_COUNTS`, keyed by the printed account/database/schema
+and full relationship. Never populate approvals automatically from current results. The account
+is organization-qualified (`CURRENT_ORGANIZATION_NAME()` plus `CURRENT_ACCOUNT_NAME()`) through
+the connector's reader, and the SQL and approval key both
+use the connector's database/schema, not unrelated session defaults or output locations. Missing
+scope stops; legacy relationship-only approvals do not authorize loss. Another account, database,
+schema, link or changed counts requires a new decision, even above 50% coverage.
+Live-source approvals do not approve an older reused snapshot build; apply the snapshot reuse
+guard in `kumoai-reference/references/kumo_finetuning_sdk.md` §7 before training. For a fresh
+capture's warning review, retain its handle/evidence and rerun only the review and continuation
+cells, not capture. Never filter the rows, add parents, or cast either side in the notebook.
+
 
 ---
 ## 4. What the Snowflake runtime provides
@@ -192,8 +275,10 @@ Two further facts: the target destination must be writable by the identity's pri
 3. `kumo.configure(scratch_dir=...)`, then the connector, in the §3 order: `from_spcs_env`,
    `from_connection_toml`, key pair from secrets.
 4. Assert `connector.table_names()` (§3).
-5. Tables → graph → `validate()` → predictive query → `snapshot()` → train → predict
-   (portable core; `snapshot=` is required on `fit` and `predict`).
+5. Tables → graph → `validate()` → link check (§3.2) → unprobed primary-key and event-link
+   diagnostics (`kumoai-reference/references/troubleshooting_signals.md` §0.1) → predictive query →
+   capture → review → continuation (`kumoai-reference/references/kumo_finetuning_sdk.md` §7) →
+   train → predict (portable core; `snapshot=` is required on `fit` and `predict`).
 6. Write results to a durable Snowflake destination before the session ends (§3.1, §7).
 
 ---
