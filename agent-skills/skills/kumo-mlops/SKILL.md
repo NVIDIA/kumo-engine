@@ -43,6 +43,13 @@ Resolve it at intake like any other destination, and restate it at the gate:
 - Artifact root: <root, verbatim> — stores <the kinds stored: snapshot, training table, model, prediction> [supplied]
 ```
 
+When the request names a root, record it with its kinds in your first reply, next to any
+preflight you start, even when the rest of intake has to wait for that preflight; a root that is
+only remembered is lost before the gate. In a chat, a request that calls the model or run
+confirmed but names a root you have not restated is not confirmed: the root is a new field, so
+restate it and stop, with no code in that reply. A host's own rule for single-turn job tasks
+decides that case there.
+
 Name the kinds every time you name the root, at intake and at the gate, by what the block
 contains: a fit stores snapshot, training table and model; a scoring run stores snapshot and
 prediction; a fit followed by scoring stores all four. Leave `store=` at its default for that; add
@@ -51,8 +58,9 @@ it only when the user asks to store less.
 Never choose a root for the user; if the request names none, ask for one in the form the host
 accepts (see the lifecycle's host table). Creating `kumo.MLOps(...)` with anything to store checks
 that the root is writable — on an object store or stage by writing and deleting a probe file — so
-it is a write: generate it only after the user confirms, never in a read-only preflight. A root that already holds earlier runs is fine;
-artifacts are stored by content id and do not overwrite one another.
+it is a write: generate it only after the user confirms, never in a read-only preflight. A root
+that already holds earlier runs is fine; artifacts are stored by content id and do not overwrite
+one another.
 
 ## Reloading by id is a read
 
