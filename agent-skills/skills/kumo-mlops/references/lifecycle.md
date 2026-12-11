@@ -41,8 +41,17 @@ cfg = kumo.MLOps((kumo.S3Connector(root_dir=ROOT, identity=kumo.S3Identity(role_
                   ROOT), store=False)               # store=False to read; omit it to write
 ```
 
-`kumo.GCSConnector` and `kumo.ADLSConnector` take the same pair. Ask for the identity; never
-invent one.
+The other buckets take the same pair, each connector with its own identity:
+
+| Root | Connector | Identity |
+|---|---|---|
+| `s3://` | `kumo.S3Connector(root_dir=ROOT, identity=...)` | `kumo.S3Identity(role_arn=...)`, or `access_key_id=` with `secret_access_key=` |
+| `gs://` | `kumo.GCSConnector(root_dir=ROOT, identity=...)` | `kumo.GCSIdentity(service_account_key=<the key JSON as a dict>)`, or `workload_service_account_email=` |
+| `abfss://` | `kumo.ADLSConnector(root_dir=ROOT, identity=...)` | `kumo.ADLSIdentity(tenant_id=..., client_id=...)` |
+
+A key kept in a secret is read where the notebook runs, as the host adapter reads secrets, and a
+JSON key is parsed with `json.loads` before it is passed. Ask for the identity when the user has
+not named one; never invent one.
 
 ## Fit under MLOps
 
