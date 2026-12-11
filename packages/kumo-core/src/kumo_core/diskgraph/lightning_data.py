@@ -1808,7 +1808,7 @@ class RemoteDataLoader(DataLoader[HeteroData]):
         dataset: DiskgraphTaskBatchIterable,
         *,
         collate_fn: Callable[[RuntimeBatch | HeteroData], HeteroData] | None = None,
-        pin_memory: bool = False,
+        pin_memory: bool = True,
         sampler: None = None,
         batch_sampler: None = None,
     ) -> None:
@@ -1987,7 +1987,7 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
         runtime_num_workers: int = 1,
         runtime_worker_id: int = 0,
         num_workers: int = 0,
-        pin_memory: bool = False,
+        pin_memory: bool = True,
         persistent_workers: bool = False,
         prefetch_factor: int | None = None,
         task_type: str | None = None,
@@ -2230,12 +2230,10 @@ class DiskgraphLightningDataModule(pl.LightningDataModule):
 
     def transfer_batch_to_device(self, batch: Any, device: Any,
                                  dataloader_idx: int) -> Any:
-        r"""Move a mini-batch to :obj:`device`, overlapping the copy with
-        compute when the batch came from a pinned loader.
+        """Enqueue CUDA transfers without a host wait for pinned loader batches.
 
-        Lightning only requests a non-blocking copy for real tensors, so a
-        :class:`HeteroData` batch always transferred synchronously. Only safe
-        out of pinned memory, hence the guard.
+        Packed batches transfer each backing storage once on the current CUDA
+        stream. Other batches retain their own device-transfer implementation.
         """
         if not (self.pin_memory and device.type == 'cuda'):
             return super().transfer_batch_to_device(batch, device,

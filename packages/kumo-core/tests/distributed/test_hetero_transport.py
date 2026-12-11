@@ -207,6 +207,7 @@ def test_replica_registers_codec_before_opening_native_index() -> None:
     """Actual sender initialization opts into the public Ray serializer API."""
     from tests.distributed.test_ray_sampling import _config
 
+    pytest.importorskip("ray")
     index = Mock()
     index._tables = {}
     with (
@@ -215,9 +216,13 @@ def test_replica_registers_codec_before_opening_native_index() -> None:
         patch(
             "kumo_core.diskgraph.ray_sampling.register_ray_tensor_serializer"
         ) as register,
+        patch(
+            "kumo_core.diskgraph.ray_batch_serialization.register_ray_batch_serializer"
+        ) as register_batch,
     ):
         _SamplerReplica(_config())
     register.assert_called_once_with()
+    register_batch.assert_called_once_with()
     index._resolve.assert_called_once_with()
 
 

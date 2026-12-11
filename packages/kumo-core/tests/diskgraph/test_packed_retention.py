@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Retained values own storage only when their source is a packed CPU batch."""
+"""Retained values own storage only when they reference packed input buffers."""
 
 from __future__ import annotations
 
