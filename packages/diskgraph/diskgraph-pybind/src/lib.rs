@@ -1552,6 +1552,8 @@ pub fn convert_kumo_config(
     parent_index_path=None,
     cutoff_col_stats=None,
     index_build_id=None,
+    *,
+    defer_row_encoding=false,
 ))]
 #[tracing::instrument(
     level = "info",
@@ -1579,6 +1581,7 @@ pub fn ingest(
     parent_index_path: Option<&str>,
     cutoff_col_stats: Option<&str>,
     index_build_id: Option<&str>,
+    defer_row_encoding: bool,
 ) -> PyResult<String> {
     let start_time = std::time::Instant::now();
     info!(
@@ -1616,6 +1619,7 @@ pub fn ingest(
 
     let options = diskgraph_ingest::IngestOptions {
         index_build_id: index_build_id.map(str::to_owned),
+        defer_row_encoding,
         profile_dir: None,
         progress: diskgraph_ingest::progress::build_progress(),
         parallel: true,

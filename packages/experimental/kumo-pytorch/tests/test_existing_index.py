@@ -260,6 +260,28 @@ def sample(engine, spec, anchors):
             return graph
 
 
+def test_defer_row_encoding_is_scoped_to_the_base_build(indexed):
+    ordinary, _, dataset, spec, anchors = indexed
+    deferred_engine = api.DiskGraphEngine(num_threads=1, defer_row_encoding=True)
+    with api.prepare(spec, dataset, deferred_engine):
+        pass
+
+    def staged_bytes(index):
+        stats = json.loads((index / "ingest_stats.json").read_text())
+        return stats["stats"]["perf"]["temp_node_data_bytes"]
+
+    # The first pass stages less row data, while the published records and their
+    # byte boundaries remain identical for this fixed-order fixture.
+    assert staged_bytes(deferred_engine.index) < staged_bytes(ordinary)
+    for name in ("edges.bin", "offsets.bin"):
+        files = list(ordinary.glob(f"nodes/*/shard-*/{name}"))
+        assert files
+        for file in files:
+            deferred_file = deferred_engine.index / file.relative_to(ordinary)
+            assert file.read_bytes() == deferred_file.read_bytes()
+    sample(api.DiskGraphEngine.from_snapshot(snapshot(deferred_engine.index)), spec, anchors)
+
+
 def test_managed_index_without_sources_or_base_writes(indexed, tmp_path, monkeypatch):
     index, source, dataset, spec, anchors = indexed
     shutil.rmtree(source)

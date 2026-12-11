@@ -14,6 +14,7 @@ pub mod config;
 pub mod config_converter;
 pub mod consts;
 pub mod cutoff_col_stats;
+mod deferred_rows;
 pub mod diagnostics;
 pub mod disk_manager;
 pub mod errors;
@@ -955,6 +956,21 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
     };
     let pinned = source.num_shards;
     let wanted = choose_ingest_num_shards(pinned, memory_floor);
+    let deferred = options.defer_row_encoding;
+    if options.resume_from_phase.is_some()
+        && (deferred || Path::new(output).join("_tmp/deferred_build").exists())
+    {
+        anyhow::bail!("deferred row prototype requires a fresh build");
+    }
+    if deferred {
+        ensure!(
+            output_dataplane_dir.is_none()
+                && success_marker_content.is_none()
+                && stage_sidecars.is_empty(),
+            "deferred rows require local output without snapshot markers or stage sidecars"
+        );
+        deferred_rows::validate(&source, &options)?;
+    }
     let recorded = match options.resume_from_phase {
         Some(phase) if phase > IngestPhase::Encode => encoded_num_shards(Path::new(output))?,
         _ => None,
@@ -1126,6 +1142,10 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
         OutputTarget::Local { root, .. } => root.clone(),
         _ => unreachable!("validated above: ingest requires local output"),
     };
+    if deferred {
+        fs::create_dir_all(local_root.join("_tmp"))?;
+        fs::write(local_root.join("_tmp/deferred_build"), b"fresh only")?;
+    }
     let should_run = |p: IngestPhase| -> bool {
         match resume_from_phase {
             None => true,
@@ -1309,6 +1329,9 @@ pub(crate) fn ingest_with_stats_from_source_and_sidecars(
             profile_dir.as_deref(),
             || ctx.build_index(index_metadata_for_phase),
         )?;
+        if deferred {
+            deferred_rows::attach(&ctx, &local_root, &index_metadata)?;
+        }
         index_wall = index_start.elapsed();
         tracing::info!(
             stage = "index",
@@ -2188,6 +2211,8 @@ mod tests_repopulate_helpers {
         num_shards: usize,
     ) -> IngestContext {
         IngestContext {
+            replay_plans: HashMap::new(),
+            defer_row_encoding: false,
             source,
             target,
             profile_dir: None,
@@ -3094,6 +3119,8 @@ mod dst_degree_bitmap_budget_tests {
 }
 
 struct IngestContext {
+    replay_plans: HashMap<String, deferred_rows::ReplayPlan>,
+    defer_row_encoding: bool,
     source: GraphConfig,
     target: std::sync::Arc<OutputTarget>,
     profile_dir: Option<PathBuf>,
@@ -3650,6 +3677,7 @@ enum SourceWork {
 }
 
 struct EncodeBatchIter {
+    track_origin: bool,
     receiver: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<SourceWork>>>,
     source_budget: Arc<crate::source_memory::ByteBudget>,
     validation: Arc<SourceValidationState>,
@@ -3724,10 +3752,13 @@ impl Iterator for EncodeBatchIter {
                     };
                     let permit = Arc::new(permit);
                     self.active_parquet = Some((
-                        BoundedParquetBatchReader::partition(
-                            partition.resident,
-                            partition.row_groups,
-                        ),
+                        BoundedParquetBatchReader {
+                            track_origin: self.track_origin,
+                            ..BoundedParquetBatchReader::partition(
+                                partition.resident,
+                                partition.row_groups,
+                            )
+                        },
                         permit,
                         None,
                     ));
@@ -3777,6 +3808,7 @@ where
             let encode = &encode;
             handles.push(scope.spawn(move || {
                 encode(EncodeBatchIter {
+                    track_origin: false,
                     receiver,
                     source_budget,
                     validation,
@@ -5180,6 +5212,8 @@ struct BoundedParquetBatchReader {
     row_groups: VecDeque<ParquetRowGroupMemoryPlan>,
     current: Option<Box<dyn Iterator<Item = Result<RecordBatch>> + Send>>,
     current_output_bound: u64,
+    track_origin: bool,
+    next_file_row: u64,
 }
 
 impl BoundedParquetBatchReader {
@@ -5189,6 +5223,8 @@ impl BoundedParquetBatchReader {
             row_groups: row_groups.into(),
             current: None,
             current_output_bound: 0,
+            track_origin: false,
+            next_file_row: 0,
         }
     }
 
@@ -5218,6 +5254,12 @@ impl BoundedParquetBatchReader {
                 .with_batch_size(memory.batch_size)
                 .build()?
                 .map(|batch| batch.map_err(anyhow::Error::from));
+        if self.track_origin {
+            self.next_file_row = metadata.metadata().row_groups()[..memory.row_group_index]
+                .iter()
+                .map(|group| group.num_rows() as u64)
+                .sum();
+        }
         self.current_output_bound = memory.arrow_output_bytes;
         self.current = Some(Box::new(reader));
         Ok(true)
@@ -5238,6 +5280,17 @@ impl Iterator for BoundedParquetBatchReader {
                                 "Parquet Arrow output {output_bytes} exceeds its planned bound {}",
                                 self.current_output_bound
                             ));
+                        }
+                        if self.track_origin {
+                            let schema = batch.schema();
+                            let mut tags = schema.metadata.clone();
+                            tags.insert("diskgraph.source.path", self.resident.path.as_str());
+                            tags.insert("diskgraph.source.row", self.next_file_row.to_string());
+                            self.next_file_row += batch.num_rows() as u64;
+                            return Ok(batch.with_schema(Arc::new(Schema::new_with_metadata(
+                                schema.fields.clone(),
+                                tags,
+                            )))?);
                         }
                         Ok(batch)
                     }));
@@ -5679,6 +5732,7 @@ impl ResidentSource {
 }
 
 struct ResidentFile {
+    path: String,
     source: ResidentSource,
     parquet_metadata: Option<ArrowReaderMetadata>,
 }
@@ -5810,6 +5864,7 @@ impl ResidentFile {
             None
         };
         Ok(Self {
+            path: path.to_owned(),
             source,
             parquet_metadata,
         })
@@ -5893,6 +5948,14 @@ fn catch_source_worker_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
             .unwrap_or("unknown panic");
         Err(anyhow!("resident Parquet loader panicked: {detail}"))
     })
+}
+
+fn resident_object_budget(
+    transfer: Option<&CloudTransfer>,
+) -> Result<Option<Arc<source_memory::ByteBudget>>> {
+    transfer
+        .map(|t| source_memory::ByteBudget::new(t.stats_handle().snapshot().budget_max_bytes))
+        .transpose()
 }
 
 struct ResidentParquetWorkStream {
@@ -7476,6 +7539,14 @@ mod encode_memory_budget_tests {
     }
 }
 
+fn encoded_clock_is_null(tags: &[u8], clock: Option<usize>) -> bool {
+    // The row pack stores a two-bit tag for each column. Zero denotes null.
+    clock.is_some_and(|idx| {
+        tags.get(idx / 4)
+            .is_some_and(|byte| (byte >> (2 * (idx % 4))) & 3 == 0)
+    })
+}
+
 impl IngestContext {
     fn make_pool<S: Default + Send + 'static>(&self, threads: Option<usize>) -> TaskPool<S> {
         TaskPool::new(self.worker_threads(threads))
@@ -7739,6 +7810,8 @@ impl IngestContext {
             target,
             profile_dir: options.profile_dir,
             parallel: options.parallel,
+            replay_plans: HashMap::new(),
+            defer_row_encoding: options.defer_row_encoding,
             source_loader_threads: options.source_loader_threads,
             source_encoder_threads: options.source_encoder_threads,
             pk_map_threads: options.pk_map_threads,
@@ -7819,6 +7892,68 @@ impl IngestContext {
         })
     }
 
+    fn encoder_workers(&self) -> usize {
+        if self.parallel {
+            self.source_encoder_threads.unwrap_or_else(edge_writer_workers).max(1)
+        } else {
+            1
+        }
+    }
+
+    fn table_category_counts(
+        &self,
+        table: &TableSpec,
+    ) -> Option<Arc<col_stats::TableCategoryCounts>> {
+        if !self.col_stats || self.cat_count_strategy == col_stats::CategoryCountStrategy::None {
+            return None;
+        }
+        let types: Vec<_> = table
+            .columns
+            .iter()
+            .map(|column| column.semantic_type)
+            .collect();
+        Some(Arc::new(col_stats::TableCategoryCounts::new(
+            self.cat_count_strategy,
+            &types,
+            self.row_subsample,
+        )))
+    }
+
+    fn publish_column_stats(&self, mut stats_by_table: HashMap<String, col_stats::FileColStats>) -> Result<()> {
+        if stats_by_table.is_empty() {
+            return Ok(());
+        }
+        let clock = self.source.timestamp_unit;
+        let mut outputs = Vec::new();
+        for table in &self.source.tables {
+            if let Some(mut stats) = stats_by_table.remove(&table.name) {
+                let column_names: Vec<_> = table.columns.iter().map(|c| c.name.clone()).collect();
+                stats.warn_parse_failures(
+                    &column_names,
+                    &table.name,
+                    clock,
+                    table.create_time.as_deref(),
+                );
+                outputs.push(col_stats::ColStatsTable {
+                    name: table.name.clone(),
+                    table_cat: stats.take_category_counts(),
+                    stats: stats.with_clock(clock),
+                    column_names,
+                    ingested_types: table
+                        .columns
+                        .iter()
+                        .map(|c| c.ingested_dtype.clone())
+                        .collect(),
+                    text_sample_stats: self.text_sample_stats.get(&table.name),
+                    data_version: table.data_version.clone(),
+                });
+            }
+        }
+        col_stats::write_col_stats(&self.target, outputs)?;
+        tracing::info!("wrote col_stats.json (and kumo_col_stats/)");
+        Ok(())
+    }
+
     fn build_temp_shards(&mut self) -> Result<()> {
         let root = require_local_output(&self.target)?.to_path_buf();
         let temp_root = root.join(TEMP_DIR_NAME);
@@ -7848,13 +7983,7 @@ impl IngestContext {
             ENCODE_MAX_OVERSIZED_CHUNK_BYTES,
         )?;
         let target = std::sync::Arc::clone(&self.target);
-        let source_encoder_workers = if self.parallel {
-            self.source_encoder_threads
-                .unwrap_or_else(edge_writer_workers)
-                .max(1)
-        } else {
-            1
-        };
+        let source_encoder_workers = self.encoder_workers();
         let node_pool = NodeWritePool::new(std::sync::Arc::clone(&target), edge_writer_workers());
         let edge_pool =
             EdgeSrcWritePool::new(std::sync::Arc::clone(&target), edge_writer_workers());
@@ -7875,15 +8004,10 @@ impl IngestContext {
             );
             request.validate(&tables)?;
         }
-        let cat_count_strategy = self.cat_count_strategy;
-        let row_subsample = self.row_subsample;
+        let collect_during_encode = col_stats_enabled && !self.defer_row_encoding;
         let clock = self.source.timestamp_unit;
 
-        let mut table_cat_counts: HashMap<
-            String,
-            std::sync::Arc<crate::col_stats::TableCategoryCounts>,
-        > = HashMap::new();
-        let mut table_col_stats: HashMap<String, crate::col_stats::FileColStats> = HashMap::new();
+        let mut table_col_stats = HashMap::new();
         let mut cutoff_tables = Vec::new();
         // FK-free LP resolution mode: load the parent pkmap(s) ONCE here, before
         // the parallel encode pass, and share read-only via Arc so each encode
@@ -7951,14 +8075,7 @@ impl IngestContext {
                         } else {
                             1
                         };
-                        let resident_budget = input_transfer
-                            .as_ref()
-                            .map(|transfer| {
-                                crate::source_memory::ByteBudget::new(
-                                    transfer.stats_handle().snapshot().budget_max_bytes,
-                                )
-                            })
-                            .transpose()?;
+                        let resident_budget = resident_object_budget(input_transfer.as_ref())?;
                         TableSourceStreamInner::Parquet(ResidentParquetWorkStream::open(
                             table,
                             input_transfer.as_ref(),
@@ -8041,6 +8158,9 @@ impl IngestContext {
                     // leaves the encode stream untouched. Other sources consume
                     // their input destructively, so they still learn from the
                     // prefix they are about to encode.
+                    let plan = self.defer_row_encoding
+                        .then(|| deferred_rows::ReplayPlan::capture(table, input_transfer.as_ref()))
+                        .transpose()?;
                     let strided = sample_context_batches(
                         table,
                         input_transfer.as_ref(),
@@ -8184,23 +8304,20 @@ impl IngestContext {
                     );
                     let node_encoder = RowPackEncoder::new(node_context)?;
 
-                    if cat_count_strategy != crate::col_stats::CategoryCountStrategy::None
-                        && col_stats_enabled
-                    {
-                        let stypes = table
-                            .columns
-                            .iter()
-                            .map(|column| column.semantic_type)
-                            .collect::<Vec<_>>();
-                        table_cat_counts.insert(
-                            table.name.clone(),
-                            Arc::new(crate::col_stats::TableCategoryCounts::new(
-                                cat_count_strategy,
-                                &stypes,
-                                row_subsample,
-                            )),
+                    let table_cat = if collect_during_encode {
+                        self.table_category_counts(table)
+                    } else {
+                        None
+                    };
+                    let source_rows = if let Some(plan) = &plan {
+                        ensure!(
+                            prefix.is_empty() && remainder.is_none(),
+                            "parallel replay requires a strided Parquet context"
                         );
-                    }
+                        Some(plan.starts()?)
+                    } else {
+                        None
+                    };
                     let replay = prefix
                         .into_iter()
                         .map(|batch| Ok(SourceWork::Batch(batch)))
@@ -8210,10 +8327,10 @@ impl IngestContext {
                                 .map(|batch| Ok(SourceWork::Batch(batch))),
                         )
                         .chain(&mut stream);
-                    let table_cat = table_cat_counts.get(&table.name).cloned();
                     let mut cutoff_table = self
                         .cutoff_col_stats
                         .as_ref()
+                        .filter(|_| !self.defer_row_encoding)
                         .and_then(|request| request.table(table));
                     let stage_tables = self.parent_index_path.is_some();
                     let encode_table: &TableSpec = table;
@@ -8222,13 +8339,15 @@ impl IngestContext {
                         source_encoder_workers,
                         Arc::clone(&source_budget),
                         Arc::clone(&validation),
-                        |batches| {
+                        |mut batches| {
+                            batches.track_origin = source_rows.is_some();
                             let mut key_failures = KeyFailureState::default();
                             macro_rules! encode {
                                 ($observer:expr) => {
                                     Self::build_temp_node_batches(
                                         encode_table,
                                         batches,
+                                        source_rows.as_ref(),
                                         &relationships,
                                         &relation_defs,
                                         num_shards,
@@ -8249,15 +8368,11 @@ impl IngestContext {
                                     )?
                                 };
                             }
-                            if col_stats_enabled {
-                                let mut observer = if let Some(categories) = &table_cat {
-                                    crate::col_stats::FileColStats::new_with_categories(
-                                        &encode_table.columns,
-                                        Arc::clone(categories),
-                                    )
-                                } else {
-                                    crate::col_stats::FileColStats::new(&encode_table.columns)
-                                };
+                            if collect_during_encode {
+                                let mut observer = col_stats::FileColStats::for_worker(
+                                    &encode_table.columns,
+                                    table_cat.as_ref(),
+                                );
                                 let node = encode!(&mut observer);
                                 observer.flush_categories();
                                 Ok((node, key_failures, Some(observer), None))
@@ -8271,11 +8386,14 @@ impl IngestContext {
                             }
                         },
                     )?;
+                    if let Some(plan) = plan {
+                        self.replay_plans.insert(table.name.clone(), plan);
+                    }
                     let mut total_rows = 0u64;
                     let mut node_data_dropped = 0u64;
                     let mut oversized_rows = 0u64;
                     let mut oversized_dropped = 0u64;
-                    let mut merged_stats: Option<crate::col_stats::FileColStats> = None;
+                    let mut merged_stats = None;
                     for (node, key_failures, file_stats, sinks) in results {
                         if let (Some(table), Some(sinks)) = (&mut cutoff_table, sinks) {
                             table.add(sinks);
@@ -8287,12 +8405,8 @@ impl IngestContext {
                         oversized_dropped =
                             oversized_dropped.saturating_add(node.oversized_dropped);
                         self.merge_key_failures(key_failures);
-                        if let Some(mut file_stats) = file_stats {
-                            if let Some(stats) = &mut merged_stats {
-                                stats.merge(&mut file_stats);
-                            } else {
-                                merged_stats = Some(file_stats);
-                            }
+                        if let Some(file_stats) = file_stats {
+                            file_stats.merge_into(&mut merged_stats);
                         }
                     }
                     table_rows.insert(table.name.clone(), total_rows);
@@ -8383,45 +8497,7 @@ impl IngestContext {
                 });
             }
         }
-        // Write col_stats.json if enabled
-        if col_stats_enabled && !table_col_stats.is_empty() {
-            // Check for timestamp parse failures before writing stats
-            for table in &tables {
-                if let Some(stats) = table_col_stats.get(&table.name) {
-                    let col_names: Vec<String> =
-                        table.columns.iter().map(|c| c.name.clone()).collect();
-                    stats.warn_parse_failures(
-                        &col_names,
-                        &table.name,
-                        clock,
-                        table.create_time.as_deref(),
-                    );
-                }
-            }
-            let mut outputs = Vec::new();
-            for table in &tables {
-                if let Some(stats) = table_col_stats.remove(&table.name) {
-                    outputs.push(crate::col_stats::ColStatsTable {
-                        name: table.name.clone(),
-                        stats: stats.with_clock(clock),
-                        column_names: table.columns.iter().map(|c| c.name.clone()).collect(),
-                        ingested_types: table
-                            .columns
-                            .iter()
-                            .map(|c| c.ingested_dtype.clone())
-                            .collect(),
-                        table_cat: table_cat_counts.remove(&table.name),
-                        text_sample_stats: self.text_sample_stats.get(&table.name),
-                        data_version: table.data_version.clone(),
-                    });
-                }
-            }
-            crate::col_stats::write_col_stats(&self.target, outputs)?;
-            tracing::info!(
-                root = %root.display(),
-                "wrote col_stats.json (and kumo_col_stats/)"
-            );
-        }
+        self.publish_column_stats(table_col_stats)?;
         if let Some(request) = &self.cutoff_col_stats {
             request.publish(require_local_output(&self.target)?, clock, cutoff_tables)?;
         }
@@ -8929,6 +9005,7 @@ impl IngestContext {
     fn build_temp_node_batches<O, I>(
         table: &TableSpec,
         batches: I,
+        source_rows: Option<&HashMap<String, u32>>,
         relationships: &[RelationshipRuntime],
         relation_defs: &[RelationDef],
         num_shards: usize,
@@ -9069,7 +9146,7 @@ impl IngestContext {
         let mut row_id = 0u64;
 
         macro_rules! process_node_batch {
-            ($batch:expr) => {
+            ($batch:expr, $origin:expr) => {
                 let timestamp_idx = create_time_info.as_ref().map(|(idx, _)| *idx);
                 let validity_array = timestamp_idx.map(|idx| access.array(idx).unwrap().clone());
 
@@ -9121,6 +9198,7 @@ impl IngestContext {
                         row,
                         &mut access,
                         node_encoder,
+                        $origin.map(|start: u32| start + row as u32),
                         &mut batcher,
                         &mut dest_fkey_batcher,
                         &mut sort_key_batchers,
@@ -9152,7 +9230,10 @@ impl IngestContext {
             let batch = batch?;
             let cols = build_access_cols(&batch, table, &resolve_node_ids)?;
             access.set_cols(&cols);
-            process_node_batch!(batch);
+            let origin = source_rows
+                .map(|starts| deferred_rows::batch_start(&batch, starts))
+                .transpose()?;
+            process_node_batch!(batch, origin);
             access.set_cols(&[]);
         }
         batcher.flush_all(&mut sort_key_batchers)?;
@@ -9343,6 +9424,7 @@ impl IngestContext {
         row: usize,
         access: &mut RowAccess<'_>,
         node_encoder: &RowPackEncoder,
+        origin: Option<u32>,
         batcher: &mut NodeBatcher,
         dest_fkey_batcher: &mut DestFkeyBatcher,
         sort_key_batchers: &mut [SortKeyComponentBatcher],
@@ -9463,83 +9545,88 @@ impl IngestContext {
         node_tags.clear();
         node_bools.clear();
         node_data.clear();
-        let mut lens = node_encoder.encode_row_observed(
-            access,
-            node_tags,
-            node_bools,
-            node_data,
-            f16_buf,
-            key_bufs,
-            resolve_overrides,
-            None,
-            observer,
-        )?;
-        {
-            // Drop row if time_col was encoded as null (tag bits == 0).
-            // This catches: Arrow null that slipped past Phase 2, string parse
-            // failures, and out-of-range dates (Change A in access.rs).
-            if let Some(ts_idx) = create_time_col_idx {
-                let bit_offset = ts_idx * 2; // 2 tag bits per column
-                let byte_idx = bit_offset / 8;
-                let bit_pos = (bit_offset % 8) as u8;
-                if byte_idx < node_tags.len() {
-                    let tag_val = (node_tags[byte_idx] >> bit_pos) & 0b11;
-                    if tag_val == 0 {
-                        observer.finish_row(false);
-                        *node_data_dropped = node_data_dropped.saturating_add(1);
-                        *row_id = row_id.saturating_add(1);
-                        return Ok(());
-                    }
+        if let Some(origin) = origin {
+            if let Some(idx) = create_time_col_idx {
+                if node_encoder.encode_clock_column(access, idx, node_data, observer)? == 0 {
+                    *node_data_dropped += 1;
+                    *row_id += 1;
+                    return Ok(());
                 }
             }
-            let row_len = |lens: diskgraph_rowpack::RowPackRowLens| {
-                lens.tag_bytes
-                    .saturating_add(lens.bool_bytes)
-                    .saturating_add(lens.data_bytes)
-            };
-            let over_limit = row_len(lens) > MAX_NODE_DATA_LEN;
-            observer.finish_row(!over_limit);
-            if over_limit {
-                node_tags.clear();
-                node_bools.clear();
-                node_data.clear();
-                macro_rules! encode_without_features {
-                    ($observer:expr) => {
-                        node_encoder.encode_row_observed(
-                            access,
-                            node_tags,
-                            node_bools,
-                            node_data,
-                            f16_buf,
-                            key_bufs,
-                            resolve_overrides,
-                            Some(&oversized.nulls),
-                            $observer,
-                        )?
-                    };
-                }
-                // Cutoff stats, which observe whole rows, count the encoding stored.
-                lens = if observer.wants_create_time() {
-                    observer.start_row(create_time);
-                    let lens = encode_without_features!(observer);
-                    observer.finish_row(row_len(lens) <= MAX_NODE_DATA_LEN);
-                    lens
-                } else {
-                    encode_without_features!(&mut diskgraph_rowpack::NoOpObserver)
-                };
-                if row_len(lens) > MAX_NODE_DATA_LEN && oversized.stage {
-                    oversized.dropped = oversized.dropped.saturating_add(1);
+            batcher.push_empty_node(shard)?;
+            batcher.buffers[shard]
+                .origins
+                .extend_from_slice(&origin.to_le_bytes());
+        } else {
+            let mut lens = node_encoder.encode_row_observed(
+                access,
+                node_tags,
+                node_bools,
+                node_data,
+                f16_buf,
+                key_bufs,
+                resolve_overrides,
+                None,
+                observer,
+            )?;
+            {
+                if encoded_clock_is_null(node_tags, create_time_col_idx) {
+                    observer.finish_row(false);
                     *node_data_dropped = node_data_dropped.saturating_add(1);
                     *row_id = row_id.saturating_add(1);
                     return Ok(());
                 }
-                oversized.stored = oversized.stored.saturating_add(1);
+                let row_len = |lens: diskgraph_rowpack::RowPackRowLens| {
+                    lens.tag_bytes
+                        .saturating_add(lens.bool_bytes)
+                        .saturating_add(lens.data_bytes)
+                };
+                let over_limit = row_len(lens) > MAX_NODE_DATA_LEN;
+                observer.finish_row(!over_limit);
+                if over_limit {
+                    node_tags.clear();
+                    node_bools.clear();
+                    node_data.clear();
+                    macro_rules! encode_without_features {
+                        ($observer:expr) => {
+                            node_encoder.encode_row_observed(
+                                access,
+                                node_tags,
+                                node_bools,
+                                node_data,
+                                f16_buf,
+                                key_bufs,
+                                resolve_overrides,
+                                Some(&oversized.nulls),
+                                $observer,
+                            )?
+                        };
+                    }
+                    // Cutoff stats, which observe whole rows, count the encoding stored.
+                    lens = if observer.wants_create_time() {
+                        observer.start_row(create_time);
+                        let lens = encode_without_features!(observer);
+                        observer.finish_row(row_len(lens) <= MAX_NODE_DATA_LEN);
+                        lens
+                    } else {
+                        encode_without_features!(&mut diskgraph_rowpack::NoOpObserver)
+                    };
+                    if row_len(lens) > MAX_NODE_DATA_LEN && oversized.stage {
+                        oversized.dropped = oversized.dropped.saturating_add(1);
+                        *node_data_dropped = node_data_dropped.saturating_add(1);
+                        *row_id = row_id.saturating_add(1);
+                        return Ok(());
+                    }
+                    oversized.stored = oversized.stored.saturating_add(1);
+                }
+                if row_len(lens) > MAX_NODE_DATA_LEN {
+                    batcher.push_empty_node(shard)?;
+                } else {
+                    batcher.push_encoded_node(shard, lens, node_tags, node_bools, node_data)?;
+                }
             }
-            if row_len(lens) > MAX_NODE_DATA_LEN {
-                batcher.push_empty_node(shard)?;
-            } else {
-                batcher.push_encoded_node(shard, lens, node_tags, node_bools, node_data)?;
-            }
+        }
+        {
             // Record the grouping timestamp 1:1 with the node just pushed (every
             // path here emits a node, oversized rows included). The drop-paths
             // above return early and never reach here, keeping the
@@ -12382,11 +12469,15 @@ impl IngestContext {
             .as_ref()
             .map(|_| std::sync::Arc::new(IndexEdgeBufferPool::new(mem_budget.clone())));
         fs::create_dir_all(&root)?;
-        let metadata_path = root.join("index_metadata.json");
-        let metadata_file = fs::File::create(&metadata_path)?;
-        let mut metadata_writer = BufWriter::new(metadata_file);
-        serde_json::to_writer_pretty(&mut metadata_writer, builder.metadata())?;
-        metadata_writer.flush()?;
+        // Ordinary builds persist topology for resume. Deferred builds are fresh-only:
+        // expose reader metadata in finalize_metadata only after every pinned read succeeds.
+        if !self.defer_row_encoding {
+            let metadata_path = root.join("index_metadata.json");
+            let metadata_file = fs::File::create(&metadata_path)?;
+            let mut metadata_writer = BufWriter::new(metadata_file);
+            serde_json::to_writer_pretty(&mut metadata_writer, builder.metadata())?;
+            metadata_writer.flush()?;
+        }
         let prepared = builder.prepare_resumable_jobs_with_pool(edge_buffer_pool)?;
         let adapter = self
             .progress
@@ -14619,6 +14710,7 @@ fn take_with_capacity<T>(source: &mut Vec<T>) -> Vec<T> {
 }
 
 struct NodeWriteBatch {
+    origins: Vec<u8>,
     table: std::sync::Arc<str>,
     rel_names: std::sync::Arc<Vec<std::sync::Arc<str>>>,
     shard: usize,
@@ -14780,6 +14872,7 @@ impl BitWriter {
 }
 
 struct NodeShardWriter {
+    origins: Option<BufWriter<fs::File>>,
     node: TempRowWriter,
     pkey: Option<TempRowWriter>,
     fkeys: Vec<TempRowWriter>,
@@ -14917,6 +15010,7 @@ fn node_writer_worker(
                         writers.insert(
                             key.clone(),
                             NodeShardWriter {
+                                origins: None,
                                 node,
                                 pkey,
                                 fkeys,
@@ -14933,6 +15027,22 @@ fn node_writer_worker(
                         batch.table,
                         batch.shard
                     ));
+                }
+                if !batch.origins.is_empty() {
+                    ensure!(
+                        batch.origins.len() == batch.node_data.rows.len() * 4,
+                        "source row alignment"
+                    );
+                    if writer.origins.is_none() {
+                        let path = deferred_rows::origin_path(
+                            require_local_output(&target)?,
+                            &batch.table,
+                            batch.shard,
+                        );
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        writer.origins = Some(BufWriter::new(fs::File::create(path)?));
+                    }
+                    writer.origins.as_mut().unwrap().write_all(&batch.origins)?;
                 }
                 let batch_max_len = write_temp_rows_segments(&mut writer.node, &batch.node_data)?;
                 let node_key = (batch.table.to_string(), batch.shard);
@@ -15082,6 +15192,9 @@ fn node_writer_worker(
         }
     }
     for (_, mut writer) in writers {
+        if let Some(mut origins) = writer.origins {
+            origins.flush()?;
+        }
         finish_temp_writer(writer.node)?;
         if let Some(pkey) = writer.pkey.take() {
             finish_temp_writer(pkey)?;
@@ -15114,6 +15227,7 @@ fn node_writer_worker(
 }
 
 struct NodeShardBuffer {
+    origins: Vec<u8>,
     node: RowPackSegmentBatch,
     pkey: Option<Vec<u8>>,
     pkey_rows: u64,
@@ -15162,6 +15276,7 @@ impl NodeBatcher {
         let table_hash = hash_name(&table);
         let buffers = (0..num_shards)
             .map(|_| NodeShardBuffer {
+                origins: Vec::new(),
                 node: RowPackSegmentBatch {
                     tags: Vec::new(),
                     bools: Vec::new(),
@@ -15446,6 +15561,7 @@ impl NodeBatcher {
             }
         }
         let batch = NodeWriteBatch {
+            origins: take_with_capacity(&mut buffer.origins),
             table: std::sync::Arc::clone(&self.table),
             rel_names: std::sync::Arc::clone(&self.rel_names),
             shard,

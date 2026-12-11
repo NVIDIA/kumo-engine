@@ -93,7 +93,11 @@ def ingested(data, tmp_path_factory) -> str:
                    cutoff_col_stats=json.dumps(REQUEST))
 
 
-def test_ingest_counts_the_rows_created_at_or_before_each_cutoff(data, ingested):
+@pytest.mark.parametrize("deferred", [False, True], ids=["ordinary", "deferred"])
+def test_ingest_counts_the_rows_created_at_or_before_each_cutoff(data, ingested, tmp_path, deferred):
+    if deferred:
+        ingested = _ingest(data, tmp_path / "deferred", defer_row_encoding=True,
+                           cutoff_col_stats=json.dumps(REQUEST))
     table = pq.read_table(data / "users.parquet")
     users = {**table.to_pydict(), "seen": table["seen"].cast(pa.int64()).to_pylist()}
     kept = [i for i, ms in enumerate(users["signup"]) if ms <= CUTOFF * 1_000]
