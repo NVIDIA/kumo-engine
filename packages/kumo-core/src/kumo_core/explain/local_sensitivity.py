@@ -23,6 +23,7 @@ from typing import Any, Literal
 import numpy as np
 import pyarrow as pa
 import torch
+from torch_frame.data import MultiNestedTensor
 from kumo_core.encoders.fused.numerical import FusedNumericalEncoder
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.train.loss import MSELoss
@@ -471,13 +472,15 @@ class LocalSensitivity:
                 'seed_time':
                 _plain(block.get('seed_time')),
             }
-            frame = block.get('tf')
+            frame = block.get('tf') if self.scoring_graph else None
             if frame is not None:
-                if any(not isinstance(value, torch.Tensor)
-                       for value in frame.feat_dict.values()):
-                    raise ValueError('Unsupported non-tensor feature capture')
-                nodes[table]['feature_tensors'] = {
-                    str(key): {
+                features = {}
+                for key, feature in frame.feat_dict.items():
+                    nested = isinstance(feature, MultiNestedTensor)
+                    value = feature.values if nested else feature
+                    if not isinstance(value, torch.Tensor):
+                        raise ValueError('Unsupported non-tensor feature capture')
+                    payload = {
                         'values':
                         _plain(value),
                         'dtype':
@@ -494,9 +497,10 @@ class LocalSensitivity:
                         'columns':
                         frame.col_names_dict[key]
                     }
-                    for key, value in frame.feat_dict.items()
-                    if isinstance(value, torch.Tensor)
-                }
+                    if nested:
+                        payload['offset'] = _plain(feature.offset)
+                    features[str(key)] = payload
+                nodes[table]['feature_tensors'] = features
                 nodes[table]['numerical_features'] = {
                     column: _plain(frame.feat_dict[key][:, j])
                     for key, columns in frame.col_names_dict.items()
@@ -777,7 +781,9 @@ class LocalSensitivity:
         try:
             # The temporal check reads the sampled graph even when it is not
             # retained; only retention writes it to the sample directory.
-            sample = self._sample(batch, module)
+            temporal = self.provenance.get('model_reconstruction', {}).get('metadata', {}).get('is_temporal')
+            if self.scoring_graph or temporal:
+                sample = self._sample(batch, module)
             record['temporal_validation'] = self._temporal_validation(
                 sample, identity)
             if self.scoring_graph:
@@ -882,6 +888,10 @@ class LocalSensitivity:
                 and not self.temporal_status_counts.get('unavailable', 0)
                 and self.rows == self.attempted_rows))
         except OSError:
+            try:
+                (self.root / 'finalization-failed').touch()
+            except OSError:
+                logger.exception('Could not record capture finalization failure')
             logger.warning(
                 'Local sensitivity manifest unavailable; predictions continue')
 

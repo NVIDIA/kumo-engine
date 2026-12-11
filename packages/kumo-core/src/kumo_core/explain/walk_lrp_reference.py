@@ -267,8 +267,8 @@ def validate_head_inversion(diagnostics, score):
                               'and the selected logit')
 
 
-def summarize(computation, selection, config, enumeration):
-    rule = ContributionGammaRule(computation, selection, config)
+def summarize(computation, selection, config, enumeration, *, rule=None):
+    rule = rule or ContributionGammaRule(computation, selection, config)
     return lrp_summary(computation, config, enumeration, ContributionGammaRule.gamma_rule,
                        diagnostics=head_inversion(rule))
 

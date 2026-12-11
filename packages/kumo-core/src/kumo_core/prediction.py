@@ -48,6 +48,7 @@ from .task_dataset import (
     write_thin_manifest,
 )
 from .train.autoregression import FUTURE_LABELS_COL
+from .training.runtime import DiskgraphTrainingRuntime
 from .training.table import apply_reference_resolution
 from .training.validation import require_single_anchor, validate_anchor_time
 from .types.enums import PredictionArtifactType, TaskType
@@ -580,6 +581,7 @@ def _score_prediction_shard(
     config: _PredictionWorkerConfig,
     manifest: Any = None,
     encoders: Any = None,
+    diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
 ) -> Any:
     r"""Load and score one prediction-table shard in its worker process.
 
@@ -603,6 +605,7 @@ def _score_prediction_shard(
         accelerator=config.accelerator,
         device=config.devices[worker_id],
         matmul_precision=config.matmul_precision,
+        diskgraph_runtime=diskgraph_runtime,
     )
     task = trainer.task
     if manifest.task_type == "forecasting":
@@ -731,6 +734,7 @@ def score_prediction(
     original_capture: OriginalCapture | None = None,
     batch_size: int | None = None,
     matmul_precision: str | None = None,
+    diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
 
@@ -742,6 +746,8 @@ def score_prediction(
     of every scorer's Lightning trainer; ``None`` keeps the default
     ``'medium'``. ``original_capture`` records evidence from this scoring
     pass; it requires CPU, one scorer, one seed per batch and predictions.
+    ``diskgraph_runtime`` supplies caller-owned sampling for an in-process scorer;
+    it cannot be transferred to spawned scorer processes.
     """
     from .prediction_options import validate_prediction_workers
     from .train.trainer import validate_matmul_precision
@@ -756,6 +762,8 @@ def score_prediction(
             or PredictionArtifactType.PREDICTIONS not in artifacts):
         raise ValueError('Original scoring evidence requires CPU, one scorer, '
                          'and prediction output')
+    if diskgraph_runtime is not None and num_workers != 1:
+        raise ValueError("Cluster sampling requires prediction num_workers=1.")
     from .task_dataset import DiskgraphTaskManifest
 
     prediction_dir = Path(output_dir) if output_dir is not None else (
@@ -827,7 +835,8 @@ def score_prediction(
     if worker_count == 1:
         references = [
             _score_prediction_shard(worker_id=0, config=config,
-                                    manifest=manifest, encoders=encoders)
+                                    manifest=manifest, encoders=encoders,
+                                    diskgraph_runtime=diskgraph_runtime)
         ]
     else:
         # Spawned scorers load their own copies.

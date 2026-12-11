@@ -32,7 +32,7 @@ def test_unkeyed_walk_identity(tmp_path, ids):
         with pytest.raises(EvidenceValidationError, match='graph_snapshot_id'):
             _validate_graph(graph, kinds, invalid_id)
     _validate_graph(graph, kinds, 'test-snapshot')
-    block['pkeys'] = [11]
+    block['pkeys'] = [11, *ids[1:]]
     with pytest.raises(EvidenceValidationError):
         _validate_graph(graph, kinds, 'test-snapshot')
     del batch['customers'].pkey

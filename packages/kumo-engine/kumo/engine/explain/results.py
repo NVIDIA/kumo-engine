@@ -309,9 +309,12 @@ class PredictionExplanations(_CohortExplanations):
         reasons: dict[OriginalCaptureState | None, UnavailableReason] = {
             'disabled': 'disabled', 'unsupported': 'unsupported',
             'requested': 'failed', None: 'unknown'}
+        failure_path = self._path('local/finalization-failed')
+        failure = ('Original capture manifest finalization failed'
+                   if failure_path and filesystem.exists(failure_path) else None)
         return ArtifactAvailability(
             present, path, None if present else reasons[self._original_capture],
-            None)
+            failure)
 
     def local_sensitivity_manifest(self) -> dict:
         """Return checkpoint, snapshot, sampler and transformation provenance."""

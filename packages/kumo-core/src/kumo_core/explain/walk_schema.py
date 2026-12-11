@@ -381,7 +381,7 @@ def explain_capture(capture, *, config, selection, output, sample, origin,
         method = method_module(config.method)
         rule = method.make_rule(computation, selection, config)
         enumeration = enumerate_walks(computation, rule, max_walks=config.max_walks)
-        summary = method.summarize(computation, selection, config, enumeration)
+        summary = method.summarize(computation, selection, config, enumeration, rule=rule)
         row = build_row(computation, enumeration, summary, config=config,
                         selection=selection, output=output,
                         qualification=capture.qualification or [],

@@ -153,36 +153,38 @@ def explain_prediction(
             if not support.samples:
                 return PredictionExplanationResult(ProducerOutcome('unsupported'),
                                                    ProducerOutcome('unsupported'))
-        trainer = DiskgraphNestedTrainer.load_prediction(
-            manifest=manifest,
-            model_dir=model_dir,
-            bundle_dir=materialized.bundle_dir,
-            run_id=run_id,
-            encoders=encoders,
-            task_options=task_options,
-            binary_threshold=binary_threshold,
-            explain_runtime=LocalExplainRuntime(),
-            embedding_models=embedding_models,
-            accelerator=accelerator,
-            matmul_precision=matmul_precision,
-        )
-        methods: list[ExplainMethod] = []
-        if support.cohorts:
-            methods.append(ExplainMethod.COLUMN_ANALYSIS)
-        if support.samples:
-            methods.append(ExplainMethod.SUBGRAPH_COLLECTOR)
-        # This published directory already is the selected fit/refit; do not
-        # select a sibling refit from its historical training configuration.
-        trainer.predict_setup(fit_mode_to_use=FitMode.fit, task_manifest=manifest)
-        producers = trainer.explain(
-            methods,
-            stage=TrainingStage.PRED,
-            fit_mode_to_use=FitMode.fit,
-            root_dir=output_dir,
-            top_k=top_k,
-            collector_formats=['nested_json', 'output'],
-            options=options,
-        )
+        from kumo_core.explain.walk_graph import float32_matmul_precision
+        with float32_matmul_precision(matmul_precision):
+            trainer = DiskgraphNestedTrainer.load_prediction(
+                manifest=manifest,
+                model_dir=model_dir,
+                bundle_dir=materialized.bundle_dir,
+                run_id=run_id,
+                encoders=encoders,
+                task_options=task_options,
+                binary_threshold=binary_threshold,
+                explain_runtime=LocalExplainRuntime(),
+                embedding_models=embedding_models,
+                accelerator=accelerator,
+                matmul_precision=matmul_precision,
+            )
+            methods: list[ExplainMethod] = []
+            if support.cohorts:
+                methods.append(ExplainMethod.COLUMN_ANALYSIS)
+            if support.samples:
+                methods.append(ExplainMethod.SUBGRAPH_COLLECTOR)
+            # This published directory already is the selected fit/refit; do not
+            # select a sibling refit from its historical training configuration.
+            trainer.predict_setup(fit_mode_to_use=FitMode.fit, task_manifest=manifest)
+            producers = trainer.explain(
+                methods,
+                stage=TrainingStage.PRED,
+                fit_mode_to_use=FitMode.fit,
+                root_dir=output_dir,
+                top_k=top_k,
+                collector_formats=['nested_json', 'output'],
+                options=options,
+            )
     except Exception as error:
         replay_error = f'{type(error).__name__}: {error}'
         if trainer is not None:

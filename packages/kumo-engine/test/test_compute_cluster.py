@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Cluster configuration, routing, request coalescing, and Ray integration."""
 
-import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +11,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import torch
 from kumoapi.model_plan import GraphTransformerModelPlan, ModelPlan
+from torch.utils.data import DataLoader, TensorDataset
 
 import kumo.engine as kumo
 from kumo.engine import _compute_cluster as cluster_module
@@ -164,7 +165,7 @@ def test_matching_concurrent_table_calls_generate_independently(
     ray = Mock()
     ray.get.side_effect = lambda value: value
     ray.exceptions.RayActorError = RuntimeError
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
     snapshot = Mock(_artifact_handle=handle)
     query = Mock(query="PREDICT COUNT(events.*) FOR EACH users.ID")
@@ -186,7 +187,7 @@ def test_notification_queue_applies_backpressure(
     ray = Mock()
     ray.get_runtime_context.return_value.get_node_id.return_value = "producer"
     ray.wait.side_effect = lambda tasks, num_returns: (tasks[:1], tasks[1:])
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     producer.replicas = {"replica": Mock(), "producer": Mock()}
     producer.pending = []
     producer._notification_lock = threading.Lock()
@@ -225,10 +226,6 @@ def test_no_driver_fallback_on_single_node(
         )
 
 
-@pytest.mark.skipif(
-    os.environ.get("KUMO_RAY_INTEGRATION") != "1",
-    reason="opt-in local multi-node Ray smoke test",
-)
 def test_multinode_native_preparation(
     unpublished_rows_and_feature_graph: tuple[
         kumo.GraphSnapshot, kumo.TrainingTable, kumo.Graph
@@ -242,10 +239,12 @@ def test_multinode_native_preparation(
     from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
     original_snapshot, local_rows, graph = unpublished_rows_and_feature_graph
-    topology = Cluster()
-    topology.add_node(num_cpus=0, include_dashboard=False)
-    busy_node = topology.add_node(num_cpus=1)
-    topology.add_node(num_cpus=1)
+    topology = Cluster(shutdown_at_exit=False)
+    topology.add_node(
+        num_cpus=0, include_dashboard=False, object_store_memory=100 * 1024**2
+    )
+    busy_node = topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
+    topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
     ray.init(address=topology.address, log_to_driver=False)
     previous_scratch = get_scratch_dir()
 
@@ -373,7 +372,7 @@ def test_multinode_native_preparation(
         assert ingested.artifact_handle.kind == "ingested_training_table"
         assert ingested._ingested_path.is_dir()
         before = {node["NodeID"] for node in ray.nodes() if node["Alive"]}
-        topology.add_node(num_cpus=1)
+        topology.add_node(num_cpus=1, object_store_memory=100 * 1024**2)
         topology.wait_for_nodes()
         node = next(
             node["NodeID"]
@@ -422,6 +421,15 @@ def test_multinode_native_preparation(
             topology.shutdown()
             kumo.configure(scratch_dir=previous_scratch)
 
+    # Inherited Ray atexit callbacks can destroy GCS clients after a local fork.
+    loader: DataLoader[tuple[torch.Tensor, ...]] = DataLoader(
+        TensorDataset(torch.arange(4)),
+        batch_size=2,
+        num_workers=1,
+        multiprocessing_context="fork",
+    )
+    assert [batch[0].tolist() for batch in loader] == [[0, 1], [2, 3]]
+
 
 def test_stale_failure_does_not_break_replacement(
     monkeypatch: pytest.MonkeyPatch,
@@ -433,7 +441,7 @@ def test_stale_failure_does_not_break_replacement(
 
     ray = Mock()
     ray.exceptions.RayActorError = ActorUnavailable
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     runtime = object.__new__(cluster_module.ComputeCluster)
     runtime._closed = False
     runtime._lock = threading.Lock()
@@ -534,7 +542,7 @@ def test_loading_handle_resolves_the_requesting_nodes_replica(
     ray = Mock()
     ray.get_runtime_context.return_value.get_node_id.return_value = "requesting-node"
     ray.get.side_effect = [replica, restored]
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     handle = ArtifactHandle("snapshot", "graph@data", "a" * 32, "snapshots/graph/data")
     runtime = cluster_module.ComputeClusterHandle(producer)
 
@@ -558,7 +566,7 @@ def test_producer_scheduling_supports_ray_node_label_versions(
     ray.nodes.return_value = [
         {"NodeID": node, "Labels": {node_label: node}} for node in runtime._workers
     ]
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
 
     runtime._start_producer()
 
@@ -583,7 +591,7 @@ def test_shutdown_prevents_retained_cluster_recovery(
     runtime._broken = True
     ray = Mock()
     ray.exceptions.RayActorError = RuntimeError
-    monkeypatch.setattr(cluster_module, "_ray", lambda: ray)
+    monkeypatch.setattr(cluster_module, "get_ray", lambda **kwargs: ray)
     runtime._start_producer = Mock()
 
     runtime.shutdown()

@@ -14,7 +14,7 @@ import json
 import logging
 import os.path as osp
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -75,6 +75,22 @@ from kumo_core.utils.names import get_table_name
 from kumo_core.utils.registry import register
 
 logger = logging.getLogger(__name__)
+
+
+def _sampling_context(trainer: Any) -> AbstractContextManager[None]:
+    """Own remote sampling for an initialized evaluation or prediction phase.
+
+    Args:
+        trainer: Initialized trainer, optionally carrying a sampling runtime.
+
+    Returns:
+        Existing pool scope, a newly owned pool, or a local no-op context.
+    """
+    runtime = getattr(trainer, "diskgraph_runtime", None)
+    if runtime is None or trainer.datamodule.sampling_backend is not None:
+        return nullcontext()
+    return runtime.sampling(trainer.datamodule)
+
 
 _EVAL_CHUNK_ROWS = 1 << 16
 
@@ -1213,7 +1229,7 @@ class DiskgraphNestedTrainer(Trainer):
         self.pl_model.eval_top_k = None
         spill = None
 
-        with suppress_iterable_len_warning(), \
+        with _sampling_context(self), suppress_iterable_len_warning(), \
                 suppress_lightning_leafspec_warning():
             if stage == TrainingStage.VAL:
                 metric_results = self.pl_trainer.validate(
@@ -1473,6 +1489,8 @@ class DiskgraphNestedTrainer(Trainer):
                 link_prediction_kwargs["prediction_counts"] = prediction_counts
             return self._predict_lp(**link_prediction_kwargs)
 
+        if local_sensitivity is not None and pred_time_col_name == 'CUTOFF_NS':
+            raise ValueError('Choose a prediction timestamp name other than CUTOFF_NS for evidence capture')
         if emit_predictions:
             top_k = self._preprocess_top_k(top_k)
         self.predict_setup(task_manifest=task_manifest)
@@ -1878,7 +1896,8 @@ class DiskgraphNestedTrainer(Trainer):
             writer = _ChunkedPredictionWriter(output_partition_ids,
                                               flush_every_batches)
             callbacks.append(writer)
-            with _defer_predict_worker_shutdown(self.datamodule):
+            with _sampling_context(self), \
+                    _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, callbacks), \
                      suppress_iterable_len_warning(), \
                      suppress_batch_indices_warning(), \
@@ -2301,7 +2320,8 @@ class DiskgraphNestedTrainer(Trainer):
             writer = _LPChunkedPredictionWriter(output_partition_ids,
                                                 flush_every_batches)
             _cbs.append(writer)
-            with _defer_predict_worker_shutdown(self.datamodule):
+            with _sampling_context(self), \
+                    _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, _cbs), \
                      suppress_iterable_len_warning(), \
                      suppress_batch_indices_warning(), \
@@ -2482,8 +2502,13 @@ class DiskgraphNestedTrainer(Trainer):
         device: int | None = None,
         explain_runtime: ExplainRuntime | None = None,
         matmul_precision: str | None = None,
+        diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
     ) -> DiskgraphNestedTrainer:
-        """Load scoring and replay from the same published model settings."""
+        """Load scoring and replay from the same published model settings.
+
+        ``diskgraph_runtime`` optionally supplies caller-owned cluster sampling;
+        omitting it retains the local sampling runtime.
+        """
         task = ResolvedNumericalTask.from_manifest(
             manifest, name=run_id, **(task_options or {}))
         load_options: dict[str, float | list[int] | str] = {}
@@ -2499,7 +2524,7 @@ class DiskgraphNestedTrainer(Trainer):
             diskgraph_task_dataset_bundle_dir=bundle_dir,
             encoders=encoders if encoders is not None else load_encoders(model_dir),
             infer_config_path=False,
-            diskgraph_runtime=LocalDiskgraphTrainingRuntime(),
+            diskgraph_runtime=diskgraph_runtime or LocalDiskgraphTrainingRuntime(),
             explain_runtime=explain_runtime,
             embedding_models=embedding_models,
             accelerator=accelerator,

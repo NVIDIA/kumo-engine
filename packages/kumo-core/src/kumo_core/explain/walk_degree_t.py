@@ -302,7 +302,7 @@ def _check_incoming(computation, t, node):
         if op.relation[2] != table:
             continue
         seen.add(op.relation)
-        retained = int((op.edge_index[1] == occurrence).sum())
+        retained = len(computation.incoming_positions(t, op.relation, occurrence))
         if counts.get(op.relation, 0) != retained:
             raise ValueError(f'Routes of {op.relation} differ from its retained edges')
         if op.operator == 'gather' and retained > 1:
@@ -533,7 +533,7 @@ def claim_tolerance(mode, score):
     return (1e-5 if mode == 'highest' else 1e-2) * max(1.0, abs(score))
 
 
-def summarize(computation, selection, config, enumeration):
+def summarize(computation, selection, config, enumeration, *, rule=None):
     """Method settings, precision residual, exactness and diagnostics.
 
     `precision_residual = score - f_piece` with `f_piece = s * z_piece`; the
@@ -541,7 +541,7 @@ def summarize(computation, selection, config, enumeration):
     `exactness.qualification` holds the row codes only (the builder adds
     the `qualify` codes and `single_edge_gathers`).
     """
-    piece = _checked_piece(computation, selection, config)
+    piece = rule.piece if rule is not None else _checked_piece(computation, selection, config)
     k, sign = selection.output_index, selection.logit_sign
     score = sign * float(computation.head_output[k])
     z_piece = float(piece.z_piece[k])

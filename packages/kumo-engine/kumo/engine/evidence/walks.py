@@ -86,6 +86,8 @@ class WalkAttributionBundle:
                     if schema == SCHEMA_V2:
                         validate_v2(row)
                     else:
+                        if row.get('schema', SCHEMA_V1) != SCHEMA_V1:
+                            raise EvidenceValidationError('Walk schema differs from manifest')
                         if row['status'] not in ('available', 'unsupported',
                                                  'failed', 'truncated'):
                             raise EvidenceValidationError(
@@ -382,6 +384,8 @@ class _V2Replay:
             config=self.config, origin='retained_graph_recomputation',
             prediction_id=record['prediction_id'],
             sample_sha256=record.get('sample_sha256'))
+        if not identity['sample_sha256']:
+            return minimal_row('failed', 'scoring_graph_unavailable', **identity)
         if self.failure is not None:
             return minimal_row('unsupported', self.failure, **identity)
         try:

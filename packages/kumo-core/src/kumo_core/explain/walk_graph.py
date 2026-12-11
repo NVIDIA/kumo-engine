@@ -15,6 +15,7 @@ linear piece. Everything a method computes is float64 (contract 4.2); `H_0` is t
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
+from threading import RLock
 
 import torch
 from torch import Tensor
@@ -54,26 +55,25 @@ def capture_numerics():
     }
 
 
+_precision_lock = RLock()
+
+
 @contextmanager
 def float32_matmul_precision(mode):
-    """Apply float32 matmul `mode` and restore both process settings after.
-
-    `None` leaves the process unchanged. The setting is process-global, so
-    replay must run on one thread; restoration happens even on exceptions.
-    """
-    if mode is None:
-        yield
-        return
-    previous = torch.get_float32_matmul_precision()
-    previous_mkldnn = mkldnn_matmul_fp32_precision()
-    torch.set_float32_matmul_precision(mode)
-    try:
-        yield
-    finally:
-        torch.set_float32_matmul_precision(previous)
-        if (previous_mkldnn is not None
-                and mkldnn_matmul_fp32_precision() != previous_mkldnn):
-            torch.backends.mkldnn.matmul.fp32_precision = previous_mkldnn
+    """Serialize replays and restore the caller's precision on exit."""
+    with _precision_lock:
+        previous = torch.get_float32_matmul_precision()
+        previous_mkldnn = mkldnn_matmul_fp32_precision()
+        if mode is not None:
+            torch.set_float32_matmul_precision(mode)
+        try:
+            yield
+        finally:
+            if torch.get_float32_matmul_precision() != previous:
+                torch.set_float32_matmul_precision(previous)
+            if (previous_mkldnn is not None
+                    and mkldnn_matmul_fp32_precision() != previous_mkldnn):
+                torch.backends.mkldnn.matmul.fp32_precision = previous_mkldnn
 
 
 # Qualification and records ##################################################
@@ -548,6 +548,13 @@ class WalkComputation:
             or any(r.bias is not None for ops in self.relations.values() for r in ops))
         self.head_bias_present = any(b is not None for op in self.head
                                      for b in op.bias.values())
+        self._positions_by_destination = {}
+        for layer, relations in self.relations.items():
+            for relation in relations:
+                positions = {}
+                for index, destination in enumerate(relation.edge_index[1].tolist()):
+                    positions.setdefault(destination, []).append(index)
+                self._positions_by_destination[layer, relation.relation] = positions
         self._incoming = {}
         self._eye = torch.eye(self.channels, dtype=F64)
         self._relevant = self._find_relevant()
@@ -612,6 +619,9 @@ class WalkComputation:
             self._incoming[key] = self._build_incoming(t, node)
         return self._incoming[key]
 
+    def incoming_positions(self, layer, relation, occurrence):
+        return self._positions_by_destination[layer, relation].get(occurrence, ())
+
     def _build_incoming(self, t, node):
         table, occurrence = node
         roots = self.roots[t]
@@ -626,7 +636,7 @@ class WalkComputation:
         for relation in self.relations[t]:
             if relation.relation[2] != table:
                 continue
-            positions = (relation.edge_index[1] == occurrence).nonzero().flatten().tolist()
+            positions = self.incoming_positions(t, relation.relation, occurrence)
             if relation.operator == 'gather' and len(positions) > 1:
                 raise UnsupportedWalkAttribution('PK gather has multiple incoming occurrences')
             denominator = len(positions) if relation.operator == 'mean' else 1

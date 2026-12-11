@@ -85,7 +85,7 @@ def make_rule(computation, selection, config):
     return WeightGammaRule(computation, selection, config)
 
 
-def summarize(computation, selection, config, enumeration):
+def summarize(computation, selection, config, enumeration, *, rule=None):
     """LRP settings and exactness, plus the denominator diagnostics.
 
     Diagnostics are attached only when every value is finite, so a capture

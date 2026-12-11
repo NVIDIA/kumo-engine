@@ -562,6 +562,8 @@ class PredictionEvidenceBundle:
                         retention_off = (manifest['native_provenance'].get(
                             'scoring_graph') is False
                                          and graph_status == 'disabled')
+                        if graph_status == 'available' and not detail.get('sample_sha256'):
+                            raise EvidenceValidationError('Available graph needs a sample fingerprint')
                         if retention_off and detail.get('sample_sha256'):
                             raise EvidenceValidationError(
                                 'Disabled scoring graph has a fingerprint')
@@ -696,7 +698,7 @@ class PredictionEvidenceBundle:
         self.validate()
         destination = Path(destination)
         destination = _export_destination(self.root, destination)
-        destination.mkdir(parents=True, exist_ok=False)
+        destination.mkdir(mode=0o700, parents=True, exist_ok=False)
         _copy_tree(self.root / 'xai', destination / 'xai')
         return destination
 

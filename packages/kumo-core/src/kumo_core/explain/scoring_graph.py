@@ -5,6 +5,7 @@
 
 import torch
 from torch_frame import TensorFrame, stype
+from torch_frame.data import MultiNestedTensor
 from torch_geometric.data import HeteroData
 
 
@@ -40,6 +41,15 @@ def reconstruct_batch(sample: dict) -> HeteroData:
                 tensor[kinds == 1] = float('nan')
                 tensor[kinds == 2] = float('inf')
                 tensor[kinds == 3] = float('-inf')
+            if 'offset' in feature:
+                offset = torch.tensor(feature['offset'], dtype=torch.long)
+                rows, cols = node['num_nodes'], len(feature['columns'])
+                if (offset.ndim != 1 or offset.numel() != rows * cols + 1
+                        or offset[0] != 0 or offset[-1] != tensor.size(0)
+                        or (offset[1:] < offset[:-1]).any()):
+                    raise ValueError('Invalid ragged feature offsets')
+                tensor = MultiNestedTensor(num_rows=rows, num_cols=cols,
+                                           values=tensor, offset=offset)
             frame[kind], columns[kind] = tensor, feature['columns']
         batch[table].tf = TensorFrame(frame, columns,
                                       num_rows=node['num_nodes'])

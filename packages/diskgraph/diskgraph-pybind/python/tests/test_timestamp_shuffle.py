@@ -17,6 +17,7 @@ from diskgraph import (
 from diskgraph._c import DiskgraphDataError
 from diskgraph.sampling_options import SamplingOptions
 from diskgraph.sampling_plan import SamplingPlan
+from diskgraph.seed_schedule import make_seed_schedule
 
 
 def test_timestamp_batches_mix_without_repeating_rows(tmp_path, parent_index):
@@ -42,25 +43,30 @@ def test_timestamp_batches_mix_without_repeating_rows(tmp_path, parent_index):
     index = RuntimeIndex(str(manifest), rnd_seed=17, num_threads=1)
 
     def batches(epoch, worker=0, workers=1, cap=None):
-        iterator, _ = index.iter(
-            SamplingOptions(
-                stage="train",
-                sampling_plan=SamplingPlan(),
-                num_workers=workers,
-                worker_id=worker,
-                shuffle=True,
-                epoch=epoch,
-                batch_size=5,
-                entity_node_type="users",
-                group_by_timestamp=True,
-            )
+        options = SamplingOptions(
+            stage="train",
+            sampling_plan=SamplingPlan(),
+            num_workers=workers,
+            worker_id=worker,
+            shuffle=True,
+            epoch=epoch,
+            batch_size=5,
+            entity_node_type="users",
+            group_by_timestamp=True,
+            rnd_seed=17,
         )
+        iterator, _ = index.iter(options)
         output = []
         for batch in islice(iterator, cap):
             task = batch.task
             times = task.seed_timestamps.to_pylist()
             assert len(set(times)) == 1
             output.append((times[0], tuple(task.tt_stage_node_ids.to_pylist())))
+        if epoch in (0, 1) and cap is None:
+            schedule, _ = make_seed_schedule(str(manifest), options)
+            assert list(iter(schedule.next_seed_ids, None)) == [
+                list(rows) for _, rows in output
+            ]
         return output
 
     full = batches(0)

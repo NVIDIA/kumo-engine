@@ -443,3 +443,32 @@ def test_embeddings_only_capture_policy_preserves_requested_output(
         regression.predict(batch_size=1, output_config=output('raise'),
                            relevant_walks=EvidenceConfig(walk_attribution=WALKS))
     assert not (tmp_path / 'raise').exists()
+
+
+def test_retained_multicategorical_round_trip(tmp_path):
+    from types import SimpleNamespace
+
+    import torch
+    from kumo_core.explain.local_sensitivity import LocalSensitivity
+    from kumo_core.explain.scoring_graph import reconstruct_batch
+    from torch_frame import TensorFrame
+    from torch_frame.data import MultiNestedTensor
+    from torch_geometric.data import HeteroData
+
+    feature = MultiNestedTensor(
+        num_rows=2, num_cols=2, values=torch.tensor([4, 7, 2]),
+        offset=torch.tensor([0, 0, 2, 3, 3]))
+    batch = HeteroData()
+    batch.input_type = 'customer'
+    customer = batch['customer']
+    customer.num_nodes = 2
+    customer.pkey = [101, 102]
+    customer.tf = TensorFrame({'multicategorical': feature},
+                              {'multicategorical': ['tags', 'categories']},
+                              num_rows=2)
+    capture = LocalSensitivity(str(tmp_path), {})
+    sample = capture._sample(batch, SimpleNamespace(train_table_name='task'))
+    replay = reconstruct_batch(sample)['customer'].tf.feat_dict['multicategorical']
+    assert (replay.num_rows, replay.num_cols) == (2, 2)
+    assert torch.equal(replay.values, feature.values)
+    assert torch.equal(replay.offset, feature.offset)

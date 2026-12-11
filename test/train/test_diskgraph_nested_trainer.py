@@ -1553,13 +1553,16 @@ def test_build_ttng_sampling_plan_dict_all_neighbors_and_zero() -> None:
     assert plan.layers[1].default_fanout is None
 
 
+@pytest.mark.parametrize("uses_remote_sampling", [False, True])
 def test_init_attaches_runtime_feature_store_for_rhs_feature_mode(
-        monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch: pytest.MonkeyPatch, uses_remote_sampling: bool) -> None:
     import kumo_core.train.diskgraph_nested_trainer as dg_nested_mod
     from kumo_core.training.config import LinkPredModuleType
 
     stub = _StubTrainer(task_type=TaskType.LINK_PREDICTION)
-    stub.diskgraph_runtime = object()
+    stub.diskgraph_runtime = SimpleNamespace(
+        uses_remote_sampling=uses_remote_sampling)
+    stub.loader_kwargs.num_workers = 2
     stub.module_kwargs = SimpleNamespace(
         module=LinkPredModuleType.SHALLOW_RHS,
         rhs_emb_mode="feature",
@@ -1593,6 +1596,7 @@ def test_init_attaches_runtime_feature_store_for_rhs_feature_mode(
     assert stub.feature_store == "feature-store"
     assert stub.graph_schema == "graph-schema"
     assert stub.datamodule._data == ("feature-store", "graph-schema")
+    assert stub.datamodule_kwargs["num_workers"] == 2
 
 
 def test_init_does_not_attach_runtime_feature_store_for_rhs_lookup_mode(
@@ -4302,8 +4306,9 @@ def test_predict_restores_capture_state_on_failure(
         options['invalid_parameter'] = True
     original_grad = torch.is_grad_enabled()
     with modeling_context.explaining():
-        with pytest.raises((TypeError, RuntimeError),
-                           match='invalid_parameter|capture setup failed'):
+        error, message = ((TypeError, 'invalid_parameter') if failure == 'constructor'
+                          else (RuntimeError, 'capture setup failed'))
+        with pytest.raises(error, match=message):
             DiskgraphNestedTrainer.predict(
                 stub, output_dir=str(tmp_path / 'out'),
                 task=SimpleNamespace(train_table=SimpleNamespace(
@@ -4339,7 +4344,9 @@ def test_predict_lp_setup_failure_restores_call_state(
         stub.datamodule.predict_dataloader = fail_loader
     task = SimpleNamespace(train_table=SimpleNamespace(
         foreign_key_columns=('USER_ID', 'ITEM_ID')))
-    with pytest.raises((OSError, RuntimeError)):
+    error, message = ((RuntimeError, 'loader setup failed') if failure == 'loader'
+                      else (OSError, 'progress'))
+    with pytest.raises(error, match=message):
         DiskgraphNestedTrainer._predict_lp(
             stub, output_dir=str(tmp_path / 'out'), task=task,
             batch_size=1, return_embeddings=True,
