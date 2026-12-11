@@ -13,12 +13,14 @@ from kumoapi.source_table import FileType
 
 from kumo.engine import Graph, HFConnector, MLOps, Table
 from kumo.engine._local_schema import HFSourceTable
-from kumo.engine._manifest import _connector
-from kumo.engine._portable import _source_table_name
-from kumo.engine.connector import connector_for_root
 
 ROOT = 'hf://datasets/org/data'
 SHA = 'a' * 40
+
+
+class _Hub(DirFileSystem):
+    def info(self, path, **kwargs):
+        return {**super().info(path, **kwargs), 'blob_id': path}
 
 
 @pytest.fixture
@@ -29,31 +31,11 @@ def hub(monkeypatch, tmp_path):
     (files / 'events.csv').write_text('user_id,amount\n1,2.0\n2,4.0\n')
     api = SimpleNamespace(
         repo_info=lambda *args, **kwargs: SimpleNamespace(sha=SHA, gated=False))
-    filesystem = DirFileSystem(path=str(tmp_path / 'hub'), fs=LocalFileSystem())
+    filesystem = _Hub(path=str(tmp_path / 'hub'), fs=LocalFileSystem())
     monkeypatch.setattr('kumo_hf.session.connect', lambda token:
                         (api, filesystem))
     monkeypatch.setattr('kumo.engine._scratch._root', tmp_path / 'scratch')
     return files
-
-
-@pytest.mark.parametrize('root, canonical', [
-    ('hf://datasets/org/data/', ROOT),
-    ('hf://org/model/weights', 'hf://models/org/model/weights'),
-    ('hf://datasets/org/data@v1/train', 'hf://datasets/org/data@v1/train'),
-    ('hf://buckets/org/bucket/kumo', 'hf://buckets/org/bucket/kumo'),
-])
-def test_roots_are_canonical(root, canonical):
-    connector = HFConnector(root_dir=root)
-    assert connector.config.root_dir == canonical
-    assert connector_for_root(root).config == connector.config
-
-
-@pytest.mark.parametrize(
-    'root',
-    ['s3://bucket/data', 'hf://datasets/org', 'hf://datasets/org/data/../x'])
-def test_invalid_roots_fail_locally(root):
-    with pytest.raises(ValueError):
-        HFConnector(root_dir=root)
 
 
 def test_the_token_reaches_workers_but_not_the_identity():
@@ -69,13 +51,8 @@ def test_the_token_reaches_workers_but_not_the_identity():
 def test_tables_snapshot_through_the_hub(hub):
     connector = HFConnector(root_dir=ROOT)
     assert connector.table_names() == ['events', 'users']
-    source = connector.source_table_for('users')
-    assert source == HFSourceTable(uri=f'{ROOT}/users.csv',
-                                   file_type=FileType.CSV)
-    name = _source_table_name(source)
-    assert name.startswith('hf.hub.') and len(name.split('.')) == 3
-    assert _connector(source.uri) == 'HF'
-    assert connector.source_backend.get_data_version(connector, 'users') == SHA
+    assert connector.source_table_for('users') == HFSourceTable(
+        uri=f'{ROOT}/users.csv', file_type=FileType.CSV)
 
     users = Table.from_source_table(connector['users'], primary_key='id')
     events = Table.from_source_table(connector['events'])

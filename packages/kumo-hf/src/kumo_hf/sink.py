@@ -20,6 +20,7 @@ from kumoapi.plugin import PublishedModel
 from pyarrow.fs import FileSystem, LocalFileSystem
 
 from . import session
+from .errors import writing
 from .location import child, parse
 from .location import path as hub_path
 
@@ -39,13 +40,8 @@ class _Staging(ObjectStoreSinkBackend):
 
 
 class HFSinkBackend(ObjectStoreSinkBackend):
-    r"""Writes Hugging Face Hub buckets as object storage, and repositories
-    one commit per artifact.
-
-    A repository artifact is staged locally and lands as a single commit on
-    the revision's branch, made on top of the commit it was checked against.
-    Overwriting a directory deletes the old one in that same commit.
-    """
+    """Buckets are object storage. A repository artifact is staged locally
+    and lands as one commit on top of the commit it was checked against."""
 
     scheme = 'hf'
     provider = 'Hugging Face'
@@ -55,19 +51,15 @@ class HFSinkBackend(ObjectStoreSinkBackend):
         self._root = None if root is None else parse(root)
         self._token = token
 
-    def __repr__(self) -> str:
-        return f'{type(self).__name__}(root={self._root!r})'
-
     def _location(self, coordinate: str) -> HfUri:
         if self._root is None:
             return parse(coordinate)
-        return (child(self._root, coordinate) if coordinate else self._root)
+        return child(self._root, coordinate) if coordinate else self._root
 
-    def holds_files(self, connector: Any, path: str) -> bool:
+    def holds_files(self, connector, path):
         return self._location(path).is_bucket
 
-    def _destination(self, connector: Any,
-                     coordinate: str) -> Tuple[FileSystem, str]:
+    def _destination(self, connector, coordinate):
         api, filesystem = session.connect(self._token)
         uri = session.pinned(api, self._location(coordinate))
         suffix = '/' if coordinate.endswith('/') else ''
@@ -75,71 +67,58 @@ class HFSinkBackend(ObjectStoreSinkBackend):
 
     def preflight_write_files(self, connector, table_name, write_mode=None):
         if not self.holds_files(connector, table_name):
-            # The repository and its branch must exist before any scoring.
-            self._destination(connector, table_name)
+            self._destination(connector, table_name)  # The branch must exist.
         super().preflight_write_files(connector, table_name, write_mode)
 
-    def _download_file(self, filesystem: Any, source: str,
-                       destination: str) -> None:
+    def _download_file(self, filesystem, source, destination):
         filesystem.handler.fs.get_file(source, destination)
-
-    def write_table(self, connector, table_name, frame,
-                    write_mode=WriteMode.OVERWRITE, project_id=None, *,
-                    export_id=None):
-        if self.holds_files(connector, table_name):
-            return super().write_table(connector, table_name, frame, write_mode,
-                                       project_id, export_id=export_id)
-        return self._commit(
-            table_name, lambda staging, path: staging.write_table(
-                connector, path, frame, write_mode, export_id=export_id))
 
     def write_files(self, connector, table_name, files,
                     write_mode=WriteMode.OVERWRITE, project_id=None, *,
                     export_id=None, extra_columns=None, sidecars={}):
-        if self.holds_files(connector, table_name):
-            return super().write_files(connector, table_name, files, write_mode,
-                                       project_id, export_id=export_id,
-                                       extra_columns=extra_columns,
-                                       sidecars=sidecars)
-        if write_mode is not WriteMode.OVERWRITE:
-            raise NotImplementedError(
-                'A Hugging Face repository has no APPEND output; write to a '
-                'new path.')
+        with writing(table_name):
+            if self.holds_files(connector, table_name):
+                return super().write_files(connector, table_name, files,
+                                           write_mode, project_id,
+                                           export_id=export_id,
+                                           extra_columns=extra_columns,
+                                           sidecars=sidecars)
+            if write_mode is not WriteMode.OVERWRITE:
+                raise NotImplementedError(
+                    'A Hugging Face repository has no APPEND output.')
 
-        def reused(filesystem: FileSystem, head: HfUri) -> Optional[str]:
-            held = export_id and holds_export(filesystem, hub_path(head),
-                                              export_id)
-            return head.to_uri() + '/' if held else None
+            def reused(filesystem, head):
+                held = export_id and holds_export(filesystem, hub_path(head),
+                                                  export_id)
+                return head.to_uri() + '/' if held else None
 
-        return self._commit(
-            table_name, lambda staging, path: staging.write_files(
-                connector, path, files, write_mode, export_id=export_id,
-                extra_columns=extra_columns, sidecars=sidecars), reused)
+            return self._commit(
+                table_name, lambda staging, path: staging.write_files(
+                    connector, path, files, write_mode, export_id=export_id,
+                    extra_columns=extra_columns, sidecars=sidecars), reused)
 
     def publish_model(self, connector, bundle_dir, *, path=None, location=None,
                       metadata={}, metrics={}, project_id=None):
-        if not path or location is not None or self.holds_files(
-                connector, path):
-            return super().publish_model(connector, bundle_dir, path=path,
-                                         location=location, metadata=metadata,
-                                         metrics=metrics, project_id=project_id)
+        with writing(str(path)):
+            if not path or location is not None or self.holds_files(
+                    connector, path):
+                return super().publish_model(connector, bundle_dir, path=path,
+                                             location=location,
+                                             metadata=metadata, metrics=metrics,
+                                             project_id=project_id)
 
-        def reused(filesystem: FileSystem, head: HfUri) -> Optional[str]:
-            held = holds_bundle(filesystem, hub_path(head), bundle_dir)
-            return head.to_uri() if held else None
+            def reused(filesystem, head):
+                held = holds_bundle(filesystem, hub_path(head), bundle_dir)
+                return head.to_uri() if held else None
 
-        uri = self._commit(
-            path, lambda staging, relative: staging.publish_model(
-                connector, bundle_dir, path=relative).version, reused)
+            uri = self._commit(
+                path, lambda staging, relative: staging.publish_model(
+                    connector, bundle_dir, path=relative).version, reused)
         return PublishedModel(name=posixpath.basename(path.rstrip('/')),
                               version=uri, uri=uri, metadata=dict(metadata))
 
-    def _commit(
-        self, coordinate: str, write: Callable[[_Staging, str], str],
-        reused: Callable[[FileSystem, HfUri], Optional[str]] = lambda *_: None
-    ) -> str:
-        """Stage ``write`` locally and land it as one commit; returns the
-        written location pinned to the commit that holds it."""
+    def _commit(self, coordinate: str, write: Callable[[_Staging, str], str],
+                reused: Callable[[FileSystem, HfUri], Optional[str]]) -> str:
         api, filesystem = session.connect(self._token)
         uri = self._location(coordinate)
         head = session.pinned(api, uri)
@@ -148,13 +127,14 @@ class HFSinkBackend(ObjectStoreSinkBackend):
             return existing
         folder = uri.path_in_repo
         suffix = '/' if coordinate.endswith('/') else ''
-        with TemporaryDirectory(prefix='kumo-hf-commit-') as staging:
+        with TemporaryDirectory() as staging:
             written = write(_Staging(staging), (folder or '.') + suffix)
             operations: List[Any] = [
                 CommitOperationAdd(
                     file.relative_to(staging).as_posix(), str(file))
                 for file in sorted(Path(staging).rglob('*')) if file.is_file()
             ]
+            # Overwriting a directory replaces it; the repository root stays.
             if (folder and os.path.isdir(os.path.join(staging, folder))
                     and filesystem.isdir(hub_path(head))):
                 operations.insert(0, CommitOperationDelete(folder + '/'))

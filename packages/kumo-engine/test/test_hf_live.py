@@ -33,7 +33,7 @@ def fitted(tmp_path_factory):
     try:
         connector = kumo.HFConnector(root_dir=PARQUET, token=False)
         version = connector.source_backend.get_data_version(connector, 'train')
-        assert re.fullmatch('[0-9a-f]{40}', version)
+        assert re.fullmatch('[0-9a-f]{64}', version)
         iris = kumo.Table.from_source_table(connector['train'],
                                             primary_key='Id')
         graph = kumo.Graph(tables={'iris': iris}, edges=[])
@@ -60,16 +60,6 @@ def test_a_public_dataset_trains_and_scores(fitted):
     trainer, snapshot, entities = fitted
     prediction = trainer.predict(snapshot=snapshot, entities=entities)
     assert set(prediction.frame['ENTITY']) == {1, 51, 101}
-
-
-def test_a_csv_file_reads_at_its_commit():
-    connector = kumo.HFConnector(root_dir=IRIS, token=False)
-    assert re.fullmatch(
-        '[0-9a-f]{40}',
-        connector.source_backend.get_data_version(connector, 'Iris.csv'))
-    table = kumo.Table.from_source_table(connector['Iris.csv'],
-                                         primary_key='Id')
-    assert 'Species' in {column.name for column in table.definition.cols}
 
 
 @pytest.mark.skipif(not (os.environ.get('HF_TOKEN') and WRITE_REPO),

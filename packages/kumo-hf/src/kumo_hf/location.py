@@ -1,9 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``hf://`` locations in huggingface_hub's own grammar:
-``hf://[models/|datasets/]org/name[@revision][/path]`` and
-``hf://buckets/namespace/name[/path]``."""
 
 import posixpath
 from dataclasses import replace
@@ -24,10 +21,6 @@ def parse(uri: str) -> HfUri:
     return parsed
 
 
-def normalize_root(root: str) -> str:
-    return parse(root).to_uri()
-
-
 def child(base: HfUri, name: str) -> HfUri:
     if any(part in ('', '.', '..') for part in name.rstrip('/').split('/')):
         raise ValueError(f'{name!r} is not a relative path below '
@@ -37,7 +30,6 @@ def child(base: HfUri, name: str) -> HfUri:
 
 
 def path(uri: HfUri) -> str:
-    """The ``HfFileSystem`` path of ``uri``, which names a model repository
-    without its type."""
+    # HfFileSystem names a model repository without its type.
     path = uri.to_uri().removeprefix(PROTOCOL)
     return path.removeprefix('models/') if uri.type == 'model' else path

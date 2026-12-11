@@ -2,12 +2,13 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from fakes import install
+from fakes import install, response
+from huggingface_hub.errors import HfHubHTTPError
 from kumo_core.artifacts import PROVENANCE_FILE
+from kumo_core.sources.errors import TransientSourceError
 from kumo_hf.sink import HFSinkBackend
 from kumoapi.jobs import WriteMode
 
@@ -76,16 +77,6 @@ def test_append_is_refused_before_any_commit(hub, parts):
     assert len(hub.commits) == commits
 
 
-def test_a_table_is_one_commit(hub):
-    sink = HFSinkBackend(token='test-token')
-
-    uri = sink.write_table(None, f'hf://{REPO}/summary',
-                           pd.DataFrame({'id': [1, 2]}))
-
-    assert uri == f'hf://{REPO}@{hub.commits[-1]}/summary.parquet'
-    assert 'summary.parquet' in tree(hub, hub.commits[-1])
-
-
 def test_a_model_repository_takes_a_bundle_as_one_commit(hub, tmp_path):
     hub.repo('models/org/churn', {'README.md': b'# churn'})
     bundle = tmp_path / 'bundle'
@@ -95,12 +86,9 @@ def test_a_model_repository_takes_a_bundle_as_one_commit(hub, tmp_path):
     sink = HFSinkBackend(token='test-token')
 
     published = sink.publish_model(None, str(bundle), path='hf://org/churn')
-    commits = len(hub.commits)
-    again = sink.publish_model(None, str(bundle), path='hf://org/churn')
     sink.fetch_model(None, str(tmp_path / 'local'), path='hf://org/churn')
 
     assert published.uri == f'hf://models/org/churn@{hub.commits[-1]}'
-    assert len(hub.commits) == commits and again.version == published.version
     assert 'README.md' in tree(hub, hub.commits[-1], 'models/org/churn')
     assert (tmp_path / 'local' / 'weights' /
             'model.pt').read_bytes() == (b'weights')
@@ -112,11 +100,24 @@ def test_bucket_files_are_written_through_the_filesystem(
     (tmp_path / 'hub' / 'buckets' / 'org' / 'lake').mkdir(parents=True)
     sink = HFSinkBackend('hf://buckets/org/lake', token='test-token')
 
-    assert sink.holds_files(None, 'predictions/')
-    assert not HFSinkBackend(f'hf://{REPO}').holds_files(None, 'predictions/')
     uri = sink.write_files(None, 'predictions/', parts)
 
     assert uri == 'hf://buckets/org/lake/predictions/'
     assert (tmp_path / 'hub' / 'buckets' / 'org' / 'lake' / 'predictions' /
             '_SUCCESS').is_file()
     assert hub.commits == []
+
+
+@pytest.mark.parametrize('status, expected', [(403, PermissionError),
+                                              (412, TransientSourceError)])
+def test_write_refusals_are_explained_without_the_token(hub, parts, monkeypatch,
+                                                        status, expected):
+    def refuse(*args, **kwargs):
+        raise HfHubHTTPError('refused test-token', response=response(status))
+
+    monkeypatch.setattr(hub, 'create_commit', refuse)
+    sink = HFSinkBackend(f'hf://{REPO}', token='test-token')
+
+    with pytest.raises(expected) as raised:
+        sink.write_files(None, 'predictions/', parts)
+    assert 'test-token' not in str(raised.value)

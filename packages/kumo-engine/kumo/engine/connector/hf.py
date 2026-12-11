@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Local Hugging Face Hub connector."""
 
 from functools import cached_property
 from typing import Literal, Optional, Union
@@ -12,27 +11,19 @@ from kumo.engine.connector.base import Connector
 
 
 class HFConnector(Connector):
-    """Read and write Hugging Face Hub repositories and buckets.
-
-    Install ``kumo-engine[hf]``. Set ``root_dir`` to a dataset or model
-    repository (optionally at a revision) or a bucket, with an optional
-    prefix; table names are then relative paths below it. Leave it None to
-    use full ``hf://`` URIs as table names.
+    """Hugging Face Hub datasets, models and buckets; ``kumo-engine[hf]``.
 
     Args:
-        root_dir: Optional root, for example
-            ``hf://datasets/my-org/my-dataset/data`` or
-            ``hf://buckets/my-org/my-bucket``.
-        token: None uses ``huggingface_hub``'s own resolution (``HF_TOKEN``
-            or a saved login), False reads anonymously, a string is an
-            explicit token.
+        root_dir: e.g. ``hf://datasets/org/name@v1/data``; table names are
+            relative to it. None: table names are full ``hf://`` URIs.
+        token: None uses ``HF_TOKEN`` or a saved login, False is anonymous.
     """
     def __init__(self, *, root_dir: Optional[str] = None,
                  token: Optional[Union[str, bool]] = None) -> None:
         super().__init__()
         if root_dir is not None:
             root_dir = import_provider('kumo_hf.location',
-                                       'hf').normalize_root(root_dir)
+                                       'hf').parse(root_dir).to_uri()
         self._config = HFConnectorConfig(root_dir=root_dir)
         self._token = token
 
@@ -62,6 +53,3 @@ class HFConnector(Connector):
     def source_table_for(self, table_name: str) -> HFSourceTable:
         table = self.source_backend.get_table_config(self, table_name)
         return HFSourceTable(uri=table.uri, file_type=table.file_type)
-
-    def __repr__(self) -> str:
-        return f'{type(self).__name__}(root_dir={self._config.root_dir!r})'

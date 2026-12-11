@@ -26,7 +26,6 @@ class Hub:
         self.root = root
         self.branches: dict = {}
         self.commits: list = []
-        self.resolved = 0
         self.gated: set = set()
 
     def tree(self, repo: str, sha: str) -> Path:
@@ -50,7 +49,6 @@ class Hub:
         return sha
 
     def repo_info(self, repo_id, *, repo_type, revision, expand):
-        self.resolved += 1
         key = (f'{repo_type}s/{repo_id}', revision or 'main')
         if key not in self.branches:
             raise RepositoryNotFoundError('Repository Not Found',
@@ -72,18 +70,10 @@ class Hub:
                     operation.path_or_fileobj).read_bytes()
             else:
                 changes[operation.path_in_repo.rstrip('/')] = None
-        head = self.tree(repo, parent_commit)
-        if all(data is not None and (head / name).is_file() and (
-                head / name).read_bytes() == data
-               for name, data in changes.items()):
-            return SimpleNamespace(oid=parent_commit)  # As the Hub: no-op.
         return SimpleNamespace(oid=self.repo(repo, changes, branch))
 
 
 class HubFileSystem(AbstractFileSystem):
-    """Synchronous, unlike fsspec's DirFileSystem, whose event loop opens a
-    socket pair that the public runner refuses."""
-
     cachable = False
 
     def __init__(self, root: Path) -> None:
@@ -99,10 +89,13 @@ class HubFileSystem(AbstractFileSystem):
             raise FileNotFoundError(path)
         if local.is_dir():
             return {'name': name, 'size': 0, 'type': 'directory'}
-        info = {'name': name, 'size': local.stat().st_size, 'type': 'file'}
-        if name.startswith('buckets/'):
-            info['xet_hash'] = hashlib.sha256(local.read_bytes()).hexdigest()
-        return info
+        content = 'xet_hash' if name.startswith('buckets/') else 'blob_id'
+        return {
+            'name': name,
+            'size': local.stat().st_size,
+            'type': 'file',
+            content: hashlib.sha256(local.read_bytes()).hexdigest(),
+        }
 
     def ls(self, path, detail=True, **kwargs):
         local, name = self._local(path), self._strip_protocol(path).strip('/')

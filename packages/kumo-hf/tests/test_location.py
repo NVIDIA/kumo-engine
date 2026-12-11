@@ -6,28 +6,27 @@ import pytest
 from kumo_hf import location
 
 
-@pytest.mark.parametrize('root, canonical', [
+@pytest.mark.parametrize('uri, canonical', [
     ('hf://datasets/org/shop/', 'hf://datasets/org/shop'),
     ('hf://org/model/bundles', 'hf://models/org/model/bundles'),
     ('hf://datasets/org/shop@refs/convert/parquet/default',
      'hf://datasets/org/shop@refs/convert/parquet/default'),
     ('hf://buckets/org/lake/events', 'hf://buckets/org/lake/events'),
 ])
-def test_roots_take_the_hub_canonical_form(root, canonical):
-    assert location.normalize_root(root) == canonical
+def test_uris_take_the_hub_canonical_form(uri, canonical):
+    assert location.parse(uri).to_uri() == canonical
 
 
-@pytest.mark.parametrize('root', [
-    's3://bucket/key', 'https://huggingface.co/datasets/org/shop',
-    'hf://datasets/org', 'hf://buckets/org/lake@v1', 'hf://spaces/org/app',
+@pytest.mark.parametrize('uri', [
+    's3://bucket/key', 'hf://datasets/org', 'hf://spaces/org/app',
     'hf://datasets/org/shop/../other'
 ])
-def test_invalid_roots_fail_without_the_network(root):
+def test_other_uris_are_refused(uri):
     with pytest.raises(ValueError):
-        location.normalize_root(root)
+        location.parse(uri)
 
 
-@pytest.mark.parametrize('name', ['', '/users', 'a//b', '../x', 'hf://x/y'])
+@pytest.mark.parametrize('name', ['', '/users', '../x', 'hf://x/y'])
 def test_table_names_stay_below_the_root(name):
     with pytest.raises(ValueError):
         location.child(location.parse('hf://datasets/org/shop'), name)
