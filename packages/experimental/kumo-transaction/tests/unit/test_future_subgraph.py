@@ -215,8 +215,11 @@ def test_categorical_kl_averages_observed_groups_and_combines_with_numeric_loss(
     only_categorical = raw.valid.clone()
     only_categorical[:, 0] = False
     torch.testing.assert_close(objective.loss(logits, replace(raw, valid=only_categorical)), kl)
-    zero = objective.loss(logits, replace(raw, valid=torch.zeros_like(raw.valid)))
+    masked_logits = torch.full_like(logits, float("nan"), requires_grad=True)
+    zero = objective.loss(masked_logits, replace(raw, valid=torch.zeros_like(raw.valid)))
     assert zero.requires_grad and zero.item() == 0
+    zero.backward()
+    assert masked_logits.grad is not None and masked_logits.grad.count_nonzero() == 0
 
     bad = raw.valid.clone()
     bad[0, 1] = False

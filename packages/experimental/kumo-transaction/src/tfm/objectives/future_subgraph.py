@@ -73,12 +73,13 @@ class FutureSubgraph:
 
         indices, classes = targets.category_layout
         observed = targets.valid[:, indices[:, 0]]
-        logits = prediction.float()[:, indices].masked_fill(~classes, -torch.inf)
-        log_probs = logits.log_softmax(dim=-1).masked_fill(~classes, 0.0)
+        logits = torch.where(observed[:, :, None], prediction.float()[:, indices], 0.0)
+        log_probs = logits.masked_fill(~classes, -torch.inf).log_softmax(dim=-1)
         probabilities = torch.where(
             classes & observed[:, :, None], targets.values[:, indices].float(), 0.0
         )
-        kl = probabilities * (probabilities.clamp_min(1e-30).log() - log_probs)
+        log_probs = torch.where(probabilities > 0, log_probs, 0.0)
+        kl = torch.special.xlogy(probabilities, probabilities) - probabilities * log_probs
         categorical = kl.sum() / observed.sum().clamp_min(1)
         active = numeric_valid.any().to(numeric.dtype) + observed.any().to(numeric.dtype)
         return (numeric + categorical) / active.clamp_min(1)
