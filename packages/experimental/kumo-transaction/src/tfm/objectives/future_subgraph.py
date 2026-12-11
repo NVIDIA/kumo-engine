@@ -27,6 +27,17 @@ def _hop_columns(columns: tuple[str, ...]) -> tuple[tuple[int, ...], ...]:
 
 
 @dataclass(frozen=True)
+class FutureLossTotals:
+    """Additive loss numerators and counts, one per numeric hop and optional KL term."""
+
+    sums: Tensor
+    counts: Tensor
+
+    def __add__(self, other: FutureLossTotals) -> FutureLossTotals:
+        return FutureLossTotals(self.sums + other.sums, self.counts + other.counts)
+
+
+@dataclass(frozen=True)
 class FutureSubgraph:
     """Predict standardized signed-log aggregates in (t,t+H] from a graph at t.
 
@@ -47,6 +58,10 @@ class FutureSubgraph:
     support_tier: str = field(default="experimental", init=False)
 
     def loss(self, prediction: Tensor, targets: FutureSubgraphTargets) -> Tensor:
+        return self.reduce(self.loss_totals(prediction, targets))
+
+    def loss_totals(self, prediction: Tensor, targets: FutureSubgraphTargets) -> FutureLossTotals:
+        """Return sufficient statistics for the batch or a streamed validation split."""
         targets.assert_validated()
         if prediction.shape != targets.values.shape:
             raise ValueError("FutureSubgraph prediction shape differs from targets")
@@ -59,30 +74,40 @@ class FutureSubgraph:
         diff = torch.where(numeric_valid, prediction[:, :width] - actual, 0.0)
         square = diff.square()
         if self.hop_balanced and width:
-            counts = torch.stack(
-                [numeric_valid[:, cols].sum() for cols in _hop_columns(targets.columns[:width])]
-            )
-            sums = torch.stack(
-                [square[:, cols].sum() for cols in _hop_columns(targets.columns[:width])]
-            )
-            numeric = (sums / counts.clamp_min(1)).sum() / (counts > 0).sum().clamp_min(1)
+            hops = _hop_columns(targets.columns[:width])
+            counts = torch.stack([numeric_valid[:, cols].sum() for cols in hops])
+            sums = torch.stack([square[:, cols].sum() for cols in hops])
         else:
-            numeric = square.sum() / numeric_valid.sum().clamp_min(1)
+            sums, counts = square.sum().reshape(1), numeric_valid.sum().reshape(1)
         if not self.categorical_groups:
-            return numeric
+            return FutureLossTotals(sums, counts)
 
-        indices, classes = targets.category_layout
-        observed = targets.valid[:, indices[:, 0]]
-        logits = torch.where(observed[:, :, None], prediction.float()[:, indices], 0.0)
-        log_probs = logits.masked_fill(~classes, -torch.inf).log_softmax(dim=-1)
-        probabilities = torch.where(
-            classes & observed[:, :, None], targets.values[:, indices].float(), 0.0
+        categorical_sums, categorical_counts = [], []
+        for indices in targets.category_indices:
+            observed = targets.valid[:, indices[:, 0]]
+            logits = torch.where(observed[:, :, None], prediction.float()[:, indices], 0.0)
+            log_probs = logits.log_softmax(dim=-1)
+            probabilities = torch.where(
+                observed[:, :, None], targets.values[:, indices].float(), 0.0
+            )
+            log_probs = torch.where(probabilities > 0, log_probs, 0.0)
+            kl = torch.special.xlogy(probabilities, probabilities) - probabilities * log_probs
+            categorical_sums.append(kl.sum())
+            categorical_counts.append(observed.sum())
+        return FutureLossTotals(
+            torch.cat((sums, torch.stack(categorical_sums).sum().reshape(1))),
+            torch.cat((counts, torch.stack(categorical_counts).sum().reshape(1))),
         )
-        log_probs = torch.where(probabilities > 0, log_probs, 0.0)
-        kl = torch.special.xlogy(probabilities, probabilities) - probabilities * log_probs
-        categorical = kl.sum() / observed.sum().clamp_min(1)
-        active = numeric_valid.any().to(numeric.dtype) + observed.any().to(numeric.dtype)
-        return (numeric + categorical) / active.clamp_min(1)
+
+    def reduce(self, totals: FutureLossTotals) -> Tensor:
+        """Average populated numeric hops and combine active objective families."""
+        averages = totals.sums / totals.counts.clamp_min(1)
+        if not self.categorical_groups:
+            return averages.sum() / (totals.counts > 0).sum().clamp_min(1)
+        numeric_hops = (totals.counts[:-1] > 0).sum()
+        numeric = averages[:-1].sum() / numeric_hops.clamp_min(1)
+        active = (numeric_hops > 0).to(numeric.dtype) + (totals.counts[-1] > 0).to(numeric.dtype)
+        return (numeric + averages[-1]) / active.clamp_min(1)
 
     def target_level(self) -> str:
         return "sequence"

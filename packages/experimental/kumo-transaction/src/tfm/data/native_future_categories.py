@@ -48,16 +48,19 @@ class NativeFutureCategories:
         )
         self.db.execute(
             "CREATE TABLE future_category_vectors (sample_id TEXT PRIMARY KEY, "
-            "values_blob BLOB, valid_blob BLOB)"
+            "indices_blob BLOB, values_blob BLOB)"
         )
         source.assert_direct_sources()
         for table in tables:
             parquet = pq.ParquetFile(source.source.files[table.name])
-            columns = {
-                alias: column
-                for alias, column in table.categorical.items()
-                if self._category_type(parquet.schema_arrow.field(column).type)
-            }
+            columns = table.categorical
+            for alias, column in columns.items():
+                dtype = parquet.schema_arrow.field(column).type
+                if not self._category_type(dtype):
+                    raise ValueError(
+                        f"{table.name}.{alias}: categorical targets require string, boolean, "
+                        f"or integer columns, got {dtype}"
+                    )
             self.fields[table.name] = tuple(columns)
             if not columns:
                 continue
@@ -86,6 +89,7 @@ class NativeFutureCategories:
             pa.types.is_string(dtype)
             or pa.types.is_large_string(dtype)
             or pa.types.is_boolean(dtype)
+            or pa.types.is_integer(dtype)
         )
 
     def collect(self, sample_id: str, prefix: str, table: str) -> None:
@@ -117,16 +121,16 @@ class NativeFutureCategories:
             raise ValueError(
                 "Categorical KL needs a future terminal group with multiple training categories"
             )
+        self._stops = np.cumsum(self.widths, dtype=np.int64)
         self._materialize_vectors()
 
     def _materialize_vectors(self) -> None:
         offset = 0
-        layout: dict[str, tuple[int, int, Mapping[str, int]]] = {}
+        layout: dict[str, tuple[int, Mapping[str, int]]] = {}
         for vocabulary in self.vocabularies:
             stop = offset + len(vocabulary.categories) + 1
             layout[vocabulary.group] = (
-                offset,
-                stop,
+                stop - 1,
                 {value: i for i, value in enumerate(vocabulary.categories, offset)},
             )
             offset = stop
@@ -138,35 +142,48 @@ class NativeFutureCategories:
                 "ORDER BY v.sample_id,c.output_group,c.value"
             )
             for sample_id, entries in groupby(rows, key=lambda row: row[0]):
-                values = np.zeros(offset, dtype=np.float64)
-                valid = np.zeros(offset, dtype=np.bool_)
-                for _, group, value, count in entries:
-                    if group in layout:
-                        start, stop, slots = layout[group]
-                        values[slots.get(value, stop - 1)] += count
-                        valid[start:stop] = True
-                for start, stop, _ in layout.values():
-                    if valid[start]:
-                        values[start:stop] /= values[start:stop].sum()
+                indices: list[int] = []
+                values: list[float] = []
+                for group, members in groupby(entries, key=lambda row: row[1]):
+                    if group not in layout:
+                        continue
+                    unseen, slots = layout[group]
+                    counts: dict[int, int] = {}
+                    for _, _, value, count in members:
+                        slot = slots.get(value, unseen)
+                        counts[slot] = counts.get(slot, 0) + count
+                    total = sum(counts.values())
+                    indices.extend(counts)
+                    values.extend(count / total for count in counts.values())
                 self.db.execute(
                     "INSERT INTO future_category_vectors VALUES (?,?,?)",
-                    (sample_id, values.astype(np.float32).tobytes(), valid.tobytes()),
+                    (
+                        sample_id,
+                        np.asarray(indices, dtype=np.int64).tobytes(),
+                        np.asarray(values, dtype=np.float32).tobytes(),
+                    ),
                 )
 
     def read(
         self, reader: sqlite3.Connection, sample_ids: tuple[str, ...]
     ) -> tuple[Tensor, Tensor]:
-        values, valid = [], []
-        for sample_id in sample_ids:
+        """Expand only the requested minibatch; disk rows contain nonzero entries."""
+        values = np.zeros((len(sample_ids), int(self._stops[-1])), dtype=np.float32)
+        valid = np.zeros_like(values, dtype=np.bool_)
+        for i, sample_id in enumerate(sample_ids):
             row = reader.execute(
-                "SELECT values_blob,valid_blob FROM future_category_vectors WHERE sample_id=?",
+                "SELECT indices_blob,values_blob FROM future_category_vectors WHERE sample_id=?",
                 (sample_id,),
             ).fetchone()
             if row is None:
                 raise ValueError("Categorical future vector is missing for the requested anchor")
-            values.append(torch.frombuffer(bytearray(row[0]), dtype=torch.float32))
-            valid.append(torch.frombuffer(bytearray(row[1]), dtype=torch.bool))
-        return torch.stack(values), torch.stack(valid)
+            indices = np.frombuffer(row[0], dtype=np.int64)
+            values[i, indices] = np.frombuffer(row[1], dtype=np.float32)
+            groups = np.unique(np.searchsorted(self._stops, indices, side="right"))
+            for group in groups:
+                start = 0 if group == 0 else self._stops[group - 1]
+                valid[i, start : self._stops[group]] = True
+        return torch.from_numpy(values), torch.from_numpy(valid)
 
     @property
     def widths(self) -> tuple[int, ...]:

@@ -349,9 +349,7 @@ class FutureSubgraphTargets(ValidatedBatch):
     categorical tail. A group is either wholly masked or a probability vector.
     """
 
-    execution_fields: ClassVar[frozenset[str]] = frozenset(
-        ("values", "valid", "_category_indices", "_category_classes")
-    )
+    execution_fields: ClassVar[frozenset[str]] = frozenset(("values", "valid", "category_indices"))
 
     anchors: tuple[GraphAnchor, ...]
     values: Tensor
@@ -363,8 +361,7 @@ class FutureSubgraphTargets(ValidatedBatch):
     partition_end_us: int
     categorical_groups: tuple[int, ...] = ()
 
-    _category_indices: Tensor | None = field(init=False, repr=False, default=None)
-    _category_classes: Tensor | None = field(init=False, repr=False, default=None)
+    category_indices: tuple[Tensor, ...] = field(init=False, repr=False, default=())
     _valid_count: int = field(init=False, repr=False, default=0)
 
     def __post_init__(self) -> None:
@@ -412,30 +409,28 @@ class FutureSubgraphTargets(ValidatedBatch):
             raise ValueError(
                 "Categorical group widths must fit the target columns and have at least two classes"
             )
-        widths = torch.tensor(sizes)
-        starts = widths.cumsum(0) - widths + self.numeric_width
-        positions = torch.arange(max(sizes))
-        classes = positions < widths[:, None]
-        indices = starts[:, None] + torch.where(classes, positions, 0)
-        observed = self.valid[:, starts]
-        if not torch.equal(self.valid[:, indices] & classes, observed[:, :, None] & classes):
-            raise ValueError("A categorical group must be wholly valid or wholly masked")
-        probabilities = torch.where(observed[:, :, None] & classes, self.values[:, indices], 0.0)
-        if bool((probabilities < 0).any()) or not torch.allclose(
-            probabilities.sum(dim=-1).float(), observed.float(), atol=1e-6, rtol=0
-        ):
-            raise ValueError(
-                "Observed categorical future targets must sum to one and be nonnegative"
-            )
-        object.__setattr__(self, "_category_indices", indices)
-        object.__setattr__(self, "_category_classes", classes)
-
-    @property
-    def category_layout(self) -> tuple[Tensor, Tensor]:
-        """Execution indices and supported classes for the categorical tail."""
-        if self._category_indices is None or self._category_classes is None:
-            raise ValueError("This batch has no categorical distributions")
-        return self._category_indices, self._category_classes
+        by_width: dict[int, list[int]] = {}
+        start = self.numeric_width
+        for width in sizes:
+            by_width.setdefault(width, []).append(start)
+            start += width
+        buckets = tuple(
+            torch.tensor(starts)[:, None] + torch.arange(width)
+            for width, starts in by_width.items()
+        )
+        for indices in buckets:
+            valid = self.valid[:, indices]
+            observed = valid[:, :, :1]
+            if not torch.equal(valid, observed.expand_as(valid)):
+                raise ValueError("A categorical group must be wholly valid or wholly masked")
+            probabilities = torch.where(valid, self.values[:, indices], 0.0)
+            if bool((probabilities < 0).any()) or not torch.allclose(
+                probabilities.sum(dim=-1).float(), observed.squeeze(-1).float(), atol=1e-6, rtol=0
+            ):
+                raise ValueError(
+                    "Observed categorical future targets must sum to one and be nonnegative"
+                )
+        object.__setattr__(self, "category_indices", buckets)
 
     @property
     def valid_count(self) -> int:

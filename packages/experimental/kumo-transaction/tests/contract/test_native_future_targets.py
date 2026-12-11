@@ -235,7 +235,10 @@ def test_late_terminal_observation_delays_target_instead_of_erasing_event(
             cache.close()
 
 
-def test_categorical_counts_use_future_windows_and_train_only_vocabularies(tmp_path):
+@pytest.mark.parametrize("categorical_only", [False, True])
+def test_categorical_counts_use_future_windows_and_train_only_vocabularies(
+    tmp_path, categorical_only
+):
     from datetime import timedelta
 
     import pyarrow as pa
@@ -256,6 +259,14 @@ def test_categorical_counts_use_future_windows_and_train_only_vocabularies(tmp_p
         ("validation", 16, "fuel"),
         ("validation", 18, "new"),
     ]
+    if categorical_only:
+        rows = [
+            ("train-a", 11, "fuel"),
+            ("train-b", 12, "grocery"),
+            ("validation", 16, "fuel"),
+            ("validation", 18, "new"),
+        ]
+    codes = {"fuel": 1, "grocery": 2, "new": 3, "past": 4, "too-late": 5}
     pq.write_table(pa.table({"id": list(owners)}), tmp_path / "owners.parquet")
     pq.write_table(
         pa.table(
@@ -263,7 +274,7 @@ def test_categorical_counts_use_future_windows_and_train_only_vocabularies(tmp_p
                 "id": list(range(len(rows))),
                 "owner": [owner for owner, _, _ in rows],
                 "at": [start + timedelta(seconds=second) for _, second, _ in rows],
-                "category": [value for _, _, value in rows],
+                "category": [codes.get(value) for _, _, value in rows],
             }
         ),
         tmp_path / "events.parquet",
@@ -314,13 +325,22 @@ def test_categorical_counts_use_future_windows_and_train_only_vocabularies(tmp_p
             cache.prepare()
             transform = cache.fit()
             assert cache.categories is not None
-            assert cache.categories.vocabularies[0].categories == ("fuel", "grocery")
+            assert cache.categories.vocabularies[0].categories == ("1", "2")
             normalized_target = cache.normalized(anchors, transform)
             assert normalized_target.categorical_groups == (3,)
-            assert normalized_target.columns[0].endswith("/count")
+            width = normalized_target.numeric_width
+            assert width == int(not categorical_only)
             expected = torch.tensor(
-                [[1 / 3, 2 / 3, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 0.0]]
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 0.0]]
+                if categorical_only
+                else [[1 / 3, 2 / 3, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 0.0]]
             )
-            torch.testing.assert_close(normalized_target.values[:, 1:], expected)
-            assert normalized_target.valid[:, 1:].tolist() == [[True] * 3] * 3 + [[False] * 3]
+            torch.testing.assert_close(normalized_target.values[:, width:], expected)
+            assert normalized_target.valid[:, width:].tolist() == [[True] * 3] * 3 + [[False] * 3]
+            lengths = dict(
+                normalized.connection.execute(
+                    "SELECT sample_id,length(indices_blob) FROM future_category_vectors"
+                )
+            )
+            assert lengths["empty"] == 0 and lengths["validation"] == 16
             assert normalized_target.available_us.tolist() == [end] * len(anchors)

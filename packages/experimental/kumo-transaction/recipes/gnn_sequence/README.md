@@ -51,7 +51,8 @@ configuration, and cross-owner graph access policy as the
 [graph-only recipe](../gnn_encoder/README.md#task-and-data-assumptions).
 The default and smoke configs use binary supervision in both recipes.
 The `pretrain` and `pretrain_smoke` variants select FutureSubgraph for the GNN
-stage while the hybrid objective remains binary. Both recipes include the same sequence-only baseline.
+stage with hop-balanced numeric loss and categorical KL. The hybrid objective
+is binary. Both recipes include the same sequence-only baseline.
 No task labels or profile attributes become graph input features.
 
 ```bash

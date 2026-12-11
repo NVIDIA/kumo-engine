@@ -24,6 +24,7 @@ def config_for(book):
         horizon_days=1,
         observed_through="2024-01-30T12:00:00Z",
     )
+    raw["training"]["future_subgraph_categorical_kl"] = False
     raw["training"]["max_steps"] = 1
     raw["sequence_training"]["max_steps"] = 1
     return raw
@@ -152,11 +153,9 @@ def test_native_pretrain_with_hop_balance_and_categorical_kl(tmp_path):
     pytest.importorskip("kumo.pytorch.api")
     pytest.importorskip("kumo_core.modeling.gnn.hetero")
     raw = yaml.safe_load(Path("recipes/gnn_encoder/config.pretrain_only_smoke.yaml").read_text())
-    raw["training"].update(
-        future_subgraph_hop_balanced=True,
-        future_subgraph_categorical_kl=True,
-        max_steps=1,
-    )
+    assert raw["training"]["future_subgraph_hop_balanced"]
+    assert raw["training"]["future_subgraph_categorical_kl"]
+    raw["training"]["max_steps"] = 1
     path = tmp_path / "categorical.yaml"
     path.write_text(yaml.safe_dump(raw))
     result = run_command("train", config_path=path, run_dir=tmp_path / "train", device="cpu")

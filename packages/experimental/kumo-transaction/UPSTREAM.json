@@ -184,6 +184,7 @@
     "tests/contract/test_flat_encoder.py",
     "tests/contract/test_flat_token_cache.py",
     "tests/contract/test_fraud_probe_windows.py",
+    "tests/contract/test_graph_architectures.py",
     "tests/contract/test_identity_theft_splice.py",
     "tests/contract/test_native_loaders.py",
     "tests/contract/test_probe_split_integrity.py",
@@ -838,6 +839,8 @@
     "scripts/native-build-constraints.txt": "Pin isolated wheel-build tools; source/runtime dependency pins remain unchanged.",
     "src/tfm/data/native_index.py": "Build canonical recent ordering with existing native integer secondary sort keys; preserve typed index bindings, clocks and owned lifecycle.",
     "tests/contract/test_native_canonical_paths.py": "Synthetic native/reference coverage for canonical boundary ties, composite keys, fixed incoming/outgoing path unions, self-links, cutoffs and exact clock bounds.",
-    "src/tfm/data/native_future_categories.py": "Native FutureSubgraph category counts and train-only vocabularies implemented in Engine."
+    "src/tfm/data/native_future_categories.py": "Native FutureSubgraph category counts and train-only vocabularies implemented in Engine.",
+    "notebooks/gnn_encoder/README.md": "Synthetic CPU notebook for native FutureSubgraph pretraining developed in Engine.",
+    "notebooks/gnn_encoder/01_future_subgraph_pretraining.ipynb": "Synthetic CPU notebook for native FutureSubgraph pretraining developed in Engine."
   }
 }

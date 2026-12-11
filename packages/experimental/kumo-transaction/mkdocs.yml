@@ -90,6 +90,9 @@ nav:
           - notebooks/pragmatiq/04_readout_and_adaptation.ipynb
           - notebooks/pragmatiq/05_scaling_up.ipynb
           - notebooks/pragmatiq/06_swap_one_slot.ipynb
+      - Graph encoder:
+          - notebooks/gnn_encoder/README.md
+          - notebooks/gnn_encoder/01_future_subgraph_pretraining.ipynb
       - Concepts:
           - docs/concepts/building-blocks.md
           - docs/concepts/transaction-sequences.md

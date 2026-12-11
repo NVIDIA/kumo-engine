@@ -18,7 +18,9 @@ from tfm.data.adapters.result import AdapterResult
 ORIGIN = datetime(2024, 1, 1, tzinfo=UTC)
 
 
-def _schema() -> tuple[tuple[RelationalTable, ...], tuple[RelationalForeignKey, ...]]:
+def _schema(
+    *, categorical_targets: bool = False
+) -> tuple[tuple[RelationalTable, ...], tuple[RelationalForeignKey, ...]]:
     return (
         (
             RelationalTable("entities", ("id",), immutable=True),
@@ -27,6 +29,7 @@ def _schema() -> tuple[tuple[RelationalTable, ...], tuple[RelationalForeignKey, 
                 "activity",
                 ("id",),
                 numeric={"amount": "value"},
+                categorical={"channel": "channel"} if categorical_targets else {},
                 event_time="at",
                 available_at="known",
             ),
@@ -66,6 +69,7 @@ def _records(config: DataConfig) -> Iterator[tuple[str, dict[str, Any]]]:
                     "at": ORIGIN + timedelta(days=day),
                     "known": ORIGIN + timedelta(days=day),
                     "value": float((i + 1) * (j + 1)),
+                    "channel": "online" if (i + j) % 2 else "in_person",
                 },
             )
         if config.load_labels:
@@ -110,7 +114,7 @@ def source_files(config: DataConfig, *, seed: int, fixture_dir: Path) -> TableSo
     import pyarrow.parquet as pq
 
     del seed
-    tables, roles = _schema()
+    tables, roles = _schema(categorical_targets=True)
     timestamp = pa.timestamp("us", tz="UTC")
     schemas = {
         "entities": pa.schema([("id", pa.string())]),
@@ -129,6 +133,7 @@ def source_files(config: DataConfig, *, seed: int, fixture_dir: Path) -> TableSo
                 ("at", timestamp),
                 ("known", timestamp),
                 ("value", pa.float64()),
+                ("channel", pa.string()),
             ]
         ),
         "outcomes": pa.schema(

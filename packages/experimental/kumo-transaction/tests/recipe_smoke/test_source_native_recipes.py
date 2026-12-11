@@ -415,6 +415,8 @@ def test_downstream_reuse_needs_only_its_bundled_encoder_weights(loader, tmp_pat
         Path("recipes/relational_inputs/config.encoder_pretrain_smoke.yaml").read_text()
     )
     config["data"]["loader"] = loader
+    if loader == "python":
+        config["training"]["future_subgraph_categorical_kl"] = False
     pretrain_path = tmp_path / "pretrain.yaml"
     pretrain_path.write_text(yaml.safe_dump(config))
     pretrain = run_command(
@@ -658,6 +660,9 @@ def test_legacy_native_sequence_controls_keep_aligned_combined_probes(
     monkeypatch.setattr(native, "fit_predict_probe", capture_probe)
     config = yaml.safe_load(Path("recipes/gnn_sequence/config.pretrain_smoke.yaml").read_text())
     config["training"].update(objective=objective, max_steps=1)
+    if objective == "binary":
+        config["training"]["future_subgraph_hop_balanced"] = False
+        config["training"]["future_subgraph_categorical_kl"] = False
     config["sequence_training"]["max_steps"] = 1
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))

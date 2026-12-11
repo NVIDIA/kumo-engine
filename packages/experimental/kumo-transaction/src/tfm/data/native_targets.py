@@ -261,19 +261,25 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
     ) -> FutureSubgraphTargets:
         """Apply numeric scaling and append detached categorical probabilities."""
         with self._lock:
-            numeric = transform.apply(self._read(anchors))
+            raw = self._read(anchors)
             if self.categories is None:
-                return numeric
+                return transform.apply(raw)
             if not self.categories.widths:
                 raise ValueError("Fit categorical future targets before reading them")
             values, valid = self.categories.read(
                 self._reader(), tuple(anchor.sample_id for anchor in anchors)
             )
+            columns = self.categories.columns
+            if transform.selected:
+                numeric = transform.apply(raw)
+                values = torch.cat((numeric.values, values), dim=1)
+                valid = torch.cat((numeric.valid, valid), dim=1)
+                columns = numeric.columns + columns
             return replace(
-                numeric,
-                values=torch.cat((numeric.values, values), dim=1),
-                valid=torch.cat((numeric.valid, valid), dim=1),
-                columns=numeric.columns + self.categories.columns,
+                raw,
+                values=values,
+                valid=valid,
+                columns=columns,
                 categorical_groups=self.categories.widths,
             )
 
@@ -345,10 +351,10 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             variance += torch.where(batch.valid, (x - mean).square(), 0.0).sum(0)
         variance /= count.clamp_min(1)
         selected = ((count >= 2) & (variance.sqrt() > 1e-6)).nonzero().flatten()
-        if not selected.numel():
-            raise ValueError("FutureSubgraph has no nonconstant training targets")
         if self.categories is not None:
             self.categories.fit((split,) if isinstance(split, str) else split)
+        elif not selected.numel():
+            raise ValueError("FutureSubgraph has no nonconstant training targets")
         return FutureTargetTransform(
             self.columns,
             tuple(selected.tolist()),

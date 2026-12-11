@@ -230,11 +230,10 @@ class GNNEncoderModel(nn.Module):
         out = ModelOutput(
             hidden_states=z[:, None], embeddings=z, predictions={self.objective.name: prediction}
         )
+        if isinstance(batch, GraphTrainingBatch) and batch.targets.columns != self.target_columns:
+            raise ValueError("FutureSubgraph training needs aligned targets with matching columns")
         if compute_loss:
-            if (
-                not isinstance(batch, GraphTrainingBatch)
-                or batch.targets.columns != self.target_columns
-            ):
+            if not isinstance(batch, GraphTrainingBatch):
                 raise ValueError(
                     "FutureSubgraph training needs aligned targets with matching columns"
                 )

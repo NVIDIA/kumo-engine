@@ -247,3 +247,23 @@ def test_future_loss_options_are_opt_in_and_validate_native_categorical_support(
         graph_config({**raw, "data": {"loader": "python"}})
     with pytest.raises(ValidationError, match="training.objective: future_subgraph"):
         graph_config({"training": {"future_subgraph_hop_balanced": True}})
+
+
+def test_categorical_layout_size_is_sum_of_unequal_vocabulary_widths() -> None:
+    raw = target()
+    widths = (1024,) + (3,) * 100
+    values = torch.zeros((3, sum(widths)))
+    groups = torch.tensor((0,) + widths[:-1]).cumsum(0)
+    values[:, groups] = 1
+    mixed = replace(
+        raw,
+        columns=tuple(str(i) for i in range(sum(widths))),
+        values=values,
+        valid=torch.ones_like(values, dtype=torch.bool),
+        categorical_groups=widths,
+    )
+    assert [indices.shape for indices in mixed.category_indices] == [(1, 1024), (100, 3)]
+    assert sum(indices.numel() for indices in mixed.category_indices) == sum(widths)
+    expected = (torch.tensor(1024.0).log() + 100 * torch.tensor(3.0).log()) / 101
+    objective = FutureSubgraph(categorical_groups=widths)
+    torch.testing.assert_close(objective.loss(torch.zeros_like(values), mixed), expected)

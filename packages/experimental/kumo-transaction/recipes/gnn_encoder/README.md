@@ -50,8 +50,8 @@ future normalization, or historical SSL windows are required. The sequence-only
 control trains on the same labels and owner splits without any GNN modules.
 
 Optional FutureSubgraph pretraining uses three historical anchors on training owners. A separate owner
-subset and later historical anchor select the checkpoint by valid-entry-weighted
-self-supervised loss. The historical boundary and all sample mappings are saved.
+subset and later historical anchor select the checkpoint using the loss
+reduced across the full validation split. The historical boundary and all sample mappings are saved.
 In that mode the sequence baseline uses next-event training and its tokenizer
 fits only the earliest historical training anchor. In supervised mode the
 tokenizer fits only training owners at the task cutoff.
@@ -98,9 +98,9 @@ intended for small samples.
 
 ## FutureSubgraph loss options
 
-Enable hop balancing in any FutureSubgraph graph stage. Enable categorical KL
-with the native `kumo_pytorch` loader and observed string or boolean fields in
-the source's categorical allowlists.
+The FutureSubgraph recipe configs enable both hop balancing and categorical KL.
+Categorical KL uses the native `kumo_pytorch` loader and observes string,
+boolean, or integer fields in the source's categorical allowlists.
 
 ```yaml
 training:
@@ -119,8 +119,11 @@ manifest records the fitted vocabularies. The loss averages KL over observed
 example/group pairs and gives the numeric and categorical terms equal weight
 when both are available.
 
-Both options are opt-in. The head-free encoder still consumes only historical
-graph features.
+The categorical cache stores nonzero probabilities and expands one minibatch at
+a time. Checkpoint selection sums valid errors and counts over the full
+validation split before averaging hops and categorical groups. To use the Python
+reference loader, set `future_subgraph_categorical_kl: false`.
+The head-free encoder consumes only historical graph features.
 
 ## Minimal composition
 
