@@ -79,11 +79,34 @@ class Provenance:
     edges link each node to its parent. Only ``topology="sampled"`` records
     discovery, so under ``"relations"`` ``hop`` and ``path`` are null.
 
+    ``values`` maps each entity value an entity input reads, and every value a
+    derived one is computed from, to an Arrow table with one row per sample
+    describing the rows that define it, rather than listing them:
+
+    - ``kind``: ``field``, ``aggregate``, ``compare``, ``derived`` or
+      ``constant``.
+    - ``table``, ``path``: the table read and the relations followed from the
+      sample entity to reach it.
+    - ``key``: the sample entity's primary key, in its declared Arrow type,
+      where ``path`` starts.
+    - ``column``, ``operation``: the column read and its reduction,
+      comparison or derived operation.
+    - ``filters``: the declared row filters, as text, plus the anchor-time
+      test of an active interval (`Rows.active`).
+    - ``group_by``: grouping keys, innermost first, for a grouped aggregate.
+    - ``start``, ``stop``: the time window on ``window_column``, in
+      ``Batch.metadata["timestamp_unit"]``; ``start`` is exclusive, ``stop``
+      inclusive, and null means open. Rows without a window use the table's
+      clock up to the sample time, as row selection does.
+    - ``inputs``: the values a ``compare`` or ``derived`` value is computed from.
+
     :param events: per event input, an Arrow table of source rows.
     :param tokens: per token input, the field each token encodes.
     :param nodes: per graph input and node table, an Arrow table of nodes.
+    :param values: per entity value, an Arrow table of its defining query.
     """
 
     events: Mapping[str, Any] = field(default_factory=dict)
     tokens: Mapping[str, TokenProvenance] = field(default_factory=dict)
     nodes: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    values: Mapping[str, Any] = field(default_factory=dict)

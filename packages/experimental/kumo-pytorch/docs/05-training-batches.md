@@ -322,6 +322,17 @@ order of `inputs[name]["nodes"][table]`, with its `sample` and `key`. With
 seed. These are discovery hops, not shortest-path distances. The `relations`
 topology keeps no discovery order, so `hop` and `path` are null there.
 
+`provenance.values` covers entity values. Each value an entity input reads,
+and each value a derived one depends on, gets a table with one row per sample.
+The row describes the query that defines the value: `kind` (`field`,
+`aggregate`, `compare`, `derived` or `constant`), the `table` and relation
+`path` followed from the entity `key`, the `column` and `operation`, any
+`filters` (including an active-interval test) and `group_by` keys, and the
+absolute time window, from `start` (exclusive) to `stop` (inclusive). Rows
+declared without a window get the table's clock up to the sample time, as row
+selection does. For example, counting the source rows in that window that
+pass the filters reproduces a `count`.
+
 `task.source_rows(batch, sample=...)` reads back the stored rows that
 provenance names for one sample, as an Arrow table per source table:
 
