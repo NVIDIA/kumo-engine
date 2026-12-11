@@ -17,10 +17,7 @@ import torch
 from diskgraph.sampling_options import SamplingOptions
 from diskgraph.sampling_plan import SamplingPlan
 from kumo_core.diskgraph import ray_sampling
-from kumo_core.diskgraph.batch_contract import (
-    BatchRequest,
-    HeteroBatchPayload,
-)
+from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.lightning_data import (
     DiskgraphTaskBatchIterable,
     RemoteDataLoader,
@@ -35,7 +32,7 @@ ray = pytest.importorskip("ray")
 
 @dataclass(eq=False)
 class _Ref:
-    value: HeteroBatchPayload | None
+    value: HeteroData | None
     ordinal: int = -1
 
 
@@ -122,7 +119,7 @@ class _Transport:
             self.changed.notify_all()
         return _Ref(graph, request.batch_ordinal)
 
-    def get(self, ref: _Ref, **_options: object) -> HeteroBatchPayload | None:
+    def get(self, ref: _Ref, **_options: object) -> HeteroData | None:
         if ref.value is not None:
             if self.failure is not None:
                 raise self.failure
@@ -358,7 +355,7 @@ def test_confirmed_transport_loss_retries_same_request(
         transport: _Transport,
         ref: _Ref,
         **options: object,
-    ) -> HeteroBatchPayload | None:
+    ) -> HeteroData | None:
         if ref.value is not None and not lost:
             lost.append(ref.ordinal)
             if failure == "actor":

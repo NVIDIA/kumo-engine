@@ -13,7 +13,7 @@ from threading import Event, Lock, Semaphore, Thread
 
 from torch_geometric.data import HeteroData
 
-from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
+from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.ray_sampling import (
     RayBackendConfig,
     SamplingUnavailableError,
@@ -47,7 +47,7 @@ class _RemoteIterator(Iterator[HeteroData]):
         self._iteration_lock = Lock()
         self._close_complete = False
         self._drain_error: Exception | None = None
-        self._ready: Queue[HeteroBatchPayload | Exception | None] = Queue()
+        self._ready: Queue[HeteroData | Exception | None] = Queue()
         self._dispatcher = Thread(
             target=self._dispatch, name="remote-sampling-receiver", daemon=True
         )
@@ -98,7 +98,7 @@ class _RemoteIterator(Iterator[HeteroData]):
     def _dispatch(self) -> None:
         from ray import ObjectRef
 
-        pending: dict[ObjectRef[HeteroBatchPayload], tuple[BatchRequest, int]] = {}
+        pending: dict[ObjectRef[HeteroData], tuple[BatchRequest, int]] = {}
         retries: deque[tuple[BatchRequest, int]] = deque()
         exhausted = False
         # Uncaught thread failures would otherwise look like normal exhaustion.

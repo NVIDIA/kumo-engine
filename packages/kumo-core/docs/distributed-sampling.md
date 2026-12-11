@@ -51,8 +51,8 @@ Actor restart and automatic method retries are disabled.
 
 ## Requests and consumption
 
-`batch_contract.py` defines explicit seed requests,
-and `HeteroBatchPayload`, an alias for `HeteroData` (request wire version 6). DiskGraph owns sampling configuration and raw runtime
+`batch_contract.py` defines explicit seed requests (request wire version 6).
+Samplers return `HeteroData` directly. DiskGraph owns sampling configuration and raw runtime
 records; kumo-core defines no duplicate native batch schemas or JSON option
 adapters. Manifest digests stay directly in replica/backend configuration and
 are not repeated in batch requests. Local manifests are verified during initialization.
