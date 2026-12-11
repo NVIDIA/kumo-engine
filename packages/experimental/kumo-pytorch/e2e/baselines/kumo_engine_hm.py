@@ -51,6 +51,7 @@ from kumo.engine import (
     configure,
 )
 from kumoapi.graph import Edge
+from kumoapi.jobs import WriteMode
 from kumoapi.json_serde import from_json
 from kumoapi.model_plan import ModelPlan, TrainingTableGenerationPlan
 from kumoapi.train import TrainingTableSpec
@@ -139,7 +140,11 @@ def pql_label_agreement(
         snapshot, plan=TrainingTableGenerationPlan(split=split, timeframe_step=7)
     )
     export_dir.mkdir(parents=True, exist_ok=True)
-    generated.export(TrainingTableOutputConfig(FileConnector(root_dir=str(export_dir)), "pql"))
+    generated.export(
+        TrainingTableOutputConfig(
+            FileConnector(root_dir=str(export_dir)), "pql", write_mode=WriteMode.OVERWRITE
+        )
+    )
     pql = pd.concat(
         pd.read_parquet(part) for part in sorted((export_dir / "pql").glob("*.parquet"))
     )

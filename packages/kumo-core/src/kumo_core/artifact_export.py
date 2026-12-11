@@ -12,10 +12,11 @@ what they write with and how they classify a refusal; they must not differ in
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import warnings
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
@@ -144,6 +145,41 @@ class ArtifactDestinationConflict(ValueError):
     """A directory belongs to another export."""
 
 
+class Occupant(enum.Enum):
+    """What a directory destination holds, judged by its export marker."""
+    NOTHING = 'empty'
+    THIS_EXPORT = 'this'
+    EARLIER_EXPORT = 'kumo'
+    FOREIGN = 'foreign'
+
+
+def directory_occupant(output_dir, *, fs,
+                       identity: Optional[str]) -> Occupant:
+    """Who owns :obj:`output_dir`.
+
+    Ownership is the marker, not completion: a directory this export began
+    and did not finish is still its own. A marker that exists but cannot be
+    read raises.
+    """
+    import os.path as osp
+    if not fs.exists(output_dir) or not fs.listdir(output_dir, max_items=1):
+        return Occupant.NOTHING
+    marker_path = osp.join(output_dir, EXPORT_MARKER_NAME)
+    if not fs.exists(marker_path):
+        return Occupant.FOREIGN
+    marker = fs.read_text(marker_path)
+    return (Occupant.THIS_EXPORT if identity is not None
+            and marker == export_marker(identity) else Occupant.EARLIER_EXPORT)
+
+
+def foreign_files_conflict(uri: str, name: str) -> ArtifactDestinationConflict:
+    """Refuse :obj:`uri`, which holds files without an export marker."""
+    return ArtifactDestinationConflict(
+        f"Output directory '{uri}' holds files Kumo didn't write. Export to "
+        f"a folder of its own, such as '{name.rstrip('/')}/kumo-export/', "
+        f"or remove them.")
+
+
 def copy_selected_parquet_files(files, output_path, *, fs):
     """Hosted selected-file copying, with bounded transfer concurrency."""
     import os.path as osp
@@ -168,20 +204,16 @@ def prepare_export_destination(output_path, *, output_is_dir, file_type, fs,
         output_dir = osp.dirname(output_path) + '/'
     output_path_exists = False
     if output_is_dir:
-        marker_path = osp.join(output_dir, EXPORT_MARKER_NAME)
-        marker = export_marker(identity)
-        if fs.exists(output_dir):
-            entries = fs.listdir(output_dir, max_items=1)
-            if entries and (not fs.exists(marker_path)
-                            or fs.read_text(marker_path) != marker):
-                raise ArtifactDestinationConflict(
-                    f"Output directory '{output_dir}' already contains "
-                    'data from another export. Choose an empty destination path.'
-                )
-            output_path_exists = True
+        occupant = directory_occupant(output_dir, fs=fs, identity=identity)
+        if occupant in (Occupant.EARLIER_EXPORT, Occupant.FOREIGN):
+            raise ArtifactDestinationConflict(
+                f"Output directory '{output_dir}' already contains "
+                'data from another export. Choose an empty destination path.')
+        output_path_exists = occupant is Occupant.THIS_EXPORT
     fs.makedirs(output_dir, exist_ok=True)
     if output_is_dir:
-        fs.write_text(marker_path, marker)
+        fs.write_text(osp.join(output_dir, EXPORT_MARKER_NAME),
+                      export_marker(identity))
         success_path = osp.join(output_dir, '_SUCCESS')
         if fs.exists(success_path):
             fs.rm(success_path)

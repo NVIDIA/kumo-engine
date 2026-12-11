@@ -23,11 +23,11 @@ class ADLSSinkBackend(ADLSSessions, ObjectStoreSinkBackend):
     source_type = DataSourceType.ADLS
 
     def preflight_write_files(self, connector, table_name,
-                              write_mode=None):
+                              write_mode=None, *, export_id=None):
         """Validate configuration locally, then check destination occupancy.
 
-        Path and identity validation precede Azure access. The default file
-        policy may list the destination before prediction work begins.
+        Path and identity validation precede Azure access. A directory
+        destination is listed before prediction work begins.
         """
         # None requests the default file policy; OVERWRITE permits replacement.
         if write_mode not in (None, WriteMode.OVERWRITE):
@@ -37,9 +37,10 @@ class ADLSSinkBackend(ADLSSessions, ObjectStoreSinkBackend):
         account, suffix = host.split('.', 1)
         validate_output_configuration(self._identity, account,
                                       suffix, container)
-        if write_mode is None and table_name.endswith('/'):
-            self._require_empty_destination(
-                self._filesystem(connector, bucket, region), path)
+        if table_name.endswith('/'):
+            self._check_directory(connector, table_name,
+                                  self._filesystem(connector, bucket, region),
+                                  path, write_mode, export_id)
 
     def _uri(self, path: str) -> str:
         return canonical_uri(path)
