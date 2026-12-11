@@ -654,7 +654,7 @@ def _rhs_primary_key_catalog(
                 '[TT-NG LP] RHS primary-key reader changed dtype between '
                 f'batches: {chunks[0].type} then {batch.type}'
             )
-        node_ids[offset : offset + len(batch)] = batch_node_ids
+        node_ids[offset: offset + len(batch)] = batch_node_ids
         chunks.append(batch)
         offset += len(batch)
 

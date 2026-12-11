@@ -139,6 +139,7 @@ def validate_matmul_precision(value: Any) -> str | None:
                          f"'medium', got {value!r}")
     return value
 
+
 _TRAINER_COMPONENT_OWNERS: dict[str, type[Any]] = {
     'kumo_core.modeling.gnn.hetero.HeteroGNN':
     HeteroGNN,

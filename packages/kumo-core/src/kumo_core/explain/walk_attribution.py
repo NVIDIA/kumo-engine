@@ -195,6 +195,7 @@ class WalkCapture:
         self.relations.clear()
         self.roots.clear()
         self.failure = None
+
         def hook(m, fn):
             def guarded(module, args, output):
                 if self.failure is not None:

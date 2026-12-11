@@ -556,7 +556,7 @@ def test_forecast_materialization_keeps_checkpoint_table_identity(
 
 
 def _score_shard_on_device(monkeypatch, tmp_path, devices, worker_id,
-                          accelerator='auto'):
+                           accelerator='auto'):
     r"""Run one real prediction-worker load into ``create_pl_trainer``."""
     from kumo_core.encoders.tensor_frame_encoder import (
         HeteroTensorFrameEncoder,
@@ -641,14 +641,14 @@ def test_prediction_worker_accelerator_overrides_environment(
     monkeypatch.setenv('KUMO_ACCELERATOR', 'cpu')
     monkeypatch.setattr(pl, 'Trainer', lambda **kwargs: kwargs)
     trainers = _score_shard_on_device(monkeypatch, tmp_path, (None,), 0,
-                                    accelerator=accelerator)
+                                      accelerator=accelerator)
     assert [trainer['accelerator'] for trainer in trainers] == [accelerator] * 2
 
 
 def test_explicit_cpu_runs_lightning_on_cpu(monkeypatch, tmp_path):
     monkeypatch.setenv('KUMO_ACCELERATOR', 'mps')
     trainers = _score_shard_on_device(monkeypatch, tmp_path, (None,), 0,
-                                    accelerator='cpu')
+                                      accelerator='cpu')
     assert all(trainer.strategy.root_device.type == 'cpu'
                for trainer in trainers)
 

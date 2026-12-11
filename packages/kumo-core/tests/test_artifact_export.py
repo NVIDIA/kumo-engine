@@ -153,7 +153,7 @@ def test_stamped_columns_keep_the_source_types(tmp_path, rows, project):
                       [b'a', b'b'], [[1], [2]]], schema=schema).slice(0, rows)
     if project:
         table = table.append_column('CAPTURE_ID', pa.array(['a', 'b'][:rows],
-                                                          type=pa.string()))
+                                                           type=pa.string()))
     pq.write_table(table, source)
     before = source.read_bytes()
     with prepared_artifact_file(str(source), {'BUNDLE_ID': 'b'},
@@ -274,7 +274,6 @@ def test_csv_retry_replaces_partially_uploaded_part(tmp_path, monkeypatch):
     pd.testing.assert_frame_equal(pd.read_csv(target / 'part-00000.csv'),
                                   expected)
     assert (target / '_SUCCESS').exists()
-
 
 
 def test_sidecars_are_best_effort_and_precede_success(tmp_path):
