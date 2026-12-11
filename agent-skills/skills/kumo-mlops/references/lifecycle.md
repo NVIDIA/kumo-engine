@@ -22,8 +22,27 @@ A stage path as a bare string (`'@DB.SCHEMA.STAGE/...'`) is refused: a stage nee
 A client-side encrypted stage is refused when read (Source: shipped package
 (`kumo_snowflake.stage_fs`)); ask the user for a server-side encrypted stage rather than creating
 one unasked. The identity that runs the notebook needs list, read, write and delete rights under
-the root. `kumo.MLOps(...)` checks them when it is created and raises `PermissionError` naming the
-root when it cannot write.
+the root. `kumo.MLOps(...)` checks them when it is created, unless `store=False`, and raises
+`PermissionError` naming the root when it cannot write. On an object store or a stage it writes
+and deletes a probe file; on a local or mounted path, a Unity Catalog volume path included, it only
+asks the operating system whether the directory is writable, so a missing grant can still surface
+later, when the first artifact is stored.
+
+### Object-store credentials
+
+A bare `s3://`, `gs://` or `abfss://` string builds a connector with no identity, which reaches
+the bucket only through the ambient credentials of the machine that runs the notebook. When the
+user names an identity, or the host has no ambient access to that bucket, pair the root with a
+connector that carries it, rooted at the same URI:
+
+```python
+ROOT = 's3://<bucket>/<prefix>'                     # the root, verbatim
+cfg = kumo.MLOps((kumo.S3Connector(root_dir=ROOT, identity=kumo.S3Identity(role_arn=ROLE_ARN)),
+                  ROOT), store=False)               # store=False to read; omit it to write
+```
+
+`kumo.GCSConnector` and `kumo.ADLSConnector` take the same pair. Ask for the identity; never
+invent one.
 
 ## Fit under MLOps
 
@@ -83,6 +102,10 @@ storing failure is only a warning and the call returns normally, which is easy t
 notebook. Generate `on_error='raise'` unless the user chose `warn`: the call finishes its work,
 then raises `RuntimeError` whose cause is the MLOps failure. After a fit raises this way, the
 trained model is still `trainer.result`. Do not refit to recover it; report what was not stored.
+After `predict` raises this way, the predictions are already written to `output_config`; do not
+score again to recover them. Report that the prediction run was not stored under the root. A
+snapshot or training table that fails to store raises before the fit starts, so nothing was
+trained: report it and fix the root before running the cell again.
 
 ## Scope of the block
 
