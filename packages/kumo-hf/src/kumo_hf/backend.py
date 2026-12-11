@@ -12,7 +12,10 @@ from typing import Callable, Optional
 from huggingface_hub import HfUri
 from kumo_core.sources import layout
 from kumo_core.sources.identity import SourceVersion
-from kumo_core.sources.object_store import ObjectStoreSourceReader
+from kumo_core.sources.object_store import (
+    ObjectStoreSourceReader,
+    _arrow_errors,
+)
 from kumo_core.sources.object_store_backend import ObjectStoreSourceBackend
 from kumoapi.source_table import FileType
 from pyarrow.fs import LocalFileSystem
@@ -32,9 +35,11 @@ class _HubReader(ObjectStoreSourceReader):
     bucket: bool = field(default=False, kw_only=True)
 
     def _data_version(self, path, entries):
+        # Stamping lists hidden parts that reading skips.
         hashes = sorted(
             (entry.path[len(self.root):], self.content_id(entry.path))
-            for entry in entries)
+            for entry in entries
+            if not layout.is_hidden(entry.path[len(path.rstrip('/')) + 1:]))
         return SourceVersion(
             hashlib.sha256(json.dumps(hashes).encode()).hexdigest(), 'exact')
 
@@ -50,8 +55,9 @@ class _HubReader(ObjectStoreSourceReader):
                                         ingest_converts=self.ingest_converts)
         with TemporaryDirectory(
                 dir=os.path.dirname(os.path.abspath(dest))) as raw:
-            paths = self._download_objects(path, found, raw, worker_ceiling,
-                                           parquet=True)
+            with _arrow_errors(table):
+                paths = self._download_objects(path, found, raw, worker_ceiling,
+                                               parquet=True)
             return local._read(
                 table,
                 paths[0] if path.rstrip('/') == found[0].path else raw, kind,

@@ -73,6 +73,13 @@ class HFSinkBackend(ObjectStoreSinkBackend):
     def _download_file(self, filesystem, source, destination):
         filesystem.handler.fs.get_file(source, destination)
 
+    def write_table(self, connector, table_name, *args, **kwargs):
+        if not self.holds_files(connector, table_name):
+            raise NotImplementedError(
+                'Export files to a Hugging Face repository; tables need a '
+                'bucket.')
+        return super().write_table(connector, table_name, *args, **kwargs)
+
     def write_files(self, connector, table_name, files,
                     write_mode=WriteMode.OVERWRITE, project_id=None, *,
                     export_id=None, extra_columns=None, sidecars={}):
@@ -99,7 +106,7 @@ class HFSinkBackend(ObjectStoreSinkBackend):
 
     def publish_model(self, connector, bundle_dir, *, path=None, location=None,
                       metadata={}, metrics={}, project_id=None):
-        with writing(str(path)):
+        with writing(path or 'the model'):
             if not path or location is not None or self.holds_files(
                     connector, path):
                 return super().publish_model(connector, bundle_dir, path=path,

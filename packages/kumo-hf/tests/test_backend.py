@@ -49,14 +49,21 @@ def test_a_read_sees_only_the_commit_it_resolved(hub, tmp_path):
     assert pq.read_table(list(staged.paths)).num_rows == 2
 
 
-def test_only_a_tables_own_files_change_its_version(hub):
+def test_only_a_tables_own_files_change_its_version(hub, tmp_path):
     backend = HFSourceBackend(ROOT, token=False)
     version = backend.get_data_version(None, 'orders')
-    hub.repo(REPO, {'README.md': b'# shop', 'users.parquet': parquet(id=[9])})
+    hub.repo(
+        REPO, {
+            'README.md': b'# shop',
+            'users.parquet': parquet(id=[9]),
+            'orders/_tmp.parquet': parquet(id=[8]),
+        })
 
     uri = backend.get_table_config(None, 'users').uri
     assert backend.get_data_version(None, 'orders') == version
     assert uri == f'{ROOT}/users.parquet'
+    assert backend.prepare_ingest(None, 'orders',
+                                  str(tmp_path / 'out')).version == version
     hub.repo(REPO, {'orders/part-0.parquet': parquet(id=[7])})
     assert backend.get_data_version(None, 'orders') != version
 

@@ -20,7 +20,7 @@ SHA = 'a' * 40
 
 class _Hub(DirFileSystem):
     def info(self, path, **kwargs):
-        return {**super().info(path, **kwargs), 'blob_id': path}
+        return {**super().info(path, **kwargs), 'blob_id': 'x'}
 
 
 @pytest.fixture
