@@ -5,7 +5,7 @@
 
 import torch
 from torch_frame import TensorFrame, stype
-from torch_frame.data import MultiNestedTensor
+from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from torch_geometric.data import HeteroData
 
 
@@ -44,12 +44,17 @@ def reconstruct_batch(sample: dict) -> HeteroData:
             if 'offset' in feature:
                 offset = torch.tensor(feature['offset'], dtype=torch.long)
                 rows, cols = node['num_nodes'], len(feature['columns'])
-                if (offset.ndim != 1 or offset.numel() != rows * cols + 1
-                        or offset[0] != 0 or offset[-1] != tensor.size(0)
+                embedding = feature.get('layout') == 'embedding'
+                if embedding and (tensor.ndim != 2 or tensor.size(0) != rows):
+                    raise ValueError('Invalid embedding feature dimensions')
+                expected_offsets = cols + 1 if embedding else rows * cols + 1
+                extent = tensor.size(1) if embedding else tensor.size(0)
+                if (offset.ndim != 1 or offset.numel() != expected_offsets
+                        or offset[0] != 0 or offset[-1] != extent
                         or (offset[1:] < offset[:-1]).any()):
                     raise ValueError('Invalid ragged feature offsets')
-                tensor = MultiNestedTensor(num_rows=rows, num_cols=cols,
-                                           values=tensor, offset=offset)
+                layout = MultiEmbeddingTensor if embedding else MultiNestedTensor
+                tensor = layout(num_rows=rows, num_cols=cols, values=tensor, offset=offset)
             frame[kind], columns[kind] = tensor, feature['columns']
         batch[table].tf = TensorFrame(frame, columns,
                                       num_rows=node['num_nodes'])

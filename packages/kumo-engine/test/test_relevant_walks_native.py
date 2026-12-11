@@ -446,13 +446,13 @@ def test_embeddings_only_capture_policy_preserves_requested_output(
 
 
 def test_retained_multicategorical_round_trip(tmp_path):
-    from types import SimpleNamespace
+    from decimal import Decimal
 
     import torch
     from kumo_core.explain.local_sensitivity import LocalSensitivity
     from kumo_core.explain.scoring_graph import reconstruct_batch
     from torch_frame import TensorFrame
-    from torch_frame.data import MultiNestedTensor
+    from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
     from torch_geometric.data import HeteroData
 
     feature = MultiNestedTensor(
@@ -462,13 +462,20 @@ def test_retained_multicategorical_round_trip(tmp_path):
     batch.input_type = 'customer'
     customer = batch['customer']
     customer.num_nodes = 2
-    customer.pkey = [101, 102]
-    customer.tf = TensorFrame({'multicategorical': feature},
-                              {'multicategorical': ['tags', 'categories']},
+    customer.pkey = [Decimal('101.20'), Decimal('102.00')]
+    embedding = MultiEmbeddingTensor.from_tensor_list([torch.ones(2, 3), torch.zeros(2, 1)])
+    customer.tf = TensorFrame({'multicategorical': feature, 'embedding': embedding},
+                              {'multicategorical': ['tags', 'categories'],
+                               'embedding': ['sequence', 'single']},
                               num_rows=2)
     capture = LocalSensitivity(str(tmp_path), {})
     sample = capture._sample(batch, SimpleNamespace(train_table_name='task'))
-    replay = reconstruct_batch(sample)['customer'].tf.feat_dict['multicategorical']
+    decoded = reconstruct_batch(json.loads(json.dumps(sample)))['customer']
+    assert decoded.pkey == [{'__decimal__': '101.20'}, {'__decimal__': '102.00'}]
+    vectors = decoded.tf.feat_dict['embedding']
+    assert torch.equal(vectors.values, embedding.values)
+    assert torch.equal(vectors.offset, embedding.offset)
+    replay = decoded.tf.feat_dict['multicategorical']
     assert (replay.num_rows, replay.num_cols) == (2, 2)
     assert torch.equal(replay.values, feature.values)
     assert torch.equal(replay.offset, feature.offset)

@@ -220,7 +220,7 @@ def _check_replayed_prediction(module, logits, record, binary):
         raise ValueError('Retained graph does not reproduce emitted prediction')
 
 
-def attribute_bundle(bundle, *, model, config, output):
+def attribute_bundle(bundle, *, model, config, output, embedding_models=None):
     """Recompute on frozen original graphs; model is a trusted loaded Trainer or staged model directory.
 
     Supports MSE regression and BCE binary classification on CPU. Operator
@@ -261,9 +261,13 @@ def attribute_bundle(bundle, *, model, config, output):
         with tempfile.TemporaryDirectory(prefix='walk-model-') as temp:
             model_dir = stage_model_bundle(training.artifact_paths,
                                            Path(temp) / 'model')
-            module = load_scoring_module(str(model_dir), provenance)
+            if embedding_models is None:
+                embedding_models = getattr(model, '_embedding_models', None)
+            model_options = {} if embedding_models is None else {'embedding_models': embedding_models}
+            module = load_scoring_module(str(model_dir), provenance, **model_options)
     else:
-        module = load_scoring_module(str(model), provenance)
+        model_options = {} if embedding_models is None else {'embedding_models': embedding_models}
+        module = load_scoring_module(str(model), provenance, **model_options)
     replay = (_V2Replay(module, config, numerics, mode, task_type)
               if schema == SCHEMA_V2 else None)
     expected_rows = sum(1 for _ in bundle.iter_predictions())

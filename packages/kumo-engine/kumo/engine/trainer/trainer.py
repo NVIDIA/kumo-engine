@@ -1565,15 +1565,16 @@ class Trainer:
         if self._run_name is None:
             return f'{self._id}-fit-{new_run_id()}'
         run_id = f'{self._id}-fit-{self._fit_ordinal}'
-        for path in (self.scratch_dir / 'runs' / run_id,
-                     Path(snapshot.index_path) / 'train_tables' /
-                     _ingest_tt_id(run_id)):
-            if path.exists() or path.is_symlink():
-                raise FileExistsError(
-                    f'Named run {run_id!r} already exists at {path}. A named '
-                    'Trainer needs a fresh scratch directory '
-                    '(kumo.engine.configure(scratch_dir=...)) or another '
-                    'run_name.')
+        run_dir = self.scratch_dir / 'runs' / run_id
+        extension = Path(snapshot.index_path) / 'train_tables' / _ingest_tt_id(run_id)
+        if extension.exists() or extension.is_symlink():
+            raise FileExistsError(f'Named run {run_id!r} already exists at {extension}. '
+                                  'Choose another run_name or a fresh snapshot index.')
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as error:
+            raise FileExistsError(f'Named run {run_id!r} already exists at {run_dir}. '
+                                  'Choose another run_name or a fresh scratch directory.') from error
         self._fit_ordinal += 1
         return run_id
 

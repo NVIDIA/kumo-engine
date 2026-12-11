@@ -118,11 +118,21 @@ def _totals(rule, inputs, biases):
     total = torch.zeros(size, dtype=F64)
     mass = torch.zeros(size, dtype=F64)
     plain = torch.zeros(size, dtype=F64)
+    # Routes sharing weights can be summed before projection. Absolute
+    # inputs retain cancellation information for the denominator margin.
+    grouped = {}
     for x, weight, denominator in inputs:
-        z = rule.modified_contribution(x, weight, denominator)
-        total += z.sum(0)
-        mass += z.abs().sum(0)
-        plain += (x[:, None] * weight.T / denominator).sum(0)
+        key = id(weight)
+        if key not in grouped:
+            grouped[key] = (weight, torch.zeros_like(x), torch.zeros_like(x))
+        _, summed, absolute = grouped[key]
+        summed.add_(x / denominator)
+        absolute.add_(x.abs() / denominator)
+    for weight, summed, absolute in grouped.values():
+        modified = modified_weight(weight, rule.gamma)
+        total += modified @ summed
+        mass += modified.abs() @ absolute
+        plain += weight @ summed
     for bias in biases:
         modified = rule.modified_bias(bias)
         total += modified

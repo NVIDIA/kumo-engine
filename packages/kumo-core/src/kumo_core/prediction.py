@@ -621,6 +621,7 @@ def _score_prediction_shard(
         str(generation),
         tuple(sorted(config.artifacts, key=lambda kind: kind.value)))
     local_options = {}
+    unsupported_root = None
     capture = config.original_capture
     if capture is not None:
         gradients, evidence = _original_capture_support(task, trainer)
@@ -629,17 +630,7 @@ def _score_prediction_shard(
                 raise ValueError(
                     'Original scoring evidence requires scalar MSE regression '
                     'or BCE binary classification')
-            root = Path(capture.root)
-            root.mkdir(parents=True, exist_ok=False)
-            (root / 'manifest.json').write_text(json.dumps({
-                'schema_version': 1, 'origin': 'original_forward',
-                'complete': False, 'generation_closed': True, 'rows': 0,
-                'status': 'unsupported',
-                'reason': 'requires_mse_regression_or_bce_binary_classification',
-                'status_counts': {
-                    'unsupported': manifest.stage_counts.get('predict', 0)},
-            }))
-            (root / 'index.jsonl').write_text('')
+            unsupported_root = Path(capture.root)
             capture = None
         elif not gradients and capture.on_unsupported != 'record':
             from kumo_core.explain.local_sensitivity import (
@@ -697,6 +688,24 @@ def _score_prediction_shard(
         batch_size=config.batch_size,
         **local_options,
     )
+    if unsupported_root is not None:
+        marker = {
+            'schema_version': 1, 'origin': 'original_forward',
+            'complete': False, 'generation_closed': True, 'rows': 0,
+            'status': 'unsupported',
+            'reason': 'requires_mse_regression_or_bce_binary_classification',
+            'status_counts': {'unsupported': manifest.stage_counts.get('predict', 0)},
+        }
+        # A retried shard may reuse only its identical, empty marker.
+        try:
+            unsupported_root.mkdir(parents=True)
+        except FileExistsError:
+            if (json.loads((unsupported_root / 'manifest.json').read_text()) != marker
+                    or (unsupported_root / 'index.jsonl').read_bytes() != b''):
+                raise
+        else:
+            (unsupported_root / 'index.jsonl').write_text('')
+            (unsupported_root / 'manifest.json').write_text(json.dumps(marker))
     if counts is not None:
         from kumo_core.prediction_counts import save_counts
 

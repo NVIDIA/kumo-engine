@@ -17,13 +17,14 @@ import logging
 import math
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import pyarrow as pa
 import torch
-from torch_frame.data import MultiNestedTensor
+from torch_frame.data import MultiEmbeddingTensor, MultiNestedTensor
 from kumo_core.encoders.fused.numerical import FusedNumericalEncoder
 from kumo_core.encoders.target.numerical import NumericalTargetEncoder
 from kumo_core.train.loss import MSELoss
@@ -86,6 +87,8 @@ class OriginalCapture:
 
 
 def _plain(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return {'__decimal__': str(value)}
     if isinstance(value, bytes):
         # Preserve arbitrary binary keys without colliding with string keys.
         return {'__bytes_hex__': value.hex()}
@@ -476,7 +479,7 @@ class LocalSensitivity:
             if frame is not None:
                 features = {}
                 for key, feature in frame.feat_dict.items():
-                    nested = isinstance(feature, MultiNestedTensor)
+                    nested = isinstance(feature, (MultiNestedTensor, MultiEmbeddingTensor))
                     value = feature.values if nested else feature
                     if not isinstance(value, torch.Tensor):
                         raise ValueError('Unsupported non-tensor feature capture')
@@ -499,6 +502,8 @@ class LocalSensitivity:
                     }
                     if nested:
                         payload['offset'] = _plain(feature.offset)
+                        if isinstance(feature, MultiEmbeddingTensor):
+                            payload['layout'] = 'embedding'
                     features[str(key)] = payload
                 nodes[table]['feature_tensors'] = features
                 nodes[table]['numerical_features'] = {
@@ -896,7 +901,7 @@ class LocalSensitivity:
                 'Local sensitivity manifest unavailable; predictions continue')
 
 
-def load_scoring_module(model_dir: str, provenance: dict[str, Any]):
+def load_scoring_module(model_dir: str, provenance: dict[str, Any], *, embedding_models=None):
     """Reconstruct the frozen scorer without reopening its source data.
 
     Supports MSE regression and BCE binary classification; a binary module
@@ -927,7 +932,8 @@ def load_scoring_module(model_dir: str, provenance: dict[str, Any]):
     trainer = DiskgraphNestedTrainer.load(
         task, model_dir, diskgraph_task_dataset_bundle_dir='',
         infer_config_path=False, encoders=load_encoders(model_dir),
-        diskgraph_runtime=LocalDiskgraphTrainingRuntime(), accelerator='cpu')
+        diskgraph_runtime=LocalDiskgraphTrainingRuntime(), accelerator='cpu',
+        embedding_models=embedding_models)
     trainer._prediction_mode = True
     manifest = SimpleNamespace(
         **{

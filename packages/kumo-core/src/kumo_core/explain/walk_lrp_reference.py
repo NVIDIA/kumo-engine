@@ -54,7 +54,7 @@ def _epsilon_split(contributions, biases, relevance, epsilon):
     mass of those allocations for the accounting tolerance.
     """
     total = torch.zeros_like(relevance)
-    for z in contributions:
+    for z in contributions() if callable(contributions) else contributions:
         total += z.sum(0)
     for b in biases:
         total += b
@@ -63,7 +63,7 @@ def _epsilon_split(contributions, biases, relevance, epsilon):
     allocated = torch.zeros_like(relevance)
     children = []
     mass = []
-    for z in contributions:
+    for z in contributions() if callable(contributions) else contributions:
         share = z * factor
         allocated += share.sum(0)
         children.append(share.sum(1))
@@ -165,10 +165,12 @@ class GammaLRPRule:
 
     def transfer(self, layer, destination, state, incoming):
         inputs = self.computation.captured_input(layer)
-        contributions = [
-            self.modified_contribution(inputs[route.source[0]][route.source[1]],
-                                       route.weight, route.denominator)
-            for route in incoming.routes]
+
+        def contributions():
+            for route in incoming.routes:
+                yield self.modified_contribution(inputs[route.source[0]][route.source[1]],
+                                                 route.weight, route.denominator)
+
         return self._split(contributions, list(incoming.biases), state, 'message_passing')
 
     def prefix_mass(self, layer, destination, state):

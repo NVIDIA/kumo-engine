@@ -666,10 +666,11 @@ class PredictionEvidenceBundle:
             'status_counts': dict(counts)
         }
 
-    def attribute_walks(self, *, model, config, output):
+    def attribute_walks(self, *, model, config, output, embedding_models=None):
         """Attribute a trusted frozen model on retained graphs, without resampling."""
         from kumo.engine.evidence.walks import attribute_bundle
-        return attribute_bundle(self, model=model, config=config, output=output)
+        return attribute_bundle(self, model=model, config=config, output=output,
+                                embedding_models=embedding_models)
 
     def export(self, destination):
         """Copy the validated prediction evidence without recomputing it."""

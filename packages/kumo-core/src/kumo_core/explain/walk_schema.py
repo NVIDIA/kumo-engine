@@ -694,7 +694,8 @@ def _validate_sources(row, walks, coverage, ledger, config, channels):
              'Sources must cover every enumerated walk')
     every = math.fsum([ledger['displayed_walk_relevance'],
                        ledger['omitted_display_relevance']])
-    mass = math.fsum(abs(s['relevance']) for s in sources)
+    mass = math.fsum([ledger['omitted_display_abs_relevance']]
+                     + [abs(w['relevance']) for w in walks])
     _require(_close(math.fsum(s['relevance'] for s in sources), every, mass),
              'Source relevance totals disagree with the walks')
     if not config.feature_vectors:

@@ -64,6 +64,8 @@ def float32_matmul_precision(mode):
     with _precision_lock:
         previous = torch.get_float32_matmul_precision()
         previous_mkldnn = mkldnn_matmul_fp32_precision()
+        cuda_matmul = torch.backends.cuda.matmul
+        previous_cuda = getattr(cuda_matmul, 'fp32_precision', None)
         if mode is not None:
             torch.set_float32_matmul_precision(mode)
         try:
@@ -74,6 +76,8 @@ def float32_matmul_precision(mode):
             if (previous_mkldnn is not None
                     and mkldnn_matmul_fp32_precision() != previous_mkldnn):
                 torch.backends.mkldnn.matmul.fp32_precision = previous_mkldnn
+            if previous_cuda is not None and cuda_matmul.fp32_precision != previous_cuda:
+                cuda_matmul.fp32_precision = previous_cuda
 
 
 # Qualification and records ##################################################
@@ -687,11 +691,13 @@ class WalkComputation:
             for relation in self.relations[t]:
                 src, _, dst = relation.relation
                 index = relation.edge_index
-                message = hidden[src][index[0]] @ relation.weight.T
-                if relation.operator == 'mean' and index.size(1):
-                    counts = torch.bincount(index[1], minlength=relation.n_dst).to(F64)
-                    message = message / counts[index[1]].unsqueeze(1)
-                a[dst] = a[dst].index_add(0, index[1], message)
+                aggregate = hidden[src].new_zeros((relation.n_dst, hidden[src].size(1)))
+                for source, destination in zip(index[0].split(4096), index[1].split(4096)):
+                    aggregate.index_add_(0, destination, hidden[src][source])
+                if relation.operator == 'mean':
+                    counts = torch.bincount(index[1], minlength=relation.n_dst)
+                    aggregate /= counts.clamp_min(1).unsqueeze(1)
+                a[dst] = a[dst] + aggregate @ relation.weight.T
                 if relation.bias is not None:
                     a[dst] = a[dst] + relation.bias
             pres[t] = a
