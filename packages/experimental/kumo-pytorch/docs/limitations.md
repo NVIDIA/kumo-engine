@@ -304,9 +304,10 @@ different numbers of steps. Short-rank repetitions are marked in
 kumo-pytorch splits anchors across ranks; moving batches to GPUs and running
 distributed training is up to your training loop.
 
-[Provenance](05-training-batches.md#tracing-inputs-to-source-rows) covers event inputs
-and the tokens built from them. It doesn't trace entity values, aggregates,
-derived or joined values, or graph nodes. It is refused with columnar output
+[Provenance](05-training-batches.md#tracing-inputs-to-source-rows) covers event inputs,
+the tokens built from them, and graph nodes. It doesn't trace entity values,
+aggregates, or derived or joined values. Node hops and paths need
+`topology="sampled"`. It is refused with columnar output
 and with `retrieval_group_size > 1`. Events an engine never read, such as those
 past an `EventSpec` limit, aren't listed as excluded. DiskGraph applies
 `max_events` while reading, so with `output_format="model"` it lists no events

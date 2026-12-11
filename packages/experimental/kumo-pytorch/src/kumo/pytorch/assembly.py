@@ -1546,6 +1546,88 @@ def _event_provenance(
     )
 
 
+def _node_provenance(graph: Mapping[str, Any], key_types: Mapping[str, Any]) -> dict[str, Any]:
+    """Per node table: owner, key and, for sampled topology, hop and path."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    counts = graph.get("num_sampled_nodes") or {}
+    edge_counts = graph.get("num_sampled_edges", {})
+    nodes = graph["nodes"]
+    hops: dict[str, np.ndarray] = {}
+    paths: dict[str, np.ndarray] = {}
+    for table, node in nodes.items():
+        size = len(node["batch"])
+        found = np.asarray(counts.get(table, ()), dtype=np.int64)
+        hops[table] = (
+            np.repeat(np.arange(len(found)), found)
+            if int(found.sum()) == size and size
+            else np.full(size, -1, dtype=np.int64)
+        )
+        paths[table] = np.where(hops[table] == 0, 0, -1)
+    # Interned paths: tuples of interned (relation, direction) steps.
+    known: dict[tuple[int, ...], int] = {(): 0}
+    steps: dict[tuple[str, str], int] = {}
+    edges = []
+    for key, edge in graph["edges"].items():
+        per_hop = np.asarray(edge_counts.get(key, ()), dtype=np.int64)
+        index = edge["index"]
+        index = index.cpu().numpy() if isinstance(index, torch.Tensor) else np.asarray(index)
+        if int(per_hop.sum()) == index.shape[1] and edge["destination_type"] in hops:
+            edge_hops = np.repeat(np.arange(1, len(per_hop) + 1), per_hop)
+            step = steps.setdefault((edge["relation"], edge["direction"]), len(steps))
+            edges.append((edge["source_type"], edge["destination_type"], index, edge_hops, step))
+    # Each node takes the path of the first edge that reaches it in its own hop;
+    # parents always come from an earlier hop, so their paths are ready.
+    for hop in range(1, max((int(item.max(initial=0)) for item in hops.values()), default=0) + 1):
+        claimed = {table: np.zeros(len(item), dtype=bool) for table, item in hops.items()}
+        for source_type, destination_type, index, edge_hops, step in edges:
+            source, destination = index[0], index[1]
+            match = (edge_hops == hop) & (hops[destination_type][destination] == hop)
+            match &= ~claimed[destination_type][destination]
+            if not match.any():
+                continue
+            reached, first = np.unique(destination[match], return_index=True)
+            claimed[destination_type][reached] = True
+            parent = paths[source_type][source[match][first]]
+            names = list(known)
+            child = np.full(len(reached), -1, dtype=np.int64)
+            for value in np.unique(parent[parent >= 0]).tolist():
+                path = (*names[value], step)
+                child[parent == value] = known.setdefault(path, len(known))
+            paths[destination_type][reached] = child
+    struct = pa.struct([("relation", pa.string()), ("direction", pa.string())])
+    labels = list(steps)
+    interned = pa.array(
+        [
+            [{"relation": labels[item][0], "direction": labels[item][1]} for item in path]
+            for path in known
+        ],
+        type=pa.list_(struct),
+    )
+    result = {}
+    for table, node in nodes.items():
+        ids = node["ids"]
+        ids = ids.cpu().numpy() if isinstance(ids, torch.Tensor) else list(ids)
+        declared = key_types.get(table)
+        keys = pa.array(ids)
+        if declared is not None and keys.type != declared:
+            try:
+                keys = pa.array(ids if isinstance(ids, list) else ids.tolist(), type=declared)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+                pass
+        hop, path = hops[table], paths[table]
+        result[table] = pa.table(
+            {
+                "sample": pa.array(node["batch"].cpu().numpy(), type=pa.int64()),
+                "key": keys,
+                "hop": pa.array(hop, mask=hop < 0),
+                "path": pc.take(interned, pa.array(path, mask=path < 0)),
+            }
+        )
+    return result
+
+
 def _token_output(
     name: str,
     prepared: _PreparedInput,
@@ -2638,7 +2720,15 @@ class PreparedBatchPlan:
         if all(type(value) is int and -(2**63) <= value < 2**63 for value in entity_ids):
             metadata["entity_ids"] = torch.tensor(entity_ids, dtype=torch.long)
         if provenance:
-            metadata["provenance"] = self._provenance(rows, field_slots)
+            metadata["provenance"] = self._provenance(
+                rows,
+                field_slots,
+                {
+                    name: result[name]
+                    for name, prepared in self._prepared_inputs.items()
+                    if isinstance(prepared.spec.representation, Graph) and name in result
+                },
+            )
         if not model and self.sample.candidate_sets:
             metadata["candidate_entity_ids"] = {
                 name: tuple(
@@ -2653,7 +2743,12 @@ class PreparedBatchPlan:
             result, targets = kernel_metadata(result), kernel_metadata(targets)
         return Batch(inputs=result, targets=targets, metadata=metadata)
 
-    def _provenance(self, rows: Mapping[str, _Rows], field_slots: Mapping[str, Any]) -> Provenance:
+    def _provenance(
+        self,
+        rows: Mapping[str, _Rows],
+        field_slots: Mapping[str, Any],
+        graphs: Mapping[str, Any],
+    ) -> Provenance:
         tables = self._provenance_tables()
         events, built = {}, {}
         for name in self._prepared_inputs:
@@ -2675,7 +2770,34 @@ class PreparedBatchPlan:
             )
             for name, (slots, _alive) in field_slots.items()
         }
-        return Provenance(events=events, tokens=tokens)
+        keys = self._provenance_keys() if graphs else {}
+        nodes = {
+            name: _node_provenance(graph, keys)
+            for name, graph in graphs.items()
+            if isinstance(graph, Mapping) and "nodes" in graph
+        }
+        return Provenance(events=events, tokens=tokens, nodes=nodes)
+
+    def _provenance_keys(self) -> dict[str, Any]:
+        """Each table's key Arrow type: its primary key's, or the engine row ID's."""
+        import pyarrow as pa
+
+        cached = self.__dict__.get("_provenance_keys_cache")
+        if cached is not None:
+            return cached
+        schema = getattr(self._contract, "schema", None) or getattr(self._source, "schema", None)
+        result = {}
+        for table in () if schema is None else schema.tables:
+            dtype = None if table.primary_key is None else table.columns.get(table.primary_key)
+            result[table.name] = (
+                pa.int64()
+                if table.primary_key is None
+                else None
+                if dtype is None
+                else dtype.to_arrow()
+            )
+        self.__dict__["_provenance_keys_cache"] = result
+        return result
 
     def _provenance_tables(self) -> dict[str, tuple[str | None, Any]]:
         """Each event component's source table and primary-key Arrow type."""

@@ -315,6 +315,13 @@ no field. With `source_event_indices`, that names the row and column of every
 token. A token budget (`max_tokens`) can drop some tokens of an included
 event; `excluded` only covers events dropped as a whole.
 
+For a graph input, `provenance.nodes[name][table]` has a row per node, in the
+order of `inputs[name]["nodes"][table]`, with its `sample` and `key`. With
+`topology="sampled"` it also records how sampling reached the node: its `hop`
+(`0` for the seed) and the `path` of `relation`/`direction` steps from the
+seed. These are discovery hops, not shortest-path distances. The `relations`
+topology keeps no discovery order, so `hop` and `path` are null there.
+
 Provenance holds source keys, so it carries the same access controls as your
 source data.
 
