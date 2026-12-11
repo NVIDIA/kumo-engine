@@ -115,7 +115,7 @@ impl PyCustomExpression {
 /// Weighted or temporal-weighted neighbor selection.
 ///
 /// Args:
-///     weighting: ExponentialDecay, LinearDecay, or CustomExpression.
+///     weighting: Optional weighting expression. Omit to use the indexed edge weight.
 ///     temporal: Select temporal_weighted instead of weighted.
 #[pyclass(
     frozen,
@@ -137,27 +137,18 @@ impl PyWeightedSampling {
     }
 
     #[new]
-    #[pyo3(signature = (weighting, temporal=false))]
-    fn new(weighting: &Bound<'_, PyAny>, temporal: bool) -> PyResult<Self> {
-        let weighting = if let Ok(value) = weighting.extract::<PyRef<'_, PyExponentialDecay>>() {
-            Weighting::ExponentialDecay { lambda: value.rate }
-        } else if let Ok(value) = weighting.extract::<PyRef<'_, PyLinearDecay>>() {
-            Weighting::LinearDecay {
-                half_life_seconds: value.half_life_seconds,
-            }
-        } else {
-            let value: PyRef<'_, PyCustomExpression> = weighting.extract()?;
-            Weighting::CustomExpression {
-                id: value.id.clone(),
-            }
-        };
-        Ok(Self {
+    #[pyo3(signature = (weighting=Weighting::Indexed, temporal=false))]
+    fn new(
+        #[pyo3(from_py_with = weighting_from_python)] weighting: Weighting,
+        temporal: bool,
+    ) -> Self {
+        Self {
             inner: if temporal {
                 SamplingMode::TemporalWeighted { weighting }
             } else {
                 SamplingMode::Weighted { weighting }
             },
-        })
+        }
     }
 
     #[getter]
@@ -168,6 +159,7 @@ impl PyWeightedSampling {
             unreachable!("WeightedSampling only stores weighted modes")
         };
         match weighting {
+            Weighting::Indexed => Ok(py.None().into_bound(py)),
             Weighting::ExponentialDecay { lambda } => {
                 Ok(Py::new(py, PyExponentialDecay { rate: *lambda })?
                     .into_bound(py)
@@ -194,8 +186,36 @@ impl PyWeightedSampling {
         matches!(self.inner, SamplingMode::TemporalWeighted { .. })
     }
 
-    fn __getnewargs__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, bool)> {
-        Ok((self.weighting(py)?, self.temporal()))
+    fn __getnewargs_ex__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
+        let weighting = self.weighting(py)?;
+        let args = if weighting.is_none() {
+            PyTuple::empty(py)
+        } else {
+            (weighting,).into_pyobject(py)?
+        };
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("temporal", self.temporal())?;
+        Ok((args, kwargs))
+    }
+}
+
+fn weighting_from_python(value: &Bound<'_, PyAny>) -> PyResult<Weighting> {
+    if let Ok(weight) = value.extract::<PyRef<'_, PyExponentialDecay>>() {
+        Ok(Weighting::ExponentialDecay {
+            lambda: weight.rate,
+        })
+    } else if let Ok(weight) = value.extract::<PyRef<'_, PyLinearDecay>>() {
+        Ok(Weighting::LinearDecay {
+            half_life_seconds: weight.half_life_seconds,
+        })
+    } else {
+        let weight: PyRef<'_, PyCustomExpression> = value.extract()?;
+        Ok(Weighting::CustomExpression {
+            id: weight.id.clone(),
+        })
     }
 }
 

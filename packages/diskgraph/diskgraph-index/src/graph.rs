@@ -54,6 +54,8 @@ struct IndexShardCommit {
     offsets_len: u64,
     edges_len: u64,
     build_stats_len: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weighted_len: Option<u64>,
 }
 
 pub struct PreparedResumableJobs {
@@ -745,6 +747,11 @@ fn commit_shard_output(
 ) -> Result<()> {
     let offsets_len = sync_file_len(&output_dir.join(OFFSETS_FILENAME))?;
     let edges_len = sync_file_len(&output_dir.join(EDGES_FILENAME))?;
+    let weighted_path = output_dir.join(crate::weighted::WEIGHTED_FILENAME);
+    let weighted_len = weighted_path
+        .try_exists()?
+        .then(|| sync_file_len(&weighted_path))
+        .transpose()?;
     let build_stats_path = output_dir.join("build_stats.json");
     let build_stats_len = sync_file_len(&build_stats_path)?;
     let report = fs::File::open(&build_stats_path)?;
@@ -759,6 +766,7 @@ fn commit_shard_output(
         offsets_len,
         edges_len,
         build_stats_len,
+        weighted_len,
     };
     write_durable_commit(
         commit_path,
@@ -774,7 +782,13 @@ fn validate_committed_shard_files(output_dir: &Path, commit: &IndexShardCommit) 
         (OFFSETS_FILENAME, commit.offsets_len),
         (EDGES_FILENAME, commit.edges_len),
         ("build_stats.json", commit.build_stats_len),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        commit
+            .weighted_len
+            .map(|len| (crate::weighted::WEIGHTED_FILENAME, len)),
+    ) {
         let path = output_dir.join(name);
         let metadata = fs::symlink_metadata(&path)
             .with_context(|| format!("stat committed shard file {}", path.display()))?;
@@ -2142,6 +2156,7 @@ mod scratch_cleanup_tests {
         .unwrap();
         fs::write(output.join(EDGES_FILENAME), b"").unwrap();
         fs::write(output.join("build_stats.json"), b"{}").unwrap();
+        fs::write(output.join(crate::weighted::WEIGHTED_FILENAME), b"indexed").unwrap();
         let marker = index_shard_commit_path(root.path(), "users", "shard-00000");
         assert!(
             !shard_output_is_committed(&output, &marker, Some("Users/shard-00000"), Some(0))
@@ -2175,7 +2190,12 @@ mod scratch_cleanup_tests {
         {
             use std::os::unix::fs::symlink;
 
-            for name in [OFFSETS_FILENAME, EDGES_FILENAME, "build_stats.json"] {
+            for name in [
+                OFFSETS_FILENAME,
+                EDGES_FILENAME,
+                "build_stats.json",
+                crate::weighted::WEIGHTED_FILENAME,
+            ] {
                 let committed_file = output.join(name);
                 let contents = fs::read(&committed_file).unwrap();
                 let external_file = root.path().join(format!("external-{name}"));

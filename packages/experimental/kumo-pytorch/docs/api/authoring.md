@@ -136,9 +136,10 @@ The equivalent `EventSpec`, starting from `table`.
 class Hop(
     link: Link,
     fanout: int,
-    strategy: Literal['recent', 'uniform'] | None = None,
+    strategy: Literal['recent', 'uniform', 'weighted'] | None = None,
     direction: Literal['forward', 'reverse'] = 'forward',
     time: str | None = None,
+    decay: TimeDecay | None = None,
 )
 ```
 

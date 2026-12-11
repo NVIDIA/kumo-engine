@@ -516,8 +516,9 @@ class GraphSample(
     relation: str,
     fanout: int,
     direction: Literal['forward', 'reverse'] = 'forward',
-    strategy: Literal['recent', 'uniform'] | None = None,
+    strategy: Literal['recent', 'uniform', 'weighted'] | None = None,
     time_column: str | None = None,
+    decay: TimeDecay | None = None,
 )
 ```
 
@@ -532,8 +533,25 @@ the native traversal direction instead.
 - `fanout`: maximum neighbors kept per frontier row.
 - `direction`: which way to follow the relation; `"forward"` is left table to right as written in `RelationSpec`.
 - `relation`: the declared relation followed.
-- `strategy`: `None` selects `"recent"` when the destination table declares a clock, otherwise `"uniform"`. Recent keeps the newest rows at or before the anchor and requires a declared clock. Uniform samples without replacement, ignoring the real-time anchor even on timed tables. Which equally recent neighbors are kept is unspecified (G-GRAPH-001).
+- `strategy`: `None` selects `"recent"` when the destination table declares a clock, otherwise `"uniform"`. Recent keeps the newest rows at or before the anchor and requires a declared clock. Uniform samples without replacement, ignoring the real-time anchor even on timed tables. Which equally recent neighbors are kept is unspecified (G-GRAPH-001). Weighted samples without replacement in proportion to the relation's `weight`, at or before the anchor when the destination has a clock; DiskGraph backend only.
 - `time_column`: overrides the destination table's declared clock.
+- `decay`: down-weights older rows; `"weighted"` only.
+
+### `TimeDecay`
+
+*class* · `kumo.pytorch.TimeDecay`
+
+```python
+class TimeDecay(half_life: int, shape: Literal['exponential', 'linear'] = 'exponential')
+```
+
+Down-weight older rows in a `"weighted"` `GraphSample`.
+
+A row `half_life` seconds older than the anchor counts half as much as a
+row at the anchor. `"exponential"` keeps halving with every further
+half-life; `"linear"` falls in a straight line to zero at twice the
+half-life. The decay multiplies `RelationSpec.weight`, or weighs rows by
+age alone when the relation declares none. Needs the destination's clock.
 
 ### `ExternalTarget`
 
