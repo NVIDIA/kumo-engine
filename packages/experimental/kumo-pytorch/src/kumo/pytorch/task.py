@@ -591,6 +591,54 @@ class Task:
             result[table] = lookup(table, pc.unique(keys))
         return result
 
+    def perturb(
+        self,
+        request: SampleRequest,
+        variants: Sequence[Sequence[Any]],
+        *,
+        batch_size: int | None = None,
+        provenance: bool = False,
+        seed: int = 0,
+    ) -> list[Batch]:
+        """Inference batches of ``request`` unedited, then once per edit set in ``variants``.
+
+        Reads the rows the request's anchor may read once, through this
+        task's engine, and builds every variant from them as
+        `ServingAssembler.perturb` does: sample 0 is unedited and sample ``k``
+        applies ``variants[k - 1]``. The rows fetched are those the sample's
+        relation paths reach, up to the as-of time and without the contract's
+        window starts, row limits or filters, so an edit can let the next row
+        fill a limit or move an older row into a window. Rows after the as-of
+        time are never read. A keyless table's rows are addressed by the row
+        ID provenance reports. Graph neighborhoods and candidate sets are not
+        supported yet. See `ServingAssembler.perturb` for the ``variants`` and
+        ``edits`` metadata.
+        """
+
+        from kumo.pytorch.edits import check_edits, fetch_rows
+        from kumo.pytorch.serving import ServingAssembler
+
+        server = self.__dict__.get("_serving")
+        if server is None:
+            server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
+        contract = server.contract
+        checked = check_edits(contract.schema, contract.sample, variants)
+        fetched = fetch_rows(self._assembler._source, contract.schema, contract.sample, request)
+        rows = {table.name: [] for table in contract.schema.tables}
+        rows.update({name: table for name, (table, _ids) in fetched.items()})
+        tables = server._tables(rows)
+        server._require_entities(tables, [request])
+        ordinals = {name: ids for name, (_table, ids) in fetched.items() if ids is not None}
+        return server._perturb(
+            tables,
+            request,
+            checked,
+            ordinals,
+            batch_size=batch_size,
+            provenance=provenance,
+            seed=seed,
+        )
+
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""
 

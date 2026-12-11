@@ -224,7 +224,8 @@ API_PAGES: tuple[Page, ...] = (
         file="artifacts-and-serving.md",
         title="Artifacts and serving",
         intro=(
-            "Saving and loading fitted state, model weights, and serving from caller-supplied rows."
+            "Saving and loading fitted state, model weights, serving from caller-supplied rows, "
+            "and what-if variants of one request."
         ),
         module="kumo.pytorch",
         symbols=(
@@ -235,7 +236,18 @@ API_PAGES: tuple[Page, ...] = (
             "load_weights",
             "ServingAssembler",
             "ServingRowsSpec",
+            "DeleteRows",
+            "SetCell",
+            "ShiftTime",
+            "InsertRow",
         ),
+        groups={
+            "DeleteRows": (
+                "Edits for what-if variants",
+                "Edits that `Task.perturb` and `ServingAssembler.perturb` apply to one "
+                "anchor's source rows before rebuilding its sample.",
+            ),
+        },
     ),
 )
 

@@ -15,7 +15,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [Targets](targets.md) | Explicitly encoded labels and input-derived objectives. |
 | [Lifecycle](lifecycle.md) | The contract, validation, preparation, anchors, fitting, batch iteration and previews. |
 | [Datasets and engines](engines.md) | Where table bytes live, which engine executes the contract, and what it supports. |
-| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, and serving from caller-supplied rows. |
+| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, and what-if variants of one request. |
 | [Object-linked authoring (experimental)](authoring.md) | `kumo.pytorch.build` links declarations through Python objects and lowers them to the ordinary `DataLoaderSpec`. It is experimental: names and arguments may change. |
 | [Example datasets](datasets.md) | Seeded synthetic datasets with planted signals, used by the example notebooks. |
 
@@ -145,6 +145,10 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`load_weights`](artifacts-and-serving.md#load_weights) | `kumo.pytorch` | Load weights saved by `save_weights`, refusing them under other fitted state. |
 | [`ServingAssembler`](artifacts-and-serving.md#servingassembler) | `kumo.pytorch` | Inference batches for one artifact, from rows the caller fetches and passes in. |
 | [`ServingRowsSpec`](artifacts-and-serving.md#servingrowsspec) | `kumo.pytorch` | What to fetch per request for one contract; `str(spec)` renders it for reading. |
+| [`DeleteRows`](artifacts-and-serving.md#deleterows) | `kumo.pytorch` | Remove rows from the anchor's data. |
+| [`SetCell`](artifacts-and-serving.md#setcell) | `kumo.pytorch` | Replace one value of one row. |
+| [`ShiftTime`](artifacts-and-serving.md#shifttime) | `kumo.pytorch` | Move rows in time by changing their table's clock column. |
+| [`InsertRow`](artifacts-and-serving.md#insertrow) | `kumo.pytorch` | Add a row. Columns left out are `None`; the primary key is required. |
 | [`Batch`](authoring.md#batch) | `kumo.pytorch.build` | Named inputs and the same shared resources as BatchSpec. |
 | [`Column`](authoring.md#column) | `kumo.pytorch.build` | A declared column carrying its table and stored type. |
 | [`Count`](authoring.md#count) | `kumo.pytorch.build` | `count` over the rows reached by `via`, lowered to an `Aggregate`. |

@@ -32,8 +32,10 @@ drives and checks its own row lookup from the spec.
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 import pyarrow as pa
 
@@ -44,7 +46,9 @@ from kumo.pytorch.contract.dtypes import DType
 from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.data.records import Scalar
 from kumo.pytorch.dataset import Dataset, InMemoryRows
+from kumo.pytorch.edits import Edit, Variants, check_edits, same_sample
 from kumo.pytorch.engines.in_memory import InMemoryEngine
+from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
 from kumo.pytorch.engines.in_memory.source import InMemorySource
 from kumo.pytorch.preparation import _check, reused_state
 from kumo.pytorch.serving_rows import (
@@ -182,6 +186,147 @@ class ServingAssembler:
             )
         finally:
             source.close()
+
+    def perturb(
+        self,
+        rows: ServingRows,
+        request: SampleRequest,
+        variants: Sequence[Sequence[Edit]],
+        *,
+        batch_size: int | None = None,
+        provenance: bool = False,
+        seed: int = 0,
+    ) -> list[Batch]:
+        """Batches of ``request`` built from ``rows`` once unedited, then once per edit set.
+
+        Sample 0 is the unedited request, equal to what `assemble` builds;
+        sample ``k`` applies ``variants[k - 1]`` in order to the supplied rows.
+        Batches are inspectable; their tensors equal those of
+        ``output_format="model"``. Each variant is rebuilt as serving builds
+        any request: windows, limits, aggregates and fitted encoders all see
+        the edited rows. Rows are checked and indexed once; a variant shares
+        every table its edits leave alone. Edits are checked before any row is
+        read.
+
+        Each batch's metadata adds ``variants``, the variant index per sample,
+        and ``edits``, an Arrow table with one row per edit: ``sample``,
+        ``variant``, ``edit`` (its index in the edit set), ``kind``, ``table``,
+        ``applied`` and ``reason``. An edit is not applied when no supplied row
+        has its key, when an inserted row is dated after the as-of time, or
+        when its whole variant builds the same sample as sample 0. A row
+        moved after the as-of time is dropped and its edit says so.
+
+        :param rows: as for `assemble`. A keyless table's rows are addressed
+            by their index in ``rows``.
+        :param variants: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and
+            `InsertRow` edits.
+        :param batch_size: samples per batch; defaults to all in one.
+        :param provenance: as for `assemble`, per variant.
+        """
+
+        checked = check_edits(self.contract.schema, self.contract.sample, variants)
+        tables = self._tables(rows)
+        self._require_entities(tables, [request])
+        return self._perturb(
+            tables,
+            request,
+            checked,
+            None,
+            batch_size=batch_size,
+            provenance=provenance,
+            seed=seed,
+        )
+
+    def _perturb(
+        self,
+        tables: Mapping[str, Sequence[Mapping[str, ServingValue]]],
+        request: SampleRequest,
+        checked: Sequence[Sequence[Edit]],
+        ordinals: Mapping[str, Sequence[int]] | None,
+        *,
+        batch_size: int | None,
+        provenance: bool,
+        seed: int,
+    ) -> list[Batch]:
+        import pyarrow as pa
+
+        schema = self.contract.schema
+        base = InMemorySampleBuilder(schema, tables)
+        base._event_cache = {}
+        for name, ids in (ordinals or {}).items():
+            base._tables[name] = tuple(
+                _Row(name, row.values, ids[row.ordinal]) for row in base._tables[name]
+            )
+        requests = [
+            dataclasses.replace(request, sample_id=f"{request.sample_id}:{index}")
+            for index in range(len(checked) + 1)
+        ]
+        source = _VariantSource(
+            schema,
+            base,
+            Variants(base, schema, self.contract.sample, request),
+            {item.sample_id: (None, *checked)[index] for index, item in enumerate(requests)},
+        )
+        batches = request_batches(
+            self._plan.with_source(source),
+            requests,
+            batch_size=len(requests) if batch_size is None else batch_size,
+            epoch=0,
+            seed=seed,
+            shuffle=False,
+            rank=0,
+            world_size=1,
+            drop_last=False,
+            provenance=provenance,
+        )
+        variant = {item.sample_id: index for index, item in enumerate(requests)}
+        reference = requests[0].sample_id
+        result = []
+        for batch in batches:
+            columns: dict[str, list[Any]] = {
+                "sample": [],
+                "variant": [],
+                "edit": [],
+                "kind": [],
+                "table": [],
+                "applied": [],
+                "reason": [],
+            }
+            indices = [variant[sample_id] for sample_id in batch.metadata["sample_ids"]]
+            for sample, (sample_id, index) in enumerate(
+                zip(batch.metadata["sample_ids"], indices, strict=True)
+            ):
+                if index == 0:
+                    continue
+                unchanged = same_sample(source.built[sample_id], source.built[reference])
+                for position, (applied, reason) in enumerate(source.reports[sample_id]):
+                    if applied and unchanged:
+                        applied, reason = False, "the sample is the same as sample 0"
+                    edit = checked[index - 1][position]
+                    for name, value in (
+                        ("sample", sample),
+                        ("variant", index),
+                        ("edit", position),
+                        ("kind", type(edit).__name__),
+                        ("table", edit.table),
+                        ("applied", applied),
+                        ("reason", reason),
+                    ):
+                        columns[name].append(value)
+            report = pa.table(
+                {
+                    "sample": pa.array(columns["sample"], pa.int64()),
+                    "variant": pa.array(columns["variant"], pa.int64()),
+                    "edit": pa.array(columns["edit"], pa.int64()),
+                    "kind": pa.array(columns["kind"], pa.string()),
+                    "table": pa.array(columns["table"], pa.string()),
+                    "applied": pa.array(columns["applied"], pa.bool_()),
+                    "reason": pa.array(columns["reason"], pa.string()),
+                }
+            )
+            metadata = {**batch.metadata, "variants": indices, "edits": report}
+            result.append(dataclasses.replace(batch, metadata=metadata))
+        return result
 
     def _tables(self, rows: ServingRows) -> dict[str, list[dict[str, ServingValue]]]:
         unknown = sorted(set(rows) - set(self._declared))
@@ -330,6 +475,40 @@ class ServingAssembler:
                         candidate.entity_id,
                         f"request {request.sample_id!r}: candidate set {group!r} entity_id",
                     )
+
+
+class _VariantSource:
+    """Builds each variant's sample from its own edited rows."""
+
+    def __init__(
+        self,
+        schema: Any,
+        base: InMemorySampleBuilder,
+        variants: Variants,
+        edits: Mapping[Any, Sequence[Edit] | None],
+    ) -> None:
+        self.schema = schema
+        self._base = base
+        self._variants = variants
+        self._edits = edits
+        self.built: dict[Any, Any] = {}
+        self.reports: dict[Any, list[tuple[bool, str | None]]] = {}
+
+    def build(self, spec: Any, requests: Sequence[SampleRequest]) -> list[Any]:
+        result = []
+        for request in requests:
+            edits = self._edits[request.sample_id]
+            builder = self._base
+            if edits is not None:
+                # Built on first use, after sample 0 has indexed the shared tables.
+                builder, self.reports[request.sample_id] = self._variants.builder(edits)
+            (sample,) = builder.build(spec, [request])
+            self.built[request.sample_id] = sample
+            result.append(sample)
+        return result
+
+    def close(self) -> None:
+        """Nothing is held open."""
 
 
 def _suggest(name: str, options: Iterable[str]) -> str:
