@@ -101,7 +101,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-kumo_core = ["py.typed"]
+kumo_core = ["py.typed", "explain/ordered_affine.c", "explain/record_relevance.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
