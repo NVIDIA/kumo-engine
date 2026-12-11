@@ -9,7 +9,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from multiprocessing.reduction import ForkingPickler
-from typing import Generic, Self, TypeVar, cast
+from typing import Generic, Self, TypeVar
 
 import torch
 from torch import Tensor
@@ -37,34 +37,14 @@ class _PendingHeteroBatch:
     shared_memory_limit: int | None = None
 
 
-def as_packed_hetero_data(data: HeteroData) -> _PackedHeteroData:
-    """Enable storage-aware pinning and transfers without copying a packed graph.
-
-    Args:
-        data: Native HeteroData whose dense tensors already view packed backing
-            buffers. This function records storage ownership; it does not pack
-            independent tensors or change graph/store relationships.
-
-    Returns:
-        The same graph with packed storage ownership and transfer methods.
-
-    Raises:
-        TypeError: If data is not a native HeteroData or a previously marked graph.
-    """
-    if type(data) not in (HeteroData, _PackedHeteroData):
-        raise TypeError("Expected native HeteroData with packed tensor storages")
-    object.__setattr__(data, "__class__", _PackedHeteroData)
-    result = cast(_PackedHeteroData, data)
-    result._record_storages()
-    return result
-
-
 def _receive_batch(
     result: HeteroData | ExceptionWrapper,
 ) -> HeteroData | ExceptionWrapper:
     """Mark the received graph and record storages in the receiving process."""
     if isinstance(result, HeteroData):
-        return as_packed_hetero_data(result)
+        # Preserve graph cycles and store parents without copying the graph.
+        object.__setattr__(result, "__class__", _PackedHeteroData)
+        result._record_storages()
     return result
 
 

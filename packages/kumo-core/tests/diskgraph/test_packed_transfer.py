@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import gc
 import weakref
-from typing import cast
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +16,6 @@ from kumo_core.diskgraph.packed_loader import (
     _copy_packed_tensors,
     _PackedHeteroData,
     _receive_batch,
-    as_packed_hetero_data,
 )
 from kumo_core.training.config import LoaderKwargs
 from torch import Tensor
@@ -119,39 +117,6 @@ def test_async_pinned_transfer_and_retained_labels() -> None:
     with patch.object(Tensor, "clone", side_effect=AssertionError("Redundant clone")):
         output = _to_cpu({"y": graph["node"].y}, graph)
     assert output["y"].device.type == "cpu"
-
-
-def test_marking_preserves_graph_ownership_and_store_cycles() -> None:
-    """Remote decoders can adopt existing packed buffers without another copy."""
-    graph = HeteroData()
-    graph["node"].x = torch.arange(6, dtype=torch.float32).view(3, 2)
-    graph["node"].y = torch.arange(3)
-    graph.payload_metadata = {"self": graph}
-    coalesce_hetero_batch(graph)
-    values = graph["node"].x
-    store = graph["node"]
-
-    marked = as_packed_hetero_data(graph)
-
-    assert marked is graph
-    assert marked["node"] is store
-    assert marked["node"].x is values
-    assert marked.payload_metadata["self"] is graph
-    assert store._parent() is marked
-    assert len(marked._packed_storages) == 2
-    assert as_packed_hetero_data(marked) is marked
-
-
-def test_marking_rejects_specialized_graph_types() -> None:
-    """Preserve custom graph behavior rather than silently replacing its class."""
-
-    class _CustomHeteroData(HeteroData):
-        """Represent a user graph with its own behavior."""
-
-    with pytest.raises(TypeError, match="native HeteroData"):
-        as_packed_hetero_data(_CustomHeteroData())
-    with pytest.raises(TypeError, match="native HeteroData"):
-        as_packed_hetero_data(cast(HeteroData, object()))
 
 
 def test_selective_transfer_keeps_only_existing_packed_storage(

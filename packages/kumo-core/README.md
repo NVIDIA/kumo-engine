@@ -144,18 +144,13 @@ packing operation in the feeder from silently dropping a queued result.
 
 The optional [Ray Core sampling backend](docs/distributed-sampling.md) shares
 native seed schedules across explicitly placed sampler actors. Each actor samples
-and encodes, then registers a graph-level Ray codec that sends one NumPy byte
-buffer per tensor dtype plus native graph metadata. The receiver copies each
-buffer into private, writable CPU storage and restores `_PackedHeteroData` views.
-Arrow metadata, TorchFrame containers and private runtime tensor fields are
-preserved. Graphs with opaque Python metadata use independent tensor buffers
-to preserve hidden-alias lifetimes. Returned tensors do not retain Ray
-object-store buffers.
+and encodes and returns a native HeteroData graph. Ray's tensor codec sends each
+tensor's logical bytes as a NumPy buffer. The receiver copies the bytes into
+private, writable CPU storage.
 
-`RemoteDataLoader` uses ordinary PyTorch pinning to copy each packed backing
-buffer into cached pinned memory. The same non-blocking bulk CUDA transfer path
-then reconstructs the graph's tensor views on the GPU. Ray deserialization first
-creates owned CPU buffers; it does not decode directly into pinned memory.
+With pinning enabled and CUDA available, `RemoteDataLoader` decodes directly
+into pinned CPU tensors on its receiver thread. Lightning then enqueues
+non-blocking per-tensor CUDA transfers on the current stream.
 `DiskgraphLightningDataModule` uses this in-process loader for remote training,
 validation, test and prediction. Auxiliary RHS and explanation loaders retain
 their local paths.

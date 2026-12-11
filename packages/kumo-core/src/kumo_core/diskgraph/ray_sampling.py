@@ -42,15 +42,15 @@ if TYPE_CHECKING:
     from ray.util.scheduling_strategies import SchedulingStrategyT
 
 _MethodArgs = ParamSpec("_MethodArgs")
-_MethodResult_co = TypeVar("_MethodResult_co", covariant=True)
+_MethodResult = TypeVar("_MethodResult")
 
 
-class RemoteMethod(Protocol[_MethodArgs, _MethodResult_co]):
+class RemoteMethod(Protocol[_MethodArgs, _MethodResult]):
     """Typed invocation surface for a bound Ray actor method."""
 
     def remote(
         self, *args: _MethodArgs.args, **kwargs: _MethodArgs.kwargs
-    ) -> ObjectRef[_MethodResult_co]:
+    ) -> ObjectRef[_MethodResult]:
         """Submit a method call and return its typed Ray reference."""
         ...
 
@@ -293,13 +293,8 @@ class _SamplerReplica:
     def __init__(self, config: ReplicaConfig) -> None:
         from diskgraph import RuntimeIndex
 
-        from kumo_core.diskgraph.ray_batch_serialization import (
-            register_ray_batch_serializer,
-        )
-
         config.verify()
         register_ray_tensor_serializer()
-        register_ray_batch_serializer()
         self.config = config
         self.index = RuntimeIndex(
             config.manifest_path,
@@ -326,7 +321,7 @@ class _SamplerReplica:
         """Acknowledge that earlier sampling on this serial actor has exited."""
 
     def sample(self, request: BatchRequest) -> HeteroBatchPayload:
-        """Sample and encode a CPU graph for Ray's packed batch serializer."""
+        """Sample and encode a CPU graph for Ray's registered tensor serializer."""
         if request.engine_seed != self.config.engine_seed or (
             request.num_threads is not None
             and request.num_threads != self.config.num_threads

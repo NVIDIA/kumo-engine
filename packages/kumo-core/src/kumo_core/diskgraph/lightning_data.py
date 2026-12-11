@@ -1338,6 +1338,9 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
     ``sampling_prefetch_factor`` bounds fetched/deserializing remote batches per
     iterator (default two), independently of actor count.
     """
+
+    _pin_remote_memory = False
+
     def __init__(
         self,
         *,
@@ -1597,7 +1600,10 @@ class DiskgraphTaskBatchIterable(IterableDataset[RuntimeBatch | HeteroData]):
             raise ValueError("Remote sampling requires an in-process DataLoader")
         self.close()
         self._remote_iterator = _RemoteIterator(
-            self.iter_requests(), self.sampling_backend, self.sampling_prefetch_factor
+            self.iter_requests(),
+            self.sampling_backend,
+            self.sampling_prefetch_factor,
+            pin_memory=self._pin_remote_memory,
         )
         return self._remote_iterator
 
@@ -1795,7 +1801,8 @@ class RemoteDataLoader(DataLoader[HeteroData]):
     Args:
         dataset: Shared task iterable with a configured remote sampling backend.
         collate_fn: Shared collator; encoded graphs pass through unchanged.
-        pin_memory: Pin CPU tensors using ordinary DataLoader logic.
+        pin_memory: Decode remote tensors into pinned CPU memory when CUDA is
+            available. DataLoader still handles tensors from other codecs.
         sampler: Lightning's empty sampler override for iterable prediction.
         batch_sampler: Lightning's empty batch-sampler override.
 
@@ -1828,6 +1835,13 @@ class RemoteDataLoader(DataLoader[HeteroData]):
         self.in_order = False
         if dataset._remote_loaders is not None:
             dataset._remote_loaders.add(self)
+
+    def __iter__(self) -> Iterator[HeteroData]:
+        """Iterate over remote batches with this loader's receive pinning policy."""
+        self._batch_dataset._pin_remote_memory = (
+            self.pin_memory and torch.cuda.is_available()
+        )
+        return super().__iter__()
 
     def close(self) -> None:
         """Cancel and drain the dataset's active remote epoch.

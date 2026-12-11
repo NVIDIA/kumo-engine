@@ -11,12 +11,12 @@ All participants need the DiskGraph-owned `SamplingPlan`, `SamplingOptions`, and
 #454 (stacked on #449 and #445), plus the native stateless sampling operation.
 
 Every remote actor samples and encodes a batch, returning `HeteroData` directly.
-A graph-level Ray serializer replaces model-input tensors with view metadata and
-packs their logical values into one NumPy byte buffer per dtype. Ray transports
-those buffers out of band. The receiver copies each buffer into private,
-writable CPU storage, restores the native graph, and marks it as
-`_PackedHeteroData`. Local DiskGraph iteration still returns typed runtime batches
-for local collation; its subprocess transport remains separate.
+Ray pickles graph containers and attributes. A custom `torch.Tensor` serializer
+exposes each tensor's logical bytes through a NumPy view; Ray's existing NumPy
+transport handles the buffers. The deserializer copies each tensor's logical
+bytes into private, writable CPU storage without `torch.load`. There is no custom
+graph envelope or dtype-coalesced packing step. Local DiskGraph iteration still returns typed runtime batches for
+local collation, and local subprocess serialization is unchanged.
 
 ## Actors and encoding
 
@@ -28,19 +28,15 @@ supplies the same fitted encoder to every actor at creation, rather than in each
 request. Built-in text vocabularies accompany the encoder without embedding
 vectors or trainer-local file dependencies. No separate encoder digest is computed.
 
-Sampler initialization registers both the packed graph codec in
-`kumo_core.diskgraph.ray_batch_serialization` and the standalone tensor codec in
-`kumo_core.ray_tensor_serialization` through Ray's public `register_serializer`
-API. Ray includes reconstruction callbacks, so the trainer's serializer registry
-remains unchanged. All processes need the same Kumo build. Packed graph delivery
-is validated with Ray 2.59; the standalone tensor codec was also benchmarked with
-Databricks' bundled Ray 2.37.
-
-Graph metadata uses Ray's bundled cloudpickle, preserving TorchFrame containers,
-Arrow keys, aliases, graph cycles, and custom Python metadata. Tensors must be
-detached, dense CPU tensors. Distinct source views send their logical values;
-repeated references retain tensor identity. Object-store insertion, network
-transfer, writable receiver ownership, pinning, and GPU transfer can copy bytes.
+Sampler initialization registers `kumo_core.ray_tensor_serialization` through
+Ray's public `register_serializer` API. Ray includes the reconstruction callback
+with each tensor, so the trainer's serializer registry remains unchanged. All
+processes need the same Kumo build. This works on Databricks' bundled Ray 2.37
+without a Ray upgrade or feature flag. Tensors must be detached, dense CPU tensors;
+noncontiguous tensors are made contiguous. Receipt copies each tensor once, so
+in-place writes cannot modify object-store data and retained targets cannot pin
+an entire Ray batch. Object-store insertion, network transfer, GPU transfer and
+pinning can also copy bytes.
 
 The launcher owns artifact distribution, file-checksum verification, consistent
 local paths, and snapshot leases. `ReplicaConfig.verify()` checks snapshot/task
@@ -79,9 +75,9 @@ trainer process. Starting actors, consuming batches, and stopping owned actors
 fail clearly when Ray is uninitialized instead of triggering implicit startup.
 `iter(options)` returns a synchronous `HeteroData` iterator and sample/bucket
 count. The trainer associates each response with its pending Ray request; the
-response does not echo request metadata. Ray invokes the packed graph
-reconstruction callback, producing writable CPU tensor views; the trainer runs
-no feature encoders. The former `iter_hetero` entry point is unnecessary because every response is encoded.
+response does not echo request metadata. Ray invokes the registered tensor
+reconstruction callback using `torch.from_numpy` on a private NumPy copy; the
+trainer runs no feature encoders. The former `iter_hetero` entry point is unnecessary because every response is encoded.
 
 `iter_requests(options)` enumerates logical requests without issuing sampling
 RPCs. The synchronous reference iterator issues one call at a time. Neither
@@ -220,33 +216,32 @@ succeed. Snapshot copying, artifact distribution, and Ray lifetime are separate.
 
 ## Tensor transport and ownership
 
-The actor returns the encoder's graph unchanged. During serialization, model
-input tensors are packed by dtype and replaced with buffer indices, offsets, and
-shapes in the graph's cloudpickled metadata. TensorFrame and ragged features,
-private original-edge fields, Arrow attributes, aliases, and graph cycles are
-preserved. Distinct views become independent contiguous slices. Graphs with
-opaque Python metadata use independent tensor buffers, because the model-input
-traversal cannot rebind hidden aliases during pinning. This conservative path
-keeps retained custom metadata from holding full packed feature buffers.
+Ray serializes the original `HeteroData`, including TensorFrame and ragged
+features, Arrow attributes, and other Ray-pickleable graph metadata. Only tensors
+have a custom codec: a contiguous NumPy byte view plus the Torch dtype and shape.
+No graph schema, tensor layouts, shared dtype blocks, or graph unpacker are needed.
+Distinct tensor views transmit their logical bytes rather than their entire
+backing allocation. Repeated references retain ordinary pickle memoization.
 
-Deserialization copies each incoming NumPy buffer into writable CPU storage.
-Returned tensors do not retain Ray object-store buffers, and in-place writes
-cannot modify a stored object. A small retained view can retain an entire packed
-CPU or GPU allocation, so the shared training/evaluation helpers selectively
-copy retained targets, timestamps, and IDs that still reference packed inputs.
-Independently computed outputs avoid that copy.
+The NumPy view shares CPU tensor memory on the sender when already contiguous.
+The receiver copies each tensor's logical bytes once into writable CPU storage.
+With CUDA available and `RemoteDataLoader` pinning enabled, the receive thread
+copies directly into a PyTorch pinned allocation. Lightning enqueues
+non-blocking per-tensor copies on the current CUDA stream. With
+`pin_memory=False`, on CPU-only hosts, or through the synchronous reference
+iterator, decoding uses the ordinary writable NumPy copy and
+`torch.from_numpy`. These private CPU allocations do not retain Ray
+object-store buffers. Keeping a target or output
+view therefore retains only that tensor's allocation, and in-place writes do not
+modify stored objects. This ownership boundary applies to all received tensors,
+without metric-specific handling. Empty tensors retain their shape and dtype.
+Tensors must be dense, detached and on CPU; sparse, quantized, nested and
+gradient-requiring tensors fail explicitly. Network transfer, object-store
+insertion, and GPU transfer may also copy bytes.
 
-Pinning is enabled by default and can be disabled with `pin_memory=False`.
-`RemoteDataLoader` pins each backing storage once using PyTorch's pinned caching
-allocator. The datamodule then calls the packed graph's non-blocking CUDA
-transfer, copying each backing buffer once and reconstructing its views on the
-GPU. These transfers use the current stream; they do not implement a separate
-next-batch copy stream. The initial writable CPU decode and pinned staging are
-separate copies; decoding does not allocate directly in pinned memory.
-
-Request wire version 6 still requires matching implementations on all
-participants. The receiver accepts HeteroData and rejects raw runtime batches or
-legacy tuple envelopes, without trainer-side feature encoding.
+Request wire version 6 requires matching implementations on all participants.
+The receiver accepts HeteroData and rejects raw runtime batches or old packed
+responses, without performing trainer-side feature encoding.
 
 ## Concurrency and cancellation
 
