@@ -43,9 +43,10 @@ Resolve it at intake like any other destination, and restate it at the gate:
 - Artifact root: <root, verbatim> — stores <the kinds stored: snapshot, training table, model, prediction> [supplied]
 ```
 
-When the request names a root, record it with its kinds in your first reply, next to any
-preflight you start, even when the rest of intake has to wait for that preflight; a root that is
-only remembered is lost before the gate. In a chat, a request that calls the model or run
+Settle the root in your first reply, next to any preflight you start, even when the rest of
+intake has to wait for that preflight: when the request names a root, record it with its kinds;
+when it asks for MLOps and names none, ask for one there, in the form the host accepts. A root that
+is only remembered, or only asked for later, is lost before the gate. In a chat, a request that calls the model or run
 confirmed but names a root you have not restated is not confirmed: the root is a new field, so
 restate it and stop, with no code in that reply. A host's own rule for single-turn job tasks
 decides that case there.
