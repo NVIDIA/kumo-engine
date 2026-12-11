@@ -53,12 +53,13 @@ its `config.yaml` (`tfm migrate-config`).
 
 ### Smoke mode
 
-With `TFM_NOTEBOOK_SMOKE=1`, nothing is downloaded. Each notebook generates a
-120-user pragmatiq-shaped book (`tfm.data.synthetic.lab_book`), uses an
+With `TFM_NOTEBOOK_SMOKE=1`, nothing is downloaded. Each notebook from 00 to
+06 generates a 120-user pragmatiq-shaped book (`tfm.data.synthetic.lab_book`), uses an
 untrained model of the same architecture, and runs on CPU. CI runs the series
 this way (`make test-notebooks`). Every cell executes, but the numbers and
 plots are meaningless. The first cell of each notebook prints which mode it
 is in.
+07 and the explanation example read a fitted churn bundle from a tiny CPU run in smoke mode ([after the series](#after-the-series-scoring-with-a-finished-run)).
 
 ## Series
 
@@ -87,6 +88,36 @@ and the one XGBoost setting every baseline shares (`LAB_XGBOOST_PARAMS`) live
 in `tfm.runtime.lab`; `tfm.runtime.evaluate.fraud_task` builds `fraud_user`.
 A larger sample or another checkpoint (`TFM_V2_CHECKPOINT`) changes no
 notebook code.
+
+## After the series: scoring with a finished run
+
+[`07_score_churn.ipynb`](07_score_churn.ipynb) scores one new user's six-month churn with a finished `pragma_like` run.
+The run is `tfm train`, then `tfm report --reuse-checkpoint` on the same config, and the report writes the run's churn bundle, `RUN_DIR/churn_bundle/`.
+Set `RUN_DIR` and the user's rows in the first code cell.
+A run without its bundle stops the notebook with an error, and the notebook trains and fits nothing.
+Every time in the input is a `datetime` with its time zone, and the notebook says why.
+Use the CPU setup in the explanation example to create a demo run and register the `kumo-txfm` kernel.
+Both notebooks read the demo by default. Set `TFM_RUN_DIR` and `TFM_DEVICE` before starting JupyterLab to use your own checkpoint and device.
+
+| Notebook | You learn |
+|---|---|
+| [07 · Scoring a new user's six-month churn with the finished run](07_score_churn.ipynb) | What the churn bundle holds and what loading checks; the loaded classifier rescoring the stored held-out rows exactly; the rows a new user needs; the user's `[USR]` embedding and churn score beside the held-out scores; why later rows change nothing; what the score can and cannot claim |
+| [Explaining a masked amount and a six-month churn score](../../examples/pragma_like/explain_masked_amount.ipynb) | Signed AttnLRP relevance for one masked token, a TreeSHAP waterfall for churn, and event-by-field maps for the three largest embedding terms |
+
+The explanation example uses 07's synthetic customer.
+Follow its setup cells to select a saved run and a transaction field.
+The first plot shows which visible fields contributed to the selected amount token.
+The churn section explains the fitted classifier's score and traces three customer embedding coordinates.
+The final section describes how to test the rankings on held-out customers.
+
+In smoke mode, `make test-notebooks` and CI execute 07 and the explanation example with a fitted CPU fixture.
+Before each notebook starts, the notebook test (`conftest.py`) trains a tiny run on a generated 120-user book with `tfm train` and `tfm report --reuse-checkpoint`, and names it in `TFM_CHURN_SMOKE_RUN`.
+The explanation example uses two held-out customers for its smoke perturbation curves.
+The tiny run is the one the churn contract tests check (`tests/support/churn_run.py`, `tests/contract/test_churn_bundle.py`).
+Its book gives every profile the pragmatiq generator's attributes and milestones, so the example user's keys pass the input check.
+It reads histories with the Python reference loader (`data.loader: python`), so the test needs no `native` extra; the recipe's own runs keep the native `kumo_pytorch` loader.
+The test also registers the kernel name `kumo-txfm` for its own interpreter, because CI has no A100 kernel.
+`uv run tfm smoke --recipe pragma_like --device cpu` is a CPU smoke run with no fitted churn bundle, so it is no input for 07.
 
 ## Related series
 

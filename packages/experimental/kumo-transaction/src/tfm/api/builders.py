@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from torch import nn
 
+from tfm.api.backbones import build_backbone
 from tfm.api.model import TrxFM
 from tfm.attention.registry import build_attention
 from tfm.compositions.flat import Flat
@@ -25,8 +26,13 @@ from tfm.compositions.profile_history import ProfileHistory
 from tfm.config import CyclicPeriodConfig, GranularityConfig, RecipeConfig
 from tfm.contracts.errors import IncompatibleCompositionError
 from tfm.contracts.kvt import CALENDAR, CyclicTime
-from tfm.contracts.tokenizers import FieldVocabulary
+from tfm.contracts.tokenizers import (
+    FieldVocabulary,
+    FieldVocabularyTokenizer,
+    SequenceTokenizer,
+)
 from tfm.experimental import compose_blueprint_v2, compose_flat_encoder, compose_profile_history
+from tfm.features.tokenizers.registry import tokenizer_for
 from tfm.heads.binary import Binary
 from tfm.layers.decoder import Decoder
 from tfm.layers.flat_encoder import FlatEncoderModel
@@ -290,3 +296,53 @@ _HIERARCHICAL: dict[str, Callable[..., ProfileHistoryModel | ProfileEventDecoder
     "profile_history": profile_history_from_config,
     "profile_event_decoder": profile_event_decoder_from_config,
 }
+
+
+def recipe_model(
+    config: RecipeConfig,
+    vocab_size: int,
+    *,
+    tokenizer: SequenceTokenizer | None = None,
+    vocabulary: FieldVocabulary | None = None,
+) -> nn.Module:
+    """The model every `model.composition` slot names, with its backbone and supervised heads.
+
+    `flat_encoder` masks by the field layout of `tokenizer` (the fitted one), else
+    of a tokenizer built from `config`. `vocabulary` supplies already fitted
+    backend-neutral field ranges, including ranges assigned by native feature
+    encoders. A recipe run and a model rebuilt to load its checkpoint both use
+    this, so the two have the same parameters.
+    """
+    head_objectives = [
+        SupervisedHead(
+            head=name,
+            weight=config.fraud_task.supervised_head.loss_weight,
+            detach_backbone=config.fraud_task.supervised_head.probe_only,
+        )
+        for name in config.model.composition.heads
+        if config.fraud_task.supervised_head.enabled
+    ]
+    return model_from_config(
+        config,
+        vocab_size=vocab_size,
+        backbone=build_backbone(config, vocab_size),
+        head_objectives=head_objectives,
+        vocabulary=vocabulary if vocabulary is not None else _field_vocabulary(config, tokenizer),
+    )
+
+
+def _field_vocabulary(
+    config: RecipeConfig, tokenizer: SequenceTokenizer | None
+) -> FieldVocabulary | None:
+    """The field layout `flat_encoder` masks by."""
+    if config.model.composition.granularity.type != "flat_encoder":
+        return None
+    if tokenizer is None:
+        tokenizer = tokenizer_for(config)
+    if not isinstance(tokenizer, FieldVocabularyTokenizer):
+        raise IncompatibleCompositionError(
+            f"flat_encoder masks by field, which {tokenizer.name!r} does not declare: it "
+            "needs a tokenizer with field_vocabulary() "
+            "(tfm.contracts.tokenizers.FieldVocabularyTokenizer)."
+        )
+    return tokenizer.field_vocabulary()
