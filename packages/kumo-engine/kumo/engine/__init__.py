@@ -87,6 +87,8 @@ from kumo.engine.trainer import (
     TrainingTableOutputConfig,
 )
 
+from kumo.engine.removals import RemovalEvidence, RecordRemovalError, RecordRemovalResult
+
 __all__ = [
     "ADLSConnector",
     "ADLSIdentity",
@@ -146,6 +148,9 @@ __all__ = [
     "InvalidExplanationError",
     "InvalidRunError",
     "PredictionResult",
+    "RemovalEvidence",
+    "RecordRemovalError",
+    "RecordRemovalResult",
     "ScoringDefaults",
     "ModelOutputConfig",
     "PredictionOutputConfig",

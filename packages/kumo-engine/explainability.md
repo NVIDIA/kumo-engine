@@ -330,3 +330,70 @@ keep their recorded `run_id`, even when the directory is renamed. Prediction Par
 exports, connector reloads, and model bundles do not include these diagnostics.
 Keep `xai.run_root` until diagnostics are no longer needed; scratch cleanup
 removes them.
+
+
+## Experimental record removal
+
+Retain a prediction's sampled inputs to estimate how its score changes when a related source record is omitted.
+The model, target, prediction time and surviving sampled records stay fixed.
+Every sampled occurrence of the selected physical record is removed together, without deleting source data or sampling replacement neighbors.
+
+This standalone API is an untested draft.
+Its initial scope is Linux CPU binary node classification with float32 weights and one Torch thread.
+The admitted C3 profiles use LayerNorm and sum/mean/max aggregation: GELU with 256 channels, three message-passing layers and one preprocessing layer, or ELU with 128 channels, two message-passing layers and two preprocessing layers.
+Both require the supported two-linear-layer binary head and native row encoders without sequence IDs.
+Other profiles refuse explicitly; native Windows is unsupported.
+
+Use an already fitted `trainer` and its `snapshot`:
+
+```python
+import torch
+from kumo.engine import RemovalEvidence, RecordRemovalResult
+
+torch.set_num_threads(1)
+prediction = trainer.predict(snapshot, retain_removal_inputs=True)
+prediction.removal_evidence.export("retained-removal-inputs")
+
+bundle = RemovalEvidence.load("retained-removal-inputs")
+record = next(bundle.iter_records())
+prediction_id = record["prediction_id"]
+
+estimates = bundle.record_removals(
+    model=trainer, prediction_id=prediction_id, max_records=128,
+)
+print(estimates.frame)
+owner_ids = estimates.frame["owner_id"].tolist()[:3]
+if owner_ids:
+    verified = bundle.record_removals(
+        model=trainer, prediction_id=prediction_id,
+        estimate=False, verify=owner_ids, max_records=128,
+    )
+    verified.export("record-removals.json")
+    restored = RecordRemovalResult.load("record-removals.json")
+    print(restored.frame)
+```
+
+The flag defaults to false and leaves ordinary prediction unchanged.
+Retention uses the actual original scoring pass with one seed per batch and one local CPU scorer.
+It records inputs and score metadata without computing gradients or requesting explanation replay.
+Retaining every sampled neighborhood increases storage and scores one seed at a time; export the retained inputs before deleting the prediction scratch directory.
+No model weights are included in evidence or result exports, so keep the fitted trainer or a trusted saved model bundle for replay.
+
+`estimated_*` columns are C3 approximations; `verified_*` columns are native scores after exact singleton omission.
+Changes are **without minus original**, in the recorded encoded-positive class, with the original class label included.
+The fitted native calibrator is applied at each endpoint, and probability changes are fractions.
+Do not sum singleton effects to infer a joint effect or interpret them as causal effects.
+Target aliases and training context are protected.
+
+Every request validates retained input and model fingerprints and requires exact baseline raw-score and probability replay.
+Replay also requires the original Torch version and compatible CPU numerical settings.
+Scoring runs in a separate process to isolate the caller's numerical settings.
+`result.data["coverage"]` reports eligible, selected, estimated and verified counts.
+`max_records` caps candidates in stable owner-ID order, with explicit truncation; it is not an importance ranking.
+The default 120-second `timeout_seconds` applies to the scoring subprocess, not evidence validation or model staging.
+`max_sample_bytes` defaults to 64 MiB per retained sample.
+
+`RecordRemovalError.code` distinguishes missing inputs, unsupported runtimes/profiles, mismatched models, protected owners and budget refusals.
+Missing historical samples cannot be recovered by resampling; create a new prediction with a new identity instead.
+Keep result exports outside retained evidence directories, including after reopening results.
+Source-graph deletion, field replacement and group interventions are outside this interface.
