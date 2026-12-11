@@ -983,3 +983,67 @@ def test_validation_selected_training_honors_logging_interval(graph, log_every, 
     else:
         assert "training 2 steps" in output
         assert "step 1/2" in output and "step 2/2" in output
+
+
+def test_structured_future_validation_uses_split_totals(graph: RelationalGraph) -> None:
+    objective = FutureSubgraph(hop_balanced=True, categorical_groups=(2,))
+    columns = (*("1/" + str(i) for i in range(9)), "2/value", "cat/a", "cat/b")
+    masks = torch.tensor(
+        [[True] * 12, [True] + [False] * 8 + [True, False, False], [False] * 10 + [True, True]]
+    )
+    values = torch.zeros((3, 12))
+    values[0, -2] = 1
+    values[2, -1] = 1
+    logits = torch.zeros_like(values)
+    logits[1, :10] = 10
+    logits[2, -2] = 3
+    anchors = tuple(GraphAnchor(str(i), "u", T) for i in range(3))
+    sampler = GraphSampler(graph, depth=2, fanout=10)
+
+    def batch(start, stop):
+        selected = anchors[start:stop]
+        targets = FutureSubgraphTargets(
+            selected,
+            values[start:stop],
+            masks[start:stop],
+            columns,
+            DAY_US,
+            0,
+            torch.full((len(selected),), utc_us(T + DAY)),
+            utc_us(T + DAY),
+            categorical_groups=(2,),
+        )
+        return GraphTrainingBatch(sampler.sample(selected, "users"), targets)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.objective = objective
+
+        def forward(self, batch, *, compute_loss):
+            assert not compute_loss
+            return SimpleNamespace(
+                predictions={
+                    objective.name: logits[[int(a.sample_id) for a in batch.graph.anchors]]
+                }
+            )
+
+    full = batch(0, 3)
+    expected = objective.loss(logits, full.targets).item()
+    assert expected == pytest.approx(
+        (
+            30
+            + (
+                torch.log(torch.tensor(2.0)) + torch.nn.functional.softplus(torch.tensor(3.0))
+            ).item()
+            / 2
+        )
+        / 2
+    )
+    model = Model().train()
+    device = torch.device("cpu")
+    assert validation_loss(model, [batch(0, 1), batch(1, 2), batch(2, 3)], device) == pytest.approx(
+        expected
+    )
+    assert validation_loss(model, [batch(0, 2), batch(2, 3)], device) == pytest.approx(expected)
+    assert model.training

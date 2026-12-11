@@ -54,6 +54,7 @@ recipes:
     title: Graph-only encoder with binary supervision or future-subgraph pretraining
     tier: experimental
     data: synthetic
+    notebooks: gnn_encoder
     configs:
       smoke: CPU, generated relational transaction fixture
       default: larger generated relational fixture, eager training

@@ -345,9 +345,11 @@ class FutureSubgraphTargets(ValidatedBatch):
     A target partition is closed only when every whole horizon and its label
     availability lie within partition_end_us. False mask entries may hold NaNs;
     true entries must be finite. No target tensor may require gradients.
+    Each width in categorical_groups describes a contiguous group in the
+    categorical tail. A group is either wholly masked or a probability vector.
     """
 
-    execution_fields: ClassVar[frozenset[str]] = frozenset(("values", "valid"))
+    execution_fields: ClassVar[frozenset[str]] = frozenset(("values", "valid", "category_indices"))
 
     anchors: tuple[GraphAnchor, ...]
     values: Tensor
@@ -357,7 +359,9 @@ class FutureSubgraphTargets(ValidatedBatch):
     label_delay_us: int
     available_us: Tensor
     partition_end_us: int
+    categorical_groups: tuple[int, ...] = ()
 
+    category_indices: tuple[Tensor, ...] = field(init=False, repr=False, default=())
     _valid_count: int = field(init=False, repr=False, default=0)
 
     def __post_init__(self) -> None:
@@ -390,8 +394,43 @@ class FutureSubgraphTargets(ValidatedBatch):
             ((self.available_us < earliest) | (self.available_us > self.partition_end_us)).any()
         ):
             raise ValueError("Incomplete future horizon or unavailable target in partition")
+        if self.categorical_groups:
+            self._validate_categories()
         object.__setattr__(self, "_valid_count", int(self.valid.sum()))
         self._seal()
+
+    @property
+    def numeric_width(self) -> int:
+        return len(self.columns) - sum(self.categorical_groups)
+
+    def _validate_categories(self) -> None:
+        sizes = self.categorical_groups
+        if any(type(width) is not int or width < 2 for width in sizes) or self.numeric_width < 0:
+            raise ValueError(
+                "Categorical group widths must fit the target columns and have at least two classes"
+            )
+        by_width: dict[int, list[int]] = {}
+        start = self.numeric_width
+        for width in sizes:
+            by_width.setdefault(width, []).append(start)
+            start += width
+        buckets = tuple(
+            torch.tensor(starts)[:, None] + torch.arange(width)
+            for width, starts in by_width.items()
+        )
+        for indices in buckets:
+            valid = self.valid[:, indices]
+            observed = valid[:, :, :1]
+            if not torch.equal(valid, observed.expand_as(valid)):
+                raise ValueError("A categorical group must be wholly valid or wholly masked")
+            probabilities = torch.where(valid, self.values[:, indices], 0.0)
+            if bool((probabilities < 0).any()) or not torch.allclose(
+                probabilities.sum(dim=-1).float(), observed.squeeze(-1).float(), atol=1e-6, rtol=0
+            ):
+                raise ValueError(
+                    "Observed categorical future targets must sum to one and be nonnegative"
+                )
+        object.__setattr__(self, "category_indices", buckets)
 
     @property
     def valid_count(self) -> int:

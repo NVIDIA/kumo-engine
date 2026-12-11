@@ -45,6 +45,8 @@ training:
   shuffle: true
   precision: fp32
   objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
 sequence_training:
   backend: eager
   batch_size: 4

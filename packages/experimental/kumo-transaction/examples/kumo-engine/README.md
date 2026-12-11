@@ -25,8 +25,14 @@ uv run --no-sync tfm smoke --recipe gnn_encoder
 uv run --no-sync tfm smoke --recipe gnn_sequence
 ```
 
-FutureSubgraph uses the recipe's `config.pretrain_smoke.yaml` with the same
-default input loader; future targets remain separate. For train, evaluate and
+The FutureSubgraph examples use the native loader, hop-balanced numeric loss,
+and categorical KL. For a pretraining-only example, run:
+
+```bash
+uv run --no-sync tfm train --recipe gnn_encoder --config pretrain_only_smoke
+```
+
+The `pretrain_smoke` variant also runs downstream evaluation. For train, evaluate and
 inference commands, follow the [graph encoder](../../recipes/gnn_encoder/README.md#commands),
 [hybrid](../../recipes/gnn_sequence/README.md#data-assumptions-and-commands), or
 [sequence](../../recipes/blueprint_v2/README.md) recipe. No custom loader wiring

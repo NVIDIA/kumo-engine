@@ -49,6 +49,10 @@ The experimental graph recipes enforce these input and target boundaries:
   target selection/scaling uses valid self-supervised training entries only.
   Direct supervised mode constructs no future targets or statistics. Validation
   reuses fitted transforms.
+- Optional categorical FutureSubgraph targets use the same terminal rows and
+  availability as numeric targets. Fit each category vocabulary from SSL train
+  anchors, and map categories seen only during validation to an unseen slot.
+  Neither the categorical targets nor the fitted vocabulary enter graph inputs.
 - Graph/history alignment uses complete sample identities, including cutoff.
   Repeated entities at different cutoffs have disjoint graph instances.
 - A graph at history end is valid for a cutoff-level embedding but can leak

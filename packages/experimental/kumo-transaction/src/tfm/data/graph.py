@@ -480,6 +480,8 @@ class FutureTargetTransform:
     @torch.no_grad()
     def fit(cls, targets: FutureSubgraphTargets) -> FutureTargetTransform:
         targets.assert_validated()
+        if targets.categorical_groups:
+            raise ValueError("Fit the numeric transform before appending categorical targets")
         raw = torch.where(targets.valid, targets.values.double(), 0.0)
         x = raw.sign() * raw.abs().log1p()
         n = targets.valid.sum(0)
@@ -499,7 +501,7 @@ class FutureTargetTransform:
     @torch.no_grad()
     def apply(self, targets: FutureSubgraphTargets) -> FutureSubgraphTargets:
         targets.assert_validated()
-        if targets.columns != self.input_columns:
+        if targets.categorical_groups or targets.columns != self.input_columns:
             raise ValueError("Future target schema/order differs from fitted transform")
         index = list(self.selected)
         mask = targets.valid[:, index]

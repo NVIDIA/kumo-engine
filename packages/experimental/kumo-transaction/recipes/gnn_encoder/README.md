@@ -50,8 +50,8 @@ future normalization, or historical SSL windows are required. The sequence-only
 control trains on the same labels and owner splits without any GNN modules.
 
 Optional FutureSubgraph pretraining uses three historical anchors on training owners. A separate owner
-subset and later historical anchor select the checkpoint by valid-entry-weighted
-self-supervised loss. The historical boundary and all sample mappings are saved.
+subset and later historical anchor select the checkpoint using the loss
+reduced across the full validation split. The historical boundary and all sample mappings are saved.
 In that mode the sequence baseline uses next-event training and its tokenizer
 fits only the earliest historical training anchor. In supervised mode the
 tokenizer fits only training owners at the task cutoff.
@@ -95,6 +95,35 @@ builds the induced graph, omitting transfers to owners outside the sample.
 Existing [dataset roles](../../docs/reference/datasets.md) still apply; never
 combine synthetic-fixture and pragmatiq results. The in-memory graph path is
 intended for small samples.
+
+## FutureSubgraph loss options
+
+The FutureSubgraph recipe configs enable both hop balancing and categorical KL.
+Categorical KL uses the native `kumo_pytorch` loader and observes string,
+boolean, or integer fields in the source's categorical allowlists.
+
+```yaml
+training:
+  objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
+```
+
+Hop balancing gives each observed hop equal weight after averaging its valid
+numeric errors. Categorical KL uses one softmax per hop, FK direction, and
+field. Its labels count distinct terminal rows in the same future window.
+Null values do not contribute. The vocabulary includes all categories observed
+on SSL train anchors in groups with at least two observed categories. Later
+unseen categories use a separate slot, and empty groups are masked. The
+manifest records the fitted vocabularies. The loss averages KL over observed
+example/group pairs and gives the numeric and categorical terms equal weight
+when both are available.
+
+The categorical cache stores nonzero probabilities and expands one minibatch at
+a time. Checkpoint selection sums valid errors and counts over the full
+validation split before averaging hops and categorical groups. To use the Python
+reference loader, set `future_subgraph_categorical_kl: false`.
+The head-free encoder consumes only historical graph features.
 
 ## Minimal composition
 

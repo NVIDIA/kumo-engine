@@ -233,3 +233,114 @@ def test_late_terminal_observation_delays_target_instead_of_erasing_event(
                 ]
         finally:
             cache.close()
+
+
+@pytest.mark.parametrize("categorical_only", [False, True])
+def test_categorical_counts_use_future_windows_and_train_only_vocabularies(
+    tmp_path, categorical_only
+):
+    from datetime import timedelta
+
+    import pyarrow as pa
+
+    from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+    from tfm.contracts.table_source import TableSource
+
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    owners = ("train-a", "train-b", "validation", "empty")
+    rows = [
+        ("train-a", 10, "past"),
+        ("train-a", 11, "fuel"),
+        ("train-a", 12, "grocery"),
+        ("train-a", 20, "grocery"),
+        ("train-a", 21, "too-late"),
+        ("train-b", 12, "fuel"),
+        ("train-b", 13, None),
+        ("validation", 16, "fuel"),
+        ("validation", 18, "new"),
+    ]
+    if categorical_only:
+        rows = [
+            ("train-a", 11, "fuel"),
+            ("train-b", 12, "grocery"),
+            ("validation", 16, "fuel"),
+            ("validation", 18, "new"),
+        ]
+    codes = {"fuel": 1, "grocery": 2, "new": 3, "past": 4, "too-late": 5}
+    pq.write_table(pa.table({"id": list(owners)}), tmp_path / "owners.parquet")
+    pq.write_table(
+        pa.table(
+            {
+                "id": list(range(len(rows))),
+                "owner": [owner for owner, _, _ in rows],
+                "at": [start + timedelta(seconds=second) for _, second, _ in rows],
+                "category": [codes.get(value) for _, _, value in rows],
+            }
+        ),
+        tmp_path / "events.parquet",
+    )
+    source = TableSource(
+        (
+            RelationalTable("owners", ("id",), immutable=True),
+            RelationalTable(
+                "events",
+                ("id",),
+                categorical={"kind": "category"},
+                event_time="at",
+                available_at="at",
+            ),
+        ),
+        (RelationalForeignKey("events", "owners", "events", ("owner",)),),
+        {name: tmp_path / f"{name}.parquet" for name in ("owners", "events")},
+    )
+    end = utc_us(start) + 20_000_000
+    cutoff = start + timedelta(seconds=10)
+    anchors = tuple(GraphAnchor(owner, owner, cutoff) for owner in owners)
+    with NativeSourceFiles(source, tmp_path / "normalized", block_size=2) as normalized:
+        normalized.connection.execute(
+            "CREATE TABLE anchors (sample_id TEXT,root INTEGER,cutoff INTEGER,split TEXT)"
+        )
+        normalized.connection.executemany(
+            "INSERT INTO anchors VALUES (?,?,?,?)",
+            (
+                (
+                    owner,
+                    normalized.code("owners", (owner,)),
+                    int(cutoff.timestamp()),
+                    "train" if owner.startswith("train") else "validation",
+                )
+                for owner in owners
+            ),
+        )
+        with NativeFutureTargets(
+            normalized,
+            root="owners",
+            depth=1,
+            fanout=1,
+            horizon_us=10_000_000,
+            observed_through_us=end,
+            partition_end_us=end,
+            categorical_kl=True,
+        ) as cache:
+            cache.prepare()
+            transform = cache.fit()
+            assert cache.categories is not None
+            assert cache.categories.vocabularies[0].categories == ("1", "2")
+            normalized_target = cache.normalized(anchors, transform)
+            assert normalized_target.categorical_groups == (3,)
+            width = normalized_target.numeric_width
+            assert width == int(not categorical_only)
+            expected = torch.tensor(
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 0.0]]
+                if categorical_only
+                else [[1 / 3, 2 / 3, 0.0], [1.0, 0.0, 0.0], [0.5, 0.0, 0.5], [0.0, 0.0, 0.0]]
+            )
+            torch.testing.assert_close(normalized_target.values[:, width:], expected)
+            assert normalized_target.valid[:, width:].tolist() == [[True] * 3] * 3 + [[False] * 3]
+            lengths = dict(
+                normalized.connection.execute(
+                    "SELECT sample_id,length(indices_blob) FROM future_category_vectors"
+                )
+            )
+            assert lengths["empty"] == 0 and lengths["validation"] == 16
+            assert normalized_target.available_us.tolist() == [end] * len(anchors)

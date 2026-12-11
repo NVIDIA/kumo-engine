@@ -361,6 +361,7 @@ def run_command(
                     ),
                     partition_end_us=utc_us(parse_timestamp(config.data.pretrain_end)),
                     label_delay_us=config.data.label_delay_days * 86_400_000_000,
+                    categorical_kl=config.training.future_subgraph_categorical_kl,
                 )
             )
             cache.prepare(
@@ -401,6 +402,8 @@ def run_command(
                 "fitted_state": inputs.task("history").fitted_state.fingerprint,
             },
         }
+        if cache is not None and cache.categories is not None:
+            expected["future_category_vocabulary"] = _plain(cache.categories.vocabularies)
         if payload is not None:
             for key, value in expected.items():
                 if _digest(payload["metadata"].get(key)) != _digest(value):
@@ -441,17 +444,23 @@ def run_command(
                     if not isinstance(graph, GraphBatch):
                         raise TypeError("FutureSubgraph inputs require graph batches")
                     return GraphTrainingBatch(
-                        graph, transform.apply(target_cache.raw(graph.anchors))
+                        graph, target_cache.normalized(graph.anchors, transform)
                     )
 
                 columns = tuple(transform.input_columns[i] for i in transform.selected)
+                categories = target_cache.categories
+                if categories is not None:
+                    columns += categories.columns
                 graph_stage = build_graph_architecture(
                     gran.encoder_type
                     if mode == "hybrid"
                     else config.model.composition.granularity.type,
                     config,
                     GraphBuildContext(
-                        graph_spec, target_columns=columns, target_level=target_level
+                        graph_spec,
+                        target_columns=columns,
+                        target_level=target_level,
+                        categorical_groups=() if categories is None else categories.widths,
                     ),
                 ).to(resolved_device)
                 if payload is None:
