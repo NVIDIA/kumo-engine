@@ -21,7 +21,6 @@ SUITES = {
     's3': ('packages/kumo-s3/tests',),
     'gcs': ('packages/kumo-gcs/tests',),
     'adls': ('test/io_utils/fsutil/adls', 'packages/kumo-adls/tests'),
-    'hf': ('packages/kumo-hf/tests',),
     'databricks': ('packages/kumo-databricks/tests',),
     'snowflake': ('packages/kumo-snowflake/tests',),
     'bigquery': ('packages/kumo-bigquery/tests',),

@@ -869,8 +869,7 @@ def test_a_sink_with_only_a_filesystem_holds_exports(tmp_path, scratch,
             with filesystem.open_input_file(info.path) as reader:
                 assert (loaded.index_path / info.path[len(root) + 1:]
                         ).read_bytes() == reader.read()
-    with pytest.raises(NotImplementedError,
-                       match='S3, GCS, Hugging Face bucket'):
+    with pytest.raises(NotImplementedError, match='S3, GCS or file connector'):
         _put(snapshot, connector, 'DB.SCHEMA')
 
 

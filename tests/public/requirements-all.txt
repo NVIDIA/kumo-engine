@@ -24,10 +24,6 @@ snowflake-snowpark-python==1.55.0
 requests==2.33.1
 azure-storage-file-datalake==12.22.0
 azure-identity==1.25.1
-huggingface-hub==2.4.0
-hf-xet==1.8.0
-httpx2==2.16.0
-httpcore2==2.16.0
 asgiref==3.5.2
 opentelemetry-api==1.45.2
 opentelemetry-sdk==1.45.2

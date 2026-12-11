@@ -80,8 +80,8 @@ class Connector(ABC):
     ) -> Union[ConnectorResourceConfig, FileConnectorConfig, HFConnectorConfig]:
         r"""What this connector points at, in its provider's own terms --
         the provider's `kumoapi.data_source.*ConnectorResourceConfig`, or
-        a local-only `FileConnectorConfig`/`HFConnectorConfig`, held directly
-        rather than round-tripped through a server.
+        a local-only `FileConnectorConfig`, held directly rather than
+        round-tripped through a server.
         """
         raise NotImplementedError
 

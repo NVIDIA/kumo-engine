@@ -39,8 +39,6 @@
 !packages/kumo-gcs/tests/**
 !packages/kumo-adls/src/**
 !packages/kumo-adls/tests/**
-!packages/kumo-hf/src/**
-!packages/kumo-hf/tests/**
 !packages/kumo-databricks/src/**
 !packages/kumo-databricks/tests/**
 !packages/kumo-snowflake/src/**

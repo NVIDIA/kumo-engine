@@ -3,7 +3,7 @@
 Run selected reader, SDK, and graph tests without cloud accounts, Kumo
 credentials, or a GPU. They use generated data, bundled files, fake cloud
 responses, and local MinIO storage. The [test matrix](../connector-test-matrix.md)
-lists all 16 groups. `all` means these groups, not every repository test.
+lists all 15 groups. `all` means these groups, not every repository test.
 
 ## Run the tests
 
@@ -17,7 +17,7 @@ python3 scripts/test_public.py --group all
 ```
 
 To run one group, replace `all` with its name from the matrix.
-Use `connectors` for the ten reader groups, which also run on ARM64.
+Use `connectors` for the nine reader groups, which also run on ARM64.
 Docker keeps build layers for later runs. The command does not install packages
 or change configuration on your host.
 

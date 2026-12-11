@@ -3741,20 +3741,13 @@ dependencies = [
     { name = "pyarrow" },
 ]
 
-[package.optional-dependencies]
-test = [
-    { name = "pytest" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=2.4,<3" },
     { name = "kumo-api", editable = "packages/kumo-api" },
     { name = "kumo-core", editable = "packages/kumo-core" },
     { name = "pyarrow", specifier = ">=14" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=7.4" },
 ]
-provides-extras = ["test"]
 
 [[package]]
 name = "kumo-pql"

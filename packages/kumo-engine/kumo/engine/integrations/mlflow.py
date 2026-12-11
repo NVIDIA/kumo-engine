@@ -1513,8 +1513,7 @@ def _dataset_source(entry: Mapping[str, Optional[str]]) -> Any:
                                       for part in parts) or location,
             delta_table_version=int(head) if entry.get('version_kind')
             == 'exact' and head.isdigit() else None)
-    # MLflow resolves no hf:// URI.
-    if connector in PATH_CONNECTORS and connector != 'HF':
+    if connector in PATH_CONNECTORS:
         registry = import_provider('mlflow.data.dataset_source_registry',
                                    'mlflow')
         with warnings.catch_warnings():
