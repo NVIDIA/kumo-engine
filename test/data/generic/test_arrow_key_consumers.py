@@ -122,7 +122,8 @@ def test_output_formatter_rejects_multiple_names() -> None:
 def test_explainer_output_aggregation(keys: pa.Array, chunked: bool) -> None:
     """Keep Arrow keys when prediction batches are combined for explainers."""
     values = pa.chunked_array([keys.slice(0, 1), keys.slice(1)]) if chunked else keys
-    explainer = MagicMock()
+    explainer = MagicMock(streaming=False)
+    streaming_explainer = MagicMock(streaming=True)
     trainer = SimpleNamespace(
         datamodule=object(),
         predict_loop=SimpleNamespace(
@@ -135,12 +136,14 @@ def test_explainer_output_aggregation(keys: pa.Array, chunked: bool) -> None:
         ),
     )
     module = SimpleNamespace(
-        explainers=[explainer], trainer=trainer, _embedding_step_outputs=None
+        explainers=[explainer, streaming_explainer], trainer=trainer,
+        _embedding_step_outputs=None
     )
 
     base.BaseLightningModule.on_predict_end(module)
 
     outputs = explainer.explain_end.call_args.kwargs["outputs"]
+    assert streaming_explainer.explain_end.call_args.kwargs["outputs"] == {}
     assert outputs["pkey"].combine_chunks().equals(keys)
     assert all(
         chunk.buffers()[-1].address == keys.buffers()[-1].address

@@ -654,7 +654,7 @@ def _rhs_primary_key_catalog(
                 '[TT-NG LP] RHS primary-key reader changed dtype between '
                 f'batches: {chunks[0].type} then {batch.type}'
             )
-        node_ids[offset : offset + len(batch)] = batch_node_ids
+        node_ids[offset: offset + len(batch)] = batch_node_ids
         chunks.append(batch)
         offset += len(batch)
 
@@ -1419,6 +1419,8 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
+        local_sensitivity: dict[str, Any] | None = None,
+        batch_size: int | None = None,
     ) -> PredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
@@ -1430,6 +1432,10 @@ class DiskgraphNestedTrainer(Trainer):
             The final batch as Arrow prediction and optional embedding tables.
             Complete streams are saved to output_dir.
         """
+        if local_sensitivity is not None and self.task.task_type not in (
+                TaskType.REGRESSION, TaskType.BINARY_CLASSIFICATION):
+            raise ValueError('local_sensitivity requires scalar MSE regression '
+                             'or BCE binary classification')
         emit_embeddings = bool(return_embeddings)
         emit_predictions = bool(return_predictions)
         if not emit_embeddings and not emit_predictions:
@@ -1474,6 +1480,8 @@ class DiskgraphNestedTrainer(Trainer):
                 total_partitions=total_partitions,
                 output_partition_ids=output_partition_ids, top_k=top_k,
                 task_manifest=task_manifest)
+            if batch_size is not None:
+                link_prediction_kwargs['batch_size'] = batch_size
             if artifact_stats_collector is not None:
                 link_prediction_kwargs["artifact_stats_collector"] = (
                     artifact_stats_collector)
@@ -1481,20 +1489,37 @@ class DiskgraphNestedTrainer(Trainer):
                 link_prediction_kwargs["prediction_counts"] = prediction_counts
             return self._predict_lp(**link_prediction_kwargs)
 
+        if local_sensitivity is not None and pred_time_col_name == 'CUTOFF_NS':
+            raise ValueError('Choose a prediction timestamp name other than CUTOFF_NS for evidence capture')
         if emit_predictions:
             top_k = self._preprocess_top_k(top_k)
         self.predict_setup(task_manifest=task_manifest)
         self.pl_model.eval_top_k = None
+        override_batch = batch_size is not None or local_sensitivity is not None
+        original_batch_size = (self.datamodule.eval_loader_kwargs['batch_size']
+                               if override_batch else None)
+        if batch_size is not None:
+            if type(batch_size) is not int or batch_size < 1:
+                raise ValueError('batch_size must be a positive integer')
+        if local_sensitivity is not None:
+            import kumo_core.modeling.context as modeling_context
+            old_explainers = self.pl_model.explainers
+            old_grad_enabled = torch.is_grad_enabled()
+            old_explaining = modeling_context.is_explaining()
+            from kumo_core.explain.local_sensitivity import LocalSensitivity
+            from kumo_core.train.loss import BinaryCrossEntropyLoss, MSELoss
+            if self.task.task_type == TaskType.BINARY_CLASSIFICATION:
+                # FocalLoss is a sibling class and stays rejected.
+                if not isinstance(self.pl_model.loss, BinaryCrossEntropyLoss):
+                    raise ValueError('Binary evidence requires '
+                                     'BinaryCrossEntropyLoss')
+            elif (self.task.task_type != TaskType.REGRESSION
+                    or not isinstance(self.pl_model.loss, MSELoss)):
+                raise ValueError('local_sensitivity requires scalar MSE regression')
+            capture = LocalSensitivity(**local_sensitivity)
         output_partition_ids = output_partition_ids or [partition_id]
 
         callbacks = []
-        if progress_log_dir is not None:
-            callbacks.append(
-                PredictionProgressLogger(
-                    progress_log_dir,
-                    progress_log_id,
-                    total_iterations=len(self.datamodule.predict_dataloader()),
-                ))
         embedding_extra_fields = set((output_extra_fields
                                       or {}).get('EMBEDDINGS', ()))
 
@@ -1708,6 +1733,17 @@ class DiskgraphNestedTrainer(Trainer):
                         offsets, pa.array(matrix.reshape(-1), from_pandas=True)
                     ),
                 )
+            if local_sensitivity is not None and emit_predictions:
+                identifiers = prediction.get('prediction_id')
+                if identifiers is not None:
+                    table = table.append_column(
+                        'PREDICTION_ID', pa.array(identifiers, type=pa.string()))
+                    table = table.append_column(
+                        'TASK_ROW_ID', pa.array(
+                            prediction['evidence_task_row_id'], type=pa.int64()))
+                    table = table.append_column(
+                        'CUTOFF_NS', pa.array(
+                            prediction['evidence_cutoff_ns'], type=pa.int64()))
             if prediction_counts is not None and emit_predictions:
                 _count(prediction_counts, prediction, table, horizon)
             return PredOutput(table, embedding)
@@ -1838,18 +1874,28 @@ class DiskgraphNestedTrainer(Trainer):
                     StreamingPredOutputWriter.cleanup_partition(
                         output_dir, part_id)
 
-        total_batches = len(self.datamodule.predict_dataloader())
-        flush_every_batches = max(
-            1, math.ceil(total_batches / len(output_partition_ids)))
-        writer = _ChunkedPredictionWriter(output_partition_ids,
-                                          flush_every_batches)
-        callbacks.append(writer)
+        writer = None
         had_flag = hasattr(self.pl_model, '_kumo_return_predict_embeddings')
         old_flag = getattr(self.pl_model, '_kumo_return_predict_embeddings',
                            None)
-        if emit_embeddings:
-            self.pl_model._kumo_return_predict_embeddings = True
         try:
+            if override_batch:
+                self.datamodule.eval_loader_kwargs['batch_size'] = (
+                    1 if local_sensitivity is not None else batch_size)
+            if local_sensitivity is not None:
+                self.pl_model.explainers = [capture]
+            if emit_embeddings:
+                self.pl_model._kumo_return_predict_embeddings = True
+            total_batches = len(self.datamodule.predict_dataloader())
+            if progress_log_dir is not None:
+                callbacks.append(PredictionProgressLogger(
+                    progress_log_dir, progress_log_id,
+                    total_iterations=total_batches))
+            flush_every_batches = max(
+                1, math.ceil(total_batches / len(output_partition_ids)))
+            writer = _ChunkedPredictionWriter(output_partition_ids,
+                                              flush_every_batches)
+            callbacks.append(writer)
             with _sampling_context(self), \
                     _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, callbacks), \
@@ -1874,7 +1920,8 @@ class DiskgraphNestedTrainer(Trainer):
                 # that omit callbacks use this idempotent fallback.
                 _shutdown_predict_workers(self.datamodule)
         except BaseException:
-            _abort_prediction_writer(writer)
+            if writer is not None:
+                _abort_prediction_writer(writer)
             try:
                 _shutdown_predict_workers(self.datamodule)
             except BaseException:
@@ -1882,6 +1929,13 @@ class DiskgraphNestedTrainer(Trainer):
                     'Failed to close prediction DataLoader after error')
             raise
         finally:
+            if override_batch:
+                self.datamodule.eval_loader_kwargs['batch_size'] = original_batch_size
+            if local_sensitivity is not None:
+                modeling_context.set_explaining(old_explaining)
+                torch.set_grad_enabled(old_grad_enabled)
+                capture.close()
+                self.pl_model.explainers = old_explainers
             if emit_embeddings:
                 if had_flag:
                     self.pl_model._kumo_return_predict_embeddings = old_flag
@@ -1919,6 +1973,7 @@ class DiskgraphNestedTrainer(Trainer):
         | None = None,
         task_manifest: DiskgraphTaskManifest | None = None,
         prediction_counts: Counts | None = None,
+        batch_size: int | None = None,
     ) -> PredOutput:
         """TT-NG batch prediction for link prediction (all 4 model families).
 
@@ -1935,6 +1990,9 @@ class DiskgraphNestedTrainer(Trainer):
         Returns:
             The final prediction batch and its optional LHS embeddings as Arrow.
             Complete prediction and embedding streams are saved to output_dir.
+
+        ``batch_size`` sets the evaluation loader batch size for this call
+        and restores it afterwards; ``None`` keeps the loader's batch size.
         """
         import math
 
@@ -1955,6 +2013,9 @@ class DiskgraphNestedTrainer(Trainer):
         if not emit_embeddings and not emit_predictions:
             raise ValueError(
                 'Batch prediction must request predictions or embeddings.')
+        if batch_size is not None and (type(batch_size) is not int
+                                       or batch_size < 1):
+            raise ValueError('batch_size must be a positive integer')
 
         self.predict_setup(task_manifest=task_manifest)
         output_partition_ids = output_partition_ids or [partition_id]
@@ -1982,14 +2043,6 @@ class DiskgraphNestedTrainer(Trainer):
             if num_rhs:
                 pred_top_k = min(int(pred_top_k), num_rhs)
             self.pl_model.pred_top_k = int(pred_top_k)
-
-        # kumo-pred reads a PredictionProgress file after predict.
-        _cbs = []
-        if progress_log_dir is not None:
-            _cbs.append(
-                PredictionProgressLogger(
-                    progress_log_dir, progress_log_id,
-                    total_iterations=len(self.datamodule.predict_dataloader())))
 
         def _np(x: Any) -> Any:
             if x is None:
@@ -2241,18 +2294,32 @@ class DiskgraphNestedTrainer(Trainer):
                     StreamingPredOutputWriter.cleanup_partition(
                         output_dir, part_id)
 
-        total_batches = len(self.datamodule.predict_dataloader())
-        flush_every_batches = max(
-            1, math.ceil(total_batches / len(output_partition_ids)))
-        writer = _LPChunkedPredictionWriter(output_partition_ids,
-                                            flush_every_batches)
-        _cbs.append(writer)
+        # All per-call overrides are protected, including loader/logger setup.
+        eval_loader_kwargs: dict[str, Any] = {}
+        original_batch_size = None
+        if batch_size is not None:
+            eval_loader_kwargs = self.datamodule.eval_loader_kwargs
+            original_batch_size = eval_loader_kwargs['batch_size']
         had_flag = hasattr(self.pl_model, '_kumo_return_predict_embeddings')
         old_flag = getattr(self.pl_model, '_kumo_return_predict_embeddings',
                            None)
-        if emit_embeddings:
-            self.pl_model._kumo_return_predict_embeddings = True
+        writer = None
         try:
+            if batch_size is not None:
+                eval_loader_kwargs['batch_size'] = batch_size
+            if emit_embeddings:
+                self.pl_model._kumo_return_predict_embeddings = True
+            total_batches = len(self.datamodule.predict_dataloader())
+            _cbs = []
+            if progress_log_dir is not None:
+                _cbs.append(PredictionProgressLogger(
+                    progress_log_dir, progress_log_id,
+                    total_iterations=total_batches))
+            flush_every_batches = max(
+                1, math.ceil(total_batches / len(output_partition_ids)))
+            writer = _LPChunkedPredictionWriter(output_partition_ids,
+                                                flush_every_batches)
+            _cbs.append(writer)
             with _sampling_context(self), \
                     _defer_predict_worker_shutdown(self.datamodule):
                 with temporary_callbacks(self.pl_trainer, _cbs), \
@@ -2272,7 +2339,8 @@ class DiskgraphNestedTrainer(Trainer):
                 writer.close()
                 _shutdown_predict_workers(self.datamodule)
         except BaseException:
-            _abort_prediction_writer(writer)
+            if writer is not None:
+                _abort_prediction_writer(writer)
             try:
                 _shutdown_predict_workers(self.datamodule)
             except BaseException:
@@ -2280,6 +2348,8 @@ class DiskgraphNestedTrainer(Trainer):
                     'Failed to close prediction DataLoader after error')
             raise
         finally:
+            if batch_size is not None:
+                eval_loader_kwargs['batch_size'] = original_batch_size
             if emit_embeddings:
                 if had_flag:
                     self.pl_model._kumo_return_predict_embeddings = old_flag
@@ -2431,6 +2501,7 @@ class DiskgraphNestedTrainer(Trainer):
         accelerator: str = 'auto',
         device: int | None = None,
         explain_runtime: ExplainRuntime | None = None,
+        matmul_precision: str | None = None,
         diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
     ) -> DiskgraphNestedTrainer:
         """Load scoring and replay from the same published model settings.
@@ -2440,11 +2511,13 @@ class DiskgraphNestedTrainer(Trainer):
         """
         task = ResolvedNumericalTask.from_manifest(
             manifest, name=run_id, **(task_options or {}))
-        load_options: dict[str, float | list[int]] = {}
+        load_options: dict[str, float | list[int] | str] = {}
         if binary_threshold is not None:
             load_options['binary_threshold'] = binary_threshold
         if device is not None:
             load_options['devices'] = [device]
+        if matmul_precision is not None:
+            load_options['matmul_precision'] = matmul_precision
         return cls.load(
             task,
             model_dir,

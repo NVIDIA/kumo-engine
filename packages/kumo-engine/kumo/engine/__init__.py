@@ -64,6 +64,12 @@ from kumo.engine.connector import (
     SourceTable,
     SQLSourceTable,
 )
+from kumo.engine.evidence import (
+    EvidenceConfig,
+    PredictionEvidenceBundle,
+    WalkAttributionBundle,
+    WalkAttributionConfig,
+)
 from kumo.engine.explain.errors import (
     ExplanationUnavailableError,
     InvalidExplanationError,
@@ -87,7 +93,18 @@ from kumo.engine.trainer import (
     TrainingTableOutputConfig,
 )
 
+# Load-bearing order: `kumo_core.training.orchestration` imports
+# `torch_geometric.nn`, so this import must follow `_quiet`, which imports PyG
+# under a filter for its unactionable `torch.jit.script` FutureWarning; sorted
+# among the third-party imports above it would run first.
+from kumo_core.training.orchestration import BiasOptions  # isort: skip
+
 __all__ = [
+    "BiasOptions",
+    "EvidenceConfig",
+    "WalkAttributionConfig",
+    "WalkAttributionBundle",
+    "PredictionEvidenceBundle",
     "ADLSConnector",
     "ADLSIdentity",
     "__version__",

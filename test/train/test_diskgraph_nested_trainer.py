@@ -2816,14 +2816,18 @@ def test_predict_chunks_predictions_and_embeddings_without_returning_predictions
 ])
 @pytest.mark.parametrize("binary_labels", [True, False])
 @pytest.mark.parametrize("collect_counts", [True, False])
+@pytest.mark.parametrize("capture", [False, True])
 def test_predict_streams_multiple_batches_into_single_partition(
     tmp_path: Path, keys: pa.Array | pa.ChunkedArray,
-    binary_labels: bool, collect_counts: bool,
+    binary_labels: bool, collect_counts: bool, capture: bool,
 ) -> None:
     """Preserve streamed Arrow keys, labels and counts across prediction batches."""
+    from kumo_core.train.loss import BinaryCrossEntropyLoss
+
     class _PLModel:
         eval_top_k = None
-        loss = object()
+        loss = BinaryCrossEntropyLoss(TaskType.BINARY_CLASSIFICATION)
+        explainers = []
 
     class _PLTrainer:
         def __init__(self) -> None:
@@ -2850,12 +2854,19 @@ def test_predict_streams_multiple_batches_into_single_partition(
                 prediction.pop('logits')
                 prediction['pred'] = pred
                 prediction['prob'] = prob
+                if capture:
+                    prediction['prediction_id'] = [str(batch_idx) * 64]
+                    prediction['evidence_task_row_id'] = [2 - batch_idx]
+                    prediction['evidence_cutoff_ns'] = [
+                        [None, 0, 1_700_000_000_123_456_789][batch_idx]]
+                    prediction['embedding'] = torch.tensor([[batch_idx, 1.]])
             for callback in list(self.callbacks):
                 if hasattr(callback, 'on_predict_end'):
                     callback.on_predict_end(self, kwargs['model'])
 
     trainer = _PLTrainer()
     datamodule = SimpleNamespace(
+        eval_loader_kwargs={'batch_size': 16},
         _seed_node_type='customers',
         time_col_dict={'customers': 'created_at'},
         predict_dataloader=lambda: [object(), object(),
@@ -2885,6 +2896,10 @@ def test_predict_streams_multiple_batches_into_single_partition(
         ignore_time_col=True,
         binary_labels=binary_labels,
         prediction_counts=counts,
+        return_embeddings=capture,
+        local_sensitivity=({'root': str(tmp_path / 'evidence'),
+                            'provenance': {'run_id': 'test'},
+                            'on_unsupported': 'record'} if capture else None),
     )
 
     output = pq.read_table(tmp_path / 'out' / 'predictions.parquet')
@@ -2902,6 +2917,18 @@ def test_predict_streams_multiple_batches_into_single_partition(
     if counts is not None:
         assert counts.arrays['predicted_positive'] == 3
         assert counts.arrays['True_PROB'].sum() == 3
+    if capture:
+        for name, dtype, values in [
+            ('PREDICTION_ID', pa.string(), [str(i) * 64 for i in range(3)]),
+            ('TASK_ROW_ID', pa.int64(), [2, 1, 0]),
+            ('CUTOFF_NS', pa.int64(), [None, 0, 1_700_000_000_123_456_789]),
+        ]:
+            assert output.schema.field(name).type == dtype
+            assert output.column(name).to_pylist() == values
+        embeddings = pq.read_table(tmp_path / 'out' / 'embeddings.parquet')
+        assert embeddings.column('CUSTOMER_ID').to_pylist() == expected
+        assert embeddings.column('EMBEDDING').to_pylist() == [[i, 1.] for i in range(3)]
+        assert datamodule.eval_loader_kwargs['batch_size'] == 16
     assert trainer.writer.batch_count == 3
     assert not hasattr(trainer.writer, 'step_outputs')
 
@@ -4245,3 +4272,86 @@ def test_build_eval_frames_memory_does_not_grow_with_rows(monkeypatch):
     monkeypatch.setattr(dg_nested_mod, '_EVAL_CHUNK_ROWS', 1_000)
 
     assert _build_frames_peak(40_000) < 1.5 * _build_frames_peak(4_000)
+
+
+@pytest.mark.parametrize('failure', ['constructor', 'dataloader', 'forward'])
+@pytest.mark.parametrize('existing_embedding_flag', [False, True])
+def test_predict_restores_capture_state_on_failure(
+        tmp_path, failure, existing_embedding_flag):
+    import kumo_core.modeling.context as modeling_context
+    from kumo_core.train.loss import MSELoss
+
+    def fail(*args, **kwargs):
+        if failure == 'forward':
+            modeling_context.set_explaining(False)
+            torch.set_grad_enabled(not original_grad)
+        raise RuntimeError('capture setup failed')
+
+    old_explainers = []
+    datamodule = SimpleNamespace(
+        eval_loader_kwargs={'batch_size': 16},
+        predict_dataloader=fail if failure == 'dataloader' else lambda: [None],
+        **_worker_shutdown_stub())
+    model = SimpleNamespace(loss=MSELoss(TaskType.REGRESSION),
+                            explainers=old_explainers)
+    if existing_embedding_flag:
+        model._kumo_return_predict_embeddings = False
+    stub = _PredictionStub(
+        task=SimpleNamespace(task_type=TaskType.REGRESSION),
+        datamodule=datamodule, pl_model=model,
+        pl_trainer=SimpleNamespace(callbacks=[], predict=fail), best_ckpt='/tmp/model',
+        init=lambda **kwargs: None, _preprocess_top_k=lambda value: value)
+    options = {'root': str(tmp_path / 'evidence'), 'provenance': {'run_id': 'test'}}
+    if failure == 'constructor':
+        options['invalid_parameter'] = True
+    original_grad = torch.is_grad_enabled()
+    with modeling_context.explaining():
+        error, message = ((TypeError, 'invalid_parameter') if failure == 'constructor'
+                          else (RuntimeError, 'capture setup failed'))
+        with pytest.raises(error, match=message):
+            DiskgraphNestedTrainer.predict(
+                stub, output_dir=str(tmp_path / 'out'),
+                task=SimpleNamespace(train_table=SimpleNamespace(
+                    foreign_key_columns=('ENTITY',))),
+                local_sensitivity=options, batch_size=1, return_embeddings=True)
+        assert modeling_context.is_explaining()
+    assert datamodule.eval_loader_kwargs['batch_size'] == 16
+    assert model.explainers is old_explainers
+    assert torch.is_grad_enabled() == original_grad
+    if existing_embedding_flag:
+        assert model._kumo_return_predict_embeddings is False
+    else:
+        assert not hasattr(model, '_kumo_return_predict_embeddings')
+
+
+@pytest.mark.parametrize('failure', ['progress', 'loader'])
+@pytest.mark.parametrize('existing_flag', [False, True])
+def test_predict_lp_setup_failure_restores_call_state(
+        tmp_path, failure, existing_flag):
+    """Restore per-call overrides when progress or loader setup fails."""
+    model = _TwoTowerStubModel([])
+    if existing_flag:
+        model._kumo_return_predict_embeddings = False
+    stub = _lp_stub(model, rhs_pkeys=['item_a', 'item_b', 'item_c'])
+    stub.datamodule.eval_loader_kwargs = {'batch_size': 16}
+    progress = tmp_path / 'progress'
+    progress.write_text('not a directory')
+
+    def fail_loader():
+        raise RuntimeError('loader setup failed')
+
+    if failure == 'loader':
+        stub.datamodule.predict_dataloader = fail_loader
+    task = SimpleNamespace(train_table=SimpleNamespace(
+        foreign_key_columns=('USER_ID', 'ITEM_ID')))
+    error, message = ((RuntimeError, 'loader setup failed') if failure == 'loader'
+                      else (OSError, 'progress'))
+    with pytest.raises(error, match=message):
+        DiskgraphNestedTrainer._predict_lp(
+            stub, output_dir=str(tmp_path / 'out'), task=task,
+            batch_size=1, return_embeddings=True,
+            progress_log_dir=str(progress) if failure == 'progress' else None)
+    assert stub.datamodule.eval_loader_kwargs['batch_size'] == 16
+    assert hasattr(model, '_kumo_return_predict_embeddings') is existing_flag
+    if existing_flag:
+        assert model._kumo_return_predict_embeddings is False

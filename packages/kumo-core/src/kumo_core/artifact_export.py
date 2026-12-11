@@ -287,9 +287,9 @@ def parquet_to_csv(source, destination, *, batches=None, csv_ready=None):
 
 @contextmanager
 def prepared_artifact_file(path, extra_columns=None, *, parquet_options=None,
-                           scratch_root=None):
-    """Stamp only this destination's columns, staging at most one source file."""
-    if not extra_columns and not parquet_options:
+                           scratch_root=None, drop_columns=()):
+    """Project and stamp destination columns without changing the source file."""
+    if not extra_columns and not parquet_options and not drop_columns:
         yield path
         return
     import os.path as osp
@@ -305,7 +305,7 @@ def prepared_artifact_file(path, extra_columns=None, *, parquet_options=None,
         try:
             for batch in local_parquet_batches(path):
                 # Pandas turns all-null bool columns into Arrow nulls.
-                table = pa.Table.from_batches([batch])
+                table = pa.Table.from_batches([batch]).drop(drop_columns)
                 for name, value in (extra_columns or {}).items():
                     column = pa.repeat(pa.scalar(value), table.num_rows)
                     table = (table.set_column(
@@ -321,10 +321,13 @@ def prepared_artifact_file(path, extra_columns=None, *, parquet_options=None,
                 writer.close()
         if writer is None:
             # Keep a readable zero-row artifact for legacy completed records.
-            table = pq.ParquetFile(path).schema_arrow.empty_table()
-            frame = table.to_pandas()
+            table = pq.ParquetFile(path).schema_arrow.empty_table().drop(
+                drop_columns)
             for name, value in (extra_columns or {}).items():
-                frame[name] = value
-            pq.write_table(pa.Table.from_pandas(frame, preserve_index=False),
-                           staged, **(parquet_options or {}))
+                column = pa.repeat(pa.scalar(value), 0)
+                table = (table.set_column(table.column_names.index(name),
+                                          name, column)
+                         if name in table.column_names else
+                         table.append_column(name, column))
+            pq.write_table(table, staged, **(parquet_options or {}))
         yield staged

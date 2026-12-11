@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prediction, training table and model export destinations."""
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Tuple, cast
 
@@ -29,7 +30,9 @@ class PredictionOutputConfig:
         output_paths: Exact predictions and embeddings destinations.
         extra_fields: Only for ``Trainer.predict``.
         write_mode: ``APPEND`` adds ``PREDICTION_ID`` and ``BUNDLE_ID`` to a
-            table; ``OVERWRITE`` empties a file destination first.
+            table; ``OVERWRITE`` empties a file destination first. Table exports
+            omit capture-only row identities; these remain in local prediction
+            files and retained evidence bundles.
     """
 
     connector: Connector
@@ -117,10 +120,29 @@ class PredictionOutputConfig:
         elif (sidecars is not None
               and layout.file_type(destination.rstrip('/')) != layout.CSV):
             extra['sidecars'] = sidecars
-        return self.writer().write_files(
-            self.connector, destination, files,
-            self.write_mode or WriteMode.OVERWRITE, export_id=export_id,
-            **extra)
+        with ExitStack() as staging:
+            if not is_file_destination(self.connector, destination):
+                from kumo_core.artifact_export import prepared_artifact_file
+                from kumo_core.artifact_staging import (
+                    selected_local_parquet_files,
+                )
+
+                files = [str(path) for path in selected_local_parquet_files(files)]
+                from pyarrow import parquet
+
+                evidence_columns = ('PREDICTION_ID', 'TASK_ROW_ID', 'CUTOFF_NS')
+                projected = []
+                for path in files:
+                    names = parquet.read_schema(path).names
+                    if all(name in names for name in evidence_columns):
+                        path = staging.enter_context(prepared_artifact_file(
+                            path, drop_columns=evidence_columns))
+                    projected.append(path)
+                files = projected
+            return self.writer().write_files(
+                self.connector, destination, files,
+                self.write_mode or WriteMode.OVERWRITE, export_id=export_id,
+                **extra)
 
 
 @dataclass(frozen=True)

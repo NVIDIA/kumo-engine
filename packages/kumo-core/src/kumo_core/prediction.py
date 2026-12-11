@@ -55,6 +55,7 @@ from .types.enums import PredictionArtifactType, TaskType
 
 if TYPE_CHECKING:
     from .embedding_models import EmbeddingModelStore
+    from .explain.local_sensitivity import OriginalCapture
 
 logger = logging.getLogger(__name__)
 
@@ -553,6 +554,25 @@ class _PredictionWorkerConfig(NamedTuple):
     ignore_time_col: bool = False
     accelerator: str = 'auto'
     count_edges: Optional[Dict[str, Tuple[float, ...]]] = None
+    original_capture: OriginalCapture | None = None
+    batch_size: int | None = None
+    matmul_precision: str | None = None
+
+
+def _original_capture_support(task: Any, trainer: Any) -> tuple[bool, bool]:
+    """Whether the scorer supports gradients, and graph and walk evidence.
+
+    Gradients differentiate a decoded scalar, so they require MSE regression.
+    Binary walks explain the BCE class logit.
+    """
+    task_type = task.task_type.value
+    if task_type == 'regression':
+        from kumo_core.train.loss import MSELoss, loss_resolver
+        supported = isinstance(loss_resolver(task.task_type, trainer.loss), MSELoss)
+        return supported, supported
+    if task_type == 'binary_classification':
+        return False, trainer.loss in (None, 'binary_cross_entropy_loss')
+    return False, False
 
 
 def _score_prediction_shard(
@@ -584,6 +604,7 @@ def _score_prediction_shard(
         embedding_models=config.embedding_models,
         accelerator=config.accelerator,
         device=config.devices[worker_id],
+        matmul_precision=config.matmul_precision,
         diskgraph_runtime=diskgraph_runtime,
     )
     task = trainer.task
@@ -599,6 +620,50 @@ def _score_prediction_shard(
     collector = PredictionArtifactStatsCollector(
         str(generation),
         tuple(sorted(config.artifacts, key=lambda kind: kind.value)))
+    local_options = {}
+    unsupported_root = None
+    capture = config.original_capture
+    if capture is not None:
+        gradients, evidence = _original_capture_support(task, trainer)
+        if not evidence:
+            if capture.on_unsupported != 'record':
+                raise ValueError(
+                    'Original scoring evidence requires scalar MSE regression '
+                    'or BCE binary classification')
+            unsupported_root = Path(capture.root)
+            capture = None
+        elif not gradients and capture.on_unsupported != 'record':
+            from kumo_core.explain.local_sensitivity import (
+                GRADIENTS_REQUIRE_MSE_REGRESSION,
+            )
+            raise ValueError(GRADIENTS_REQUIRE_MSE_REGRESSION)
+    if capture is not None:
+        from kumo_core.explain.local_sensitivity import bundle_fingerprints
+        from kumo_core.train.diskgraph_nested_trainer import _edge_types_from_index_metadata
+        local_options['local_sensitivity'] = {
+            'root': capture.root,
+            'scoring_graph': capture.scoring_graph,
+            'walk_attribution': capture.walk_attribution,
+            'on_unsupported': capture.on_unsupported,
+            'provenance': {
+                'run_id': config.run_id,
+                'graph_snapshot_id': config.graph_snapshot_id,
+                'source_config_sha256': config.source_config_sha256,
+                'runtime_config_sha256': config.runtime_config_sha256,
+                'model_reconstruction': {
+                    'task': task.to_dict(),
+                    'metadata': dict(manifest.metadata),
+                    'feature_schema': dict(manifest.feature_schema),
+                    'graph_runtime_metadata': {
+                        'node_types': manifest.graph_runtime_metadata.get('node_types', []),
+                        'edge_types': [{'src': src, 'rel': rel, 'dst': dst}
+                                       for src, rel, dst in _edge_types_from_index_metadata(
+                                           manifest.graph_runtime_metadata)],
+                    },
+                },
+                **bundle_fingerprints(config.model_dir),
+            },
+        }
     trainer.predict(
         output_dir=str(generation),
         artifact_stats_collector=collector,
@@ -620,7 +685,27 @@ def _score_prediction_shard(
         task_manifest=manifest,
         binary_labels=config.binary_threshold is not None,
         prediction_counts=counts,
+        batch_size=config.batch_size,
+        **local_options,
     )
+    if unsupported_root is not None:
+        marker = {
+            'schema_version': 1, 'origin': 'original_forward',
+            'complete': False, 'generation_closed': True, 'rows': 0,
+            'status': 'unsupported',
+            'reason': 'requires_mse_regression_or_bce_binary_classification',
+            'status_counts': {'unsupported': manifest.stage_counts.get('predict', 0)},
+        }
+        # A retried shard may reuse only its identical, empty marker.
+        try:
+            unsupported_root.mkdir(parents=True)
+        except FileExistsError:
+            if (json.loads((unsupported_root / 'manifest.json').read_text()) != marker
+                    or (unsupported_root / 'index.jsonl').read_bytes() != b''):
+                raise
+        else:
+            (unsupported_root / 'index.jsonl').write_text('')
+            (unsupported_root / 'manifest.json').write_text(json.dumps(marker))
     if counts is not None:
         from kumo_core.prediction_counts import save_counts
 
@@ -655,6 +740,9 @@ def score_prediction(
     encoders: Any = None,
     accelerator: str = 'auto',
     count_edges: Mapping[str, Tuple[float, ...]] | None = None,
+    original_capture: OriginalCapture | None = None,
+    batch_size: int | None = None,
+    matmul_precision: str | None = None,
     diskgraph_runtime: DiskgraphTrainingRuntime | None = None,
 ) -> Any:
     """Score partitions and publish bounded metadata using the hosted protocol.
@@ -663,12 +751,26 @@ def score_prediction(
     manifest references; selection publishes after every scorer succeeds.
     ``encoders`` are the model's, if the caller already loaded them; only an
     in-process scorer reuses them. With ``count_edges``, scores are counted
-    into ``COUNTS_FILE``.
+    into ``COUNTS_FILE``. ``matmul_precision`` is the float32 matmul precision
+    of every scorer's Lightning trainer; ``None`` keeps the default
+    ``'medium'``. ``original_capture`` records evidence from this scoring
+    pass; it requires CPU, one scorer, one seed per batch and predictions.
     ``diskgraph_runtime`` supplies caller-owned sampling for an in-process scorer;
     it cannot be transferred to spawned scorer processes.
     """
     from .prediction_options import validate_prediction_workers
+    from .train.trainer import validate_matmul_precision
     validate_prediction_workers(num_workers)
+    validate_matmul_precision(matmul_precision)
+    if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+        raise ValueError('batch_size must be a positive integer')
+    if original_capture is not None and batch_size not in (None, 1):
+        raise ValueError('Original scoring evidence requires one seed per batch')
+    if original_capture is not None and (
+            num_workers != 1 or accelerator != 'cpu'
+            or PredictionArtifactType.PREDICTIONS not in artifacts):
+        raise ValueError('Original scoring evidence requires CPU, one scorer, '
+                         'and prediction output')
     if diskgraph_runtime is not None and num_workers != 1:
         raise ValueError("Cluster sampling requires prediction num_workers=1.")
     from .task_dataset import DiskgraphTaskManifest
@@ -735,6 +837,9 @@ def score_prediction(
         embedding_models=embedding_models,
         accelerator=accelerator,
         count_edges=None if count_edges is None else dict(count_edges),
+        original_capture=original_capture,
+        batch_size=batch_size,
+        matmul_precision=matmul_precision,
     )
     if worker_count == 1:
         references = [

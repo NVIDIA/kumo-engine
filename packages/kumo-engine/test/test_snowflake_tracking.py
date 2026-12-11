@@ -259,16 +259,25 @@ def test_mlops_loads_a_registered_model_through_the_tracker(
     import kumo.engine as kumo
 
     loaded = []
+    restored = SimpleNamespace(_matmul_precision='medium')
     original = kumo.Trainer.load_from_connector.__func__
+
+    def load_from_connector(cls, source, **kwargs):
+        if isinstance(source, kumo.MLOps):
+            return original(cls, source, **kwargs)
+        loaded.append((source, kwargs))
+        return restored
+
     monkeypatch.setattr(
         kumo.Trainer, 'load_from_connector',
-        classmethod(lambda cls, source, **kwargs: loaded.append(
-            (source, kwargs)) if not isinstance(source, kumo.MLOps) else
-                    original(cls, source, **kwargs)))
+        classmethod(load_from_connector))
     tracking, connector, _ = _connected()
     cfg = kumo.MLOps(str(tmp_path), tracking=tracking)
     location = kumo.ModelRegistryLocation('CHURN', alias='champion')
-    kumo.Trainer.load_from_connector(cfg, location=location)
+    result = kumo.Trainer.load_from_connector(
+        cfg, location=location, matmul_precision='high')
+    assert result is restored
+    assert restored._matmul_precision == 'high'
     assert loaded == [(connector, {
         'location': location, 'embedding_models': None,
         'accelerator': 'auto'
