@@ -43,14 +43,15 @@ Resolve it at intake like any other destination, and restate it at the gate:
 - Artifact root: <root, verbatim> — stores <the kinds stored: snapshot, training table, model, prediction> [supplied]
 ```
 
-Name the kinds every time you name the root, at intake and at the gate: a fit stores snapshot,
-training table and model, and a scoring run adds prediction. Leave `store=` at its default for
-that; add it only when the user asks to store less.
+Name the kinds every time you name the root, at intake and at the gate, by what the block
+contains: a fit stores snapshot, training table and model; a scoring run stores snapshot and
+prediction; a fit followed by scoring stores all four. Leave `store=` at its default for that; add
+it only when the user asks to store less.
 
 Never choose a root for the user; if the request names none, ask for one in the form the host
-accepts (see the lifecycle's host table). Creating `kumo.MLOps(...)` writes and deletes a probe
-file under the root to prove it is writable, so it is a write: generate it only after the user
-confirms, never in a read-only preflight. A root that already holds earlier runs is fine;
+accepts (see the lifecycle's host table). Creating `kumo.MLOps(...)` with anything to store checks
+that the root is writable — on an object store or stage by writing and deleting a probe file — so
+it is a write: generate it only after the user confirms, never in a read-only preflight. A root that already holds earlier runs is fine;
 artifacts are stored by content id and do not overwrite one another.
 
 ## Reloading by id is a read
@@ -60,7 +61,9 @@ so it has no gate. Answer it directly with the code, the way you answer an inspe
 Build the config with `store=False`, which skips the write probe, and use the root and ids the
 user gives, verbatim. An existing root is read in whatever form it was stored under: `s3://`,
 `gs://`, `abfss://` or a volume path. The lifecycle's host table applies when choosing a new
-root, not when reading an old one. Scoring with a reloaded model, or fitting on a reloaded
+root, not when reading an old one. A bucket root given as a bare string uses only the ambient
+credentials of the machine that runs the code; when that is not enough, pass the root as a pair
+with a connector that carries the identity (the lifecycle's *Object-store credentials*). Scoring with a reloaded model, or fitting on a reloaded
 training table, is a new run and goes through the gates like any other.
 
 ## Report

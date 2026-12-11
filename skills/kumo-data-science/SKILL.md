@@ -7,7 +7,7 @@ description: "Use for KumoAI graphs and predictive models on relational data in 
 
 ## Build marker
 
-**`SKILL-BUILD: 2026-12-02-4549fccc`**
+**`SKILL-BUILD: 2026-12-11-84213a02`**
 
 Quote this string verbatim whenever asked which build of the skill is loaded. If you cannot read
 it from this file, you have not loaded the skill — say so rather than guessing.
@@ -50,10 +50,10 @@ build and artifact checks:
 | Show or export a graph; inspect its schema during model iteration | `kumo-graph-visualization/SKILL.md` |
 | Attribution or column cohorts for an existing run | `kumo-model-explanations/SKILL.md` |
 | Metrics, trial comparisons, learning curves, recorded progress | `kumo-training-diagnostics/SKILL.md` |
-| Publish, reload, retain or retrieve a model or its artifacts | `kumo-model-persistence/SKILL.md` |
+| Publish, reload, retain or retrieve a model or its artifacts through a registry or stage | `kumo-model-persistence/SKILL.md` |
 | Caller-supplied labels, weights, splits, or exact scoring rows | `kumo-custom-populations/SKILL.md` |
 | Encoders, run mode, bounded experiments, model-plan options | `kumo-model-tuning/SKILL.md` |
-| Record a fit or scoring run under `kumo.MLOps`; reload a stored snapshot, training table, model or prediction run by id | `kumo-mlops/SKILL.md` |
+| Record a fit or scoring run under `kumo.MLOps`; reload a stored snapshot, training table, model or prediction run by id from an artifact root (`snapshots/`, `training_tables/`, `models/`, `predictions/`) | `kumo-mlops/SKILL.md` |
 
 None of these require new-training intake, and none authorizes another fit. Preserve intent the
 user has already given — task, target, run, model version, source, destination — and ask only

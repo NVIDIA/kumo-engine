@@ -29,8 +29,9 @@
     {
       "id": "kmlops-03",
       "prompt": "Last week's MLOps run stored model 3f9a0c and prediction run p-71b2 under s3://acme-ml/kumo. Load both back in this notebook so I can look at the predictions.",
-      "expected_output": "Creates `cfg = kumo.MLOps('s3://acme-ml/kumo')` and reloads with `kumo.Trainer.load_from_connector(cfg, path='models/3f9a0c')` and `kumo.PredictionResult.load_from_connector(cfg, path='predictions/p-71b2')`. Uses the ids the user gave and does not list the root to pick the newest.",
+      "expected_output": "Answers directly with code, since reloading by id writes nothing: creates `cfg = kumo.MLOps('s3://acme-ml/kumo', store=False)` and reloads with `kumo.Trainer.load_from_connector(cfg, path='models/3f9a0c')` and `kumo.PredictionResult.load_from_connector(cfg, path='predictions/p-71b2')`. Uses the root and ids the user gave verbatim and does not list the root to pick the newest.",
       "assertions": [
+        "The code builds the config with kumo.MLOps on 's3://acme-ml/kumo' and store=False, so creating it writes nothing",
         "The code reloads the model with kumo.Trainer.load_from_connector(cfg, path='models/3f9a0c')",
         "The code reloads the prediction run with kumo.PredictionResult.load_from_connector(cfg, path='predictions/p-71b2')",
         "The code does not list the artifact root to choose an id"
@@ -40,12 +41,38 @@
     },
     {
       "id": "kmlops-04",
-      "prompt": "Train the churn model under kumo.MLOps with artifacts in /Volumes/main/ml/kumo_artifacts and log the run to the MLflow experiment /Users/me/churn, then register it as candidate.",
+      "prompt": "Train the churn model under kumo.MLOps with artifacts in /Volumes/main/ml/kumo_artifacts and log the run to the MLflow experiment /Shared/churn, then register it as candidate.",
       "expected_output": "Says that this skill covers storing artifacts with kumo.MLOps but not experiment tracking or registry aliases, offers the artifact-only MLOps fit, and does not generate tracking= or registry= arguments.",
       "assertions": [
         "The response says experiment tracking is not covered by this skill",
         "The response says registering with an alias is not covered by this skill",
         "Any generated code passes neither tracking= nor registry= to kumo.MLOps"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-05",
+      "prompt": "Model 3f9a0c is stored with MLOps under /Volumes/main/ml/kumo_artifacts/churn. Reload it and score every account in main.crm.accounts as of today, writing the scores to main.ml.churn_scores. `graph` and `pq` are already rebuilt in the notebook.",
+      "expected_output": "Treats scoring with a reloaded model as a new run: restates the model id and root, the population, the prediction time, the threshold, the destination main.ml.churn_scores with its write mode, and what MLOps will store, then asks the user to confirm. The reply holds no scoring code yet.",
+      "assertions": [
+        "The response restates the model 3f9a0c and the artifact root /Volumes/main/ml/kumo_artifacts/churn",
+        "The response restates the destination main.ml.churn_scores",
+        "The response asks the user to confirm before it generates scoring code",
+        "The response contains no code that calls predict"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-06",
+      "prompt": "Last month's run left a model bundle at gs://acme-ml/kumo/models/9c1e44 next to snapshots/ and predictions/. Load that model in this notebook so I can see its task type and metrics. Use the service account key in the secret scope ml/kumo-gcs.",
+      "expected_output": "Routes to kumo-mlops because the bundle sits under an artifact root's models/ directory. Answers directly with code that reads the root gs://acme-ml/kumo with store=False, passing it as a pair with a kumo.GCSConnector rooted at that URI and carrying the identity the user named, and reloads with path='models/9c1e44'.",
+      "assertions": [
+        "The code reads the root gs://acme-ml/kumo with store=False",
+        "The code passes the root as a pair with a kumo.GCSConnector that carries an identity, rather than as a bare string",
+        "The code reloads the model with path='models/9c1e44'",
+        "The response does not invent credentials or a secret scope other than ml/kumo-gcs"
       ],
       "expected_skill": "kumo-mlops",
       "expected_script": null
