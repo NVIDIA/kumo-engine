@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in hop-balanced FutureSubgraph regression and native categorical
+  distribution pretraining with KL divergence and training-only vocabularies.
+
 - Pin the native loader and GNN dependencies to the merged Kumo Engine main
   snapshot, keeping installation, lockfile and encoder provenance aligned after
   the integration branch is deleted.

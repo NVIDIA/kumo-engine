@@ -22,6 +22,7 @@ from tfm.contracts.registries import Registry
 from tfm.data.graph_recipe import PreparedGraphData
 from tfm.heads.binary import Binary
 from tfm.layers.gnn import GNNEncoderModel, GNNSequenceModel
+from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.pooling.registry import build_readout
 from tfm.position.none import NoPE
 from tfm.position.time_rope import TimeRoPE
@@ -34,6 +35,7 @@ class GraphBuildContext:
     target_columns: tuple[str, ...] = ()
     encoder: nn.Module | None = None
     target_level: Literal["sequence", "entity"] = "sequence"
+    categorical_groups: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -124,7 +126,12 @@ def encoder_from_config(config: RecipeConfig, context: GraphBuildContext) -> GNN
     return GNNEncoderModel(
         context.graph,
         context.target_columns,
-        objective=None if future else Binary(target_level=context.target_level),
+        objective=FutureSubgraph(
+            hop_balanced=config.training.future_subgraph_hop_balanced,
+            categorical_groups=context.categorical_groups,
+        )
+        if future
+        else Binary(target_level=context.target_level),
         head=task_head(config.model.composition.granularity.task_head, context.graph.hidden_size)
         if not future
         else None,

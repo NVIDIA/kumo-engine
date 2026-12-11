@@ -128,6 +128,18 @@ class GraphEncoder(nn.Module):
         return hidden[batch.root_type][batch.root_index]
 
 
+class _FuturePredictionHead(nn.Module):
+    def __init__(self, hidden_size: int, numeric: int, categorical: int) -> None:
+        super().__init__()
+        self.numeric = nn.Linear(hidden_size, numeric) if numeric else None
+        self.categorical = nn.Linear(hidden_size, categorical)
+
+    def forward(self, embeddings: Tensor) -> Tensor:
+        if self.numeric is None:
+            return self.categorical(embeddings)
+        return torch.cat((self.numeric(embeddings), self.categorical(embeddings)), dim=-1)
+
+
 class GNNEncoderModel(nn.Module):
     """Graph encoder trained by available binary labels or FutureSubgraph targets."""
 
@@ -156,7 +168,21 @@ class GNNEncoderModel(nn.Module):
         self.encoder = GraphEncoder(spec)
         self.target_columns = target_columns
         self.output_width = len(target_columns) if isinstance(self.objective, FutureSubgraph) else 1
-        self.head = nn.Linear(spec.hidden_size, self.output_width) if head is None else head
+        categorical = (
+            sum(self.objective.categorical_groups)
+            if isinstance(self.objective, FutureSubgraph)
+            else 0
+        )
+        if not 0 <= categorical <= self.output_width:
+            raise ValueError("Categorical output widths must fit the FutureSubgraph head")
+        if head is not None:
+            self.head = head
+        elif categorical:
+            self.head = _FuturePredictionHead(
+                spec.hidden_size, self.output_width - categorical, categorical
+            )
+        else:
+            self.head = nn.Linear(spec.hidden_size, self.output_width)
 
     @property
     def hidden_size(self) -> int:

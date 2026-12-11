@@ -162,3 +162,85 @@ def test_public_future_helpers_reject_mutated_targets(helper, mutation):
         else:
             FutureSubgraph().loss(prediction, raw)
     assert raw.values.grad is None and prediction.grad is None
+
+
+def test_hop_balancing_averages_valid_entries_within_each_hop() -> None:
+    raw = target()
+    raw = replace(raw, values=torch.zeros_like(raw.values), columns=("1/a", "1/b", "3/c"))
+    prediction = torch.tensor([[2.0, 1.0, 10.0], [2.0, 1.0, 10.0], [2.0, 10.0, 4.0]])
+    assert FutureSubgraph().loss(prediction, raw).item() == pytest.approx(30 / 6)
+    assert FutureSubgraph(hop_balanced=True).loss(prediction, raw).item() == pytest.approx(
+        (14 / 5 + 16) / 2
+    )
+    with pytest.raises(ValueError, match="positive hop prefix"):
+        FutureSubgraph(hop_balanced=True).loss(prediction, target())
+
+
+def test_categorical_kl_averages_observed_groups_and_combines_with_numeric_loss() -> None:
+    raw = replace(
+        target(),
+        columns=("1/amount", "a/x", "a/unseen", "b/x", "b/y", "b/unseen"),
+        values=torch.tensor(
+            [
+                [0.0, 0.25, 0.75, 1.0, 0.0, 0.0],
+                [0.0, float("nan"), 0.0, 0.0, 0.5, 0.5],
+                [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ]
+        ),
+        valid=torch.tensor(
+            [
+                [True, True, True, True, True, True],
+                [False, False, False, True, True, True],
+                [False, True, True, False, False, False],
+            ]
+        ),
+        categorical_groups=(2, 3),
+    )
+    logits = torch.tensor([[2.0, 1.0, 2.0, 1.0, 2.0, 3.0]] * 3, requires_grad=True)
+    objective = FutureSubgraph(hop_balanced=True, categorical_groups=(2, 3))
+    terms = [
+        torch.nn.functional.kl_div(
+            logits[row, cols].log_softmax(dim=-1),
+            raw.values[row, cols],
+            reduction="sum",
+        )
+        for row, cols in [(0, slice(1, 3)), (0, slice(3, 6)), (1, slice(3, 6)), (2, slice(1, 3))]
+    ]
+    kl = torch.stack(terms).mean()
+    loss = objective.loss(logits, raw.for_execution(torch.device("cpu")))
+    torch.testing.assert_close(loss, (4 + kl) / 2)
+    loss.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+    assert logits.grad[~raw.valid].count_nonzero() == 0
+    only_categorical = raw.valid.clone()
+    only_categorical[:, 0] = False
+    torch.testing.assert_close(objective.loss(logits, replace(raw, valid=only_categorical)), kl)
+    zero = objective.loss(logits, replace(raw, valid=torch.zeros_like(raw.valid)))
+    assert zero.requires_grad and zero.item() == 0
+
+    bad = raw.valid.clone()
+    bad[0, 1] = False
+    with pytest.raises(ValueError, match="wholly"):
+        replace(raw, valid=bad)
+    with pytest.raises(ValueError, match="sum to one"):
+        replace(raw, values=raw.values * 2)
+    with pytest.raises(ValueError, match="categorical layout"):
+        FutureSubgraph().loss(logits, raw)
+
+
+def test_future_loss_options_are_opt_in_and_validate_native_categorical_support() -> None:
+    assert "future_subgraph_hop_balanced" not in graph_config().model_dump_resolved()["training"]
+    raw = {
+        "data": {"loader": "kumo_pytorch"},
+        "training": {
+            "objective": "future_subgraph",
+            "future_subgraph_hop_balanced": True,
+            "future_subgraph_categorical_kl": True,
+        },
+        "model": {"composition": {"objective": "future_subgraph"}},
+    }
+    assert graph_config(raw).model_dump_resolved()["training"]["future_subgraph_categorical_kl"]
+    with pytest.raises(ValidationError, match="kumo_pytorch"):
+        graph_config({**raw, "data": {"loader": "python"}})
+    with pytest.raises(ValidationError, match="training.objective: future_subgraph"):
+        graph_config({"training": {"future_subgraph_hop_balanced": True}})

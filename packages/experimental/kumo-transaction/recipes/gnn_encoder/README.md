@@ -96,6 +96,32 @@ Existing [dataset roles](../../docs/reference/datasets.md) still apply; never
 combine synthetic-fixture and pragmatiq results. The in-memory graph path is
 intended for small samples.
 
+## FutureSubgraph loss options
+
+Enable hop balancing in any FutureSubgraph graph stage. Enable categorical KL
+with the native `kumo_pytorch` loader and observed string or boolean fields in
+the source's categorical allowlists.
+
+```yaml
+training:
+  objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
+```
+
+Hop balancing gives each observed hop equal weight after averaging its valid
+numeric errors. Categorical KL uses one softmax per hop, FK direction, and
+field. Its labels count distinct terminal rows in the same future window.
+Null values do not contribute. The vocabulary includes all categories observed
+on SSL train anchors in groups with at least two observed categories. Later
+unseen categories use a separate slot, and empty groups are masked. The
+manifest records the fitted vocabularies. The loss averages KL over observed
+example/group pairs and gives the numeric and categorical terms equal weight
+when both are available.
+
+Both options are opt-in. The head-free encoder still consumes only historical
+graph features.
+
 ## Minimal composition
 
 ```python

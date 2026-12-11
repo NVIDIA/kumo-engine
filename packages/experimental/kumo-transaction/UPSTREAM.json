@@ -59,6 +59,7 @@
     "docs/concepts/building-blocks.md",
     "docs/concepts/data-contract.md",
     "docs/concepts/evaluation-protocol.md",
+    "docs/concepts/leakage-and-temporal-splits.md",
     "docs/contracts/task-label-contracts.md",
     "docs/governance/data-governance.md",
     "docs/migration/native-loader-default.md",
@@ -160,6 +161,7 @@
     "src/tfm/layers/flat_encoder.py",
     "src/tfm/layers/gnn.py",
     "src/tfm/layers/profile_event_decoder.py",
+    "src/tfm/objectives/future_subgraph.py",
     "src/tfm/objectives/masked_fields.py",
     "src/tfm/objectives/next_event_fields.py",
     "src/tfm/pooling/registry.py",
@@ -200,6 +202,7 @@
     "tests/unit/test_backend_registry.py",
     "tests/unit/test_blueprint_v2_configs.py",
     "tests/unit/test_data_and_tokenizer.py",
+    "tests/unit/test_future_subgraph.py",
     "tests/unit/test_native_wheel_cache.py",
     "uv.lock"
   ],
@@ -834,6 +837,7 @@
     "src/tfm/data/loaders.py": "Engine-owned source-loader registry and import-path providers using the pinned PyTorch Engine contract; preserve shared recipe orchestration and provider provenance.",
     "scripts/native-build-constraints.txt": "Pin isolated wheel-build tools; source/runtime dependency pins remain unchanged.",
     "src/tfm/data/native_index.py": "Build canonical recent ordering with existing native integer secondary sort keys; preserve typed index bindings, clocks and owned lifecycle.",
-    "tests/contract/test_native_canonical_paths.py": "Synthetic native/reference coverage for canonical boundary ties, composite keys, fixed incoming/outgoing path unions, self-links, cutoffs and exact clock bounds."
+    "tests/contract/test_native_canonical_paths.py": "Synthetic native/reference coverage for canonical boundary ties, composite keys, fixed incoming/outgoing path unions, self-links, cutoffs and exact clock bounds.",
+    "src/tfm/data/native_future_categories.py": "Native FutureSubgraph category counts and train-only vocabularies implemented in Engine."
   }
 }

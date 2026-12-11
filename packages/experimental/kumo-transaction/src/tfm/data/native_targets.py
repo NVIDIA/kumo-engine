@@ -15,6 +15,7 @@ import sqlite3
 from collections import deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import RLock
 from typing import Any
@@ -23,6 +24,7 @@ import torch
 
 from tfm.contracts.graph import STATIC_TIME, FutureSubgraphTargets, GraphAnchor, utc_us
 from tfm.data.graph import STATISTICS, FutureTargetTransform
+from tfm.data.native_future_categories import NativeFutureCategories
 from tfm.data.native_source import NativeSourceFiles, source_entity_id, source_key_values
 
 
@@ -40,6 +42,7 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         observed_through_us: int,
         partition_end_us: int,
         label_delay_us: int = 0,
+        categorical_kl: bool = False,
     ) -> None:
         if depth < 1 or fanout < 1 or horizon_us <= 0 or label_delay_us < 0:
             raise ValueError(
@@ -110,6 +113,11 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         self.db.execute(
             "CREATE TEMP TABLE future_terminal (code INTEGER PRIMARY KEY,available INTEGER)"
         )
+        self.categories = (
+            NativeFutureCategories(source, (self.tables[name] for name in sorted(numeric_tables)))
+            if categorical_kl
+            else None
+        )
         self._readers: list[sqlite3.Connection] = []
         self._lock = RLock()
         self._closed = False
@@ -142,14 +150,16 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
                         queue.append(key)
         return distances
 
-    def _raw(self, code: int, cutoff: int) -> tuple[list[float], list[bool], int]:
+    def _raw(
+        self, code: int, cutoff: int, *, sample_id: str | None = None
+    ) -> tuple[list[float], list[bool], int]:
         end = cutoff + self.horizon_us
         if end > self.observed_us:
             raise ValueError("Incomplete future window beyond declared source coverage")
         distances = self._membership(code, end)
         values, valid = [], []
         available = end + self.delay
-        for hop, (role, forward, parent, child, _) in self.groups:
+        for hop, (role, forward, parent, child, name) in self.groups:
             self.db.execute("DELETE FROM future_terminal")
             source, target = ("parent", "child") if forward else ("child", "parent")
             for (table, node), distance in distances.items():
@@ -166,6 +176,8 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             valid.append(True)
             if known is not None:
                 available = max(available, known + self.delay)
+            if self.categories is not None and sample_id is not None:
+                self.categories.collect(sample_id, f"{hop}/{parent}/{name}/{child}", child)
             for _, field in self.targets[child]:
                 query = "SELECT v.value FROM future_terminal t JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
                 parameters = child, field
@@ -207,7 +219,7 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
                 "SELECT sample_id,root,cutoff FROM anchors WHERE split=? ORDER BY rowid", (split,)
             )
             for sid, code, cutoff in cursor:
-                values, valid, available = self._raw(code, cutoff * 1_000_000)
+                values, valid, available = self._raw(code, cutoff * 1_000_000, sample_id=sid)
                 if available > self.partition_us:
                     raise ValueError("Future target unavailable inside declared partition")
                 tensor = torch.tensor(values, dtype=torch.float32)
@@ -241,6 +253,29 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         """Read independent CPU tensors, preserving target mutation guards."""
         with self._lock:
             return self._read(anchors)
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def normalized(
+        self, anchors: tuple[GraphAnchor, ...], transform: FutureTargetTransform
+    ) -> FutureSubgraphTargets:
+        """Apply numeric scaling and append detached categorical probabilities."""
+        with self._lock:
+            numeric = transform.apply(self._read(anchors))
+            if self.categories is None:
+                return numeric
+            if not self.categories.widths:
+                raise ValueError("Fit categorical future targets before reading them")
+            values, valid = self.categories.read(
+                self._reader(), tuple(anchor.sample_id for anchor in anchors)
+            )
+            return replace(
+                numeric,
+                values=torch.cat((numeric.values, values), dim=1),
+                valid=torch.cat((numeric.valid, valid), dim=1),
+                columns=numeric.columns + self.categories.columns,
+                categorical_groups=self.categories.widths,
+            )
 
     def _read(self, anchors: tuple[GraphAnchor, ...]) -> FutureSubgraphTargets:
         db = self._reader()
@@ -312,6 +347,8 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         selected = ((count >= 2) & (variance.sqrt() > 1e-6)).nonzero().flatten()
         if not selected.numel():
             raise ValueError("FutureSubgraph has no nonconstant training targets")
+        if self.categories is not None:
+            self.categories.fit((split,) if isinstance(split, str) else split)
         return FutureTargetTransform(
             self.columns,
             tuple(selected.tolist()),

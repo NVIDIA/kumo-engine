@@ -48,6 +48,7 @@ from tfm.extras.kumo_pytorch import SOURCE_REVISION
 from tfm.features.tokenizers.registry import tokenizer_for
 from tfm.heads.binary import Binary
 from tfm.layers.gnn import GNNEncoderModel, GNNSequenceModel, SequenceBinaryModel
+from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.pooling.registry import build_readout
 from tfm.position.none import NoPE
 from tfm.position.time_rope import TimeRoPE
@@ -410,7 +411,13 @@ def run_command(
                     target_batches[split] = batches
                 assert transform is not None
                 target_transform = _plain(transform)
-                stage_graph = GNNEncoderModel(graph_spec, normalized.columns).to(resolved_device)
+                stage_graph = GNNEncoderModel(
+                    graph_spec,
+                    normalized.columns,
+                    objective=FutureSubgraph(
+                        hop_balanced=config.training.future_subgraph_hop_balanced
+                    ),
+                ).to(resolved_device)
                 if payload is None:
                     stages["future_subgraph"] = fit_selected(
                         stage_graph,
