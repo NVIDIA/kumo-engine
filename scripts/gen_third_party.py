@@ -242,7 +242,13 @@ def validate_wheels(
     components_path: Path | None = None,
     artifact_ids: Sequence[str] = (),
 ) -> list[str]:
-    """Compare committed bundled-Python evidence with actual merge inputs."""
+    """Compare committed bundled-Python evidence with actual merge inputs.
+
+    Every Python component of the selected artifacts (fat-wheel-bundled-python
+    when none are selected) must be a third-party wheel in ``wheels_dir`` with
+    the recorded legal evidence, and every third-party wheel there must be one
+    of those components.
+    """
     errors: list[str] = []
     selected_artifacts = set(artifact_ids) or {"fat-wheel-bundled-python"}
     expected = {
@@ -301,7 +307,7 @@ def validate_wheels(
             continue
         if key not in expected:
             errors.append(
-                f"{wheel.name}: third-party wheel is absent from the committed inventory"
+                f"{wheel.name}: third-party wheel is not a Python component of the selected artifacts"
             )
             continue
         if key in found:
@@ -1029,10 +1035,10 @@ def validate(
             ("path", "sha256", "source"),
             errors,
         )
-        artifact_ids = component.get("artifact_ids")
-        if (not isinstance(artifact_ids, list)
+        component_artifact_ids = component.get("artifact_ids")
+        if (not isinstance(component_artifact_ids, list)
                 or any(not isinstance(item, str) or not item
-                       for item in artifact_ids)):
+                       for item in component_artifact_ids)):
             errors.append(
                 f"{component['id']}: artifact_ids must be a string list")
             component["artifact_ids"] = []
@@ -1435,7 +1441,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--wheels",
         type=Path,
-        help="validate bundled distributions before rendering",
+        help="validate bundled distributions against the selected artifacts, "
+        "or fat-wheel-bundled-python if none, before rendering",
     )
     parser.add_argument(
         "--components",
@@ -1446,7 +1453,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--artifact",
         action="append",
         default=[],
-        help="render only components in this artifact; may be repeated",
+        help="render only components in this artifact; with --wheels, its "
+        "Python components must also be bundled; may be repeated",
     )
     parser.add_argument(
         "--base-license",
@@ -1466,6 +1474,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.components is not None and args.wheels is None:
         parser.error("--components is only valid with --wheels")
+    if args.wheels is not None and args.license_expression:
+        parser.error("--wheels is not valid with --license-expression")
     if args.base_license and not args.license_expression:
         parser.error("--base-license requires --license-expression")
     return args
