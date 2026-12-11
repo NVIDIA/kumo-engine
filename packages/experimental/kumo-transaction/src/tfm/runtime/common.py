@@ -115,10 +115,13 @@ def apply_device_override(config: RecipeConfig, device: str | None) -> RecipeCon
     )
 
 
+def resolved_config_text(resolved: dict[str, Any]) -> str:
+    """`resolved_config.yaml`'s text for `resolved`, as `write_resolved_config` writes it."""
+    return yaml.safe_dump(resolved, sort_keys=False)
+
+
 def write_resolved_config(run_dir: Path, resolved: dict[str, Any]) -> None:
-    (run_dir / "resolved_config.yaml").write_text(
-        yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8"
-    )
+    (run_dir / "resolved_config.yaml").write_text(resolved_config_text(resolved), encoding="utf-8")
 
 
 def write_environment_manifest(run_dir: Path, config: RecipeConfig, device: torch.device) -> None:

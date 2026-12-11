@@ -25,9 +25,10 @@ milestones are kept only when dated by the cutoff, as the tokenizer does.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -259,6 +260,46 @@ class TabularFeaturizer:
                     )
         return row
 
+    def to_dict(self) -> dict[str, Any]:
+        """The fitted layout as JSON-ready data; `from_dict` restores an equal featurizer."""
+        return {
+            "numeric_keys": list(self.numeric_keys),
+            "categorical_values": {k: list(v) for k, v in self.categorical_values.items()},
+            "text_keys": list(self.text_keys),
+            "profile_numeric": list(self.profile_numeric),
+            "profile_values": {k: list(v) for k, v in self.profile_values.items()},
+            "lifelong_keys": list(self.lifelong_keys),
+            "coded_keys": list(self.coded_keys),
+            "names": list(self.names),
+            "history": self.history,
+            "category_codes": {k: dict(v) for k, v in self.category_codes.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TabularFeaturizer:
+        """The featurizer `to_dict` wrote, without refitting anything."""
+        expected = {f.name for f in dataclasses.fields(cls)}
+        if set(data) != expected:
+            raise ValueError(
+                f"A TabularFeaturizer needs exactly the keys {sorted(expected)}; "
+                f"got {sorted(data)}."
+            )
+        return cls(
+            numeric_keys=tuple(data["numeric_keys"]),
+            categorical_values={k: tuple(v) for k, v in data["categorical_values"].items()},
+            text_keys=tuple(data["text_keys"]),
+            profile_numeric=tuple(data["profile_numeric"]),
+            profile_values={k: tuple(v) for k, v in data["profile_values"].items()},
+            lifelong_keys=tuple(data["lifelong_keys"]),
+            coded_keys=tuple(data["coded_keys"]),
+            names=tuple(data["names"]),
+            history=bool(data["history"]),
+            category_codes={
+                key: {str(value): int(code) for value, code in codes.items()}
+                for key, codes in data["category_codes"].items()
+            },
+        )
+
     def _code(self, key: str, value: str) -> float:
         code = self.category_codes.get(key, {}).get(value)
         return math.nan if code is None else float(code)
@@ -467,6 +508,40 @@ def tune_xgboost(
     )
 
 
+@dataclass(frozen=True)
+class FittedArm:
+    """One XGBoost arm as refitted on its whole train side, kept for export.
+
+    The arm's feature matrix is `featurizer`'s columns followed by
+    `n_embedding_features` frozen-model columns, in that order. `model` is the
+    fitted `xgboost.XGBClassifier`, and `eval_scores` are its scores on the
+    evaluation rows, row for row.
+    """
+
+    featurizer: TabularFeaturizer
+    model: Any
+    tuned: TunedXGBoost
+    n_embedding_features: int
+    eval_scores: NDArray[np.float64]
+
+
+def _fit_xgboost(
+    x_train: NDArray[np.floating],
+    y_train: NDArray[np.floating],
+    tuned: TunedXGBoost,
+    *,
+    seed: int,
+    n_jobs: int,
+    device: XGBoostDevice = "cpu",
+) -> Any:
+    """The arm's final classifier: `tuned`'s setting fitted on every train row."""
+    clf = xgboost_classifier(
+        tuned.params, n_estimators=tuned.n_estimators, seed=seed, n_jobs=n_jobs, device=device
+    )
+    clf.fit(x_train, np.asarray(y_train).astype(int))
+    return clf
+
+
 def _fit_predict_xgboost(
     x_train: NDArray[np.floating],
     y_train: NDArray[np.floating],
@@ -477,10 +552,7 @@ def _fit_predict_xgboost(
     n_jobs: int,
     device: XGBoostDevice = "cpu",
 ) -> NDArray[np.float64]:
-    clf = xgboost_classifier(
-        tuned.params, n_estimators=tuned.n_estimators, seed=seed, n_jobs=n_jobs, device=device
-    )
-    clf.fit(x_train, np.asarray(y_train).astype(int))
+    clf = _fit_xgboost(x_train, y_train, tuned, seed=seed, n_jobs=n_jobs, device=device)
     return np.asarray(clf.predict_proba(x_eval)[:, 1], dtype=np.float64)
 
 
@@ -493,8 +565,9 @@ def _raw_blocks(
     top_k: int,
     coded_keys: Sequence[str],
     exclude_keys: Sequence[str],
-) -> tuple[dict[str, tuple[NDArray[np.floating], NDArray[np.floating]]], int]:
-    """`xgboost_raw`'s rows (last event plus profile) and one `xgboost_raw_embedding` per view."""
+) -> tuple[dict[str, tuple[NDArray[np.floating], NDArray[np.floating]]], TabularFeaturizer]:
+    """`xgboost_raw`'s rows (last event plus profile) and one `xgboost_raw_embedding` per
+    view, with the raw row's fitted layout."""
     raw = TabularFeaturizer.fit(
         train_sequences,
         profiles,
@@ -511,7 +584,7 @@ def _raw_blocks(
             np.concatenate([r_train, np.asarray(view_train, np.float32)], axis=1),
             np.concatenate([r_eval, np.asarray(view_eval, np.float32)], axis=1),
         )
-    return blocks, len(raw.names)
+    return blocks, raw
 
 
 def _score_xgboost_arms(
@@ -526,10 +599,20 @@ def _score_xgboost_arms(
     n_jobs: int,
     device: XGBoostDevice,
     k: int,
-) -> tuple[dict[str, dict[str, float]], dict[str, TunedXGBoost]]:
-    """Fit every arm the same way: its own search, or the one fixed setting."""
+    keep_models: bool = False,
+) -> tuple[
+    dict[str, dict[str, float]],
+    dict[str, TunedXGBoost],
+    dict[str, tuple[Any, NDArray[np.float64]]],
+]:
+    """Fit every arm the same way: its own search, or the one fixed setting.
+
+    With `keep_models`, the third mapping holds each arm's final classifier and
+    its evaluation scores; otherwise it is empty and no classifier outlives its arm.
+    """
     metrics: dict[str, dict[str, float]] = {}
     fitted: dict[str, TunedXGBoost] = {}
+    kept: dict[str, tuple[Any, NDArray[np.float64]]] = {}
     for arm, (x_tr, x_ev) in blocks.items():
         if xgboost_params is not None:
             tuned = fixed_xgboost(
@@ -545,12 +628,13 @@ def _score_xgboost_arms(
                 n_jobs=n_jobs,
                 device=device,
             )
-        scores = _fit_predict_xgboost(
-            x_tr, y_train, x_ev, tuned, seed=seed, n_jobs=n_jobs, device=device
-        )
+        clf = _fit_xgboost(x_tr, y_train, tuned, seed=seed, n_jobs=n_jobs, device=device)
+        scores = np.asarray(clf.predict_proba(x_ev)[:, 1], dtype=np.float64)
         metrics[arm] = classification_metrics(y_eval, scores, k=k)
         fitted[arm] = tuned
-    return metrics, fitted
+        if keep_models:
+            kept[arm] = (clf, scores)
+    return metrics, fitted, kept
 
 
 def evaluate_tabular_baselines(
@@ -573,6 +657,7 @@ def evaluate_tabular_baselines(
     embedding_views: Mapping[str, tuple[NDArray[np.floating], NDArray[np.floating]]] | None = None,
     xgboost_params: Mapping[str, Any] | None = None,
     device: XGBoostDevice = "cpu",
+    fitted_arms: MutableMapping[str, FittedArm] | None = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
     """Fit the tabular arms on train rows and score evaluation rows.
 
@@ -589,6 +674,10 @@ def evaluate_tabular_baselines(
     against one set of reference arms. Each arm runs its own `xgboost_trials`
     search, or, with `xgboost_params`, uses that setting unchanged
     (`fixed_xgboost`), as `evaluate_raw_embedding_arms` does.
+
+    `fitted_arms`, when given, receives every XGBoost arm's final classifier and
+    feature layout under its metric key (`FittedArm`), so a caller can export
+    the arm and score new rows with it. Metrics and the manifest are unchanged.
     """
     if xgboost_params is not None and xgboost_trials > 0:
         raise ValueError("Pass xgboost_params or xgboost_trials > 0, not both.")
@@ -621,7 +710,7 @@ def evaluate_tabular_baselines(
         "exclude_keys": sorted(exclude_keys),
     }
     if xgboost_trials > 0 or xgboost_params is not None:
-        raw_blocks, manifest["n_raw_features"] = _raw_blocks(
+        raw_blocks, raw = _raw_blocks(
             train_sequences,
             eval_sequences,
             profiles,
@@ -630,6 +719,7 @@ def evaluate_tabular_baselines(
             coded_keys=coded_keys,
             exclude_keys=exclude_keys,
         )
+        manifest["n_raw_features"] = len(raw.names)
         blocks = {_ARMS[1]: (x_train, x_eval)}
         if "" in views:
             e_train, e_eval = (np.asarray(v, np.float32) for v in views[""])
@@ -638,7 +728,7 @@ def evaluate_tabular_baselines(
                 np.concatenate([x_eval, e_eval], axis=1),
             )
         blocks.update(raw_blocks)
-        arm_metrics, fitted = _score_xgboost_arms(
+        arm_metrics, fitted, kept = _score_xgboost_arms(
             blocks,
             y_tr,
             y_ev,
@@ -649,10 +739,21 @@ def evaluate_tabular_baselines(
             n_jobs=n_jobs,
             device=device,
             k=k,
+            keep_models=fitted_arms is not None,
         )
         for arm, tuned in fitted.items():
             metrics[f"{stem}{arm}"] = arm_metrics[arm]
             manifest[arm.removeprefix("tabular_")] = tuned.as_dict()
+        if fitted_arms is not None:
+            for arm, (model, scores) in kept.items():
+                layout = featurizer if arm in _ARMS else raw
+                fitted_arms[f"{stem}{arm}"] = FittedArm(
+                    featurizer=layout,
+                    model=model,
+                    tuned=fitted[arm],
+                    n_embedding_features=blocks[arm][0].shape[1] - len(layout.names),
+                    eval_scores=scores,
+                )
     return metrics, manifest
 
 
@@ -689,7 +790,7 @@ def evaluate_raw_embedding_arms(
     for view_train, view_eval in embedding_views.values():
         if len(view_train) != len(y_train) or len(view_eval) != len(y_eval):
             raise ValueError("Each side needs one embedding per sequence.")
-    blocks, n_raw = _raw_blocks(
+    blocks, raw = _raw_blocks(
         train_sequences,
         eval_sequences,
         profiles,
@@ -698,7 +799,8 @@ def evaluate_raw_embedding_arms(
         coded_keys=coded_keys,
         exclude_keys=exclude_keys,
     )
-    metrics, fitted = _score_xgboost_arms(
+    n_raw = len(raw.names)
+    metrics, fitted, _kept = _score_xgboost_arms(
         blocks,
         np.asarray(y_train, dtype=np.float32),
         np.asarray(y_eval, dtype=np.float32),
@@ -717,6 +819,7 @@ def evaluate_raw_embedding_arms(
 
 
 __all__ = [
+    "FittedArm",
     "TabularFeaturizer",
     "TunedXGBoost",
     "XGBoostDevice",

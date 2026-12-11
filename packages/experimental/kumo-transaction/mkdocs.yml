@@ -30,7 +30,7 @@ plugins:
         - scripts/gen_doc_pages.py
   - mkdocs-jupyter:
       execute: false
-      include: ["notebooks/**/*.ipynb"]
+      include: ["notebooks/**/*.ipynb", "examples/pragma_like/*.ipynb"]
       include_source: true
   - mkdocstrings:
       handlers:
@@ -90,6 +90,8 @@ nav:
           - notebooks/pragmatiq/04_readout_and_adaptation.ipynb
           - notebooks/pragmatiq/05_scaling_up.ipynb
           - notebooks/pragmatiq/06_swap_one_slot.ipynb
+          - notebooks/pragmatiq/07_score_churn.ipynb
+          - Explain a masked amount: examples/pragma_like/explain_masked_amount.ipynb
       - Concepts:
           - docs/concepts/building-blocks.md
           - docs/concepts/transaction-sequences.md
