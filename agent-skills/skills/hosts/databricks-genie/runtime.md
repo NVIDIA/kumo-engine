@@ -137,8 +137,10 @@ returns no usable counts, or lacks permission, name the unresolved check and rai
 snapshot/training; never report success or train on `coverage: not measured yet`. The notebook
 contains executable adapted checks, not a request for the user to write SQL. Live counts do not
 approve a reused snapshot build: apply `kumoai-reference/references/kumo_finetuning_sdk.md` §7's
-reuse/completion-evidence stop before generating tables or training. All reads are read-only
-evidence: no filtering, casting or padding changes the model input or confirmed graph.
+reuse/completion-evidence stop before generating tables or training. After reviewing a fresh
+capture's warnings, retain its handle/evidence and rerun only §7's review/continuation cells,
+not capture. All reads are read-only evidence: no filtering, casting or padding changes the
+model input or confirmed graph.
 
 ---
 

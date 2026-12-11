@@ -9,6 +9,7 @@ import sqlite3
 import unittest
 import warnings
 import weakref
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,37 +137,77 @@ class DataPrepExamplesTest(unittest.TestCase):
                           session=Session(), DATABASE='DB', SCHEMA='SC')
 
     def snapshot_cells(self):
+        path = REFERENCE / 'kumo_finetuning_sdk.md'
         for heading in ['## 7. Snapshot, training and prediction tables',
                         '## 10. Complete verified example']:
-            example = block(REFERENCE / 'kumo_finetuning_sdk.md', heading)
-            yield heading, 'DATA_WARNINGS =' + example.split('\nDATA_WARNINGS =', 1)[1].split(
-                'training_table =', 1)[0]
+            section = path.read_text().split(heading, 1)[1].split('\n## ', 1)[0]
+            cells = re.findall(r'```python\n(.*?)```', section, re.S)
+            start = 0 if heading.startswith('## 7.') else 1
+            capture, review, continuation = cells[start:start + 3]
+            # Execute the real table-generation calls, without the later GPU training example.
+            continuation = continuation.split('\n# 6.', 1)[0]
+            yield heading, (capture, review, continuation)
 
-    def run_snapshot(self, cell, messages, accepted, should_stop=False, *, reused=False,
-                     completion=True, event_id='build-1', links=True):
-        trained = []
+    def execute_notebook_cell(self, code, env):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exec(compile(code, '<documented notebook cell>', 'exec'), env)
+        return output.getvalue()
+
+    def snapshot_state(self, messages, *, reused=False, completion=True, completion_count=1,
+                       event_id='build-1', links=True):
+        calls, materialized = [], []
 
         def snapshot(*, callbacks):
+            calls.append(True)
             for message in messages:
                 warnings.warn(message)
-            if completion:
+            for _ in range(completion_count if completion else 0):
                 event = SimpleNamespace(name='snapshot_ended',
                                         params={'snapshot_id': event_id, 'reused': reused})
                 for callback in callbacks:
                     callback(event)
-            return SimpleNamespace(id='build-1')
+            return SimpleNamespace(id='build-1', index_path=Path('/tmp/build-1'))
 
-        graph = SimpleNamespace(snapshot=snapshot, edges=[object()] if links else [])
-        env = dict(warnings=warnings, graph=graph,
-                   ACCEPTED_DATA_WARNINGS=accepted, DATA_LOSS_ACCEPTED=True,
-                   reached_training=lambda: trained.append(True))
+        def generate_training_table(handle):
+            materialized.append(('training', handle))
+            return object()
+
+        def generate_prediction_table(handle, **kwargs):
+            materialized.append(('prediction', handle))
+            return object()
+
+        graph = SimpleNamespace(id='graph-1', snapshot=snapshot, edges=[object()] if links else [])
+        query = SimpleNamespace(generate_training_table=generate_training_table,
+                                generate_prediction_table=generate_prediction_table)
+        env = dict(graph=graph, pquery=query, datetime=datetime,
+                   PREDICTION_TIME=datetime(2026, 8, 1), DATA_LOSS_ACCEPTED=True)
+        return env, calls, materialized
+
+    def reviewed_cell(self, code, token, accepted):
+        self.assertIn('APPROVED_CAPTURE_TOKEN = None', code)
+        self.assertIn('ACCEPTED_DATA_WARNINGS = set()', code)
+        return code.replace('APPROVED_CAPTURE_TOKEN = None',
+                            f'APPROVED_CAPTURE_TOKEN = {token!r}').replace(
+                                'ACCEPTED_DATA_WARNINGS = set()',
+                                f'ACCEPTED_DATA_WARNINGS = {accepted!r}')
+
+    def run_snapshot(self, cells, messages, accepted, should_stop=False, **options):
+        capture, review, continuation = cells
+        env, calls, materialized = self.snapshot_state(messages, **options)
+        out = self.execute_notebook_cell(capture, env)
+        token = env['snapshot_capture'].token if accepted else None
+        self.execute_notebook_cell(self.reviewed_cell(review, token, accepted), env)
         if should_stop:
             with self.assertRaisesRegex(RuntimeError, 'stopped before training') as caught:
-                self.run_cell(cell + '\nreached_training()', **env)
-            self.assertFalse(trained)
+                self.execute_notebook_cell(continuation, env)
+            self.assertFalse(materialized)
+            self.assertEqual(len(calls), 1)
             return str(caught.exception)
-        out = self.run_cell(cell + '\nreached_training()', **env)
-        self.assertEqual(trained, [True])
+        self.execute_notebook_cell(continuation, env)
+        self.assertEqual([kind for kind, _ in materialized], ['training', 'prediction'])
+        self.assertTrue(all(handle is env['snapshot'] for _, handle in materialized))
+        self.assertEqual(len(calls), 1)
         for message in messages:
             self.assertIn(message, out)
         return out
@@ -213,7 +254,8 @@ class DataPrepExamplesTest(unittest.TestCase):
 
     def test_missing_or_wrong_snapshot_completion_evidence_stops(self):
         for heading, cell in self.snapshot_cells():
-            for evidence in [dict(completion=False), dict(event_id='older-build'), dict(reused=None)]:
+            for evidence in [dict(completion=False), dict(completion_count=2),
+                             dict(event_id='older-build'), dict(reused=None)]:
                 with self.subTest(section=heading, evidence=evidence):
                     self.run_snapshot(cell, [], set(), should_stop=True, **evidence)
 
@@ -226,8 +268,135 @@ class DataPrepExamplesTest(unittest.TestCase):
         graph_source = (SKILLS.parents[1] / 'packages/kumo-engine/kumo/engine/graph.py').read_text()
         self.assertIn("events.emit('snapshot_ended', params={", graph_source)
         self.assertIn("'snapshot_id': snapshot_id, 'reused': existing is not None", graph_source)
-        for _, cell in self.snapshot_cells():
-            self.assertIn('snapshot = graph.snapshot(callbacks=[snapshot_events.append])', cell)
+        for _, (capture, review, continuation) in self.snapshot_cells():
+            self.assertIn('snapshot = graph.snapshot(callbacks=[snapshot_events.append])', capture)
+            self.assertNotIn('graph.snapshot(', review)
+            self.assertNotIn('graph.snapshot(', continuation)
+
+    def test_warning_approval_continues_original_fresh_capture_without_recapturing(self):
+        message = 'Snapshot contains 2 duplicate primary-key row(s) for orders.id'
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            with self.subTest(section=heading):
+                env, calls, materialized = self.snapshot_state([message])
+                out = self.execute_notebook_cell(capture, env)
+                self.assertIn(message, out)
+                original = env['snapshot_capture']
+                self.assertFalse(materialized)  # Capture itself does not train or materialize.
+                self.execute_notebook_cell(review, env)
+                with self.assertRaisesRegex(RuntimeError, 'unreviewed data problems'):
+                    self.execute_notebook_cell(continuation, env)
+                self.assertFalse(materialized)
+                self.assertEqual(len(calls), 1)
+                # Evidence is copied into the immutable record, not read from mutable event lists.
+                env['snapshot_events'].clear()
+                env['data_problems'] = ()
+                self.execute_notebook_cell(self.reviewed_cell(review, original.token, {message}), env)
+                self.execute_notebook_cell(continuation, env)
+                self.assertEqual(len(calls), 1)
+                self.assertIs(env['snapshot_capture'], original)
+                self.assertEqual(materialized, [('training', original.snapshot),
+                                                ('prediction', original.snapshot)])
+
+    def test_new_capture_with_same_snapshot_id_rejects_old_literal_approval(self):
+        message = 'Snapshot dropped 5 row(s) with a null or invalid primary key in customers.id'
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            with self.subTest(section=heading):
+                env, calls, materialized = self.snapshot_state([message])
+                self.execute_notebook_cell(capture, env)
+                first = env['snapshot_capture']
+                approved = self.reviewed_cell(review, first.token, {message})
+                self.execute_notebook_cell(approved, env)
+                self.execute_notebook_cell(capture, env)
+                second = env['snapshot_capture']
+                self.assertEqual(first.snapshot_id, second.snapshot_id)
+                self.assertEqual(first.index_path, second.index_path)
+                self.assertNotEqual(first.token, second.token)
+                # Rerunning the previously edited review cell must not silently bind a new capture.
+                self.execute_notebook_cell(approved, env)
+                with self.assertRaisesRegex(RuntimeError, 'another capture'):
+                    self.execute_notebook_cell(continuation, env)
+                self.assertFalse(materialized)
+                self.execute_notebook_cell(self.reviewed_cell(review, second.token, {message}), env)
+                self.execute_notebook_cell(continuation, env)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(all(handle is second.snapshot for _, handle in materialized))
+
+    def test_warning_approval_requires_token_as_well_as_exact_messages(self):
+        message = 'Snapshot contains 2 duplicate primary-key row(s) for orders.id'
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            for token in [None, 'unrelated-capture']:
+                with self.subTest(section=heading, token=token):
+                    env, calls, materialized = self.snapshot_state([message])
+                    self.execute_notebook_cell(capture, env)
+                    self.execute_notebook_cell(self.reviewed_cell(review, token, {message}), env)
+                    with self.assertRaisesRegex(RuntimeError, 'another capture'):
+                        self.execute_notebook_cell(continuation, env)
+                    self.assertFalse(materialized)
+                    self.assertEqual(len(calls), 1)
+
+    def test_changed_handles_graph_ids_or_paths_invalidate_continuation(self):
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            for change in ['handle', 'snapshot_id', 'path', 'graph', 'graph_id', 'missing']:
+                with self.subTest(section=heading, change=change):
+                    env, calls, materialized = self.snapshot_state([])
+                    self.execute_notebook_cell(capture, env)
+                    self.execute_notebook_cell(review, env)
+                    if change == 'handle':
+                        env['snapshot'] = SimpleNamespace(id='build-1', index_path=Path('/tmp/build-1'))
+                    elif change == 'snapshot_id':
+                        env['snapshot'].id = 'changed'
+                    elif change == 'path':
+                        env['snapshot'].index_path = Path('/tmp/different-build')
+                    elif change == 'graph':
+                        env['graph'] = SimpleNamespace(id='graph-1', edges=[object()])
+                    elif change == 'graph_id':
+                        env['graph'].id = 'changed'
+                    else:
+                        del env['snapshot_capture']
+                    with self.assertRaisesRegex(RuntimeError, 'capture is missing or changed'):
+                        self.execute_notebook_cell(continuation, env)
+                    self.assertFalse(materialized)
+                    self.assertEqual(len(calls), 1)
+
+    def test_failed_recapture_clears_previous_evidence(self):
+        def fail_snapshot(**kwargs):
+            raise ValueError('source unavailable')
+
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            with self.subTest(section=heading):
+                env, calls, materialized = self.snapshot_state([])
+                self.execute_notebook_cell(capture, env)
+                self.execute_notebook_cell(review, env)
+                env['graph'].snapshot = fail_snapshot
+                with self.assertRaisesRegex(ValueError, 'source unavailable'):
+                    self.execute_notebook_cell(capture, env)
+                self.assertIsNone(env['snapshot_capture'])
+                with self.assertRaisesRegex(RuntimeError, 'capture is missing or changed'):
+                    self.execute_notebook_cell(continuation, env)
+                self.assertFalse(materialized)
+                self.assertEqual(len(calls), 1)
+
+    def test_new_warning_after_recapture_needs_exact_new_message_and_token(self):
+        old = 'Snapshot dropped 5 row(s) with a null or invalid primary key in customers.id'
+        new = old.replace('5 row(s)', '500 row(s)')
+        for heading, (capture, review, continuation) in self.snapshot_cells():
+            with self.subTest(section=heading):
+                messages = [old]
+                env, calls, materialized = self.snapshot_state(messages)
+                self.execute_notebook_cell(capture, env)
+                first_token = env['snapshot_capture'].token
+                messages[:] = [new]
+                self.execute_notebook_cell(capture, env)
+                token = env['snapshot_capture'].token
+                self.assertNotEqual(token, first_token)
+                self.execute_notebook_cell(self.reviewed_cell(review, token, {old}), env)
+                with self.assertRaisesRegex(RuntimeError, '500 row'):
+                    self.execute_notebook_cell(continuation, env)
+                self.assertFalse(materialized)
+                self.execute_notebook_cell(self.reviewed_cell(review, token, {new}), env)
+                self.execute_notebook_cell(continuation, env)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(len(materialized), 2)
 
     def test_confirmed_history_selection_examples_carry_explicit_columns(self):
         path = REFERENCE / 'graph_construction.md'

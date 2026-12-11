@@ -194,8 +194,9 @@ waits for their answer. Only after the user accepts this measured loss, record t
 `(non_null, matched)` counts in `ACCEPTED_LINK_COUNTS`; never populate it automatically from the
 current results. Changed counts or another link require a new decision, even above 50% coverage.
 Live-source approvals do not approve an older reused snapshot build; apply the snapshot reuse
-guard in `kumoai-reference/references/kumo_finetuning_sdk.md` §7 before training. Never filter
-the rows, add parents, or cast either side in the notebook.
+guard in `kumoai-reference/references/kumo_finetuning_sdk.md` §7 before training. For a fresh
+capture's warning review, retain its handle/evidence and rerun only the review and continuation
+cells, not capture. Never filter the rows, add parents, or cast either side in the notebook.
 
 
 ---
@@ -253,7 +254,8 @@ Two further facts: the target destination must be writable by the identity's pri
 4. Assert `connector.table_names()` (§3).
 5. Tables → graph → `validate()` → link check (§3.2) → unprobed primary-key and event-link
    diagnostics (`kumoai-reference/references/troubleshooting_signals.md` §0.1) → predictive query →
-   `snapshot()` → train → predict (portable core; `snapshot=` is required on `fit` and `predict`).
+   capture → review → continuation (`kumoai-reference/references/kumo_finetuning_sdk.md` §7) →
+   train → predict (portable core; `snapshot=` is required on `fit` and `predict`).
 6. Write results to a durable Snowflake destination before the session ends (§3.1, §7).
 
 ---

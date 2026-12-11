@@ -220,7 +220,9 @@ snapshot/training. Never silently skip a check, invent zero counts, or train wit
 `not measured yet`. The emitted artifact must contain the adapted checks, not just a comment
 asking the user to implement them. Live counts do not approve a reused snapshot build: apply
 `kumoai-reference/references/kumo_finetuning_sdk.md` §7's reuse/completion-evidence stop before
-generating tables or training. Diagnostics never change source data or graph choices.
+generating tables or training. Warning review of a fresh capture continues with that same
+session's retained handle/evidence: rerun review and continuation only, not capture (§7).
+Diagnostics never change source data or graph choices.
 
 ---
 

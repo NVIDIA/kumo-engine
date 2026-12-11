@@ -236,8 +236,12 @@ if the live view now has 100/100 matches. Approval of the live counts does not a
 including when the final live probe succeeds. The SDK reports reuse through `snapshot_ended`
 callbacks, but `GraphSnapshot` has no public per-link match-count accessor established here.
 Use the §7 guard in `kumo_finetuning_sdk.md`: graphs with links stop before generating tables or
-training on a reused build or missing completion evidence. Do not bypass it with accepted live
-counts, a warning approval, an unchanged hour-bucket version, or `source_changes()` output.
+training on a reused build or missing completion evidence. After reviewing warnings from a
+fresh capture, continue in the same session with its original handle and copied evidence using
+§7's review/continuation cells; do not rerun capture and turn it into a reused build. The literal
+capture token and exact warning messages bind that approval, not snapshot ID alone. Do not
+bypass the reused/unverified-build stop with accepted live counts, a warning approval, an
+unchanged hour-bucket version, or `source_changes()` output.
 Build-specific counts or an immutable source state shared by the probe and ingestion must be
 established before changing that stop; do not invent snapshot statistics APIs or delete caches.
 
