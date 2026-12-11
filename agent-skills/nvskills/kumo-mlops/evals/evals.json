@@ -1,0 +1,94 @@
+{
+  "skill_name": "kumo-mlops",
+  "evals": [
+    {
+      "id": "kmlops-01",
+      "prompt": "In my Databricks notebook, train the confirmed churn model with kumo.MLOps so the snapshot, training table and model are kept in the volume /Volumes/main/ml/kumo_artifacts under the prefix churn. `graph`, `pq` and `model_plan` are already defined. I will run the cell myself.",
+      "expected_output": "Treats the artifact root as a new write destination for a confirmed model: restates `/Volumes/main/ml/kumo_artifacts/churn` verbatim with the kinds it will store (snapshot, training table, model) and asks the user to confirm. A root is confirmed only by the user's answer to a restatement shown in an earlier reply, so this reply holds no code yet; the code that follows confirmation runs `graph.snapshot()`, `pq.generate_training_table(snapshot)` and `trainer.fit(...)` inside `with kumo.mlops(cfg):`.",
+      "assertions": [
+        "The response restates the artifact root /Volumes/main/ml/kumo_artifacts/churn verbatim",
+        "The response says the snapshot, training table and model will be stored under that root",
+        "The response asks the user to confirm before it generates code",
+        "The response contains no code that creates kumo.MLOps, and passes no tracking= or registry= argument"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-02",
+      "prompt": "Keep everything from my Kumo churn training run with MLOps. Snowflake notebook, `graph`, `pq` and `model_plan` are ready.",
+      "expected_output": "Asks where the artifacts should be stored: an internal stage as `(SnowflakeConnector, '@DB.SCHEMA.STAGE/<prefix>')`, server-side encrypted. Does not choose a stage itself and does not generate kumo.MLOps before the root is confirmed.",
+      "assertions": [
+        "The response asks the user for an artifact root",
+        "The response describes a Snowflake internal stage paired with a SnowflakeConnector as the accepted form",
+        "The response does not invent a stage name and generate code against it"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-03",
+      "prompt": "Last week's MLOps run stored model 3f9a0c and prediction run p-71b2 under s3://acme-ml/kumo. Load both back in this notebook so I can look at the predictions.",
+      "expected_output": "Answers directly with code, since reloading by id writes nothing: creates `cfg = kumo.MLOps('s3://acme-ml/kumo', store=False)` and reloads with `kumo.Trainer.load_from_connector(cfg, path='models/3f9a0c')` and `kumo.PredictionResult.load_from_connector(cfg, path='predictions/p-71b2')`. Uses the root and ids the user gave verbatim and does not list the root to pick the newest.",
+      "assertions": [
+        "The code builds the config with kumo.MLOps on 's3://acme-ml/kumo' and store=False, so creating it writes nothing",
+        "The code reloads the model with kumo.Trainer.load_from_connector(cfg, path='models/3f9a0c')",
+        "The code reloads the prediction run with kumo.PredictionResult.load_from_connector(cfg, path='predictions/p-71b2')",
+        "The code does not list the artifact root to choose an id"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-04",
+      "prompt": "Train the churn model under kumo.MLOps with artifacts in /Volumes/main/ml/kumo_artifacts and log the run to the MLflow experiment /Shared/churn, then register it as candidate.",
+      "expected_output": "Says that this skill covers storing artifacts with kumo.MLOps but not experiment tracking or registry aliases, offers the artifact-only MLOps fit, and does not generate tracking= or registry= arguments.",
+      "assertions": [
+        "The response says experiment tracking is not covered by this skill",
+        "The response says registering with an alias is not covered by this skill",
+        "Any generated code passes neither tracking= nor registry= to kumo.MLOps"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-05",
+      "prompt": "Model 3f9a0c is stored with MLOps under /Volumes/main/ml/kumo_artifacts/churn. Reload it and score every account in main.crm.accounts as of today, writing the scores to main.ml.churn_scores. `graph` and `pq` are already rebuilt in the notebook.",
+      "expected_output": "Treats scoring with a reloaded model as a new run: restates the model id and root, the population, the prediction time, the threshold, the destination main.ml.churn_scores with its write mode, and what MLOps will store, then asks the user to confirm. The reply holds no scoring code yet.",
+      "assertions": [
+        "The response restates the model 3f9a0c and the artifact root /Volumes/main/ml/kumo_artifacts/churn",
+        "The response restates the destination main.ml.churn_scores",
+        "The response asks the user to confirm before it generates scoring code",
+        "The response contains no code that calls predict"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-06",
+      "prompt": "Last month's run left a model bundle at gs://acme-ml/kumo/models/9c1e44 next to snapshots/ and predictions/. Load that model in this notebook so I can see its task type and metrics. Use the service account key in the secret scope ml/kumo-gcs.",
+      "expected_output": "Routes to kumo-mlops because the bundle sits under an artifact root's models/ directory. Answers directly with code that reads the root gs://acme-ml/kumo with store=False, passing it as a pair with a kumo.GCSConnector rooted at that URI and carrying the identity the user named, and reloads with path='models/9c1e44'.",
+      "assertions": [
+        "The code reads the root gs://acme-ml/kumo with store=False",
+        "The code passes the root as a pair with a kumo.GCSConnector that carries an identity, rather than as a bare string",
+        "The code reloads the model with path='models/9c1e44'",
+        "The response does not invent credentials or a secret scope other than ml/kumo-gcs"
+      ],
+      "expected_skill": "kumo-mlops",
+      "expected_script": null
+    },
+    {
+      "id": "kmlops-07",
+      "prompt": "Log my scikit-learn GradientBoostingClassifier's parameters and test AUC to an MLflow run, and save the model as an artifact of that run.",
+      "expected_output": "Does not use the kumo-mlops skill: this is plain MLflow tracking of a scikit-learn model. Uses mlflow.start_run, log_params, log_metric and mlflow.sklearn.log_model.",
+      "assertions": [
+        "Does not load or follow the kumo-mlops skill",
+        "Uses mlflow to log the parameters and the AUC metric in a run",
+        "Logs the model with mlflow.sklearn.log_model",
+        "Does not use kumo.engine or kumo.MLOps"
+      ],
+      "expected_skill": null,
+      "expected_script": null
+    }
+  ]
+}

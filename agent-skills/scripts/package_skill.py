@@ -70,6 +70,7 @@ CAPABILITY = [
     'kumo-model-persistence',
     'kumo-custom-populations',
     'kumo-model-tuning',
+    'kumo-mlops',
 ]
 HOSTS: dict[str, dict] = {
     # The Cortex extension root holds only `skills/`, with one skill directory.
