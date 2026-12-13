@@ -89,6 +89,25 @@ from kumo.pytorch.spec import sample_without_targets
 
 HistoryInput = EntityHistory | BuiltSample
 _FIT_CHUNK = 4096
+# `Provenance.values` columns, in order, and those fixed by the query.
+_LINEAGE_COLUMNS = (
+    "sample",
+    "kind",
+    "table",
+    "path",
+    "key",
+    "column",
+    "operation",
+    "filters",
+    "group_by",
+    "window_column",
+    "start",
+    "stop",
+    "inputs",
+)
+_LINEAGE_CONSTANTS = tuple(
+    column for column in _LINEAGE_COLUMNS if column not in {"sample", "key", "start", "stop"}
+)
 
 
 def _chunks(values: Any) -> Any:
@@ -1492,6 +1511,20 @@ def _masked_layout(targets, boundaries, layout, *, source_indices=None):
             targets[name]["offsets"] = torch.from_numpy(boundaries.copy())
 
 
+_REPEATED: dict[str | None, Any] = {}
+
+
+def _repeated(value: str | None, count: int) -> Any:
+    """``count`` copies of a string, sliced from a shared array."""
+    import pyarrow as pa
+
+    shared = _REPEATED.get(value)
+    if shared is None or len(shared) < count:
+        size = max(count, 2 * len(shared) if shared is not None else 1024)
+        shared = _REPEATED[value] = pa.repeat(pa.scalar(value, type=pa.string()), size)
+    return shared.slice(0, count)
+
+
 def _event_provenance(
     rows: _Rows, tables: Mapping[str, tuple[str | None, Any]], alive: np.ndarray | None = None
 ) -> Any:
@@ -1528,17 +1561,23 @@ def _event_provenance(
     hidden = np.zeros(len(codes), dtype=bool)
     hidden[len(kept) :] = True
     missing = np.zeros(len(excluded), dtype=np.int64)
-    names = pa.array(origin.names, type=pa.string())
-    sources = pa.array([tables.get(name, (None, None))[0] for name in origin.names], pa.string())
+    sources = [tables.get(name, (None, None))[0] for name in origin.names]
     key_types = [tables.get(name, (None, None))[1] for name in origin.names]
-    indices = pa.array(codes)
+    if len(origin.names) == 1:
+        component = _repeated(origin.names[0], len(codes))
+        table = _repeated(sources[0], len(codes))
+    else:
+        indices = pa.array(codes)
+        component = pc.take(pa.array(origin.names, type=pa.string()), indices)
+        table = pc.take(pa.array(sources, type=pa.string()), indices)
+    mask = hidden if len(excluded) else None
     return pa.table(
         {
             "sample": pa.array(np.concatenate((sample, origin.owners[excluded])), pa.int64()),
-            "row": pa.array(np.concatenate((row, missing)), mask=hidden),
-            "position": pa.array(np.concatenate((position, missing)), mask=hidden),
-            "component": pc.take(names, indices),
-            "table": pc.take(sources, indices),
+            "row": pa.array(np.concatenate((row, missing)), mask=mask),
+            "position": pa.array(np.concatenate((position, missing)), mask=mask),
+            "component": component,
+            "table": table,
             "key": _typed_keys(origin, take, key_types),
             "time": origin.times if take is None else pc.take(origin.times, pa.array(take)),
             "excluded": pa.array(hidden),
@@ -2912,42 +2951,67 @@ class PreparedBatchPlan:
         as_of = np.asarray(metadata["as_of_time"], dtype=np.int64)
         count = len(as_of)
         ids = metadata["entity_ids"]
-        ids = ids.tolist() if isinstance(ids, torch.Tensor) else list(ids)
-        try:
-            keys = pa.array(ids, type=key_type)
-        except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
-            keys = pa.array(ids)
-        samples = pa.array(np.arange(count), type=pa.int64())
-        strings, lists = pa.string(), pa.list_(pa.string())
-
-        def repeat(value, dtype):
-            return pa.repeat(pa.scalar(value, type=dtype), count)
+        keys = None
+        if isinstance(ids, torch.Tensor) and (key_type is None or pa.types.is_integer(key_type)):
+            try:
+                keys = pa.array(ids.numpy(), type=key_type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+                pass
+        if keys is None:
+            ids = ids.tolist() if isinstance(ids, torch.Tensor) else list(ids)
+            try:
+                keys = pa.array(ids, type=key_type)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError):
+                keys = pa.array(ids)
+        # Query columns repeat one value per sample: build them once, for the
+        # largest batch so far, and hand out zero-copy slices.
+        static = self.__dict__.get("_value_lineage_cache")
+        if static is None or static["size"] < count:
+            size = max(count, 1)
+            strings, lists = pa.string(), pa.list_(pa.string())
+            types = {"path": lists, "filters": lists, "group_by": lists, "inputs": lists}
+            static = {
+                "size": size,
+                "sample": pa.array(np.arange(size), type=pa.int64()),
+                "nulls": pa.nulls(size, pa.int64()),
+                "columns": {
+                    name: {
+                        column: pa.repeat(
+                            pa.scalar(query[column], type=types.get(column, strings)), size
+                        )
+                        for column in _LINEAGE_CONSTANTS
+                    }
+                    for name, query in queries.items()
+                },
+            }
+            self.__dict__["_value_lineage_cache"] = static
+        if static.get("count") != count:
+            # Batches mostly share one size: keep the slices for the last one.
+            static["count"] = count
+            static["sliced"] = {
+                name: {column: array.slice(0, count) for column, array in columns.items()}
+                for name, columns in static["columns"].items()
+            }
+            static["sliced_sample"] = static["sample"].slice(0, count)
+            static["sliced_nulls"] = static["nulls"].slice(0, count)
+        nulls = static["sliced_nulls"]
 
         def bound(offset):
-            if offset is None:
-                return pa.nulls(count, pa.int64())
-            return pa.array(as_of + offset * scale, type=pa.int64())
+            return nulls if offset is None else pa.array(as_of + offset * scale, type=pa.int64())
 
-        return {
-            name: pa.table(
-                {
-                    "sample": samples,
-                    "kind": repeat(query["kind"], strings),
-                    "table": repeat(query["table"], strings),
-                    "path": repeat(query["path"], lists),
-                    "key": keys,
-                    "column": repeat(query["column"], strings),
-                    "operation": repeat(query["operation"], strings),
-                    "filters": repeat(query["filters"], lists),
-                    "group_by": repeat(query["group_by"], lists),
-                    "window_column": repeat(query["window_column"], strings),
-                    "start": bound(query["start"]),
-                    "stop": bound(query["stop"]),
-                    "inputs": repeat(query["inputs"], lists),
-                }
+        result = {}
+        for name, query in queries.items():
+            columns = {
+                **static["sliced"][name],
+                "sample": static["sliced_sample"],
+                "key": keys,
+                "start": bound(query["start"]),
+                "stop": bound(query["stop"]),
+            }
+            result[name] = pa.Table.from_arrays(
+                [columns[column] for column in _LINEAGE_COLUMNS], names=_LINEAGE_COLUMNS
             )
-            for name, query in queries.items()
-        }
+        return result
 
     def _provenance_keys(self) -> dict[str, Any]:
         """Each table's key Arrow type: its primary key's, or the engine row ID's."""

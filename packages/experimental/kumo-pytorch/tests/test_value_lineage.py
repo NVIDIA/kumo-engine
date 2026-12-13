@@ -46,7 +46,7 @@ SCHEMA = api.DataSchema(
 AT = 50 * DAY
 
 
-def _contract(filtered: bool) -> api.DataLoaderSpec:
+def _contract(filtered: bool, max_samples: int = 3) -> api.DataLoaderSpec:
     # DiskGraph refuses row filters, so only the in-memory engine checks them.
     recent = api.Rows(
         ("orders",),
@@ -81,7 +81,7 @@ def _contract(filtered: bool) -> api.DataLoaderSpec:
                     api.Separate(),
                 )
             },
-            batching=api.Batching(max_samples=3),
+            batching=api.Batching(max_samples=max_samples),
         ),
     )
 
@@ -203,6 +203,26 @@ def _lineage(engine, tmp_path, entity_values, *, users=USERS, orders=ORDERS, sch
 def schema_arrow(schema, name):
     table = next(table for table in schema.tables if table.name == name)
     return pa.schema([(column, dtype.to_arrow()) for column, dtype in table.columns.items()])
+
+
+def test_lineage_follows_batch_sizes():
+    # Batches of 2, 1, then 2 again: each table has one row per sample.
+    dataset = api.Dataset({"users": api.InMemoryRows(USERS), "orders": api.InMemoryRows(ORDERS)})
+    anchors = api.AnchorTable(
+        api.InMemoryRows([{"id": user, "at": AT} for user in (1, 2, 3)]), "id", "at"
+    )
+    contract = _contract(True, max_samples=2)
+    with api.prepare(contract, dataset, api.InMemoryEngine()) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            batches = [*task.batches(provenance=True), *task.batches(provenance=True)]
+    assert [batch.batch_size for batch in batches] == [2, 1, 2, 1]
+    for batch in batches:
+        ids = batch.metadata["entity_ids"].tolist()
+        for table in batch.metadata["provenance"].values.values():
+            assert table.column("key").to_pylist() == ids
+            assert table.column("sample").to_pylist() == list(range(len(ids)))
+            assert table.column("stop").to_pylist() in ([AT] * len(ids), [None] * len(ids))
+            assert len(set(table.column("operation").to_pylist())) == 1
 
 
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
