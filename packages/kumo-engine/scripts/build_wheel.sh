@@ -45,7 +45,7 @@
 # kumo-glove-6b-50d stays a PyPI dependency of the `text` extra.
 #
 # Everything else (torch, torch-geometric, pytorch-frame, pytorch-lightning,
-# tensorboard, optuna, ...) stays a normal Requires-Dist that pip resolves
+# optuna, ...) stays a normal Requires-Dist that pip resolves
 # from PyPI at install time; --offline-report lists exactly what that is.
 
 set -euo pipefail

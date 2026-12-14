@@ -63,7 +63,6 @@ def test_wheel_owns_training_dependency_closure(tmp_path: Path) -> None:
         "pytorch-frame",
         "pytorch-lightning",
         "tabulate",
-        "tensorboard",
         "torch",
         "torch-geometric",
         "torchmetrics",
@@ -87,12 +86,6 @@ def test_wheel_owns_training_dependency_closure(tmp_path: Path) -> None:
     assert Version("2025.5.1") in fsspec_versions
     assert Version("2025.5.2") in fsspec_versions
     assert str(requirements["pytorch-lightning"].specifier) == "==2.6.6"
-    tensorboard_versions = requirements["tensorboard"].specifier
-    assert Version("2.16.2") in tensorboard_versions
-    assert Version("2.17.1") in tensorboard_versions
-    assert Version("2.19.0") in tensorboard_versions
-    assert Version("2.20.0") in tensorboard_versions
-    assert Version("3.0.0") not in tensorboard_versions
     assert Version("3.10.0") in requirements["matplotlib"].specifier
     assert not {"pyg-lib", "torch-scatter"} & set(requirements)
     assert str(requirements["pytorch-frame"].specifier) == "==0.3.0"

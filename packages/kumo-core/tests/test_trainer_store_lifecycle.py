@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression coverage for trainer-owned feature access and schema setup."""
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +22,7 @@ from kumo_core.train.trainer import Trainer
 from kumo_core.training.config import TrainerConfig
 from kumo_core.training.task_config import TaskConfig
 from kumo_core.types import TaskType
+from pytorch_lightning.loggers import CSVLogger
 
 
 @pytest.fixture
@@ -43,6 +45,26 @@ def task() -> ResolvedNumericalTask:
             weight_column=None,
         ),
     )
+
+
+def test_create_pl_trainer_preserves_logger_and_root_dir(
+    task: ResolvedNumericalTask,
+    tmp_path: Path,
+) -> None:
+    logger = CSVLogger(tmp_path)
+    default_root_dir = str(tmp_path / 'mine')
+    trainer = Trainer(
+        task,
+        root_dir=str(tmp_path / 'model'),
+        accelerator='cpu',
+        logger=logger,
+        default_root_dir=default_root_dir,
+    )
+
+    for _ in range(2):
+        trainer.create_pl_trainer()
+        assert trainer.pl_trainer.logger is logger
+        assert trainer.pl_trainer.default_root_dir == default_root_dir
 
 
 @pytest.mark.parametrize("trainer_class", [Trainer, DiskgraphNestedTrainer])
