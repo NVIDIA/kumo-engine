@@ -961,14 +961,17 @@ class NativeAnchors:
                 anchors = self._batch_values(stage, runtime)
                 if sample.entity.available_from is not None:
                     source._validate_root_ids_availability(
-                        sample, runtime["task"]["seed_node_ids"].to_pylist(), anchors.evaluation_times
+                        sample,
+                        runtime["task"]["seed_node_ids"].to_pylist(),
+                        anchors.evaluation_times,
                     )
                 with runtime_features(source, runtime):
                     values = source.build_model_batch(sample, runtime, anchors, compiled)
                     values = replace(
                         values,
                         merged_events={
-                            key: runtime["history_merges"][str(i)] for i, key in enumerate(merge_keys)
+                            key: runtime["history_merges"][str(i)]
+                            for i, key in enumerate(merge_keys)
                         },
                     )
                     row_bounds = {}
