@@ -218,6 +218,8 @@ class Task:
         world_size: int = 1,
         drop_last: bool | None = None,
         chunk_batches: int = 8,
+        retrieval_group_size: int = 1,
+        model_adapter: Any = None,
         output_format: Literal["inspectable", "model", "columnar"] = "inspectable",
         deduplicate_edges: bool = False,
     ) -> TaskBatches:
@@ -229,6 +231,12 @@ class Task:
         `AnchorTable` and ``output_format="model"`` to select native model iteration
         for eligible contracts. Use `Task.request_batches` for Python requests,
         including requests originally supplied for fitting.
+
+        ``retrieval_group_size`` optionally shares native sequence retrieval and
+        encoding across that many existing minibatches; it never changes their
+        composition or optimizer steps. Default one uses ordinary iteration.
+        Graph sampling remains separate; rank padding and non-model outputs keep
+        ordinary iteration. It is independent of fitted-state identity.
 
         Every rank gets the same number of anchors: a short rank is topped up by
         repeating one of its own anchors, and ``Batch.metadata["is_padding"]``
@@ -274,6 +282,16 @@ class Task:
         selection = _selection(split)
         if drop_last is None and self.inference:
             drop_last = False  # inference scores every anchor, whatever the training policy
+        if not isinstance(retrieval_group_size, int) or retrieval_group_size < 1:
+            raise ValueError("retrieval_group_size must be a positive integer")
+        if retrieval_group_size > 1 and not callable(getattr(self._anchors, "batches", None)):
+            raise ValueError("grouped retrieval requires native DiskGraph anchors")
+        if model_adapter is not None and (
+            output_format != "model"
+            or not callable(getattr(model_adapter, "encode_input", None))
+            or not callable(getattr(self._anchors, "batches", None))
+        ):
+            raise ValueError("model_adapter requires native model iteration and encode_input")
         if chunk_batches <= 0:
             raise ValueError("chunk_batches must be positive")
         config = {
@@ -289,6 +307,10 @@ class Task:
             "chunk_batches": chunk_batches,
             "output_format": output_format,
         }
+        if retrieval_group_size > 1:
+            config["retrieval_group_size"] = retrieval_group_size
+        if model_adapter is not None:
+            config["model_adapter"] = type(model_adapter).__qualname__
         if output_format not in {"inspectable", "model", "columnar"}:
             raise ValueError("output_format must be 'inspectable', 'model', or 'columnar'")
         if not isinstance(deduplicate_edges, bool):
@@ -315,6 +337,8 @@ class Task:
             return self._anchor_batches(
                 selection,
                 chunk=max_samples * chunk_batches,
+                retrieval_group_size=retrieval_group_size,
+                model_adapter=model_adapter,
                 batch_size=batch_size,
                 epoch=epoch,
                 seed=seed,
@@ -416,6 +440,8 @@ class Task:
         drop_last: bool | None,
         output_format: Literal["inspectable", "model", "columnar"] = "inspectable",
         deduplicate_edges: bool = False,
+        retrieval_group_size: int = 1,
+        model_adapter: Any = None,
     ) -> Iterator[Batch]:
         anchors = self._anchors
         view = getattr(anchors, "iteration_anchors", None)
@@ -427,6 +453,12 @@ class Task:
                 self._assembler,
                 selection,
                 chunk=chunk,
+                **(
+                    {"retrieval_group_size": retrieval_group_size}
+                    if retrieval_group_size > 1
+                    else {}
+                ),
+                **({"model_adapter": model_adapter} if model_adapter is not None else {}),
                 batch_size=batch_size,
                 epoch=epoch,
                 seed=seed,
