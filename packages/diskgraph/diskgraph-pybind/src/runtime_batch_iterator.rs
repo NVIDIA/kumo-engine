@@ -14,6 +14,24 @@ use pyo3::types::{PyDict, PyList};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+
+/// Skip rejected short logical batches without mistaking them for end of input.
+fn collect_history_batches<E>(
+    max_batches: usize,
+    minimum_samples: usize,
+    mut next: impl FnMut() -> Result<Option<Vec<u64>>, E>,
+) -> Result<Vec<Vec<u64>>, E> {
+    let mut batches = Vec::new();
+    while batches.len() < max_batches {
+        match next()? {
+            Some(ids) if ids.len() >= minimum_samples => batches.push(ids),
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    Ok(batches)
+}
+
 fn py_record_batch_list<'py>(
     py: Python<'py>,
     batches: &[RecordBatch],
@@ -62,6 +80,8 @@ fn py_bool_array<'py>(py: Python<'py>, values: Vec<bool>) -> PyResult<Bound<'py,
 // ---------------------------------------------------------------------------
 
 use diskgraph_engine::output::{GraphChannel, RawFeatureBank, RuntimeBatch, TaskBag};
+
+type PythonHistoryGroup = (Py<PyAny>, Vec<usize>, Vec<Py<PyAny>>);
 
 /// Convert our Rust `RuntimeBatch` to PR-28765's PyDict shape. All Arrow
 /// payloads cross the FFI boundary via Arrow C Data Interface (zero-copy);
@@ -950,11 +970,18 @@ impl RuntimeIndex {
     }
 }
 impl RuntimeBatchIterator {
-    fn batch_to_python(&self, py: Python<'_>, mut batch: RuntimeBatch) -> PyResult<Py<PyAny>> {
+    fn batch_to_python(
+        &self,
+        py: Python<'_>,
+        mut batch: RuntimeBatch,
+        add_neighborhoods: bool,
+    ) -> PyResult<Py<PyAny>> {
         let (batch, history) = py.detach(|| {
-            self.inner
-                .add_neighborhoods(&mut batch)
-                .map_err(map_runtime_err)?;
+            if add_neighborhoods {
+                self.inner
+                    .add_neighborhoods(&mut batch)
+                    .map_err(map_runtime_err)?;
+            }
             let history = self
                 .history
                 .as_ref()
@@ -997,6 +1024,27 @@ impl RuntimeBatchIterator {
             output.set_item("history_merges", merged)?;
         }
         Ok(output.into())
+    }
+}
+
+impl RuntimeBatchIterator {
+    fn next_logical_ids(&mut self) -> PyResult<Option<Vec<u64>>> {
+        if let Some(planning) = self.planning.as_mut() {
+            while planning.batches.is_empty() {
+                let Some(pool) = self.inner.next_batch().map_err(map_runtime_err)? else {
+                    return Ok(None);
+                };
+                planning.consumed += pool.task.tt_stage_node_ids.len();
+                planning.enqueue(
+                    &pool,
+                    self.history.as_ref().unwrap(),
+                    planning.consumed == self.inner.num_samples(),
+                )?;
+            }
+            Ok(planning.batches.pop_front())
+        } else {
+            self.inner.next_seed_ids().map_err(map_runtime_err)
+        }
     }
 }
 
@@ -1251,36 +1299,58 @@ impl RuntimeBatchIterator {
         let batch = py
             .detach(|| self.inner.sample_request(&node_ids))
             .map_err(map_runtime_err)?;
-        self.batch_to_python(py, batch)
+        self.batch_to_python(py, batch, true)
     }
+
+    /// Collect already planned batches; neither batch composition nor graph RNG changes.
+    #[pyo3(signature = (max_batches, minimum_samples=0))]
+    pub fn next_history_group(
+        &mut self,
+        py: Python<'_>,
+        max_batches: usize,
+        minimum_samples: usize,
+    ) -> PyResult<Option<PythonHistoryGroup>> {
+        if max_batches == 0 {
+            return Err(length_error("max_batches must be positive"));
+        }
+        let next = py.detach(|| {
+            let batches = collect_history_batches(max_batches, minimum_samples, || {
+                self.next_logical_ids()
+            })?;
+            if batches.is_empty() {
+                return Ok(None);
+            }
+            let sizes = batches.iter().map(Vec::len).collect::<Vec<_>>();
+            let (group, graphs) = self
+                .inner
+                .sample_history_group(&batches)
+                .map_err(map_runtime_err)?;
+            Ok::<_, PyErr>(Some((group, sizes, graphs)))
+        })?;
+        next.map(|(group, sizes, graphs)| {
+            // History is attached once to the wider group. Per-minibatch graphs
+            // already contain their neighborhoods and need no history reads.
+            let group = self.batch_to_python(py, group, false)?;
+            let graphs = graphs
+                .iter()
+                .map(|batch| Ok(runtime_batch_to_pydict(py, batch)?.into_any().unbind()))
+                .collect::<PyResult<Vec<_>>>()?;
+            Ok((group, sizes, graphs))
+        })
+        .transpose()
+    }
+
     pub fn next_batch(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let next = py.detach(|| {
-            let batch = if let Some(planning) = self.planning.as_mut() {
-                while planning.batches.is_empty() {
-                    let Some(pool) = self.inner.next_batch().map_err(map_runtime_err)? else {
-                        return Ok(None);
-                    };
-                    planning.consumed += pool.task.tt_stage_node_ids.len();
-                    planning.enqueue(
-                        &pool,
-                        self.history.as_ref().unwrap(),
-                        planning.consumed == self.inner.num_samples(),
-                    )?;
-                }
-                Some(
-                    self.inner
-                        .sample_stage_ids(&planning.batches.pop_front().unwrap())
-                        .map_err(map_runtime_err)?,
-                )
+            if self.planning.is_some() {
+                self.next_logical_ids()?
+                    .map(|ids| self.inner.sample_stage_ids(&ids).map_err(map_runtime_err))
+                    .transpose()
             } else {
-                self.inner.next_batch().map_err(map_runtime_err)?
-            };
-            let Some(batch) = batch else {
-                return Ok(None);
-            };
-            Ok::<_, PyErr>(Some(batch))
+                self.inner.next_batch().map_err(map_runtime_err)
+            }
         })?;
-        next.map(|batch| self.batch_to_python(py, batch))
+        next.map(|batch| self.batch_to_python(py, batch, true))
             .transpose()
     }
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -1321,6 +1391,21 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_groups_skip_short_buckets_before_and_between_full_batches() {
+        let mut source = vec![vec![0], vec![1, 2], vec![3], vec![4, 5], vec![6, 7]].into_iter();
+        let mut next = || Ok::<_, ()>(source.next());
+        assert_eq!(
+            super::collect_history_batches(2, 2, &mut next).unwrap(),
+            vec![vec![1, 2], vec![4, 5]]
+        );
+        assert_eq!(
+            super::collect_history_batches(2, 2, &mut next).unwrap(),
+            vec![vec![6, 7]]
+        );
+        assert!(super::collect_history_batches(2, 2, &mut next).unwrap().is_empty());
+    }
+
     use super::map_runtime_err;
     use crate::{
         DiskgraphConfigError, DiskgraphDataError, DiskgraphSystemError,

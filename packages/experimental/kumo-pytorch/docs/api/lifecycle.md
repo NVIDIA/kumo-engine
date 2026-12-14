@@ -396,6 +396,8 @@ Task.batches(
     world_size: int = 1,
     drop_last: bool | None = None,
     chunk_batches: int = 8,
+    retrieval_group_size: int = 1,
+    model_adapter: Any = None,
     output_format: Literal['inspectable', 'model', 'columnar'] = 'inspectable',
     deduplicate_edges: bool = False,
 ) -> TaskBatches
@@ -409,6 +411,12 @@ For production loading and benchmarks, use DiskGraph with a Parquet
 `AnchorTable` and `output_format="model"` to select native model iteration
 for eligible contracts. Use `Task.request_batches` for Python requests,
 including requests originally supplied for fitting.
+
+`retrieval_group_size` optionally shares native sequence retrieval and
+encoding across that many existing minibatches; it never changes their
+composition or optimizer steps. Default one uses ordinary iteration.
+Graph sampling remains separate; rank padding and non-model outputs keep
+ordinary iteration. It is independent of fitted-state identity.
 
 Every rank gets the same number of anchors: a short rank is topped up by
 repeating one of its own anchors, and `Batch.metadata["is_padding"]`
