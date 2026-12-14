@@ -44,9 +44,12 @@ the extracted `TABLE` records before using it anywhere downstream.
 - **Always use physical names.** The view's logical names (`USERS`, `TRANSACTIONS`) do not exist
   for Kumo. Every table, key, link, edge and PQL reference uses the base table and column names,
   with the same case and quoting the catalog reports.
-- Each `PRIMARY_KEY` and each relationship is `[declared]`. They replace `preflight.md` §3 and §5
-  for the tables they cover; those sections still apply to any base table the view gives no key
-  or link for.
+- Each `PRIMARY_KEY` and each relationship is `[declared]`. They replace only
+  [primary-key inference](preflight.md#3-primary-key-per-table) (§3) and
+  [link inference](preflight.md#6-links) (§6) for the tables they cover; those inference rules
+  still apply where the view provides no key or link. Diagnostic and confirmation checks remain.
+- Always run [column availability](preflight.md#5-column-availability) (§5) for every base table.
+  Declared keys and relationships do not replace this safety pass.
 - A key with more than one column, on either side of a relationship, cannot become a Kumo edge.
   **ASK BACK**: name the relationship and say a single-column key is needed, the same way as a
   view that does not resolve — ask for a corrected view or schema. Do not offer to drop the
