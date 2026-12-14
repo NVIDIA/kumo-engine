@@ -177,7 +177,7 @@ install_requires = major_dependencies + observability_requires + [
     "snowflake-snowpark-python>=1.49",
     "databricks-sql-connector==4.9.0",
     "databricks-sdk==0.73.0",
-    "thrift==0.24.0",
+    "thrift==0.25.0",
     # Remove the compromised emSign root (GHSA-6q48-6c7w-9gw2).
     "certifi==2026.10.19",
     "python-logging-loki==0.3.1",
