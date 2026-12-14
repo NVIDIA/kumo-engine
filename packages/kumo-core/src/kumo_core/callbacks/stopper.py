@@ -7,7 +7,6 @@ import copy
 import logging
 import math
 import operator
-import os.path as osp
 from typing import Any
 
 import pytorch_lightning as pl
@@ -145,7 +144,7 @@ class TopKEarlyStopping(EarlyStopping):
         should_stop, reason = self._evaluate_stopping_criteria(
             current,
             trainer.current_epoch,
-            osp.dirname(trainer.log_dir),
+            trainer.default_root_dir,
         )
 
         # Stop every ddp process if any world process decides to stop

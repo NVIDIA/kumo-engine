@@ -33,7 +33,7 @@ from kumo_core.sources.backend import (
 )
 from kumo_core.sources.errors import PermanentSourceError, SourceNotFoundError
 from kumo_core.sources.layout import staging_dir
-from kumo_core.sources.principals import IdentityRef
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumo_databricks import sql as dbx_sql
 from kumo_databricks.catalog import table_names
@@ -56,12 +56,7 @@ class DatabricksSourceBackend(_DatabricksSessions):
     r"""Resolves source tables by querying Databricks.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under. Leaving it unset is the
-            common case: a bound
-            :class:`~kumoai_studio.connector.DatabricksConnector` records the
-            identity it was created with.
+        identity: Principal used for all connections opened by this backend.
         mode: A :class:`~kumo_core.sources.types.ReadMode` to force, when a
             run needs to know which path it took rather than only that the
             table was read. ``None`` takes the cheapest the reader offers.
@@ -72,37 +67,19 @@ class DatabricksSourceBackend(_DatabricksSessions):
             ``SELECT`` the table already required.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumoapi.data_source import (  # doctest: +SKIP
-        ...     CreateIdentityArgs, DatabricksIdentityConfig,
-        ...     DatabricksOAuthCredentials)
-        >>> from pydantic import SecretStr  # doctest: +SKIP
-        >>> identity = kumo.create_identity(  # doctest: +SKIP
-        ...     CreateIdentityArgs(
-        ...         display_name='prod-dbx',
-        ...         config=DatabricksIdentityConfig(
-        ...             host='https://workspace.cloud.databricks.com',
-        ...             client_id='service-principal-id'),
-        ...         credentials=DatabricksOAuthCredentials(
-        ...             client_secret=SecretStr('...'))))
-        >>> kumo.set_backend(kumo.LocalBackend(  # doctest: +SKIP
-        ...     sources={kumo.DataSourceType.DATABRICKS:
-        ...              DatabricksSourceBackend(
-        ...                  staging_volume_path='/Volumes/main/kumo/staging')}
-        ... ))
-        >>> bricks = kumo.DatabricksConnector(  # doctest: +SKIP
-        ...     name='analytics', catalog='main', schema_name='features',
-        ...     warehouse_id='warehouse-id', identity=identity)
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import (
+        ...     DatabricksAuthenticationKind, DatabricksIdentityConfig)
+        >>> principal = Principal('prod-dbx', DatabricksIdentityConfig(
+        ...     authentication=DatabricksAuthenticationKind.AMBIENT), None)
+        >>> backend = DatabricksSourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.DATABRICKS
 
-    _default_hint = ('LocalBackend(sources={DataSourceType.DATABRICKS: '
-                     'DatabricksSourceBackend(identity=identity)})')
-
     def __init__(
         self,
-        identity: Optional[IdentityRef] = None,
+        identity: Optional[Principal] = None,
         mode: Optional[ReadMode] = None,
         staging_volume_path: Optional[str] = None,
     ) -> None:

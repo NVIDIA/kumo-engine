@@ -53,8 +53,8 @@ for provider in aws azure; do
   assert_not_contains "${manifest}" "cassandra"
   assert_not_contains "${manifest}" "elasticsearch"
 
-  assert_contains "${manifest}" 'image: "docker.io/temporalio/server:1.31.2"'
-  assert_contains "${manifest}" 'image: "docker.io/temporalio/admin-tools:1.31.2"'
+  assert_contains "${manifest}" 'image: "docker.io/temporalio/server:1.31.6"'
+  assert_contains "${manifest}" 'image: "docker.io/temporalio/admin-tools:1.31.6"'
   assert_contains "${manifest}" "name: manage-schema-default-store"
   assert_contains "${manifest}" "name: manage-schema-visibility-store"
   assert_contains "${manifest}" "name: temporal-postgres"
@@ -179,7 +179,7 @@ assert_contains "${TMP_DIR}/invalid.log" "password and passwordCommand values ar
   --set temporal.server.image.repository=registry.example.com/approved/temporal-server \
   --set temporal.admintools.image.repository=registry.example.com/approved/temporal-admin-tools \
   >"${TMP_DIR}/mirror.yaml"
-assert_contains "${TMP_DIR}/mirror.yaml" 'image: "registry.example.com/approved/temporal-server:1.31.2"'
-assert_contains "${TMP_DIR}/mirror.yaml" 'image: "registry.example.com/approved/temporal-admin-tools:1.31.2"'
+assert_contains "${TMP_DIR}/mirror.yaml" 'image: "registry.example.com/approved/temporal-server:1.31.6"'
+assert_contains "${TMP_DIR}/mirror.yaml" 'image: "registry.example.com/approved/temporal-admin-tools:1.31.6"'
 
 echo "kumo-temporal contract tests passed"

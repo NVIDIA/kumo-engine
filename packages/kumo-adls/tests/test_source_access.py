@@ -21,6 +21,7 @@ from kumo_adls import client as clients
 from kumo_adls.backend import ADLSSourceBackend
 from kumo_adls.reader import ADLSSourceReader, source_reader
 from kumo_core.sources.types import ReadMode
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 from test_sdk_transfer import HEADERS, HTTPAdapter
 
 
@@ -84,8 +85,10 @@ def test_shared_reader_matches_engine_rows_versions_and_borrowed_lifetime(
     selected = Mock(return_value=borrowed)
     monkeypatch.setattr('kumo_adls.backend.session_for', selected)
     shared = reader_for(borrowed)
-    engine, name = ADLSSourceBackend()._reader(connector(), 'events.parquet')
-    selected.assert_called_once_with(None, 'companylake',
+    engine, name = ADLSSourceBackend(AMBIENT_PRINCIPAL)._reader(
+        connector(), "events.parquet"
+    )
+    selected.assert_called_once_with(AMBIENT_PRINCIPAL, 'companylake',
                                      'dfs.core.windows.net')
     assert type(shared) is type(engine) is ADLSSourceReader
     version = shared.data_version(name)
@@ -158,7 +161,7 @@ def test_engine_cleanup_does_not_close_injected_client(monkeypatch):
                         (credential, 'https://storage.azure.com'))
     monkeypatch.setattr(session, 'create_client', lambda *args: owned)
     session.close()
-    session.session_for(None, 'ownedlake', 'dfs.core.windows.net')
+    session.session_for(AMBIENT_PRINCIPAL, 'ownedlake', 'dfs.core.windows.net')
     session.close()
     assert owned.closed
     credential.close.assert_called_once()
@@ -172,7 +175,7 @@ def test_shared_reader_preserves_root_spelling(connector, monkeypatch, prefix):
     monkeypatch.setattr('kumo_adls.backend.session_for', lambda *args: client)
     shared = source_reader(client, 'companylake', filesystem='curated',
                            prefix=prefix)
-    engine = ADLSSourceBackend()._discovery(connector(prefix=prefix))
+    engine = ADLSSourceBackend(AMBIENT_PRINCIPAL)._discovery(connector(prefix=prefix))
     assert shared.root == engine.root
 
 

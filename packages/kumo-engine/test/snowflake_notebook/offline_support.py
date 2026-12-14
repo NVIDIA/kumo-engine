@@ -5,9 +5,21 @@
 import hashlib
 import json
 import shutil
+import sysconfig
 import tarfile
 import tempfile
 from pathlib import Path
+
+
+def claim_runtime(attempt):
+    # Retain the marker even when installation is interrupted.
+    marker = Path(sysconfig.get_path('purelib')) / '.kumo-lifecycle-attempt'
+    try:
+        with marker.open('x') as stream:
+            stream.write(attempt + '\n')
+    except FileExistsError as error:
+        raise RuntimeError(
+            'Snowflake reused a lifecycle package environment') from error
 
 
 def sha(path):

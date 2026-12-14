@@ -11,6 +11,9 @@ use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde::Deserialize;
 use std::{collections::VecDeque, sync::Arc};
 
+mod seed_manifest;
+pub use seed_manifest::weighted_sampling_json;
+
 mod batch;
 pub use batch::{RuntimeBatch, RuntimeHistory};
 
@@ -1561,13 +1564,12 @@ impl RuntimeBatchIterator {
                 .filter_map(|i| stage_table_arc.shard_id_range(i))
                 .collect()
         };
-        let stage_key = if let Some(rhs_type) = rhs_seed_node_type.as_ref() {
-            rhs_type.clone()
-        } else if group_by_timestamp || weighted_seed_sampling_json.is_some() {
-            stage_catalog_key.clone()
-        } else {
-            stage_table.clone()
-        };
+        let stage_key = SeedScheduleConfig::stage_key(
+            &stage_table,
+            &namespace,
+            rhs_seed_node_type.as_deref(),
+            group_by_timestamp || weighted_seed_sampling_json.is_some(),
+        );
         let bucket_extension_root = if group_by_timestamp {
             Some(
                 reader
@@ -1837,6 +1839,39 @@ impl RuntimeBatchIterator {
             self.pseudo_time.as_ref().map(PseudoTimeSeed::filter),
             Some(std::sync::Arc::clone(&self.feature_projection)),
         ).map_err(RuntimeError::from)
+    }
+
+    /// Retrieve history for several existing logical minibatches together.
+    /// Graph sampling keeps its original per-minibatch calls and seed order.
+    pub fn sample_history_group(
+        &self,
+        batches: &[Vec<u64>],
+    ) -> Result<(RuntimeBatch, Vec<RuntimeBatch>)> {
+        let ids: Vec<_> = batches.iter().flatten().copied().collect();
+        if ids.is_empty() {
+            return Err(RuntimeError::config("history group cannot be empty"));
+        }
+        let sampled = self.engine.sample_runtime_batch(
+            self.reader.as_ref(), &self.stage_table_catalog_key, &ids,
+            diskgraph_core::dataset::DatasetId::nil(), &SamplingPlan { layers: Vec::new() }, &self.flags,
+            None, self.entity_node_type.as_deref(), None, self.use_seed_timestamps, None,
+            self.pseudo_time.as_ref().map(PseudoTimeSeed::filter),
+            Some(Arc::clone(&self.feature_projection)),
+        ).map_err(RuntimeError::from)?;
+        let mut group = RuntimeBatch::from(sampled);
+        if let Some(history) = &self.history {
+            history.execute(&mut group)?;
+        }
+        let graphs = if self.plan.layers.is_empty() && self.neighborhoods.is_empty() {
+            Vec::new()
+        } else {
+            batches.iter().map(|ids| {
+                let mut batch = RuntimeBatch::from(self.sample_request_output(ids)?);
+                self.add_neighborhoods(&mut batch)?;
+                Ok(batch)
+            }).collect::<Result<Vec<_>>>()?
+        };
+        Ok((group, graphs))
     }
 
     /// Select the next logical batch without touching graph features or adjacency.

@@ -180,8 +180,8 @@ mirroring third-party images, keep the listed versions and digests.
 | `<registry>/<repoPath>/kumo-backend-cpu` + `images.kumo.tag` | Kumo API, workers, and controllers |
 | `<registry>/<repoPath>/kumo-backend-gpu` + `images.kumo.tag` | Kumo GPU work |
 | `<registry>/<repoPath>/kumo-ui` + `images.kumo.tag` | Kumo web UI |
-| `docker.io/temporalio/server:1.31.2@sha256:6b02e5176631c8d28f010735a3a73c69423a9adbcfad7e5dfe23836c904b7e26` | Temporal server |
-| `docker.io/temporalio/admin-tools:1.31.2@sha256:7e5820112475b3490f011b28d86ca9fd8348f1640b8dd04c62adb906e6b28cb2` | Temporal schema and administration jobs |
+| `docker.io/temporalio/server:1.31.6@sha256:c4e97ca6e60bfd8f37686d39d0467f95daddf3131f3b19c162bd99ba6c60ce65` | Temporal server |
+| `docker.io/temporalio/admin-tools:1.31.6@sha256:8ecf3b52b57ef7802b3aab7cbc3d2269b96b118dc773c36ea7bc44f667850ec1` | Temporal schema and administration jobs |
 | `docker.io/postgres:17.10-alpine@sha256:af194ccf3e2d7fe367012c7b88ce8b816c5c889b18a5b316799a1f0d7eac746a` | psql for the Temporal database bootstrap Job |
 | `nvcr.io/nvidia/k8s-device-plugin:v0.19.0@sha256:7bf6ab18378be099493c9fe50f9cd2d559e0d81f17742d7ac188365408579d5d` | NVIDIA device discovery |
 | `public.ecr.aws/karpenter/controller:1.12.0@sha256:8128bc8cdd0cc8ca2d2cf68ec61033eceb8cfb24834a08ab278784924013cfd0` | EKS node provisioning |

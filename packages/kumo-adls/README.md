@@ -73,12 +73,13 @@ for validation, ownership, and Studio adoption follow-ups.
 
 ## Authentication and resources
 
-Without an identity, requests use Azure's ambient credential chain. An explicit
-`ADLSIdentity(tenant_id=..., client_id=..., cloud=...)` uses workload federation
-with `AZURE_FEDERATED_TOKEN_FILE`. Secrets, storage keys, and SAS tokens are not
-connector arguments. The identity cloud must match the public, US Government,
+`ADLSIdentity()` selects Azure's ambient credential chain; connectors use this
+identity when none is supplied. Its Azure cloud is inferred from the storage
+endpoint unless explicitly constrained. Supplying tenant and client IDs to
+`ADLSIdentity` selects workload federation with `AZURE_FEDERATED_TOKEN_FILE`.
+Secrets, storage keys, and SAS tokens are not connector arguments. The identity cloud must match the public, US Government,
 or China URI endpoint. Native writes require the process's `AZURE_TENANT_ID`
-and `AZURE_CLIENT_ID` to match an explicit identity and
+and `AZURE_CLIENT_ID` to match the workload identity and
 `AZURE_FEDERATED_TOKEN_FILE` to name its projected token. Other per-connector
 identities remain read-only. Native writes also require `AZURE_AUTHORITY_HOST`
 to match the cloud (public is the default). Unsupported configurations fail

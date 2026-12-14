@@ -11,7 +11,9 @@ from itertools import accumulate
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
+import pyarrow as pa
 import torch
 from kumoapi.explain import (
     AggregatedNodes,
@@ -33,12 +35,8 @@ from torch_geometric.typing import EdgeType
 from torch_geometric.utils import cumsum, scatter
 from torch_geometric.utils.sparse import index2ptr
 
-from kumo_core.io import filesystem as fsutil
-from kumo_core.io.json import save_json
-from kumo_core.training.config import LinkPredModuleType
 from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper, MultiCategoricalTensorMapper
 from kumo_core.explain.base import Explainer, continue_on_error
-from kumo_core.features.time import to_datetime
 from kumo_core.explain.schemas import (
     ColumnData,
     EntityOutput,
@@ -49,6 +47,10 @@ from kumo_core.explain.schemas import (
     ResidualData,
 )
 from kumo_core.explain.schemas import Subgraph as OldSubgraph
+from kumo_core.features.time import to_datetime
+from kumo_core.io import filesystem as fsutil
+from kumo_core.io.json import save_json
+from kumo_core.training.config import LinkPredModuleType
 
 if TYPE_CHECKING:
     from kumo_core.diskgraph.metadata import DiskgraphSchema
@@ -189,7 +191,8 @@ class SubgraphCollector(Explainer):
             df = pd.DataFrame()
 
             if pkey_name := feature_store.get_pkey_name(table_name):
-                df[pkey_name] = batch[table_name].pkey
+                pkeys = batch[table_name].pkey
+                df[pkey_name] = pkeys.to_pandas(types_mapper=pd.ArrowDtype)
 
             fkeys = graph_schema.get_foreign_keys(table_name)
             for fkey_name, dst_table_name in fkeys:
@@ -220,7 +223,7 @@ class SubgraphCollector(Explainer):
                     if dst_pkey is not None:
                         _set_column_values(
                             df, fkey_name, index.cpu().numpy(),
-                            dst_pkey[local_dst_node_id.cpu().numpy()])
+                            dst_pkey.take(local_dst_node_id.cpu().numpy()))
 
             tf: TensorFrame = batch[table_name].tf
             feat_df = _tf_to_df(tf, table_name, feature_store)
@@ -246,7 +249,7 @@ class SubgraphCollector(Explainer):
         seed_table = batch.input_type
         assert isinstance(seed_table, str)
         batch_size = batch[seed_table].batch_size
-        seed_entities = batch[seed_table].pkey[:batch_size].tolist()
+        seed_entities = batch[seed_table].pkey[:batch_size]
 
         # pred is the RHS target prediction
         pred: Tensor | None = None
@@ -336,7 +339,7 @@ class SubgraphCollector(Explainer):
     def format_csv(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
@@ -372,7 +375,7 @@ class SubgraphCollector(Explainer):
     def format_subgraph_json(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         grad_dict: dict[str, dict[str, Tensor]],
         stage: TrainingStage,
@@ -449,12 +452,12 @@ class SubgraphCollector(Explainer):
             is_subgraph: bool = True,
         ) -> list[Feature] | list[ColumnData]:
             r"""Returns the column data of a particular row in the subgraph."""
-            ser = df_dict[table_name].iloc[query_id]
+            frame = df_dict[table_name]
 
             score: dict[str, Tensor] | None = score_dict.get(table_name, None)
 
             cols = []
-            col_names = df_dict[table_name].columns
+            col_names = frame.columns
             pkey_name = feature_store.get_pkey_name(table_name)
             fkey_names = {
                 fkey[0]
@@ -469,7 +472,7 @@ class SubgraphCollector(Explainer):
                 if score is not None and col_name in score:
                     grad_score = float(score[col_name][query_id])
 
-                value = to_python_scalar(ser[col_name])
+                value = to_python_scalar(frame[col_name].iloc[query_id])
                 stype = feature_store.get_tensor_mapper(
                     table_name,
                     col_name,
@@ -503,14 +506,14 @@ class SubgraphCollector(Explainer):
                     col_data = Feature(
                         table_name=table_name,
                         name=time_col_name,
-                        value=ser[time_col_name],
+                        value=frame[time_col_name].iloc[query_id],
                         stype=Stype.timestamp,
                         score=grad_score,
                     )
                 else:
                     col_data = ColumnData(
                         name=time_col_name,
-                        value=ser[time_col_name],
+                        value=frame[time_col_name].iloc[query_id],
                         stype=Stype.timestamp,
                         grad_score=grad_score,
                     )
@@ -572,8 +575,8 @@ class SubgraphCollector(Explainer):
 
                 pkey_ids: list[Any] | None = None
                 if pkey_name := feature_store.get_pkey_name(dst_table_name):
-                    pkey_ser = df_dict[dst_table_name][pkey_name].values
-                    pkey_ids = pkey_ser[fkeys.numpy()].tolist()
+                    pkey_ids = df_dict[dst_table_name][pkey_name].iloc[
+                        fkeys.numpy()].to_numpy(dtype=object, na_value=None).tolist()
 
                 nodes: list[NodeData] = []
                 for i, fkey in enumerate(fkeys[:self.max_num_facts].tolist()):
@@ -641,6 +644,7 @@ class SubgraphCollector(Explainer):
             rhs_pkey_name = feature_store.get_pkey_name(rhs_name)
 
         for seed_id, seed_entity in enumerate(seed_entities):
+            seed_entity = seed_entity.as_py()
             seed: datetime | None = None
             if seed_time is not None:
                 seed = seed_time[seed_id].to_pydatetime()
@@ -710,7 +714,8 @@ class SubgraphCollector(Explainer):
                     pkey_name: str | None = feature_store.get_pkey_name(
                         dst_table_name)
                     if pkey_name is not None:
-                        pkey_ser = df_dict[dst_table_name][pkey_name].values
+                        pkey_ser = df_dict[dst_table_name][pkey_name].to_numpy(
+                            dtype=object, na_value=None)
                         pkeys = pkey_ser.tolist()
                     for i, dst_index in enumerate(dst_indices):
                         dst_index = int(dst_index)
@@ -843,7 +848,7 @@ class SubgraphCollector(Explainer):
         seed_table: str,
         feature_store: FeatureStore,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         stage: TrainingStage,
         step_output: dict[str, Tensor],
         module: torch.nn.Module,
@@ -876,7 +881,7 @@ class SubgraphCollector(Explainer):
                 rhs_table_name = _strip_edge_type(paths[1][0])[2]
                 rhs_idx = batch[rhs_table_name].n_id.cpu()[rhs_idx]
 
-        for seed_id, _ in enumerate(seed_entities):
+        for seed_id in range(len(seed_entities)):
             rfm = get_default_rfm(seed_table, self.task_type, edge_types,
                                   batch, seed_id, seed_times)
             if self.task_type.is_node_pred:
@@ -897,7 +902,7 @@ class SubgraphCollector(Explainer):
     def format_output(
         self,
         module: torch.nn.Module,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         step_output: dict[str, Tensor],
         stage: TrainingStage,
         feature_store: FeatureStore,
@@ -932,23 +937,23 @@ class SubgraphCollector(Explainer):
                     v: row[i]
                     for i, v in enumerate(mapping)
                 } for row in pred.tolist()]
-                targets = None
+                target_values = None
                 if target is not None:
-                    targets = [{
+                    target_values = [{
                         v: row[i]
                         for i, v in enumerate(mapping)
                     } for row in target.tolist()]
 
             else:
                 preds = pred.view(-1).tolist()
-                targets = None if target is None else target.view(-1).tolist()
+                target_values = None if target is None else target.view(-1).tolist()
 
             assert pred is not None
             for i in range(len(seed_entities)):
                 output = EntityOutput(
                     task_type=self.task_type,
                     prediction=preds[i],
-                    target=targets[i] if targets is not None else None,
+                    target=target_values[i] if target_values is not None else None,
                 )
                 save_json(
                     output,
@@ -1060,7 +1065,7 @@ class SubgraphCollector(Explainer):
     def format_historical_items(
         self,
         batch: HeteroData,
-        seed_entities: list[Any],
+        seed_entities: pa.Array | pa.ChunkedArray,
         df_dict: dict[str, pd.DataFrame],
         stage: TrainingStage,
         feature_store: FeatureStore,
@@ -1080,14 +1085,12 @@ class SubgraphCollector(Explainer):
 
             # Edges are not grouped by seed:
             for node_idx in rhs_idx[lhs_idx == i].unique().tolist():
-                ser = df.iloc[node_idx]
-
                 cols: list[ColumnData] = []
                 for col_name in df.columns:
                     if col_name == pkey_name:
                         continue
 
-                    value = to_python_scalar(ser[col_name])
+                    value = to_python_scalar(df[col_name].iloc[node_idx])
                     # Convert NaType to None as it's not serializable
                     if pd.isna(value):
                         value = None
@@ -1101,7 +1104,7 @@ class SubgraphCollector(Explainer):
                     )
                     cols.append(col_data)
                 node = NodeOutputData(
-                    id=to_python_scalar(ser[pkey_name]),
+                    id=to_python_scalar(df[pkey_name].iloc[node_idx]),
                     cols=cols,
                     id_name=pkey_name,
                 )
@@ -1123,16 +1126,24 @@ def requires_grad(step_output: dict[str, Tensor]) -> bool:
 def _set_column_values(
     df: pd.DataFrame,
     column: str,
-    rows: Any,
-    values: Any,
+    rows: npt.NDArray[np.int64],
+    values: pa.Array | pa.ChunkedArray,
 ) -> None:
-    r"""Sets ``df.loc[rows, column] = values``. DiskGraph attaches primary
-    keys as an object array; a numeric column is widened to ``object``
-    first, as pandas did implicitly with a deprecation warning before
-    pandas 3 rejects the assignment."""
-    if getattr(values, 'dtype', None) == object and df[column].dtype != object:
+    """Assign Arrow foreign keys without losing nullable integers or strings.
+
+    Args:
+        df: Explanation frame to update in place.
+        column: Foreign-key column containing unresolved -1 placeholders.
+        rows: Destination row positions, in assignment order.
+        values: Selected Arrow keys, one per destination row.
+
+    Returns:
+        None. The column retains placeholders for unassigned rows.
+    """
+    if df[column].dtype != np.dtype(object):
         df[column] = df[column].astype(object)
-    df.loc[rows, column] = values
+    df.loc[rows, column] = values.to_pandas(types_mapper=pd.ArrowDtype).to_numpy(
+        dtype=object, na_value=None)
 
 
 def _tf_to_df(

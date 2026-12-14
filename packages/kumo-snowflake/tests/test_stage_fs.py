@@ -5,8 +5,8 @@
 
 import gc
 import os
-from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fakes import FakeStage
@@ -34,13 +34,9 @@ def stage(monkeypatch, tmp_path):
 @pytest.fixture
 def sink(stage, monkeypatch):
     session = stage.session()
-    sink = SnowflakeSinkBackend()
+    sink = SnowflakeSinkBackend(connection=Mock())
 
-    @contextmanager
-    def connected(connector):
-        yield session
-
-    monkeypatch.setattr(sink, '_session', connected)
+    monkeypatch.setattr(sink._connection, 'get', lambda connector: session)
     return sink
 
 
@@ -83,7 +79,7 @@ def test_the_sink_resolves_a_stage_path(filesystem, stage):
                                        ('@~/runs', False),
                                        ('@%USERS/runs', False)])
 def test_only_named_stage_paths_are_file_locations(path, held):
-    sink = SnowflakeSinkBackend()
+    sink = SnowflakeSinkBackend(connection=Mock())
     assert isinstance(sink, FileStoreSink)
     assert sink.holds_files(object(), path) is held
 

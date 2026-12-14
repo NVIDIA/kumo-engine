@@ -12,6 +12,7 @@ from kumo_adls import native_output
 from kumo_adls.session import CLOUDS
 from kumoapi.data_source import ADLSIdentityConfig, AzureCloud
 from pyarrow.fs import AzureFileSystem, FileSystem
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 TENANT = 'private-tenant-value'
 CLIENT = 'private-client-value'
@@ -90,7 +91,9 @@ def test_ambient_native_construction_uses_selected_cloud_without_env_mutation(
     suffix, _, authority = CLOUDS[cloud]
     monkeypatch.setenv('AZURE_AUTHORITY_HOST', 'https://' + authority + '/')
     before = dict(os.environ)
-    filesystem = native_output.filesystem_for(None, ACCOUNT, suffix, CONTAINER)
+    filesystem = native_output.filesystem_for(
+        AMBIENT_PRINCIPAL, ACCOUNT, suffix, CONTAINER
+    )
     assert_native_mapping(filesystem, suffix)
     assert dict(os.environ) == before
 
@@ -166,9 +169,12 @@ def test_authority_rejected_before_any_factory_without_secret_echo(
     factory = forbid_construction(monkeypatch)
     before = dict(os.environ)
     with pytest.raises(ValueError) as error:
-        native_output.filesystem_for(None if selected is None else principal(),
-                                     ACCOUNT, CLOUDS[AzureCloud.PUBLIC][0],
-                                     CONTAINER)
+        native_output.filesystem_for(
+            AMBIENT_PRINCIPAL if selected is None else principal(),
+            ACCOUNT,
+            CLOUDS[AzureCloud.PUBLIC][0],
+            CONTAINER,
+        )
     factory.assert_not_called()
     assert dict(os.environ) == before
     for secret in [
@@ -184,7 +190,9 @@ def test_sovereign_cloud_rejects_unset_public_default_authority(
         auth_environment, monkeypatch, cloud):
     factory = forbid_construction(monkeypatch)
     with pytest.raises(ValueError, match='AZURE_AUTHORITY_HOST'):
-        native_output.filesystem_for(None, ACCOUNT, CLOUDS[cloud][0], CONTAINER)
+        native_output.filesystem_for(
+            AMBIENT_PRINCIPAL, ACCOUNT, CLOUDS[cloud][0], CONTAINER
+        )
     factory.assert_not_called()
 
 

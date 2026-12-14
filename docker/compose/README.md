@@ -305,8 +305,8 @@ TEMPORAL_DB_NAME=temporal
 TEMPORAL_VISIBILITY_DB_NAME=temporal_visibility
 POSTGRES_SSLMODE=verify-full
 POSTGRES_SSLROOTCERT=/opt/kumo/secrets/postgres-ca.pem
-TEMPORAL_SERVER_IMAGE=registry.example.com/temporalio/server:1.31.1
-TEMPORAL_ADMIN_TOOLS_IMAGE=registry.example.com/temporalio/admin-tools:1.31.1
+TEMPORAL_SERVER_IMAGE=registry.example.com/temporalio/server:1.31.6
+TEMPORAL_ADMIN_TOOLS_IMAGE=registry.example.com/temporalio/admin-tools:1.31.6
 ```
 
 The external Postgres deployment must already have the target databases and
@@ -369,8 +369,8 @@ storage. Set explicit operator-controlled dataplane/artifact roots; the current
 | `NGINX_CONFIG` | `kumo_nginx` named volume | nginx config source |
 | `KUMO_TLS_DIR` | `kumo_tls` named volume | TLS certificates source |
 | `PROMETHEUS_CONFIG` | `kumo_prometheus` named volume | Prometheus scrape config source |
-| `TEMPORAL_SERVER_IMAGE` | `temporalio/server:1.31.1` | Temporal server image |
-| `TEMPORAL_ADMIN_TOOLS_IMAGE` | `temporalio/admin-tools:1.31.1` | Temporal schema/namespace init image |
+| `TEMPORAL_SERVER_IMAGE` | `temporalio/server:1.31.6` | Temporal server image |
+| `TEMPORAL_ADMIN_TOOLS_IMAGE` | `temporalio/admin-tools:1.31.6` | Temporal schema/namespace init image |
 | `KUMO_IMAGE_REGISTRY` | `kumo` | Registry/namespace prefix for the `kumo-backend-cpu`, `kumo-backend-gpu`, and `kumo-ui` images |
 | `PROMETHEUS_IMAGE` | `prom/prometheus:v2.53.4` | Prometheus image |
 | `NGINX_IMAGE` | `nginx:1.29.7` | nginx reverse-proxy image |

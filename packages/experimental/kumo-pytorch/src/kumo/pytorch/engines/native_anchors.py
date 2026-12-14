@@ -828,6 +828,8 @@ class NativeAnchors:
         output_format,
         deduplicate_edges=False,
         padding_anchor=None,
+        retrieval_group_size=1,
+        model_adapter=None,
     ):
         """One native iterator call per batch; no request objects or re-batching."""
         from dataclasses import replace
@@ -941,6 +943,69 @@ class NativeAnchors:
                     padding_stage,
                 )
 
+        group_size = retrieval_group_size
+        # Rank padding retains its existing ordinary iterator. Grouping changes
+        # execution only; it must not redefine equal-step or inspection policy.
+        if group_size > 1 and world_size == 1 and output_format == "model" and history:
+            from types import SimpleNamespace
+
+            from kumo.pytorch.contract.batch import Graph
+            from kumo.pytorch.output import batch_views
+
+            iterator = self._iter(
+                stage, **options, shuffle=shuffle, rank=rank, world_size=world_size
+            )
+            minimum = size if drop_last and length_planning is None else 0
+            prepare_group = getattr(model_adapter, "prepare_group", None)
+            while (group := iterator.next_history_group(group_size, minimum)) is not None:
+                runtime, sizes, graph_batches = group
+                anchors = self._batch_values(stage, runtime)
+                if sample.entity.available_from is not None:
+                    source._validate_root_ids_availability(
+                        sample, runtime.task.seed_node_ids.to_pylist(), anchors.evaluation_times
+                    )
+                with runtime_features(source, runtime):
+                    values = source.build_model_batch(sample, runtime, anchors, compiled)
+                    values = replace(
+                        values,
+                        merged_events={
+                            key: runtime.history_merges[str(i)] for i, key in enumerate(merge_keys)
+                        },
+                    )
+                    row_bounds = {}
+                    wide = assembler._collate(
+                        values,
+                        epoch=epoch,
+                        seed=seed,
+                        model=True,
+                        row_boundaries=row_bounds,
+                        skip_graphs=True,
+                        model_adapter=model_adapter,
+                    )
+                views = batch_views(
+                    wide, sizes, row_bounds, assembler.spec, prepare_group=prepare_group
+                )
+                for index, batch in enumerate(views):
+                    if length_planning is None and batch.batch_size < size and drop_last:
+                        continue
+                    if graph_batches:
+                        inputs = dict(batch.inputs)
+                        for name, prepared in assembler._prepared_inputs.items():
+                            if isinstance(prepared.spec.representation, Graph):
+                                graph = SimpleNamespace(
+                                    source=prepared.spec.source.name,
+                                    node_fields=prepared.spec.representation.node_fields,
+                                    topology=prepared.spec.representation.topology,
+                                )
+                                inputs[name] = source.sample_graph_batch(
+                                    sample, graph, prepared.state, graph_batches[index]
+                                )
+                        batch = replace(batch, inputs=inputs)
+                    yield _surface_padding(batch)
+            if length_planning is not None:
+                self._last_length_planning_stats = iterator.length_planning_stats()
+            return
+
         for runtime, padded, runtime_stage in runtime_batches():
             anchors = self._batch_values(runtime_stage, runtime)
             if length_planning is None and anchors.batch_size < size and drop_last:
@@ -990,6 +1055,7 @@ class NativeAnchors:
                         seed=seed,
                         model=True,
                         encoding_model=output_format == "model",
+                        model_adapter=model_adapter,
                     )
                 )
             yield batch
@@ -1180,6 +1246,8 @@ class NativeAnchors:
         drop_last: bool | None,
         output_format: str,
         deduplicate_edges: bool = False,
+        retrieval_group_size: int = 1,
+        model_adapter=None,
     ):
         """Read native anchor batches and retain the existing fitted assembler.
 
@@ -1341,6 +1409,8 @@ class NativeAnchors:
                     output_format=output_format,
                     deduplicate_edges=deduplicate_edges,
                     padding_anchor=padding_anchor,
+                    retrieval_group_size=retrieval_group_size,
+                    model_adapter=model_adapter,
                 )
             return
 

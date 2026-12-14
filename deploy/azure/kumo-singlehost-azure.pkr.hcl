@@ -55,11 +55,11 @@ variable "glove_source_url" {
 }
 variable "temporal_server_image" {
   type    = string
-  default = "temporalio/server:1.31.1"
+  default = "temporalio/server:1.31.6"
 }
 variable "temporal_admin_tools_image" {
   type    = string
-  default = "temporalio/admin-tools:1.31.1"
+  default = "temporalio/admin-tools:1.31.6"
 }
 
 locals {

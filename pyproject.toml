@@ -106,7 +106,7 @@ exclude-newer = "7 days"
 # Allow the requested PyG 2.8.1 release, published on 2026-10-12.
 # Allow Pillow 13.0.0, released on 2026-10-16, for CVE-2026-112404.
 # Allow Certifi's 2026-10-19 fix for GHSA-6q48-6c7w-9gw2.
-exclude-newer-package = { torch-geometric = "2026-10-13T00:00:00Z", pillow = "2026-10-17T00:00:00Z", certifi = "2026-10-21T00:00:00Z" }
+exclude-newer-package = { torch-geometric = "2026-10-13T00:00:00Z", pillow = "2026-10-17T00:00:00Z", certifi = "2026-10-21T00:00:00Z", temporalio = "2026-12-10T00:00:00Z" }
 
 find-links = [
   # The GPU image workflow stages checksum-pinned custom CUDA Faiss wheels
@@ -121,10 +121,14 @@ find-links = [
 # pins), so bump it together with them.
 override-dependencies = ["fsspec[http]==2026.6.0"]
 
+# soupsieve 4.0 fixes CVE-2026-126190 but requires Python >=3.11.5; the marker
+# keeps older 3.11 patch releases on a beautifulsoup4 that still resolves.
+constraint-dependencies = ["soupsieve>=4.0; python_full_version >= '3.11.5'"]
+
 # snowflake-connector-python 4.7.1+ (GHSA-5cc2-282f-jjq2 fix) caps pyarrow<24
 # on all Python 3.14 for a crash that only affects free-threaded 3.14t
 # (snowflakedb/snowflake-connector-python#2934). Kumo runs GIL 3.14 and
-# DiskGraph pins pyarrow 24, so this entry restates the 4.8.1 metadata without
+# locks pyarrow 26, so this entry restates the 4.8.1 metadata without
 # the cap, pinning the connector at 4.8.1. To move it, copy the new release's
 # metadata here. Remove this entry before adopting free-threaded Python.
 [[tool.uv.dependency-metadata]]

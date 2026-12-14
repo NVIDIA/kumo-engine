@@ -70,7 +70,7 @@ def test_invalid_roots_fail_locally(root):
         ADLSConnector(root_dir=root)
 
 
-def test_workload_identity_is_registered_without_credentials():
+def test_workload_identity_is_normalized_without_credentials():
     identity = ADLSIdentity(tenant_id='tenant', client_id='client',
                             cloud=AzureCloud.PUBLIC)
     connector = ADLSConnector(root_dir=ROOT, identity=identity)
@@ -78,8 +78,8 @@ def test_workload_identity_is_registered_without_credentials():
     assert connector.identity_id == identity.slug
     assert identity._credentials is None
     assert 'tenant' not in repr(identity)
-    assert connector.source_backend._identity is identity
-    assert connector.sink_backend._identity is identity
+    assert connector.source_backend._identity == identity.principal
+    assert connector.sink_backend._identity is connector.source_backend._identity
     assert connector.source_backend is connector.source_backend
     assert connector.sink_backend is connector.sink_backend
 

@@ -54,7 +54,7 @@ def test_iter_primary_key_batches_is_ordered_and_bounded(
             engine=engine,
         ))
 
-    assert [(ids.tolist(), keys.tolist()) for ids, keys in batches] == [
+    assert [(ids.tolist(), keys.to_pylist()) for ids, keys in batches] == [
         ([1], ['b']),
         ([3, 4], ['d', 'e']),
     ]
@@ -81,7 +81,7 @@ def test_iter_primary_key_batches_preserves_sparse_canonical_ids(
     assert len(batches) == 1
     node_ids, primary_keys = batches[0]
     assert node_ids.tolist() == [0, 1, 3]
-    assert primary_keys.tolist() == [values[0], values[1], values[3]]
+    assert primary_keys.to_pylist() == [values[0], values[1], values[3]]
 
 
 @pytest.mark.parametrize(
@@ -126,6 +126,6 @@ def test_iter_primary_key_batches_preserves_decimal_primary_keys(
                                         batch_size=3, engine=engine))
 
     assert node_ids.tolist() == [0, 2]
-    assert primary_keys.dtype == object
-    assert primary_keys.tolist() == [Decimal('1.00'), Decimal('3.75')]
+    assert primary_keys.type == arrow_type
+    assert primary_keys.to_pylist() == [Decimal('1.00'), Decimal('3.75')]
     assert engine.canonical_types == [arrow_type]

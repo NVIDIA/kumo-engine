@@ -35,7 +35,7 @@ class ADLSSinkBackend(ADLSSessions, ObjectStoreSinkBackend):
         bucket, path, region = self._resolved(connector, table_name)
         container, host = bucket.split('@', 1)
         account, suffix = host.split('.', 1)
-        validate_output_configuration(self._principal(connector), account,
+        validate_output_configuration(self._identity, account,
                                       suffix, container)
         if write_mode is None and table_name.endswith('/'):
             self._require_empty_destination(
@@ -53,7 +53,7 @@ class ADLSSinkBackend(ADLSSessions, ObjectStoreSinkBackend):
             account, suffix = host.split('.', 1)
             # Model reads use this filesystem too; bind output credentials
             # only when a native output stream is actually requested.
-            native = partial(filesystem_for, self._principal(connector),
+            native = partial(filesystem_for, self._identity,
                              account, suffix, container)
             return PyFileSystem(
                 NativeOutputHandler(filesystem.handler.fs,

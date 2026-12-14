@@ -947,6 +947,21 @@ class ADLSIdentityConfig:
         return _normalize_required_provider_field(value)
 
 
+@dataclass(frozen=True, config=_FORBID_EXTRA_CONFIG)
+class ADLSAmbientIdentityConfig:
+    """Ambient Azure authentication for local provider connections.
+
+    Args:
+        cloud: Optional cloud constraint; storage endpoints select the cloud
+            when omitted. Standalone credential probing defaults to public Azure.
+        mode: Ambient credential selection.
+        type: ADLS provider identifier.
+    """
+    cloud: Optional[AzureCloud] = None
+    mode: Literal['ambient'] = 'ambient'
+    type: Literal[IdentityType.ADLS] = IdentityType.ADLS
+
+
 IdentityConfig = Union[
     DatabricksIdentityConfig,
     SnowflakeIdentityConfig,
@@ -1113,7 +1128,7 @@ IdentityCredentials = Union[
 
 
 def validate_identity_credentials_match(
-    config: IdentityConfig,
+    config: Union[IdentityConfig, ADLSAmbientIdentityConfig],
     credentials: Optional[IdentityCredentials],
 ) -> None:
     if isinstance(config, DatabricksIdentityConfig):

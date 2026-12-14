@@ -32,7 +32,6 @@ needs to exercise the core per-entity output contract.
 import glob
 import os.path as osp
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import torch
@@ -113,7 +112,7 @@ def test_subgraph_collector_writes_per_entity_csv(tmp_path: object) -> None:
     hetero[USER].batch_size = 4
     hetero[USER].n_id = torch.arange(4)
     hetero[USER].batch = torch.arange(4)
-    hetero[USER].pkey = np.array([f'user_{i}' for i in range(4)])
+    hetero[USER].pkey = pa.array([f'user_{i}' for i in range(4)])
     hetero[USER].input_id = torch.arange(4)
     hetero[TRAIN_TABLE].tf = TensorFrame({}, {}, num_rows=4)
     hetero[TRAIN_TABLE].batch = torch.arange(4)

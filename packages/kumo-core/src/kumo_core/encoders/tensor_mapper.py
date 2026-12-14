@@ -269,17 +269,33 @@ class NumericalTensorMapper(TensorMapper[Tensor]):
         )
 
 
+def _validate_target_indices(indices: Tensor, values: pa.Array) -> None:
+    """Reject invalid target IDs and include at most five offending labels."""
+    invalid = indices < 0
+    if bool(invalid.any()):
+        positions = invalid.nonzero().view(-1)[:5].tolist()
+        labels = list(dict.fromkeys(values[position].as_py() for position in positions))
+        raise ValueError(
+            f"Target labels not present in target encoder mapping: {labels}"
+        )
+
+
 class CategoricalTensorMapper(TensorMapper[Tensor]):
     r"""Handles the conversion from categorical values to consecutive indices.
 
     Args:
         category_counts: Category counts to create a mapping from categorical
             values to integers.
+        strict: Raise ValueError for unknown or null labels instead of encoding -1.
     """
 
     stype: Stype = Stype.categorical
 
-    def __init__(self, category_counts: Sequence[Sequence[Any]]) -> None:
+    def __init__(
+        self, category_counts: Sequence[Sequence[Any]], *, strict: bool = False
+    ) -> None:
+        """Build the vocabulary; strict mode rejects unknown or null targets."""
+        self.strict = strict
         category_counts = _sort_category_counts(category_counts)
         self.mapping = _create_mapping_from_category_counts(category_counts)
         self.mapper = Mapper(self.mapping)
@@ -299,7 +315,14 @@ class CategoricalTensorMapper(TensorMapper[Tensor]):
         *,
         device: torch.device | None = None,
     ) -> Tensor:
-        """Map Arrow categories to cached vocabulary indices; unknowns become -1."""
+        """Map categories to IDs; strict mode raises on unknown or null labels."""
+        if array.null_count == len(array):  # Avoid errors due to poor typing.
+            if len(array) > 0 and self.strict:
+                raise ValueError("Categorical targets must not contain null labels")
+            return torch.full(
+                (len(array), 1), fill_value=-1, dtype=torch.long, device=device
+            )
+
         if pa.types.is_dictionary(array.type):
             # Dictionary columns store integer codes into a small dictionary of
             # unique values; hash only the K unique values, then gather.
@@ -315,14 +338,13 @@ class CategoricalTensorMapper(TensorMapper[Tensor]):
             if null_mask is not None:
                 codes[null_mask] = -1
             index = torch.from_numpy(codes).to(torch.long)
+            if self.strict:
+                _validate_target_indices(index, array)
             return index.to(device).view(-1, 1)
 
-        if array.null_count == len(array):  # Avoid errors due to poor typing.
-            return torch.full(
-                (len(array), 1), fill_value=-1, dtype=torch.long, device=device
-            )
-
         index = self.mapper.map(array.to_numpy(zero_copy_only=False))
+        if self.strict:
+            _validate_target_indices(index, array)
         return index.to(device).view(-1, 1)
 
     def post_forward(
@@ -346,6 +368,8 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
         category_counts: Category counts to create a mapping from categorical
             values to integers.
         sep: The separator.
+        strict: Raise ValueError for unknown labels. Null and empty labels produce
+            no supervision entries in this mode.
     """
 
     stype: Stype = Stype.multicategorical
@@ -354,7 +378,11 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
         self,
         category_counts: Sequence[Sequence[Any]],
         sep: str | None,
+        *,
+        strict: bool = False,
     ) -> None:
+        """Build a vocabulary with optional strict target-label validation."""
+        self.strict = strict
         category_counts = _sort_category_counts(category_counts)
         self.mapping = _create_mapping_from_category_counts(category_counts)
         self.mapper = Mapper(self.mapping)
@@ -393,15 +421,20 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
         *,
         device: torch.device | None = None,
     ) -> MultiNestedTensor:
-        """Map Arrow categories to IDs, preserving empty and missing rows."""
+        """Map rows to IDs, omitting missing labels and rejecting unknowns if strict."""
         is_list = isinstance(
             array, (pa.ListArray, pa.LargeListArray, pa.FixedSizeListArray)
         )
-        if len(array) > 0 and self._is_string_dtype is None:
-            self._is_string_dtype = not is_list and array.null_count < len(array)
+        strict = self.strict
+        is_string_dtype = not is_list
+        has_values = array.null_count < len(array)
+        if not strict and len(array) > 0 and self._is_string_dtype is None:
+            self._is_string_dtype = is_string_dtype and has_values
 
         if not is_list and self.sep is not None and len(array) > 0:
-            strings = pc.fill_null(pc.cast(array, pa.string()), "__None__")
+            strings = pc.fill_null(
+                pc.cast(array, pa.string()), "" if strict else "__None__"
+            )
             if len(self.sep) == 1:
                 array = pc.split_pattern(strings, pattern=self.sep)
             else:
@@ -424,14 +457,17 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
 
         if pa.types.is_dictionary(values.type):
             values = values.dictionary_decode()
+        keep = None
         if pa.types.is_string(values.type) or pa.types.is_large_string(values.type):
-            keep = pc.fill_null(pc.not_equal(values, ""), True)
-            if not pc.all(keep).as_py():
-                retained = np.empty(len(values) + 1, dtype=np.int64)
-                retained[0] = 0
-                np.cumsum(keep.to_numpy(zero_copy_only=False), out=retained[1:])
-                offsets = retained[offsets]
-                values = pc.filter(values, keep)
+            keep = pc.fill_null(pc.not_equal(values, ""), not strict)
+        elif strict and values.null_count:
+            keep = values.is_valid()
+        if keep is not None and not pc.all(keep).as_py():
+            retained = np.empty(len(values) + 1, dtype=np.int64)
+            retained[0] = 0
+            np.cumsum(keep.to_numpy(zero_copy_only=False), out=retained[1:])
+            offsets = retained[offsets]
+            values = pc.filter(values, keep)
 
         # Fill nullable integers before conversion to avoid rounding through float64.
         nulls = None
@@ -443,7 +479,10 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
         if nulls is not None:
             index[torch.tensor(nulls)] = -1
 
-        if missing.any():
+        if strict:
+            _validate_target_indices(index, values)
+
+        if not strict and missing.any():
             offsets = offsets + np.concatenate(([0], np.cumsum(missing)))
             occupied = torch.ones(int(offsets[-1]), dtype=torch.bool)
             occupied[torch.from_numpy(offsets[:-1][missing])] = False
@@ -451,6 +490,12 @@ class MultiCategoricalTensorMapper(TensorMapper[MultiNestedTensor]):
             expanded[occupied] = index
             index = expanded
 
+        if (
+            strict
+            and (has_values or not is_string_dtype)
+            and self._is_string_dtype is None
+        ):
+            self._is_string_dtype = is_string_dtype
         return MultiNestedTensor(
             num_rows=len(array),
             num_cols=1,

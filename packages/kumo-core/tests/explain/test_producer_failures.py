@@ -37,12 +37,16 @@ def _batch(entity, *, user_value=1.0):
     mapper = NumericalTensorMapper()
     batch = HeteroData()
     for table in ['USER', 'FACT']:
-        batch[table].tf = get_tf(pa.RecordBatch.from_arrays(
-            [pa.array([user_value if table == 'USER' else 1.0])], names=['VALUE']), {'VALUE': mapper})
+        batch[table].tf = get_tf(
+            pa.RecordBatch.from_arrays(
+                [pa.array([user_value if table == 'USER' else 1.0])], names=['VALUE']
+            ),
+            {'VALUE': mapper},
+        )
         batch[table].batch_size = 1
         batch[table].batch = torch.tensor([0])
         batch[table].num_sampled_nodes = [1]
-        batch[table].pkey = np.array([entity])
+        batch[table].pkey = pa.array([entity])
     batch['USER'].input_id = torch.tensor([entity])
     store = SimpleNamespace(
         train_table_name='TRAIN', table_names=['USER', 'FACT'],

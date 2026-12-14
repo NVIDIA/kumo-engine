@@ -293,11 +293,14 @@ def make_reader(provider, manifest, args):
     from kumo_adls import session, transfer
     from kumo_adls.backend import ADLSSourceReader
     from kumo_adls.source_access import source_access
+    from kumo_core.sources.principals import Principal
+    from kumoapi.data_source import ADLSAmbientIdentityConfig
     if transfer.CONNECTIONS != args.worker_count:
         raise ValueError(
             'ADLS transfer ceiling differs from the file-worker ceiling')
     suffix = manifest.get('endpoint_suffix', 'dfs.core.windows.net')
-    client = session.session_for(None, manifest['adls_account'], suffix)
+    principal = Principal('benchmark-adls', ADLSAmbientIdentityConfig(), None)
+    client = session.session_for(principal, manifest['adls_account'], suffix)
     access = source_access(client, manifest['adls_account'], suffix)
     authority = f'{manifest["filesystem"]}@{manifest["adls_account"]}.{suffix}'
     reader = ADLSSourceReader(access.filesystem,

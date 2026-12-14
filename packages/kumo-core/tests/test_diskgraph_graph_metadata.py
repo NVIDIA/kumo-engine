@@ -125,7 +125,7 @@ def test_collector_recovers_foreign_keys_from_schema(metadata: str) -> None:
     """Explanation reconstructs foreign-key values using schema and batch edges."""
     from types import SimpleNamespace
 
-    import numpy as np
+    import pyarrow as pa
     import torch
     from kumo_core.explain import SubgraphCollector
     from kumo_core.types import TaskType
@@ -145,7 +145,7 @@ def test_collector_recovers_foreign_keys_from_schema(metadata: str) -> None:
     batch = HeteroData()
     for name, key in [("users", 42), ("orders", 100), ("products", 7)]:
         batch[name].num_nodes = 1
-        batch[name].pkey = np.array([key])
+        batch[name].pkey = pa.array([key])
         batch[name].tf = TensorFrame({}, {}, num_rows=1)
         batch[name].batch = torch.tensor([0])
     batch["users"].batch_size = 1

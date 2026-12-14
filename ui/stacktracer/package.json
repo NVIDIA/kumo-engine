@@ -11,7 +11,7 @@
         "source-map-cli": "^1.0.0"
     },
     "overrides": {
-        "qs": "6.16.0",
+        "qs": "6.16.1",
         "form-data": "4.0.6"
     }
 }

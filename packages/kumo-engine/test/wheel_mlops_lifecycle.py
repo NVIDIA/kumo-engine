@@ -15,6 +15,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import resource
 import shutil
 import signal
@@ -39,6 +40,36 @@ SCHEMA = ['ENTITY', 'TARGET_PRED', 'False_PROB', 'True_PROB']
 
 class PrerequisiteError(RuntimeError):
     """A required execution environment is unavailable."""
+
+
+def capture_pip_check(python, flag, log, *, env=None, timeout=120):
+    command = [str(python), flag, '-m', 'pip', '--isolated', 'check']
+    result = subprocess.run(command, env=env, capture_output=True, text=True,
+                            timeout=timeout)
+    log.write_text(result.stdout)
+    if result.stderr:
+        log.with_name(log.stem + '.stderr.log').write_text(result.stderr)
+    if (result.returncode not in (0, 1)
+            or (result.returncode == 1 and not result.stdout.strip())):
+        raise PrerequisiteError('pip check could not inspect the package environment')
+    return result.returncode
+
+
+def pip_conflicts(after, *, baseline=None, platform=None):
+    def conflicts(path):
+        return set(path.read_text().splitlines()) - {'No broken requirements found.', ''}
+
+    current = conflicts(after)
+    if baseline is None:
+        return sorted(current)
+    introduced = current - conflicts(baseline)
+    if platform == 'databricks':
+        # PR #530 retains filelock 4.x and verified that DBR virtualenv works with it.
+        match = re.compile(
+            r'virtualenv [^ ]+ has requirement filelock<4(?:,[^ ]+)?'
+            r', but you have filelock 4\.\d+\.\d+\.')
+        introduced = {line for line in introduced if not match.fullmatch(line)}
+    return sorted(introduced)
 
 
 def read(path):
@@ -161,7 +192,7 @@ def frame_digest(frame):
 
 
 def check_install(wheel, expected_version, *, managed=False):
-    """Bind execution to a non-editable wheel in an isolated environment."""
+    """Bind execution to the exact non-editable candidate wheel."""
     import diskgraph
     import kumo_core
 
@@ -833,6 +864,40 @@ def explain(root, *, check_local_permissions=True):
                 denied_artifact_access=denied, incomplete_artifact=incomplete)
 
 
+def workload(args):
+    """Load explicitly supplied customer code without changing isolated sys.path."""
+    path = getattr(args, 'workload', None)
+    if path is None:
+        return None, None
+    spec = importlib.util.spec_from_file_location('mlops_customer_workload', path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'Cannot load workload at {path}')
+    module = importlib.util.module_from_spec(spec)
+    # Dataclasses and native model serializers resolve classes by module name.
+    sys.modules[spec.name] = module
+    source = path.read_bytes()
+    exec(compile(source, str(path), 'exec', dont_inherit=True), module.__dict__)
+    phases = getattr(module, 'PHASES', ())
+    require(isinstance(phases, (tuple, list)) and phases,
+            'Workload must declare a nonempty PHASES sequence')
+    require(all(isinstance(name, str) and re.fullmatch('[a-z][a-z0-9_-]*', name)
+                for name in phases), 'Workload phase names must be safe filenames')
+    require(len(set(phases)) == len(phases), 'Workload phases must be unique')
+    require(not set(phases) & {'summary', 'platform', 'platform-prerequisite'},
+            'summary, platform and platform-prerequisite are reserved for the harness')
+    require(callable(getattr(module, 'run_phase', None)),
+            'Workload must implement run_phase(name, root, profile)')
+    return module, dict(path=str(path), sha256=hashlib.sha256(source).hexdigest(),
+                        phases=list(phases))
+
+
+def phase_names(custom, profile):
+    if custom is not None:
+        prefix = ('platform-prerequisite',) if profile is not None else ()
+        return prefix + tuple(custom.PHASES)
+    return ('negative', 'fit', 'score', 'evaluate') if profile is not None else PHASES
+
+
 def phase(args):
     started = time.monotonic()
     report = dict(status='failed', phase=args.phase)
@@ -852,13 +917,24 @@ def phase(args):
                                       experiment=profile.experiment,
                                       artifact_root=profile.artifact_root,
                                       placement=profile.placement())
-        import torch
+        custom, workload_evidence = workload(args)
+        require(args.phase in phase_names(custom, profile),
+                f'Unknown workload phase: {args.phase}')
+        if custom is not None:
+            report['workload'] = workload_evidence
+            if args.phase == 'platform-prerequisite':
+                report['result'] = profile.negative()
+            else:
+                report['result'] = custom.run_phase(
+                    args.phase, args.output_dir, profile)
+        else:
+            import torch
 
-        import kumo.engine as kumo
+            import kumo.engine as kumo
 
-        torch.set_num_threads(2)
-        kumo.configure(scratch_dir=args.output_dir / f'scratch-{args.phase}')
-        report['result'] = globals()[args.phase](args.output_dir)
+            torch.set_num_threads(2)
+            kumo.configure(scratch_dir=args.output_dir / f'scratch-{args.phase}')
+            report['result'] = globals()[args.phase](args.output_dir)
         report['status'] = 'passed'
     except (ImportError, PermissionError, PrerequisiteError):
         report['status'] = 'blocked'
@@ -871,7 +947,8 @@ def phase(args):
     finally:
         report['seconds'] = time.monotonic() - started
         report['resources'] = dict(
-            device='cpu', torch_threads=2,
+            device=None if getattr(args, 'workload', None) else 'cpu',
+            torch_threads=None if getattr(args, 'workload', None) else 2,
             maxrss_self_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             maxrss_terminated_children_kib=resource.getrusage(
                 resource.RUSAGE_CHILDREN).ru_maxrss,
@@ -897,12 +974,29 @@ def run(args):
             report['platform_helpers_sha256'] = digest(
                 Path(__file__).with_name('wheel_mlops_platform.py'))
         profile = platform_backend(root)
+        try:
+            custom, workload_evidence = workload(args)
+        except Exception as error:
+            report['phases'] = {}
+            prerequisite = isinstance(error, (ImportError, PermissionError, PrerequisiteError))
+            blocked = prerequisite or (
+                profile is not None and platform_helpers().denied_access(
+                    error, provider_only=True, provider=profile.config['platform']))
+            report['status'] = 'blocked' if blocked else 'failed'
+            raise
+        phases = phase_names(custom, profile)
+        report['phases'] = {
+            name: dict(status='blocked', reason='Prerequisite has not passed')
+            for name in phases
+        }
+        if custom is not None:
+            report['workload'] = workload_evidence
         if profile is not None:
-            report['required_gaps'] = {
-                'exported_epoch_history': dict(
+            report['required_gaps'] = {}
+            if custom is None:
+                report['required_gaps']['exported_epoch_history'] = dict(
                     status='not implemented',
-                    reason='Managed profiles do not yet exercise epoch-history export/reload.'),
-            }
+                    reason='Managed profiles do not yet exercise epoch-history export/reload.')
             report['required_gaps']['ui_review'] = {
                 'status':
                 'blocked',
@@ -916,8 +1010,9 @@ def run(args):
                     'reason':
                     'Client execution does not qualify the managed runtime',
                 }
-        report['gpu_helpers_sha256'] = digest(
-            Path(__file__).with_name('wheel_gpu_smoke.py'))
+        if custom is None:
+            report['gpu_helpers_sha256'] = digest(
+                Path(__file__).with_name('wheel_gpu_smoke.py'))
         if profile is not None and profile.config['environment'] == 'managed':
             report['environment'] = check_install(args.wheel,
                                                   args.expected_version,
@@ -925,22 +1020,34 @@ def run(args):
         else:
             report['environment'] = check_install(args.wheel,
                                                   args.expected_version)
-        with (root / 'pip-check.log').open('w') as log:
-            subprocess.run(
-                [sys.executable, '-I', '-m', 'pip', '--isolated', 'check'],
-                stdout=log, stderr=subprocess.STDOUT, check=True, timeout=120)
+        # Databricks needs the notebook package directory set by its kernel.
+        python_flag = ('-Ps' if profile is not None
+                       and profile.config['environment'] == 'managed'
+                       and profile.config['execution_context'] == 'databricks'
+                       else '-I')
+        baseline = getattr(args, 'pip_check_baseline', None)
+        if baseline is not None and (
+                profile is None or profile.config['environment'] != 'managed'):
+            raise ValueError('A pip baseline requires a native platform profile')
+        log = root / 'pip-check.log'
+        pip_env = dict(os.environ)
+        pip_env.pop('DATABRICKS_TOKEN', None)
+        pip_returncode = capture_pip_check(sys.executable, python_flag, log, env=pip_env)
+        conflicts = pip_conflicts(log, baseline=baseline,
+                                  platform=profile.config['platform'] if profile else None)
+        if conflicts or (baseline is None and pip_returncode):
+            raise PrerequisiteError('Package conflicts: ' + '; '.join(conflicts))
         execution_started = True
-        phases = (('negative', 'fit', 'score',
-                   'evaluate') if profile is not None else PHASES)
-        report['phases'] = {name: report['phases'][name] for name in phases}
         for name in phases:
             command = [
-                sys.executable, '-I',
+                sys.executable, python_flag,
                 str(Path(__file__).resolve()), '--output-dir',
                 str(root), '--wheel',
                 str(args.wheel), '--expected-version', args.expected_version,
                 '--phase', name
             ]
+            if custom is not None:
+                command += ['--workload', str(args.workload)]
             if profile is not None:
                 command.append('--execute-platform')
             with (root / f'{name}.log').open('w') as log:
@@ -955,11 +1062,14 @@ def run(args):
             report['phases'][name] = (read(receipt) if receipt.is_file() else
                                       dict(status='failed',
                                            error='Worker produced no receipt'))
-            report['phases'][name]['returncode'] = returncode
-            if returncode or report['phases'][name]['status'] != 'passed':
-                status = ('blocked' if report['phases'][name]['status']
-                          == 'blocked' else 'failed')
-                report['phases'][name]['status'] = status
+            phase_report = report['phases'][name]
+            phase_report['returncode'] = returncode
+            if (workload_evidence is not None and phase_report['status'] == 'passed'
+                    and phase_report.get('workload', {}).get('sha256') != workload_evidence['sha256']):
+                phase_report.update(status='failed', error='Worker ran a different workload revision')
+            if returncode or phase_report['status'] != 'passed':
+                status = 'blocked' if phase_report['status'] == 'blocked' else 'failed'
+                phase_report['status'] = status
                 report['status'] = status
                 break
             # Recovery must not use the producer's objects, source files or caches.
@@ -967,7 +1077,7 @@ def run(args):
             if scratch.exists():
                 shutil.rmtree(scratch)
             require(not scratch.exists(), 'Producer scratch survived cleanup')
-            if name == 'fit':
+            if custom is None and name == 'fit':
                 for source in root.glob('data-*'):
                     shutil.rmtree(source)
                 require(not list(root.glob('data-*')),
@@ -1022,11 +1132,14 @@ def main(argv=None):
     parser.add_argument('--wheel', required=True, type=Path)
     parser.add_argument('--expected-version', required=True)
     parser.add_argument('--attempt', help=argparse.SUPPRESS)
+    parser.add_argument('--pip-check-baseline', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--phase-timeout', type=int, default=600)
     parser.add_argument('--platform-config', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--execute-platform', action='store_true',
                         help=argparse.SUPPRESS)
-    parser.add_argument('--phase', choices=PHASES, help=argparse.SUPPRESS)
+    parser.add_argument('--workload', type=Path,
+                        help='Python module declaring PHASES and run_phase(name, root, profile)')
+    parser.add_argument('--phase', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if (args.platform_config is not None or
         (args.phase is not None and
@@ -1037,6 +1150,12 @@ def main(argv=None):
         )
     if args.phase_timeout <= 0:
         parser.error('--phase-timeout must be positive')
+    if args.phase is not None and not re.fullmatch('[a-z][a-z0-9_-]*', args.phase):
+        parser.error('Invalid phase name')
+    if args.workload is not None:
+        args.workload = args.workload.resolve(strict=True)
+    elif args.phase is not None and args.phase not in PHASES:
+        parser.error(f'Unknown built-in phase: {args.phase}')
     args.output_dir = args.output_dir.resolve()
     args.wheel = args.wheel.resolve(strict=True)
     return phase(args) if args.phase else run(args)

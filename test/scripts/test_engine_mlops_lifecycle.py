@@ -22,6 +22,34 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
+def test_native_pip_policy_preserves_preexisting_conflicts_and_qualifies_allowlist(tmp_path):
+    baseline = tmp_path / 'pip-check-before.log'
+    after = tmp_path / 'pip-check.log'
+    unchanged = 'jupyterlab 4.6.3 requires jupyter-lsp, which is not installed.'
+    worsened_before = 'torchvision 0.21.0 has requirement torch==2.6.0, but you have torch 2.7.0.'
+    worsened_after = worsened_before.replace('torch 2.7.0.', 'torch 2.15.0.')
+    accepted = 'virtualenv 20.29.3 has requirement filelock<4,>=3.24.2, but you have filelock 4.2.1.'
+    baseline.write_text(unchanged + '\n' + worsened_before + '\n')
+    after.write_text('\n'.join([unchanged, worsened_after, accepted]) + '\n')
+    assert runner.pip_conflicts(
+        after, baseline=baseline, platform='databricks') == [worsened_after]
+    assert runner.pip_conflicts(
+        after, baseline=baseline, platform='snowflake') == [worsened_after, accepted]
+    assert runner.pip_conflicts(after) == [unchanged, worsened_after, accepted]
+
+
+@pytest.mark.parametrize('returncode,stdout', [(1, ''), (2, 'diagnostic')])
+def test_pip_check_errors_cannot_be_treated_as_an_empty_baseline(
+        monkeypatch, tmp_path, returncode, stdout):
+    monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(command, returncode, stdout, 'pip error'))
+    log = tmp_path / 'pip-check.log'
+    with pytest.raises(runner.PrerequisiteError, match='could not inspect'):
+        runner.capture_pip_check(sys.executable, '-I', log)
+    assert log.read_text() == stdout
+    assert (tmp_path / 'pip-check.stderr.log').read_text() == 'pip error'
+
+
 def output():
     p = np.linspace(0.1, 0.9, runner.POPULATION)
     return SimpleNamespace(
@@ -117,7 +145,9 @@ def test_phase_timeout_is_bounded(tmp_path):
 def test_worker_access_blocker_stays_blocked(tmp_path, monkeypatch):
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def blocked(command, cwd, log, timeout):
         runner.write(cwd / 'fit.json', {
@@ -229,7 +259,9 @@ def test_installed_components_must_be_supplied_by_exact_wheel(
 def test_cleanup_failure_is_failed_not_blocked(tmp_path, monkeypatch):
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def completed(command, cwd, log, timeout):
         (cwd / 'scratch-fit').mkdir()
@@ -255,18 +287,22 @@ def test_platform_permission_prerequisite_runs_before_any_fit(
         tmp_path, monkeypatch, ready):
     root = tmp_path / 'attempt'
     profile = SimpleNamespace(config=dict(
-        environment='managed', execution_context='snowflake_notebook'))
+        platform='snowflake', environment='managed',
+        execution_context='snowflake_notebook'))
     monkeypatch.setattr(runner, 'platform_backend', lambda _: profile)
     monkeypatch.setattr(runner, 'check_install', lambda *args, **kwargs: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
     phases = []
 
     def blocked(command, cwd, log, timeout):
         phase = command[command.index('--phase') + 1]
         phases.append(phase)
-        runner.write(cwd / (phase + '.json'),
-                     dict(status='passed') if ready else
-                     dict(status='blocked', error='Denied stage not ready'))
+        runner.write(
+            cwd / (phase + '.json'),
+            dict(status='passed') if ready else dict(
+                status='blocked', error='Denied stage not ready'))
         return 0 if ready else 1
 
     monkeypatch.setattr(runner, 'execute', blocked)
@@ -277,8 +313,10 @@ def test_platform_permission_prerequisite_runs_before_any_fit(
     assert phases == (['negative', 'fit', 'score', 'evaluate']
                       if ready else ['negative'])
     assert report['status'] == 'blocked'
-    assert report['phases']['negative']['status'] == ('passed' if ready else 'blocked')
-    assert report['phases']['fit']['status'] == ('passed' if ready else 'blocked')
+    assert report['phases']['negative']['status'] == ('passed'
+                                                      if ready else 'blocked')
+    assert report['phases']['fit']['status'] == ('passed'
+                                                 if ready else 'blocked')
     assert report['required_gaps']['exported_epoch_history'][
         'status'] == 'not implemented'
 
@@ -349,7 +387,9 @@ def test_final_scratch_failure_overrides_all_passed_phase_receipts(
     root = tmp_path / 'attempt'
     monkeypatch.setattr(runner, 'platform_backend', lambda _: None)
     monkeypatch.setattr(runner, 'check_install', lambda *args: {})
-    monkeypatch.setattr(runner.subprocess, 'run', lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
 
     def completed(command, cwd, log, timeout):
         phase = command[command.index('--phase') + 1]
@@ -371,3 +411,194 @@ def test_final_scratch_failure_overrides_all_passed_phase_receipts(
     assert all(phase['status'] == 'passed'
                for phase in report['phases'].values())
     assert 'Cannot remove final producer scratch' in report['error']
+
+
+def customer_module(tmp_path, phases="('train', 'recover')",
+                    body='return dict(rows=3)'):
+    path = tmp_path / 'customer.py'
+    path.write_text(
+        f'PHASES = {phases}\ndef run_phase(name, root, profile):\n    {body}\n')
+    return path
+
+
+@pytest.mark.parametrize('phases', [
+    "()", "('train', 'train')", "('../escape',)", "('platform-prerequisite',)",
+    "('summary',)", "('platform',)", "'train'", '(42,)'
+])
+def test_invalid_customer_phases_are_rejected(tmp_path, phases):
+    args = SimpleNamespace(workload=customer_module(tmp_path, phases))
+    with pytest.raises(AssertionError):
+        runner.workload(args)
+
+
+def test_customer_workload_owns_phases_and_does_not_use_kumo_helpers(
+        tmp_path, monkeypatch):
+    path = customer_module(tmp_path)
+    root = tmp_path / 'attempt'
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
+    phases = []
+
+    def completed(command, cwd, log, timeout):
+        name = command[command.index('--phase') + 1]
+        phases.append(name)
+        assert command[command.index('--workload') + 1] == str(path)
+        scratch = cwd / ('scratch-' + name)
+        scratch.mkdir()
+        (scratch / 'temporary').touch()
+        if name == 'recover':
+            assert not (cwd / 'scratch-train').exists()
+        runner.write(cwd / (name + '.json'), dict(status='passed', workload={'sha256': runner.digest(path)}))
+        return 0
+
+    monkeypatch.setattr(runner, 'execute', completed)
+    args = SimpleNamespace(output_dir=root, wheel=tmp_path / 'x',
+                           expected_version='1', phase_timeout=1, workload=path)
+    assert runner.run(args) == 0
+    report = runner.read(root / 'summary.json')
+    assert phases == ['train', 'recover']
+    assert set(report['phases']) == set(phases)
+    assert report['workload']['sha256'] == runner.digest(path)
+    assert 'gpu_helpers_sha256' not in report
+    assert not (root / 'scratch-recover').exists()
+
+
+def test_customer_phase_does_not_configure_or_load_engine_trainer(
+        tmp_path, monkeypatch):
+    path = customer_module(tmp_path)
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    # Custom code must not need Engine configuration, metrics, or model types.
+    monkeypatch.setitem(sys.modules, 'kumo.engine', None)
+    args = SimpleNamespace(output_dir=tmp_path, wheel=tmp_path / 'x',
+                           expected_version='1', phase='recover', workload=path)
+    assert runner.phase(args) == 0
+    report = runner.read(tmp_path / 'recover.json')
+    assert report['result'] == {'rows': 3}
+    assert report['resources']['torch_threads'] is None
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_custom_platform_workload_preserves_permission_gate(
+        tmp_path, monkeypatch, ready):
+    path = customer_module(tmp_path)
+    profile = SimpleNamespace(
+        config=dict(platform='sagemaker', environment='managed',
+                    execution_context='sagemaker'))
+    monkeypatch.setattr(runner, 'platform_backend', lambda _: profile)
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
+    phases = []
+
+    def completed(command, cwd, log, timeout):
+        name = command[command.index('--phase') + 1]
+        assert '--execute-platform' in command
+        phases.append(name)
+        runner.write(cwd / (name + '.json'),
+                     dict(status='passed' if ready else 'blocked',
+                          workload={'sha256': runner.digest(path)}))
+        return 0 if ready else 1
+
+    monkeypatch.setattr(runner, 'execute', completed)
+    args = SimpleNamespace(output_dir=tmp_path / 'attempt',
+                           wheel=tmp_path / 'x', expected_version='1',
+                           phase_timeout=1, workload=path)
+    assert runner.run(args) == 1  # UI review remains required.
+    report = runner.read(args.output_dir / 'summary.json')
+    assert phases == (['platform-prerequisite', 'train', 'recover']
+                      if ready else ['platform-prerequisite'])
+    assert 'exported_epoch_history' not in report['required_gaps']
+    assert report['required_gaps']['ui_review']['status'] == 'blocked'
+
+
+def test_custom_exception_produces_failed_receipt(tmp_path, monkeypatch):
+    path = customer_module(tmp_path,
+                           body="raise ValueError('bad customer weights')")
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    args = SimpleNamespace(output_dir=tmp_path, wheel=tmp_path / 'x',
+                           expected_version='1', phase='recover', workload=path)
+    assert runner.phase(args) == 1
+    receipt = runner.read(tmp_path / 'recover.json')
+    assert receipt['status'] == 'failed'
+    assert 'bad customer weights' in receipt['error']
+
+
+def test_custom_phase_runs_in_a_fresh_isolated_process(tmp_path):
+    path = customer_module(
+        tmp_path, body="return dict(previous=(root / 'train.json').is_file())")
+    # Exercise actual -I imports and receipts without installing a candidate wheel.
+    program = (
+        'import importlib.util; from pathlib import Path; from types import SimpleNamespace; '
+        f's=importlib.util.spec_from_file_location("runner", {str(SCRIPT)!r}); '
+        'm=importlib.util.module_from_spec(s); s.loader.exec_module(m); '
+        'm.check_install=lambda *a, **kw: {}; '
+        f'a=SimpleNamespace(workload=Path({str(path)!r}), output_dir=Path({str(tmp_path)!r}), '
+        'wheel=Path("unused"), expected_version="1", phase=PHASE); '
+        'raise SystemExit(m.phase(a))')
+    for name in ('train', 'recover'):
+        subprocess.run(
+            [sys.executable, '-I', '-c',
+             program.replace('PHASE', repr(name))], check=True)
+    assert runner.read(tmp_path / 'recover.json')['result']['previous'] is True
+
+
+def test_customer_worker_records_the_loaded_phase_list(tmp_path, monkeypatch):
+    path = customer_module(tmp_path, phases="['train']")
+    path.write_text(path.read_text() + "PHASES.append('recover')\n")
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    args = SimpleNamespace(output_dir=tmp_path, wheel=tmp_path / 'x',
+                           expected_version='1', phase='train', workload=path)
+    assert runner.phase(args) == 0
+    receipt = runner.read(tmp_path / 'train.json')
+    assert receipt['workload']['phases'] == ['train', 'recover']
+
+
+@pytest.mark.parametrize(('source', 'status', 'error'), [
+    ('PHASES = (', 'failed', 'SyntaxError'),
+    ('PHASES = []', 'failed', 'AssertionError'),
+    ('import a_test_dependency_that_does_not_exist', 'blocked', 'ModuleNotFoundError'),
+])
+def test_invalid_customer_workload_has_no_default_phases(tmp_path, source, status, error):
+    path = tmp_path / 'customer.py'
+    path.write_text(source)
+    args = SimpleNamespace(output_dir=tmp_path / 'attempt', workload=path)
+    assert runner.run(args) == 1
+    report = runner.read(args.output_dir / 'summary.json')
+    assert report['status'] == status
+    assert report['phases'] == {}
+    assert error in report['error']
+
+
+def test_customer_run_fails_if_workload_changes_between_phases(tmp_path, monkeypatch):
+    path = customer_module(tmp_path)
+    root = tmp_path / 'attempt'
+    original = runner.digest(path)
+    monkeypatch.setattr(runner, 'check_install', lambda *a, **kw: {})
+    monkeypatch.setattr(runner.subprocess, 'run', lambda command, **kwargs:
+                        subprocess.CompletedProcess(
+                            command, 0, 'No broken requirements found.\n', ''))
+
+    def completed(command, cwd, log, timeout):
+        name = command[command.index('--phase') + 1]
+        if name == 'recover':
+            path.write_text(path.read_text().replace('rows=3', 'rows=4'))
+        args = SimpleNamespace(output_dir=cwd, wheel=tmp_path / 'x',
+                               expected_version='1', phase=name, workload=path)
+        return runner.phase(args)
+
+    monkeypatch.setattr(runner, 'execute', completed)
+    args = SimpleNamespace(output_dir=root, wheel=tmp_path / 'x',
+                           expected_version='1', phase_timeout=1, workload=path)
+    assert runner.run(args) == 1
+    report = runner.read(root / 'summary.json')
+    assert report['status'] == 'failed'
+    assert report['workload']['sha256'] == original
+    assert report['phases']['train']['status'] == 'passed'
+    recovered = report['phases']['recover']
+    assert recovered['workload']['sha256'] == runner.digest(path)
+    assert recovered['result'] == {'rows': 4}
+    assert recovered['status'] == 'failed'
+    assert 'different workload revision' in recovered['error']

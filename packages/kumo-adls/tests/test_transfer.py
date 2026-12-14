@@ -11,6 +11,7 @@ import pytest
 from kumo_adls import transfer
 from kumo_adls.sdk_filesystem import ADLSFileSystem
 from pyarrow.fs import FileSelector, FSSpecHandler, PyFileSystem
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 AUTHORITY = 'curated@companylake.dfs.core.windows.net'
 
@@ -224,9 +225,13 @@ def test_file_export_uses_native_copy_and_keeps_prepared_columns(
     monkeypatch.setattr(ADLSFileSystem, 'put_file', unexpected_upload)
     source = tmp_path / 'source.parquet'
     pq.write_table(pa.table({'id': [1, 2]}), source)
-    ADLSSinkBackend().write_files(connector(), 'predictions/', [str(source)],
-                                  extra_columns={'tag':
-                                                 'test'}, export_id='run')
+    ADLSSinkBackend(AMBIENT_PRINCIPAL).write_files(
+        connector(),
+        "predictions/",
+        [str(source)],
+        extra_columns={"tag": "test"},
+        export_id="run",
+    )
     outputs = [
         name for name in service.files
         if '/predictions/' in name and name.endswith('.parquet')
@@ -257,8 +262,10 @@ def test_owned_http_pool_is_reused_and_closed(monkeypatch):
         return item
 
     monkeypatch.setattr(client_module, 'RequestsTransport', transport)
-    client = session.session_for(None, 'companylake', 'dfs.core.windows.net')
-    assert session.session_for(None, 'companylake',
+    client = session.session_for(
+        AMBIENT_PRINCIPAL, "companylake", "dfs.core.windows.net"
+    )
+    assert session.session_for(AMBIENT_PRINCIPAL, 'companylake',
                                'dfs.core.windows.net') is client
     assert transports[
         0].connection_config.data_block_size == transfer.NETWORK_BLOCK_BYTES
@@ -396,7 +403,9 @@ def test_model_download_uses_conditional_bulk_fetch(service, connector,
     service.directories.add('curated/orders/bundle')
     service.files['curated/orders/bundle/model.bin'] = b'model contents'
     target = tmp_path / 'model'
-    ADLSSinkBackend().fetch_model(connector(), str(target), path='bundle')
+    ADLSSinkBackend(AMBIENT_PRINCIPAL).fetch_model(
+        connector(), str(target), path="bundle"
+    )
     assert (target / 'model.bin').read_bytes() == b'model contents'
     _, offset, length, options = service.downloads[-1]
     assert offset == 0 and length == len(b'model contents')

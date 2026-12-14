@@ -14,6 +14,15 @@ summary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summary)
 
 
+@pytest.mark.parametrize('mode', ['native', 'isolated'])
+def test_public_summary_preserves_the_package_environment(mode):
+    assert summary.aggregate(dict(status='failed', package_environment=mode)) == {
+        'status': 'failed', 'package_environment': mode
+    }
+    assert 'package_environment' not in summary.aggregate(
+        dict(status='failed', package_environment='untrusted value'))
+
+
 def test_public_summary_never_copies_raw_evidence(tmp_path):
     raw, public = tmp_path / 'raw', tmp_path / 'public'
     raw.mkdir()
@@ -209,3 +218,15 @@ def test_failed_explanations_preserve_graph_checkpoints_without_data():
     assert exported['interactive'] == dict(
         status='failed', graph='passed', explanations='failed')
     assert 'PRIVATE' not in json.dumps(exported)
+
+
+def test_customer_pytorch_phases_survive_publication_without_arbitrary_names():
+    result = summary.aggregate(dict(
+        status='passed', phases={
+            'platform-prerequisite': {'status': 'passed'},
+            'train': {'status': 'passed'},
+            'reload': {'status': 'passed'},
+            'PRIVATE customer name': {'status': 'passed'},
+        }))
+    assert result == dict(status='passed', phases={
+        'platform-prerequisite': 'passed', 'train': 'passed', 'reload': 'passed'})

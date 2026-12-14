@@ -300,8 +300,8 @@ for provider in eks aks aro; do
     --namespace temporal \
     "${temporal_args[@]}" >"${temporal_manifest}"
   assert_images_exact "${temporal_manifest}" \
-    "${temporal_registry}/admin-tools:1.31.2@sha256:7e5820112475b3490f011b28d86ca9fd8348f1640b8dd04c62adb906e6b28cb2" \
-    "${temporal_registry}/server:1.31.2@sha256:6b02e5176631c8d28f010735a3a73c69423a9adbcfad7e5dfe23836c904b7e26"
+    "${temporal_registry}/admin-tools:1.31.6@sha256:8ecf3b52b57ef7802b3aab7cbc3d2269b96b118dc773c36ea7bc44f667850ec1" \
+    "${temporal_registry}/server:1.31.6@sha256:c4e97ca6e60bfd8f37686d39d0467f95daddf3131f3b19c162bd99ba6c60ce65"
   assert_file_contains "${output}/temporal-values.yaml" \
     "kumo.ai/node-pool: cpu"
   if [[ "${provider}" == aro ]]; then
@@ -378,9 +378,9 @@ for provider in eks aks aro; do
   assert_file_contains "${output}/temporal-values.yaml" \
     'existingSecret: "temporal-postgres"'
   assert_file_contains "${output}/runtime.env" \
-    "TEMPORAL_SERVER_IMAGE=${temporal_registry}/server:1.31.2@sha256:6b02e5176631c8d28f010735a3a73c69423a9adbcfad7e5dfe23836c904b7e26"
+    "TEMPORAL_SERVER_IMAGE=${temporal_registry}/server:1.31.6@sha256:c4e97ca6e60bfd8f37686d39d0467f95daddf3131f3b19c162bd99ba6c60ce65"
   assert_file_contains "${output}/runtime.env" \
-    "TEMPORAL_ADMIN_TOOLS_IMAGE=${temporal_registry}/admin-tools:1.31.2@sha256:7e5820112475b3490f011b28d86ca9fd8348f1640b8dd04c62adb906e6b28cb2"
+    "TEMPORAL_ADMIN_TOOLS_IMAGE=${temporal_registry}/admin-tools:1.31.6@sha256:8ecf3b52b57ef7802b3aab7cbc3d2269b96b118dc773c36ea7bc44f667850ec1"
   assert_file_contains "${output}/runtime.env" \
     "NVIDIA_DEVICE_PLUGIN_IMAGE=${nvidia_image}"
   assert_file_contains "${output}/runtime.env" \

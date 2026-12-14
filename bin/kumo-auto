@@ -142,7 +142,6 @@ def main(args):
             options=CallableTrainingOptions(
                 random_state_seed=args.seed,
                 debug=args.debug,
-                overwrite_train_table_edge=args.overwrite_train_table_edge,
             ),
         )
         best_trainer = training_result.best_trainer
@@ -239,14 +238,6 @@ def parse_args():
         required=False,
         default=None,
         help='Random seed for reproducible results.',
-    )
-    add(
-        '--overwrite_train_table_edge',
-        dest='overwrite_train_table_edge',
-        required=False,
-        default=False,
-        help=("Overwrite the existing training table edges when materializing "
-              "the graph"),
     )
     return parser.parse_args()
 

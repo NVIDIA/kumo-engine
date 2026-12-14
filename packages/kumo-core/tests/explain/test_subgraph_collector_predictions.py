@@ -62,7 +62,7 @@ def test_export_retains_predicted_items(
 
     collector.format_subgraph_json(
         batch,
-        [1000],
+        pa.array([1000]),
         {
             "users": pa.table({"ID": [1000]}).to_pandas(),
             "items": pa.table({"ID": [107, 108]}).to_pandas(),

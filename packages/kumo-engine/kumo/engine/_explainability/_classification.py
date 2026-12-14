@@ -4,11 +4,12 @@
 """Binary classification cards: Classification cutoff and Scores against
 outcomes, both from the published model's holdout predictions.
 
-The cutoff card carries the confusion counts at the 101 grid cutoffs of both
+The cutoff card carries the confusion counts at the grid cutoffs of both
 positive classes; the front end derives each cutoff's rates and texts.
 """
 
 import math
+from fractions import Fraction
 from typing import Any, Optional
 
 import numpy as np
@@ -16,16 +17,16 @@ import numpy as np
 from kumo.engine._explainability import _format as fmt
 from kumo.engine._explainability._run import Run, tenths
 
-GRID = [round(i / 100, 2) for i in range(101)]
-DEFAULT_CUTOFF = 50
+GRID = [Fraction(i, 100) for i in range(101)]
 SCORE_BIN = 0.02
 
 
-def counts(scores: np.ndarray, positive: np.ndarray) -> list[list[int]]:
+def counts(scores: np.ndarray, positive: np.ndarray,
+           grid: list[float]) -> list[list[int]]:
     """``[tp, fp, fn, tn]`` at each grid cutoff, counting ``score > t``."""
     hits, misses = np.sort(scores[positive]), np.sort(scores[~positive])
-    tp = len(hits) - np.searchsorted(hits, GRID, side='right')
-    fp = len(misses) - np.searchsorted(misses, GRID, side='right')
+    tp = len(hits) - np.searchsorted(hits, grid, side='right')
+    fp = len(misses) - np.searchsorted(misses, grid, side='right')
     return np.stack([tp, fp, len(hits) - tp, len(misses) - fp], axis=1).tolist()
 
 
@@ -48,14 +49,15 @@ def _curves(scores: np.ndarray, positive: np.ndarray) -> dict[str, float]:
     return out
 
 
-def _class(run: Run, positive: bool, auroc: Optional[float]) -> dict[str, Any]:
+def _class(run: Run, positive: bool, auroc: Optional[float],
+           grid: list[float]) -> dict[str, Any]:
     holdout = run.holdout
     assert holdout is not None
     name, other = str(positive), str(not positive)
     target = holdout['TARGET'].astype(bool).to_numpy()
     hits = target if positive else ~target
     share = float(hits.mean())
-    rows = counts(holdout['True_PROB'].to_numpy(dtype=float), target)
+    rows = counts(holdout['True_PROB'].to_numpy(dtype=float), target, grid)
     if not positive:
         # Match ClassificationEvaluationResponse's reversed class counts.
         rows = [[tn, fn, fp, tp] for tp, fp, fn, tn in reversed(rows)]
@@ -84,10 +86,17 @@ def cutoff_card(run: Run) -> Optional[dict[str, Any]]:
              x=f'share of {run.entities} flagged',
              y='share of positives captured'),
     ]
+    threshold = (Fraction(1, 2) if run.binary_threshold is None else
+                 Fraction(str(run.binary_threshold)))
+    # Keep the grid symmetric so reversing its indices also swaps the
+    # confusion counts at the configured cutoff, including ties.
+    points = sorted(set(GRID) | {threshold, 1 - threshold})
+    grid = [float(point) for point in points]
     return dict(
-        title='Classification cutoff', grid=GRID,
-        grid_text=[f'{t:.2f}' for t in GRID], default=DEFAULT_CUTOFF, classes=[
-            _class(run, positive, published) for positive in (True, False)
+        title='Classification cutoff', grid=grid,
+        grid_text=[f'{t:.2f}' if round(t, 2) == t else str(t) for t in grid],
+        default=points.index(threshold), classes=[
+            _class(run, positive, published, grid) for positive in (True, False)
         ], views=views, coverage=run.holdout_coverage())
 
 

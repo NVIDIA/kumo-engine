@@ -55,15 +55,15 @@ try:
     required = {
         'lifecycle-config.json', 'snowflake.json', 'wheel_mlops_lifecycle.py',
         'wheel_mlops_platform.py', 'wheel_gpu_smoke.py', 'offline_support.py',
-        'wheelhouse.tar', 'wheelhouse-manifest.json'
+        'wheelhouse.tar', 'wheelhouse-manifest.json', 'wheel_mlops_workload.py'
     }
     wheel_names = {
         name
         for name in references
         if name.startswith('kumo_engine-') and name.endswith('.whl')
     }
-    assert len(wheel_names) == 1 and set(
-        references) == required | wheel_names, 'Incomplete cached payload'
+    assert len(wheel_names) == 1 and required | wheel_names <= set(
+        references), 'Incomplete cached payload'
     for name, entry in references.items():
         assert re.fullmatch(
             r'[A-Za-z0-9_.+-]+',
@@ -93,7 +93,32 @@ try:
     (evidence / 'cached-files.json').write_text(json.dumps(
         references, indent=2))
     config = json.loads((payload / 'lifecycle-config.json').read_text())
-    receipt.update(mode=config['mode'], wheel_sha256=config['wheel_sha256'])
+    custom = config.get('workload')
+    extra_sources = set()
+    if custom is not None:
+        assert set(custom) == {'file', 'helpers', 'phases', 'sha256',
+                               'wheels'}, 'Invalid workload descriptor'
+        sources = [custom['file'], *custom['helpers']]
+        assert len(set(sources)) == len(sources) and all(
+            re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*\.py', name)
+            for name in sources), 'Invalid workload source filenames'
+        extra_sources = set(sources)
+        assert not extra_sources & (
+            required | wheel_names), 'Workload source collides with payload'
+        assert references[custom['file']]['sha256'] == custom[
+            'sha256'], 'Workload source hash differs'
+    assert set(
+        references
+    ) == required | wheel_names | extra_sources, 'Unexpected cached payload files'
+    package_environment = config['package_environment']
+    native = package_environment == 'native'
+    profile = json.loads((payload / 'snowflake.json').read_text())
+    if profile['environment'] != ('managed' if native else 'venv'):
+        raise ValueError('Lifecycle profile differs from the selected package environment')
+    receipt.update(mode=config['mode'], wheel_sha256=config['wheel_sha256'],
+                   package_environment=package_environment)
+    if custom is not None:
+        receipt['workload'] = custom
     wheel = payload / config['wheel_file']
     assert hashlib.sha256(wheel.read_bytes()).hexdigest(
     ) == config['wheel_sha256'], 'Candidate wheel changed during stage transfer'
@@ -109,24 +134,54 @@ try:
     dependencies = support.unpack(payload, wheelhouse)
     (evidence / 'dependency-manifest.json').write_text(
         json.dumps(dependencies, indent=2))
-    venv = local / 'venv'
-    with (evidence / 'venv.log').open('w') as log:
-        subprocess.run([sys.executable, '-m', 'venv',
-                        str(venv)], stdout=log, stderr=subprocess.STDOUT,
-                       check=True, timeout=60)
-    python = venv / 'bin/python'
+    if custom is not None:
+        assert custom['wheels'] == dependencies.get(
+            'workload_wheels', []) and set(custom['wheels']) <= set(
+                dependencies['wheels']), 'Workload dependency inventory differs'
+        helper_spec = importlib.util.spec_from_file_location(
+            'workload_tools', payload / 'wheel_mlops_workload.py')
+        tools = importlib.util.module_from_spec(helper_spec)
+        helper_spec.loader.exec_module(tools)
+        assert tools.workload_phases((payload / custom['file']).read_bytes(
+        )) == custom['phases'], 'Workload phase declaration differs'
+        tools.check_workload_wheels(
+            wheel, [wheelhouse / name for name in custom['wheels']])
+    lifecycle_source = payload / 'wheel_mlops_lifecycle.py'
+    lifecycle_spec = importlib.util.spec_from_file_location('lifecycle_helpers',
+                                                            lifecycle_source)
+    helpers = importlib.util.module_from_spec(lifecycle_spec)
+    lifecycle_spec.loader.exec_module(helpers)
+    python = sys.executable
+    baseline = None
+    if native:
+        baseline = evidence / 'pip-check-before.log'
+        helpers.capture_pip_check(python, '-I', baseline, timeout=60)
+        with (evidence / 'packages-before.json').open('w') as inventory:
+            subprocess.run([
+                sys.executable, '-I', '-m', 'pip', '--isolated', 'list',
+                '--format=json', '--disable-pip-version-check',
+            ], stdout=inventory, check=True, timeout=60)
+        support.claim_runtime(attempt)
+    else:
+        venv = local / 'venv'
+        with (evidence / 'venv.log').open('w') as log:
+            subprocess.run([python, '-I', '-m', 'venv', str(venv)],
+                           stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=60)
+        python = str(venv / 'bin/python')
+    extras = '[snowflake,pytorch]' if dependencies.get('pytorch') else '[snowflake]'
+    install = [python, '-I', '-m', 'pip', '--isolated', 'install',
+               '--no-index', '--find-links', str(wheelhouse), str(wheel) + extras]
+    if custom is not None:
+        install += [str(wheelhouse / name) for name in custom['wheels']]
     with (evidence / 'install.log').open('w') as log:
-        subprocess.run([
-            str(python), '-I', '-m', 'pip', '--isolated', 'install',
-            '--no-index', '--find-links',
-            str(wheelhouse),
-            str(wheel) + '[snowflake]'
-        ], stdout=log, stderr=subprocess.STDOUT, check=True, timeout=600)
-    with (evidence / 'pip-check.log').open('w') as log:
-        pip_check = subprocess.run(
-            [str(python), '-I', '-m', 'pip', '--isolated', 'check'], stdout=log,
-            stderr=subprocess.STDOUT, check=False, timeout=60)
-    receipt['pip_check_returncode'] = pip_check.returncode
+        subprocess.run(install, stdout=log, stderr=subprocess.STDOUT,
+                       check=True, timeout=600)
+    check_log = evidence / 'pip-check.log'
+    pip_returncode = helpers.capture_pip_check(python, '-I', check_log, timeout=60)
+    receipt['dependency_conflicts'] = helpers.pip_conflicts(check_log, baseline=baseline)
+    receipt['pip_check_returncode'] = int(
+        bool(receipt['dependency_conflicts']) or (not native and pip_returncode))
     child_code = """import json, os
 from pathlib import Path
 import snowflake.connector
@@ -138,7 +193,7 @@ try:
 finally: connection.close()
 """
     with (evidence / 'child-auth.stderr.log').open('w') as log:
-        child = subprocess.run([str(python), '-I', '-c', child_code],
+        child = subprocess.run([python, '-I', '-c', child_code],
                                stdout=subprocess.PIPE, stderr=log, text=True,
                                check=False, timeout=90)
     receipt['child_auth_returncode'] = child.returncode
@@ -154,7 +209,7 @@ finally: connection.close()
         receipt[
             'reason'] = 'Fresh-process authentication failed; inspect retained logs'
     if config['mode'] == 'preflight':
-        if pip_check.returncode:
+        if receipt['pip_check_returncode']:
             receipt['status'] = 'blocked'
             receipt[
                 'reason'] = 'Candidate dependencies are not satisfied; inspect pip-check.log'
@@ -163,10 +218,10 @@ finally: connection.close()
                 str(payload / 'wheel_mlops_lifecycle.py')
             ) + "); s=importlib.util.spec_from_file_location('lifecycle',p); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.check_install(Path(" + repr(
                 str(wheel)) + "), " + repr(
-                    config['expected_version']) + ", managed=True)))"
+                    config['expected_version']) + f", managed={native!r})))"
             with (evidence / 'candidate-admission.stderr.log').open('w') as log:
                 admission = subprocess.run(
-                    [str(python), '-I', '-c', check_code],
+                    [python, '-I', '-c', check_code],
                     stdout=subprocess.PIPE, stderr=log, text=True, check=False,
                     timeout=90, env=dict(os.environ, MPLBACKEND='Agg'))
             (evidence / 'candidate-admission.json').write_text(admission.stdout)
@@ -176,17 +231,21 @@ finally: connection.close()
             if admission.returncode:
                 receipt[
                     'reason'] = 'Candidate import/admission failed; inspect retained logs'
-    elif pip_check.returncode == 0 and child.returncode == 0:
+    elif receipt['pip_check_returncode'] == 0 and child.returncode == 0:
         spec = importlib.util.spec_from_file_location(
             'platform_lifecycle', payload / 'wheel_mlops_platform.py')
         runner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runner)
+        options = {}
+        if custom is not None and config['mode'] == 'lifecycle':
+            options['workload'] = payload / custom['file']
         result = runner.run_notebook(
             config=payload / 'snowflake.json', wheel=wheel,
             expected_version=config['expected_version'],
             output_dir=evidence / 'lifecycle', python_executable=python,
-            attempt=attempt,
-            phase='negative' if config['mode'] == 'negative' else None)
+            attempt=attempt, pip_check_baseline=baseline,
+            phase='negative' if config['mode'] == 'negative' else None,
+            **options)
         receipt['lifecycle'] = result
         receipt['status'] = (result.get('summary')
                              or {}).get('status', 'failed')
@@ -231,10 +290,16 @@ print(json.dumps(receipt, default=str))
 if receipt['status'] != 'passed':
     summary = (receipt.get('lifecycle') or {}).get('summary') or {}
     phases = summary.get('phases', {})
+    custom = config.get('workload')
+    expected_phases = {
+        'platform-prerequisite', *custom['phases']
+    } if custom else {'fit', 'score', 'evaluate', 'negative'}
     engine_passed = (
-        config.get('mode') == 'lifecycle'
-        and set(phases) == {'fit', 'score', 'evaluate', 'negative'} and all(
-            phase.get('status') == 'passed' and phase.get('returncode') == 0
+        config.get('mode') == 'lifecycle' and set(phases) == expected_phases
+        and all(
+            phase.get('status') == 'passed' and phase.get('returncode') == 0 and
+            (custom is None
+             or phase.get('workload', {}).get('sha256') == custom['sha256'])
             for phase in phases.values()))
     if not engine_passed:
         raise RuntimeError('Lifecycle prerequisite/test is ' +

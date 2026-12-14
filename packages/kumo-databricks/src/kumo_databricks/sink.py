@@ -146,13 +146,10 @@ class DatabricksSinkBackend(FileStoreRouting, _DatabricksTables):
     """Writes artifacts to Delta tables, staged through the schema's volume.
 
     Args:
-        identity: Fallback identity for connectors that name none.
+        identity: Principal used for all connections opened by this backend.
     """
 
     source_type = DataSourceType.DATABRICKS
-
-    _default_hint = ('LocalBackend(sinks={DataSourceType.DATABRICKS: '
-                     'DatabricksSinkBackend(identity=identity)})')
 
     def holds_files(self, connector: SourceConnector, path: str) -> bool:
         return is_volume_path(path)

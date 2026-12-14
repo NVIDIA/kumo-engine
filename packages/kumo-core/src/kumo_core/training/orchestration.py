@@ -68,7 +68,6 @@ class ResolvedTrainingInput:
 class CallableTrainingOptions:
     random_state_seed: int | None = None
     debug: bool = False
-    overwrite_train_table_edge: bool = False
     analyze: bool = True
     refit_trainval: bool | None = None
     refit_full: bool | None = None
@@ -293,7 +292,6 @@ def _create_auto_trainer(
         checkpoint_path=checkpoint_path,
         checkpoint_encoder_dir=checkpoint_encoder_dir,
         home_dir=training_input.home_dir,
-        overwrite_train_table_edge=options.overwrite_train_table_edge,
         diskgraph_task_dataset_bundle_dir=(
             training_input.task_dataset_bundle_dir),
     )

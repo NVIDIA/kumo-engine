@@ -7,12 +7,39 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECK_OSS_READINESS = REPO_ROOT / "scripts" / "check_oss_readiness.sh"
 CHILD_CHECKS = (
     ("check_public_references.py", "KUMO_TEST_PUBLIC_STATUS"),
     ("check_dead_code.sh", "KUMO_TEST_DEAD_STATUS"),
 )
+
+
+def test_workflow_tests_its_own_revision_before_scanning_the_pr_head() -> None:
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/oss-readiness.yml").read_text())
+    steps = workflow["jobs"]["repository-checks"]["steps"]
+    checkouts = [(index, step) for index, step in enumerate(steps)
+                 if step.get("uses", "").startswith("actions/checkout@")]
+    (test_index, test_checkout), (scan_index, scan_checkout) = checkouts
+
+    # A newer workflow can name tests that do not exist on an older PR head.
+    assert test_checkout["with"]["ref"] == "${{ github.sha }}"
+    for name in ("Test repository readiness checks",
+                 "Test the Engine runner pool without AWS"):
+        index = next(i for i, step in enumerate(steps) if step["name"] == name)
+        assert test_index < index < scan_index
+
+    assert scan_checkout["if"] == "github.event_name == 'pull_request'"
+    assert scan_checkout["with"]["ref"] == (
+        "${{ github.event.pull_request.head.sha }}")
+    assert scan_checkout["with"]["persist-credentials"] is False
+    assert scan_checkout["with"]["fetch-depth"] == 0
+    assert scan_index < next(
+        i for i, step in enumerate(steps)
+        if step["name"] == "Check public references and all configured Python code")
 
 
 def _test_scripts(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:

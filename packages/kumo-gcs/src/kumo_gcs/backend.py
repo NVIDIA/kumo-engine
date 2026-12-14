@@ -9,7 +9,7 @@ from kumo_core.sources.object_store_sessions import (
     ObjectStorePaths,
     ObjectStoreSessions,
 )
-from kumo_core.sources.principals import IdentityRef, Principal
+from kumo_core.sources.principals import Principal
 from kumo_core.sources.types import ReadMode
 from kumo_gcs.session import GCS_NAMESPACE, _gcs_session_for, _live_token
 from kumoapi.data_source import (
@@ -39,10 +39,8 @@ class GCSSessions(ObjectStoreSessions):
     has gone stale -- see :func:`_live_token`.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an identity ID or the name it was created
-            under. Unset is the common case, and the one the ambient
-            credential chain serves.
+        identity: Principal used for all connections opened by this backend.
+            Use an ambient principal for runtime credential discovery.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a table contributes. Defaults to
             Google Cloud Storage; name a compatible service explicitly, or its
@@ -65,9 +63,8 @@ class GCSSessions(ObjectStoreSessions):
         from .source_access import source_access
 
         config = self._target_config(connector)
-        principal = self._principal(connector)
-        credentials = (_gcs_session_for(principal)
-                       if principal is not None else None)
+        principal = self._identity
+        credentials = _gcs_session_for(principal)
         if isinstance(credentials, fs.GcsFileSystem):
             if getattr(config, 'requester_pays_project', None) is not None:
                 raise ValueError('A prebuilt GcsFileSystem cannot send '
@@ -101,9 +98,8 @@ class GCSSessions(ObjectStoreSessions):
                 f"'userProject' a requester-pays bucket needs on every "
                 f"request. Unset requester_pays_project, or read from a "
                 f"bucket its owner pays for.")
-        principal = self._principal(connector)
-        session = (_gcs_session_for(principal)
-                   if principal is not None else None)
+        principal = self._identity
+        session = _gcs_session_for(principal)
         if isinstance(session, fs.GcsFileSystem):
             return session
         if session is None:
@@ -117,14 +113,13 @@ class GCSSourceBackend(GCSSessions, ObjectStoreSourceBackend):
     r"""Resolves source tables by reading Google Cloud Storage in this
     process.
 
-    Install with ``pip install 'kumoai-studio[gcs]'``. Without a named identity,
-    reads use Application Default Credentials. Arrow serves metadata and
+    Install with ``pip install 'kumo-engine[gcs]'``. Ambient principals use
+    Application Default Credentials. Arrow serves metadata and
     the shared downloader handles native and SDK transfers.
 
     Args:
-        identity: A fallback identity, used only for connectors that name none
-            themselves. Accepts an :class:`~kumoai_studio.identity.Identity`, an
-            identity ID, or the name it was created under.
+        identity: Principal used for all connections opened by this backend.
+            Use an ambient principal for runtime credential discovery.
         storage_namespace: The storage system this process reaches, recorded
             in every graph coordinate a GCS table contributes. Defaults to
             Google Cloud Storage.
@@ -132,12 +127,11 @@ class GCSSourceBackend(GCSSessions, ObjectStoreSourceBackend):
             store offers only ``streamed``, so this exists to assert that.
 
     Example:
-        >>> import kumoai_studio as kumo  # doctest: +SKIP
-        >>> from kumo_gcs import GCSSourceBackend  # doctest: +SKIP
-        >>> kumo.set_backend(kumo.LocalBackend(  # doctest: +SKIP
-        ...     sources={kumo.DataSourceType.GCS: GCSSourceBackend()}))
-        >>> events = kumo.GCSConnector(  # doctest: +SKIP
-        ...     name='events', root_dir='gs://company-data/events/')
+        >>> from kumo_core.sources.principals import Principal
+        >>> from kumoapi.data_source import GCSIdentityConfig, GoogleAmbientAuthentication
+        >>> principal = Principal('ambient', GCSIdentityConfig(
+        ...     authentication=GoogleAmbientAuthentication()), None)
+        >>> backend = GCSSourceBackend(identity=principal)
     """
 
     source_type = DataSourceType.GCS
@@ -148,7 +142,7 @@ class GCSSourceBackend(GCSSessions, ObjectStoreSourceBackend):
 
     def __init__(
         self,
-        identity: Optional[IdentityRef] = None,
+        identity: Principal,
         storage_namespace: Optional[str] = None,
         mode: Optional[ReadMode] = None,
     ) -> None:

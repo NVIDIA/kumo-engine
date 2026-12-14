@@ -1,4 +1,4 @@
-sagemaker==2.253.0
+sagemaker==2.257.2
 pytz>=2025.2
 nbconvert>=7,<8
 nbformat>=5,<6

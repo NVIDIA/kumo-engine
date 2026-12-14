@@ -12,6 +12,8 @@ from pathlib import Path
 
 POLICY_PATHS = frozenset({
     ".github/workflows/transaction-blueprint.yml",
+    "packages/diskgraph/pyproject.toml",
+    "packages/diskgraph/diskgraph-pybind/diskgraph_build_backend.py",
     ".github/workflows/linting.yml",
     "scripts/transaction_ci_paths.py",
     "scripts/check_license_headers.py",

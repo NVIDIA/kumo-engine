@@ -74,6 +74,7 @@ from kumoapi.typing import check_prediction_precision
 from typing_extensions import Self
 
 from kumo.engine import _deps as dependency
+from kumo.engine._artifact_repository import ArtifactHandle
 from kumo.engine._data_summaries import (
     snapshot_summaries,
     split_summaries,
@@ -1383,7 +1384,13 @@ class Trainer:
                 bundle_task_type(warm_start_artifacts),
             )
         _validate_model_plan(model_plan, workflow, train_table)
-        materialized = self._materialize_training(workflow, train_table,
+        from kumo.engine._compute_cluster import compute_cluster
+
+        cluster = compute_cluster()
+        sampling_table = train_table
+        if cluster is not None and train_table._ingested_path is None:
+            sampling_table = cluster.ingest(train_table, snapshot, f'tt-{run_id}')
+        materialized = self._materialize_training(workflow, sampling_table,
                                                   run_dir, effective_plan)
         tracking.start(lambda: fit_spec(FitContext(
             query=train_table.query,
@@ -1397,7 +1404,9 @@ class Trainer:
             scoring_defaults.binary_classification_threshold)
         training_result, fit_mode, holdout_counts = self._train(
             materialized, workflow, train_table, run_dir, run_id,
-            warm_start_artifacts, threshold, events)
+            warm_start_artifacts, threshold, events,
+            sampling_handle=sampling_table.artifact_handle
+            if cluster is not None else None)
         _collect_garbage('fit')
         return self._finish_fit(
             training_result,
@@ -1426,9 +1435,12 @@ class Trainer:
     def _materialize_training(self, workflow: TrainingWorkflowRequest,
                               train_table: TrainingTable, run_dir: Path,
                               effective_plan: ModelPlan) -> Any:
-        from kumo_core.training.table import GeneratedTrainTableResult
+        from kumo_core.training.table import (
+            TrainTableIngestResult,
+            ingest_train_table,
+        )
         from kumo_core.training.workflow import (
-            materialize_generated_training_task,
+            materialize_ingested_training_task,
         )
 
         ingest_tt_id = f'tt-{workflow.run_id}'
@@ -1454,16 +1466,18 @@ class Trainer:
             self._embedding_models, task_dataset.feature_schema,
             effective_plan.column_processing.encoder_overrides)
         run_dir.mkdir(parents=True, exist_ok=True)
-        materialized = materialize_generated_training_task(
-            workflow,
-            task_dataset,
-            GeneratedTrainTableResult(
-                train_table_path=str(train_table.train_table_path),
-                manifest_path=str(train_table.manifest_path),
+        if train_table._ingested_path is not None:
+            ingested = TrainTableIngestResult(
+                str(train_table._ingested_path),
+                str(train_table._ingested_path / 'manifest.json'))
+        else:
+            ingested = ingest_train_table(
                 staging_dir=str(train_table.staging_dir),
-            ),
-            tt_id=ingest_tt_id,
-        )
+                index_path=workflow.prepared_graph.index_path,
+                tt_id=ingest_tt_id,
+            )
+        materialized = materialize_ingested_training_task(
+            workflow, task_dataset, ingested)
         if (materialized.task.split.stage_counts.get('test') == 0
                 and not materialized.task.task_type.is_link_pred):
             raise ValueError('The test split is empty: shorten the query '
@@ -1474,7 +1488,8 @@ class Trainer:
         self, materialized: Any, workflow: TrainingWorkflowRequest,
         train_table: TrainingTable, run_dir: Path, run_id: str,
         warm_start_artifacts: Optional[Mapping[str, str]],
-        threshold: Optional[float], events: EventEmitter
+        threshold: float | None, events: EventEmitter,
+        sampling_handle: ArtifactHandle | None = None,
     ) -> Tuple[TrainingResult, Optional[str], Optional[Dict[str, Any]]]:
         from kumo_core.training.orchestration import (
             CallableTrainingOptions,
@@ -1483,6 +1498,7 @@ class Trainer:
         )
         from kumo_core.types import TaskType
 
+        from kumo.engine._compute_cluster import compute_cluster
         from kumo.engine.trainer._runtime import local_training_bindings
 
         training_input = ResolvedTrainingInput(
@@ -1495,12 +1511,23 @@ class Trainer:
         edges = target_edges(train_table.staging_dir)
         unbinned = (TaskType(workflow.query.task_type).has_numerical_target
                     and len(edges) < 2)
+        bindings = local_training_bindings(
+            training_input, run_name=run_id,
+            embedding_models=self._embedding_models,
+            accelerator=self._accelerator, instrumentation=events)
+        cluster = compute_cluster()
+        if cluster is not None:
+            from kumo_core.training.runtime import (
+                LocalDiskgraphTrainingRuntime,
+            )
+
+            from kumo.engine._sampling import sampling_context
+
+            bindings.runtime.diskgraph_runtime = LocalDiskgraphTrainingRuntime(
+                functools.partial(sampling_context, cluster, sampling_handle))
         result = run_callable_training(
             training_input,
-            bindings=local_training_bindings(
-                training_input, run_name=run_id,
-                embedding_models=self._embedding_models,
-                accelerator=self._accelerator, instrumentation=events),
+            bindings=bindings,
             options=CallableTrainingOptions(
                 binary_classification_threshold=threshold,
                 target_edges=edges),
@@ -1784,7 +1811,13 @@ class Trainer:
         )
         from kumo_core.types import TaskType
 
+        from kumo.engine._compute_cluster import compute_cluster
+        from kumo.engine._sampling import prediction_runtime
         from kumo.engine.trainer._provenance import count_edges
+
+        cluster = compute_cluster()
+        if cluster is not None and num_workers != 1:
+            raise ValueError("Cluster sampling requires prediction num_workers=1.")
 
         training_result = self._fitted('predict')
         enabled = bool(explanations)
@@ -1833,6 +1866,10 @@ class Trainer:
         materialized, timestamps = _materialize_prediction(
             prediction_table, snapshot, parsed, native_graph, run_id, run_dir,
             task_options)
+        sampling_runtime = (
+            None if cluster is None else prediction_runtime(
+                cluster, snapshot, prediction_table, materialized)
+        )
         model_dir = str(
             _stage_model_bundle(
                 training_result.artifact_paths,
@@ -1871,6 +1908,7 @@ class Trainer:
             encoders=encoders,
             accelerator=self._accelerator,
             count_edges=count_edges(training_result.manifest, task_type),
+            diskgraph_runtime=sampling_runtime,
         )
 
         result = PredictionResult(selection, artifact_type,

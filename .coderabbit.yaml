@@ -87,6 +87,7 @@ reviews:
     ignore_usernames:
       - "dependabot[bot]"
       - "github-actions[bot]"
+      - "nv-kumo-engine-cve-bot[bot]"
 
   finishing_touches:
     docstrings:

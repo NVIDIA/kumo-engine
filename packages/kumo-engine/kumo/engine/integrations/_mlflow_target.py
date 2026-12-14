@@ -195,9 +195,7 @@ def _workspace_host() -> Optional[str]:
 
 
 def _principal(identity: Any) -> Any:
-    from kumo_core.sources.principals import store
-
-    return None if identity is None else store.get(identity.slug)
+    return None if identity is None else identity.principal
 
 
 def _databricks(connector: Any) -> Target:

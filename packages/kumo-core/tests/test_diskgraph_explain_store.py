@@ -5,7 +5,6 @@
 import json
 from types import SimpleNamespace
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -51,7 +50,7 @@ def test_collector_serializes_unencoded_temporal_columns(tmp_path):
     collector = SubgraphCollector(TaskType.REGRESSION, str(tmp_path),
                                   formats=['nested_json'])
     collector.format_subgraph_json(
-        batch, ['event-1'], {'events': frame}, {}, TrainingStage.TEST, store,
+        batch, pa.array(['event-1']), {'events': frame}, {}, TrainingStage.TEST, store,
         SimpleNamespace(get_foreign_keys=lambda _: []), torch.nn.Identity())
     output = json.loads((tmp_path / 'test/nested_json/0.json').read_text())
     columns = {column['name']: column for column in output['cols']}
@@ -79,14 +78,14 @@ def test_collector_tolerates_unreached_temporal_table(tmp_path):
     store = make_diskgraph_feature_store({name: frame
                                    for name in schemas}, schemas)
     batch = HeteroData()
-    batch['lots'].pkey = np.array(['lot-1'], dtype=object)
+    batch['lots'].pkey = pa.array(['lot-1'])
     batch['lots'].tf = TensorFrame({}, {}, num_rows=1)
     batch['lots'].time = torch.tensor([1_767_312_000_000_000_000])
     batch['lots'].batch = torch.tensor([0])
     batch['lots'].batch_size = 1
     batch['lots'].input_id = torch.tensor([0])
     batch['bids'].n_id = torch.empty(0, dtype=torch.long)
-    batch['bids'].pkey = np.array([], dtype=object)
+    batch['bids'].pkey = pa.nulls(0)
     batch['bids'].tf = TensorFrame({}, {}, num_rows=0)
     batch['bids'].batch = torch.empty(0, dtype=torch.long)
     datamodule = SimpleNamespace(data=(

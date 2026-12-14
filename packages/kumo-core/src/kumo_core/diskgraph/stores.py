@@ -247,8 +247,25 @@ def iter_primary_key_batches(
     stop: int,
     batch_size: int = 50_000,
     engine: Any | None = None,
-) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Yield canonical node IDs and primary keys without graph sampling."""
+) -> Iterator[tuple[np.ndarray, pa.Array]]:
+    """Yield canonical node IDs and typed Arrow primary keys without sampling.
+
+    Args:
+        index_path: DiskGraph index directory.
+        table_name: Table containing the primary keys.
+        start: First physical node ID to read.
+        stop: Exclusive physical node ID bound.
+        batch_size: Maximum rows yielded per batch.
+        engine: Existing feature engine, or None to create one.
+
+    Yields:
+        Canonical node IDs and their primary keys, retaining the Arrow key type.
+
+    Raises:
+        ValueError: If the range or batch size is invalid.
+        KeyError: If the table has no primary-key column.
+        RuntimeError: If decimal values or the canonical-node mask are invalid.
+    """
     if start < 0 or stop < start:
         raise ValueError('primary-key range must satisfy 0 <= start <= stop')
     if batch_size <= 0:
@@ -292,7 +309,7 @@ def iter_primary_key_batches(
                     f"DiskGraph returned an invalid canonical-node mask for "
                     f"'{table_name}': {canonical.shape}")
             yield (np.asarray(node_ids, dtype=np.uint64)[canonical],
-                   batch.to_pandas().to_numpy(copy=False)[canonical])
+                   batch.filter(pa.array(canonical)))
 
 
 class DiskgraphFeatureStore(FeatureStore):

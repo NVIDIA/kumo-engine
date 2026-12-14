@@ -9,7 +9,12 @@ from azure.identity import AzureAuthorityHosts
 from kumo_adls import client as client_module
 from kumo_adls import session
 from kumo_core.sources.principals import Principal
-from kumoapi.data_source import ADLSIdentityConfig, AzureCloud
+from kumoapi.data_source import (
+    ADLSAmbientIdentityConfig,
+    ADLSIdentityConfig,
+    AzureCloud,
+)
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 
 @pytest.fixture(autouse=True)
@@ -55,8 +60,10 @@ def test_ambient_identity_session_reuse_and_cleanup(monkeypatch):
     factory = Mock()
     monkeypatch.setattr(session, 'DefaultAzureCredential', credential_factory)
     monkeypatch.setattr(client_module, 'DataLakeServiceClient', factory)
-    first = session.session_for(None, 'companylake', 'dfs.core.windows.net')
-    assert session.session_for(None, 'companylake',
+    first = session.session_for(
+        AMBIENT_PRINCIPAL, "companylake", "dfs.core.windows.net"
+    )
+    assert session.session_for(AMBIENT_PRINCIPAL, 'companylake',
                                'dfs.core.windows.net') is first
     credential_factory.assert_called_once()
     factory.assert_called_once_with(
@@ -111,7 +118,7 @@ def test_ambient_session_uses_common_storage_audience(monkeypatch, cloud,
     monkeypatch.setattr(session, 'DefaultAzureCredential', credential_factory)
     monkeypatch.setattr(client_module, 'DataLakeServiceClient', client_factory)
 
-    session.session_for(None, 'companylake', suffix)
+    session.session_for(AMBIENT_PRINCIPAL, 'companylake', suffix)
 
     credential_factory.assert_called_once_with(authority=authority)
     client_factory.assert_called_once_with(
@@ -130,8 +137,8 @@ def test_cleanup_failure_does_not_leave_other_sessions_open(
     credential_factory = Mock(side_effect=credentials)
     monkeypatch.setattr(session, 'DefaultAzureCredential', credential_factory)
     monkeypatch.setattr(client_module, 'DataLakeServiceClient', factory)
-    session.session_for(None, 'firstlake', 'dfs.core.windows.net')
-    session.session_for(None, 'otherlake', 'dfs.core.windows.net')
+    session.session_for(AMBIENT_PRINCIPAL, 'firstlake', 'dfs.core.windows.net')
+    session.session_for(AMBIENT_PRINCIPAL, 'otherlake', 'dfs.core.windows.net')
     resource = clients[0] if failing_resource == 'client' else credentials[0]
     resource.close.side_effect = RuntimeError('already closed')
 
@@ -150,6 +157,40 @@ def test_client_construction_failure_releases_engine_owned_credential(
     monkeypatch.setattr(session, 'create_client',
                         Mock(side_effect=RuntimeError('construction failed')))
     with pytest.raises(RuntimeError, match='construction failed'):
-        session.session_for(None, 'companylake', 'dfs.core.windows.net')
+        session.session_for(AMBIENT_PRINCIPAL, 'companylake', 'dfs.core.windows.net')
     credential.close.assert_called_once()
     assert not session._SESSIONS
+
+
+@pytest.mark.parametrize('cloud,suffix,authority', CLOUD_CASES)
+def test_ambient_cloud_constraint_rejects_other_endpoints(
+        monkeypatch, cloud, suffix, authority):
+    principal = Principal('ambient-constrained',
+                          ADLSAmbientIdentityConfig(cloud=cloud), None)
+    factory = Mock()
+    monkeypatch.setattr(session, 'DefaultAzureCredential', factory)
+    other_suffix = next(value[0] for key, value in session.CLOUDS.items()
+                        if key != cloud)
+
+    with pytest.raises(ValueError, match='identity cloud'):
+        session.credential_for(principal, other_suffix)
+    factory.assert_not_called()
+
+    session.credential_for(principal, suffix)
+    factory.assert_called_once_with(authority=authority)
+
+
+@pytest.mark.parametrize('cloud', [None, *AzureCloud])
+def test_ambient_probe_uses_configured_or_public_authority(monkeypatch, cloud):
+    credential = Mock()
+    credential.__enter__ = Mock(return_value=credential)
+    credential.__exit__ = Mock()
+    factory = Mock(return_value=credential)
+    monkeypatch.setattr(session, 'DefaultAzureCredential', factory)
+    principal = Principal('ambient', ADLSAmbientIdentityConfig(cloud=cloud), None)
+    expected = AzureCloud.PUBLIC if cloud is None else cloud
+
+    session.probe(principal)
+
+    factory.assert_called_once_with(authority=session.CLOUDS[expected][2])
+    credential.get_token.assert_called_once_with('https://storage.azure.com/.default')

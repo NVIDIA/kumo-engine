@@ -2,5 +2,5 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # Host submission client; notebook dependencies use their separate staged inventory.
-snowflake-connector-python==4.6.0
-cryptography==49.0.0
+snowflake-connector-python==4.8.1
+cryptography==50.0.0

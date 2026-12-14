@@ -28,18 +28,22 @@ function rate(v) {
 }
 const share = v => fixed(100 * v, 1) + '%';
 
+const classCutoff = (card, cls, i) =>
+  cls.name === card.classes[0].name ? i : card.grid.length - 1 - i;
+
 /* Rates and texts at grid cutoff i of a class, from its [tp, fp, fn, tn]. */
 function cutoffAt(card, cls, i) {
   const counts = cls.counts[i], [tp, fp, fn, tn] = counts, n = tp + fp + fn + tn;
   const at = {counts, flagged: (tp + fp) / n, precision: tp + fp ? tp / (tp + fp) : 1,
     recall: tp + fn ? tp / (tp + fn) : 0, fpr: fp + tn ? fp / (fp + tn) : 1};
+  const trueIndex = classCutoff(card, cls, i);
   return Object.assign(at, {
     cells: counts.map(c => c.toLocaleString('en-US') + ' \u00b7 ' + share(c / n)),
     strip: [['precision', rate(at.precision)], ['recall', rate(at.recall)], ['accuracy', rate((tp + tn) / n)],
       ['flagged', share(at.flagged)], ['F1', rate(2 * tp / (2 * tp + fp + fn || 1))]],
     /* The score histogram's axis is True_PROB, so the cutoff line names the
        value on that axis. */
-    line_callout: 'cutoff ' + card.grid_text[cls.name === card.classes[0].name ? i : card.grid.length - 1 - i]});
+    true_probability: card.grid[trueIndex], line_callout: 'cutoff ' + card.grid_text[trueIndex]});
 }
 
 /* The class's curve through every grid cutoff, at two decimals. */
@@ -157,7 +161,7 @@ function refNote(c, kind, cls) {
 KX.cards.cutoff = (parent, card, ctx) => {
   const cut = {}, byName = {};
   for (const c of card.classes) {
-    cut[c.name] = card.default;
+    cut[c.name] = classCutoff(card, c, card.default);
     const flagged = c.counts.map(([tp, fp, fn, tn]) => (tp + fp) / (tp + fp + fn + tn));
     const gaps = flagged.map(f => Math.abs(f - c.share));
     /* The preset stop flags the share closest to the class's own share. */
@@ -176,9 +180,12 @@ KX.cards.cutoff = (parent, card, ctx) => {
     input.id = ctx.host.id + '-cutoff';
     label.htmlFor = input.id;
     const tickBox = H('div', 'kx-ticks', range);
-    for (const i of [0, 25, 50, 75, 100]) {
-      H('span', i === card.default ? 'kx-default' : null, tickBox, card.grid_text[i]).style.left = i + '%';
-    }
+    const ticks = [0, 0.25, 0.5, 0.75, 1].map(t => {
+      const index = card.grid.indexOf(t);
+      const tick = H('span', null, tickBox, card.grid_text[index]);
+      tick.style.left = (100 * index / (card.grid.length - 1)) + '%';
+      return {index, tick};
+    });
     const value = H('span', 'kx-cut', row);
     const ctl = H('div', 'kx-ctl-row', box);
     const stops = H('div', 'kx-group', ctl);
@@ -196,8 +203,9 @@ KX.cards.cutoff = (parent, card, ctx) => {
     const stopButtons = [];
     const renderStops = cls => {
       stopButtons.splice(0).forEach(b => b.remove());
-      const items = [{index: card.default, extra: null}];
-      if (cls.preset !== card.default) {
+      const defaultIndex = classCutoff(card, cls, card.default);
+      const items = [{index: defaultIndex, extra: null}];
+      if (cls.preset !== defaultIndex) {
         items.push({index: cls.preset, extra: share(cutoffAt(card, cls, cls.preset).flagged) + ' flagged'});
       }
       for (const item of items) {
@@ -215,6 +223,9 @@ KX.cards.cutoff = (parent, card, ctx) => {
       input.setAttribute('aria-valuetext', card.grid_text[index]);
       range.style.setProperty('--kx-fill', `calc(9px + (100% - 18px) * ${index / (card.grid.length - 1)})`);
       value.textContent = card.grid_text[index];
+      for (const {index: tickIndex, tick} of ticks) {
+        tick.classList.toggle('kx-default', tickIndex === classCutoff(card, cls, card.default));
+      }
       classButtons.forEach((b, i) => b.setAttribute('aria-pressed', String(card.classes[i].name === state.cls)));
       renderStops(cls);
       stopButtons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.index) === index)));
@@ -274,11 +285,7 @@ function histogramView(host, width, view, ctx) {
   const maxCount = Math.max(...totals);
   const state = ctx.state.get('cutoff'), cutoff = ctx.cards.cutoff;
   const at = state && cutoff ? cutoffAt(cutoff, cutoff.classes.find(cl => cl.name === state.cls), state.cut[state.cls]) : null;
-  let pos = null;
-  if (at) {
-    const t = cutoff.grid[state.cut[state.cls]];
-    pos = state.cls === cutoff.classes[0].name ? t : 1 - t;
-  }
+  const pos = at ? at.true_probability : null;
   const lo = Math.min(edges[0], pos === null ? edges[0] : pos);
   const hi = Math.max(edges[edges.length - 1], pos === null ? 0 : pos);
   const c = curves(host, width, {height: 300, xDomain: [lo, hi],

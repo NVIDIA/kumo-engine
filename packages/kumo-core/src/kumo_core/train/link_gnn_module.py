@@ -443,10 +443,17 @@ class LinkGNNLightningModule(BaseLinkLightningModule):
             score, rhs_pred_index_mat = self.get_rhs_pred_index_mat(
                 None, lhs_emb, exclude_rhs_index, exclude_lhs_batch)
             self.update_metrics(
-                stage, valid_rhs[rhs_pred_index_mat]
-                if valid_rhs is not None else rhs_pred_index_mat,
-                (lhs_y_batch, valid_rhs[rhs_y_index] if valid_rhs is not None
-                 else rhs_y_index), edge_label_weight=edge_weight)
+                stage,
+                valid_rhs[rhs_pred_index_mat]
+                if valid_rhs is not None
+                else rhs_pred_index_mat,
+                (
+                    lhs_y_batch,
+                    valid_rhs[rhs_y_index] if valid_rhs is not None else rhs_y_index,
+                ),
+                edge_label_weight=edge_weight,
+                batch=batch,
+            )
 
         if self.eval_top_k > 0:
             eval_top_k = min(self.eval_top_k, self.mips_index.num_keys)

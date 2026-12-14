@@ -14,6 +14,7 @@ from kumo_adls.backend import ADLSSourceBackend
 from kumo_adls.range_cache import MAX_BYTES, MAX_ENTRIES, RangeBytes
 from kumo_adls.sdk_filesystem import ADLSFileSystem
 from kumo_core.sources.errors import TransientSourceError
+from sources.identities import AMBIENT_ADLS_PRINCIPAL as AMBIENT_PRINCIPAL
 
 AUTHORITY = 'curated@companylake.dfs.core.windows.net'
 PATH = AUTHORITY + '/orders/events.parquet'
@@ -59,7 +60,7 @@ def test_reopened_file_checks_properties_and_changed_etag_misses(
 
 def test_open_snapshot_can_reuse_old_bytes_but_identity_guard_rejects_mutation(
         service, connector, cache, tmp_path):
-    reader, name = ADLSSourceBackend()._reader(connector(), 'events')
+    reader, name = ADLSSourceBackend(AMBIENT_PRINCIPAL)._reader(connector(), 'events')
     fs = reader.filesystem.handler.fs
     found = reader._objects(name, PATH)
     identities = reader._identities(found, 1)

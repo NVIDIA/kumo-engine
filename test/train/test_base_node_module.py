@@ -7,12 +7,18 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pandas as pd
 import pytest
 import torch
+from kumo_core.encoders.target import MultiCategoricalTargetEncoder
+from kumo_core.encoders.tensor_mapper import MultiCategoricalTensorMapper
 from kumo_core.io import filesystem as fsutil
 from kumo_core.train.base_module import BaseLightningModule
 from kumo_core.train.base_node_module import BaseNodeLightningModule
 from kumo_core.train.loss import loss_resolver
+from kumo_core.train.trainer import (
+    create_multilabel_classification_prediction_output,
+)
 from kumo_core.types import TaskType
 from kumoapi.train import TrainingStage
 from pytorch_lightning.trainer.states import TrainerFn
@@ -76,6 +82,7 @@ def test_calibration_uses_registered_filesystem_for_adls_checkpoint(
         monkeypatch):
     monkeypatch.setattr(BaseNodeLightningModule, '__abstractmethods__', set())
     module = BaseNodeLightningModule(TaskType.BINARY_CLASSIFICATION)
+    module.setup(TrainerFn.TESTING)
     calibrator = torch.nn.Identity()
     calibrator.is_supported = True
     calibrator.is_fitted = False
@@ -108,7 +115,7 @@ def test_calibration_uses_registered_filesystem_for_adls_checkpoint(
             open_mock,
             patch.object(fsutil, 'makedirs') as makedirs_mock,
     ):
-        module.evaluation_epoch_end(TrainingStage.TEST, [])
+        module.evaluation_epoch_end(TrainingStage.TEST, [outputs])
 
     assert [call.args[1] for call in open_mock.call_args_list] == ['rb', 'wb']
     target.seek(0)
@@ -121,6 +128,99 @@ def test_calibration_uses_registered_filesystem_for_adls_checkpoint(
     assert calibrator.reliability_diagram.call_args.args[-1] == (
         'abfss://data@account.dfs.core.windows.net/jobs/version_0/'
         'calibration/reliability_diagram_test.png')
+
+
+def test_calibrated_metrics_update_in_evaluated_batch_sizes(monkeypatch):
+    monkeypatch.setattr(BaseNodeLightningModule, '__abstractmethods__', set())
+    module = BaseNodeLightningModule(TaskType.BINARY_CLASSIFICATION)
+    module.setup(TrainerFn.TESTING)
+    calibrator = torch.nn.Identity()
+    calibrator.is_supported = True
+    calibrator.is_fitted = True
+    calibrator.reliability_diagram = Mock()
+    module.calibrator = calibrator
+    module._trainer = SimpleNamespace(
+        ckpt_path='/jobs/version_0/checkpoints/best.ckpt',
+        state=SimpleNamespace(fn=None),
+    )
+    monkeypatch.setattr(module, 'log_epoch', Mock())
+    # Evaluation batches of size 3, as after a `handle_gpu_oom` retry halved
+    # the batch size; the final batch is partial.
+    logits = torch.linspace(-2.0, 2.0, 10).view(-1, 1)
+    target = torch.tensor([0., 1.]).repeat(5).view(-1, 1)
+    step_outputs = [{
+        'logits': batch_logits,
+        'target': batch_target,
+    } for batch_logits, batch_target in zip(logits.split(3), target.split(3))]
+
+    with (
+            patch.object(fsutil, 'makedirs'),
+            patch.object(module, 'update_metrics',
+                         wraps=module.update_metrics) as update_mock,
+    ):
+        module.evaluation_epoch_end(TrainingStage.TEST, step_outputs)
+
+    assert [call.args[1].size(0)
+            for call in update_mock.call_args_list] == [3, 3, 3, 1]
+    assert torch.equal(
+        torch.cat([call.args[1] for call in update_mock.call_args_list]),
+        logits)
+
+
+_THRESHOLDED_METRICS = ['acc', 'precision', 'recall', 'f1']
+# Every macro metric differs between a 0.5 and a 0.7 cutoff, and each label
+# has a predicted and an actual positive at both.
+_MULTILABEL_PROB = torch.tensor([[0.90, 0.80], [0.60, 0.55], [0.65, 0.30],
+                                 [0.20, 0.75]])
+_MULTILABEL_TARGET = torch.tensor([[1, 1], [0, 1], [1, 0], [0, 0]])
+
+
+@pytest.mark.parametrize('threshold, expected', [
+    (0.5, dict(acc=0.75, precision=2 / 3, recall=1.0, f1=0.8)),
+    (0.7, dict(acc=0.625, precision=0.75, recall=0.5, f1=7 / 12)),
+])
+def test_multilabel_metrics_match_published_predictions(monkeypatch, threshold,
+                                                        expected):
+    monkeypatch.setattr(BaseNodeLightningModule, '__abstractmethods__', set())
+    target_encoder = MultiCategoricalTargetEncoder(
+        MultiCategoricalTensorMapper(category_counts=[['A', 1], ['B', 1]],
+                                     sep='|'))
+    # Multilabel `compute_metrics` requires `ap_macro`.
+    module = BaseNodeLightningModule(
+        TaskType.MULTILABEL_CLASSIFICATION, target_encoder=target_encoder,
+        metrics=_THRESHOLDED_METRICS + ['ap_macro'],
+        loss_kwargs=dict(threshold=threshold))
+    module._trainer = SimpleNamespace(state=SimpleNamespace(fn=None))
+    monkeypatch.setattr(module, 'log_epoch', Mock())
+    module.setup(TrainerFn.TESTING)
+    logits = torch.logit(_MULTILABEL_PROB)
+
+    holdout = create_multilabel_classification_prediction_output(
+        df=pd.DataFrame({'ID': range(len(logits))}),
+        target_encoder=target_encoder, prob=module.loss.to_probability(logits),
+        pred=module.loss.to_prediction(logits), target=_MULTILABEL_TARGET,
+        top_k=logits.size(1))
+    assert (holdout['PREDICTED'] == (holdout['SCORE'] > threshold)).all()
+    per_label = []
+    for _, rows in holdout.groupby('CLASS'):
+        pred, label = rows['PREDICTED'], rows['LABEL']
+        tp = (pred & label).sum()
+        precision, recall = tp / pred.sum(), tp / label.sum()
+        per_label.append(
+            dict(acc=(pred == label).mean(), precision=precision, recall=recall,
+                 f1=2 * precision * recall / (precision + recall)))
+    from_holdout = {
+        name: sum(m[name] for m in per_label) / len(per_label)
+        for name in _THRESHOLDED_METRICS
+    }
+    assert from_holdout == pytest.approx(expected)
+
+    module.update_metrics(TrainingStage.TEST, logits, _MULTILABEL_TARGET)
+    published = module.compute_metrics(TrainingStage.TEST)
+    assert {
+        name: published[f'test_{name}'].item()
+        for name in _THRESHOLDED_METRICS
+    } == pytest.approx(from_holdout)
 
 
 class _StubExplainer:

@@ -5,10 +5,10 @@
 
 import json
 import re
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY
+from unittest.mock import ANY, Mock
 
 import pandas as pd
 import pytest
@@ -266,7 +266,7 @@ def _sink(monkeypatch, files=None, **registry_methods):
 
     sink = SnowflakeModelRegistryMixin()
     monkeypatch.setattr(sink, '_registry', registry)
-    monkeypatch.setattr(sink, '_session', lambda _: nullcontext(files),
+    monkeypatch.setattr(sink, '_connection', SimpleNamespace(get=lambda _: files),
                         raising=False)
     return sink
 
@@ -283,7 +283,7 @@ def test_set_alias_moves_it_and_refuses_what_snowflake_cannot(monkeypatch):
     from kumo_snowflake.sink import SnowflakeSinkBackend
     from kumoapi.plugin import ModelAliasingSink
 
-    assert isinstance(SnowflakeSinkBackend(), ModelAliasingSink)
+    assert isinstance(SnowflakeSinkBackend(connection=Mock()), ModelAliasingSink)
     model = _Model({'V1': ['FIRST'], 'V2': ['LAST', 'DEFAULT'], 'V3': []})
     sink = _sink(monkeypatch, get_model=lambda _: model)
 

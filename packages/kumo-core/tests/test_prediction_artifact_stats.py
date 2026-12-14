@@ -18,7 +18,7 @@ from kumo_core.train.artifact_stats import (
     PredictionArtifactStatsRequest,
     ShardArtifactStats,
 )
-from kumo_core.train.output import ArrowPredOutput, StreamingPredOutputWriter
+from kumo_core.train.output import PredOutput, StreamingPredOutputWriter
 from kumo_core.types import PredictionArtifactType
 
 _ARTIFACT_TYPES = (
@@ -59,7 +59,7 @@ def _write_partition(output_dir: Path, partition_id: int, start: int) -> dict:
         max_buffer_size=1024,
         artifact_stats_sample_rows={item: 1000 for item in _ARTIFACT_TYPES},
     )
-    writer.write(ArrowPredOutput(predictions, embeddings))
+    writer.write(PredOutput(predictions, embeddings))
     writer.close()
     return writer.artifact_stats
 

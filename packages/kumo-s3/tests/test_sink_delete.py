@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from fakes import FakeSession
 from kumo_s3.sink import S3SinkBackend
+from sources.identities import AMBIENT_S3_PRINCIPAL as AMBIENT_PRINCIPAL
 
 
 def test_deleting_an_object_deletes_only_that_key(monkeypatch):
@@ -13,7 +14,7 @@ def test_deleting_an_object_deletes_only_that_key(monkeypatch):
     session.client = lambda service, endpoint_url=None: SimpleNamespace(
         delete_object=lambda **kwargs: calls.append((service, endpoint_url,
                                                      kwargs)))
-    sink = S3SinkBackend()
+    sink = S3SinkBackend(AMBIENT_PRINCIPAL)
     monkeypatch.setattr(sink, '_resolved_session',
                         lambda connector, bucket: (session, True, None))
 

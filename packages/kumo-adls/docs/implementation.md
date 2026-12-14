@@ -104,8 +104,8 @@ A native filesystem is reused within one sink access, with thread-safe first
 construction; it is not cached across accesses or identities. The provider
 accepts pyarrow 16 through 24; CI runs its suite at both ends of that range.
 
-Without an explicit identity, writes use Arrow's C++ ambient credential chain;
-reads use Python Azure Identity. These chains can select different ambient
+Explicit ambient principals use Arrow's C++ ambient credential chain for writes
+and Python Azure Identity for reads. These chains can select different ambient
 credentials. Explicit workload writes require process `AZURE_TENANT_ID` and
 `AZURE_CLIENT_ID` to equal the selected identity, plus
 `AZURE_FEDERATED_TOKEN_FILE`. They select only Arrow's workload credential,
@@ -189,3 +189,17 @@ Follow-ups:
   credential-bound functions and validate them individually. Existing SDK
   writer helpers are not the Studio default. SAS generation, multipart upload,
   and atomic promotion are separate work; native engine output is unchanged.
+
+### Explicit ambient configuration
+
+Engine connectors normalize an omitted identity to `ADLSIdentity()`. Its
+`ADLSAmbientIdentityConfig` is local to provider connections and leaves the hosted
+`ADLSIdentityConfig` workload contract unchanged. Ambient SDK credentials derive
+the Azure authority from the selected storage endpoint. An optional cloud
+constraint rejects mismatching endpoints. Standalone identity probing uses the
+constraint or public Azure when no target endpoint is available.
+
+Provider backends and SDK-session helpers require an explicit `Principal` for
+both ambient and workload authentication. Workload native writes continue to
+require matching process identity settings; ambient native writes use Arrow's
+ambient chain and retain the endpoint/authority checks.

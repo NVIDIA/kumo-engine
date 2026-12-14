@@ -36,7 +36,7 @@ def test_read_configuration_reaches_the_cached_backend(staging_volume_path,
     backend = connector.source_backend
 
     assert connector.source_backend is backend
-    assert backend._identity is identity
+    assert backend._identity == identity.principal
     assert backend.staging_volume_path == staging_volume_path
     assert backend.mode is expected_mode
 
@@ -78,4 +78,4 @@ def test_without_an_identity_the_connector_is_ambient(build):
 
     backend = connector.source_backend
 
-    assert backend._identity is connector.identity
+    assert backend._identity == connector.identity.principal

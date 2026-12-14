@@ -154,8 +154,9 @@ def test_evaluate_matured_run(snapshots, classifier, evaluated):
     labels = rows['TARGET']
     assert labels.to_dict() == {user: user in active for user in range(60)}
     expected = run.frame.set_index('ENTITY').loc[rows.index]
-    assert (rows['True_PROB'] == expected['True_PROB']).all()
-    assert (rows['TARGET_PRED'] == expected['TARGET_PRED']).all()
+    for column in ['True_PROB', 'TARGET_PRED']:
+        np.testing.assert_array_equal(rows[column].to_numpy(),
+                                      expected[column].to_numpy())
     assert rows['EVALUATED_AT'].nunique() == 1
     assert started <= rows['EVALUATED_AT'].iloc[0] <= pd.Timestamp.now(
         tz='UTC')

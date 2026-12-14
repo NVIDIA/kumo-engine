@@ -10,15 +10,17 @@ import os
 import os.path as osp
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
-from typing import Any, Final, Mapping, Protocol, cast
+from typing import Any, Final, Protocol, Self, cast
 
-import kumo_core.io.filesystem as filesystem
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+from kumoapi.train import TrainingStage
+
+import kumo_core.io.filesystem as filesystem
 from kumo_core.train.artifact_stats import FrameWriterStats
 from kumo_core.train.io import (
     StreamingFrameWriter,
@@ -26,7 +28,6 @@ from kumo_core.train.io import (
     read_binary,
     write_binary,
     write_frame,
-    write_frame_chunks,
 )
 from kumo_core.train.stats import (
     TargetHistogram,
@@ -35,8 +36,6 @@ from kumo_core.train.stats import (
     parse_histogram_and_stats,
 )
 from kumo_core.types import PredictionArtifactType, TaskType
-from kumoapi.train import TrainingStage
-from typing_extensions import Self
 
 
 class StageTableStats(Protocol):
@@ -97,25 +96,6 @@ def _normalize_mixed_type_class_column(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy(deep=False)
     df['CLASS'] = df['CLASS'].map(lambda value: None
                                   if pd.isna(value) else str(value))
-    return df
-
-
-def _normalize_prediction_timestamps(df: pd.DataFrame) -> pd.DataFrame:
-    """Use Parquet's interoperable microsecond timestamp representation."""
-
-    datetime_columns = [
-        name for name in df.columns
-        if pd.api.types.is_datetime64_any_dtype(df[name].dtype)
-    ]
-    if not datetime_columns:
-        return df
-    df = df.copy(deep=False)
-    for name in datetime_columns:
-        df[name] = pd.Series(
-            df[name].array.to_pydatetime(),
-            index=df.index,
-            dtype=object,
-        )
     return df
 
 
@@ -814,113 +794,42 @@ class EvalOutput:
 
 @dataclass
 class PredOutput:
-    r"""A dataclass that contains information produced from performing
-    prediction on a trained model. Exact same specification as EvalOutput,
-    but without the metrics."""
+    """Arrow prediction and embedding tables ready for artifact output.
 
-    df: pd.DataFrame
-    embedding: pd.DataFrame | None = None
-    # If the prediction output dataframe is too large, it will be split into
-    # multiple files. This splitting is done to avoid consuming too much
-    # memory on the REST driver node when copying the prediction output
-    # to target destination.
-    max_size_per_file: int = 1024**3  # 1GiB
+    Args:
+        table: Prediction rows, excluding implementation-specific indexes.
+        embedding: Optional embedding rows with their entity identifiers.
+        max_size_per_file: Target logical byte size of each Parquet part.
+            A single row exceeding the target is written as its own part.
+    """
 
-    def save(
-        self,
-        folder: str,
-        partition_id: int = 0,
-        total_partitions: int = 1,
-    ) -> None:
-        # TODO: Always create a folder even if we have only 1 partition
-        """Save prediction output to a folder. If the prediction has one
-        partition, the output will be saved to a single file. Otherwise, the
-        output will be saved to a folder with multiple files.
+    table: pa.Table
+    embedding: pa.Table | None = None
+    max_size_per_file: int = _ONE_GB
+
+    def save(self, folder: str, partition_id: int = 0) -> None:
+        """Save Arrow tables as bounded Parquet parts for one partition.
 
         Args:
-            folder (str): the output folder.
-            partition_id (int, optional): the output partition id. Defaults to
-                :obj:`0`.
-            total_partitions (int, optional): the output total partitions.
-                Defaults to :obj:`1`.
+            folder: Output directory containing prediction and embedding artifacts.
+            partition_id: Partition identifier included in each part filename.
+
+        Returns:
+            None. The tables are persisted without conversion to pandas.
+
+        Raises:
+            ValueError: If the configured file size is not positive.
         """
-        makedirs(folder, exist_ok=True)
-
-        prediction_file = PredictionArtifactType.PREDICTIONS.output_file_name
-        prediction_path = osp.join(folder, prediction_file)
-        embedding_file = PredictionArtifactType.EMBEDDINGS.output_file_name
-        embedding_path = osp.join(folder, embedding_file)
-
-        # Write the prediction output:
-        self._save_prediction(prediction_path, partition_id)
-        if self.embedding is not None:
-            self._save_embedding(embedding_path, partition_id)
-
-    def _save_parquet(
-        self,
-        df: pd.DataFrame,
-        dir_path: str,
-        partition_id: str,
-        save_index: bool = True,
-    ):
-        path_prefix = osp.join(dir_path, f"part-{partition_id:05d}")
-        write_frame_chunks(
-            df,
-            path_prefix,
-            max_chunk_size=self.max_size_per_file,
-            index=save_index,
-        )
-
-    def _save_embedding(self, dir_path: str, partition_id: int) -> None:
-        if self.embedding is None:
-            # This should never trigger in production. If it does, then
-            # there's probably a bug somewhere.
-            raise ValueError(
-                "Failed to write embeddings because no embeddings were computed. "
-                "Please contact Kumo for support.")
-        makedirs(dir_path, exist_ok=True)
-        # Without explicit conversion here, writing to parquet fails. See
-        # issue https://github.com/kumo-ai/kumo/issues/5841
-        if ("ID" in self.embedding) and (self.embedding["ID"].dtype == object):
-            self.embedding = self.embedding.astype({"ID": str}, copy=False)
-        self._save_parquet(
-            self.embedding,
-            dir_path,
-            partition_id=partition_id,
-        )
-
-    def _save_prediction(self, dir_path: str, partition_id: int) -> None:
-        makedirs(dir_path, exist_ok=True)
-        self._save_parquet(
-            _normalize_mixed_type_class_column(self.df),
-            dir_path,
-            partition_id=partition_id,
-            save_index=False,
-        )
-
-
-@dataclass
-class ArrowPredOutput:
-    """Arrow-native prediction output for high-throughput streaming paths."""
-
-    table: pa.Table | pa.RecordBatch
-    embedding: pa.Table | pa.RecordBatch | None = None
-
-    def to_pandas(self) -> PredOutput:
-        """Materialize only when a legacy caller consumes the return value."""
-        table = (pa.Table.from_batches([self.table]) if isinstance(
-            self.table, pa.RecordBatch) else self.table)
-        embedding = self.embedding
-        if isinstance(embedding, pa.RecordBatch):
-            embedding = pa.Table.from_batches([embedding])
-        return PredOutput(
-            table.to_pandas(),
-            embedding.to_pandas() if embedding is not None else None,
-        )
+        with StreamingPredOutputWriter(
+            folder,
+            partition_id,
+            max_size_per_file=self.max_size_per_file,
+        ) as writer:
+            writer.write(self)
 
 
 class StreamingPredOutputWriter:
-    """Write bounded prediction and embedding frames for one output partition."""
+    """Write bounded Arrow prediction and embedding tables for one partition."""
     def __init__(
         self,
         folder: str,
@@ -936,6 +845,10 @@ class StreamingPredOutputWriter:
         artifact_stats_sample_rows: Mapping[PredictionArtifactType, int]
         | None = None,
     ) -> None:
+        if max_size_per_file <= 0 or max_buffer_size <= 0:
+            raise ValueError("Parquet stream size limits must be positive")
+        if upload_workers <= 0:
+            raise ValueError("upload_workers must be positive")
         makedirs(folder, exist_ok=True)
         prediction_dir = osp.join(
             folder, PredictionArtifactType.PREDICTIONS.output_file_name)
@@ -972,7 +885,7 @@ class StreamingPredOutputWriter:
         self._artifact_stats_sample_rows = dict(artifact_stats_sample_rows
                                                 or {})
         self._embedding_writer: StreamingFrameWriter | None = None
-        self.last_output: PredOutput | ArrowPredOutput | None = None
+        self.last_output: PredOutput | None = None
 
     @staticmethod
     def cleanup_partition(folder: str, partition_id: int) -> None:
@@ -996,33 +909,6 @@ class StreamingPredOutputWriter:
                     filesystem.rm(path)
 
     def _finalize_schema(
-        self,
-        frame: pd.DataFrame,
-        artifact_type: PredictionArtifactType,
-    ) -> pd.DataFrame:
-        if self._output_extra_fields is None:
-            return frame
-        requested = set(self._output_extra_fields.get(artifact_type.value, []))
-        metadata_columns = {'ANCHOR_TIMESTAMP', 'JOB_TIMESTAMP'}
-        drop_columns = [
-            column for column in metadata_columns
-            if column in frame and column not in requested
-        ]
-        if drop_columns:
-            frame = frame.drop(columns=drop_columns)
-        if ('JOB_TIMESTAMP' in requested and 'JOB_TIMESTAMP' not in frame
-                and self._job_start_time is not None):
-            frame = frame.copy(deep=False)
-            frame['JOB_TIMESTAMP'] = pd.Timestamp(
-                self._job_start_time).tz_localize(None)
-        missing = requested.difference(frame.columns)
-        if missing:
-            raise ValueError(
-                f'Requested {artifact_type.value} metadata field(s) were not '
-                f'produced: {", ".join(sorted(missing))}')
-        return frame
-
-    def _finalize_arrow_schema(
         self,
         table: pa.Table,
         artifact_type: PredictionArtifactType,
@@ -1052,7 +938,7 @@ class StreamingPredOutputWriter:
         return table
 
     @staticmethod
-    def _normalize_arrow_timestamps(table: pa.Table) -> pa.Table:
+    def _normalize_timestamps(table: pa.Table) -> pa.Table:
         fields = []
         columns = []
         changed = False
@@ -1071,58 +957,43 @@ class StreamingPredOutputWriter:
             schema=pa.schema(fields, metadata=table.schema.metadata),
         )
 
-    def write(self, output: PredOutput | ArrowPredOutput) -> None:
-        if isinstance(output, ArrowPredOutput):
-            table = (pa.Table.from_batches([output.table]) if isinstance(
-                output.table, pa.RecordBatch) else output.table)
-            if self._prediction_writer is not None:
-                table = self._finalize_arrow_schema(
-                    table, PredictionArtifactType.PREDICTIONS)
-                table = self._normalize_arrow_timestamps(table)
-                self._prediction_writer.write(table)
-            elif table.num_rows:
-                raise ValueError(
-                    'Prediction rows were produced when predictions were not '
-                    'requested.')
-            if output.embedding is not None:
-                self.write_embedding(output.embedding)
-            self.last_output = output
-            return
-        df = _normalize_mixed_type_class_column(output.df)
+    def write(self, output: PredOutput) -> None:
+        """Write Arrow prediction and optional embedding tables.
+
+        Args:
+            output: Formatted Arrow tables for this batch.
+
+        Returns:
+            None. Tables are queued for bounded Parquet serialization.
+
+        Raises:
+            ValueError: If unrequested predictions or missing metadata are found.
+        """
+        table = output.table
         if self._prediction_writer is not None:
-            df = self._finalize_schema(df, PredictionArtifactType.PREDICTIONS)
-            df = _normalize_prediction_timestamps(df)
-            # A stream can have an all-numeric object batch followed by a string
-            # batch. Canonicalize object-backed classes before fixing the first
-            # Parquet schema; native numerical CLASS columns remain numerical.
-            if 'CLASS' in df and df['CLASS'].dtype == object:
-                df = df.copy(deep=False)
-                df['CLASS'] = df['CLASS'].map(lambda value: None
-                                              if pd.isna(value) else str(value))
-            self._prediction_writer.write(df)
-        elif not df.empty:
+            table = self._finalize_schema(table, PredictionArtifactType.PREDICTIONS)
+            table = self._normalize_timestamps(table)
+            self._prediction_writer.write(table)
+        elif table.num_rows:
             raise ValueError(
-                'Prediction rows were produced when predictions were not '
-                'requested.')
+                'Prediction rows were produced when predictions were not requested.')
         if output.embedding is not None:
             self.write_embedding(output.embedding)
         self.last_output = output
 
-    def write_embedding(
-        self,
-        embedding: pd.DataFrame | pa.Table | pa.RecordBatch,
-    ) -> None:
-        if isinstance(embedding, (pa.Table, pa.RecordBatch)):
-            table = (pa.Table.from_batches([embedding]) if isinstance(
-                embedding, pa.RecordBatch) else embedding)
-            table = self._finalize_arrow_schema(
-                table, PredictionArtifactType.EMBEDDINGS)
-            embedding = table
-        else:
-            embedding = self._finalize_schema(embedding,
-                                              PredictionArtifactType.EMBEDDINGS)
-            if 'ID' in embedding and embedding['ID'].dtype == object:
-                embedding = embedding.astype({'ID': str}, copy=False)
+    def write_embedding(self, embedding: pa.Table) -> None:
+        """Write an Arrow embedding table using the requested metadata schema.
+
+        Args:
+            embedding: Embedding rows and their entity identifiers.
+
+        Returns:
+            None. Rows are queued in the partition's embedding stream.
+
+        Raises:
+            ValueError: If requested embedding metadata is missing.
+        """
+        embedding = self._finalize_schema(embedding, PredictionArtifactType.EMBEDDINGS)
         if self._embedding_writer is None:
             makedirs(self._embedding_dir, exist_ok=True)
             self._embedding_writer = StreamingFrameWriter(

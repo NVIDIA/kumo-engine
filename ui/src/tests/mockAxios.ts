@@ -546,7 +546,7 @@ export const mockAxiosInstance = {
             const name = url
                 .replace("v1/tables/", "")
                 .replace("/validate_name", "")
-                .replace("%20", " ");
+                .replace(/%20/g, " ");
             return mockTableNameValidationResponse(name);
         }
         if (url.startsWith(`v1/tables/`)) {

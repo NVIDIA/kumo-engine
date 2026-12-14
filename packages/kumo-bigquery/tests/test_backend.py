@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from kumo_bigquery.backend import BigQuerySourceBackend
@@ -19,7 +20,7 @@ def test_zero_row_read_is_an_empty_source(rows, tmp_path, monkeypatch):
                          mode_used=ReadMode.STREAMED, num_rows=rows)
     monkeypatch.setattr("kumo_core.sources.prepare.read_table",
                         lambda *args, **kwargs: staged)
-    backend = BigQuerySourceBackend()
+    backend = BigQuerySourceBackend(connection=Mock())
     for name in ("_declared", "_reader"):
         monkeypatch.setattr(backend, name, lambda *args, **kwargs: {})
     connector = SimpleNamespace(id="c")
