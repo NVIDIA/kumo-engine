@@ -812,8 +812,9 @@ print(len(scores), anchors_of.count(0), anchors_of.count(1))
 259 257 2
 ```
 
-For model output, an edit is also reported as not applied when it only touches
-rows outside the contract's event limits, since the batch doesn't read them.
+Both formats report edits alike. An edit to a row the sample holds but an
+input's `max_events` leaves out of the batch is reported as applied, though it
+doesn't change the tensors.
 
 ## Pitfalls
 

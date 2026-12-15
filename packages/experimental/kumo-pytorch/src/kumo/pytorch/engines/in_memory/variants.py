@@ -121,21 +121,38 @@ class VariantSource:
         return report
 
     def _same_as_reference(self, sample_id: Any, anchor: int) -> bool:
+        """Whether the whole sample, graphs included, equals the anchor's sample 0.
+
+        Model output reads its batch's events, which input limits may cut
+        short of the contract's; a variant that differs there differs, and one
+        that doesn't is built whole to compare, so both outputs report alike.
+        """
+
         reference = f"{self._anchors[anchor].request.sample_id}:0"
         if self._graphs.get(sample_id) != self._graphs.get(reference):
             return False
-        if sample_id in self._unchanged:
-            return self._unchanged[sample_id]
-        return same_sample(self._built[sample_id], self._built[reference])
+        if self._unchanged.get(sample_id) is False:
+            return False
+        return same_sample(self._whole(sample_id), self._whole(reference))
+
+    def _whole(self, sample_id: Any) -> BuiltSample:
+        if sample_id not in self._built:
+            anchor, variant = self._where[sample_id]
+            item = self._anchors[anchor]
+            request = dataclasses.replace(item.request, sample_id=sample_id)
+            (self._built[sample_id],) = item.builder(variant).build(self._sample, [request])
+        return self._built[sample_id]
 
     # -- inspectable ---------------------------------------------------------------
 
     def build(self, spec: SampleSpec, requests: Sequence[SampleRequest]) -> list[BuiltSample]:
         result = []
+        whole = spec is self._sample or spec == self._sample
         for request in requests:
             anchor, variant = self._where[request.sample_id]
             (sample,) = self._anchors[anchor].builder(variant).build(spec, [request])
-            self._built[request.sample_id] = sample
+            if whole:
+                self._built[request.sample_id] = sample
             result.append(sample)
         return result
 

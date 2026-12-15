@@ -571,11 +571,36 @@ def test_model_output_applies_event_limits_to_each_variant(keep, order):
         (inspectable,) = server.perturb(rows, request, variants)
         (model,) = server.perturb(rows, request, variants, output_format="model")
         assert _same(_inputs(inspectable), _inputs(model))
-    # For user 1, a row outside the window the model reads is a no-op for model output.
-    reasons = model.metadata["edits"]["reason"].to_pylist()
+        assert inspectable.metadata["edits"].equals(model.metadata["edits"])
+    # For user 1, a row outside the window the model reads is still in the sample.
+    applied = model.metadata["edits"]["applied"].to_pylist()
     outside = "o0" if keep == "last" else "o4"
-    index = -1 if outside == "o0" else -2
-    assert reasons[index] == "the sample is the same as sample 0"
+    assert applied[-1 if outside == "o0" else -2] is True
+
+
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_an_edit_outside_the_model_window_is_applied(output_format):
+    """Applied unless the whole sample, not only what the batch reads, is unchanged."""
+    contract = _contract()
+    history = contract.batch.inputs["history"]
+    contract = replace(contract, batch=replace(contract.batch, inputs={"history": history}))
+    plan, anchors = _task("in_memory", Path("unused"), contract=contract)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        request = api.SampleRequest("a", 1, AT)
+        (unedited,) = task.perturb(request, [[]], provenance=True)
+        events = unedited.metadata["provenance"].events["history"]
+        dropped = events.filter(events["excluded"])["key"].to_pylist()
+        assert "o0" in dropped
+        variants = [
+            [SetCell("orders", "o0", "value", -1.0)],  # in the sample, not in the batch
+            [SetCell("orders", "o0", "kind", "a")],  # its own value: nothing changes
+        ]
+        (batch,) = task.perturb(request, variants, output_format=output_format)
+        (other,) = task.perturb(request, variants, output_format="inspectable")
+    report = batch.metadata["edits"].to_pylist()
+    assert [row["applied"] for row in report] == [True, False]
+    assert report[1]["reason"] == "the sample is the same as sample 0"
+    assert batch.metadata["edits"].equals(other.metadata["edits"])
 
 
 def test_several_anchors_read_their_own_rows():

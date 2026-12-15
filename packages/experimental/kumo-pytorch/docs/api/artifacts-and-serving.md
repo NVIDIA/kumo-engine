@@ -293,9 +293,10 @@ with one row per edit: `sample`, `anchor`, `variant`, `edit`
 (its index in the edit set), `kind`, `table`, `applied` and
 `reason`. An edit is not applied when no supplied row has its key,
 when an inserted row is dated after the as-of time, or when its whole
-variant builds the same sample as sample 0 (for model output, the
-same rows after the contract's event limits). A row moved after the
-as-of time is dropped and its edit says so.
+variant builds the same sample as sample 0: every value, event and
+graph, including events an input's limit leaves out of the batch.
+Both formats report alike. A row moved after the as-of time is
+dropped and its edit says so.
 
 **Parameters**
 
