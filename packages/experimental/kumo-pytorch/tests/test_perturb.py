@@ -100,25 +100,29 @@ def test_sample_zero_is_the_unedited_request(engine, output_format, tmp_path):
             expected = _expected(
                 plan, task.fitted_state, engine, tmp_path, user, output_format=output_format
             )
-            (batch,) = task.perturb(request, [[]])
-            assert batch.batch_size == 2
-            assert batch.metadata["variants"] == [0, 1]
-            assert batch.metadata["edits"].num_rows == 0
-            built = _variants(task, request, [[]])
-            assert _same(built[0], _inputs(expected))
-            assert _same(built[1], _inputs(expected))
+            for perturbed in ("inspectable", "model"):
+                (batch,) = task.perturb(request, [[]], output_format=perturbed)
+                assert batch.batch_size == 2
+                assert batch.metadata["variants"] == [0, 1]
+                assert batch.metadata["anchors"] == [0, 0]
+                assert batch.metadata["edits"].num_rows == 0
+                built = _variants(task, request, [[]], output_format=perturbed)
+                assert _same(built[0], _inputs(expected))
+                assert _same(built[1], _inputs(expected))
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
 @pytest.mark.parametrize("table,key", [("orders", "o4"), ("orders", "o2"), ("visits", 100)])
-def test_deleting_a_row_equals_preparing_without_it(engine, table, key, tmp_path):
+def test_deleting_a_row_equals_preparing_without_it(engine, table, key, output_format, tmp_path):
     """The variant equals a task over the stored data minus that row, with the same fitted state."""
     request = api.SampleRequest("a", 1, AT)
     plan, anchors = _task(engine, tmp_path / "full")
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         fitted = task.fitted_state
-        (batch,) = task.perturb(request, [[DeleteRows(table, [key])]])
-        built = _variants(task, request, [[DeleteRows(table, [key])]])
+        edits = [[DeleteRows(table, [key])]]
+        (batch,) = task.perturb(request, edits, output_format=output_format)
+        built = _variants(task, request, edits, output_format=output_format)
     edited = dict(TABLES)
     rows = TABLES[table]
     edited[table] = rows.filter(pa.array([value != key for value in rows["id"].to_pylist()]))
@@ -130,12 +134,18 @@ def test_deleting_a_row_equals_preparing_without_it(engine, table, key, tmp_path
     assert batch.metadata["edits"]["applied"].to_pylist() == [True]
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_deleting_the_newest_event_refills_the_window(engine, tmp_path):
+def test_deleting_the_newest_event_refills_the_window(engine, output_format, tmp_path):
     plan, anchors = _task(engine, tmp_path)
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         request = api.SampleRequest("a", 1, AT)
-        (batch,) = task.perturb(request, [[DeleteRows("orders", ["o4"])]], provenance=True)
+        (batch,) = task.perturb(
+            request,
+            [[DeleteRows("orders", ["o4"])]],
+            output_format=output_format,
+            provenance=True,
+        )
     history = batch.inputs["history"]["value"]["values"]
     # Keeps the newest three of o0..o4 (10..50) and visit 100 (22).
     assert history[0].tolist() == [2.0, 3.0, 4.0]
@@ -176,8 +186,9 @@ def _expected_values(rows: dict[str, list[dict]], user: int) -> list[float]:
     return [float(len(recent)), float(sum(row["value"] for row in recent)), float(len(visits))]
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_aggregates_match_a_plain_recount_for_random_edits(engine, tmp_path):
+def test_aggregates_match_a_plain_recount_for_random_edits(engine, output_format, tmp_path):
     source = {name: table.to_pylist() for name, table in TABLES.items()}
     generator = random.Random(7)
     variants = []
@@ -210,7 +221,9 @@ def test_aggregates_match_a_plain_recount_for_random_edits(engine, tmp_path):
         variants.append(edits)
     plan, anchors = _task(engine, tmp_path)
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
-        (batch,) = task.perturb(api.SampleRequest("a", 1, AT), variants)
+        (batch,) = task.perturb(
+            api.SampleRequest("a", 1, AT), variants, output_format=output_format
+        )
     profile = batch.inputs["profile"]
     names = list(VALUES)
     for index, edits in enumerate(variants, start=1):
@@ -228,8 +241,9 @@ def test_aggregates_match_a_plain_recount_for_random_edits(engine, tmp_path):
         assert got == _expected_values(edited, 1), edits
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_edits_never_reach_past_the_as_of_time(engine, tmp_path):
+def test_edits_never_reach_past_the_as_of_time(engine, output_format, tmp_path):
     plan, anchors = _task(engine, tmp_path)
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         request = api.SampleRequest("a", 1, 30)
@@ -240,8 +254,8 @@ def test_edits_never_reach_past_the_as_of_time(engine, tmp_path):
             [ShiftTime("orders", ["o1"], 15)],  # 20 -> 35: dropped
             [InsertRow("orders", {"id": "n", "user": 1, "time": 31, "value": 9.0, "kind": "a"})],
         ]
-        (batch,) = task.perturb(request, variants)
-        built = _variants(task, request, variants)
+        (batch,) = task.perturb(request, variants, output_format=output_format)
+        built = _variants(task, request, variants, output_format=output_format)
     edits = batch.metadata["edits"].to_pylist()
     assert [row["applied"] for row in edits] == [False, False, True, False]
     assert "no row the anchor reads" in edits[0]["reason"]
@@ -253,20 +267,24 @@ def test_edits_never_reach_past_the_as_of_time(engine, tmp_path):
     assert not _same(built[3], _inputs(reference))
 
 
-def test_an_edit_that_changes_nothing_is_reported():
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_an_edit_that_changes_nothing_is_reported(output_format):
     plan, anchors = _task("in_memory", Path("unused"))
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         # o0 is read by "nested", so set its value to itself: the sample does not change.
         (batch,) = task.perturb(
-            api.SampleRequest("a", 1, AT), [[SetCell("orders", "o0", "kind", "a")]]
+            api.SampleRequest("a", 1, AT),
+            [[SetCell("orders", "o0", "kind", "a")]],
+            output_format=output_format,
         )
     (row,) = batch.metadata["edits"].to_pylist()
     assert row["applied"] is False
     assert row["reason"] == "the sample is the same as sample 0"
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_keyless_rows_are_addressed_by_their_provenance_row_id(engine, tmp_path):
+def test_keyless_rows_are_addressed_by_their_provenance_row_id(engine, output_format, tmp_path):
     keyless = api.DataSchema(
         tables=tuple(
             replace(
@@ -290,7 +308,12 @@ def test_keyless_rows_are_addressed_by_their_provenance_row_id(engine, tmp_path)
         (visit,) = [
             int(row["key"]) for row in events if row["table"] == "visits" and row["time"] == 60
         ]
-        (batch,) = task.perturb(request, [[DeleteRows("visits", [visit])]], provenance=True)
+        (batch,) = task.perturb(
+            request,
+            [[DeleteRows("visits", [visit])]],
+            output_format=output_format,
+            provenance=True,
+        )
     assert batch.metadata["edits"]["applied"].to_pylist() == [True]
     events = batch.metadata["provenance"].events["history"].to_pylist()
 
@@ -304,22 +327,285 @@ def test_keyless_rows_are_addressed_by_their_provenance_row_id(engine, tmp_path)
     assert str(visit) not in visits(1)
 
 
-def test_serving_perturb_matches_task_perturb():
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_serving_perturb_matches_task_perturb(output_format):
     plan, anchors = _task("in_memory", Path("unused"))
     variants = [[DeleteRows("orders", ["o3"])], [ShiftTime("visits", [100], "-1m")]]
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         request = api.SampleRequest("a", 1, AT)
-        (expected,) = task.perturb(request, variants)
-        expected_inputs = _variants(task, request, variants)
+        (expected,) = task.perturb(request, variants, output_format=output_format)
+        expected_inputs = _variants(task, request, variants, output_format=output_format)
         server = api.ServingAssembler(task.to_artifact())
     rows = {
         name: [row for row in table.to_pylist() if row.get("user", row["id"]) == 1]
         for name, table in TABLES.items()
     }
-    (batch,) = server.perturb(rows, request, variants)
-    built = [_inputs(item) for item in server.perturb(rows, request, variants, batch_size=1)]
+    (batch,) = server.perturb(rows, request, variants, output_format=output_format)
+    built = [
+        _inputs(item)
+        for item in server.perturb(
+            rows, request, variants, batch_size=1, output_format=output_format
+        )
+    ]
     assert all(_same(left, right) for left, right in zip(built, expected_inputs, strict=True))
     assert batch.metadata["edits"].equals(expected.metadata["edits"])
+
+
+@pytest.mark.parametrize(
+    "edit,message",
+    [
+        (DeleteRows("nope", [1]), "unknown table 'nope'"),
+        (DeleteRows("orders", [3]), "key 3 is not a valid string orders.id"),
+        (SetCell("orders", "o1", "id", "x"), "is the primary key"),
+        (SetCell("orders", "o1", "colour", "x"), "has no column 'colour'"),
+        (SetCell("orders", "o1", "value", "high"), "'high' is not a valid float64 value"),
+        (SetCell("orders", "o1", "time", None), "is the clock"),
+        (ShiftTime("users", [1], "1d"), "has no clock to shift"),
+        (ShiftTime("orders", ["o1"], "a week"), "must be a timedelta"),
+        (InsertRow("orders", {"user": 1, "time": 5}), "needs primary key orders.id"),
+    ],
+)
+def test_edits_are_checked_before_any_row_is_read(edit, message):
+    plan, anchors = _task("in_memory", Path("unused"))
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        with pytest.raises(ValueError, match=message.replace("(", r"\(")):
+            task.perturb(api.SampleRequest("a", 1, AT), [[], [edit]])
+        assert "variants[1][0]" in str(_raised(task, edit))
+        with pytest.raises(ValueError, match="cannot delete the anchor's own users row"):
+            task.perturb(api.SampleRequest("a", 1, AT), [[DeleteRows("users", [1])]])
+
+
+def _raised(task, edit) -> Exception:
+    try:
+        task.perturb(api.SampleRequest("a", 1, AT), [[], [edit]])
+    except ValueError as error:
+        return error
+    raise AssertionError("not refused")
+
+
+# A contract whose parts the model output can't build from row masks alone: an
+# event field read through a relation, a two-hop aggregate, and values of the
+# entity row an edit may change.
+PROFILE = api.TableSpec(
+    "users",
+    "id",
+    {"id": api.DType("int64"), "tier": api.DType("string"), "score": api.DType("float64")},
+    time_column=api.NON_TEMPORAL,
+)
+JOINED_VALUES = {
+    **VALUES,
+    "tier": api.Field("tier"),
+    "score": api.Field("score"),
+    "boost": api.Derived("add", ("score", "recent_orders")),
+    "all_total": api.Aggregate(api.Rows(("orders",)), "sum", "value"),
+    "big_orders": api.Compare(
+        api.Aggregate(api.Rows(("orders",)), "max", "value"), "greater_than", 5.0
+    ),
+    "two_hops": api.Aggregate(api.Rows(("orders", "orders", "visits")), "count"),
+    "busy": api.Compare(api.Aggregate(RECENT, "count"), "greater_than", 2),
+    "most_of_a_kind": api.Aggregate(
+        api.GroupBy(api.Rows(("orders",)), ("kind",), {"n": api.Reduce("count")}), "max", "n"
+    ),
+}
+
+
+def _joined() -> tuple[api.DataLoaderSpec, dict[str, pa.Table]]:
+    contract = _contract()
+    schema = replace(
+        contract.schema,
+        tables=tuple(PROFILE if t.name == "users" else t for t in contract.schema.tables),
+    )
+    events = dict(contract.sample.events)
+    events["orders"] = replace(
+        events["orders"],
+        fields={**events["orders"].fields, "tier": api.Field("tier", path=("orders",))},
+    )
+    token = api.Encode("tier", api.Vocabulary(), id_space="tokens")
+    inputs = {
+        **contract.batch.inputs,
+        "profile": api.Input(
+            api.EntitySource(),
+            api.Fields(
+                (
+                    *(
+                        api.Encode(name, api.Raw())
+                        for name in JOINED_VALUES
+                        if name not in {"tier", "big_orders", "busy"}
+                    ),
+                    api.Encode("big_orders", api.Vocabulary()),
+                    api.Encode("busy", api.Vocabulary()),
+                    token,
+                )
+            ),
+            api.Separate(),
+        ),
+        "tiers": api.Input(
+            api.EventSource(("orders",)),
+            api.Fields((token,), row=api.Tokens()),
+            api.Nested(fields=api.Padded(), events=api.Padded()),
+        ),
+    }
+    contract = replace(
+        contract,
+        schema=schema,
+        sample=replace(contract.sample, entity_values=JOINED_VALUES, events=events),
+        batch=replace(contract.batch, inputs=inputs),
+    )
+    users = pa.table({"id": [1, 2], "tier": ["gold", "silver"], "score": [0.5, 2.0]})
+    return contract, dict(TABLES, users=users)
+
+
+def _random_edits(generator: random.Random, count: int) -> list[list]:
+    orders = TABLES["orders"].to_pylist()
+    variants = []
+    for index in range(count):
+        edits = []
+        for _ in range(generator.randint(0, 3)):
+            order = generator.choice(orders)["id"]
+            choice = generator.randrange(7)
+            if choice == 0:
+                edits.append(DeleteRows("orders", generator.sample([o["id"] for o in orders], 3)))
+            elif choice == 1:
+                edits.append(ShiftTime("orders", [order], generator.choice([-40, -15, 15, 60])))
+            elif choice == 2:
+                edits.append(SetCell("orders", order, "value", float(generator.randint(0, 9))))
+            elif choice == 3:
+                edits.append(SetCell("users", 1, generator.choice(["tier", "score"]), None))
+            elif choice == 4:
+                edits.append(SetCell("users", 1, "tier", generator.choice(["gold", "new"])))
+            elif choice == 5:
+                edits.append(DeleteRows("visits", [100]))
+            else:
+                row = {"id": 500 + index * 10 + len(edits), "user": 1, "value": 0.0}
+                row.update(time=generator.randint(1, 120), kind=generator.choice("wxyz"))
+                edits.append(InsertRow("visits", row))
+        variants.append(edits)
+    return variants
+
+
+def _joined_server() -> tuple[api.ServingAssembler, dict[str, list[dict]]]:
+    """Serving, since `Task.perturb` reads no path that ends at a table without a clock."""
+    contract, tables = _joined()
+    plan, anchors = _task("in_memory", Path("unused"), contract=contract, tables=tables)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        server = api.ServingAssembler(task.to_artifact())
+    return server, {name: table.to_pylist() for name, table in tables.items()}
+
+
+def test_model_output_equals_inspectable_for_random_edits():
+    server, rows = _joined_server()
+    variants = _random_edits(random.Random(11), 120)
+    for user in (1, 2):
+        request = api.SampleRequest("a", user, AT)
+        for batch_size in (None, 7):
+            options = {"batch_size": batch_size, "provenance": True}
+            inspectable = server.perturb(rows, request, variants, **options)
+            model = server.perturb(rows, request, variants, output_format="model", **options)
+            if True:
+                for left, right in zip(inspectable, model, strict=True):
+                    assert _same(_inputs(left), _inputs(right))
+                    assert left.metadata["edits"].equals(right.metadata["edits"])
+                    assert left.metadata["sample_ids"] == right.metadata["sample_ids"]
+                    events = [
+                        batch.metadata["provenance"].events["history"] for batch in (left, right)
+                    ]
+                    kept = [
+                        item.filter(pa.compute.invert(item["excluded"]))
+                        .select(["sample", "table", "key", "time"])
+                        .to_pylist()
+                        for item in events
+                    ]
+                    assert kept[0] == kept[1]
+
+
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_several_anchors_in_one_call(output_format):
+    server, rows = _joined_server()
+    generator = random.Random(5)
+    items = [
+        (api.SampleRequest("first", 1, AT), _random_edits(generator, 6)),
+        (api.SampleRequest("second", 2, 40), [[DeleteRows("orders", ["o5"])], []]),
+        (api.SampleRequest("third", 1, 45), []),
+    ]
+    batches = server.perturb_many(rows, items, batch_size=4, output_format=output_format)
+    alone = [
+        server.perturb(rows, request, variants, output_format=output_format, batch_size=1)
+        for request, variants in items
+    ]
+    ids = [sample for batch in batches for sample in batch.metadata["sample_ids"]]
+    assert ids == [f"first:{k}" for k in range(7)] + ["second:0", "second:1", "second:2", "third:0"]
+    assert [a for batch in batches for a in batch.metadata["anchors"]] == [0] * 7 + [1] * 3 + [2]
+    assert [v for batch in batches for v in batch.metadata["variants"]] == [*range(7), 0, 1, 2, 0]
+    expected = [_inputs(batch) for batches in alone for batch in batches]
+    flat = [
+        {name: value[row : row + 1] for name, value in _inputs(batch).items()}
+        for batch in batches
+        for row in range(batch.batch_size)
+    ]
+    for got, want in zip(flat, expected, strict=True):
+        for name in (".profile.boost.values", ".profile.two_hops.values", ".history.value.values"):
+            assert torch.equal(got[name], want[name]), name
+    edits = pa.concat_tables([batch.metadata["edits"] for batch in batches]).to_pylist()
+    second = [row for row in edits if row["anchor"] == 1]
+    assert [(row["variant"], row["applied"]) for row in second] == [(1, True)]
+
+
+@pytest.mark.parametrize("keep", ["first", "last"])
+@pytest.mark.parametrize("order", ["ascending", "descending"])
+def test_model_output_applies_event_limits_to_each_variant(keep, order):
+    """With one limited input per event, model output selects each variant's window itself."""
+    contract = _contract(keep=keep, order=order)
+    history = contract.batch.inputs["history"]
+    contract = replace(contract, batch=replace(contract.batch, inputs={"history": history}))
+    variants = _random_edits(random.Random(2), 60) + [
+        [DeleteRows("orders", ["o4"])],
+        [DeleteRows("orders", ["o0"])],
+    ]
+    plan, anchors = _task("in_memory", Path("unused"), contract=contract)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        server = api.ServingAssembler(task.to_artifact())
+    rows = {name: table.to_pylist() for name, table in TABLES.items()}
+    variants = [[edit for edit in edits if edit.table != "users"] for edits in variants]
+    for user in (2, 1):
+        request = api.SampleRequest("a", user, AT)
+        (inspectable,) = server.perturb(rows, request, variants)
+        (model,) = server.perturb(rows, request, variants, output_format="model")
+        assert _same(_inputs(inspectable), _inputs(model))
+    # For user 1, a row outside the window the model reads is a no-op for model output.
+    reasons = model.metadata["edits"]["reason"].to_pylist()
+    outside = "o0" if keep == "last" else "o4"
+    index = -1 if outside == "o0" else -2
+    assert reasons[index] == "the sample is the same as sample 0"
+
+
+def test_several_anchors_read_their_own_rows():
+    plan, anchors = _task("in_memory", Path("unused"))
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        items = [
+            (api.SampleRequest("a", 1, AT), [[DeleteRows("orders", ["o4"])]]),
+            (api.SampleRequest("b", 2, AT), [[DeleteRows("orders", ["o7"])], []]),
+        ]
+        (batch,) = task.perturb_many(items, output_format="model")
+        alone = [task.perturb(request, variants)[0] for request, variants in items]
+    values = batch.inputs["history"]["value"]["values"]
+    assert torch.equal(
+        values, torch.cat([item.inputs["history"]["value"]["values"] for item in alone])
+    )
+    assert batch.metadata["edits"]["applied"].to_pylist() == [True, True]
+
+
+def test_several_anchors_are_checked_first():
+    plan, anchors = _task("in_memory", Path("unused"))
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        good = (api.SampleRequest("a", 1, AT), [[DeleteRows("orders", ["o1"])]])
+        with pytest.raises(ValueError, match=r"anchors\[1\]: variants\[0\]\[0\]: unknown table"):
+            task.perturb_many([good, (api.SampleRequest("b", 2, AT), [[DeleteRows("x", [1])]])])
+        with pytest.raises(ValueError, match="sample ID 'a:0' is repeated"):
+            task.perturb_many([good, good])
+        with pytest.raises(TypeError, match=r"anchors\[0\] must be a \(SampleRequest, variants\)"):
+            task.perturb_many([api.SampleRequest("a", 1, AT)])
+        with pytest.raises(ValueError, match="at least one"):
+            task.perturb_many([])
 
 
 def _edited_orders(edits) -> dict[str, pa.Table]:
@@ -395,38 +681,6 @@ def test_inserted_keyless_rows_keep_their_own_row_ids():
     edits = [visit(91, 7.0), visit(92, 8.0), DeleteRows("visits", [3]), visit(93, 9.0)]
     (_reference, batch) = server.perturb(rows, api.SampleRequest("a", 1, AT), [edits], batch_size=1)
     assert batch.inputs["history"]["value"]["values"][0].tolist() == [4.0, 8.0, 9.0]
-
-
-@pytest.mark.parametrize(
-    "edit,message",
-    [
-        (DeleteRows("nope", [1]), "unknown table 'nope'"),
-        (DeleteRows("orders", [3]), "key 3 is not a valid string orders.id"),
-        (SetCell("orders", "o1", "id", "x"), "is the primary key"),
-        (SetCell("orders", "o1", "colour", "x"), "has no column 'colour'"),
-        (SetCell("orders", "o1", "value", "high"), "'high' is not a valid float64 value"),
-        (SetCell("orders", "o1", "time", None), "is the clock"),
-        (ShiftTime("users", [1], "1d"), "has no clock to shift"),
-        (ShiftTime("orders", ["o1"], "a week"), "must be a timedelta"),
-        (InsertRow("orders", {"user": 1, "time": 5}), "needs primary key orders.id"),
-    ],
-)
-def test_edits_are_checked_before_any_row_is_read(edit, message):
-    plan, anchors = _task("in_memory", Path("unused"))
-    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
-        with pytest.raises(ValueError, match=message.replace("(", r"\(")):
-            task.perturb(api.SampleRequest("a", 1, AT), [[], [edit]])
-        assert "variants[1][0]" in str(_raised(task, edit))
-        with pytest.raises(ValueError, match="cannot delete the anchor's own users row"):
-            task.perturb(api.SampleRequest("a", 1, AT), [[DeleteRows("users", [1])]])
-
-
-def _raised(task, edit) -> Exception:
-    try:
-        task.perturb(api.SampleRequest("a", 1, AT), [[], [edit]])
-    except ValueError as error:
-        return error
-    raise AssertionError("not refused")
 
 
 # A user reads its account and its own txns; txns also carry an account.

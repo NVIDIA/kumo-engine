@@ -476,17 +476,15 @@ class InMemorySampleBuilder:
                 identity = (row.table, self._identity(row))
                 unique[identity] = row
             selected = list(unique.values())
-        selected = [
-            row
-            for row in selected
-            if all(
-                condition.matches(
-                    row.values, self._table_specs[row.table].columns[condition.column]
-                )
-                for condition in spec.filters
-            )
-        ]
+        admits = self._admits(entity, spec, cutoff)
+        return sorted((row for row in selected if admits(row)), key=self._row_sort_key)
+
+    def _admits(self, entity: _Row, spec: Rows, cutoff: int) -> Any:
+        """Whether a row ``spec`` reaches passes its filters, time window and active interval."""
+
+        columns = self._table_specs
         time_column = self._rows_clock(entity.table, spec)
+        lower = upper = None
         if time_column is not None:
             lower = (
                 cutoff + spec.time.start
@@ -500,15 +498,22 @@ class InMemorySampleBuilder:
                 if spec.time is None
                 else None
             )
-            selected = [
-                row
-                for row in selected
-                if (lower is None or self._timestamp(row, time_column) > lower)
-                and (upper is None or self._timestamp(row, time_column) <= upper)
-            ]
-        if spec.active is not None:
-            selected = [row for row in selected if self._active_at(row, spec.active, cutoff)]
-        return sorted(selected, key=self._row_sort_key)
+
+        def admits(row: _Row) -> bool:
+            if not all(
+                condition.matches(row.values, columns[row.table].columns[condition.column])
+                for condition in spec.filters
+            ):
+                return False
+            if time_column is not None:
+                timestamp = self._timestamp(row, time_column)
+                if (lower is not None and timestamp <= lower) or (
+                    upper is not None and timestamp > upper
+                ):
+                    return False
+            return spec.active is None or self._active_at(row, spec.active, cutoff)
+
+        return admits
 
     def _active_at(self, row: _Row, interval: ActiveInterval, cutoff: int) -> bool:
         start = self._timestamp(row, interval.start_column)
