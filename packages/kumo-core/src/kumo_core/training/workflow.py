@@ -603,7 +603,8 @@ def materialize_ingested_training_task(
         # The manifest's time column is physical; real time comes from the query.
         has_train_table_time_col=query_is_temporal(request.query,
                                                    request.graph),
-        graph=to_plan_graph(request.graph),
+        graph=to_plan_graph(request.graph,
+                            request.prepared_graph.index_path),
         inferred_max_target_neighbors=inferred_max_target_neighbors,
         **facts,
     )

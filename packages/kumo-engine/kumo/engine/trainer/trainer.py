@@ -981,7 +981,8 @@ def _validate_model_plan(model_plan: CoreModelPlan,
             workflow.query, workflow.graph),
         has_train_table_weight_col=contract()['weight_output_column']
         in seed_schema.names,
-        graph=to_plan_graph(workflow.graph),
+        graph=to_plan_graph(workflow.graph,
+                            workflow.prepared_graph.index_path),
     )
 
 

@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 INDEX_METADATA_FILENAME = "index_metadata.json"
 INDEX_METADATA_V2_FILENAME = "index_metadata.v2.json"
+VERSIONS_DIRNAME = "versions"
+VERSIONS_SUFFIX = "__versions"
 
 EdgeType = Tuple[str, str, str]
 
@@ -42,7 +44,37 @@ def read_index_metadata_dict(index_path: str | Path) -> dict[str, Any]:
     """Read the authoritative DiskGraph index metadata JSON dict from ``index_path``."""
     meta_path = resolve_index_metadata_path(index_path)
     with open(meta_path) as f:
-        return json.load(f)
+        meta = json.load(f)
+    if (Path(index_path) / VERSIONS_DIRNAME).is_dir():
+        _add_versions_types(meta, index_path)
+    return meta
+
+
+def _add_versions_types(meta: dict[str, Any], index_path: str | Path) -> None:
+    import diskgraph
+
+    tables = json.loads(diskgraph.versioned_tables_info(str(index_path)))["tables"]
+    node_types = meta.setdefault("node_types", [])
+    by_name = {node["name"]: node for node in node_types}
+    for table, info in sorted(tables.items()):
+        relations = info.get("versions_relations")
+        if not relations or table not in by_name:
+            continue
+        node_types.append({
+            "name": relations[0]["src_type"],
+            "max_id": by_name[table].get("max_id"),
+            "create_time_col": "changed_at",
+            "versions_of": table,
+        })
+        meta.setdefault("edge_relations", []).extend(relations)
+
+
+def _versions_edge_type(src_type: str, rel_name: str, dst_type: str) -> Optional[EdgeType]:
+    if rel_name == f"{dst_type}{VERSIONS_SUFFIX}" and src_type == rel_name:
+        return (src_type, "versions", dst_type)
+    if rel_name == f"{src_type}{VERSIONS_SUFFIX}_reverse" and dst_type == f"{src_type}{VERSIONS_SUFFIX}":
+        return (src_type, "rev_versions", dst_type)
+    return None
 
 
 @dataclass
@@ -130,6 +162,9 @@ def normalize_diskgraph_edge_type(
 ) -> EdgeType:
     """Convert DiskGraph FK relation names to Kumo edge type names."""
     raw_et: EdgeType = (src_type, rel_name, dst_type)
+    versions_et = _versions_edge_type(src_type, rel_name, dst_type)
+    if versions_et is not None:
+        return versions_et
 
     if rel_name.endswith("_reverse"):
         fwd_name = rel_name[:-len("_reverse")]
@@ -191,7 +226,10 @@ def load_diskgraph_schema(index_path: str) -> DiskgraphSchema:
         raw_et: EdgeType = (src_type, rel_name, dst_type)
         raw_edge_types.append(raw_et)
 
-        if rel_name.endswith("_reverse"):
+        versions_et = _versions_edge_type(src_type, rel_name, dst_type)
+        if versions_et is not None:
+            norm_et = versions_et
+        elif rel_name.endswith("_reverse"):
             # Reverse edge — derive short name from the forward name.
             fwd_name = rel_name[:-len("_reverse")]
             fwd_src = dst_type  # forward's src == reverse's dst

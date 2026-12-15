@@ -242,7 +242,8 @@ class PredictiveQuery:
             query_type=QueryType(parsed.query_type),
             has_train_table_time_col=query_is_temporal(parsed, graph),
             run_mode=RunMode(run_mode),
-            graph=to_plan_graph(graph),
+            graph=to_plan_graph(
+                graph, None if snapshot is None else str(snapshot.index_path)),
             entity_table_names=entity_tables,
             target_to_entity_paths=target_to_entity_paths(parsed, graph),
         )

@@ -760,6 +760,40 @@ impl ShardVersions {
         Ok(true)
     }
 
+    pub fn version_starts(
+        &self,
+        local: u64,
+        hi_inclusive: i64,
+        limit: usize,
+        out: &mut Vec<(u32, Option<i64>)>,
+    ) -> Result<()> {
+        let Some(mut entry) = self.entry(local)? else {
+            return Ok(());
+        };
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, mut tick) = read_head(&mut entry).with_context(context)?;
+        let start = out.len();
+        for version in 0..m {
+            if out.len() - start == limit {
+                return Ok(());
+            }
+            if version > 0 {
+                tick = older_tick(&mut entry, tick).with_context(context)?;
+            }
+            if tick == i64::MIN {
+                out.push((version, None));
+                return Ok(());
+            }
+            if tick <= hi_inclusive {
+                out.push((version, Some(tick)));
+            }
+        }
+        if out.len() - start < limit {
+            out.push((m, None));
+        }
+        Ok(())
+    }
+
     /// Append all change ticks `t` of `local` in `(lo_exclusive, hi_inclusive]` in descending order
     /// (excluding `i64::MIN` and `i64::MAX` sentinels).
     pub fn change_ticks_in_range(

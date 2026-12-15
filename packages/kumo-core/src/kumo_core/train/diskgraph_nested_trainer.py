@@ -852,6 +852,11 @@ class DiskgraphNestedTrainer(Trainer):
                     continue
                 edge_type_key = _normalize_edge_type_key(edge_type)
                 rel_name = edge_type_to_rel_name.get(edge_type_key)
+                if (rel_name is None and raw_fanout != 0 and edge_type_key
+                        and edge_type_key[1] in ("versions", "rev_versions")):
+                    raise ValueError(
+                        f"num_neighbors samples versions on {edge_type}, but "
+                        "this snapshot has no versions sidecar for that table")
                 if rel_name is None:
                     unresolved.add(str(edge_type))
                     continue

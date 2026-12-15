@@ -127,6 +127,7 @@ pub struct TypeState {
 
     /// Pooled Arrow Builders for fused feature fetching.
     pub builders: Option<Vec<Box<dyn arrow_array::builder::ArrayBuilder>>>,
+    pub versions: Vec<(u32, Option<i64>, i64)>,
     /// Number of rows currently accumulated in builders.
     pub builder_rows: usize,
     /// Approximate size of accumulated data in bytes.
@@ -145,6 +146,7 @@ impl TypeState {
             index_map: GxHashMap::with_capacity(1024),
             nodes: Vec::with_capacity(1024),
             next_frontier: Vec::with_capacity(1024),
+            versions: Vec::new(),
             builders: None,
             builder_rows: 0,
             builder_bytes: 0,
@@ -167,6 +169,11 @@ impl TypeState {
         self.index_map.clear();
         if self.index_map.capacity() > threshold {
             self.index_map.shrink_to(threshold);
+        }
+
+        self.versions.clear();
+        if self.versions.capacity() > threshold {
+            self.versions.shrink_to(threshold);
         }
 
         self.builders = None;
