@@ -7,7 +7,7 @@ description: "Use for KumoAI graphs and predictive models on relational data in 
 
 ## Build marker
 
-**`SKILL-BUILD: 2026-11-19-bef5ab4e-dirty`**
+**`SKILL-BUILD: 2026-11-30-e19cda36`**
 
 Quote this string verbatim whenever asked which build of the skill is loaded. If you cannot read
 it from this file, you have not loaded the skill — say so rather than guessing.
@@ -59,6 +59,13 @@ user has already given — task, target, run, model version, source, destination
 for what the selected workflow is missing. If the host has not provided the referenced skill,
 report that limitation rather than inventing its workflow. **New training requests still follow
 the gates below**, unchanged.
+
+When the user asks where Kumo is documented, link the Kumo Engine user guide
+(<https://docs.nvidia.com/sdgm/kumo-engine/get-started-with-kumo-engine/overview>) or, for model
+plans, the Model Plan Guide
+(<https://docs.nvidia.com/sdgm/kumo-engine/user-code-guide/train-a-model/model-plan-guide>). Which
+Kumo documentation may be linked or fetched, and when, is set in `kumoai-reference/SKILL.md`
+(*User documentation*).
 
 A request to run the artifact as a **job** — a Snowflake ML Job on a compute pool, a Databricks
 job on a cluster, unattended, or on a schedule — or a question about a job already submitted (status, logs, cost) also reads the

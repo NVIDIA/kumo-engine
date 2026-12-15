@@ -28,8 +28,8 @@ Between `a5503fd` and `2e1eb12` it gained `PredictionResult.export(output_config
 returning a `ValidationResponse` (kumo-ai/kumo#31574), and nothing was removed.
 Anything else is marked **Not verified** — surface it to the user rather than guessing.
 
-**Published Kumo documentation is not a source.** It predates this SDK and contradicts it. Do not
-cite, link, fetch, or reconcile against it, including from memory.
+**Kumo documentation other than the two Kumo Engine pages named in `kumoai-reference/SKILL.md` is not a source; the legacy Kumo documentation is also stale.** Do
+not cite, link, fetch, or reconcile against it, including from memory.
 
 **There is exactly one API.** Earlier material described two interchangeable "variants" — that was
 a misreading of one SDK before and after a rename. If you have seen `set_backend`, `LocalBackend`,
@@ -513,13 +513,10 @@ Source: shipped package (`kumo_core.prediction.generate_prediction_table`,
 from kumoapi.model_plan import RunMode
 
 model_plan = pquery.suggest_model_plan(snapshot, run_mode=RunMode.FAST)
-
-# Smoke-test sizing — say so, and remove for a real run.
-model_plan.training_job.num_experiments = 1
-model_plan.training_job.refit_trainval = False
-model_plan.training_job.refit_full = False
-model_plan.optimization.max_epochs = 3
-
+print("Full suggested search, not a smoke test:",
+      "num_experiments=", model_plan.training_job.num_experiments,
+      "max_epochs=", model_plan.optimization.max_epochs,
+      "max_steps_per_epoch=", model_plan.optimization.max_steps_per_epoch)
 trainer = kumo.Trainer(model_plan)
 training_result = trainer.fit(training_table, snapshot=snapshot)
 print(training_result.metrics)
@@ -537,8 +534,12 @@ Trainer.fit(train_table, *, snapshot, export_config=None, warm_start=None)
   materialized graph and query. `snapshot` is positional; `run_mode` is keyword-only.
 - **`fit` requires `snapshot=` as a keyword.** `fit(training_table)` alone is a `TypeError`. This
   is the single easiest signature to get wrong.
-- Mutate the returned plan in place for sizing. Always tell the user when numbers are smoke-test
-  values rather than a real run.
+- Train on the suggested plan as returned. Change it only for a setting the user asked for,
+  following `kumo-model-tuning/references/plans.md` (which also covers an explicitly requested
+  smoke test); never shrink epochs, experiments or refits on your own.
+- A suggested plan is a full search, not a smoke test. Before the user runs the notebook, tell
+  them so, and print the budget before `fit`: `model_plan.training_job.num_experiments`,
+  `model_plan.optimization.max_epochs` and `model_plan.optimization.max_steps_per_epoch`.
 - `TrainingResult` exposes `.metrics` (a `Dict[str, float]` **attribute**, not a call),
   `.artifact_paths`, `.bundle_dir`, `.published_model`.
 - `export_config=ModelOutputConfig(...)` publishes the bundle during `fit`.
@@ -742,7 +743,10 @@ prediction_table = pquery.generate_prediction_table(
 
 # 6. Train — snapshot= is required.
 model_plan = pquery.suggest_model_plan(snapshot, run_mode=RunMode.FAST)
-model_plan.optimization.max_epochs = 3               # smoke-test sizing
+print("Full suggested search, not a smoke test:",
+      "num_experiments=", model_plan.training_job.num_experiments,
+      "max_epochs=", model_plan.optimization.max_epochs,
+      "max_steps_per_epoch=", model_plan.optimization.max_steps_per_epoch)
 trainer = kumo.Trainer(model_plan)
 training_result = trainer.fit(training_table, snapshot=snapshot)
 print(training_result.metrics)
@@ -872,7 +876,7 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
       population table confirmed at Node 1d (§7.1).
 - [ ] No code cell writes anywhere unless a destination was confirmed; an example of how to add
       one later is markdown text, not a code cell.
-- [ ] Smoke-test sizing called out as such.
+- [ ] No smoke-test sizing unless the user asked for it; if asked, called out as such.
 - [ ] `write_mode` and any population replacement as Node 1d confirmed them (§9, §7.1); the
       staging cell stops when the population name differs from `POPULATION_CONFIRMED`.
 - [ ] Destination in its connector's form (§9.2), reported with its exact name — no

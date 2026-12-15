@@ -93,9 +93,10 @@ else:
 A validation CSV alone does not prove the trial completed successfully or was eligible for
 selection. The reviewed selector requires a checkpoint and a non-NaN value for the validation
 tuning metric, then sorts using that metric's direction. `best_trainer.json` is the recorded
-selection evidence. Inspect resolved `model_plan.json` rather than assuming defaults or ranking
-by whichever metric happens to look best. Missing copied checkpoints limit reconstruction of
-selection; they do not prove original training failed.
+selection evidence. Inspect each trial's `version_*/model_plan.json` (that trial's sampled
+values) rather than assuming defaults or ranking by whichever metric happens to look best. The
+plan the run used is the bundle's `model/resolved-model-plan.json`. Missing copied checkpoints
+limit reconstruction of selection; they do not prove original training failed.
 
 ## Learning curves and progress
 
