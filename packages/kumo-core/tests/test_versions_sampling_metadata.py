@@ -20,7 +20,7 @@ from kumo_core.pquery import (
     parse_and_validate_query,
 )
 from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
-from test_pquery import graph_config
+from tests.test_pquery import graph_config
 from torch_geometric.sampler.base import NumNeighbors
 
 USERS_VERSIONS = [

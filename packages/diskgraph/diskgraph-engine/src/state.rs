@@ -127,7 +127,7 @@ pub struct TypeState {
 
     /// Pooled Arrow Builders for fused feature fetching.
     pub builders: Option<Vec<Box<dyn arrow_array::builder::ArrayBuilder>>>,
-    pub versions: Vec<(u32, Option<i64>, i64)>,
+    pub versions: Vec<(u32, Option<i64>)>,
     /// Number of rows currently accumulated in builders.
     pub builder_rows: usize,
     /// Approximate size of accumulated data in bytes.

@@ -371,6 +371,53 @@ fn relation(engine: &DiskGraphEngine, src: &str, dst: &str) -> String {
     found.unwrap().name
 }
 
+fn build_history(
+    index: &Path,
+    table: &str,
+    key: i64,
+    changes: &[(&str, &str, &str, i64)],
+) -> Result<()> {
+    let path = index.with_file_name("audit.parquet");
+    write_parquet(
+        &path,
+        vec![
+            (
+                "key",
+                Arc::new(Int64Array::from(vec![key; changes.len()])) as ArrayRef,
+            ),
+            (
+                "column_name",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.0))),
+            ),
+            (
+                "old_value",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.1))),
+            ),
+            (
+                "new_value",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.2))),
+            ),
+            (
+                "changed_at",
+                Arc::new(TimestampSecondArray::from_iter_values(
+                    changes.iter().map(|c| c.3),
+                )),
+            ),
+        ],
+    )?;
+    let audit_log = json!({
+        "paths": [path],
+        "key": "key",
+        "column": "column_name",
+        "old_value": "old_value",
+        "new_value": "new_value",
+        "changed_at": "changed_at",
+    });
+    let history = json!({"tables": {table: {"audit_log": audit_log}}});
+    build_versions(index, &HistorySpec::from_json(&history.to_string())?)?;
+    Ok(())
+}
+
 fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -938,32 +985,7 @@ fn built_history_reads_agree_on_every_path() -> Result<()> {
         ("name", V1.0, V2.0, T2),
         ("score", scores[1].as_str(), scores[2].as_str(), T2),
     ];
-    let keys = Int64Array::from(vec![id; changes.len()]);
-    let columns = StringArray::from_iter_values(changes.map(|c| c.0));
-    let olds = StringArray::from_iter_values(changes.map(|c| c.1));
-    let news = StringArray::from_iter_values(changes.map(|c| c.2));
-    let times = TimestampSecondArray::from_iter_values(changes.map(|c| c.3));
-    let path = fx.index.with_file_name("audit.parquet");
-    write_parquet(
-        &path,
-        vec![
-            ("key", Arc::new(keys) as ArrayRef),
-            ("column_name", Arc::new(columns)),
-            ("old_value", Arc::new(olds)),
-            ("new_value", Arc::new(news)),
-            ("changed_at", Arc::new(times)),
-        ],
-    )?;
-    let audit_log = json!({
-        "paths": [path],
-        "key": "key",
-        "column": "column_name",
-        "old_value": "old_value",
-        "new_value": "new_value",
-        "changed_at": "changed_at",
-    });
-    let history = json!({"tables": {"users": {"audit_log": audit_log}}});
-    build_versions(&fx.index, &HistorySpec::from_json(&history.to_string())?)?;
+    build_history(&fx.index, "users", id, &changes)?;
     let (_, engine) = fx.engine(1)?;
     let states = [
         (T2, V2.0, V2.1),
@@ -1334,28 +1356,28 @@ fn versions_refusals_name_the_table_or_type() -> Result<()> {
     Ok(())
 }
 
-type VersionRow = (u32, Row, Option<i64>);
+type VersionRow = (u32, Row, i64);
 type Edge = (usize, u16, u32, u32);
 
 fn version_rows(batches: &[RecordBatch], seeds: &[u32]) -> Vec<VersionRow> {
     let rows = rows(batches);
-    let mut changed = Vec::new();
-    for batch in batches {
-        let column = batch.column_by_name("changed_at").unwrap();
-        assert!(matches!(
-            column.data_type(),
-            arrow_schema::DataType::Timestamp(_, _)
-        ));
-        let data = column.to_data();
-        let values = data.buffer::<i64>(0);
-        changed.extend((0..column.len()).map(|i| column.is_valid(i).then(|| values[i])));
-    }
+    let changed: Vec<i64> = batches.iter().flat_map(changed_at).collect();
     assert_eq!((seeds.len(), rows.len()), (changed.len(), changed.len()));
     let mut out: Vec<VersionRow> = (0..rows.len())
         .map(|i| (seeds[i], rows[i].clone(), changed[i]))
         .collect();
     out.sort_by_key(|row| row.0);
     out
+}
+
+fn changed_at(batch: &RecordBatch) -> Vec<i64> {
+    let data = batch.column_by_name("changed_at").unwrap().to_data();
+    assert!(matches!(
+        data.data_type(),
+        arrow_schema::DataType::Timestamp(_, _)
+    ));
+    assert_eq!(data.null_count(), 0);
+    data.buffer::<i64>(0)[data.offset()..data.offset() + data.len()].to_vec()
 }
 
 fn versions_plan(layers: usize, k: u32) -> SamplingPlan {
@@ -1405,23 +1427,19 @@ fn versions_hop_returns_k_newest_states_at_or_before_anchor() -> Result<()> {
             T2,
             3,
             vec![
-                (latest.clone(), Some(T2)),
-                (middle.clone(), Some(T1)),
-                (base.clone(), Some(T2)),
+                (latest.clone(), T2),
+                (middle.clone(), T1),
+                (base.clone(), T2),
             ],
         ),
-        (
-            T2,
-            2,
-            vec![(latest.clone(), Some(T2)), (middle.clone(), Some(T1))],
-        ),
-        (T2 + 5, 1, vec![(latest.clone(), Some(T2))]),
+        (T2, 2, vec![(latest.clone(), T2), (middle.clone(), T1)]),
+        (T2 + 5, 1, vec![(latest.clone(), T2)]),
         (
             T2 - 1,
             5,
-            vec![(middle.clone(), Some(T1)), (base.clone(), Some(T2 - 1))],
+            vec![(middle.clone(), T1), (base.clone(), T2 - 1)],
         ),
-        (T1 - 1, 5, vec![(base.clone(), Some(T1 - 1))]),
+        (T1 - 1, 5, vec![(base.clone(), T1 - 1)]),
     ];
     let seeds = [fx.user, fx.other_user];
     for (tau, k, want) in cases {
@@ -1474,11 +1492,11 @@ fn versions_hop_rows_are_leaves_and_follow_the_root_anchor() -> Result<()> {
     let anchors = [T2, T2, T1];
     let (got, edges) = fused_versions(&engine, "orders", &seeds, &anchors, versions_plan(3, 3))?;
     let want = vec![
-        (0, fx.version(V2), Some(T2)),
-        (0, fx.version(V1), Some(T1)),
-        (0, fx.base(fx.user), Some(T2)),
-        (2, fx.version(V1), Some(T1)),
-        (2, fx.base(fx.user), Some(T1)),
+        (0, fx.version(V2), T2),
+        (0, fx.version(V1), T1),
+        (0, fx.base(fx.user), T2),
+        (2, fx.version(V1), T1),
+        (2, fx.base(fx.user), T1),
     ];
     assert_eq!(got, want);
     let rel = engine.rel_name_to_id["users__versions_reverse"] as u16;
@@ -1565,39 +1583,11 @@ fn built_versions_engine(create_time: bool) -> Result<(tempfile::TempDir, DiskGr
         Dest::Local,
         IngestOptions::default(),
     )?;
-    let audit = dir.path().join("audit.parquet");
-    write_parquet(
-        &audit,
-        vec![
-            ("key", Arc::new(Int64Array::from(vec![1, 1])) as ArrayRef),
-            (
-                "column_name",
-                Arc::new(StringArray::from(vec!["status", "status"])),
-            ),
-            (
-                "old_value",
-                Arc::new(StringArray::from(vec!["new", "open"])),
-            ),
-            (
-                "new_value",
-                Arc::new(StringArray::from(vec!["open", "closed"])),
-            ),
-            (
-                "changed_at",
-                Arc::new(TimestampSecondArray::from(vec![T1, T2])),
-            ),
-        ],
-    )?;
-    let audit_log = json!({
-        "paths": [audit],
-        "key": "key",
-        "column": "column_name",
-        "old_value": "old_value",
-        "new_value": "new_value",
-        "changed_at": "changed_at",
-    });
-    let history = json!({"tables": {"accounts": {"audit_log": audit_log}}});
-    build_versions(&index, &HistorySpec::from_json(&history.to_string())?)?;
+    let changes = [
+        ("status", "new", "open", T1),
+        ("status", "open", "closed", T2),
+    ];
+    build_history(&index, "accounts", 1, &changes)?;
     let reader = Arc::new(open(&index)?);
     let table = reader.table("accounts").unwrap();
     let key = table.parse_pk_key("1")?;
@@ -1606,11 +1596,7 @@ fn built_versions_engine(create_time: bool) -> Result<(tempfile::TempDir, DiskGr
     Ok((dir, engine, node))
 }
 
-fn status_versions(
-    engine: &DiskGraphEngine,
-    node: u64,
-    tau: i64,
-) -> Result<Vec<(String, Option<i64>)>> {
+fn status_versions(engine: &DiskGraphEngine, node: u64, tau: i64) -> Result<Vec<(String, i64)>> {
     let plan = SamplingPlan {
         layers: vec![LayerSpec {
             fanouts: HashMap::from([("accounts__versions_reverse".to_string(), spec(10, TMR))]),
@@ -1623,13 +1609,8 @@ fn status_versions(
     let mut out = Vec::new();
     for (_, batch) in output.fused_batches.iter().filter(|(id, _)| *id == type_id) {
         let status = batch.column_by_name("status").unwrap().as_string::<i32>();
-        let changed = batch.column_by_name("changed_at").unwrap();
-        let data = changed.to_data();
-        let values = data.buffer::<i64>(0);
-        for (i, &value) in values.iter().enumerate().take(batch.num_rows()) {
-            let at = changed.is_valid(i).then_some(value);
-            out.push((status.value(i).to_string(), at));
-        }
+        let statuses = status.iter().map(|value| value.unwrap().to_string());
+        out.extend(statuses.zip(changed_at(batch)));
     }
     Ok(out)
 }
@@ -1640,13 +1621,13 @@ fn versions_hop_first_state_takes_the_create_time_or_the_anchor() -> Result<()> 
         let (_dir, engine, node) = built_versions_engine(create_time)?;
         for tau in [T2, T1, T1 - 1] {
             let changes = [("closed", T2), ("open", T1)];
-            let mut want: Vec<(String, Option<i64>)> = changes
+            let mut want: Vec<(String, i64)> = changes
                 .iter()
                 .filter(|(_, at)| *at <= tau)
-                .map(|(status, at)| (status.to_string(), Some(*at)))
+                .map(|(status, at)| (status.to_string(), *at))
                 .collect();
             let first = if create_time { T1 - 50 } else { tau };
-            want.push(("new".to_string(), Some(first)));
+            want.push(("new".to_string(), first));
             let got = status_versions(&engine, node, tau)?;
             assert_eq!(got, want, "create_time={create_time} tau={tau}");
         }

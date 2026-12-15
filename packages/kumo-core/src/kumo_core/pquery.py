@@ -43,6 +43,7 @@ from kumopql.validator import PredictiveQueryValidator
 from pandas import DateOffset, Timedelta, Timestamp
 from pydantic import TypeAdapter
 
+from .diskgraph.metadata import VERSIONS_DIRNAME, read_index_metadata_dict
 from .encoder_selection import (
     _EncoderStat,
     feature_column_names,
@@ -1592,11 +1593,6 @@ def _feature_schema(
 
 
 def _versions_types(graph_index_path: str | None) -> list[tuple[str, str]]:
-    from kumo_core.diskgraph.metadata import (
-        VERSIONS_DIRNAME,
-        read_index_metadata_dict,
-    )
-
     if not graph_index_path or not os.path.isdir(
             os.path.join(graph_index_path, VERSIONS_DIRNAME)):
         return []

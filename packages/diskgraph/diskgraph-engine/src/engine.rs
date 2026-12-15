@@ -496,33 +496,6 @@ pub struct DiskGraphEngine {
 
 const VERSIONS_SUFFIX: &str = "__versions";
 
-#[derive(Default)]
-struct VersionBatches {
-    batches: Vec<arrow_array::RecordBatch>,
-}
-
-impl OutputHandler for VersionBatches {
-    fn handle_edge(&mut self, _: usize, _: u16, _: u32, _: u32) -> Result<()> {
-        Ok(())
-    }
-
-    fn handle_schema(&mut self, _: arrow_schema::SchemaRef) -> Result<()> {
-        Ok(())
-    }
-
-    fn handle_feature_batch(&mut self, batch: arrow_array::RecordBatch) -> Result<()> {
-        self.batches.push(batch);
-        Ok(())
-    }
-
-    fn handle_fused_features(&mut self, _: usize, _: arrow_array::RecordBatch) -> Result<()> {
-        Ok(())
-    }
-
-    fn finalize(&mut self, _: &SamplingState) -> Result<()> {
-        Ok(())
-    }
-}
 const NEW_NODE: u32 = u32::MAX;
 const PENDING: u32 = 1 << 31;
 
@@ -1441,34 +1414,7 @@ impl DiskGraphEngine {
                 ))
             })?;
 
-        let context = decoder.context();
-        let mut col_indices = Vec::new();
-        let select_all = feature_names.is_empty() || feature_names.iter().any(|n| n == "*");
-
-        if select_all {
-            // This path materializes ALL columns, so filter reserved columns
-            // (e.g. WEIGHT) out of features here too. See
-            // `is_reserved_feature_column`.
-            col_indices = (0..context.columns.len())
-                .filter(|&i| !is_reserved_feature_column(&context.columns[i].name))
-                .collect();
-        } else {
-            for name in feature_names {
-                // Defense-in-depth: even if a caller explicitly names the
-                // reserved column, never materialize it as a feature.
-                if is_reserved_feature_column(name) {
-                    continue;
-                }
-                let idx = context
-                    .columns
-                    .iter()
-                    .position(|c| &c.name == name)
-                    .ok_or_else(|| {
-                        EngineError::InvalidRequest(format!("unknown feature: {}", name))
-                    })?;
-                col_indices.push(idx);
-            }
-        }
+        let col_indices = select_feature_columns(decoder, feature_names)?;
 
         // Send Schema based on selection
         if let Some(full_schema) = self.node_schemas.get(node_type_id).and_then(|s| s.as_ref()) {
@@ -1646,20 +1592,11 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                if self.is_versions_type(*type_id) {
-                    self.fetch_version_features(
-                        *type_id,
-                        type_state,
-                        feature_names,
-                        false,
-                        &mut output,
-                    )?;
-                    continue;
-                }
-                self.fetch_features_for_type_at(
+                self.fetch_sampled_features(
                     *type_id,
+                    type_state,
                     &node_ids,
-                    FeatureAnchor::PerNode((&type_state.nodes, &anchors)),
+                    &anchors,
                     feature_names,
                     &mut output,
                 )?;
@@ -2425,20 +2362,11 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                if self.is_versions_type(*type_id) {
-                    self.fetch_version_features(
-                        *type_id,
-                        type_state,
-                        feature_names,
-                        false,
-                        &mut output,
-                    )?;
-                    continue;
-                }
-                self.fetch_features_for_type_at(
+                self.fetch_sampled_features(
                     *type_id,
+                    type_state,
                     &node_ids,
-                    FeatureAnchor::PerNode((&type_state.nodes, &anchors)),
+                    &anchors,
                     feature_names,
                     &mut output,
                 )?;
@@ -2719,7 +2647,7 @@ impl DiskGraphEngine {
             for type_id in type_ids {
                 if self.is_versions_type(type_id) {
                     if let Some(ts) = state.type_states.get(&type_id) {
-                        self.fetch_version_features(type_id, ts, &[], true, output)?;
+                        self.fetch_version_features(type_id, ts, &anchors, &[], true, output)?;
                     }
                     continue;
                 }
@@ -3571,14 +3499,13 @@ impl DiskGraphEngine {
             }
         }
         work_queue.sort_unstable_by_key(|(node_type_id, _)| *node_type_id);
-        let version_work: Vec<(usize, Vec<NodeRecord>)> = work_queue
+        let version_work: Vec<(usize, usize, usize, Vec<NodeRecord>)> = work_queue
             .iter()
-            .filter(|(type_id, _)| {
-                let rel = self.versions_rel.get(*type_id).copied().flatten();
-                rel.and_then(|rel| layer_spec.fanouts.get(&rel))
-                    .is_some_and(|spec| spec.fanout > 0)
+            .filter_map(|(base, frontier)| {
+                let rel = self.versions_rel.get(*base).copied().flatten()?;
+                let k = layer_spec.fanouts.get(&rel)?.fanout as usize;
+                (k > 0).then(|| (*base, rel, k, frontier.clone()))
             })
-            .map(|(type_id, frontier)| (*type_id, frontier.clone()))
             .collect();
 
         // Fused fetching path
@@ -3655,15 +3582,7 @@ impl DiskGraphEngine {
                     )?;
                 }
             }
-            return self.sample_versions(
-                layer_idx,
-                layer_spec,
-                version_work,
-                request,
-                anchors,
-                state,
-                output,
-            );
+            return self.sample_versions(layer_idx, version_work, request, anchors, state, output);
         }
 
         // Standalone sampling path (Multi-threaded Map-Reduce)
@@ -3784,40 +3703,21 @@ impl DiskGraphEngine {
             state.raw_edges.extend(spare);
         }
 
-        self.sample_versions(
-            layer_idx,
-            layer_spec,
-            version_work,
-            request,
-            anchors,
-            state,
-            output,
-        )
+        self.sample_versions(layer_idx, version_work, request, anchors, state, output)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn sample_versions(
         &self,
         layer_idx: usize,
-        layer_spec: &CompiledLayerSpec,
-        work: Vec<(usize, Vec<NodeRecord>)>,
+        work: Vec<(usize, usize, usize, Vec<NodeRecord>)>,
         request: &BatchSamplingRequest,
         anchors: &[Option<&[i64]>],
         state: &mut SamplingState,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
         let mut starts = Vec::new();
-        for (base, frontier) in work {
-            let Some(rel_id) = self.versions_rel[base] else {
-                continue;
-            };
-            let Some(k) = layer_spec
-                .fanouts
-                .get(&rel_id)
-                .map(|spec| spec.fanout as usize)
-            else {
-                continue;
-            };
+        for (base, rel_id, k, frontier) in work {
             let type_id = self.relation_info[rel_id];
             let shards = &self.readers[base];
             for node in &frontier {
@@ -3840,7 +3740,7 @@ impl DiskGraphEngine {
                         local_id,
                         seed_type_id: node.seed_type_id,
                     });
-                    type_state.versions.push((version, start, tau));
+                    type_state.versions.push((version, start));
                     state.stats.record_node(layer_idx + 1, type_id);
                     self.emit_edge(
                         layer_idx,
@@ -3857,10 +3757,39 @@ impl DiskGraphEngine {
         Ok(())
     }
 
+    fn fetch_sampled_features(
+        &self,
+        type_id: usize,
+        type_state: &crate::state::TypeState,
+        node_ids: &[u64],
+        anchors: &[Option<&[i64]>],
+        feature_names: &[String],
+        output: &mut impl OutputHandler,
+    ) -> Result<()> {
+        if self.is_versions_type(type_id) {
+            return self.fetch_version_features(
+                type_id,
+                type_state,
+                anchors,
+                feature_names,
+                false,
+                output,
+            );
+        }
+        self.fetch_features_for_type_at(
+            type_id,
+            node_ids,
+            FeatureAnchor::PerNode((&type_state.nodes, anchors)),
+            feature_names,
+            output,
+        )
+    }
+
     fn fetch_version_features(
         &self,
         type_id: usize,
         type_state: &crate::state::TypeState,
+        anchors: &[Option<&[i64]>],
         feature_names: &[String],
         fused: bool,
         output: &mut impl OutputHandler,
@@ -3873,13 +3802,7 @@ impl DiskGraphEngine {
             .as_deref()
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {base}")))?;
         let columns = &decoder.context().columns;
-        let wanted = |name: &str| {
-            !is_reserved_feature_column(name)
-                && (feature_names.is_empty() || feature_names.iter().any(|n| n == name || n == "*"))
-        };
-        let mut col_indices: Vec<usize> = (0..columns.len())
-            .filter(|&i| wanted(&columns[i].name))
-            .collect();
+        let mut col_indices = select_feature_columns(decoder, feature_names)?;
         let kept = col_indices.len();
         let create = self.create_time_cols[base]
             .as_ref()
@@ -3895,9 +3818,9 @@ impl DiskGraphEngine {
             .nodes
             .iter()
             .zip(&type_state.versions)
-            .map(|(node, &(version, _, _))| (node.global_id, version))
+            .map(|(node, &(version, _))| (node.global_id, version))
             .collect();
-        let mut rows = VersionBatches::default();
+        let mut rows = crate::output::InMemoryOutput::new();
         self.accumulate_features_from_ids_chunked(
             base,
             &keys,
@@ -3919,7 +3842,7 @@ impl DiskGraphEngine {
         };
         let changed_type = arrow_schema::DataType::Timestamp(unit, None);
         let mut offset = 0;
-        for (i, batch) in rows.batches.into_iter().enumerate() {
+        for (i, batch) in rows.feature_batches.into_iter().enumerate() {
             let created = create_at
                 .map(|at| arrow::compute::cast(batch.column(at), &changed_type))
                 .transpose()
@@ -3927,15 +3850,19 @@ impl DiskGraphEngine {
             let created = created.as_ref().map(|c| c.to_data());
             let changed: Vec<i64> = (0..batch.num_rows())
                 .map(|row| {
-                    let (_, start, tau) = type_state.versions[offset + row];
+                    let (_, start) = type_state.versions[offset + row];
                     let created = created.as_ref().filter(|c| c.is_valid(row));
-                    match (start, created) {
+                    Ok(match (start, created) {
                         (Some(tick), _) => tick.saturating_mul(scale),
                         (None, Some(c)) => c.buffer::<i64>(0)[c.offset() + row],
-                        (None, None) => tau.saturating_mul(scale),
-                    }
+                        (None, None) => {
+                            let node = &type_state.nodes[offset + row];
+                            let tau = self.require_node_tau(base, node_tau(anchors, node))?;
+                            tau.saturating_mul(scale)
+                        }
+                    })
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             offset += batch.num_rows();
             let mut fields: Vec<arrow_schema::FieldRef> = batch.schema().fields()[..kept].to_vec();
             fields.push(Arc::new(arrow_schema::Field::new(
@@ -3944,12 +3871,10 @@ impl DiskGraphEngine {
                 false,
             )));
             let mut arrays: Vec<arrow_array::ArrayRef> = batch.columns()[..kept].to_vec();
-            let changed = arrow_array::Array::into_data(arrow_array::Int64Array::from(changed))
-                .into_builder()
-                .data_type(changed_type.clone())
-                .build()
-                .map_err(|e| EngineError::Internal(format!("changed_at failed: {e}")))?;
-            arrays.push(arrow_array::make_array(changed));
+            let changed =
+                arrow::compute::cast(&arrow_array::Int64Array::from(changed), &changed_type)
+                    .map_err(|e| EngineError::Internal(format!("changed_at cast failed: {e}")))?;
+            arrays.push(changed);
             let schema = Arc::new(arrow_schema::Schema::new(fields));
             let batch = arrow_array::RecordBatch::try_new(schema.clone(), arrays)
                 .map_err(|e| EngineError::Internal(format!("batch creation failed: {e}")))?;
@@ -4311,6 +4236,39 @@ impl DiskGraphEngine {
             output,
         )
     }
+}
+
+fn select_feature_columns(
+    decoder: &RowPackDecoder,
+    feature_names: &[String],
+) -> Result<Vec<usize>> {
+    let context = decoder.context();
+    let mut col_indices = Vec::new();
+    let select_all = feature_names.is_empty() || feature_names.iter().any(|n| n == "*");
+
+    if select_all {
+        // This path materializes ALL columns, so filter reserved columns
+        // (e.g. WEIGHT) out of features here too. See
+        // `is_reserved_feature_column`.
+        col_indices = (0..context.columns.len())
+            .filter(|&i| !is_reserved_feature_column(&context.columns[i].name))
+            .collect();
+    } else {
+        for name in feature_names {
+            // Defense-in-depth: even if a caller explicitly names the
+            // reserved column, never materialize it as a feature.
+            if is_reserved_feature_column(name) {
+                continue;
+            }
+            let idx = context
+                .columns
+                .iter()
+                .position(|c| &c.name == name)
+                .ok_or_else(|| EngineError::InvalidRequest(format!("unknown feature: {}", name)))?;
+            col_indices.push(idx);
+        }
+    }
+    Ok(col_indices)
 }
 
 /// Read a decoded `TIMESTAMP` column as ticks of the index clock.
