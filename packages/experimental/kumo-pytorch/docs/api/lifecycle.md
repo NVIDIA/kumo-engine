@@ -530,11 +530,21 @@ relation paths reach, up to the as-of time and without the contract's
 window starts, row limits or filters, so an edit can let the next row
 fill a limit or move an older row into a window. Rows the edits name,
 and the row an edited relation column of the request's row points
-at, are read too. Rows after the as-of time are never used. A keyless
-table's rows are addressed by the row ID provenance reports. Relation
-paths of more than one relation, graph neighborhoods and candidate
-sets are not supported yet. See `ServingAssembler.perturb` for the
-`variants` and `edits` metadata.
+at, are read too. Rows after the as-of time are read only where a
+uniform graph hop reaches them. A keyless table's rows are addressed
+by the row ID provenance reports. Relation paths of more than one
+relation are not supported yet.
+
+Graph neighborhoods are walked once without fanout limits, from the
+anchor and from rows an edit's relation column points at, and each
+variant is sampled as this task's engine samples it: recent hops keep
+the newest neighbors left after the edit, and uniform hops draw with
+the request's own sample ID and `seed`, so variants differ only by
+their edits. On DiskGraph, a uniform hop with more neighbors than its
+fanout keeps the neighbors sample 0 drew that the variant still has
+and fills the rest in a seeded order. Candidate sets are not supported
+yet. See `ServingAssembler.perturb` for the `variants` and `edits`
+metadata.
 
 #### `Task.preview`
 

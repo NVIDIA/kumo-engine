@@ -316,12 +316,34 @@ dropped by that limit. Keyless row IDs differ between engines.
 [What-if variants](06-inference-and-serving.md#what-if-variants-of-one-request)
 (`Task.perturb`, `ServingAssembler.perturb`) rebuild each variant in Python with
 the in-memory sample builder, one request per call, at about a millisecond or
-more per variant. They don't support graph neighborhoods or candidate sets.
+more per variant. They don't support candidate sets.
 `Task.perturb` needs a clock on every table a relation path reaches, to find the
 rows a request may read. It refuses a relation path of more than one relation,
 and an edit to the request's own row that links it through a relation whose
 other side isn't a primary key, since it can't find those rows by key; use
 `ServingAssembler.perturb` with the rows for both.
+
+For graph neighborhoods, `Task.perturb` reads every row each hop could reach
+without fanout limits once per call, which for a large three-hop neighborhood
+takes a few hundred milliseconds. On DiskGraph:
+
+- Variants replay the native walk in Python. Native uniform draws depend on
+  the index layout and can't be replayed after an edit, so a uniform hop with
+  more neighbors than its fanout keeps the neighbors sample 0 drew that the
+  variant still has and fills the rest in a seeded order. Preparing the edited
+  data again would draw anew.
+- Neighbors of equal time keep the order of the task's index; an inserted or
+  relinked row comes after them. Building an index from the edited data can
+  order equally timed rows differently (see [Time](#time)), so it can keep a
+  different one of several equally recent neighbors.
+- An inserted row is placed after every stored row, as if appended to its
+  Parquet file. A deleted keyless row keeps the other rows' IDs, where
+  preparing the data without it would renumber them.
+- Several samples in one batch are laid out hop by hop, then sample by sample.
+
+An edit that sets a relation column to a key no hop reaches brings that row
+and what it reaches in only when the column refers to a primary key. Graph
+times are compared in whole seconds, as the in-memory engine compares them.
 
 ## Engine support
 
