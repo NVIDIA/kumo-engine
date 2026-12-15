@@ -16,6 +16,7 @@ ARTIFACTS = (REPO / 'agent-skills' / 'skills' / 'kumo-model-explanations' / 'ref
              'artifacts.md')
 KUMOAPI = REPO / 'packages' / 'kumo-api' / 'kumoapi' / 'explain' / 'subgraph.py'
 CORE = REPO / 'packages' / 'kumo-core' / 'src' / 'kumo_core'
+RESULTS = REPO / 'packages' / 'kumo-engine' / 'kumo' / 'engine' / 'explain' / 'results.py'
 SUBGRAPH_TYPES = ('Subgraph', 'SubgraphStore', 'SubgraphNode', 'AggregatedNodes',
                   'SubgraphFeatureStore', 'Feature')
 
@@ -56,7 +57,7 @@ def test_field_names_exist_in_the_sdk_types() -> None:
             'features', 'score'} <= fields
     prose, _, code = section().partition('```python')
     named = set(re.findall(r'`([a-z][a-z_]*)`', prose))
-    named |= set(re.findall(r'\["([a-z][a-z_]*)"\]', code))
+    named |= set(re.findall(r'(?<!availability)\["([a-z][a-z_]*)"\]', code))
     # Field lists such as `{id, pkey_name, pkey}`.
     named |= {f for group in re.findall(r'\{([a-z_]+(?:, [a-z_]+)+)\}', prose)
               for f in group.split(', ')}
@@ -64,6 +65,14 @@ def test_field_names_exist_in_the_sdk_types() -> None:
     not_fields = {'random', 'unsure', 'old_entity', 'recent_entity', 'mappings', 'orig_mappings',
                   'best_trainer'}
     assert named - not_fields <= fields, sorted(named - not_fields - fields)
+
+
+def test_availability_keys_exist_in_the_sdk() -> None:
+    # `explanations.availability["samples"]` is TrainingExplanations.availability, not a subgraph
+    # field: its keys are the ones `results.py` assigns into `states[...]`.
+    keys = set(re.findall(r"states\['([a-z_]+)'\]", RESULTS.read_text()))
+    named = set(re.findall(r'availability\["([a-z_]+)"\]', section()))
+    assert named and named <= keys, sorted(named - keys)
 
 
 def test_stated_limits_match_the_producer() -> None:

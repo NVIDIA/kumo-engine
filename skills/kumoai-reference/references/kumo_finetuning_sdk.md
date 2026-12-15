@@ -404,7 +404,9 @@ Source: shipped package (`kumo.engine.graph`)
 pquery = kumo.PredictiveQuery(graph=graph, query=QUERY)
 response = pquery.validate()
 print('task type:', pquery.get_task_type())
-type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch']
+ACCEPTED_TYPE_WARNINGS = set()  # exact messages the user saw and chose to keep the type for
+type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch'
+                 and w.message not in ACCEPTED_TYPE_WARNINGS]
 if type_warnings:           # e.g. a SUM over a column typed categorical: the user decides first
     raise RuntimeError('Query validation warned about a semantic type; resolve before training:\n'
                        + '\n'.join(type_warnings))
@@ -415,7 +417,9 @@ if type_warnings:           # e.g. a SUM over a column typed categorical: the us
   `ValidationResponse` and logs its warnings. A warning titled `Semantic Type Mismatch` means a
   column's inferred type does not fit what the query does with it (`troubleshooting_signals.md`
   §3), so the notebook stops on one, after printing the task type, and the agent puts it to the
-  user. Other warnings are reported, not stopped on.
+  user. When the user keeps the type (a code that only looks numeric, say), add that warning's
+  exact message to `ACCEPTED_TYPE_WARNINGS` and rerun; any other mismatch still stops. Otherwise
+  the declared type changes and the warning goes away. Other warnings are reported, not stopped on.
 - **Always emit `validate()` then `get_task_type()`** before training. The task type is never
   written in the query — it is inferred from the target's shape — so print it and confirm it
   matches intent. A query that validates can still be the wrong task.
@@ -890,7 +894,9 @@ pquery = kumo.PredictiveQuery(
 )
 response = pquery.validate()
 print('task type:', pquery.get_task_type())
-type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch']
+ACCEPTED_TYPE_WARNINGS = set()  # exact messages the user chose to keep; empty by default
+type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch'
+                 and w.message not in ACCEPTED_TYPE_WARNINGS]
 if type_warnings:
     raise RuntimeError('Query validation warned about a semantic type; resolve before training:\n'
                        + '\n'.join(type_warnings))

@@ -384,7 +384,9 @@ still validates and training would run. Source: shipped package (`kumopql.valida
 **Fix:** Stop before training and put it to the user: the column, the type Kumo gave it and why,
 and the task type `get_task_type()` reports. A quantity is declared
 `.with_column('<col>', stype=Stype.numerical)` once the user confirms it (router Node 1c,
-*Column types*). The same applies to every other warning `validate()` titles `Semantic Type Mismatch`.
+*Column types*). If the user keeps the type instead, the warning's exact message goes in
+`ACCEPTED_TYPE_WARNINGS` (`kumo_finetuning_sdk.md` §6) and the notebook continues past it. The same
+applies to every other warning `validate()` titles `Semantic Type Mismatch`.
 
 ### Symptom: aggregation window rejected
 **Cause:** Both *start* and *end* must be **non-negative integers**, and *end* must be **greater than** *start*.
