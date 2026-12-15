@@ -656,7 +656,7 @@ class Task:
         them out.
         """
 
-        from kumo.pytorch.edit_graphs import NativeGraphs
+        from kumo.pytorch.edit_graphs import NativeGraphs, is_native
         from kumo.pytorch.edits import fetch_rows
         from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
         from kumo.pytorch.serving import ServingAssembler, _checked
@@ -681,6 +681,7 @@ class Task:
             server._require_entities(tables, [request])
             base = InMemorySampleBuilder(contract.schema, tables)
             base._event_cache = {}
+            base._native_reductions = is_native(source)
             for name, (_table, ids) in fetched.items():
                 # Keyless rows are addressed by their provenance row ID.
                 if ids is not None:

@@ -522,6 +522,59 @@ def test_model_output_equals_inspectable(engine, topology, strategy, tmp_path):
     assert _same(_inputs(alone), _inputs(stored))
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_float_reductions_equal_diskgraph_bit_for_bit(output_format, tmp_path):
+    """Sums, means and deviations follow DiskGraph's row order and accumulation."""
+    pytest.importorskip("diskgraph")
+    generator = random.Random(4)
+    count = 300
+    tables = {
+        **_tables(),
+        "txns": pa.table(
+            {
+                "id": generator.sample(range(1000, 100_000), count),
+                "user": [generator.randint(1, 3) for _ in range(count)],
+                "merchant": [generator.choice(MERCHANTS) for _ in range(count)],
+                # Many equal times, so the order of rows within a time matters.
+                "time": pa.array([generator.randrange(30) * 100 for _ in range(count)], TS),
+                "amount": [
+                    generator.uniform(-1000, 1000) * 10 ** generator.randint(-4, 4)
+                    for _ in range(count)
+                ],
+            }
+        ),
+    }
+    spend = api.Rows(("payer",), time=api.TimeWindow("time", None, 0))
+    by_merchant = api.GroupBy(spend, ("merchant",), {"total": api.Reduce("sum", "amount")})
+    values = {
+        "sum": api.Aggregate(spend, "sum", "amount"),
+        "mean": api.Aggregate(spend, "mean", "amount"),
+        "var": api.Aggregate(spend, "var_sample", "amount"),
+        "std": api.Aggregate(api.Rows(("payer",)), "std_population", "amount"),
+        "grouped": api.Aggregate(by_merchant, "sum", "total"),
+    }
+    profile = api.Input(
+        api.EntitySource(),
+        api.Fields(tuple(api.Encode(name, api.Raw()) for name in values)),
+        api.Separate(),
+    )
+    contract = api.DataLoaderSpec(
+        SCHEMA,
+        api.SampleSpec(entity=api.EntitySpec("users"), entity_values=values),
+        api.BatchSpec(inputs={"profile": profile}),
+    )
+    dataset, anchors, bound = _binding("diskgraph", tables, tmp_path, 1, 2000)
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (native,) = task.batches(batch_size=1, output_format="model")
+            request = api.SampleRequest(native.metadata["sample_ids"][0], 1, 2000)
+            unrelated = [SetCell("users", 1, "age", 3.0)]
+            (batch,) = task.perturb(request, [unrelated], output_format=output_format)
+    for name in values:
+        expected = native.inputs["profile"][name]["values"]
+        assert torch.equal(batch.inputs["profile"][name]["values"], expected.repeat(2)), name
+
+
 def _graph_contract(engine: str, neighborhood, tables=("users", "txns", "merchants")):
     """``_contract`` over ``neighborhood``, with node fields for ``tables`` only."""
     contract = _contract("sampled" if engine == "diskgraph" else "relations", neighborhood)

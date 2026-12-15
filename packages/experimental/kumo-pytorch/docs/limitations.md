@@ -351,6 +351,10 @@ DiskGraph:
   deleted keyless row keeps the other rows' IDs, where preparing the data
   without it would renumber them.
 - Several samples in one batch are laid out hop by hop, then sample by sample.
+- Float sums, means and deviations add rows in DiskGraph's order (by time,
+  then key) as it does, so sample 0 equals `Task.batches` bit for bit.
+  `ServingAssembler.perturb` adds them as the in-memory engine does, which can
+  differ from DiskGraph in the last bits.
 
 An edit that sets a relation column to a key no hop reaches brings that row
 and what it reaches in only when the column refers to a primary key. Graph
