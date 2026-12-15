@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import functools
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -237,11 +238,8 @@ def check_edits(
                 edit = replace(edit, row=row)
             checked.append(edit)
         result.append(tuple(checked))
-    if sample.neighborhoods or sample.candidate_sets:
-        raise ValueError(
-            "perturb does not support graph neighborhoods or candidate sets yet; "
-            "see the limitations page"
-        )
+    if sample.candidate_sets:
+        raise ValueError("perturb does not support candidate sets yet; see the limitations page")
     return tuple(result)
 
 
@@ -284,10 +282,14 @@ def fetch_rows(
     a window or let the next row fill a limit. Rows stop at the as-of time.
     Rows the ``variants`` name by primary key are fetched too, and so are the
     rows an edited relation column of the anchor's row points at, so an
-    edited foreign key reads what the new key reaches.
+    edited foreign key reads what the new key reaches. Graph neighborhoods
+    are walked without fanout limits, from the anchor and from rows an edit
+    links to (see `edit_graphs.reach`); a uniform hop reads at any time.
 
     Refused: a path of more than one relation, and an edit to the anchor's
     row that links it to rows found by a column other than their primary key.
+
+    Also returns the graph rows' DiskGraph layout (`edit_graphs.NativeLayout`), or ``None``.
     """
 
     tables = {table.name: table for table in schema.tables}
@@ -325,6 +327,7 @@ def fetch_rows(
             if event.key is not None:
                 found.setdefault(names[event.source], []).append(event.key)
     cutoff = cutoff_to_epoch(request.as_of_time)
+    kept: dict[str, list[Any]] = {}
     for name, keys in named.items():
         definition = tables[name]
         rows = source.source_rows(name, _key_array(definition, sorted(keys, key=repr)))
@@ -339,13 +342,25 @@ def fetch_rows(
                 if time is None or timestamp_to_epoch(time) <= cutoff
             ]
         found.setdefault(name, []).extend(stored)
+        kept[name] = stored
+    layout = None
+    if sample.neighborhoods:
+        from kumo.pytorch.edit_graphs import graph_tables, linked_rows, reach
+
+        linked = linked_rows(schema, sample, (edit for edits in variants for edit in edits))
+        # A named stored row an edit may link in needs its place in the index.
+        walked = graph_tables(schema, sample)
+        linked |= {(name, key) for name, keys in kept.items() if name in walked for key in keys}
+        reached, layout = reach(source, schema, sample, request, linked)
+        for name, keys in reached.items():
+            found.setdefault(name, []).extend(keys)
     result = {}
     for name, keys in found.items():
         definition = tables[name]
         unique = list(dict.fromkeys(keys))
         rows = source.source_rows(name, _key_array(definition, unique))
         result[name] = (rows, unique if definition.primary_key is None else None)
-    return result
+    return result, layout
 
 
 def _key_array(definition: Any, keys: Sequence[Any]) -> Any:
@@ -457,6 +472,10 @@ class Variants:
             name: {self._identity(name, row): index for index, row in enumerate(rows)}
             for name, rows in base._tables.items()
         }
+        self._next_ordinal = {
+            name: max((row.ordinal for row in rows), default=-1) + 1
+            for name, rows in base._tables.items()
+        }
 
     def _identity(self, table: str, row: Any) -> Any:
         key = self._tables[table].primary_key
@@ -502,8 +521,7 @@ class Variants:
             definition = self._tables[table]
             if isinstance(edit, InsertRow):
                 # Ordinals are never reused, even after deleting an inserted row.
-                ordinal = max((row.ordinal for row in base[table]), default=-1) + 1
-                ordinal += inserts.get(table, 0)
+                ordinal = self._next_ordinal[table] + inserts.get(table, 0)
                 inserts[table] = inserts.get(table, 0) + 1
                 row = _Row(table, dict(edit.row), ordinal)
                 key = self._identity(table, row)
@@ -533,7 +551,8 @@ class Variants:
                 else:
                     clock = table_clock(definition)
                     values[clock] = _shift(values[clock], edit.delta)
-                if self._late(table, values):
+                # A row a uniform graph hop read after the as-of time stays.
+                if self._late(table, values) and not self._late(table, row.values):
                     dropped.append(key)
                     put(table, key, None)
                 else:
@@ -545,24 +564,118 @@ class Variants:
             if dropped:
                 reasons.append(f"moved after the as-of time, so dropped: {_listed(dropped)}")
             report.append((applied, "; ".join(reasons) or None))
-        builder = copy.copy(self._base)
-        tables = dict(base)
+        delta = {}
         for table in {*changed, *added}:
             edited = changed.get(table, {})
-            rows = []
-            for row in base[table]:
-                key = self._identity(table, row)
-                row = edited.get(key, row)
-                if row is not None:
-                    rows.append(row)
-            tables[table] = (*rows, *added.get(table, {}).values())
-        builder._tables = tables
-        builder._indices = {
-            key: value
-            for key, value in self._base._indices.items()
-            if tables[key[0]] is base[key[0]]
-        }
-        return builder, report
+            old = [base[table][self._positions[table][key]] for key in edited]
+            new = [row for row in edited.values() if row is not None]
+            delta[table] = _Delta(set(edited), old, [*new, *added.get(table, {}).values()])
+        return _variant_builder(self._base, delta, self._identity), report
+
+
+@dataclass(frozen=True)
+class _Delta:
+    """One table's edits: the base rows replaced or removed (``old``, their identities in
+    ``removed``) and the rows that replace them or are added (``new``)."""
+
+    removed: set[Any]
+    old: list[Any]
+    new: list[Any]
+
+
+def _variant_builder(base: Any, delta: Mapping[str, _Delta], identity: Any) -> Any:
+    """``base`` with ``delta`` applied: tables and indexes no edit touches are shared."""
+
+    builder = copy.copy(base)
+    builder.__class__ = _variant_class(type(base))
+    builder._indices = {}
+    builder._tables = _Tables(base._tables, delta, identity)
+    builder._origin = base
+    builder._delta = delta
+    builder._identify = identity
+    return builder
+
+
+@functools.cache
+def _variant_class(base: type) -> type:
+    class VariantSampleBuilder(base):
+        # An edited table's indexes are the base ones patched at the values its
+        # edits touch, so a variant costs about its edits, not its tables.
+
+        def _index(self, table: str, column: str) -> Any:
+            delta = self._delta.get(table)
+            if delta is None:
+                return self._origin._index(table, column)
+            index = self._indices.get((table, column))
+            if index is None:
+                index = self._indices[(table, column)] = _patched(
+                    self._origin._index(table, column),
+                    delta,
+                    column,
+                    lambda row: self._identify(table, row),
+                    self._row_sort_key,
+                )
+            return index
+
+    return VariantSampleBuilder
+
+
+class _Tables(Mapping[str, Any]):
+    """A variant's tables; an edited one is built only if something reads it whole."""
+
+    def __init__(self, base: Mapping[str, Any], delta: Mapping[str, _Delta], identity: Any):
+        self._base = base
+        self._delta = delta
+        self._identity = identity
+        self._built: dict[str, tuple] = {}
+
+    def __getitem__(self, table: str) -> Any:
+        delta = self._delta.get(table)
+        if delta is None:
+            return self._base[table]
+        if table not in self._built:
+            kept = (
+                row for row in self._base[table] if self._identity(table, row) not in delta.removed
+            )
+            self._built[table] = (*kept, *delta.new)
+        return self._built[table]
+
+    def __iter__(self) -> Any:
+        return iter(self._base)
+
+    def __len__(self) -> int:
+        return len(self._base)
+
+
+class _Patched(Mapping[Any, tuple]):
+    """A base index with the entries at some values replaced; an empty entry is absent."""
+
+    def __init__(self, base: Mapping[Any, tuple], patch: Mapping[Any, tuple]):
+        self._base = base
+        self._patch = patch
+
+    def __getitem__(self, value: Any) -> tuple:
+        rows = self._patch[value] if value in self._patch else self._base[value]
+        if not rows:
+            raise KeyError(value)
+        return rows
+
+    def __iter__(self) -> Any:
+        yield from (value for value in self._base if value not in self._patch)
+        yield from (value for value, rows in self._patch.items() if rows)
+
+    def __len__(self) -> int:
+        return sum(1 for _value in self)
+
+
+def _patched(base: Mapping[Any, Any], delta: _Delta, column: str, identity: Any, order: Any):
+    touched = {row.values[column] for row in (*delta.old, *delta.new)} - {None}
+    patch = {}
+    for value in touched:
+        rows = [row for row in base.get(value, ()) if identity(row) not in delta.removed]
+        rows.extend(row for row in delta.new if row.values[column] == value)
+        patch[value] = tuple(sorted(rows, key=order))
+    return _Patched(base, patch)
 
 
 def _shift(value: Any, seconds: int) -> Any:
