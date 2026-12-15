@@ -196,6 +196,7 @@ mod runtime_batch_iterator;
 mod sampling_plan;
 mod string_lookup;
 mod success_marker;
+mod task_index;
 mod temporal;
 mod temporal_query;
 mod token_stream;
@@ -2110,6 +2111,7 @@ fn diskgraph_pybind(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     temporal::register(m)?;
     cutoff_col_stats::register(m)?;
+    m.add_function(wrap_pyfunction!(task_index::_write_task_table, m)?)?;
     token_stream::register(m)?;
     custom_tt_contract::register(m)?;
     Ok(())

@@ -138,8 +138,10 @@ class Task:
         anchors_fingerprint: str,
         fit: Mapping[str, FitRecord | None],
         has_targets: bool = True,
+        task_index_info: dict[str, Any] | None = None,
     ) -> None:
         self.contract = contract
+        self.task_index_info = task_index_info
         self._assembler = assembler
         self._anchors = anchors
         serialized = assembler.fitted_state
@@ -311,7 +313,7 @@ class Task:
             config["retrieval_group_size"] = retrieval_group_size
         if model_adapter is not None:
             config["model_adapter"] = type(model_adapter).__qualname__
-        if hasattr(self, "task_index_info") and output_format != "model":
+        if self.task_index_info is not None and output_format != "model":
             raise ValueError("fitted task indexes currently serve model-format batches")
         if output_format not in {"inspectable", "model", "columnar"}:
             raise ValueError("output_format must be 'inspectable', 'model', or 'columnar'")
@@ -380,7 +382,7 @@ class Task:
         supplied (within each rank), subject to padding and ``drop_last``.
         """
 
-        if hasattr(self, "task_index_info"):
+        if self.task_index_info is not None:
             raise ValueError("fitted task indexes serve their materialized AnchorTable")
         self._validate_batch_rank(rank, world_size)
         if output_format not in {"inspectable", "model"}:

@@ -20,10 +20,7 @@ import weakref
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, overload
-
-if TYPE_CHECKING:
-    from kumo.pytorch.all_row_task_index import AllRowIndex
+from typing import Any, overload
 
 from kumo.pytorch.anchors import (
     ALL_ANCHORS,
@@ -238,7 +235,7 @@ class Plan:
         inference: bool | None = None,
         encoder_cutoff: str | int | dt.datetime | dt.date | None = LATEST_ANCHOR,
         values: Any = None,
-        task_index: AllRowIndex | None = None,
+        task_index: bool = False,
     ) -> Task:
         """Bind anchors, fit what is still unfitted, and return the task.
 
@@ -271,7 +268,7 @@ class Plan:
         cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
         seconds, a date or a datetime.
 
-        Pass an experimental ``AllRowIndex`` to build or reuse fitted shards
+        Pass ``task_index=True`` to build or reuse experimental DiskGraph shards
         containing every row of the participating tables. Read model-format
         batches from the task. Its ``task_index_info`` identifies the index.
 
@@ -281,6 +278,10 @@ class Plan:
         and new targets cannot add members to a reused final ID space.
         """
 
+        if not isinstance(task_index, bool):
+            raise TypeError("task_index must be a bool")
+        if task_index and not isinstance(anchors, AnchorTable):
+            raise ValueError("task_index requires a DiskGraph AnchorTable")
         if inference is None:
             inference = self.inference
         elif self.inference and not inference:
@@ -459,6 +460,12 @@ class Plan:
                             "token_lengths": lengths,
                         },
                     }
+            info = None
+            if task_index:
+                build_index = getattr(task_anchors, "materialize_task_index", None)
+                if build_index is None:
+                    raise ValueError("task_index requires a DiskGraph AnchorTable")
+                assembler, info = build_index(assembler, self.contract)
             bind_lengths = getattr(task_anchors, "bind_token_lengths", None)
             if bind_lengths is not None:
                 bind_lengths(
@@ -475,13 +482,8 @@ class Plan:
             anchors_fingerprint=anchors_fingerprint,
             fit=fit,
             has_targets=not input_only,
+            task_index_info=info,
         )
-        if task_index is not None:
-            try:
-                task_index.attach(task)
-            except BaseException:
-                task.close()
-                raise
         self._tasks.add(task)
         return task
 

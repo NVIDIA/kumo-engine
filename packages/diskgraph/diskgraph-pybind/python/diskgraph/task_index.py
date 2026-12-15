@@ -1,0 +1,217 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Reusable fitted rows for an immutable parent graph and a frozen column recipe."""
+
+import hashlib
+import json
+import os
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from . import _c
+
+
+@dataclass(frozen=True)
+class FittedColumn:
+    """The identity covers the encoder and its final ID mapping, independent of anchors."""
+
+    identity: str
+    encode: Callable[[pa.Array], pa.Array]
+    pieces: bool = False
+
+
+@dataclass(frozen=True)
+class TaskIndexSpec:
+    """Requested projection. None keeps an original column in the fitted graph."""
+
+    columns: dict[str, dict[str, FittedColumn | None]]
+    relations: set[str]
+    foreign_keys: set[tuple[str, str, str]]
+    root: str
+    static: dict[str, str]
+    scalars: dict[str, FittedColumn]
+
+    @property
+    def fitted_fields(self):
+        return {
+            (table, name)
+            for table, fields in self.columns.items()
+            for name, column in fields.items()
+            if column is not None
+        }
+
+    @property
+    def anchor_fields(self):
+        return self.static.keys() | self.scalars.keys()
+
+    def materialize(self, base, cache, sampler):
+        """Build or reuse the graph. Anchor-only features are independent of its identity."""
+        return _materialize(
+            base, cache, sampler, self.columns, self.relations, self.foreign_keys
+        )
+
+    def fit_stage(self, path, sampler, aliases):
+        """Encode one task's anchor columns using their physical names."""
+        return _fit_stage(
+            path,
+            sampler,
+            self.root,
+            {aliases[k]: v for k, v in self.static.items()},
+            {aliases[k]: v for k, v in self.scalars.items()},
+        )
+
+
+def _features(sampler, table, ids, names):
+    request = {"node_type": table, "node_ids": list(ids), "feature_names": list(names)}
+    batches = [
+        r["batch"] for r in sampler.fetch_features([request]) if r["type"] == "feature"
+    ]
+    result = pa.Table.from_batches(batches)
+    if len(result) != len(ids):
+        raise ValueError(f"incomplete feature read for {table}")
+    return {name: result[name].combine_chunks() for name in names}
+
+
+def _write_table(base, dest, sampler, table, columns, relations):
+    name = table["name"]
+    src, dst = (p / "nodes" / name for p in (base, dest))
+    dst.mkdir(parents=True)
+    # Node numbers are unchanged. The immutable key lookup can share storage.
+    for file in src.iterdir():
+        if file.is_file() and file.name.startswith(("pk_hash-", "pk_data-")):
+            os.link(file, dst / file.name)
+    fitted = {k: v for k, v in columns.items() if v is not None}
+    raw = sorted(columns.keys() - fitted.keys())
+    schema = {c["name"]: c for c in table["columns"]}
+    table["columns"] = [schema[k] for k in raw] + [
+        {"name": k, "ingested_dtype": "int32_array" if v.pieces else "int32"}
+        for k, v in fitted.items()
+    ]
+
+    def encode(start, count):
+        values = _features(sampler, name, range(start, start + count), fitted)
+        return pa.record_batch({k: v.encode(values[k]) for k, v in fitted.items()})
+
+    _c._write_task_table(
+        base,
+        dest,
+        name,
+        raw,
+        [(k, v.pieces) for k, v in fitted.items()],
+        relations,
+        encode,
+    )
+    return raw
+
+
+def _materialize(base, cache, sampler, columns, relations, foreign_keys):
+    """Build once per physical recipe. Concurrent builders publish complete directories only."""
+    base = Path(base)
+    meta = json.loads((base / "index_metadata.json").read_text())
+    recipe = {
+        "version": 1,
+        "base": meta["index_build_id"],
+        "relations": sorted(relations),
+        "foreign_keys": sorted(foreign_keys),
+        "columns": {
+            table: {k: (v.identity, v.pieces) if v else None for k, v in fields.items()}
+            for table, fields in columns.items()
+        },
+    }
+    digest = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+    parent = Path(cache) / "task_indexes"
+    if not recipe["base"] or parent.resolve() != parent or parent.is_relative_to(base):
+        raise ValueError(
+            "a fitted index requires an identified base and a separate cache"
+        )
+    parent.mkdir(parents=True, exist_ok=True)
+    path = parent / digest
+
+    def reopen(reused):
+        if path.resolve() != path:
+            raise ValueError("fitted task index must not redirect to another location")
+        receipt = json.loads((path / "fitted.json").read_text())
+        stored = json.loads((path / "index_metadata.json").read_text())
+        if (
+            receipt["fingerprint"] != digest
+            or receipt["build_id"] != stored["index_build_id"]
+        ):
+            raise ValueError("incompatible fitted task index")
+        return {
+            "index_path": str(path),
+            "build_id": receipt["build_id"],
+            "reused": reused,
+        }
+
+    if path.exists():
+        return reopen(True)
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        dest = Path(tmp)
+        cfg = json.loads((base / "diskgraph_config.json").read_text())
+        cfg["tables"] = [t for t in cfg["tables"] if t["name"] in columns]
+        meta["node_types"] = [t for t in meta["node_types"] if t["name"] in columns]
+        meta["edge_relations"] = [
+            r for r in meta["edge_relations"] if r["name"] in relations
+        ]
+        nodes = {t["name"]: t for t in meta["node_types"]}
+        if nodes.keys() != columns.keys() or len(meta["edge_relations"]) != len(
+            relations
+        ):
+            raise ValueError("task projection does not match the base graph")
+        for table in cfg["tables"]:
+            name = table["name"]
+            table["fkeys"] = [
+                f
+                for f in table.get("fkeys", [])
+                if (name, f["src_column"], f["dst_table"]) in foreign_keys
+            ]
+            raw = _write_table(
+                base, dest, sampler, table, columns[name], sorted(relations)
+            )
+            pk = nodes[name]["primary_key_map"]
+            pk["pk_column_index"] = raw.index(pk["column"])
+        meta["index_build_id"] = _c.new_index_build_id()
+        receipt = {"fingerprint": digest, "build_id": meta["index_build_id"]}
+        for filename, data in (
+            ("diskgraph_config", cfg),
+            ("index_metadata", meta),
+            ("fitted", receipt),
+        ):
+            (dest / f"{filename}.json").write_text(json.dumps(data))
+        try:
+            dest.rename(path)
+        except OSError:
+            if not path.is_dir():
+                raise
+            return reopen(True)
+    return reopen(False)
+
+
+def _fit_stage(path, sampler, root, static, scalars):
+    """Preserve split, seed order, cutoff and original position while streaming fitted features."""
+    output = path / "fitted"
+    with _c.TaskParquetWriter(str(output)) as writer:
+        for file in sorted(path.glob("part-*.parquet")):
+            for batch in pq.ParquetFile(file).iter_batches(batch_size=8192):
+                values = {}
+                if static:
+                    ids = batch.column("entity_node_id").to_pylist()
+                    values = _features(sampler, root, ids, set(static.values()))
+                for key, field in static.items():
+                    batch = batch.set_column(
+                        batch.schema.get_field_index(key), key, values[field]
+                    )
+                for key, col in scalars.items():
+                    batch = batch.set_column(
+                        batch.schema.get_field_index(key),
+                        key,
+                        col.encode(batch.column(key)),
+                    )
+                writer.write_batch(batch)
+    return output

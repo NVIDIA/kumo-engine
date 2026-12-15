@@ -128,8 +128,6 @@ class NativeAnchors:
         by_split: dict[str | None, dict[str, Any]] = {}
         writers = {}
         position = 0
-        view = Path(self._source._index_path)
-        extension = Path(self._temporary.name)
         try:
             for file in files:
                 for batch in pq.ParquetFile(file).iter_batches(columns=projected, batch_size=32768):
@@ -219,6 +217,44 @@ class NativeAnchors:
             for writer in writers.values():
                 writer.close()
         self.snapshot_digest = snapshot.hexdigest()
+        self._ingest_stages(pq)
+
+    def materialize_task_index(self, assembler, contract):
+        """Bind only this task to the graph built from the fitted contract."""
+        import copy
+
+        import pyarrow.parquet as pq
+
+        from kumo.pytorch._storage import managed_paths
+        from kumo.pytorch.engines.fitted_columns import fitted_columns
+
+        source = copy.copy(self._source)
+        spec = fitted_columns(source, contract, assembler)
+        info = spec.materialize(source._index_path, source._paths.cache_dir, source._sampler)
+        # Keep the plan and other tasks bound to the original graph.
+        source.__dict__.pop("_materialized_reference", None)
+        source._paths = managed_paths(info["build_id"], root=source._paths.root)
+        source._index_path = info["index_path"]
+        source._sampler = None
+        source._fitted_history_fields = spec.fitted_fields
+        source._fitted_profile_fields = spec.anchor_fields
+        if spec.anchor_fields:
+            features = source._materialized_values.features
+            aliases = {key: self._aliases[features[key]] for key in spec.anchor_fields}
+            for key in spec.anchor_fields:
+                self._types[features[key]] = self._pa.int32()
+            for stage in self._stages:
+                stage["path"] = spec.fit_stage(stage["path"], source._sampler, aliases)
+        self._close_runtime()
+        self._source = source
+        self._temporary = source.new_task_directory()
+        self._ingest_stages(pq)
+        return assembler.with_source(source), info
+
+    def _ingest_stages(self, pq):
+        pa, table = self._pa, self._table
+        view = Path(self._source._index_path)
+        extension = Path(self._temporary.name)
         stage_manifest: dict[str, dict[str, object]] = {}
         manifest = {
             "kind": "diskgraph_task_dataset",
@@ -446,9 +482,9 @@ class NativeAnchors:
 
         def feature(name, column):
             if name in getattr(self._source, "_fitted_profile_fields", ()):
-                from kumo.pytorch.fitted_task_index import tag
+                from kumo.pytorch.assembly import _tag_fitted
 
-                return tag(columns[column].combine_chunks())
+                return _tag_fitted(columns[column].combine_chunks())
             return self._source._typed_array(
                 columns[column], self._feature_types[name]
             ).combine_chunks()
@@ -1180,17 +1216,17 @@ class NativeAnchors:
     def close(self) -> None:
         if not getattr(self, "_closed", True):
             self._closed = True
-            sampler = getattr(self, "_history_engine", None)
-            self._source._release_sampler(sampler)
-            self._runtime = None
-            self._history_engine = None
-            del sampler
+            self._close_runtime()
             self._length_caches.clear()
             getattr(self, "_token_length_arrays", {}).clear()
             self._token_maps = []
             self._event_costs = {}
-            self._temporary.cleanup()
             self._scratch.cleanup()
+
+    def _close_runtime(self):
+        self._source._release_sampler(getattr(self, "_history_engine", None))
+        self._runtime = self._history_engine = None
+        self._temporary.cleanup()
 
     def validate_columnar(self, assembler, selection):
         """Refuse unsupported contracts before constructing a native iterator."""
