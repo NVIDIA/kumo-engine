@@ -103,7 +103,12 @@ pub fn write_task_table<B: FittedBatch>(
         );
         let dir = dst.join(name);
         fs::create_dir(&dir)?;
-        let mut output = BufWriter::new(File::create_new(dir.join("edges.bin"))?);
+        let mut output = BufWriter::new(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(dir.join("edges.bin"))?,
+        );
         let mut offsets = OffsetChunkWriter::try_new(&dir.join("offsets.bin"), 4, 4)?;
         let mut scratch = RowPackScratch::new(encoder.context());
         let mut raw_scratch: Vec<_> = indices
