@@ -443,7 +443,8 @@ def test_graph_edits_are_reported():
     assert "no row the anchor reads" in report[2]["reason"]
 
 
-def test_serving_perturb_samples_graphs_from_the_supplied_rows():
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_serving_perturb_samples_graphs_from_the_supplied_rows(output_format):
     tables = _tables()
     at = 900
     contract = _contract()
@@ -455,8 +456,70 @@ def test_serving_perturb_samples_graphs_from_the_supplied_rows():
             expected = [_inputs(batch) for batch in task.perturb(request, variants, batch_size=1)]
             server = api.ServingAssembler(task.to_artifact())
     rows = {name: table.to_pylist() for name, table in tables.items()}
-    built = [_inputs(batch) for batch in server.perturb(rows, request, variants, batch_size=1)]
+    built = server.perturb(rows, request, variants, batch_size=1, output_format=output_format)
+    built = [_inputs(batch) for batch in built]
     assert all(_same(left, right) for left, right in zip(built, expected, strict=True))
+
+
+def _with_events(topology, strategy) -> api.DataLoaderSpec:
+    """The graph contract plus the user's transactions as events and aggregates."""
+    contract = _contract(topology, _neighborhood(strategy))
+    spend = api.Rows(("payer",), time=api.TimeWindow("time", None, 0))
+    values = {
+        "count": api.Aggregate(spend, "count"),
+        "total": api.Aggregate(spend, "sum", "amount"),
+    }
+    profile = api.Input(
+        api.EntitySource(),
+        api.Fields(tuple(api.Encode(name, api.Raw()) for name in values)),
+        api.Separate(),
+    )
+    history = api.Input(
+        api.EventSource(("spend",), max_events=3),
+        api.Fields((api.Encode("amount", api.Raw()),)),
+        api.Padded(),
+    )
+    return replace(
+        contract,
+        sample=replace(
+            contract.sample,
+            entity_values=values,
+            events={"spend": api.EventSpec(spend, {"amount": api.Field("amount")})},
+        ),
+        batch=replace(
+            contract.batch,
+            inputs={**contract.batch.inputs, "profile": profile, "history": history},
+        ),
+    )
+
+
+@pytest.mark.parametrize("engine,topology,strategy", CASES)
+def test_model_output_equals_inspectable(engine, topology, strategy, tmp_path):
+    """Graphs, events and aggregates of several anchors, in one call, in both formats."""
+    generator = random.Random(3)
+    tables = _tables(1)
+    dataset, anchors, bound = _binding(engine, tables, tmp_path, 2, 700)
+    with api.prepare(_with_events(topology, strategy), dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (stored,) = task.batches(batch_size=1, output_format=_format(engine))
+            items = [
+                (
+                    api.SampleRequest(stored.metadata["sample_ids"][0], 2, 700),
+                    [_random_edits(generator, tables, 2) for _ in range(12)],
+                ),
+                (
+                    api.SampleRequest("other", 3, 600),
+                    [_random_edits(generator, tables, 3) for _ in range(5)],
+                ),
+            ]
+            for batch_size in (None, 3):
+                inspectable = task.perturb_many(items, batch_size=batch_size)
+                model = task.perturb_many(items, batch_size=batch_size, output_format="model")
+                for left, right in zip(inspectable, model, strict=True):
+                    assert _same(_inputs(left), _inputs(right))
+                    assert left.metadata["edits"].equals(right.metadata["edits"])
+            (alone,) = task.perturb(items[0][0], [], output_format="model")
+    assert _same(_inputs(alone), _inputs(stored))
 
 
 def _graph_contract(engine: str, neighborhood, tables=("users", "txns", "merchants")):

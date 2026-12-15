@@ -14,7 +14,8 @@ top-k over every variant, and an aggregate is evaluated once per distinct set of
 rows it reads. A part of the sample the masks can't express, such as a relation
 path of two hops through an edited table, is built from the variant's edited
 rows instead. Every value comes from `InMemorySampleBuilder`, so both outputs
-hold what it builds.
+hold what it builds. Graph neighborhoods are sampled from each variant's rows
+by `kumo.pytorch.edit_graphs`, the same way for both outputs.
 """
 
 from __future__ import annotations
@@ -216,7 +217,7 @@ class VariantSource:
 
         if spec.targets or spec.current_events or spec.dated_entity_values:
             raise ValueError(
-                "perturb's model output supports entity values and events; "
+                "perturb's model output supports entity values, events and graphs; "
                 "use output_format='inspectable'"
             )
         frames = [_frame(anchor, spec) for anchor in self._anchors]

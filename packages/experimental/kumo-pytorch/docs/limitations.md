@@ -324,8 +324,8 @@ row masks; it covers events and aggregates one relation from the entity, and
 event fields read through a relation only when no variant edits the tables that
 relation reaches. Anything else, such as a two-hop aggregate over an edited
 table, is rebuilt in Python for the variants that edit what it reads. Model
-output supports entity values and events, not targets or dated entity values.
-Neither form supports candidate sets.
+output supports entity values, events and graph neighborhoods, not targets or
+dated entity values. Neither form supports candidate sets.
 
 `Task.perturb` needs a clock on every table a relation path reaches, to find the
 rows a request may read. It refuses a relation path of more than one relation,

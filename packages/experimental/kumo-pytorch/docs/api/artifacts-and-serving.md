@@ -284,8 +284,8 @@ their edits.
 
 `output_format="model"` builds every variant at once from row masks
 over the anchor's rows and is the fast path for many variants; its
-tensors equal the inspectable ones. It supports entity values and
-events, not targets or dated entity values.
+tensors equal the inspectable ones. It supports entity values,
+events and graph neighborhoods, not targets or dated entity values.
 
 Each batch's metadata adds `anchors` and `variants`, the anchor
 (here 0) and variant index per sample, and `edits`, an Arrow table
