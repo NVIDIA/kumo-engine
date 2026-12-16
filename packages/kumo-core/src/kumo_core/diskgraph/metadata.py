@@ -65,6 +65,7 @@ def _add_versions_types(meta: dict[str, Any], index_path: str | Path) -> None:
             "max_id": by_name[table].get("max_id"),
             "create_time_col": "changed_at",
             "versions_of": table,
+            "changed_columns": info.get("changed_columns", []),
         })
         meta.setdefault("edge_relations", []).extend(relations)
 

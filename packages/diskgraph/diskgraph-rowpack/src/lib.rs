@@ -5653,26 +5653,23 @@ impl RowPackDecoder {
         Ok(())
     }
 
-    pub fn block_cell<'a>(
+    pub fn block_cells<'a>(
         &self,
         column: usize,
         block: &'a [u8],
         count: usize,
-        index: usize,
-    ) -> Result<(Option<CellRef<'a>>, usize)> {
+        mut on_cell: impl FnMut(usize, CellRef<'a>),
+    ) -> Result<usize> {
         self.check_cell_columns([column])?;
         let is_bool = matches!(self.ctx.columns[column].encoding, ColumnEncoding::Bool);
         let (tags, bits, mut data, _) = split_sections(block, count, |_| is_bool)?;
         let mut bool_idx = 0;
-        let mut found = None;
         for i in 0..count {
             let tag = tag_at(tags, i);
             let cell = self.next_cell(column, tag, bits, &mut bool_idx, &mut data)?;
-            if i == index {
-                found = Some(cell);
-            }
+            on_cell(i, cell);
         }
-        Ok((found, block.len() - data.len()))
+        Ok(block.len() - data.len())
     }
 
     pub fn splice_row(

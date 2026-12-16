@@ -2922,6 +2922,28 @@ impl DiskGraphEngine {
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
+        self.accumulate_features_in_chunks(
+            type_id,
+            node_ids,
+            row_key,
+            col_indices,
+            decoder,
+            2048,
+            output,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_features_in_chunks<K: Copy + Ord + std::hash::Hash + Sync>(
+        &self,
+        type_id: usize,
+        node_ids: &[K],
+        row_key: impl Fn(K) -> (u64, u32) + Sync,
+        col_indices: &[usize],
+        decoder: &RowPackDecoder,
+        min_chunk: usize,
+        output: &mut impl OutputHandler,
+    ) -> Result<()> {
         if node_ids.is_empty() {
             return Ok(());
         }
@@ -2931,7 +2953,7 @@ impl DiskGraphEngine {
         let num_nodes = node_ids.len();
         let num_cores = self.thread_pool.current_num_threads();
         let ideal_chunks = num_cores * 2;
-        let chunk_size = (num_nodes / ideal_chunks).clamp(2048, 64_000);
+        let chunk_size = (num_nodes / ideal_chunks).clamp(min_chunk, 64_000);
         let chunks: Vec<_> = node_ids.chunks(chunk_size).collect();
 
         let results: Vec<Result<arrow_array::RecordBatch>> = self.thread_pool.install(|| chunks
@@ -2976,10 +2998,13 @@ impl DiskGraphEngine {
                 // 5. Fetch and Decode ONLY unique IDs
                 let mut rows = Vec::with_capacity(unique_ids.len());
                 let mut arena = Vec::new();
+                let mut versions = Vec::new();
                 let mut last_shard_idx = 0;
 
-                for &key in &unique_ids {
-                    let (global_id, version) = row_key(key);
+                for group in unique_ids.chunk_by(|&a, &b| row_key(a).0 == row_key(b).0) {
+                    let global_id = row_key(group[0]).0;
+                    versions.clear();
+                    versions.extend(group.iter().map(|&key| row_key(key).1));
                     let shard = if global_id >= shards[last_shard_idx].min_id
                         && global_id <= shards[last_shard_idx].max_id
                     {
@@ -3004,18 +3029,20 @@ impl DiskGraphEngine {
                                 global_id
                             ))
                         })?;
-                    if version > 0 {
-                        let sidecar = self.node_versions[type_id][last_shard_idx].as_deref();
-                        if let Some(sidecar) = sidecar {
-                            let start = arena.len();
-                            sidecar
-                                .row(decoder, local_id, version, data, &mut arena)
-                                .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?;
-                            rows.push(Err(start..arena.len()));
-                            continue;
-                        }
+                    let stored = decoder.row_or_null(data);
+                    let older = versions.partition_point(|&version| version == 0);
+                    rows.extend((0..older).map(|_| Ok(stored)));
+                    if older == versions.len() {
+                        continue;
                     }
-                    rows.push(Ok(decoder.row_or_null(data)));
+                    match self.node_versions[type_id][last_shard_idx].as_deref() {
+                        Some(sidecar) => sidecar
+                            .rows(decoder, local_id, &versions[older..], data, &mut arena, |range| {
+                                rows.push(Err(range))
+                            })
+                            .map_err(|e| EngineError::DataCorruption(format!("{e:#}")))?,
+                        None => rows.extend(versions[older..].iter().map(|_| Ok(stored))),
+                    }
                 }
                 let raw_rows: Vec<&[u8]> = rows
                     .into_iter()
@@ -3802,7 +3829,19 @@ impl DiskGraphEngine {
             .as_deref()
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {base}")))?;
         let columns = &decoder.context().columns;
+        let changed = &self.changed_columns[base];
         let mut col_indices = select_feature_columns(decoder, feature_names)?;
+        let explicit = !selects_all(feature_names);
+        if let Some(&unchanged) = col_indices
+            .iter()
+            .find(|&&i| explicit && !changed.contains(&columns[i].name))
+        {
+            return Err(EngineError::InvalidRequest(format!(
+                "column `{}` of `{}` never changes, so `{}` rows do not carry it",
+                columns[unchanged].name, self.id_to_node_type[base], self.id_to_node_type[type_id]
+            )));
+        }
+        col_indices.retain(|&i| changed.contains(&columns[i].name));
         let kept = col_indices.len();
         let create = self.create_time_cols[base]
             .as_ref()
@@ -3821,12 +3860,13 @@ impl DiskGraphEngine {
             .map(|(node, &(version, _))| (node.global_id, version))
             .collect();
         let mut rows = crate::output::InMemoryOutput::new();
-        self.accumulate_features_from_ids_chunked(
+        self.accumulate_features_in_chunks(
             base,
             &keys,
             |key| key,
             &col_indices,
             decoder,
+            512,
             &mut rows,
         )?;
 
@@ -4238,15 +4278,17 @@ impl DiskGraphEngine {
     }
 }
 
+fn selects_all(feature_names: &[String]) -> bool {
+    feature_names.is_empty() || feature_names.iter().any(|n| n == "*")
+}
+
 fn select_feature_columns(
     decoder: &RowPackDecoder,
     feature_names: &[String],
 ) -> Result<Vec<usize>> {
     let context = decoder.context();
     let mut col_indices = Vec::new();
-    let select_all = feature_names.is_empty() || feature_names.iter().any(|n| n == "*");
-
-    if select_all {
+    if selects_all(feature_names) {
         // This path materializes ALL columns, so filter reserved columns
         // (e.g. WEIGHT) out of features here too. See
         // `is_reserved_feature_column`.

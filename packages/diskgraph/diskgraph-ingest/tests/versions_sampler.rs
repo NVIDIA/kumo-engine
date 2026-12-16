@@ -1356,11 +1356,35 @@ fn versions_refusals_name_the_table_or_type() -> Result<()> {
     Ok(())
 }
 
-type VersionRow = (u32, Row, i64);
+type Changed = (String, f64);
+type VersionRow = (u32, Changed, i64);
+
+fn changed(row: Row) -> Changed {
+    (row.1, row.2)
+}
+
+fn column_names(batch: &RecordBatch) -> Vec<String> {
+    batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect()
+}
+
 type Edge = (usize, u16, u32, u32);
 
 fn version_rows(batches: &[RecordBatch], seeds: &[u32]) -> Vec<VersionRow> {
-    let rows = rows(batches);
+    let mut rows = Vec::new();
+    for batch in batches {
+        assert_eq!(column_names(batch), ["name", "score", "changed_at"]);
+        let names = batch.column_by_name("name").unwrap().as_string::<i32>();
+        let scores = batch
+            .column_by_name("score")
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        rows.extend((0..batch.num_rows()).map(|i| (names.value(i).to_string(), scores.value(i))));
+    }
     let changed: Vec<i64> = batches.iter().flat_map(changed_at).collect();
     assert_eq!((seeds.len(), rows.len()), (changed.len(), changed.len()));
     let mut out: Vec<VersionRow> = (0..rows.len())
@@ -1419,9 +1443,9 @@ fn versions_hop_returns_k_newest_states_at_or_before_anchor() -> Result<()> {
     let fx = Fixture::new()?;
     fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
     let (_, engine) = fx.engine(2)?;
-    let base = fx.base(fx.user);
-    let latest = fx.version(V2);
-    let middle = fx.version(V1);
+    let base = changed(fx.base(fx.user));
+    let latest = changed(fx.version(V2));
+    let middle = changed(fx.version(V1));
     let cases = [
         (
             T2,
@@ -1492,11 +1516,11 @@ fn versions_hop_rows_are_leaves_and_follow_the_root_anchor() -> Result<()> {
     let anchors = [T2, T2, T1];
     let (got, edges) = fused_versions(&engine, "orders", &seeds, &anchors, versions_plan(3, 3))?;
     let want = vec![
-        (0, fx.version(V2), T2),
-        (0, fx.version(V1), T1),
-        (0, fx.base(fx.user), T2),
-        (2, fx.version(V1), T1),
-        (2, fx.base(fx.user), T1),
+        (0, changed(fx.version(V2)), T2),
+        (0, changed(fx.version(V1)), T1),
+        (0, changed(fx.base(fx.user)), T2),
+        (2, changed(fx.version(V1)), T1),
+        (2, changed(fx.base(fx.user)), T1),
     ];
     assert_eq!(got, want);
     let rel = engine.rel_name_to_id["users__versions_reverse"] as u16;
@@ -1540,6 +1564,69 @@ fn versions_hop_rows_agree_on_the_runtime_path() -> Result<()> {
             "fused={fused_fetch}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn versions_hop_rows_carry_only_changed_columns() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(2)?;
+    let task = TaskBag {
+        seed_node_ids: vec![fx.user],
+        seed_timestamps: Some(vec![T2]),
+        ..TaskBag::default()
+    };
+    let project = |columns: &[&str]| {
+        let columns = columns.iter().map(|name| name.to_string()).collect();
+        let projection = HashMap::from([("users__versions".to_string(), columns)]);
+        Arc::new(engine.resolve_projection(&projection))
+    };
+    let sample = |columns: &[&str]| {
+        engine.sample_runtime_neighborhood(
+            "none/none",
+            "users",
+            &task,
+            "main",
+            &versions_plan(1, 3),
+            &flags(false),
+            project(columns),
+        )
+    };
+    let batch = sample(&["score"])?;
+    let batches = &batch.raw_features["users__versions"].batches;
+    let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(count, 3);
+    assert!(batches
+        .iter()
+        .all(|b| column_names(b) == ["score", "changed_at"]));
+    let message = assert_refused(sample(&["id", "score"]), "unchanged column");
+    assert!(
+        message.contains("column `id` of `users` never changes"),
+        "{message}"
+    );
+
+    let (_dir, engine, node) = built_versions_engine(true)?;
+    let plan = SamplingPlan {
+        layers: vec![LayerSpec {
+            fanouts: HashMap::from([("accounts__versions_reverse".to_string(), spec(3, TMR))]),
+            default_fanout: None,
+        }],
+    };
+    let (_, output) = run(
+        &engine,
+        &request(&engine, "accounts", &[node], Some(&[T2]), plan, true),
+    )?;
+    let type_id = engine.node_type_to_id["accounts__versions"];
+    let versions: Vec<_> = output
+        .fused_batches
+        .iter()
+        .filter(|(id, _)| *id == type_id)
+        .collect();
+    assert!(!versions.is_empty());
+    assert!(versions
+        .iter()
+        .all(|(_, b)| column_names(b) == ["status", "changed_at"]));
     Ok(())
 }
 

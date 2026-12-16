@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -839,13 +840,35 @@ impl ShardVersions {
         if version == 0 {
             return Ok(stored);
         }
-        let entry = self
+        let start = out.len();
+        self.rows(decoder, local, &[version], stored, out, |_| {})?;
+        Ok(&out[start..])
+    }
+
+    pub fn rows(
+        &self,
+        decoder: &RowPackDecoder,
+        local: u64,
+        versions: &[u32],
+        stored: &[u8],
+        out: &mut Vec<u8>,
+        on_row: impl FnMut(Range<usize>),
+    ) -> Result<()> {
+        let mut entry = self
             .entry(local)?
             .ok_or_else(|| anyhow!("local id {local} has no versions"))?;
-        let start = out.len();
-        splice(decoder, entry, version, stored, out)
-            .with_context(|| format!("local id {local} has no readable version {version}"))?;
-        Ok(&out[start..])
+        let context = || format!("local id {local} has a bad version entry");
+        let (m, mut tick) = read_head(&mut entry).with_context(context)?;
+        ensure!(
+            versions.windows(2).all(|pair| pair[0] < pair[1])
+                && versions.last().map_or(true, |&version| version <= m),
+            "local id {local} has {m} versions, so it cannot read versions {versions:?}"
+        );
+        for _ in 1..m {
+            tick = older_tick(&mut entry, tick).with_context(context)?;
+        }
+        splice_versions(decoder, entry, m, versions, stored, out, on_row)
+            .with_context(|| format!("local id {local} has no readable versions {versions:?}"))
     }
 }
 
@@ -877,32 +900,29 @@ fn ones_below(bits: &[u8], end: usize) -> usize {
     (whole + part.count_ones()) as usize
 }
 
-fn splice(
-    decoder: &RowPackDecoder,
-    mut entry: &[u8],
-    version: u32,
-    stored: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let (m, mut tick) = read_head(&mut entry)?;
-    ensure!(version <= m, "the entry has {m} versions");
-    for _ in 1..m {
-        tick = older_tick(&mut entry, tick)?;
-    }
-    splice_series(decoder, entry, m, version, stored, out)
-}
-
 fn splice_series(
     decoder: &RowPackDecoder,
-    mut entry: &[u8],
+    entry: &[u8],
     m: u32,
     version: u32,
     stored: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    splice_versions(decoder, entry, m, &[version], stored, out, |_| {})
+}
+
+fn splice_versions(
+    decoder: &RowPackDecoder,
+    mut entry: &[u8],
+    m: u32,
+    versions: &[u32],
+    stored: &[u8],
+    out: &mut Vec<u8>,
+    mut on_row: impl FnMut(Range<usize>),
+) -> Result<()> {
     const INLINE_CELLS: usize = 16;
-    const EMPTY_CELL: (usize, CellRef<'static>) = (
-        0,
+    const NO_CELL: (usize, CellRef<'static>) = (
+        usize::MAX,
         CellRef {
             tag: 0,
             bit: false,
@@ -920,16 +940,18 @@ fn splice_series(
     let width = bitmap_len(u64::from(m)) as usize;
     let rem = (m as usize) % 8;
 
-    let mut inline = [EMPTY_CELL; INLINE_CELLS];
-    let mut inline_len = 0usize;
-    let mut heap: Vec<(usize, CellRef<'_>)> = if k > INLINE_CELLS {
-        Vec::with_capacity(k)
+    let slots = versions.len() * k;
+    let mut inline = [NO_CELL; INLINE_CELLS];
+    let mut heap = Vec::new();
+    let cells = if slots <= INLINE_CELLS {
+        &mut inline[..slots]
     } else {
-        Vec::new()
+        heap.resize(slots, NO_CELL);
+        &mut heap[..]
     };
 
     let mut next = 0;
-    for _ in 0..k {
+    for series in 0..k {
         let column = read_varint(&mut entry)? as usize;
         let bits = entry
             .get(..width)
@@ -941,16 +963,16 @@ fn splice_series(
             column >= next && count >= 1 && trailing_zero,
             "column {column} is out of order or has a bad tick bitmap"
         );
-        let index = ones_below(bits, version as usize).checked_sub(1);
-        let (cell, len) = decoder.block_cell(column, entry, count, index.unwrap_or(count))?;
-        if let Some(cell) = cell {
-            if k <= INLINE_CELLS {
-                inline[inline_len] = (column, cell);
-                inline_len += 1;
-            } else {
-                heap.push((column, cell));
+        let changes_in = |version: &u32| ones_below(bits, *version as usize);
+        let mut at = versions.partition_point(|version| changes_in(version) == 0);
+        let mut want = versions.get(at).map(changes_in);
+        let len = decoder.block_cells(column, entry, count, |index, cell| {
+            while want == Some(index + 1) {
+                cells[at * k + series] = (column, cell);
+                at += 1;
+                want = versions.get(at).map(changes_in);
             }
-        }
+        })?;
         entry = &entry[len..];
         next = column + 1;
     }
@@ -959,12 +981,14 @@ fn splice_series(
         "the entry has {} bytes after its last series",
         entry.len()
     );
-    let cells = if k <= INLINE_CELLS {
-        &inline[..inline_len]
-    } else {
-        &heap[..]
-    };
-    decoder.splice_row(stored, cells, out)
+    for row in cells.chunks_mut(k) {
+        row.sort_unstable_by_key(|&(column, _)| column);
+        let present = row.partition_point(|&(column, _)| column != usize::MAX);
+        let start = out.len();
+        decoder.splice_row(stored, &row[..present], out)?;
+        on_row(start..out.len());
+    }
+    Ok(())
 }
 
 pub struct TableVersions {

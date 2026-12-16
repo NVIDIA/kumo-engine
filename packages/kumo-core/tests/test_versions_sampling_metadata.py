@@ -19,7 +19,12 @@ from kumo_core.pquery import (
     normalize_graph,
     parse_and_validate_query,
 )
-from kumo_core.train.diskgraph_nested_trainer import DiskgraphNestedTrainer
+from kumo_core.task_dataset import DiskgraphTaskManifest
+from kumo_core.train.diskgraph_nested_trainer import (
+    DiskgraphNestedTrainer,
+    _edge_types_from_index_metadata,
+    _without_unsampled_versions,
+)
 from tests.test_pquery import graph_config
 from torch_geometric.sampler.base import NumNeighbors
 
@@ -53,7 +58,7 @@ def engine_report(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def info(path: str) -> str:
         calls.append(path)
         return json.dumps({"tables": {
-            "users": {"changed_columns": ["name"], "mutable_fkeys": [],
+            "users": {"changed_columns": ["age"], "mutable_fkeys": [],
                       "versions_relations": USERS_VERSIONS},
             "orders": {"changed_columns": [], "mutable_fkeys": ["user_id"]},
         }})
@@ -75,6 +80,7 @@ def test_index_metadata_adds_engine_reported_versions_type(
         "max_id": 5,
         "create_time_col": "changed_at",
         "versions_of": "users",
+        "changed_columns": ["age"],
     }
     assert meta["edge_relations"][1:] == USERS_VERSIONS
 
@@ -102,7 +108,7 @@ def test_versions_edges_normalize_to_versions_and_rev_versions(
         assert schema.edge_type_remap[raw] == normalize_diskgraph_edge_type(*raw)
 
 
-def test_task_dataset_carries_versions_type_with_base_statistics(
+def test_task_dataset_versions_type_carries_only_changed_columns(
     tmp_path: Path, engine_report: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (tmp_path / "index").mkdir()
@@ -129,8 +135,12 @@ def test_task_dataset_carries_versions_type_with_base_statistics(
     )
     task = plan.task_dataset
     nodes = task.feature_schema["node_types"]
+    base = nodes["users"]
+    assert base["feature_columns"] == ["label", "age"]
     assert nodes["users__versions"] == {
-        **nodes["users"],
+        **base,
+        "feature_columns": ["age"],
+        "column_specs": [spec for spec in base["column_specs"] if spec["column_name"] == "age"],
         "mapper_key": "users__versions",
         "time_column": "changed_at",
     }
@@ -178,8 +188,63 @@ def test_plan_graph_lists_versions_table_for_the_hop_key(
     versions = to_plan_graph(graph, graph_index_path=str(_index(tmp_path, versions=True)))
     table = versions["users__versions"]
     assert table.fkeys == (PlanGraphKey("versions", "users", "id"),)
-    assert table.cols[:-1] == versions["users"].cols
-    assert table.cols[-1].name == "changed_at"
+    assert [col.name for col in table.cols] == ["age", "changed_at"]
     (tmp_path / "plain").mkdir()
     plain = _index(tmp_path / "plain", versions=False)
     assert "users__versions" not in to_plan_graph(graph, graph_index_path=str(plain))
+
+
+def _model_manifest() -> DiskgraphTaskManifest:
+    return DiskgraphTaskManifest(
+        manifest_path="",
+        runtime_manifest_path="",
+        manifest={},
+        metadata={},
+        feature_schema={"node_types": {"users": {}, "orders": {}, "users__versions": {}},
+                        "target_encoder_input": None},
+        graph_runtime_metadata={
+            "graph_index_path": "unused",
+            "node_types": ["users", "orders", "users__versions"],
+            "edge_types": [
+                {"src": "orders", "rel": "user_id", "dst": "users"},
+                {"src": "users__versions", "rel": "versions", "dst": "users"},
+            ],
+        },
+    )
+
+
+@pytest.mark.parametrize("values", [
+    [8, 8],
+    {("users__versions", "versions", "users"): [0, 0]},
+])
+def test_model_leaves_out_versions_type_that_no_hop_samples(values) -> None:
+    default = None if isinstance(values, list) else [8, 8]
+    manifest = _without_unsampled_versions(_model_manifest(), NumNeighbors(values, default=default))
+    assert list(manifest.feature_schema["node_types"]) == ["users", "orders"]
+    assert manifest.graph_runtime_metadata["node_types"] == ["users", "orders"]
+    assert manifest.graph_runtime_metadata["edge_types"] == [
+        {"src": "orders", "rel": "user_id", "dst": "users"},
+    ]
+
+
+@pytest.mark.parametrize("edge_type", [
+    ("users__versions", "versions", "users"),
+    ("users", "rev_versions", "users__versions"),
+])
+def test_model_keeps_versions_type_that_a_hop_samples(edge_type) -> None:
+    manifest = _model_manifest()
+    values = {edge_type: [0, 3]}
+    assert _without_unsampled_versions(manifest, NumNeighbors(values, default=[8, 8])) is manifest
+
+
+def test_model_edge_types_skip_versions_relations_of_dropped_types(
+    tmp_path: Path, engine_report: list[str]
+) -> None:
+    index = _index(tmp_path, versions=True)
+    meta = {"graph_index_path": str(index), "node_types": ["users", "orders"]}
+    assert _edge_types_from_index_metadata(meta) == [("orders", "user_id", "users")]
+    meta["node_types"].append("users__versions")
+    assert _edge_types_from_index_metadata(meta)[1:] == [
+        ("users__versions", "versions", "users"),
+        ("users", "rev_versions", "users__versions"),
+    ]

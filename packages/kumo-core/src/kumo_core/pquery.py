@@ -647,13 +647,14 @@ def to_plan_graph(graph: NativeGraph,
                     ) for foreign_key in table.foreign_keys),
             ))
     by_name = {table.table_name: table for table in tables}
-    for name, base in _versions_types(graph_index_path):
+    for name, base, changed in _versions_types(graph_index_path):
         if base not in by_name or by_name[base].pkey is None:
             continue
         tables.append(
             PlanGraphTable(
                 table_name=name,
-                cols=by_name[base].cols +
+                cols=tuple(col for col in by_name[base].cols
+                           if col.name in changed) +
                 (PlanGraphColumn("changed_at", Stype.timestamp), ),
                 pkey=None,
                 fkeys=(PlanGraphKey("versions", base,
@@ -1592,12 +1593,13 @@ def _feature_schema(
     return {"node_types": result, "target_encoder_input": None}
 
 
-def _versions_types(graph_index_path: str | None) -> list[tuple[str, str]]:
+def _versions_types(
+        graph_index_path: str | None) -> list[tuple[str, str, list[str]]]:
     if not graph_index_path or not os.path.isdir(
             os.path.join(graph_index_path, VERSIONS_DIRNAME)):
         return []
     meta = read_index_metadata_dict(graph_index_path)
-    return [(node["name"], node["versions_of"])
+    return [(node["name"], node["versions_of"], node["changed_columns"])
             for node in meta.get("node_types") or [] if "versions_of" in node]
 
 
@@ -1622,11 +1624,20 @@ def _graph_task_dataset_fields(
     edge_types = tuple(
         (table.name, foreign_key.name, foreign_key.destination_table)
         for table in graph.tables for foreign_key in table.foreign_keys)
-    for name, base in _versions_types(graph_index_path):
+    for name, base, changed in _versions_types(graph_index_path):
         if base not in node_types:
             continue
+        base_schema = feature_schema["node_types"][base]
         feature_schema["node_types"][name] = {
-            **feature_schema["node_types"][base],
+            **base_schema,
+            "feature_columns": [
+                column for column in base_schema["feature_columns"]
+                if column in changed
+            ],
+            "column_specs": [
+                spec for spec in base_schema["column_specs"]
+                if spec["column_name"] in changed
+            ],
             "mapper_key": name,
             "time_column": "changed_at",
         }
