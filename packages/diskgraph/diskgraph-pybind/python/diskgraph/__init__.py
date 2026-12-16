@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from ._c import (
     __version__,
     BUILD_COMMIT,
+    encode_fm_rows,
     StringLookup,
     pack_token_stream,
     merge_event_streams,
@@ -185,6 +186,7 @@ __all__ = [
     "RuntimeEdgeType",
     "RuntimeEdgeCounts",
     "RuntimeFeatureBlock",
+    "encode_fm_rows",
     "StringLookup",
     "pack_token_stream",
     "merge_event_streams",
