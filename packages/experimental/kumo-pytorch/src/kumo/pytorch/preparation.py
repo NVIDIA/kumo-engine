@@ -268,9 +268,16 @@ class Plan:
         cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
         seconds, a date or a datetime.
 
-        Pass ``task_index=True`` to build or reuse experimental DiskGraph shards
-        containing every row of the participating tables. Read model-format
-        batches from the task. Its ``task_index_info`` identifies the index.
+        With a DiskGraph ``AnchorTable``, ``task_index=True`` builds or reuses
+        an experimental index for direct temporal histories of static entities.
+        It stores fitted token IDs for eligible columns across all rows of the
+        participating tables. History selection, masking and padding still run
+        when reading ``task.batches(output_format="model")``. Unsupported
+        contracts raise an error. The default leaves the base index in use.
+
+        The additional index persists after the task closes. Check
+        ``task.task_index_info["reused"]`` and ``task.task_index_info["index_path"]``
+        for reuse and storage location. Anchor stages are built for each task.
 
         Reused state applies unchanged: nothing refits, grows or renumbers.
         Complete state requires an equal `DataLoaderSpec.fingerprint`;

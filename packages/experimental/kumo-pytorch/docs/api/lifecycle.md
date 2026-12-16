@@ -258,6 +258,7 @@ Plan.materialize(
     inference: bool | None = None,
     encoder_cutoff: str | int | datetime | date | None = LATEST_ANCHOR,
     values: Any = None,
+    task_index: bool = False,
 ) -> Task
 ```
 
@@ -292,6 +293,17 @@ latest anchor time `fit_split` selects; `None` reads every row. The
 cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
 seconds, a date or a datetime.
 
+With a DiskGraph `AnchorTable`, `task_index=True` builds or reuses
+an experimental index for direct temporal histories of static entities.
+It stores fitted token IDs for eligible columns across all rows of the
+participating tables. History selection, masking and padding still run
+when reading `task.batches(output_format="model")`. Unsupported
+contracts raise an error. The default leaves the base index in use.
+
+The additional index persists after the task closes. Check
+`task.task_index_info["reused"]` and `task.task_index_info["index_path"]`
+for reuse and storage location. Anchor stages are built for each task.
+
 Reused state applies unchanged: nothing refits, grows or renumbers.
 Complete state requires an equal `DataLoaderSpec.fingerprint`;
 `state.inputs` requires an equal `DataLoaderSpec.input_fingerprint`,
@@ -319,6 +331,7 @@ class Task(
     anchors_fingerprint: str,
     fit: Mapping[str, FitRecord | None],
     has_targets: bool = True,
+    task_index_info: dict[str, Any] | None = None,
 )
 ```
 
