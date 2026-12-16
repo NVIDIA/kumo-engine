@@ -5,24 +5,16 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import json
+import math
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
-
-from .bundle import (
-    _digest,
-    _export_destination,
-    _identifier,
-    _json,
-    _path,
-    _read,
-)
 
 
 class RecordRemovalError(ValueError):
@@ -33,16 +25,27 @@ class RecordRemovalError(ValueError):
 
 
 def _json(value):
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+    return json.dumps(value, sort_keys=True, separators=(',', ':'),
+                      allow_nan=False).encode()
+
+
+def _bytes(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError as error:
+        raise RecordRemovalError('invalid_evidence',
+                                 f'Cannot read {Path(path).name}') from error
 
 
 def _digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return hashlib.sha256(_bytes(path)).hexdigest()
 
 
 def _identifier(value):
-    if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}', value) is None:
-        raise RecordRemovalError('invalid_identity', 'Expected a SHA-256 identifier')
+    if not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{64}',
+                                                  value) is None:
+        raise RecordRemovalError('invalid_identity',
+                                 'Expected a SHA-256 identifier')
     return value
 
 
@@ -50,20 +53,25 @@ def _read(path):
     try:
         return json.loads(Path(path).read_text())
     except (ValueError, OSError) as error:
-        raise RecordRemovalError('invalid_evidence', f'Cannot read {Path(path).name}') from error
+        raise RecordRemovalError('invalid_evidence',
+                                 f'Cannot read {Path(path).name}') from error
 
 
 def _path(root, relative):
     path = Path(root) / relative
-    if path.is_symlink() or not path.resolve().is_relative_to(Path(root).resolve()):
-        raise RecordRemovalError('invalid_evidence', 'Evidence path escapes its source')
+    if (any(parent.is_symlink()
+            for parent in (path, *path.parents) if parent != Path(root))
+            or not path.resolve().is_relative_to(Path(root).resolve())):
+        raise RecordRemovalError('invalid_evidence',
+                                 'Evidence path escapes its source')
     return path
 
 
 def _export_destination(source, destination):
     source, destination = Path(source).resolve(), Path(destination).resolve()
     if destination.is_relative_to(source) or source.is_relative_to(destination):
-        raise RecordRemovalError('protected_destination', 'Export outside the source evidence tree')
+        raise RecordRemovalError('protected_destination',
+                                 'Export outside the source evidence tree')
     return destination
 
 
@@ -76,66 +84,122 @@ class RemovalEvidence:
     @classmethod
     def load(cls, path):
         result = cls(Path(path).resolve())
-        result.validate()
+        result.manifest
         return result
+
+    @cached_property
+    def _metadata(self):
+        manifest = _read(_path(self.root, 'manifest.json'))
+        if (not isinstance(manifest, dict)
+                or manifest.get('schema') != 'removal_evidence/v1'
+                or manifest.get('complete') is not True):
+            raise RecordRemovalError('invalid_evidence',
+                                     'Original input retention is incomplete')
+        manifest_sha = _digest(_path(self.root, 'manifest.json'))
+        if _bytes(_path(self.root, '_SUCCESS')) != manifest_sha.encode():
+            raise RecordRemovalError('invalid_evidence',
+                                     'Retained manifest changed')
+        inventory = _bytes(_path(self.root, 'inventory.jsonl'))
+        if hashlib.sha256(inventory).hexdigest() != manifest.get(
+                'inventory_sha256'):
+            raise RecordRemovalError('invalid_evidence',
+                                     'Retained inventory changed')
+        entries = {}
+        try:
+            for line in inventory.splitlines():
+                item = json.loads(line)
+                relative = item['path']
+                if (not isinstance(relative, str) or re.fullmatch(
+                        r'(rows|samples)/[0-9a-f]{64}\.json', relative) is None
+                        or relative in entries):
+                    raise ValueError('Invalid or duplicate inventory path')
+                entries[relative] = _identifier(item['sha256'])
+        except (ValueError, TypeError, KeyError) as error:
+            raise RecordRemovalError('invalid_evidence',
+                                     'Malformed retained inventory') from error
+        rows = {name[5:] for name in entries if name.startswith('rows/')}
+        samples = {name[8:] for name in entries if name.startswith('samples/')}
+        if rows != samples or len(rows) != manifest.get('records'):
+            raise RecordRemovalError('invalid_evidence',
+                                     'Incomplete retained inventory')
+        return manifest_sha, entries
 
     @property
     def manifest(self):
-        return _read(self.root / 'manifest.json')
+        expected, _ = self._metadata
+        content = _bytes(_path(self.root, 'manifest.json'))
+        if (hashlib.sha256(content).hexdigest() != expected
+                or _bytes(_path(self.root, '_SUCCESS')) != expected.encode()):
+            raise RecordRemovalError(
+                'invalid_evidence',
+                'Retained manifest changed; reopen evidence')
+        return json.loads(content)
 
-    def validate(self):
-        manifest = self.manifest
-        if (not isinstance(manifest, dict) or manifest.get('schema') != 'removal_evidence/v1'
-                or manifest.get('complete') is not True):
-            raise RecordRemovalError('invalid_evidence', 'Original input retention is incomplete')
-        if (self.root / '_SUCCESS').read_text() != _digest(self.root / 'manifest.json'):
-            raise RecordRemovalError('invalid_evidence', 'Retained manifest changed')
-        inventory = self.root / 'inventory.jsonl'
-        if _digest(inventory) != manifest.get('inventory_sha256'):
-            raise RecordRemovalError('invalid_evidence', 'Retained inventory changed')
-        expected = {'manifest.json', 'inventory.jsonl', '_SUCCESS'}
-        for line in inventory.read_text().splitlines():
-            item = json.loads(line)
-            relative = item['path']
-            if relative in expected:
-                raise RecordRemovalError('invalid_evidence', 'Duplicate inventory entry')
-            path = _path(self.root, relative)
-            if _digest(path) != item['sha256']:
-                raise RecordRemovalError('invalid_evidence', 'Retained payload changed')
-            expected.add(relative)
-        actual = set()
-        for path in self.root.rglob('*'):
-            if path.is_symlink():
-                raise RecordRemovalError('invalid_evidence', 'Symlink in retained inputs')
-            if path.is_file():
-                actual.add(path.relative_to(self.root).as_posix())
-        if actual != expected:
-            raise RecordRemovalError('invalid_evidence', 'Unlisted or missing retained payload')
-        count = 0
-        for record in self.iter_records():
-            identifier = _identifier(record['prediction_id'])
-            sample = self.sample(identifier)
-            if (record.get('origin') != 'original_forward'
+    def validate(self, prediction_id=None):
+        """Validate one prediction, or explicitly audit every retained payload."""
+        self.manifest
+        identifiers = ([_identifier(prediction_id)]
+                       if prediction_id is not None else [
+                           name[5:-5] for name in self._metadata[1]
+                           if name.startswith('rows/')
+                       ])
+        for identifier in identifiers:
+            record, sample = self.record(identifier), self.sample(identifier)
+            if (record.get('prediction_id') != identifier
+                    or record.get('origin') != 'original_forward'
                     or sample.get('origin') != 'original_forward'
-                    or hashlib.sha256(_json(sample)).hexdigest() != record['sample_sha256']):
-                raise RecordRemovalError('sample_mismatch', 'Retained sample differs from prediction')
-            count += 1
-        if count != manifest.get('records'):
-            raise RecordRemovalError('invalid_evidence', 'Prediction count differs')
-        return {'valid': True, 'records': count}
+                    or hashlib.sha256(_json(sample)).hexdigest()
+                    != record.get('sample_sha256')):
+                raise RecordRemovalError(
+                    'sample_mismatch',
+                    'Retained sample differs from prediction')
+        if prediction_id is None:
+            expected = set(self._metadata[1]) | {
+                'manifest.json', 'inventory.jsonl', '_SUCCESS'
+            }
+            actual = set()
+            for path in self.root.rglob('*'):
+                if path.is_symlink():
+                    raise RecordRemovalError('invalid_evidence',
+                                             'Symlink in retained inputs')
+                if path.is_file():
+                    actual.add(path.relative_to(self.root).as_posix())
+            if actual != expected or _digest(
+                    self.root /
+                    'inventory.jsonl') != self.manifest['inventory_sha256']:
+                raise RecordRemovalError(
+                    'invalid_evidence', 'Unlisted or missing retained payload')
+        return {'valid': True, 'records': len(identifiers)}
+
+    def _payload(self, relative):
+        self.manifest
+        expected = self._metadata[1].get(relative)
+        if expected is None:
+            raise RecordRemovalError('invalid_identity',
+                                     'Prediction is not in retained inventory')
+        content = _bytes(_path(self.root, relative))
+        if hashlib.sha256(content).hexdigest() != expected:
+            raise RecordRemovalError('invalid_evidence',
+                                     'Retained payload changed')
+        try:
+            result = json.loads(content)
+            if not isinstance(result, dict):
+                raise ValueError('Expected retained object')
+            return result
+        except (ValueError, TypeError) as error:
+            raise RecordRemovalError('invalid_evidence',
+                                     'Malformed retained payload') from error
 
     def iter_records(self):
-        for path in sorted((self.root / 'rows').glob('*.json')):
-            record = _read(path)
-            if record.get('prediction_id') != path.stem:
-                raise RecordRemovalError('invalid_identity', 'Retained prediction identity differs')
-            yield record
+        for name in sorted(self._metadata[1]):
+            if name.startswith('rows/'):
+                yield self.record(name[5:-5])
 
     def record(self, prediction_id):
-        return _read(_path(self.root, f'rows/{_identifier(prediction_id)}.json'))
+        return self._payload(f'rows/{_identifier(prediction_id)}.json')
 
     def sample(self, prediction_id):
-        return _read(_path(self.root, f'samples/{_identifier(prediction_id)}.json'))
+        return self._payload(f'samples/{_identifier(prediction_id)}.json')
 
     def export(self, destination):
         self.validate()
@@ -143,12 +207,16 @@ class RemovalEvidence:
         shutil.copytree(self.root, destination)
         return self.load(destination)
 
-    def record_removals(self, *, model, prediction_id, estimate=True, verify=(),
-                        max_records=1024, timeout_seconds=120, max_sample_bytes=64 * 1024 * 1024):
-        """Estimate or verify singleton owners with the same frozen scorer."""
+    def record_removals(self, *, model, prediction_id, method='exact',
+                        records=None, diagnostics=False, max_records=1024,
+                        timeout_seconds: float = 120,
+                        max_sample_bytes=64 * 1024 * 1024):
+        """Remove each selected record independently from the retained prediction."""
         return record_removals(self, model=model, prediction_id=prediction_id,
-                               estimate=estimate, verify=verify, max_records=max_records,
-                               timeout_seconds=timeout_seconds, max_sample_bytes=max_sample_bytes)
+                               method=method, records=records,
+                               diagnostics=diagnostics, max_records=max_records,
+                               timeout_seconds=timeout_seconds,
+                               max_sample_bytes=max_sample_bytes)
 
 
 @dataclass(frozen=True)
@@ -171,14 +239,10 @@ class RecordRemovalResult:
                 'key_type',
                 'key',
                 'occurrences',
-                'estimated_raw_without',
-                'estimated_probability_without',
-                'estimated_raw_change',
-                'estimated_probability_change',
-                'verified_raw_without',
-                'verified_probability_without',
-                'verified_raw_change',
-                'verified_probability_change',
+                'raw_without',
+                'probability_without',
+                'raw_change',
+                'probability_change',
                 'status',
             ])
 
@@ -232,8 +296,9 @@ class RecordRemovalResult:
         return cls(data)
 
 
-def record_removals(bundle, *, model, prediction_id, estimate, verify,
-                    max_records, timeout_seconds, max_sample_bytes):
+def record_removals(bundle, *, model, prediction_id, method, records,
+                    diagnostics, max_records, timeout_seconds,
+                    max_sample_bytes):
     """Run bounded CPU scoring without changing the caller's Torch settings."""
     if sys.platform == 'win32':
         raise RecordRemovalError(
@@ -241,8 +306,11 @@ def record_removals(bundle, *, model, prediction_id, estimate, verify,
             'Record removal requires a qualified Linux CPU runtime; native Windows is not supported'
         )
     _identifier(prediction_id)
-    if type(estimate) is not bool:
-        raise TypeError('estimate must be a boolean')
+    if method not in ('exact', 'estimator'):
+        raise RecordRemovalError('unsupported_method',
+                                 'Choose exact or estimator')
+    if type(diagnostics) is not bool:
+        raise TypeError('diagnostics must be a boolean')
     for name, value in (('max_records', max_records), ('max_sample_bytes',
                                                        max_sample_bytes)):
         if type(value) is not int or value < 1:
@@ -250,11 +318,10 @@ def record_removals(bundle, *, model, prediction_id, estimate, verify,
     if (type(timeout_seconds) not in (int, float)
             or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
         raise ValueError('timeout_seconds must be finite and positive')
-    if isinstance(verify, (str, bytes)):
-        raise TypeError('verify must be an iterable of owner IDs')
-    verify = list(dict.fromkeys(_identifier(value) for value in verify))
-    if not estimate and not verify:
-        raise ValueError('Request estimates or explicit verification owners')
+    if isinstance(records, (str, bytes)):
+        raise TypeError('records must be an iterable of owner IDs')
+    if records is not None:
+        records = list(dict.fromkeys(_identifier(value) for value in records))
     sample_path = _path(bundle.root, f'samples/{prediction_id}.json')
     if not sample_path.is_file():
         raise RecordRemovalError(
@@ -263,14 +330,15 @@ def record_removals(bundle, *, model, prediction_id, estimate, verify,
     if sample_path.stat().st_size > max_sample_bytes:
         raise RecordRemovalError('budget_exceeded',
                                  'Retained sample exceeds max_sample_bytes')
-    bundle.validate()
+    bundle.validate(prediction_id)
     request = {
         'sample': bundle.sample(prediction_id),
         'record': bundle.record(prediction_id),
         'provenance': bundle.manifest['provenance'],
         'prediction_id': prediction_id,
-        'estimate': estimate,
-        'verify': verify,
+        'method': method,
+        'records': records,
+        'diagnostics': diagnostics,
         'max_records': max_records,
         'parent_manifest_sha256': _digest(bundle.root / 'manifest.json')
     }

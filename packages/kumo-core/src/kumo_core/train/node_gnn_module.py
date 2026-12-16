@@ -17,6 +17,7 @@ from torch_geometric.data import HeteroData
 from torch_geometric.typing import EdgeType, NodeType
 
 from kumo_core.encoders.target.base import TargetEncoder
+from kumo_core.modeling.gnn.hetero import RelationReplay
 from kumo_core.modeling.gnn.transformer import GraphTransformer
 from kumo_core.train.base_module import (
     DEFAULT_LR_SCHEDULER,
@@ -107,8 +108,12 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         num_sampled_nodes_dict: dict[NodeType, list[int]] | None = None,
         num_sampled_edges_dict: dict[EdgeType, list[int]] | None = None,
         return_embeddings: bool = False,
+        *,
+        encoded: dict[NodeType, Tensor] | None = None,
+        relation_replay: RelationReplay | None = None,
     ) -> Tensor:
-        x_dict = self.encoder(tf_dict, batch_dict, time_dict, seed_time)
+        x_dict = (self.encoder(tf_dict, batch_dict, time_dict, seed_time)
+                  if encoded is None else encoded)
         x_train_table = x_dict[self.train_table_name]
         batch_size = x_train_table.size(0)
         del x_dict[self.train_table_name]
@@ -133,6 +138,7 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
                 edge_index_dict,
                 num_sampled_nodes_dict,
                 num_sampled_edges_dict,
+                **({'relation_replay': relation_replay} if relation_replay is not None else {}),
             )
             x = x_dict[self.entity_table_name][:batch_size]
 
@@ -146,6 +152,9 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
         self,
         batch: HeteroData,
         return_embeddings: bool = False,
+        *,
+        encoded: dict[NodeType, Tensor] | None = None,
+        relation_replay: RelationReplay | None = None,
     ) -> Tensor:
         return self(
             batch.tf_dict,
@@ -155,6 +164,8 @@ class NodeGNNLightningModule(BaseNodeLightningModule):
             seed_time=batch[self.train_table_name].get('time'),
             num_sampled_nodes_dict=batch.collect('num_sampled_nodes', True),
             num_sampled_edges_dict=batch.collect('num_sampled_edges', True),
+            **({'encoded': encoded} if encoded is not None else {}),
+            **({'relation_replay': relation_replay} if relation_replay is not None else {}),
         )
 
     def get_embedding(self, batch, entity_name, side=None):

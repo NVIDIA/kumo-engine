@@ -236,19 +236,88 @@ def load_scoring_module(model_dir: str, provenance: dict[str, Any]):
     return module.cpu().eval()
 
 
+def validate_nested_feature(name, feature, num_rows):
+    """Check the row-major cell boundaries before indexing or reconstruction."""
+    if (set(feature) != {'layout', 'dtype', 'shape', 'columns', 'values', 'offset'}
+            or feature['layout'] != 'multi_nested'
+            or name not in ('multicategorical', 'stype.multicategorical')
+            or feature['dtype'] != 'torch.int64'):
+        raise ValueError('Unsupported nested multicategorical feature')
+    shape, columns = feature['shape'], feature['columns']
+    if (not isinstance(shape, list) or len(shape) != 2
+            or any(type(n) is not int or n < 0 for n in shape)
+            or shape[0] != num_rows or not isinstance(columns, list)
+            or len(columns) != shape[1]
+            or any(not isinstance(column, str) for column in columns)):
+        raise ValueError('Invalid nested feature dimensions')
+    values, offset = feature['values'], feature['offset']
+    if (not isinstance(values, list)
+            or any(type(v) is not int or not -(1 << 63) <= v < (1 << 63)
+                   for v in values)):
+        raise ValueError('Invalid nested int64 values')
+    if (not isinstance(offset, list) or len(offset) != num_rows * shape[1] + 1
+            or any(type(i) is not int for i in offset) or offset[0] != 0
+            or offset[-1] != len(values)
+            or any(a > b for a, b in zip(offset, offset[1:]))):
+        raise ValueError('Invalid nested feature offsets')
+
+
+def _capture_feature(name, value, columns, num_rows):
+    from torch_frame.data import MultiNestedTensor
+
+    if isinstance(value, MultiNestedTensor):
+        if value.offset.dtype != torch.int64 or value.offset.ndim != 1:
+            raise ValueError('Invalid native nested feature offsets')
+        if value.values.ndim != 1:
+            raise ValueError('Invalid native nested feature values')
+        feature = {
+            'layout': 'multi_nested', 'dtype': str(value.dtype),
+            'shape': [value.num_rows, value.num_cols], 'columns': columns,
+            'values': _plain(value.values), 'offset': _plain(value.offset),
+        }
+        validate_nested_feature(name, feature, num_rows)
+        return feature
+    if not isinstance(value, torch.Tensor):
+        raise ValueError('Unsupported non-tensor feature capture')
+    floating = value.is_floating_point()
+    return {
+        'values': _plain(value), 'dtype': str(value.dtype),
+        'shape': list(value.shape), 'columns': columns,
+        'nonfinite': _plain(~torch.isfinite(value)) if floating else None,
+        'nonfinite_kind': _plain(
+            torch.isnan(value).to(torch.int8) +
+            2 * torch.isposinf(value).to(torch.int8) +
+            3 * torch.isneginf(value).to(torch.int8)) if floating else None,
+    }
+
+
 def reconstruct_batch(sample: dict):
     """Restore only supported, non-executable tensor payloads."""
     from torch_frame import TensorFrame, stype
+    from torch_frame.data import MultiNestedTensor
     from torch_geometric.data import HeteroData
     batch = HeteroData()
-    setattr(batch, 'input_type', sample['seed_table'])
-    for table, node in sample['nodes'].items():
+    seed, nodes = sample['seed_table'], sample['nodes']
+    setattr(batch, 'input_type', seed)
+    seed_has_input_id = nodes.get(seed, {}).get('input_id') is not None
+    for table, node in nodes.items():
+        # PyG resolves input_type from the first store with an input_id.
+        if seed_has_input_id and node.get('input_id') is not None:
+            batch.get_node_store(seed)
         frame, columns = {}, {}
         for name, feature in node['feature_tensors'].items():
             # Native TensorFrames use string Stype values. Preserve that key
             # coordinate; torch_frame.stype enums are not equal to strings.
             kind = stype(name.removeprefix('stype.')) if name.startswith(
                 'stype.') else name
+            if 'layout' in feature:
+                validate_nested_feature(name, feature, node['num_nodes'])
+                frame[kind] = MultiNestedTensor(
+                    *feature['shape'],
+                    values=torch.tensor(feature['values'], dtype=torch.long),
+                    offset=torch.tensor(feature['offset'], dtype=torch.long))
+                columns[kind] = feature['columns']
+                continue
             dtype = getattr(torch, feature['dtype'].removeprefix('torch.'),
                             None)
             if not isinstance(dtype, torch.dtype):
@@ -360,6 +429,7 @@ class RemovalCapture(Callback):
             stream.write(_encoded(record))
         with (self.root / 'samples' / f'{identifier}.json').open('x') as stream:
             stream.write(_encoded(sample))
+        outputs['prediction_id'] = [identifier]
         self.count += 1
 
     def on_predict_end(self, trainer, pl_module):
@@ -380,6 +450,9 @@ class RemovalCapture(Callback):
         (self.root / '_SUCCESS').write_text(hashlib.sha256(manifest_path.read_bytes()).hexdigest())
 
     def _sample(self, batch, module) -> dict[str, Any]:
+        from torch_frame import stype
+        from torch_frame.data import MultiNestedTensor
+
         nodes = {}
         for table in batch.node_types:
             block = batch[table]
@@ -422,30 +495,13 @@ class RemovalCapture(Callback):
             }
             frame = block.get('tf')
             if frame is not None:
-                if any(not isinstance(value, torch.Tensor)
-                       for value in frame.feat_dict.values()):
-                    raise ValueError('Unsupported non-tensor feature capture')
-                nodes[table]['feature_tensors'] = {
-                    str(key): {
-                        'values':
-                        _plain(value),
-                        'dtype':
-                        str(value.dtype),
-                        'shape':
-                        list(value.shape),
-                        'nonfinite': (_plain(~torch.isfinite(value))
-                                      if value.is_floating_point() else None),
-                        'nonfinite_kind': (_plain(
-                            torch.isnan(value).to(torch.int8) +
-                            2 * torch.isposinf(value).to(torch.int8) +
-                            3 * torch.isneginf(value).to(torch.int8)) if
-                                           value.is_floating_point() else None),
-                        'columns':
-                        frame.col_names_dict[key]
-                    }
-                    for key, value in frame.feat_dict.items()
-                    if isinstance(value, torch.Tensor)
-                }
+                features = nodes[table]['feature_tensors'] = {}
+                for key, value in frame.feat_dict.items():
+                    name = str(key)
+                    if isinstance(value, MultiNestedTensor) and isinstance(key, stype):
+                        name = f'stype.{key.value}'
+                    features[name] = _capture_feature(
+                        name, value, frame.col_names_dict[key], count)
                 nodes[table]['numerical_features'] = {
                     column: _plain(frame.feat_dict[key][:, j])
                     for key, columns in frame.col_names_dict.items()

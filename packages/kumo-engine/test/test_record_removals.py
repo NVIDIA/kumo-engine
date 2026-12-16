@@ -4,7 +4,10 @@
 """Retain, reopen and rescore real Engine inputs without source mutation."""
 import json
 import math
+import shutil
 from copy import deepcopy
+from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -15,17 +18,16 @@ from kumo_core.explain.record_removal import (
     owner_index,
     remove_occurrences,
 )
-
-import shutil
-from types import SimpleNamespace
 from kumoapi.model_plan import ModelPlan
+from kumoapi.task import TaskType as ApiTaskType
 from kumoapi.typing import Stype
+
 import kumo.engine as kumo
 from kumo.engine._scratch import get_scratch_dir
 from kumo.engine.removals import (
-    RemovalEvidence,
     RecordRemovalError,
     RecordRemovalResult,
+    RemovalEvidence,
 )
 
 
@@ -41,7 +43,7 @@ def scratch(tmp_path_factory):
 
 
 def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
-              bias_options=None, architecture=None, neighbors=None):
+              architecture=None, neighbors=None):
     """Fit and reload a tiny CPU model for the removal workflow."""
     data = root / name
     data.mkdir()
@@ -58,7 +60,10 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
     event = event.with_column('entity_id', stype=Stype.ID).with_column(
         'units', stype=Stype.numerical)
     graph = kumo.Graph(
-        tables={'entities': entity, 'events': event}, edges=[
+        tables={
+            'entities': entity,
+            'events': event
+        }, edges=[
             kumo.Edge(src_table='events', fkey='entity_id',
                       dst_table='entities')
         ])
@@ -82,9 +87,9 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
     if architecture is not None:
         for key, value in architecture.items():
             setattr(plan.model_architecture, key, value)
-    table = kumo.PredictiveQuery(
-        graph=graph, query=query).generate_training_table(snapshot)
-    trainer = kumo.Trainer(plan, accelerator='cpu', bias_options=bias_options)
+    table = kumo.PredictiveQuery(graph=graph,
+                                 query=query).generate_training_table(snapshot)
+    trainer = kumo.Trainer(plan, accelerator='cpu')
     fitted = trainer.fit(table, snapshot=snapshot)
     saved = root / f'{name}-model'
     shutil.copytree(fitted.bundle_dir, saved)
@@ -97,7 +102,7 @@ def _reloaded(root, name, entities, events, query, numerical, loss, epochs,
     return SimpleNamespace(trainer=trainer, predict=predict)
 
 
-def _sample():
+def _sample() -> dict[str, Any]:
     def node(keys, counts, kind='source_primary_key'):
         return dict(
             pkeys=keys, num_nodes=len(keys), identity_kind=kind,
@@ -153,6 +158,373 @@ def test_owner_removal_preserves_aliases_hops_and_input():
     assert len([v for v in o.values() if v['table'] == 'event']) == 3
 
 
+def test_exact_native_model_contract(monkeypatch, request):
+    from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
+    from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper
+    from kumo_core.explain import removal_capture
+    from kumo_core.explain.record_removal import evaluate
+    from kumo_core.train.loss import BinaryCrossEntropyLoss
+    from kumo_core.types import TaskType
+
+    def common_step(batch):
+        return batch['event'].tf.feat_dict['numerical'].sum().reshape(1, 1)
+
+    original_threads = torch.get_num_threads()
+    request.addfinalizer(lambda: torch.set_num_threads(original_threads))
+    torch.set_num_threads(1)
+    sample = _sample()
+    task = TaskType.BINARY_CLASSIFICATION
+    module = SimpleNamespace(
+        entity_table_name='root', train_table_name='task', encoder=None,
+        head=SimpleNamespace(out_channels=1), loss=BinaryCrossEntropyLoss(task),
+        target_encoder=CategoricalTargetEncoder(
+            ApiTaskType(task.value),
+            CategoricalTensorMapper([('negative', 2), ('positive', 1)])),
+        calibrator=SimpleNamespace(is_fitted=False), common_step=common_step)
+    monkeypatch.setattr(removal_capture, 'load_scoring_module',
+                        lambda *_: module)
+    mapping = list(
+        removal_capture.verify_binary_module(module, None).label_mapping)
+    owners, _, _ = owner_index(sample, 'snapshot')
+    identifier = next(k for k, v in owners.items()
+                      if v['table'] == 'event' and v['key'] == 1)
+    record = dict(
+        prediction_id='test', origin='original_forward', entity=7,
+        task_row_id=None, time_ns=None,
+        sample_sha256=removal_capture._digest(sample),
+        output=dict(task_type='binary_classification', head_output=3.0),
+        prediction=torch.tensor(3.0).sigmoid().item())
+    provenance = dict(
+        device='cpu', numerics=removal_capture.capture_numerics(),
+        graph_snapshot_id='snapshot', bundle_sha256='test', binary_output=dict(
+            label_mapping=mapping,
+            calibration=removal_capture.calibration_record(module)))
+    payload = dict(prediction_id='test', sample=sample, record=record,
+                   provenance=provenance, model_dir='',
+                   parent_manifest_sha256='test', method='exact',
+                   records=[identifier], max_records=1)
+    result = evaluate(payload)
+    assert result['method'] == 'exact'
+    assert result['selected_label'] == 'positive'
+    assert result['coverage']['completed'] == 1
+    row, = result['rows']
+    assert row['occurrences'] == 2
+    assert row['raw_without'] == 2.0
+    assert row['probability_without'] == torch.tensor(2.).sigmoid().item()
+    assert row['raw_change'] == -1.0
+    event_ids = [k for k, v in owners.items() if v['table'] == 'event']
+
+    # Each model call may mutate its inputs. Both owner sweeps must still
+    # match isolated singleton verification, including their endpoint bits.
+    def mutating_step(batch):
+        score = common_step(batch)
+        batch['event'].tf.feat_dict['numerical'].fill_(99)
+        batch['root'].batch.fill_(17)
+        return score
+
+    module.common_step = mutating_step
+    grouped = evaluate(dict(payload, records=event_ids, max_records=2))
+    singleton_rows = [
+        evaluate(dict(payload, records=[k]))['rows'][0]
+        for k in sorted(event_ids)
+    ]
+    assert grouped['rows'] == singleton_rows
+
+    def unsupported_indexing(original, occurrences):
+        raise NotImplementedError('Unsupported row indexing')
+
+    monkeypatch.setattr('kumo_core.explain.record_removal._induce_batch',
+                        unsupported_indexing)
+    fallback = evaluate(dict(payload, records=event_ids, max_records=2))
+    assert fallback == grouped
+    for verify in ([], [identifier]):
+        with pytest.raises(RemovalError) as error:
+            evaluate(dict(payload, method='estimator', records=verify))
+        assert error.value.code == 'unsupported_method'
+    module.head.out_channels = 2
+    with pytest.raises(removal_capture.UnsupportedRemoval,
+                       match='one head output'):
+        evaluate(payload)
+
+
+def _native_removal_payload(module, sample) -> tuple[dict[str, Any], dict]:
+    from kumo_core.explain import removal_capture
+
+    with torch.inference_mode():
+        original = module.common_step(removal_capture.reconstruct_batch(sample))
+        probability = removal_capture.emitted_probabilities(module, original)[0,
+                                                                              1]
+    spec = removal_capture.verify_binary_module(module, None)
+    record = dict(
+        prediction_id='test', origin='original_forward', entity=7,
+        task_row_id=None, time_ns=None,
+        sample_sha256=removal_capture._digest(sample),
+        output=dict(task_type='binary_classification',
+                    head_output=original.item()), prediction=probability.item())
+    provenance = dict(
+        device='cpu', numerics=removal_capture.capture_numerics(),
+        graph_snapshot_id='snapshot', bundle_sha256='test', binary_output=dict(
+            label_mapping=list(spec.label_mapping),
+            calibration=removal_capture.calibration_record(module)))
+    owners, _, protected = owner_index(sample, 'snapshot')
+    ids = sorted(owners.keys() - protected)
+    payload = dict(prediction_id='test', sample=sample, record=record,
+                   provenance=provenance, model_dir='',
+                   parent_manifest_sha256='test', method='exact', records=ids,
+                   max_records=len(ids))
+    return payload, owners
+
+
+@pytest.mark.parametrize('dispatch', [
+    'native',
+    'encoder_hook',
+    'scorer_pre_hook',
+    'head_hook',
+    'global_hook',
+    'global_pre_hook',
+    'training_child',
+    'custom_step',
+    'custom_forward',
+])
+def test_native_table_reuse_dispatch(monkeypatch, request, dispatch):
+    from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
+    # yapf: disable
+    from kumo_core.encoders.tensor_frame_encoder import (
+        HeteroTensorFrameEncoder,
+    )
+    # yapf: enable
+    from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper
+    from kumo_core.explain import record_removal, removal_capture
+    from kumo_core.train.node_gnn_module import NodeGNNLightningModule
+    from kumo_core.types import TaskType
+
+    class MutatingModel(torch.nn.Module):
+        channels = 1
+
+        def forward(self, encoded, *args):
+            result = torch.stack([value.sum()
+                                  for value in encoded.values()]).sum()
+            for value in encoded.values():
+                value.fill_(float('nan'))
+            return {'root': result.reshape(1, 1)}
+
+    class Head(torch.nn.Module):
+        out_channels = 1
+
+        def forward(self, values, time):
+            return values
+
+    sample = _sample()
+    task = TaskType.BINARY_CLASSIFICATION
+    encoder = HeteroTensorFrameEncoder(
+        table_encoder_dict={name: {}
+                            for name in sample['nodes']}, time_col_dict={},
+        out_channels=1, exclude_cols_dict={})
+    target = CategoricalTargetEncoder(
+        ApiTaskType(task.value),
+        CategoricalTensorMapper([('negative', 2), ('positive', 1)]))
+    module = NodeGNNLightningModule(encoder=encoder, model=MutatingModel(),
+                                    head=Head(), task_type=task,
+                                    target_encoder=target,
+                                    train_table_name='task',
+                                    entity_table_name='root').eval()
+    monkeypatch.setattr(removal_capture, 'load_scoring_module',
+                        lambda *_: module)
+    original_threads = torch.get_num_threads()
+    request.addfinalizer(lambda: torch.set_num_threads(original_threads))
+    torch.set_num_threads(1)
+    payload, owners = _native_removal_payload(module, sample)
+    ids = payload['records']
+
+    # A hooked encoder can distinguish a partial dictionary and change its
+    # outputs even when replay on the complete original sample passes.
+    def adjust_partial(called, args, outputs):
+        if called is encoder and len(args[0]) < len(sample['nodes']):
+            for value in outputs.values():
+                value.add_(1)
+
+    def reject_preencoded(called, args, kwargs):
+        if called is module:
+            assert 'encoded' not in kwargs
+
+    if dispatch == 'encoder_hook':
+        request.addfinalizer(
+            encoder.register_forward_hook(adjust_partial).remove)
+    elif dispatch == 'scorer_pre_hook':
+        handle = module.register_forward_pre_hook(reject_preencoded,
+                                                  with_kwargs=True)
+        request.addfinalizer(handle.remove)
+    elif dispatch == 'head_hook':
+        request.addfinalizer(
+            module.head.register_forward_hook(lambda *_: None).remove)
+    elif dispatch == 'global_hook':
+        handle = torch.nn.modules.module.register_module_forward_hook(
+            adjust_partial)
+        request.addfinalizer(handle.remove)
+    elif dispatch == 'global_pre_hook':
+        handle = torch.nn.modules.module.register_module_forward_pre_hook(
+            lambda *_: None)
+        request.addfinalizer(handle.remove)
+    elif dispatch == 'training_child':
+        module.head.train()
+    elif dispatch == 'custom_step':
+        common_step = module.common_step
+        monkeypatch.setattr(module, 'common_step',
+                            lambda batch: common_step(batch))
+    elif dispatch == 'custom_forward':
+        forward = encoder.forward
+
+        def complete_forward(frames, *args):
+            assert len(frames) == len(sample['nodes'])
+            return forward(frames, *args)
+
+        monkeypatch.setattr(encoder, 'forward', complete_forward)
+
+    calls = []
+    encode_tables = record_removal._encode_tables
+
+    def observe(*args):
+        calls.append(args[2] if len(args) > 2 else None)
+        return encode_tables(*args)
+
+    monkeypatch.setattr(record_removal, '_encode_tables', observe)
+    grouped = record_removal.evaluate(payload)
+    assert calls == ([None] + [owners[i]['table']
+                               for i in ids] if dispatch == 'native' else [])
+    calls.clear()
+    singletons = [
+        record_removal.evaluate(dict(payload, records=[i]))['rows'][0]
+        for i in ids
+    ]
+    assert not calls
+    assert grouped['rows'] == singletons
+
+
+@pytest.mark.parametrize('dispatch',
+                         ['native', 'aggregation_hook', 'custom_convolution'])
+def test_two_layer_relation_reuse(monkeypatch, request, dispatch):
+    from collections import Counter
+
+    from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
+    # yapf: disable
+    from kumo_core.encoders.tensor_frame_encoder import (
+        HeteroTensorFrameEncoder,
+    )
+    # yapf: enable
+    from kumo_core.encoders.tensor_mapper import CategoricalTensorMapper
+    from kumo_core.explain import record_removal, removal_capture
+    from kumo_core.modeling.gnn.hetero import (
+        ForeignKeyToPrimaryKeyConv,
+        HeteroGNN,
+        PrimaryKeyToForeignKeyConv,
+    )
+    from kumo_core.modeling.heads.node_prediction import NodePredHead
+    from kumo_core.train.node_gnn_module import NodeGNNLightningModule
+    from kumo_core.types import TaskType
+
+    sample = _sample()
+    sample['nodes']['other'] = deepcopy(sample['nodes']['event'])
+    sample['nodes']['root']['num_sampled_nodes'] = [1, 0, 2]
+    event, = sample['edges']
+    event.update(edge_index=[[0, 1, 2], [0, 0, 0]], num_sampled_edges=[3, 0])
+    other = deepcopy(event)
+    other['type'][0] = 'other'
+    reverse = dict(type=['root', 'rev_other_id', 'other'], edge_index=[[0, 0],
+                                                                       [0, 2]],
+                   num_sampled_edges=[0, 2])
+    sample['edges'].extend([other, reverse])
+    relations = [tuple(edge['type']) for edge in sample['edges']]
+    graph = HeteroGNN(channels=1, num_mp_layers=2, aggr='sum', norm=None,
+                      act=None, metadata=(['root', 'event',
+                                           'other'], relations))
+    task = TaskType.BINARY_CLASSIFICATION
+    module = NodeGNNLightningModule(
+        encoder=HeteroTensorFrameEncoder(
+            table_encoder_dict={name: {}
+                                for name in sample['nodes']}, time_col_dict={},
+            out_channels=1, exclude_cols_dict={}), model=graph,
+        head=NodePredHead(1, 1, param_keys=[]), task_type=task,
+        target_encoder=CategoricalTargetEncoder(
+            ApiTaskType(task.value),
+            CategoricalTensorMapper([('negative', 2), ('positive', 1)])),
+        train_table_name='task', entity_table_name='root').eval()
+    if dispatch == 'custom_convolution':
+
+        class OffsetConv(ForeignKeyToPrimaryKeyConv):
+            def forward(self, *args):
+                return super().forward(*args) + 0.125
+
+        cast(Any,
+             graph.hetero_convs[0])[relations[0]] = OffsetConv(1, 1,
+                                                               'sum').eval()
+    if dispatch == 'aggregation_hook':
+        aggregation = cast(Any, graph.hetero_convs[0])[relations[0]].aggr
+        hook = aggregation.register_forward_hook(
+            lambda _, args, out: out + 0.25)
+        request.addfinalizer(hook.remove)
+    with torch.no_grad():
+        for parameter in module.parameters():
+            parameter.fill_(0.5)
+    monkeypatch.setattr(removal_capture, 'load_scoring_module',
+                        lambda *_: module)
+    original_threads = torch.get_num_threads()
+    request.addfinalizer(lambda: torch.set_num_threads(original_threads))
+    torch.set_num_threads(1)
+
+    # Counting the stock method leaves per-instance dispatch and hooks intact.
+    calls = Counter()
+
+    def counted(forward):
+        def count(conv, *args):
+            calls[conv] += 1
+            return forward(conv, *args)
+
+        return count
+
+    for cls in (ForeignKeyToPrimaryKeyConv, PrimaryKeyToForeignKeyConv):
+        monkeypatch.setattr(cls, 'forward', counted(cls.forward))
+
+    # Reuse the same model and owner IDs across distinct retained graphs.
+    original_scores = []
+    for source_rows in ([0, 1, 2], [2]):
+        if len(source_rows) == 1:
+            reverse.update(edge_index=[[], []], num_sampled_edges=[0, 0])
+        other.update(edge_index=[source_rows, [0] * len(source_rows)],
+                     num_sampled_edges=[len(source_rows), 0])
+        payload, owners = _native_removal_payload(module, sample)
+        ids = payload['records']
+        calls.clear()
+        grouped = record_removal.evaluate(payload)
+        for layer, convs in enumerate(cast(Any, graph.hetero_convs)):
+            for relation, conv in convs.items():
+                expected = 1 + len(ids)
+                if dispatch == 'native':
+                    dependencies = {relation[0], relation[2]}
+                    if layer == 1:
+                        dependencies.update(src for src, _, dst in relations
+                                            if dst == relation[0])
+                    expected -= sum(owners[i]['table'] not in dependencies
+                                    for i in ids)
+                assert calls[conv] == expected
+        original_scores.append(grouped['raw'])
+        calls.clear()
+        singletons = [
+            record_removal.evaluate(dict(payload, records=[i])) for i in ids
+        ]
+        assert all(calls[conv] == 2 * len(ids)
+                   for convs in cast(Any, graph.hetero_convs)
+                   for conv in convs.values())
+        # JSON preserves -0.0 and gives a round-trip representation of each float.
+        for row, singleton in zip(grouped['rows'], singletons, strict=True):
+            expected_row, = singleton['rows']
+            assert json.dumps(row, sort_keys=True) == json.dumps(
+                expected_row, sort_keys=True)
+            for key in ('raw', 'probability'):
+                assert grouped[key].hex() == singleton[key].hex()
+        assert grouped['coverage']['completed'] == len(ids)
+    assert original_scores[0] != original_scores[1]
+
+
 @pytest.mark.parametrize('activation,channels,depth,pre', [('gelu', 256, 3, 1),
                                                            ('elu', 128, 2, 2)])
 def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
@@ -186,14 +558,19 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
                 'num_post_message_passing_layers': [2]
             })
         ordinary = fitted.predict()
-        result = fitted.predict(
-            retain_removal_inputs=True)
+        result = fitted.predict(retain_removal_inputs=True)
         assert ordinary.removal_evidence is None
+        assert 'prediction_id' not in ordinary.frame
+        assert result.frame['prediction_id'].is_unique
         assert len(ordinary.frame) == len(result.frame) == 2
         bundle = result.removal_evidence.export(tmp_path / 'retained')
         reopened = RemovalEvidence.load(bundle.root)
         records = list(reopened.iter_records())
         assert len(records) == 2 and records[0]['status'] == 'retained'
+        assert set(result.frame['prediction_id']) == {
+            row['prediction_id']
+            for row in records
+        }
         assert records[0]['prediction'] in result.frame['True_PROB'].tolist()
         identifier = records[0]['prediction_id']
         before = reopened.sample(identifier)
@@ -203,7 +580,7 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         torch.set_float32_matmul_precision('medium')
         estimate = reopened.record_removals(**kwargs)
         assert torch.get_float32_matmul_precision() == 'medium'
-        assert estimate.data['coverage']['estimated'] > 0
+        assert estimate.data['coverage']['completed'] > 0
         second = reopened.record_removals(
             model=fitted.trainer, prediction_id=records[1]['prediction_id'],
             max_records=64)
@@ -215,11 +592,11 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         ids = estimate.frame.owner_id.tolist()[:2]
         calibration = estimate.data['calibration']
         for row in estimate.data['rows']:
-            z = row['estimated_raw_without']
+            z = row['raw_without']
             if calibration['fitted']:
                 z = z * calibration['weight_effective'] + calibration['bias']
             expected_probability = 1 / (1 + math.exp(-z))
-            assert row['estimated_probability_without'] == pytest.approx(
+            assert row['probability_without'] == pytest.approx(
                 expected_probability, abs=1e-7)
         truncated = reopened.record_removals(model=fitted.trainer,
                                              prediction_id=identifier,
@@ -227,30 +604,38 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         assert truncated.data['coverage']['selected'] == 1
         assert truncated.data['coverage']['truncated']
 
-        checked = reopened.record_removals(**kwargs, verify=ids)
-        assert checked.data['coverage']['verified'] == len(ids)
+        checked = reopened.record_removals(**kwargs, records=ids)
+        assert checked.data['coverage']['completed'] == len(ids)
+        assert set(checked.frame.owner_id) == set(ids)
+        expected = estimate.frame.set_index('owner_id').loc[sorted(ids)]
+        actual = checked.frame.set_index('owner_id').loc[sorted(ids)]
+        pd.testing.assert_frame_equal(actual, expected)
         rows = checked.frame.set_index('owner_id')
         for key in ids:
             row = rows.loc[key]
-            assert row.status == 'verified'
-            assert row.verified_raw_change == row.verified_raw_without - checked.data[
-                'raw']
-            assert row.verified_probability_change == row.verified_probability_without - checked.data[
+            assert row.status == 'exact'
+            assert row.raw_change == row.raw_without - checked.data['raw']
+            assert row.probability_change == row.probability_without - checked.data[
                 'probability']
         # Independent tensor-level native oracle for this two-event star.
         # It does not call the production sample-removal adapter.
         from kumo_core.artifacts import stage_model_bundle
-        from kumo_core.explain.removal_capture import load_scoring_module
-        from kumo_core.explain.removal_capture import reconstruct_batch
-        from kumo_core.explain.removal_capture import emitted_probabilities
+        from kumo_core.explain.removal_capture import (
+            emitted_probabilities,
+            load_scoring_module,
+            reconstruct_batch,
+        )
         native_dir = stage_model_bundle(
             fitted.trainer._fitted('oracle').artifact_paths,
             tmp_path / 'oracle-model')
+        from kumo_core.train.node_gnn_module import NodeGNNLightningModule
         native = load_scoring_module(str(native_dir),
                                      reopened.manifest['provenance'])
+        assert isinstance(native, NodeGNNLightningModule)
         from kumo_core.explain.record_removal import _numerics
         _numerics(reopened.manifest['provenance'])
         try:
+            direct = reconstruct_batch(before)
             for key in ids:
                 remove_key = rows.loc[key]['key']
                 keep = [
@@ -275,9 +660,8 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
                 with torch.no_grad():
                     raw = native.common_step(direct)
                     prob = emitted_probabilities(native, raw)
-                assert float(raw.item()) == rows.loc[key].verified_raw_without
-                assert float(
-                    prob[0, 1]) == rows.loc[key].verified_probability_without
+                assert float(raw.item()) == rows.loc[key].raw_without
+                assert float(prob[0, 1]) == rows.loc[key].probability_without
             # Removing the final neighbor must produce the native empty-edge result.
             empty = remove_occurrences(before, [('events', 0), ('events', 1)])
             direct['events'].tf = direct['events'].tf[torch.tensor(
@@ -300,8 +684,8 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
                 'provenance': reopened.manifest['provenance'],
                 'prediction_id': identifier,
                 'model_dir': str(native_dir),
-                'verify': [],
-                'estimate': False,
+                'records': [],
+                'method': 'exact',
                 'max_records': 64,
                 'parent_manifest_sha256':
                 checked.data['parent_manifest_sha256'],
@@ -352,8 +736,8 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         _, _, protected = owner_index(before,
                                       estimate.data['graph_snapshot_id'])
         with pytest.raises(RecordRemovalError) as error:
-            reopened.record_removals(**kwargs, estimate=False,
-                                     verify=[next(iter(protected))])
+            reopened.record_removals(**kwargs, method='exact',
+                                     records=[next(iter(protected))])
         assert error.value.code == 'protected_owner'
         with pytest.raises(RecordRemovalError) as error:
             reopened.record_removals(model=tmp_path / 'wrong-model',
@@ -363,8 +747,8 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         with pytest.raises(FileExistsError):
             checked.export(path)
         with pytest.raises(RecordRemovalError) as error:
-            reopened.record_removals(**kwargs, estimate=False,
-                                     verify=['f' * 64])
+            reopened.record_removals(**kwargs, method='exact',
+                                     records=['f' * 64])
         assert error.value.code == 'unknown_owner'
         with pytest.raises(RecordRemovalError) as error:
             reopened.record_removals(**kwargs, max_sample_bytes=1)
@@ -382,7 +766,7 @@ def test_empty_result_retains_frame_schema():
     frame = RecordRemovalResult({'rows': []}).frame
     assert frame.empty
     assert frame['owner_id'].tolist() == []
-    assert 'verified_probability_change' in frame.columns
+    assert 'probability_change' in frame.columns
 
 
 def test_result_missing_identity_is_typed_refusal(tmp_path):
@@ -408,7 +792,101 @@ def test_windows_refuses_before_scoring(monkeypatch):
     monkeypatch.setattr(removals.sys, 'platform', 'win32')
     with pytest.raises(RecordRemovalError) as error:
         removals.record_removals(None, model=None, prediction_id='0' * 64,
-                                 estimate=True, verify=(), max_records=1,
-                                 timeout_seconds=1, max_sample_bytes=1)
+                                 method='exact', records=(), diagnostics=False,
+                                 max_records=1, timeout_seconds=1,
+                                 max_sample_bytes=1)
     assert error.value.code == 'unsupported_runtime'
     assert 'Linux' in str(error.value)
+
+
+@pytest.fixture
+def evidence(tmp_path):
+    """Use the existing sample fixture in a two-prediction retained directory."""
+    import hashlib
+
+    from kumo.engine.removals import _digest, _json
+    root = tmp_path / 'evidence'
+    (root / 'rows').mkdir(parents=True)
+    (root / 'samples').mkdir()
+    sample = _sample()
+    inventory = []
+    for identifier in ('a' * 64, 'b' * 64):
+        record = dict(prediction_id=identifier, origin='original_forward',
+                      sample_sha256=hashlib.sha256(_json(sample)).hexdigest())
+        for directory, payload in [('rows', record), ('samples', sample)]:
+            relative = f'{directory}/{identifier}.json'
+            path = root / relative
+            path.write_bytes(_json(payload))
+            inventory.append(dict(path=relative, sha256=_digest(path)))
+    (root / 'inventory.jsonl').write_bytes(b''.join(
+        _json(row) + b'\n' for row in inventory))
+    (root / 'manifest.json').write_bytes(
+        _json(
+            dict(schema='removal_evidence/v1', complete=True, records=2,
+                 provenance={},
+                 inventory_sha256=_digest(root / 'inventory.jsonl'))))
+    (root / '_SUCCESS').write_text(_digest(root / 'manifest.json'))
+    return root
+
+
+@pytest.mark.parametrize('damage', [
+    'success', 'inventory_missing', 'inventory_malformed', 'sample_missing',
+    'sample_corrupt', 'partial_copy'
+])
+def test_incomplete_evidence_has_typed_failure(evidence, tmp_path, damage):
+    from kumo.engine.removals import _digest, _json
+    identifier = 'a' * 64
+    if damage == 'success':
+        (evidence / '_SUCCESS').unlink()
+    elif damage == 'inventory_missing':
+        (evidence / 'inventory.jsonl').unlink()
+    elif damage == 'inventory_malformed':
+        (evidence / 'inventory.jsonl').write_text('not-json\n')
+        manifest = json.loads((evidence / 'manifest.json').read_bytes())
+        manifest['inventory_sha256'] = _digest(evidence / 'inventory.jsonl')
+        (evidence / 'manifest.json').write_bytes(_json(manifest))
+        (evidence / '_SUCCESS').write_text(_digest(evidence / 'manifest.json'))
+    elif damage == 'sample_missing':
+        (evidence / 'samples' / f'{identifier}.json').unlink()
+    elif damage == 'sample_corrupt':
+        (evidence / 'samples' / f'{identifier}.json').write_text('{}')
+    else:
+        partial = tmp_path / 'partial'
+        partial.mkdir()
+        for name in ('manifest.json', '_SUCCESS', 'inventory.jsonl'):
+            shutil.copy(evidence / name, partial / name)
+        evidence = partial
+    with pytest.raises(RecordRemovalError) as error:
+        RemovalEvidence.load(evidence).validate(identifier)
+    assert error.value.code == 'invalid_evidence'
+
+
+def test_requested_prediction_validation_is_local(evidence, monkeypatch):
+    from kumo.engine import removals
+    requested, unrelated = 'a' * 64, 'b' * 64
+    (evidence / 'samples' / f'{unrelated}.json').unlink()
+    reads = []
+    read = removals._bytes
+
+    def observe(path):
+        reads.append(str(path))
+        return read(path)
+
+    monkeypatch.setattr(removals, '_bytes', observe)
+    retained = RemovalEvidence.load(evidence)
+    assert not any('/samples/' in name for name in reads)
+    reads.clear()
+    for _ in range(2):
+        assert retained.validate(requested) == dict(valid=True, records=1)
+    assert not any(unrelated in name or name.endswith('inventory.jsonl')
+                   for name in reads)
+    (evidence / 'samples' / f'{requested}.json').write_text('{}')
+    with pytest.raises(RecordRemovalError, match='payload changed'):
+        retained.validate(requested)
+
+
+def test_engine_import_smoke():
+    import subprocess
+    import sys
+    subprocess.run([sys.executable, '-c', 'import kumo.engine'], check=True,
+                   timeout=60)

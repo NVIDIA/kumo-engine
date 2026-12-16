@@ -24,6 +24,9 @@ from torch_geometric.utils import scatter
 from kumo_core.modeling.base import Module
 
 
+RelationReplay = tuple[dict[tuple[int, EdgeType], Tensor], NodeType | None]
+
+
 class HeteroPostLayer(torch.nn.Module):
     def __init__(
         self,
@@ -432,6 +435,8 @@ class HeteroGNN(Module, ConfigMixin):
         edge_index_dict: dict[EdgeType, Tensor],
         num_sampled_nodes_dict: dict[NodeType, list[int]] | None = None,
         num_sampled_edges_dict: dict[EdgeType, list[int]] | None = None,
+        *,
+        relation_replay: RelationReplay | None = None,
     ) -> dict[NodeType, Tensor]:
         r"""The forward pass.
 
@@ -444,6 +449,8 @@ class HeteroGNN(Module, ConfigMixin):
             num_sampled_edges_dict: The number of sampled edges per hop in
                 every edge type. Useful in neighbor sampling scenarios to only
                 operate on minimal-sized representations.
+            relation_replay: Request-local outputs for the first two layers and the removed
+                table. An original replay with table None populates the outputs.
         """
         if num_sampled_nodes_dict is not None:
             assert num_sampled_edges_dict is not None
@@ -473,7 +480,13 @@ class HeteroGNN(Module, ConfigMixin):
                 for key, value in num_sampled_edges_dict.items()
             }
 
+        original, changed_table = relation_replay or (None, None)
+        affected_sources = {changed_table}
         for i, hetero_conv in enumerate(self.hetero_convs):
+            if i == 1 and changed_table is not None:
+                # First-layer messages can change a destination's next-layer input.
+                affected_sources.update(dst for src, _, dst in edge_index_dict
+                                        if src == changed_table)
             # Iteratively trim node features and edge indices such that we only
             # maintain the information needed for the current layer:
             x_src_dict = x_dst_dict = x_dict
@@ -492,14 +505,21 @@ class HeteroGNN(Module, ConfigMixin):
 
             # Apply GNN layers over each edge type sequentially:
             out_dict = defaultdict(list)
+            cache = original if i < 2 else None
             for edge_type, edge_index in edge_index_dict.items():
                 src, _, dst = edge_type
+                if (cache is not None and changed_table is not None
+                        and src not in affected_sources and dst != changed_table):
+                    out_dict[dst].append(cache[i, edge_type])
+                    continue
                 x_src, x_dst = x_src_dict[src], x_dst_dict[dst]
                 conv = hetero_conv[edge_type]
                 if isinstance(conv, ForeignKeyToPrimaryKeyConv):
                     out = conv(x_src, x_dst, edge_index, self.deterministic)
                 else:
                     out = conv(x_src, x_dst, edge_index)
+                if cache is not None and changed_table is None:
+                    cache[i, edge_type] = out.clone()
                 out_dict[dst].append(out)
 
             # Group embeddings pointing to the same destination node type:

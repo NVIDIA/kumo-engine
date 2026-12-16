@@ -163,6 +163,7 @@ from kumo.engine.trainer.output_config import (
 )
 
 if TYPE_CHECKING:
+    from kumo.engine.removals import RemovalEvidence
     from kumo.engine._explainability import ExplainabilityView
     from kumo.engine._explainability._prediction import (
         PredictionExplainabilityView,
@@ -369,7 +370,7 @@ class PredictionResult:
     explanations: PredictionExplanations = field(
         default_factory=PredictionExplanations.unavailable)
 
-    removal_evidence: Any = field(default=None, compare=False, repr=False)
+    removal_evidence: 'RemovalEvidence | None' = field(default=None, compare=False, repr=False)
 
     def visualize(self) -> 'PredictionExplainabilityView':
         """Display retained batch cohorts and subgraphs without running
