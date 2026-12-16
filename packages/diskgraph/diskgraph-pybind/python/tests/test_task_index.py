@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise projection, publication and reuse independently of any model frontend."""
+"""Exercise private graph projection and publication independently of any model frontend."""
 
 import json
 from pathlib import Path
@@ -25,7 +25,7 @@ def projection(orders_graph, tmp_path):
         if "merchants" not in {r["src_type"], r["dst_type"]}
     }
 
-    def project(*, users=None, orders=None):
+    def project(*, users=None, orders=None, destination=None):
         return TaskIndexSpec(
             {
                 "users": {"user_id": None, **(users or {})},
@@ -39,7 +39,7 @@ def projection(orders_graph, tmp_path):
             "users",
             {},
             {},
-        ).materialize(base, tmp_path, sampler)
+        ).materialize(base, destination or tmp_path / "encoded", sampler)
 
     return sampler, project
 
@@ -55,7 +55,7 @@ def test_projected_index(projection, tmp_path):
 
     with pytest.raises(diskgraph.DiskgraphConfigError, match="encoding failed"):
         ages_index("age", fail)
-    assert not list((tmp_path / "task_indexes").iterdir())
+    assert not (tmp_path / "encoded").exists()
 
     def encode(ages):
         return pc.cast(pc.add(ages, 1), pa.int32())
@@ -82,16 +82,16 @@ def test_projected_index(projection, tmp_path):
 
     assert ages(graph) == [36, 26, 31]
     assert ages(sampler) == [35, 25, 30]
-    again = ages_index("age", fail)
-    assert again == {**first, "reused": True}
-    other = ages_index("new mapping", encode)
-    assert other["build_id"] != first["build_id"]
-    assert other["index_path"] != first["index_path"]
-    (view / "fitted.json").write_text(
-        json.dumps({"fingerprint": "wrong", "build_id": first["build_id"]})
-    )
-    with pytest.raises(ValueError, match="incompatible"):
+    assert view == tmp_path / "encoded"
+    with pytest.raises(FileExistsError):
         ages_index("age", fail)
+    assert ages(graph) == [36, 26, 31]
+
+
+def test_destination_must_be_outside_base(projection, orders_graph):
+    _, project = projection
+    with pytest.raises(ValueError, match="separate task directory"):
+        project(destination=Path(orders_graph) / "encoded")
 
 
 def test_incomplete_shard_is_not_published(projection, tmp_path, monkeypatch):
@@ -107,16 +107,17 @@ def test_incomplete_shard_is_not_published(projection, tmp_path, monkeypatch):
     monkeypatch.setattr(_c, "_write_task_table", incomplete)
     with pytest.raises(diskgraph.DiskgraphSystemError):
         project()
-    assert not list((tmp_path / "task_indexes").iterdir())
+    assert not (tmp_path / "encoded").exists()
 
 
-def test_fitted_scalar_ids_use_varints(projection):
+def test_fitted_scalar_ids_use_varints(projection, tmp_path):
     _, project = projection
 
     def round_trip(values):
         expected = pa.array(values, type=pa.int32())
         column = FittedColumn(str(values), lambda _: expected)
-        view = Path(project(users={"age": column})["index_path"])
+        result = project(users={"age": column}, destination=tmp_path / str(values[1]))
+        view = Path(result["index_path"])
         graph = diskgraph.SamplerEngine(str(view), num_threads=2)
         request = {
             "node_type": "users",
@@ -191,4 +192,4 @@ def test_oversize_fitted_list_is_not_published(projection, tmp_path):
 
     with pytest.raises(diskgraph.DiskgraphConfigError, match="RowPack limit"):
         project(users={"age": FittedColumn("pieces", encode, pieces=True)})
-    assert not list((tmp_path / "task_indexes").iterdir())
+    assert not (tmp_path / "encoded").exists()

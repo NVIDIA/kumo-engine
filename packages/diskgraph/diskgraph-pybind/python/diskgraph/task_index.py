@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Reusable fitted rows for an immutable parent graph and a frozen column recipe."""
+"""Build fitted rows for a single materialized task."""
 
-import hashlib
 import json
 import os
 import tempfile
@@ -19,7 +18,7 @@ from . import _c
 
 @dataclass(frozen=True)
 class FittedColumn:
-    """The identity covers the encoder and its final ID mapping, independent of anchors."""
+    """The identity lets consumers agree on a single encoding for a shared column."""
 
     identity: str
     encode: Callable[[pa.Array], pa.Array]
@@ -49,9 +48,9 @@ class TaskIndexSpec:
     def anchor_fields(self):
         return self.static.keys() | self.scalars.keys()
 
-    def materialize(self, base, cache, sampler):
-        """Build or reuse the graph. Anchor-only features are independent of its identity."""
-        return _materialize(base, cache, sampler, self.columns, self.relations)
+    def materialize(self, base, destination, sampler):
+        """Write a private graph to a fresh location owned by the task."""
+        return _materialize(base, destination, sampler, self.columns, self.relations)
 
     def fit_stage(self, path, sampler, fields):
         """Encode one task's anchor columns using their staged names and payload types."""
@@ -107,47 +106,21 @@ def _write_table(base, dest, sampler, table, columns, relations):
     return raw
 
 
-def _materialize(base, cache, sampler, columns, relations):
-    """Build once per physical recipe. Concurrent builders publish complete directories only."""
+def _materialize(base, destination, sampler, columns, relations):
     base = Path(base)
+    path = Path(destination)
     meta = json.loads((base / "index_metadata.json").read_text())
-    recipe = {
-        "version": 4,  # Earlier builds could omit empty shards.
-        "base": meta["index_build_id"],
-        "relations": sorted(relations),
-        "columns": {
-            table: {k: (v.identity, v.pieces) if v else None for k, v in fields.items()}
-            for table, fields in columns.items()
-        },
-    }
-    digest = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
-    parent = Path(cache) / "task_indexes"
-    if not recipe["base"] or parent.resolve() != parent or parent.is_relative_to(base):
+    if (
+        not meta["index_build_id"]
+        or path.resolve() != path
+        or path.is_relative_to(base.resolve())
+    ):
         raise ValueError(
-            "a fitted index requires an identified base and a separate cache"
+            "a fitted graph needs a separate task directory and identified base"
         )
-    parent.mkdir(parents=True, exist_ok=True)
-    path = parent / digest
-
-    def reopen(reused):
-        if path.resolve() != path:
-            raise ValueError("fitted task index must not redirect to another location")
-        receipt = json.loads((path / "fitted.json").read_text())
-        stored = json.loads((path / "index_metadata.json").read_text())
-        if (
-            receipt["fingerprint"] != digest
-            or receipt["build_id"] != stored["index_build_id"]
-        ):
-            raise ValueError("incompatible fitted task index")
-        return {
-            "index_path": str(path),
-            "build_id": receipt["build_id"],
-            "reused": reused,
-        }
-
     if path.exists():
-        return reopen(True)
-    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        raise FileExistsError(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         dest = Path(tmp)
         cfg = json.loads((base / "diskgraph_config.json").read_text())
         cfg["tables"] = [t for t in cfg["tables"] if t["name"] in columns]
@@ -170,22 +143,16 @@ def _materialize(base, cache, sampler, columns, relations):
             pk = nodes[name]["primary_key_map"]
             pk["pk_column_index"] = raw.index(pk["column"])
         meta["index_build_id"] = _c.new_index_build_id()
-        receipt = {"fingerprint": digest, "build_id": meta["index_build_id"]}
-        for filename, data in (
-            ("diskgraph_config", cfg),
-            ("index_metadata", meta),
-            ("fitted", receipt),
-        ):
-            (dest / f"{filename}.json").write_text(json.dumps(data))
+        (dest / "diskgraph_config.json").write_text(json.dumps(cfg))
+        (dest / "index_metadata.json").write_text(json.dumps(meta))
         # Check the staged shards and key maps with the normal reader before publication.
         _c.SamplerEngine(str(dest), num_threads=1)
-        try:
-            dest.rename(path)
-        except OSError:
-            if not path.is_dir():
-                raise
-            return reopen(True)
-    return reopen(False)
+        dest.rename(path)
+    return {
+        "index_path": str(path),
+        "build_id": meta["index_build_id"],
+        "reused": False,
+    }
 
 
 def _fit_stage(path, sampler, root, static, scalars):

@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise the all-row public build and reopen with empty histories, ties and nulls."""
+"""Exercise task-owned projections with empty histories, ties and nulls."""
 
 import json
 from dataclasses import replace
@@ -18,7 +18,7 @@ from tests.test_preview import _equal
 
 
 @pytest.mark.parametrize("missing", ["emit", "skip_event"])
-def test_build_then_reopen(history_data, tmp_path, missing):
+def test_task_directory_and_rematerialization(history_data, tmp_path, missing):
     schema, dataset, _, _ = history_data
     rows = api.Rows(("orders",), api.TimeWindow("at", stop=0))
     sample = api.SampleSpec(
@@ -87,6 +87,19 @@ def test_build_then_reopen(history_data, tmp_path, missing):
             with plan.materialize(anchors, task_index=True) as fitted:
                 view = Path(fitted.task_index_info["index_path"])
                 assert not fitted.task_index_info["reused"]
+                build_id = fitted.task_index_info["build_id"]
+                task_dir = Path(fitted._anchors._temporary.name)
+                paths = plan._require_open()._paths
+                assert task_dir.parent == paths.task_dir("probe").parent
+                assert view == task_dir / "encoded"
+                assert not (paths.cache_dir / "task_indexes").exists()
+                assert not (view / "fitted.json").exists()
+                manifest = fitted._anchors._manifest
+                assert manifest["graph"]["index_path"] == str(view)
+                extension = task_dir / "anchors"
+                assert manifest["stages"]["stage_0"]["index_path"] == str(extension)
+                metadata = json.loads((extension / "index_metadata.json").read_text())
+                assert metadata["parent_index_build_id"] == build_id
                 nodes = json.loads((view / "index_metadata.json").read_text())["node_types"]
                 assert {n["name"]: n["max_id"] + 1 for n in nodes} == {"orders": 8, "users": 3}
                 _compare(baseline, fitted)
@@ -97,6 +110,7 @@ def test_build_then_reopen(history_data, tmp_path, missing):
                 with pytest.raises(ValueError, match="AnchorTable"):
                     fitted.preview([api.SampleRequest(2, 1, 5)])
             # Releasing this task must leave the original sampler usable.
+            assert not task_dir.exists()
             assert len(list(baseline.batches(batch_size=2, output_format="model"))) == 2
             # Same graph, new anchors and cutoff. Row 70 was outside all original histories.
             other = tmp_path / "new.parquet"
@@ -105,11 +119,11 @@ def test_build_then_reopen(history_data, tmp_path, missing):
             state = baseline.fitted_state
             with (
                 plan.materialize(changed, fitted=state) as expected,
-                plan.materialize(changed, fitted=state, task_index=True) as reopened,
+                plan.materialize(changed, fitted=state, task_index=True) as rebuilt,
             ):
-                assert reopened.task_index_info["reused"]
-                assert reopened.task_index_info["index_path"] == str(view)
-                _compare(expected, reopened)
+                assert rebuilt.task_index_info["build_id"] != build_id
+                assert Path(rebuilt.task_index_info["index_path"]) != view
+                _compare(expected, rebuilt)
 
 
 @pytest.fixture
@@ -247,12 +261,60 @@ def test_projected_empty_shards_and_mixed_case_tables(token_task):
         api.prepare(replace(spec, schema=schema, sample=sample), dataset, engine) as plan,
         plan.materialize(anchors) as ordinary,
     ):
-        for reused in (False, True):
+        with plan.materialize(anchors, fitted=ordinary.fitted_state, task_index=True) as first:
             with plan.materialize(anchors, fitted=ordinary.fitted_state, task_index=True) as task:
-                assert task.task_index_info["reused"] is reused
+                other = Path(task.task_index_info["index_path"])
+                assert other != Path(first.task_index_info["index_path"])
                 _compare(ordinary, task)
                 with pytest.raises(ValueError, match="AnchorTable"):
                     task.preview([api.SampleRequest(2, 1, 5)])
+            assert not other.exists()
+            _compare(ordinary, first)
+
+
+def test_failed_projection_removes_task_directory(token_task, monkeypatch):
+    from diskgraph.task_index import TaskIndexSpec
+
+    spec, dataset, anchors = token_task
+    with api.prepare(spec, dataset, api.DiskGraphEngine(num_threads=2)) as plan:
+        task_root = plan._require_open()._paths.task_dir("probe").parent
+
+        def interrupt(self, base, destination, sampler):
+            destination.mkdir()
+            raise RuntimeError("interrupted projection")
+
+        monkeypatch.setattr(TaskIndexSpec, "materialize", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted projection"):
+            plan.materialize(anchors, task_index=True)
+        assert not list(task_root.iterdir())
+
+
+def test_failed_anchor_ingest_cleans_private_graph(token_task, monkeypatch):
+    import diskgraph
+
+    spec, dataset, anchors = token_task
+    ingest = diskgraph.ingest
+    with api.prepare(spec, dataset, api.DiskGraphEngine(num_threads=2)) as plan:
+        base = Path(plan.engine.index)
+        attempted = []
+
+        def fail_on_projection(config, destination, **options):
+            parent = Path(options["parent_index_path"])
+            if parent != base:
+                attempted.append(parent)
+                assert (parent / "index_metadata.json").is_file()
+                assert parent.parent == Path(destination).parent
+                raise RuntimeError("interrupted anchor ingest")
+            return ingest(config, destination, **options)
+
+        monkeypatch.setattr(diskgraph, "ingest", fail_on_projection)
+        with pytest.raises(RuntimeError, match="interrupted anchor ingest"):
+            plan.materialize(anchors, task_index=True)
+        assert len(attempted) == 1
+        assert not attempted[0].parent.exists()
+        assert (base / "index_metadata.json").is_file()
+        with plan.materialize(anchors) as ordinary:
+            assert len(list(ordinary.batches(output_format="model", batch_size=2))) == 2
 
 
 def _compare(baseline, fitted):
@@ -284,9 +346,7 @@ def test_fitted_text_slice_preserves_empty_missing_and_piece_offsets():
     )
 
 
-def test_masked_history_reuses_rows_across_limits_but_not_vocabulary_changes(
-    history_data, tmp_path
-):
+def test_masked_history_across_limits_and_vocabulary_changes(history_data, tmp_path):
     schema, dataset, _, _ = history_data
     engine = api.DiskGraphEngine(num_threads=2)
     path = tmp_path / "anchors.parquet"
@@ -302,7 +362,7 @@ def test_masked_history_reuses_rows_across_limits_but_not_vocabulary_changes(
         },
     )
     roles = {name: name for name in ("pad", "mask", "unknown", "missing", "event")}
-    for limit, known, reuse in ((1, "old", False), (4, "old", True), (4, "middle", False)):
+    for limit, known in ((1, "old"), (4, "old"), (4, "middle")):
         vocab = api.Vocabulary(values=((known, 2),))
         batch = api.BatchSpec(
             inputs={
@@ -327,5 +387,4 @@ def test_masked_history_reuses_rows_across_limits_but_not_vocabulary_changes(
             plan.materialize(anchors) as ordinary,
             plan.materialize(anchors, task_index=True) as fitted,
         ):
-            assert fitted.task_index_info["reused"] is reuse
             _compare(ordinary, fitted)

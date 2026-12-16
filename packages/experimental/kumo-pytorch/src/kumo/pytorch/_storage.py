@@ -48,6 +48,15 @@ def verify_managed_roots(paths, index: str | Path) -> None:
         raise ValueError("managed col_stats path must not redirect to another location")
 
 
+def anchor_index_path(task: Path, graph: Path) -> Path:
+    """Ingest clears the anchor destination, so a task-owned graph needs a sibling."""
+    if graph.is_relative_to(task):
+        if graph != task / "encoded":
+            raise ValueError("unexpected graph index_path inside the task directory")
+        return task / "anchors"
+    return task
+
+
 def verify_task_manifest(
     manifest: Mapping[str, Any], *, paths: _ManagedIndexPaths, index: str | Path, task_id: str
 ) -> None:
@@ -68,7 +77,7 @@ def verify_task_manifest(
     if not base.is_relative_to(paths.root):
         raise ValueError("manifest graph.index_path must be within the captured Kumo root")
     verify_path(manifest["graph"]["index_path"], base, "manifest graph.index_path")
-    task = paths.task_dir(task_id)
+    task = anchor_index_path(paths.task_dir(task_id), base)
     for name, stage in manifest["stages"].items():
         verify_path(stage["index_path"], task, f"manifest stages[{name!r}].index_path")
 

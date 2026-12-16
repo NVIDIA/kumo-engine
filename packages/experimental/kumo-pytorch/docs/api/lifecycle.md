@@ -293,7 +293,7 @@ latest anchor time `fit_split` selects; `None` reads every row. The
 cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
 seconds, a date or a datetime.
 
-With a DiskGraph `AnchorTable`, `task_index=True` builds or reuses
+With a DiskGraph `AnchorTable`, `task_index=True` builds
 an experimental index for direct temporal histories of static entities.
 It stores fitted token IDs for eligible columns across all rows of the
 participating tables. History selection, masking and padding still run
@@ -302,9 +302,10 @@ and previews require an ordinary task. Fields needed as raw values
 stay raw. Unsupported contracts raise an error. The default leaves
 the base index in use.
 
-The additional index persists after the task closes. Check
-`task.task_index_info["reused"]` and `task.task_index_info["index_path"]`
-for reuse and storage location. Anchor stages are built for each task.
+The encoded graph and anchors share the task directory. All epochs of
+this task use that graph. Closing the task removes both. A new task
+rebuilds the graph even when reusing fitted state. Inspect its path
+with `task.task_index_info["index_path"]` while the task is open.
 
 Reused state applies unchanged: nothing refits, grows or renumbers.
 Complete state requires an equal `DataLoaderSpec.fingerprint`;
@@ -353,7 +354,7 @@ state, target state, output schema and the task as a whole.
 
 *property*
 
-Build ID, path and reuse status for a fitted task index, or `None`.
+Build ID and path for a task-local index, or `None`. `reused` is always false.
 
 #### `Task.manifest`
 
