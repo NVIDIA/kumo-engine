@@ -834,7 +834,8 @@ def test_unqualified_runtime_refuses_retention_and_scoring(
         UnsupportedRemoval,
     )
     with pytest.raises(UnsupportedRemoval, match='Linux'):
-        RemovalCapture('unused', {}).on_predict_start(None, None)
+        RemovalCapture('unused', {}).on_predict_start(cast(Any, None),
+                                                      cast(Any, None))
 
 
 @pytest.fixture
