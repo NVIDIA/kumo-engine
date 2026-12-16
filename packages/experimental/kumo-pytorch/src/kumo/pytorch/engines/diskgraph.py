@@ -22,6 +22,7 @@ import numpy as np
 import torch
 from diskgraph import RuntimeHistory, SamplingPlan
 from kumo._managed_paths import _ManagedIndexPaths
+
 from kumo.pytorch._storage import (
     ColumnCache,
     TaskDirectory,
@@ -89,7 +90,13 @@ from kumo.pytorch.engine import AnchorTask, GraphRoot, SampleSource, register_en
 from kumo.pytorch.engines.parquet_anchors import ParquetAnchors
 from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED, Unsupported
 from kumo.pytorch.index_binding import IndexBinding, open_index
-from kumo.pytorch.materialization import _DiskGraphIndex, ensure_diskgraph_index
+from kumo.pytorch.materialization import (
+    _DiskGraphIndex,
+    _validate_history_options,
+    ensure_diskgraph_index,
+    read_index_metadata,
+    read_versioned_info,
+)
 from kumo.pytorch.spec import DataLoaderSpec, ValidationIssue
 
 __all__ = ["DiskGraphEngine"]
@@ -281,6 +288,11 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        history: Mapping[str, Any] | str | Path | None = None,
+        history_mode: str = "versions",
+        allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = 50,
+        mem_budget_mb: int | None = None,
     ):
         self._initialize(
             managed_paths(),
@@ -288,6 +300,11 @@ class DiskGraphEngine:
             random_seed=random_seed,
             num_shards=num_shards,
             encoder_cutoffs=encoder_cutoffs,
+            history=history,
+            history_mode=history_mode,
+            allow_mutable_fkeys=allow_mutable_fkeys,
+            max_versions_per_node=max_versions_per_node,
+            mem_budget_mb=mem_budget_mb,
         )
 
     def _initialize(
@@ -299,9 +316,22 @@ class DiskGraphEngine:
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
         binding: IndexBinding | None = None,
+        history: Mapping[str, Any] | str | Path | None = None,
+        history_mode: str = "versions",
+        allow_mutable_fkeys: bool = False,
+        max_versions_per_node: int | None = 50,
+        mem_budget_mb: int | None = None,
     ) -> None:
         if isinstance(encoder_cutoffs, str):
             raise TypeError("encoder_cutoffs is a list of cutoffs; wrap a single one in a list")
+        if history is not None and not isinstance(history, (Mapping, str, Path)):
+            raise TypeError("history must be a mapping or a path to a JSON file")
+        _validate_history_options(
+            history_mode=history_mode,
+            allow_mutable_fkeys=allow_mutable_fkeys,
+            max_versions_per_node=max_versions_per_node,
+            mem_budget_mb=mem_budget_mb,
+        )
         self._paths = paths
         self.index = paths.index_dir if binding is None else Path(binding.artifact.path)
         self.index_build_id = paths.index_build_id
@@ -316,6 +346,72 @@ class DiskGraphEngine:
         self.encoder_cutoffs = tuple(
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
+        self._history = history
+        self.history_mode = history_mode
+        self.allow_mutable_fkeys = allow_mutable_fkeys
+        self.max_versions_per_node = max_versions_per_node
+        self.mem_budget_mb = mem_budget_mb
+
+    @property
+    def has_history(self) -> bool:
+        """Whether this engine serves temporal history (versioned attributes or mutable FKs)."""
+        if self._history is not None:
+            return True
+        if self._binding is not None:
+            return bool(self._binding.versioned_tables or self._binding.versioned_relations)
+        return False
+
+    @property
+    def versioned_tables(self) -> frozenset[str]:
+        """Table names with temporal attribute version sidecars."""
+        if self._binding is not None:
+            return self._binding.versioned_tables
+        if self.index.exists() and (self.index / "index_metadata.json").is_file():
+            return read_versioned_info(self.index)[0]
+        return frozenset()
+
+    @property
+    def versioned_relations(self) -> frozenset[str]:
+        """Physical relation names with temporal edge version sidecars."""
+        if self._binding is not None:
+            return self._binding.versioned_relations
+        if self.index.exists() and (self.index / "index_metadata.json").is_file():
+            return read_versioned_info(self.index)[1]
+        return frozenset()
+
+    def has_versioned_relation(
+        self,
+        relation: str,
+        direction: str = "forward",
+        *,
+        schema: DataSchema | None = None,
+    ) -> bool:
+        """Whether a logical or physical relation has temporal edge version sidecars."""
+        if direction not in ("forward", "reverse"):
+            raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+        versioned = self.versioned_relations
+        if not versioned:
+            return False
+        if schema is not None and self._binding is not None:
+            mapping = self._binding.resolve(schema)[1].manifest.get("relation_mapping", {})
+        elif self._binding is not None:
+            mapping = self._binding.artifact.manifest.get("relation_mapping", {})
+        elif (self.index / "index_manifest.json").is_file():
+            mapping = _DiskGraphIndex.open(self.index).manifest.get("relation_mapping", {})
+        else:
+            mapping = {}
+        entry = mapping.get(relation)
+        if isinstance(entry, Mapping):
+            physical = entry.get(direction)
+            return physical in versioned if isinstance(physical, str) else False
+        if direction == "reverse":
+            physical = (
+                relation.removesuffix("_reverse")
+                if relation.endswith("_reverse")
+                else f"{relation}_reverse"
+            )
+            return physical in versioned
+        return relation in versioned
 
     @classmethod
     def from_snapshot(
@@ -553,6 +649,11 @@ class DiskGraphEngine:
             num_threads=self.num_threads,
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
             index_build_id=self.index_build_id,
+            history=self._history,
+            history_mode=self.history_mode,
+            allow_mutable_fkeys=self.allow_mutable_fkeys,
+            max_versions_per_node=self.max_versions_per_node,
+            mem_budget_mb=self.mem_budget_mb,
         )
         return DiskGraphSource(
             artifact,
@@ -600,8 +701,10 @@ class DiskGraphSource:
         self._paths = paths
         self._column_cache = ColumnCache(artifact.path, paths.cache_dir)
         self._cache_root = self._column_cache.root
-        metadata = json.loads(Path(artifact.path, "index_metadata.json").read_text())
+        metadata = read_index_metadata(artifact.path)
         self._clock = metadata.get("timestamp_unit", "seconds")
+        self._versioned_tables, self._versioned_relations = read_versioned_info(artifact.path)
+        self.has_history = bool(self._versioned_tables or self._versioned_relations)
         self._num_threads = num_threads
         self._random_seed = random_seed
         self._tables = {table.name: table for table in schema.tables}
@@ -846,10 +949,11 @@ class DiskGraphSource:
                     if raw.null_count:
                         raise ValueError("anchor prediction times cannot be NULL")
                     cutoffs = self._cutoff_array(raw)
-                direct = self._direct_entity_arrays(sample, roots)
+                cutoff_list = cutoffs.to_pylist()
+                direct = self._direct_entity_arrays(sample, roots, cutoffs=cutoff_list)
                 result = prepared.execute(
                     roots,
-                    cutoffs.to_pylist(),
+                    cutoff_list,
                     anchor_batch_size=batch_size,
                     output_format="model",
                 )
@@ -910,7 +1014,7 @@ class DiskGraphSource:
         cutoffs = [self._cutoff(request.as_of_time) for request in requests]
 
         feature_started = time.perf_counter_ns()
-        direct_values = self._direct_entity_arrays(spec, root_ids)
+        direct_values = self._direct_entity_arrays(spec, root_ids, cutoffs=cutoffs)
         feature_ns = time.perf_counter_ns() - feature_started
 
         if not self._needs_temporal_query(spec):
@@ -1021,7 +1125,7 @@ class DiskGraphSource:
         cutoffs = [self._cutoff(request.as_of_time) for request in requests]
 
         feature_started = time.perf_counter_ns()
-        direct_values = self._direct_entity_arrays(spec, root_ids)
+        direct_values = self._direct_entity_arrays(spec, root_ids, cutoffs=cutoffs)
         feature_ns = time.perf_counter_ns() - feature_started
 
         if not self._needs_temporal_query(spec):
@@ -1196,6 +1300,8 @@ class DiskGraphSource:
         self,
         spec: SampleSpec,
         root_ids: Sequence[int],
+        *,
+        cutoffs: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         direct = {
             name: value
@@ -1206,7 +1312,11 @@ class DiskGraphSource:
         columns = tuple(
             dict.fromkeys(value.column for value in direct.values() if isinstance(value, Field))
         )
-        fetched = self._feature_arrays(spec.entity.table, root_ids, columns)
+        fetched = (
+            self._feature_arrays(spec.entity.table, root_ids, columns, anchor_times=cutoffs)
+            if cutoffs is not None
+            else self._feature_arrays(spec.entity.table, root_ids, columns)
+        )
         result = {}
         for name, field in direct.items():
             if isinstance(field, Constant):
@@ -1384,14 +1494,21 @@ class DiskGraphSource:
             roots,
         )
         global_ids: dict[str, list[int]] = defaultdict(list)
+        owners: dict[str, list[int]] = defaultdict(list)
         for event in events:
             if event["type"] == "node":
                 table = self._node_types[event["type_id"]]
+                owners[table].extend(self._column(event["batch"], "id_a"))
                 global_ids[table].extend(self._column(event["batch"], "id_b"))
+        root_cutoffs = [root.cutoff for root in roots]
         values = {}
         for table, fields in spec.node_fields.items():
+            table_owners = owners.get(table, ())
             fetched = self._feature_arrays(
-                table, global_ids.get(table, ()), tuple(use.field for use in fields.fields)
+                table,
+                global_ids.get(table, ()),
+                tuple(use.field for use in fields.fields),
+                anchor_times=[root_cutoffs[owner] for owner in table_owners],
             )
             for use in fields.fields:
                 field = use.field
@@ -1431,6 +1548,7 @@ class DiskGraphSource:
             spec.node_fields,
             state,
             stages,
+            root_cutoffs=[root.cutoff for root in roots],
         )
         self._last_graph_profile = {
             "samples": len(roots),
@@ -1503,8 +1621,15 @@ class DiskGraphSource:
             neighborhood, events, relations = self._runtime_graph_events(
                 sample, spec.source, selected
             )
+            seed_timestamps = getattr(selected.task, "seed_timestamps", None)
             return self._graph_output(
-                sample.entity.table, neighborhood, events, relations, spec.node_fields, state
+                sample.entity.table,
+                neighborhood,
+                events,
+                relations,
+                spec.node_fields,
+                state,
+                root_cutoffs=seed_timestamps.to_pylist() if seed_timestamps is not None else None,
             )
         finally:
             self._runtime_batch = previous
@@ -1651,7 +1776,7 @@ class DiskGraphSource:
         if self._sampler is None:
             raise RuntimeError("DiskGraph source is closed")
         roots = runtime.task.seed_node_ids.to_pylist()
-        direct = self._direct_entity_arrays(spec, roots)
+        direct = self._direct_entity_arrays(spec, roots, cutoffs=anchors.evaluation_times)
         if compiled is None:
             return dataclass_replace(
                 anchors, entity_values={**anchors.entity_values, **direct}, runtime_batch=runtime
@@ -1769,7 +1894,7 @@ class DiskGraphSource:
             return
         table = spec.entity.table
         column = spec.entity.available_from
-        times = self._feature_values(table, node_ids, column)
+        times = self._feature_values(table, node_ids, column, anchor_times=cutoffs)
         for cutoff, value in zip(cutoffs, times, strict=True):
             if value is None:
                 raise ValueError(f"{table!r} row has no timestamp in {column!r}")
@@ -2340,10 +2465,25 @@ class DiskGraphSource:
                         f"{traversal.relation!r} resolve to the same physical relation {physical!r}"
                     )
                 physical_relations[physical] = traversal.relation
+                if strategy == "recent":
+                    sampling_strategy, missing_time_policy = (
+                        "temporal_most_recent",
+                        "reject_plan",
+                    )
+                elif (
+                    physical in self._versioned_relations
+                    or target_table in self._versioned_tables
+                ):
+                    sampling_strategy, missing_time_policy = (
+                        "temporal_most_recent",
+                        "uniform_fallback",
+                    )
+                else:
+                    sampling_strategy, missing_time_policy = ("uniform", "reject_plan")
                 fanouts[physical] = self._diskgraph.FanoutSpec(
                     traversal.fanout,
-                    "temporal_most_recent" if strategy == "recent" else "uniform",
-                    "reject_plan",
+                    sampling_strategy,
+                    missing_time_policy,
                 )
             layers.append(self._diskgraph.LayerSpec(fanouts=fanouts))
         return self._diskgraph.SamplingPlan(layers), physical_relations
@@ -2357,6 +2497,8 @@ class DiskGraphSource:
         node_fields: Mapping[str, Mapping[str, Any]],
         encoders: Mapping[str, Mapping[str, Any]],
         profile: dict[str, int] | None = None,
+        *,
+        root_cutoffs: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         decode_started = time.perf_counter_ns()
         global_ids: dict[str, list[np.ndarray]] = defaultdict(list)
@@ -2399,24 +2541,33 @@ class DiskGraphSource:
         feature_encode_ns = 0
         for table in sorted(tables):
             # Native feature lookup still accepts a list of global node IDs.
+            table_owners = (
+                np.concatenate(owners[table]) if owners[table] else np.empty(0, dtype=np.int64)
+            )
             ids = np.concatenate(global_ids[table]).tolist() if global_ids[table] else []
+            anchor_times = (
+                [root_cutoffs[int(owner)] for owner in table_owners]
+                if root_cutoffs is not None
+                else None
+            )
             primary_key = self._tables[table].primary_key
-            started = time.perf_counter_ns()
-            feature_arrays = self._feature_arrays(
-                table,
-                ids,
-                tuple(
-                    dict.fromkeys(
-                        (
-                            *(() if primary_key is None else (primary_key,)),
-                            *(
-                                (use.field for use in node_fields[table].fields)
-                                if table in node_fields
-                                else ()
-                            ),
-                        )
+            requested = tuple(
+                dict.fromkeys(
+                    (
+                        *(() if primary_key is None else (primary_key,)),
+                        *(
+                            (use.field for use in node_fields[table].fields)
+                            if table in node_fields
+                            else ()
+                        ),
                     )
-                ),
+                )
+            )
+            started = time.perf_counter_ns()
+            feature_arrays = (
+                self._feature_arrays(table, ids, requested, anchor_times=anchor_times)
+                if anchor_times is not None
+                else self._feature_arrays(table, ids, requested)
             )
             feature_fetch_ns += time.perf_counter_ns() - started
             started = time.perf_counter_ns()
@@ -2429,9 +2580,7 @@ class DiskGraphSource:
             started = time.perf_counter_ns()
             nodes[table] = {
                 "ids": node_ids,
-                "batch": torch.from_numpy(
-                    np.concatenate(owners[table]) if owners[table] else np.empty(0, dtype=np.int64)
-                ),
+                "batch": torch.from_numpy(table_owners),
                 "features": {
                     field: encoder.encode_arrow(
                         self._typed_array(feature_arrays[field], self._tables[table].columns[field])
@@ -2477,10 +2626,22 @@ class DiskGraphSource:
             profile["topology_assembly_ns"] = time.perf_counter_ns() - topology_started
         return {"nodes": nodes, "edges": edges}
 
-    def _feature_values(self, table: str, node_ids: Sequence[int], column: str) -> list[Any]:
+    def _feature_values(
+        self,
+        table: str,
+        node_ids: Sequence[int],
+        column: str,
+        *,
+        anchor_times: Sequence[int] | None = None,
+    ) -> list[Any]:
         if not node_ids:
             return []
-        return _arrow_values(self._feature_arrays(table, node_ids, (column,))[column])
+        arrays = (
+            self._feature_arrays(table, node_ids, (column,), anchor_times=anchor_times)
+            if anchor_times is not None
+            else self._feature_arrays(table, node_ids, (column,))
+        )
+        return _arrow_values(arrays[column])
 
     def _decode_decimal_array(self, table: str, name: str, values: Any) -> Any:
         # DiskGraph transports decimals as strings; decode once per column,
@@ -2501,17 +2662,14 @@ class DiskGraphSource:
         table: str,
         node_ids: Sequence[int],
         names: Sequence[str],
+        *,
+        anchor_times: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        runtime = getattr(self, "_runtime_batch", None)
-        if runtime is not None and table in runtime.raw_features:
-            ids = runtime.graphs["main"].node_ids.get(table)
-            if ids is not None and np.array_equal(ids.to_numpy(), np.asarray(node_ids)):
-                data = self._pa.Table.from_batches(runtime.raw_features[table].record_batches)
-                if all(name in data.column_names for name in names):
-                    return {
-                        name: self._decode_decimal_array(table, name, data[name].combine_chunks())
-                        for name in names
-                    }
+        if anchor_times is not None and len(anchor_times) != len(node_ids):
+            raise ValueError(
+                f"anchor_times length ({len(anchor_times)}) must match "
+                f"node_ids length ({len(node_ids)}) for {table!r}"
+            )
         if not names:
             return {}
         if not node_ids:
@@ -2522,17 +2680,58 @@ class DiskGraphSource:
                 else self._pa.array([], type=columns[name].to_arrow())
                 for name in names
             }
+        runtime = getattr(self, "_runtime_batch", None)
+        if runtime is not None and table in runtime.raw_features:
+            ids = runtime.graphs["main"].node_ids.get(table)
+            if ids is not None and np.array_equal(ids.to_numpy(), np.asarray(node_ids)):
+                batches = runtime.raw_features[table].record_batches
+                if batches:
+                    data = self._pa.Table.from_batches(batches)
+                    if all(name in data.column_names for name in names):
+                        return {
+                            name: self._decode_decimal_array(
+                                table, name, data[name].combine_chunks()
+                            )
+                            for name in names
+                        }
+        take_indices_arrow = None
+        if anchor_times is not None and table in self._versioned_tables:
+            groups: dict[int, list[int]] = {}
+            for position, cutoff in enumerate(anchor_times):
+                groups.setdefault(int(cutoff), []).append(position)
+            requests = []
+            scatter_order: list[int] = []
+            for cutoff, positions in groups.items():
+                requests.append(
+                    {
+                        "node_type": table,
+                        "node_ids": [int(node_ids[pos]) for pos in positions],
+                        "feature_names": list(names),
+                        "anchor_time": cutoff,
+                    }
+                )
+                scatter_order.extend(positions)
+            if len(groups) > 1:
+                take_indices = [0] * len(node_ids)
+                for fetched_pos, original_pos in enumerate(scatter_order):
+                    take_indices[original_pos] = fetched_pos
+                take_indices_arrow = self._pa.array(take_indices, type=self._pa.int64())
+        else:
+            requests = [
+                {"node_type": table, "node_ids": list(node_ids), "feature_names": list(names)}
+            ]
         chunks: dict[str, list[Any]] = {name: [] for name in names}
-        for event in self._sampler.fetch_features(
-            [{"node_type": table, "node_ids": list(node_ids), "feature_names": list(names)}]
-        ):
+        for event in self._sampler.fetch_features(requests):
             if event["type"] == "feature":
                 batch = event["batch"]
                 for name in names:
                     index = batch.schema.get_field_index(name)
                     if index < 0:
                         raise RuntimeError(f"DiskGraph returned no {name!r} feature for {table!r}")
-                    chunks[name].append(batch.column(index))
+                    col = batch.column(index)
+                    if isinstance(col, self._pa.ChunkedArray):
+                        col = col.combine_chunks()
+                    chunks[name].append(col)
         result = {
             name: (
                 parts[0]
@@ -2549,6 +2748,8 @@ class DiskGraphSource:
                     f"DiskGraph returned {len(values)} {name!r} values for "
                     f"{len(node_ids)} {table!r} nodes"
                 )
+            if take_indices_arrow is not None:
+                values = self._pc.take(values, take_indices_arrow)
             result[name] = self._decode_decimal_array(table, name, values)
         return result
 

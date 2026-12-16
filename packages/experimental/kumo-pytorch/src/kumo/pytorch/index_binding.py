@@ -14,7 +14,13 @@ from pathlib import Path
 
 from kumo.pytorch.contract.dtypes import DType
 from kumo.pytorch.contract.schema import NON_TEMPORAL, DataSchema, RelationSpec, TableSpec
-from kumo.pytorch.materialization import _DiskGraphIndex, _fingerprint, _foreign_key
+from kumo.pytorch.materialization import (
+    _DiskGraphIndex,
+    _fingerprint,
+    _foreign_key,
+    read_index_metadata,
+    read_versioned_info,
+)
 
 _CLOCKS = {"seconds": "s", "milliseconds": "ms", "microseconds": "us", "nanoseconds": "ns"}
 
@@ -53,6 +59,8 @@ class IndexBinding:
     identity: str
     metadata_fingerprint: str
     physical_relations: tuple[tuple[RelationSpec, dict], ...]
+    versioned_tables: frozenset[str] = frozenset()
+    versioned_relations: frozenset[str] = frozenset()
 
     def resolve(self, schema: DataSchema) -> tuple[DataSchema, _DiskGraphIndex]:
         """Validate a projection and map consumer relation aliases to physical edges."""
@@ -131,6 +139,9 @@ def _metadata_fingerprint(root: Path) -> str:
             for name in (
                 "diskgraph_config.json",
                 "index_metadata.json",
+                "index_metadata.v2.json",
+                "versions/manifest.json",
+                "versions/_edges/manifest.json",
                 "_MANIFEST.json",
                 "index_manifest.json",
                 "_provenance.json",
@@ -149,7 +160,8 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
             "index is unsupported (no schema is inferred from unavailable sources)"
         )
     _check_complete(root)
-    config, metadata = _read(root, "diskgraph_config.json"), _read(root, "index_metadata.json")
+    config, metadata = _read(root, "diskgraph_config.json"), read_index_metadata(root)
+    versioned_tables, versioned_relations = read_versioned_info(root)
     clock = metadata.get("timestamp_unit", "seconds")
     if clock not in _CLOCKS or config.get("timestamp_unit", "seconds") != clock:
         raise ValueError(f"unsupported or inconsistent DiskGraph clock: {clock!r}")
@@ -285,6 +297,8 @@ def open_index(path: str | Path, *, snapshot_id: str | None = None) -> IndexBind
         str(identity),
         _metadata_fingerprint(root),
         tuple(physical),
+        versioned_tables=versioned_tables,
+        versioned_relations=versioned_relations,
     )
     _, artifact = binding.resolve(schema)
     return replace(binding, artifact=artifact)

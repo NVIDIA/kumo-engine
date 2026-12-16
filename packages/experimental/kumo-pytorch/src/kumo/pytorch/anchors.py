@@ -257,6 +257,8 @@ class AnchorTable:
 def anchor_issues(
     contract: DataLoaderSpec,
     table: AnchorTable,
+    *,
+    requires_time: bool | None = None,
 ) -> tuple[ValidationIssue, ...]:
     """Everything wrong with binding ``table`` to ``contract`` that no engine decides.
 
@@ -265,17 +267,26 @@ def anchor_issues(
     """
 
     issues: list[ValidationIssue] = []
-    requires_time = contract.requires_anchor_time
-    if requires_time and table.as_of_time is None:
+    needs_time = contract.requires_anchor_time if requires_time is None else requires_time
+    if needs_time and table.as_of_time is None:
+        if contract.requires_anchor_time:
+            message = (
+                "this contract reads tables that declare a clock, but the anchor table "
+                "declares no column holding each anchor's prediction time"
+            )
+        else:
+            message = (
+                "this engine serves temporal history, so the anchor table must declare "
+                "a column holding each anchor's prediction time"
+            )
         issues.append(
             ValidationIssue(
                 "anchors.as_of_time",
-                "this contract reads tables that declare a clock, but the anchor table "
-                "declares no column holding each anchor's prediction time",
+                message,
                 "set as_of_time to the column holding each anchor's prediction time",
             )
         )
-    if not requires_time and table.as_of_time is not None:
+    if not needs_time and table.as_of_time is not None:
         issues.append(
             ValidationIssue(
                 "anchors.as_of_time",

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import tempfile
 import time
@@ -32,6 +33,246 @@ from kumo.pytorch.engines.unsupported import DISKGRAPH_UNSUPPORTED
 
 _MANIFEST = "index_manifest.json"
 _MANIFEST_VERSION = 3
+_INDEX_METADATA = "index_metadata.json"
+_INDEX_METADATA_V2 = "index_metadata.v2.json"
+_VERSIONS_MANIFEST = Path("versions") / "manifest.json"
+_EDGE_VERSIONS_MANIFEST = Path("versions") / "_edges" / "manifest.json"
+_DEFAULT_MAX_VERSIONS_PER_NODE = 50
+_SUPPORTED_REQUIRED_FEATURES = frozenset({"versions/v2", "edge_versions/v1"})
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot open DiskGraph metadata {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"DiskGraph metadata {path} must be an object")
+    return value
+
+
+def read_index_metadata(root: str | Path) -> dict[str, Any]:
+    """Read DiskGraph index metadata, following v2 stubs fail-closed."""
+    directory = Path(root).resolve()
+    metadata_path = directory / _INDEX_METADATA
+    if not metadata_path.is_file():
+        raise ValueError(f"{directory} is missing DiskGraph {_INDEX_METADATA}")
+    metadata = _read_json_object(metadata_path)
+    if "metadata_file" not in metadata:
+        if (directory / _INDEX_METADATA_V2).is_file():
+            raise ValueError(
+                f"{directory} contains {_INDEX_METADATA_V2} but {_INDEX_METADATA} "
+                "does not declare 'metadata_file'"
+            )
+        return metadata
+    metadata_file = metadata["metadata_file"]
+    if metadata_file != _INDEX_METADATA_V2:
+        raise ValueError(
+            f"unsupported DiskGraph metadata redirect {metadata_file!r} in {metadata_path}"
+        )
+    v2_path = directory / _INDEX_METADATA_V2
+    if not v2_path.is_file():
+        raise ValueError(f"{directory} is missing DiskGraph {_INDEX_METADATA_V2}")
+    v2 = _read_json_object(v2_path)
+    for field in ("index_build_id", "timestamp_unit", "required_features"):
+        if field in metadata and v2.get(field) != metadata[field]:
+            raise ValueError(
+                f"inconsistent DiskGraph metadata field {field!r} between "
+                f"{_INDEX_METADATA} and {_INDEX_METADATA_V2}"
+            )
+    return v2
+
+
+def read_versioned_info(root: str | Path) -> tuple[frozenset[str], frozenset[str]]:
+    """Verify temporal-history sidecars fail-closed and return versioned tables/relations."""
+    directory = Path(root).resolve()
+    metadata = read_index_metadata(directory)
+    raw = metadata.get("required_features")
+    if raw is None:
+        required_features: set[str] = set()
+    elif isinstance(raw, list) and all(isinstance(feature, str) for feature in raw):
+        required_features = set(raw)
+    else:
+        raise ValueError(
+            f"DiskGraph metadata 'required_features' must be a list of strings, got {raw!r}"
+        )
+    unknown_features = sorted(required_features - _SUPPORTED_REQUIRED_FEATURES)
+    if unknown_features:
+        raise ValueError(
+            f"DiskGraph index requires unsupported feature(s) {unknown_features!r} "
+            f"(supported: {sorted(_SUPPORTED_REQUIRED_FEATURES)!r})"
+        )
+    diskgraph = _import_diskgraph()
+    diskgraph.versioned_tables_info(str(directory))
+
+    versioned_tables: set[str] = set()
+    versions_manifest = directory / _VERSIONS_MANIFEST
+    if versions_manifest.is_file():
+        payload = _read_json_object(versions_manifest)
+        tables = payload.get("tables")
+        if not isinstance(tables, Mapping):
+            raise ValueError(f"{versions_manifest} must contain a 'tables' object")
+        versioned_tables.update(str(name) for name in tables)
+    elif "versions/v2" in required_features:
+        raise ValueError(
+            f"index requires feature 'versions/v2' but {versions_manifest} is missing"
+        )
+
+    versioned_relations: set[str] = set()
+    edge_manifest = directory / _EDGE_VERSIONS_MANIFEST
+    if edge_manifest.is_file():
+        payload = _read_json_object(edge_manifest)
+        relations = payload.get("relations")
+        if not isinstance(relations, Mapping):
+            raise ValueError(f"{edge_manifest} must contain a 'relations' object")
+        versioned_relations.update(str(name) for name in relations)
+    elif "edge_versions/v1" in required_features:
+        raise ValueError(
+            f"index requires feature 'edge_versions/v1' but {edge_manifest} is missing"
+        )
+
+    return frozenset(versioned_tables), frozenset(versioned_relations)
+
+
+def _validate_history_options(
+    *,
+    history_mode: str,
+    allow_mutable_fkeys: bool,
+    max_versions_per_node: int | None,
+    mem_budget_mb: int | None,
+) -> None:
+    if history_mode != "versions":
+        raise ValueError(f"history_mode must be 'versions', got {history_mode!r}")
+    if not isinstance(allow_mutable_fkeys, bool):
+        raise TypeError("allow_mutable_fkeys must be a bool")
+    if max_versions_per_node is not None and (
+        isinstance(max_versions_per_node, bool)
+        or not isinstance(max_versions_per_node, int)
+        or max_versions_per_node <= 0
+    ):
+        raise ValueError("max_versions_per_node must be None or a positive integer")
+    if mem_budget_mb is not None and (
+        isinstance(mem_budget_mb, bool)
+        or not isinstance(mem_budget_mb, int)
+        or mem_budget_mb <= 0
+    ):
+        raise ValueError("mem_budget_mb must be None or a positive integer")
+
+
+def _resolve_history_paths(
+    raw_paths: Any,
+    *,
+    base_dir: Path | None,
+    location: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    if isinstance(raw_paths, (str, bytes)) or not isinstance(raw_paths, Sequence) or not raw_paths:
+        raise ValueError(f"{location} must be a non-empty sequence of local Parquet paths")
+    resolved_paths: list[str] = []
+    file_records: list[dict[str, Any]] = []
+    for entry in raw_paths:
+        if not isinstance(entry, (str, Path)):
+            raise TypeError(f"{location} entries must be str or Path, got {type(entry).__name__}")
+        text = str(entry)
+        if "://" in text:
+            raise DISKGRAPH_UNSUPPORTED["DG-REMOTE-PARQUET"].error(
+                f"local Parquet paths are required; got {text!r}"
+            )
+        candidate = Path(text).expanduser()
+        if base_dir is not None and not candidate.is_absolute():
+            candidate = base_dir / candidate
+        for path in _local_parquet_files(str(candidate)):
+            resolved_paths.append(path)
+            stat = Path(path).stat()
+            file_records.append(
+                {
+                    "path": path,
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+            )
+    return resolved_paths, file_records
+
+
+def _history_payload(
+    history: Mapping[str, Any] | str | Path,
+    *,
+    history_mode: str,
+    allow_mutable_fkeys: bool,
+    max_versions_per_node: int | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if isinstance(history, (str, Path)):
+        history_path = Path(history).resolve()
+        raw_spec = _read_json_object(history_path)
+        base_dir: Path | None = history_path.parent
+    elif isinstance(history, Mapping):
+        raw_spec = dict(history)
+        base_dir = None
+    else:
+        raise TypeError("history must be a mapping or a path to a JSON file")
+
+    normalized: dict[str, Any] = dict(raw_spec)
+    files: dict[str, list[dict[str, Any]]] = {}
+
+    has_top_audit = normalized.get("audit_log") is not None
+    raw_tables = normalized.get("tables")
+    has_tables = raw_tables is not None and (
+        not isinstance(raw_tables, Mapping) or len(raw_tables) > 0
+    )
+    if not has_top_audit and not has_tables:
+        raise ValueError("history spec needs either top-level 'audit_log' or non-empty 'tables'")
+    if has_top_audit and has_tables:
+        raise ValueError("history spec uses either top-level 'audit_log' or 'tables', not both")
+
+    if has_top_audit:
+        if not isinstance(normalized["audit_log"], Mapping):
+            raise ValueError("history.audit_log must be an object")
+        audit_log = dict(normalized["audit_log"])
+        expanded, records = _resolve_history_paths(
+            audit_log.get("paths"),
+            base_dir=base_dir,
+            location="history.audit_log.paths",
+        )
+        audit_log["paths"] = expanded
+        normalized["audit_log"] = audit_log
+        files["audit_log"] = records
+
+    if raw_tables is not None:
+        if not isinstance(raw_tables, Mapping):
+            raise ValueError("history.tables must be an object")
+        normalized_tables: dict[str, Any] = {}
+        for table_name, table_history in sorted(raw_tables.items(), key=lambda item: str(item[0])):
+            if not isinstance(table_history, Mapping):
+                raise ValueError(f"history.tables.{table_name} must be an object")
+            entry = dict(table_history)
+            has_audit = entry.get("audit_log") is not None
+            has_snapshots = entry.get("snapshots") is not None
+            if has_audit == has_snapshots:
+                raise ValueError(
+                    f"history.tables.{table_name} needs exactly one of 'audit_log' or 'snapshots'"
+                )
+            kind = "audit_log" if has_audit else "snapshots"
+            if not isinstance(entry[kind], Mapping):
+                raise ValueError(f"history.tables.{table_name}.{kind} must be an object")
+            sub = dict(entry[kind])
+            expanded, records = _resolve_history_paths(
+                sub.get("paths"),
+                base_dir=base_dir,
+                location=f"history.tables.{table_name}.{kind}.paths",
+            )
+            sub["paths"] = expanded
+            entry[kind] = sub
+            normalized_tables[str(table_name)] = entry
+            files[f"tables.{table_name}.{kind}"] = records
+        normalized["tables"] = normalized_tables
+
+    fingerprint_payload = {
+        "history_mode": history_mode,
+        "allow_mutable_fkeys": allow_mutable_fkeys,
+        "max_versions_per_node": max_versions_per_node,
+        "spec": normalized,
+        "files": files,
+    }
+    return normalized, fingerprint_payload
 
 
 @dataclass(frozen=True)
@@ -59,17 +300,24 @@ class _DiskGraphIndex:
             raise ValueError(
                 f"unsupported DiskGraph index manifest version {manifest.get('manifest_version')!r}"
             )
-        if not (root / "index_metadata.json").is_file():
-            raise ValueError(f"{root} is missing DiskGraph index_metadata.json")
+        read_index_metadata(root)
         return cls(str(root), manifest)
 
-    def validate_binding(self, schema: DataSchema, dataset: Dataset) -> None:
+    def validate_binding(
+        self,
+        schema: DataSchema,
+        dataset: Dataset,
+        *,
+        history_fingerprint: str | None = None,
+    ) -> None:
         expected_schema = _fingerprint(_schema_payload(schema))
         expected_dataset = _fingerprint(_dataset_payload(dataset))
         if self.manifest.get("schema_fingerprint") != expected_schema:
             raise ValueError("DiskGraph index was materialized from a different schema")
         if self.manifest.get("dataset_fingerprint") != expected_dataset:
             raise ValueError("DiskGraph index was materialized from a different dataset")
+        if self.manifest.get("history_fingerprint") != history_fingerprint:
+            raise ValueError("DiskGraph index was materialized from a different history")
 
 
 def ensure_diskgraph_index(
@@ -82,6 +330,11 @@ def ensure_diskgraph_index(
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
+    history: Mapping[str, Any] | str | Path | None = None,
+    history_mode: str = "versions",
+    allow_mutable_fkeys: bool = False,
+    max_versions_per_node: int | None = _DEFAULT_MAX_VERSIONS_PER_NODE,
+    mem_budget_mb: int | None = None,
 ) -> _DiskGraphIndex:
     """Reuse or build the base index while opening a DiskGraph engine.
 
@@ -98,15 +351,35 @@ def ensure_diskgraph_index(
         raise ValueError("num_threads must be positive when supplied")
     if not dataset_name:
         raise ValueError("dataset_name must be non-empty")
+    _validate_history_options(
+        history_mode=history_mode,
+        allow_mutable_fkeys=allow_mutable_fkeys,
+        max_versions_per_node=max_versions_per_node,
+        mem_budget_mb=mem_budget_mb,
+    )
+
+    normalized_history: dict[str, Any] | None = None
+    history_snapshot: dict[str, Any] | None = None
+    history_fingerprint: str | None = None
+    if history is not None:
+        normalized_history, history_snapshot = _history_payload(
+            history,
+            history_mode=history_mode,
+            allow_mutable_fkeys=allow_mutable_fkeys,
+            max_versions_per_node=max_versions_per_node,
+        )
+        history_fingerprint = _fingerprint(history_snapshot)
 
     output = Path(destination).resolve()
     if output.exists():
         artifact = _DiskGraphIndex.open(output)
         if index_build_id is not None:
-            metadata = json.loads((output / "index_metadata.json").read_text())
+            metadata = read_index_metadata(output)
             if metadata.get("index_build_id") != index_build_id:
                 raise ValueError("index build ID mismatch")
-        artifact.validate_binding(schema, dataset)
+        artifact.validate_binding(schema, dataset, history_fingerprint=history_fingerprint)
+        if history_fingerprint is not None:
+            read_versioned_info(output)
         _warn_dropped_rows(output)
         return artifact
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -146,22 +419,60 @@ def ensure_diskgraph_index(
             "index_threads": num_threads,
         }
     )
+    common_options = {
+        "col_stats": False,
+        "cat_count_strategy": "none",
+        **stats_options,
+        **thread_options,
+        **({"index_build_id": index_build_id} if index_build_id is not None else {}),
+    }
     with tempfile.TemporaryDirectory(prefix=f".{output.name}-", dir=output.parent) as temporary:
         build = Path(temporary) / "index"
-        diskgraph.ingest(
-            config_json,
-            str(build),
-            col_stats=False,
-            cat_count_strategy="none",
-            **stats_options,
-            **thread_options,
-            **({"index_build_id": index_build_id} if index_build_id is not None else {}),
-        )
+        if normalized_history is None:
+            diskgraph.ingest(
+                config_json,
+                str(build),
+                **common_options,
+            )
+        else:
+            history_json = json.dumps(normalized_history, sort_keys=True, separators=(",", ":"))
+            history_options: dict[str, Any] = {}
+            if mem_budget_mb is not None:
+                history_options["mem_budget_mb"] = mem_budget_mb
+            try:
+                params = inspect.signature(diskgraph.ingest_with_history).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "max_versions_per_node" in params:
+                history_options["max_versions_per_node"] = max_versions_per_node
+            elif max_versions_per_node != _DEFAULT_MAX_VERSIONS_PER_NODE:
+                raise ValueError(
+                    "installed diskgraph does not support max_versions_per_node; "
+                    f"omit it or keep the default ({_DEFAULT_MAX_VERSIONS_PER_NODE})"
+                )
+            diskgraph.ingest_with_history(
+                config_json,
+                history_json,
+                str(build),
+                mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                **history_options,
+                **common_options,
+            )
         elapsed = time.perf_counter() - started
         if _dataset_payload(dataset) != physical_snapshot:
             raise ValueError("Parquet files changed while DiskGraph was ingesting them")
+        if history is not None:
+            _, after_history_snapshot = _history_payload(
+                history,
+                history_mode=history_mode,
+                allow_mutable_fkeys=allow_mutable_fkeys,
+                max_versions_per_node=max_versions_per_node,
+            )
+            if after_history_snapshot != history_snapshot:
+                raise ValueError("History Parquet files changed while DiskGraph was ingesting them")
 
-        manifest = {
+        manifest: dict[str, Any] = {
             "manifest_version": _MANIFEST_VERSION,
             "artifact_kind": "diskgraph_base_index",
             "schema_fingerprint": _fingerprint(_schema_payload(schema)),
@@ -176,6 +487,8 @@ def ensure_diskgraph_index(
             "num_shards": num_shards,
             "ingest_seconds": elapsed,
         }
+        if history_fingerprint is not None:
+            manifest["history_fingerprint"] = history_fingerprint
         (build / _MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         if output.exists():
             raise FileExistsError(f"DiskGraph index appeared during ingest: {output}")

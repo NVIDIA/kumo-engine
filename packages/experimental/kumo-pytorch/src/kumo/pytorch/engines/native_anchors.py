@@ -164,17 +164,24 @@ class NativeAnchors:
     def _materialize(self, pq: Any, memory_data: Any = None) -> None:
         pa, pc = self._pa, self._pc
         table = self._table
-        physical = _physical(table)
-        projected = sorted(set(physical.values()))
         if isinstance(table.source, InMemoryRows):
+            physical = {name: name for name in table.columns}
+            projected = sorted(set(physical.values()))
             data = memory_data.select(projected)
             schema = data.schema
             batches = ((batch, None) for batch in data.to_batches(max_chunksize=32768))
         else:
+            physical = _physical(table)
+            projected = sorted(set(physical.values()))
             files = _files(table.source.path)
             schema = pq.read_schema(files[0])
             batches = chain.from_iterable(
-                ((batch, file) for batch in pq.ParquetFile(file).iter_batches(columns=projected, batch_size=32768))
+                (
+                    (batch, file)
+                    for batch in pq.ParquetFile(file).iter_batches(
+                        columns=projected, batch_size=32768
+                    )
+                )
                 for file in files
             )
         snapshot = hashlib.sha256(pa.schema([schema.field(name) for name in projected]).serialize())

@@ -174,7 +174,14 @@ def _check(
     if preflight is not None:
         issues.extend(preflight(checked))
     if anchors is not None:
-        issues.extend(anchor_issues(contract, anchors))
+        issues.extend(
+            anchor_issues(
+                contract,
+                anchors,
+                requires_time=contract.requires_anchor_time
+                or bool(getattr(engine, "has_history", False)),
+            )
+        )
         issues.extend(_source_issues(engine, {"": anchors.source}, "anchors.source"))
         anchor_preflight = getattr(engine, "check_anchors", None)
         if anchor_preflight is not None:
@@ -502,7 +509,7 @@ class Plan:
         if not encoders or not fitting:
             return {}, {}
         latest = None
-        if self.contract.requires_anchor_time:
+        if self.contract.requires_anchor_time or getattr(self.engine, "has_history", False):
             # Anchor tasks that record their latest time spare building every fitting request.
             latest_time = getattr(anchors, "latest_time", None)
             latest = cutoff_nanos(
