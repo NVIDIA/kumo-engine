@@ -38,3 +38,5 @@ version = {attr = "kumo.fm.__about__.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not dev'"
+markers = ["dev: larger local correctness campaigns; opt in with -m dev"]
