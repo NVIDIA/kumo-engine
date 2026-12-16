@@ -115,7 +115,7 @@ def _materialize(base, cache, sampler, columns, relations, foreign_keys):
     base = Path(base)
     meta = json.loads((base / "index_metadata.json").read_text())
     recipe = {
-        "version": 2,  # Rebuild indexes written with fixed four-byte widths.
+        "version": 3,  # Rebuild projections with variable-length scalar IDs.
         "base": meta["index_build_id"],
         "relations": sorted(relations),
         "foreign_keys": sorted(foreign_keys),

@@ -93,6 +93,34 @@ def test_projected_index(projection, tmp_path):
         ages_index("age", fail)
 
 
+def test_fitted_scalar_ids_use_varints(projection):
+    _, project = projection
+
+    def round_trip(values):
+        expected = pa.array(values, type=pa.int32())
+        column = FittedColumn(str(values), lambda _: expected)
+        view = Path(project(users={"age": column})["index_path"])
+        graph = diskgraph.SamplerEngine(str(view), num_threads=2)
+        request = {
+            "node_type": "users",
+            "node_ids": [0, 1, 2],
+            "feature_names": ["age"],
+        }
+        batches = [
+            p["batch"]
+            for p in graph.fetch_features([request])
+            if p["type"] == "feature"
+        ]
+        actual = pa.Table.from_batches(batches)["age"].combine_chunks()
+        assert actual.equals(expected)
+        return (view / "nodes" / "users" / "shard-00000" / "edges.bin").stat().st_size
+
+    # Zigzag uses one byte through 63, two for 64 and five at each int32 limit.
+    small = round_trip([0, 63, None])
+    assert round_trip([0, 64, None]) == small + 1
+    assert round_trip([-(1 << 31), (1 << 31) - 1, None]) == small + 8
+
+
 @pytest.mark.parametrize("pieces,width", [(2, 2), (3500, 3), (850_000, 4)])
 def test_fitted_record_width(projection, pieces, width):
     _, project = projection

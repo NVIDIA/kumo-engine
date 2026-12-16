@@ -14,8 +14,9 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use diskgraph_core::metadata::DatasetMetadata;
 use diskgraph_rowpack::{
-    IngestedType, RowPackColumn, RowPackConfig, RowPackContext, RowPackContextBuilder,
-    RowPackDecodeScratch, RowPackDecoder, RowPackEncoder, RowPackScratch, ValueRef,
+    ColumnEncoding, IngestedType, RowPackColumn, RowPackConfig, RowPackContext,
+    RowPackContextBuilder, RowPackDecodeScratch, RowPackDecoder, RowPackEncoder, RowPackScratch,
+    ValueRef,
 };
 use std::{
     fs::{self, File},
@@ -153,6 +154,13 @@ pub fn write_task_table<B: FittedBatch>(
         })
         .collect();
     let mut target = RowPackContextBuilder::new(columns, RowPackConfig::default()).finish()?;
+    // The projection has no statistics pass. Use RowPack's variable-length
+    // encoding for scalar model IDs before adding the original raw columns.
+    for column in &mut target.columns {
+        if let ColumnEncoding::Int { varint, .. } = &mut column.encoding {
+            *varint = true;
+        }
+    }
     target
         .columns
         .splice(0..0, indices.iter().map(|i| ctx.columns[*i].clone()));
