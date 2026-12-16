@@ -20,8 +20,10 @@ from tfm.contracts.errors import UnsupportedCombinationError
 from tfm.contracts.protocols import AttentionSpec
 from tfm.contracts.registries import Registry
 from tfm.data.graph_recipe import PreparedGraphData
+from tfm.features.schema_agnostic import TypedGraphSchema
 from tfm.heads.binary import Binary
 from tfm.layers.gnn import GNNEncoderModel, GNNSequenceModel
+from tfm.layers.schema_agnostic import SchemaAgnosticGraphEncoder
 from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.pooling.registry import build_readout
 from tfm.position.none import NoPE
@@ -36,6 +38,7 @@ class GraphBuildContext:
     encoder: nn.Module | None = None
     target_level: Literal["sequence", "entity"] = "sequence"
     categorical_groups: tuple[int, ...] = ()
+    typed_graph: TypedGraphSchema | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +141,33 @@ def encoder_from_config(config: RecipeConfig, context: GraphBuildContext) -> GNN
     )
 
 
+def _typed_encoder_from_config(config: RecipeConfig, context: GraphBuildContext) -> GNNEncoderModel:
+    if context.typed_graph is None:
+        raise UnsupportedCombinationError("Schema-agnostic encoding requires typed graph inputs")
+    if config.runtime.stage == "downstream":
+        head = task_head(config.model.composition.granularity.task_head, context.graph.hidden_size)
+        if head is None:
+            head = nn.Sequential(
+                nn.Linear(context.graph.hidden_size, 256), nn.GELU(), nn.Linear(256, 1)
+            )
+        return GNNEncoderModel(
+            context.graph,
+            objective=Binary(target_level=context.target_level),
+            encoder=SchemaAgnosticGraphEncoder(context.graph, context.typed_graph),
+            head=head,
+            freeze_encoder=True,
+        )
+    return GNNEncoderModel(
+        context.graph,
+        context.target_columns,
+        objective=FutureSubgraph(
+            hop_balanced=config.training.future_subgraph_hop_balanced,
+            categorical_groups=context.categorical_groups,
+        ),
+        encoder=SchemaAgnosticGraphEncoder(context.graph, context.typed_graph),
+    )
+
+
 def hybrid_from_config(config: RecipeConfig, context: GraphBuildContext) -> GNNSequenceModel:
     if context.sequence is None:
         raise UnsupportedCombinationError("Graph history composition needs a sequence spec")
@@ -163,6 +193,9 @@ def hybrid_from_config(config: RecipeConfig, context: GraphBuildContext) -> GNNS
 
 
 register_graph_architecture("gnn_encoder", GraphArchitecture(encoder_from_config, "graph"))
+register_graph_architecture(
+    "schema_agnostic", GraphArchitecture(_typed_encoder_from_config, "graph")
+)
 register_graph_architecture("gnn_sequence", GraphArchitecture(hybrid_from_config, "graph_history"))
 
 

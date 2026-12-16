@@ -125,6 +125,62 @@ validation split before averaging hops and categorical groups. To use the Python
 reference loader, set `future_subgraph_categorical_kl: false`.
 The head-free encoder consumes only historical graph features.
 
+## Schema-agnostic graph encoding
+
+Set `model.composition.granularity.encoder_type: schema_agnostic` in a native
+graph-only pretraining config. A shared row Transformer combines typed numeric,
+categorical, text and date values with frozen E5 column descriptors. Shared
+relation layers average neighbors within each directed FK role and take the
+maximum across roles. The pretraining loss adds masked-cell reconstruction
+to FutureSubgraph with weight 0.25. Checkpoint selection uses the full
+FutureSubgraph validation loss.
+
+Use `uv sync --extra kumo --extra huggingface` for this option. The first run
+loads the pinned E5 checkpoint through the Hugging Face cache and encodes strings
+locally. This preset uses six recent-neighbor hops, a 30-day forecast, and
+constant AdamW:
+
+```yaml
+data:
+  loader: kumo_pytorch
+  horizon_days: 30
+model:
+  composition:
+    granularity:
+      type: gnn_encoder
+      encoder_type: schema_agnostic
+      hidden_size: 512
+      depth: 6
+      fanout: 10
+      target_depth: 6
+    objective: future_subgraph
+training:
+  objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
+  batch_size: 32
+  learning_rate: 0.0003
+  precision: bf16
+  shuffle: true
+  optimizer:
+    weight_decay: 0.002
+    max_grad_norm: 1.0
+runtime:
+  stage: pretrain
+```
+
+Apply the preset to a copy of `config.pretrain_only_smoke.yaml` or a compatible
+source config. For 40 epochs, set `training.max_steps` to 40 times the minibatches
+per epoch for that source. Use `precision: fp32` and a short step budget for a CPU
+smoke.
+
+To use the exported `encoder.pt`, select the same `encoder_type`, depth, and
+hidden size in a binary `runtime.stage: downstream` config and set
+`runtime.encoder_checkpoint`. The downstream stage freezes the encoder and
+fits a 256-wide MLP head by default. Use LR `0.0005` for the downstream head.
+The encoder checkpoint binds its text model and dimensions; each source
+supplies its own column and relation descriptors.
+
 ## Minimal composition
 
 ```python

@@ -557,6 +557,7 @@ def with_graph(
     depth: int,
     fanout: int,
     forward_degrees: Mapping[str, int] | None = None,
+    raw_graph_features: bool = False,
 ) -> Any:
     """Add source-table neighborhoods, selecting each layer from reached types.
 
@@ -618,7 +619,11 @@ def with_graph(
         if name not in projected:
             continue
         schema = pq.read_schema(source.files[name])
-        numeric = table.numeric if source.graph_numeric is None else source.graph_numeric[name]
+        numeric = (
+            table.numeric
+            if raw_graph_features or source.graph_numeric is None
+            else source.graph_numeric[name]
+        )
         fields = [*table.key, *numeric.values()]
         fields += (
             [source.graph_metadata[name].available_us]

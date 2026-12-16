@@ -304,6 +304,7 @@ class GranularityConfig(StrictConfig):
     target_depth: int = Field(default=2, ge=1)
     trim: bool = True
     encoder_type: str = "gnn_encoder"
+    """Graph-history encoder factory, or `schema_agnostic` for native graph-only stages."""
     history_model: str | None = None
     """Registered/importable context-aware history factory; None uses the shared stack."""
     task_head: str | None = None
@@ -881,6 +882,20 @@ class RecipeConfig(StrictConfig):
 
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
+        gran = self.model.composition.granularity
+        if gran.encoder_type == "schema_agnostic" and (
+            self.recipe_family != "graph"
+            or gran.type != "gnn_encoder"
+            or self.data.loader != "kumo_pytorch"
+            or not (
+                (self.runtime.stage == "pretrain" and self.training.objective == "future_subgraph")
+                or (self.runtime.stage == "downstream" and self.training.objective == "binary")
+            )
+        ):
+            raise ValueError(
+                "Schema-agnostic encoding requires a native graph-only FutureSubgraph pretrain "
+                "or a binary downstream stage"
+            )
         if self.sequence_training.future_subgraph_hop_balanced or (
             self.sequence_training.future_subgraph_categorical_kl
         ):

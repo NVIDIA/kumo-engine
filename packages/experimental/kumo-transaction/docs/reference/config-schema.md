@@ -258,6 +258,9 @@ Blueprint v2. `time_features` reads named `batch.events` arrays.
 `history_model` and `task_head` optionally select registered/importable factories;
 `model.composition.readout` selects a built-in or user readout spec.
 `encoder_type` selects the graph-stage architecture for a graph-history model.
+For native graph-only recipes, `encoder_type: schema_agnostic` selects shared
+typed row and relation layers for FutureSubgraph pretraining or frozen binary
+downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/README.md#schema-agnostic-graph-encoding).
 The default uses the direct Kumo Engine implementation, no substitute.
 `GraphBuildContext` is the same public schema/encoder context passed to a
 user model factory and to built-ins.

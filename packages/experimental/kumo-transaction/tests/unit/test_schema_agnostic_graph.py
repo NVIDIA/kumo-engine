@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from datetime import UTC, date, datetime
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import torch
+from pydantic import ValidationError
+
+from tfm.compositions.gnn import GNNEncoder
+from tfm.config import RecipeConfig
+from tfm.contracts.errors import SchemaError
+from tfm.contracts.graph import (
+    STATIC_TIME,
+    FutureSubgraphTargets,
+    GraphAnchor,
+    GraphBatch,
+    GraphTrainingBatch,
+    utc_us,
+)
+from tfm.contracts.relational import RelationalTable
+from tfm.contracts.table_source import TableSource
+from tfm.data.schema_agnostic import prepare_typed_graph
+from tfm.features.schema_agnostic import DATE, NUMBER, TEXT, TEXT_WIDTH, TypedGraphSchema
+from tfm.layers.gnn import GNNEncoderModel
+from tfm.layers.schema_agnostic import SchemaAgnosticGraphEncoder
+from tfm.objectives.future_subgraph import FutureSubgraph
+
+
+def test_typed_sidecars_follow_native_row_ids_and_keep_missing_values(tmp_path):
+    table = RelationalTable(
+        "items",
+        ("id",),
+        numeric={"amount": "amount"},
+        categorical={"kind": "kind", "day": "day"},
+        text={"note": "note"},
+        immutable=True,
+    )
+    path = tmp_path / "items.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "id": [0, 1],
+                "amount": [13.0, 22.0],
+                "kind": ["credit", None],
+                "day": [None, date(1970, 1, 3)],
+                "note": ["", "note"],
+            }
+        ),
+        path,
+    )
+    words = []
+
+    def embed(texts):
+        words.extend(texts)
+        return torch.ones(len(texts), TEXT_WIDTH)
+
+    source = TableSource((table,), (), {"items": path})
+    rows = prepare_typed_graph(source, tmp_path / "sidecars", embed_text=embed)
+    assert [kind for _, kind in rows.schema.fields["items"]] == [NUMBER, TEXT, DATE, TEXT]
+    assert "items: kind" in words and "credit" in words
+    cols = rows.features("items", torch.tensor([1, 0]))
+    assert cols["typed-present:0"]["values"].tolist() == [0.0, 1.0]
+    assert cols["typed-value:0"]["values"].tolist() == [0.0, words.index("credit")]
+    assert cols["typed-value:1"]["values"].tolist() == [2.0, 0.0]
+    assert cols["typed-present:2"]["values"].tolist() == [1.0, 1.0]
+    with pytest.raises(SchemaError, match="outside the typed sidecar"):
+        rows.features("items", torch.tensor([-1]))
+    invalid = RelationalTable("items", ("id",), text={"identifier": "id"}, immutable=True)
+    with pytest.raises(SchemaError, match="cannot be model inputs"):
+        prepare_typed_graph(
+            TableSource((invalid,), (), {"items": path}), tmp_path / "invalid", embed_text=embed
+        )
+
+
+def _fixture(root: str, child: str, role: str, order: list[int]):
+    relations = ((root, role, child), (child, f"rev_{role}", root))
+    spec = GNNEncoder(
+        ((root, 6), (child, 1)), relations, root, (relations[1],), depth=2, trim=False
+    )
+    source = torch.tensor([[15.0, 1.0, 5.0, 1.0, 17.0, 1.0]]).reshape(1, 3, 2)
+    types = ((1, NUMBER), (2, TEXT), (3, DATE))
+    schema = TypedGraphSchema(
+        {root: tuple(types[i] for i in order), child: ()},
+        dict(zip(relations, (4, 6), strict=True)),
+        torch.arange(8 * TEXT_WIDTH).reshape(8, TEXT_WIDTH).float().sin(),
+        7,
+    )
+    cutoff = datetime(2025, 1, 1, tzinfo=UTC)
+    graph = GraphBatch(
+        anchors=(GraphAnchor("sample", "entity", cutoff),),
+        root_type=root,
+        node_features={root: source[:, order].reshape(1, 6), child: torch.ones(1, 1)},
+        node_sample={name: torch.tensor([0]) for name in (root, child)},
+        node_available_us={name: torch.tensor([STATIC_TIME]) for name in (root, child)},
+        edge_index={edge: torch.zeros(2, 1, dtype=torch.long) for edge in relations},
+        edge_available_us={edge: torch.tensor([STATIC_TIME]) for edge in relations},
+        root_index=torch.tensor([0]),
+    )
+    return spec, schema, graph
+
+
+def test_shared_encoder_weights_invariant_to_column_order_and_rebind_to_other_schema():
+    torch.manual_seed(0)
+    spec, schema, graph = _fixture("users", "accounts", "holds", [0, 1, 2])
+    other, other_schema, other_graph = _fixture("people", "products", "owns", [2, 0, 1])
+    first = SchemaAgnosticGraphEncoder(spec, schema)
+    second = SchemaAgnosticGraphEncoder(other, other_schema)
+    state = first.state_dict()
+    assert not any("semantic" in name or "headers_" in name or "role_ids" in name for name in state)
+    second.load_state_dict(state, strict=True)
+    torch.testing.assert_close(first(graph), second(other_graph))
+
+
+def test_pretraining_masks_observed_cells_and_updates_shared_parameters():
+    torch.manual_seed(0)
+    spec, schema, graph = _fixture("users", "accounts", "holds", [0, 1, 2])
+    cols = ("1/count", "1/category=a", "1/category=b")
+    targets = FutureSubgraphTargets(
+        graph.anchors,
+        torch.tensor([[0.6, 0.25, 0.75]]),
+        torch.ones(1, 3, dtype=torch.bool),
+        cols,
+        1,
+        0,
+        torch.tensor([utc_us(graph.anchors[0].cutoff) + 1]),
+        utc_us(graph.anchors[0].cutoff) + 1,
+        categorical_groups=(2,),
+    )
+    encoder = SchemaAgnosticGraphEncoder(spec, schema)
+    model = GNNEncoderModel(spec, cols, FutureSubgraph(True, (2,)), encoder=encoder)
+    batch = GraphTrainingBatch(graph, targets)
+    output = model(batch)
+    assert output.loss is not None and output.losses["masked_rows"].isfinite()
+    output.loss.backward()
+    assert encoder.rows.transformer.linear1.weight.grad is not None
+    assert encoder.layers[0].gate.weight.grad is not None
+    assert encoder.semantic.grad is None
+    assert "masked_rows" not in model.eval()(batch).losses
+
+
+def test_config_refuses_schema_agnostic_python_loader():
+    with pytest.raises(ValidationError, match="requires a native graph-only"):
+        RecipeConfig.model_validate(
+            {
+                "recipe_family": "graph",
+                "data": {"loader": "python"},
+                "model": {
+                    "composition": {
+                        "granularity": {"type": "gnn_encoder", "encoder_type": "schema_agnostic"}
+                    }
+                },
+            }
+        )

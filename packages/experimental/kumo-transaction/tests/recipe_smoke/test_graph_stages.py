@@ -166,3 +166,35 @@ def test_native_pretrain_with_hop_balance_and_categorical_kl(tmp_path):
     encoder = torch.load(result / "encoder.pt", weights_only=True)
     assert encoder and all(torch.isfinite(weight).all() for weight in encoder.values())
     assert not any("head" in name for name in encoder)
+
+
+def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeypatch):
+    pytest.importorskip("kumo.pytorch.api")
+
+    from tfm.data import schema_agnostic
+
+    def embed(words):
+        return torch.arange(len(words) * 384, dtype=torch.float32).reshape(-1, 384).sin()
+
+    monkeypatch.setattr(schema_agnostic, "embed_schema_text", embed)
+
+    def run(variant, model_dir, stage, encoder=None):
+        raw = yaml.safe_load(Path(f"recipes/gnn_encoder/config.{variant}.yaml").read_text())
+        raw["model"]["composition"]["granularity"]["encoder_type"] = "schema_agnostic"
+        raw["training"]["max_steps"] = 1
+        if encoder is not None:
+            raw["runtime"]["encoder_checkpoint"] = str(encoder)
+        config = tmp_path / f"{stage}.yaml"
+        config.write_text(yaml.safe_dump(raw))
+        return run_command("train", config_path=config, run_dir=model_dir, device="cpu")
+
+    pre = run("pretrain_only_smoke", tmp_path / "pre", "pretrain")
+    upstream = torch.load(pre / "encoder.pt", weights_only=True)
+    assert "rows.transformer.linear1.weight" in upstream
+    assert json.loads((pre / "model.manifest.json").read_text())["future_category_vocabulary"]
+
+    down = run("downstream_smoke", tmp_path / "down", "downstream", pre / "encoder.pt")
+    downstream = torch.load(down / "encoder.pt", weights_only=True)
+    assert upstream.keys() == downstream.keys()
+    for key in upstream:
+        torch.testing.assert_close(upstream[key], downstream[key], rtol=0, atol=0)

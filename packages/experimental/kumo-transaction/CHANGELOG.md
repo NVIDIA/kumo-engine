@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in schema-agnostic row and relation encoders for native
+  FutureSubgraph pretraining and frozen binary downstream adaptation.
+
 - Add hop-balanced FutureSubgraph regression and native categorical KL with
   training-only vocabularies. The FutureSubgraph recipe configs enable both
   losses. Checkpoint selection reduces errors and counts across the validation split.
