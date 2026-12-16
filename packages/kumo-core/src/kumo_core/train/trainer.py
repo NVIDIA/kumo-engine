@@ -1454,9 +1454,12 @@ class Trainer(PortableConfigMixin):
                 suppress_iterable_len_warning,
                 suppress_lightning_leafspec_warning,
             )
-            with suppress_iterable_len_warning(), \
+            datamodule = self.datamodule
+            sampling = (nullcontext() if self.diskgraph_runtime is None else
+                        self.diskgraph_runtime.sampling(datamodule))
+            with sampling, suppress_iterable_len_warning(), \
                     suppress_lightning_leafspec_warning():
-                self.pl_trainer.fit(self.pl_model, self.datamodule)
+                self.pl_trainer.fit(self.pl_model, datamodule)
 
         with timing("trainer.fit.save_train_result"):
             results = {

@@ -352,6 +352,12 @@ impl SeedScheduleConfig {
             },
         }
     }
+    /// Resolve native weighted sidecar settings for local and standalone schedules.
+    #[staticmethod]
+    fn weighted_sampling_json(stage_json: &str, options_json: &str) -> PyResult<String> {
+        diskgraph_runtime::weighted_sampling_json(stage_json, options_json)
+            .map_err(map_runtime_err)
+    }
     #[getter]
     fn stage_key(&self) -> &str {
         &self.inner.stage_key
@@ -418,6 +424,32 @@ impl SeedSchedule {
         Ok(Self {
             inner: py
                 .detach(|| diskgraph_runtime::SeedSchedule::new(config.clone()))
+                .map_err(map_runtime_err)?,
+        })
+    }
+    /// Construct a metadata-only schedule without loading graph storage.
+    #[staticmethod]
+    #[pyo3(signature = (dataset_ref, config, rhs_type=None, group_by_timestamp=false, weighted_options=None))]
+    fn from_manifest(
+        py: Python<'_>,
+        dataset_ref: std::path::PathBuf,
+        config: PyRef<'_, SeedScheduleConfig>,
+        rhs_type: Option<String>,
+        group_by_timestamp: bool,
+        weighted_options: Option<String>,
+    ) -> PyResult<Self> {
+        let config = config.inner.clone();
+        Ok(Self {
+            inner: py
+                .detach(|| {
+                    diskgraph_runtime::SeedSchedule::from_manifest(
+                        &dataset_ref,
+                        config,
+                        rhs_type.as_deref(),
+                        group_by_timestamp,
+                        weighted_options.as_deref(),
+                    )
+                })
                 .map_err(map_runtime_err)?,
         })
     }

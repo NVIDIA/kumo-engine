@@ -310,7 +310,7 @@ class HyperedgeGNNLightningModule(BaseNodeLightningModule):
 
         self.log_learning_rate()
         self.log_epoch(loss_name, loss, batch_size=y.size(0))
-        self.update_metrics(TrainingStage.TRAIN, out, y)
+        self.update_metrics(TrainingStage.TRAIN, out, y, batch=batches)
 
         return loss
 
@@ -338,7 +338,7 @@ class HyperedgeGNNLightningModule(BaseNodeLightningModule):
         loss_name = stage.add_stage_prefix('loss')
 
         self.log_epoch(loss_name, loss, batch_size=y.size(0))
-        self.update_metrics(stage, out, y)
+        self.update_metrics(stage, out, y, batch=batches)
 
         return dict(pkey=pkey, time=time, logits=out, target=y)  # type: ignore
 

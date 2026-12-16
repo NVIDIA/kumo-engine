@@ -1,0 +1,199 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Coalesce tensors in the queue feeder and receive native HeteroData."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from multiprocessing.reduction import ForkingPickler
+from typing import Generic, Self, TypeVar
+
+import torch
+from torch import Tensor
+from torch._utils import ExceptionWrapper
+from torch.utils._pytree import tree_leaves, tree_map_only
+from torch_geometric.data import HeteroData
+
+from kumo_core.diskgraph.hetero_batch import (
+    _map_tensors,
+    _pin_hetero_batch,
+    coalesce_hetero_batch,
+)
+from kumo_core.training.config import _dev_shm_bytes
+
+_Input = TypeVar("_Input")
+_Value = TypeVar("_Value")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingHeteroBatch:
+    """Own a completed worker graph until the queue feeder serializes it."""
+
+    data: HeteroData
+    shared_memory_limit: int | None = None
+
+
+def _receive_batch(
+    result: HeteroData | ExceptionWrapper,
+) -> HeteroData | ExceptionWrapper:
+    """Mark the received graph and record storages in the receiving process."""
+    if isinstance(result, HeteroData):
+        # Preserve graph cycles and store parents without copying the graph.
+        object.__setattr__(result, "__class__", _PackedHeteroData)
+        result._record_storages()
+    return result
+
+
+def _reduce_batch(
+    batch: _PendingHeteroBatch,
+) -> tuple[
+    Callable[[HeteroData | ExceptionWrapper], HeteroData | ExceptionWrapper],
+    tuple[HeteroData | ExceptionWrapper],
+]:
+    """Pack in the serializing thread and forward failures as worker errors."""
+    result: HeteroData | ExceptionWrapper
+    try:
+        if batch.shared_memory_limit is None:
+            result = coalesce_hetero_batch(batch.data)
+        else:
+            result = coalesce_hetero_batch(
+                batch.data, shared_memory_limit=batch.shared_memory_limit
+            )
+
+    except Exception:
+        # Queue feeder exceptions otherwise drop the result and strand its reader.
+        logger.exception("Failed to pack a DataLoader result in its queue feeder")
+        result = ExceptionWrapper(where="in the DataLoader queue feeder")
+    return _receive_batch, (result,)
+
+
+ForkingPickler.register(_PendingHeteroBatch, _reduce_batch)
+
+
+class _PackedHeteroData(HeteroData):
+    """Identify packed batches, their CPU buffers, and storage-aware pinning."""
+
+    _packed_storages: dict[int, torch.UntypedStorage]
+
+    def _record_storages(self) -> None:
+        """Keep receiver-local storage identities valid for this batch's lifetime."""
+        storages: dict[int, torch.UntypedStorage] = {}
+
+        def record(tensor: Tensor) -> Tensor:
+            if tensor.device.type == "cpu":
+                storage = tensor.untyped_storage()
+                storages[storage._cdata] = storage
+            return tensor
+
+        _map_tensors(self, record)
+        object.__setattr__(self, "_packed_storages", storages)
+
+    def pin_memory(self, *args: str) -> Self:
+        """Pin backing storages once while preserving tensor aliases and views.
+
+        Args:
+            *args: Optional attribute names, retaining PyG's selective behavior.
+
+        Returns:
+            This graph with pinned CPU tensors.
+
+        Raises:
+            RuntimeError: If Torch cannot allocate pinned CPU memory.
+        """
+        if args:
+            super().pin_memory(*args)
+        else:
+            _pin_hetero_batch(self)
+        self._record_storages()
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class _PackedCollate(Generic[_Input]):
+    """Defer shared-buffer allocation and copying to multiprocessing pickling.
+
+    Args:
+        collate: Native runtime-to-HeteroData collator.
+        shared_memory_limit: Optional per-batch allocation limit in bytes.
+    """
+
+    collate: Callable[[_Input], HeteroData]
+    shared_memory_limit: int | None = None
+
+    def with_shared_memory_budget(
+        self,
+        num_workers: int,
+        prefetch_factor: int,
+    ) -> Self:
+        """Budget actual packed bytes against the maximum live batch count.
+
+        Args:
+            num_workers: Number of worker subprocesses in the starting pool.
+            prefetch_factor: Maximum outstanding batches per worker.
+
+        Returns:
+            A collator capped to 90% of currently available SHM divided among
+            prefetched batches and two consumer-held batches. If the platform
+            cannot report SHM capacity, preserve the existing collator.
+
+        Raises:
+            ValueError: If workers or prefetch depth are not positive.
+        """
+        if num_workers < 1 or prefetch_factor < 1:
+            raise ValueError("Workers and prefetch depth must be positive")
+        available = _dev_shm_bytes()
+        if available is None:
+            return self
+        in_flight_batches = num_workers * prefetch_factor + 2
+        limit = (available * 9 // 10) // in_flight_batches
+        return replace(self, shared_memory_limit=limit)
+
+    def __call__(self, batch: _Input) -> _PendingHeteroBatch:
+        """Queue a worker-owned graph without copying its tensor values.
+
+        Args:
+            batch: Input accepted by the runtime collator.
+
+        Returns:
+            A pending result whose reducer packs tensors in the queue feeder.
+            The graph must remain read-only until serialization completes.
+        """
+        return _PendingHeteroBatch(self.collate(batch), self.shared_memory_limit)
+
+
+def _copy_packed_tensors(value: _Value, batch: object) -> _Value:
+    """Separate retained CPU views from the packed input buffers they reference.
+
+    Args:
+        value: Tensor or nested output/metric containers to retain.
+        batch: Input graph, or a container of input graphs.
+
+    Returns:
+        The value with only tensors sharing packed CPU storage detached and
+        copied. Other tensors and non-tensor leaves retain their identity.
+    """
+    batches = [
+        item for item in tree_leaves(batch) if isinstance(item, _PackedHeteroData)
+    ]
+    if not batches:
+        return value
+    storage_ids = {key for item in batches for key in item._packed_storages}
+    copies: dict[int, Tensor] = {}
+
+    def separate(tensor: Tensor) -> Tensor:
+        if (
+            tensor.device.type != "cpu"
+            or tensor.layout != torch.strided
+            or tensor.untyped_storage()._cdata not in storage_ids
+        ):
+            return tensor
+        identity = id(tensor)
+        if identity not in copies:
+            copies[identity] = tensor.detach().clone()
+        return copies[identity]
+
+    return tree_map_only(Tensor, separate, value)
