@@ -144,15 +144,7 @@ class RemovalEvidence:
                            if name.startswith('rows/')
                        ])
         for identifier in identifiers:
-            record, sample = self.record(identifier), self.sample(identifier)
-            if (record.get('prediction_id') != identifier
-                    or record.get('origin') != 'original_forward'
-                    or sample.get('origin') != 'original_forward'
-                    or hashlib.sha256(_json(sample)).hexdigest()
-                    != record.get('sample_sha256')):
-                raise RecordRemovalError(
-                    'sample_mismatch',
-                    'Retained sample differs from prediction')
+            self._prediction(identifier)
         if prediction_id is None:
             expected = set(self._metadata[1]) | {
                 'manifest.json', 'inventory.jsonl', '_SUCCESS'
@@ -170,6 +162,16 @@ class RemovalEvidence:
                 raise RecordRemovalError(
                     'invalid_evidence', 'Unlisted or missing retained payload')
         return {'valid': True, 'records': len(identifiers)}
+
+    def _prediction(self, identifier):
+        record, sample = self.record(identifier), self.sample(identifier)
+        if (record.get('prediction_id') != identifier
+                or record.get('origin') != 'original_forward'
+                or sample.get('origin') != 'original_forward' or hashlib.sha256(
+                    _json(sample)).hexdigest() != record.get('sample_sha256')):
+            raise RecordRemovalError('sample_mismatch',
+                                     'Retained sample differs from prediction')
+        return record, sample
 
     def _payload(self, relative):
         self.manifest
@@ -275,9 +277,15 @@ class RecordRemovalResult:
             raise RecordRemovalError('invalid_result',
                                      'Expected a result object')
         data = envelope.get('result')
-        if not isinstance(data,
-                          dict) or envelope.get('sha256') != hashlib.sha256(
-                              _json(data)).hexdigest():
+        if not isinstance(data, dict):
+            raise RecordRemovalError('invalid_result',
+                                     'Expected a result object')
+        try:
+            valid = envelope.get('sha256') == hashlib.sha256(
+                _json(data)).hexdigest()
+        except (ValueError, TypeError):
+            valid = False
+        if not valid:
             raise RecordRemovalError('invalid_result', 'Corrupt removal result')
         if data.get('schema') != 'record_removal/v1':
             raise RecordRemovalError('invalid_result',
@@ -330,10 +338,10 @@ def record_removals(bundle, *, model, prediction_id, method, records,
     if sample_path.stat().st_size > max_sample_bytes:
         raise RecordRemovalError('budget_exceeded',
                                  'Retained sample exceeds max_sample_bytes')
-    bundle.validate(prediction_id)
+    record, sample = bundle._prediction(prediction_id)
     request = {
-        'sample': bundle.sample(prediction_id),
-        'record': bundle.record(prediction_id),
+        'sample': sample,
+        'record': record,
         'provenance': bundle.manifest['provenance'],
         'prediction_id': prediction_id,
         'method': method,
@@ -350,7 +358,21 @@ def record_removals(bundle, *, model, prediction_id, method, records,
             model_dir = stage_model_bundle(training.artifact_paths,
                                            root / 'model')
         else:
+            from kumo_core.artifacts import stage_model_bundle
+
+            from kumo.engine.trainer._spec import (
+                MANIFEST_FILE,
+                read_bundle_artifact_paths,
+            )
             model_dir = Path(model).absolute()
+            if (model_dir / MANIFEST_FILE).is_file():
+                try:
+                    paths, _ = read_bundle_artifact_paths(model_dir)
+                    model_dir = stage_model_bundle(paths, root / 'model')
+                except (ValueError, OSError, KeyError) as error:
+                    raise RecordRemovalError(
+                        'model_mismatch',
+                        'Cannot load saved model bundle') from error
         request['model_dir'] = str(model_dir)
         (root / 'request.json').write_bytes(_json(request))
         # A fresh interpreter avoids fork-after-threads hazards and isolates

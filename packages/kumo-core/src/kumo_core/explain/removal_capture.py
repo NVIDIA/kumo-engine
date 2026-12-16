@@ -115,11 +115,11 @@ def verify_binary_module(module, selected_class):
     import pyarrow as pa
 
     from kumo_core.encoders.target.categorical import CategoricalTargetEncoder
-    from kumo_core.train.loss import BinaryCrossEntropyLoss
+    from kumo_core.train.loss import BinaryCrossEntropyLoss, FocalLoss
     loss = getattr(module, 'loss', None)
-    if not isinstance(loss, BinaryCrossEntropyLoss):
+    if not isinstance(loss, (BinaryCrossEntropyLoss, FocalLoss)):
         raise UnsupportedRemoval(
-            'Record removal requires BinaryCrossEntropyLoss')
+            'Record removal requires binary cross-entropy or focal loss')
     encoder = getattr(module, 'target_encoder', None)
     if not isinstance(encoder, CategoricalTargetEncoder):
         raise UnsupportedRemoval(
@@ -283,7 +283,6 @@ def _capture_feature(name, value, columns, num_rows):
     return {
         'values': _plain(value), 'dtype': str(value.dtype),
         'shape': list(value.shape), 'columns': columns,
-        'nonfinite': _plain(~torch.isfinite(value)) if floating else None,
         'nonfinite_kind': _plain(
             torch.isnan(value).to(torch.int8) +
             2 * torch.isposinf(value).to(torch.int8) +
@@ -502,12 +501,7 @@ class RemovalCapture(Callback):
                         name = f'stype.{key.value}'
                     features[name] = _capture_feature(
                         name, value, frame.col_names_dict[key], count)
-                nodes[table]['numerical_features'] = {
-                    column: _plain(frame.feat_dict[key][:, j])
-                    for key, columns in frame.col_names_dict.items()
-                    if str(key) in ('numerical', 'stype.numerical')
-                    for j, column in enumerate(columns)
-                }
+
         edges = []
         for kind in batch.edge_types:
             block = batch[kind]
@@ -587,4 +581,3 @@ class RemovalCapture(Callback):
             'coordinate':
             'unix_nanoseconds'
         }
-

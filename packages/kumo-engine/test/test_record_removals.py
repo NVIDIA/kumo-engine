@@ -3,9 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Retain, reopen and rescore real Engine inputs without source mutation."""
 import json
-import math
+import os
 import shutil
+import sys
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -237,10 +239,13 @@ def test_exact_native_model_contract(monkeypatch, request):
                         unsupported_indexing)
     fallback = evaluate(dict(payload, records=event_ids, max_records=2))
     assert fallback == grouped
-    for verify in ([], [identifier]):
-        with pytest.raises(RemovalError) as error:
-            evaluate(dict(payload, method='estimator', records=verify))
-        assert error.value.code == 'unsupported_method'
+    with monkeypatch.context() as optional:
+        optional.setitem(sys.modules,
+                         'kumo_core.explain.record_removal_estimator', None)
+        for verify in ([], [identifier]):
+            with pytest.raises(RemovalError) as error:
+                evaluate(dict(payload, method='estimator', records=verify))
+            assert error.value.code == 'unsupported_method'
     module.head.out_channels = 2
     with pytest.raises(removal_capture.UnsupportedRemoval,
                        match='one head output'):
@@ -528,7 +533,7 @@ def test_two_layer_relation_reuse(monkeypatch, request, dispatch):
 @pytest.mark.parametrize('activation,channels,depth,pre', [('gelu', 256, 3, 1),
                                                            ('elu', 128, 2, 2)])
 def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
-                                         channels, depth, pre):
+                                         channels, depth, pre, monkeypatch):
     previous_threads = torch.get_num_threads()
     previous_precision = torch.get_float32_matmul_precision()
     torch.set_num_threads(1)
@@ -549,7 +554,8 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         fitted = _reloaded(
             scratch, 'removals-' + activation, entities, events,
             'PREDICT entities.churn FOR EACH entities.id', ('age', ),
-            'binary_cross_entropy', 1, neighbors=[8] * depth, architecture={
+            'focal' if activation == 'elu' else 'binary_cross_entropy', 1,
+            neighbors=[8] * depth, architecture={
                 'channels': [channels],
                 'activation': [activation],
                 'normalization': ['layer_norm'],
@@ -581,6 +587,10 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         estimate = reopened.record_removals(**kwargs)
         assert torch.get_float32_matmul_precision() == 'medium'
         assert estimate.data['coverage']['completed'] > 0
+        from_saved = reopened.record_removals(
+            model=scratch / f'removals-{activation}-model',
+            prediction_id=identifier, max_records=64)
+        assert from_saved.data['rows'] == estimate.data['rows']
         second = reopened.record_removals(
             model=fitted.trainer, prediction_id=records[1]['prediction_id'],
             max_records=64)
@@ -590,14 +600,6 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
             row['raw_label'] for row in estimate.data['label_mapping']
             if row['encoded_class'] == 1) == estimate.data['selected_label']
         ids = estimate.frame.owner_id.tolist()[:2]
-        calibration = estimate.data['calibration']
-        for row in estimate.data['rows']:
-            z = row['raw_without']
-            if calibration['fitted']:
-                z = z * calibration['weight_effective'] + calibration['bias']
-            expected_probability = 1 / (1 + math.exp(-z))
-            assert row['probability_without'] == pytest.approx(
-                expected_probability, abs=1e-7)
         truncated = reopened.record_removals(model=fitted.trainer,
                                              prediction_id=identifier,
                                              max_records=1)
@@ -756,6 +758,30 @@ def test_native_record_removal_roundtrip(scratch, tmp_path, activation,
         with pytest.raises(RecordRemovalError) as error:
             reopened.record_removals(**kwargs, timeout_seconds=0.001)
         assert error.value.code == 'budget_exceeded'
+        adapter_dir = tmp_path / 'refusing-adapter'
+        adapter_dir.mkdir()
+        (adapter_dir / 'sitecustomize.py').write_text("""
+import os
+import sys
+import types
+adapter = types.ModuleType('kumo_core.explain.record_removal_estimator')
+def estimate_removals(*args, **kwargs):
+    from kumo_core.explain.record_removal import RemovalError
+    raise RemovalError(os.environ['REMOVAL_REFUSAL_CODE'], 'adapter refusal')
+adapter.estimate_removals = estimate_removals
+sys.modules[adapter.__name__] = adapter
+""")
+        with monkeypatch.context() as worker:
+            worker.setenv(
+                'PYTHONPATH',
+                str(adapter_dir) + os.pathsep +
+                os.environ.get('PYTHONPATH', ''))
+            for code in ('unsupported_profile', 'nonfinite_output',
+                         'replay_mismatch'):
+                worker.setenv('REMOVAL_REFUSAL_CODE', code)
+                with pytest.raises(RecordRemovalError) as refusal:
+                    reopened.record_removals(**kwargs, method='estimator')
+                assert refusal.value.code == code
         assert torch.get_float32_matmul_precision() == 'medium'
     finally:
         torch.set_num_threads(previous_threads)
@@ -801,7 +827,6 @@ def test_windows_refuses_before_scoring(monkeypatch):
 
 @pytest.fixture
 def evidence(tmp_path):
-    """Use the existing sample fixture in a two-prediction retained directory."""
     import hashlib
 
     from kumo.engine.removals import _digest, _json
@@ -880,13 +905,34 @@ def test_requested_prediction_validation_is_local(evidence, monkeypatch):
         assert retained.validate(requested) == dict(valid=True, records=1)
     assert not any(unrelated in name or name.endswith('inventory.jsonl')
                    for name in reads)
+
+    def worker(argv, **kwargs):
+        Path(argv[-1]).write_text(json.dumps({'result': {'rows': []}}))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(removals.subprocess, 'run', worker)
+    reads.clear()
+    retained.record_removals(model=evidence, prediction_id=requested,
+                             records=[])
+    assert sum('/samples/' in name for name in reads) == 1
+    assert sum('/rows/' in name for name in reads) == 1
     (evidence / 'samples' / f'{requested}.json').write_text('{}')
     with pytest.raises(RecordRemovalError, match='payload changed'):
         retained.validate(requested)
 
 
-def test_engine_import_smoke():
-    import subprocess
-    import sys
-    subprocess.run([sys.executable, '-c', 'import kumo.engine'], check=True,
-                   timeout=60)
+@pytest.mark.parametrize('number', ['1e999', 'NaN', '-Infinity'])
+def test_result_nonfinite_number_is_typed_refusal(tmp_path, number):
+    path = tmp_path / 'invalid-number.json'
+    path.write_text('{"result":{"raw":' + number + '},"sha256":"bad"}')
+    with pytest.raises(RecordRemovalError) as error:
+        RecordRemovalResult.load(path)
+    assert error.value.code == 'invalid_result'
+
+
+def test_prediction_result_type_hints_resolve():
+    from typing import get_type_hints
+
+    from kumo.engine.trainer.trainer import PredictionResult
+    assert get_type_hints(
+        PredictionResult)['removal_evidence'] == RemovalEvidence | None

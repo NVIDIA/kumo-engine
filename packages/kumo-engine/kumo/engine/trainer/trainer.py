@@ -126,6 +126,7 @@ from kumo.engine.graph import (
 )
 from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
+from kumo.engine.removals import RemovalEvidence
 from kumo.engine.trainer import _run_manifest
 from kumo.engine.trainer._provenance import (
     FitRecord,
@@ -163,7 +164,6 @@ from kumo.engine.trainer.output_config import (
 )
 
 if TYPE_CHECKING:
-    from kumo.engine.removals import RemovalEvidence
     from kumo.engine._explainability import ExplainabilityView
     from kumo.engine._explainability._prediction import (
         PredictionExplainabilityView,

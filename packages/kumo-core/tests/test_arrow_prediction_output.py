@@ -315,10 +315,12 @@ def test_classification_top_k_preserves_nullable_classes(top_k: int) -> None:
 
 
 @pytest.mark.parametrize("boolean_predictions", [False, True])
+@pytest.mark.parametrize("retained", [False, True])
 def test_binary_output_without_pandas_frames(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     boolean_predictions: bool,
+    retained: bool,
 ) -> None:
     """Keep binary labels and probability columns without Series decoding."""
     encoder = CategoricalTargetEncoder(
@@ -339,13 +341,20 @@ def test_binary_output_without_pandas_frames(
         "pkey": pa.array([1, None], type=pa.int64()),
         "pred": pred,
         "prob": torch.tensor([[0.1, 0.9], [0.8, 0.2]]),
+        "embedding": torch.ones(2, 3),
+        "prediction_id": ["first", "second"],
     }
     forbidden = Mock(side_effect=AssertionError("pandas formatting was used"))
     monkeypatch.setattr(encoder, "decode", forbidden)
     with monkeypatch.context() as patch:
         patch.setattr(pd.DataFrame, "__init__", forbidden)
         patch.setattr(pd.Series, "__init__", forbidden)
-        output = _predict(tmp_path, prediction, encoder, TaskType.BINARY_CLASSIFICATION)
+        patch.setattr("kumo_core.explain.removal_capture.RemovalCapture", Mock(return_value=object()))
+        output = _predict(tmp_path, prediction, encoder, TaskType.BINARY_CLASSIFICATION,
+                          {"return_embeddings": True, "removal_capture": {} if retained else None})
+    assert ("prediction_id" in output.table.column_names) == retained
+    assert output.embedding is not None
+    assert "prediction_id" not in output.embedding.column_names
 
     assert output.table.column("TARGET_PRED").to_pylist() == expected_labels
     assert output.table.column("False_PROB").to_pylist() == pytest.approx([0.1, 0.8])

@@ -339,7 +339,7 @@ The trained model, target, prediction time and surviving sampled records stay fi
 Each requested physical record is removed independently, including all its sampled occurrences and incident edges.
 Source data is never changed and replacement neighbors are not sampled.
 
-The initial scope is Linux CPU binary node classification with float32 weights and one Torch thread.
+The initial scope is Linux CPU binary node classification with binary cross-entropy or focal loss, float32 weights and one Torch thread.
 Exact removal uses the native model and does not require an estimator architecture profile.
 Replay requires the original Torch version and compatible CPU numerical settings.
 

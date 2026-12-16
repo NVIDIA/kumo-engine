@@ -446,4 +446,6 @@ def main():
 
 
 if __name__ == '__main__':
+    # Adapters import this canonical name; preserve the worker's exception identity.
+    sys.modules['kumo_core.explain.record_removal'] = sys.modules[__name__]
     main()

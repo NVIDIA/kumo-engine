@@ -1564,8 +1564,6 @@ class DiskgraphNestedTrainer(Trainer):
             if len(fkey_names) != 1:
                 raise ValueError('An Arrow key array requires one key column')
             base = pa.table({fkey_names[0]: pkey})
-            if removal_capture is not None:
-                base = base.append_column('prediction_id', pa.array(prediction['prediction_id']))
             seed_node_type = self.datamodule._seed_node_type
             time_col = (
                 pred_time_col_name
@@ -1694,6 +1692,9 @@ class DiskgraphNestedTrainer(Trainer):
                                 name,
                                 pa.array(probabilities[:, index], from_pandas=True),
                             )
+
+            if removal_capture is not None and emit_predictions:
+                table = table.append_column('prediction_id', pa.array(prediction['prediction_id']))
 
             embedding = None
             if emit_embeddings:
