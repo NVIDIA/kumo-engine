@@ -31,7 +31,7 @@ from tfm.data._graph_union import share_graph as _share_graph
 from tfm.data.adapters.kumo_graph import from_kumo_graph
 from tfm.data.graph import order_graph_by_hop
 from tfm.data.native_source import AVAILABLE_US
-from tfm.data.native_spec import NATIVE_EVENT_ARRAYS
+from tfm.data.native_spec import NATIVE_EVENT_ARRAYS, WINDOW_FEATURES
 
 
 def _pad_events(value: Tensor) -> Tensor:
@@ -574,6 +574,28 @@ class NativeTensorAdapter:
             assert available is not None and cutoff is not None
             return GraphSupervisedBatch(
                 graph, target, available, cutoff, target_level=self.target_level
+            )
+        if self.mode == "flat" and "window_features" in delivered.inputs:
+            history = delivered.inputs["history"]
+            padding_width = self.max_tokens - history["value_ids"].shape[1]
+            tokens = torch.nn.functional.pad(history["value_ids"].long(), (0, padding_width))
+            mask = torch.nn.functional.pad(history["valid"].long(), (0, padding_width))
+            features = delivered.inputs["window_features"]
+            raw = torch.stack(
+                [
+                    features[k]["values"].masked_fill(~features[k]["valid"], 0)
+                    for k in WINDOW_FEATURES
+                ],
+                dim=1,
+            ).float()
+            return TransactionBatch(
+                tokens,
+                mask,
+                labels=tokens.masked_fill(~mask.bool(), -100),
+                fraud_labels=target,
+                numeric_features=raw,
+                entity_ids=tuple(a.entity_id for a in anchors),
+                sequence_ids=tuple(a.sample_id for a in anchors),
             )
         history = (
             prepared.history

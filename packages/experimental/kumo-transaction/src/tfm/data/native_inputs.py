@@ -35,7 +35,12 @@ from tfm.data.native_source import (
     source_entity_id,
     validate_feature_bindings,
 )
-from tfm.data.native_spec import anchor_fitted_engine, history_contract, with_graph
+from tfm.data.native_spec import (
+    anchor_fitted_engine,
+    flat_window_contract,
+    history_contract,
+    with_graph,
+)
 from tfm.data.native_tensors import NativeTensorAdapter
 from tfm.data.native_views import SourceRows, source_view
 from tfm.extras.kumo_pytorch import SOURCE_REVISION, native_api
@@ -209,6 +214,8 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                 "excluded_keys": frozenset(() if features is None else features.exclude_keys),
             }
             self._tasks: dict[str, Any] = {}
+            # Window delivery reuses the probe's fixed token IDs and owns no checkpoint state.
+            self._window_tasks: dict[tuple[int, int | None], Any] = {}
             self._indexes: dict[str, Any] = {}
             self._fitted_directory: Path | None = None
             self._expected_tasks: dict[str, dict[str, str]] = {}
@@ -589,6 +596,55 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         self._tasks[name] = task
         return task
 
+    def _flat_window_task(self, task: Any, max_tokens: int, history_limit: int | None) -> Any:
+        """Reuse the training snapshot without changing the fitted probe or its checkpoint."""
+        base = task.contract
+        history = base.batch.inputs["history"]
+        window = base.sample.events.get("window_events")
+        if (
+            window is None
+            or not isinstance(window.fields["__amount_raw"], self.api.Field)
+            or max_tokens < len(history.representation.fields) + 2
+        ):
+            return task
+        # Native reductions ignore NULL. The general adapter fills missing amounts
+        # with zero, so only use reductions when the input proves completeness.
+        events = pq.ParquetFile(self._history_sources[self.fit_view].files["events"])
+        column = events.schema_arrow.get_field_index(window.fields["__amount_raw"].column)
+        if column < 0:
+            return task
+        for i in range(events.num_row_groups):
+            stats = events.metadata.row_group(i).column(column).statistics
+            if stats is None or stats.null_count != 0:
+                return task
+        # Aggregates cover the full relation. A history truncated by the adapter
+        # or the event source must still compute its features on the retained rows.
+        limit = history.source.max_events
+        if history_limit is not None:
+            limit = min(limit, history_limit)
+        if self.normalized.connection.execute(
+            """SELECT 1 FROM anchors a WHERE a.split='pretrain' AND (
+                EXISTS (SELECT 1 FROM links WHERE role='events' AND parent=a.root)
+                OR (SELECT count(*) FROM links WHERE role='window_events' AND parent=a.root) > ?
+            ) LIMIT 1""",
+            (limit,),
+        ).fetchone():
+            return task
+        contract = flat_window_contract(base, max_tokens)
+        key = json.dumps([self.fit_view, contract.to_dict()["schema"]], sort_keys=True)
+        engine = self.api.DiskGraphEngine.from_snapshot(
+            self._indexes[key], num_threads=self._num_threads
+        )
+        plan = self.resources.enter_context(
+            self.api.prepare(contract, None, anchor_fitted_engine(engine))
+        )
+        windows = self.resources.enter_context(
+            plan.materialize(self.binding, fit_split=self.fit_split)
+        )
+        if windows.fitted_state.to_dict()["spaces"] != task.fitted_state.to_dict()["spaces"]:
+            raise SchemaError("Native pretraining token IDs differ from probe IDs")
+        return windows
+
     def batches(
         self,
         split: str | tuple[str, ...],
@@ -627,6 +683,20 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             raise SchemaError("Native execution view differs from the stored split view")
         view = next(iter(assigned))
         task = self.task(mode, view=view)
+        flat_windows = False
+        if (
+            self._single_rank_native
+            and mode == "flat"
+            and split == self.fit_split == "pretrain"
+            and view == self.fit_view
+            and self.exclusive_terminal_paths
+            and self._history_options["fixed_vocabularies"] is not None
+        ):
+            budget = (max_tokens, history_limit)
+            if budget not in self._window_tasks:
+                self._window_tasks[budget] = self._flat_window_task(task, max_tokens, history_limit)
+            flat_windows = self._window_tasks[budget] is not task
+            task = self._window_tasks[budget]
         adapter = NativeTensorAdapter(
             self.source,
             root=self.root,
@@ -672,7 +742,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                 batch_size=batch_size or self.batch_size,
                 seed=seed,
                 shuffle=shuffle,
-                retrieval_group_size=group_size if optimize_history else 1,
+                retrieval_group_size=group_size if optimize_history or flat_windows else 1,
                 direct_adapter=optimize_history,
                 post_adapt=post_adapt,
             )
