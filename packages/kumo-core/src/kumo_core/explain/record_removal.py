@@ -418,7 +418,7 @@ def evaluate(request):
             'target': record['entity'], 'prediction_time_ns': record['time_ns'],
             'temporal_validation': record.get('temporal_validation'),
             'implementation_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-                                      for p in ([__file__] + ([estimator.__file__] if estimator is not None else []))},
+                                      for p in ([__file__] + ([estimator.__file__, str(Path(estimator.__file__).with_name('removal_estimator_capture.py'))] if estimator is not None else []))},
             'intervention': 'fixed_sample_physical_record_omission',
             'coordinate': 'encoded_positive_class', 'change': 'without_minus_original',
             'selected_encoded_class': 1, 'selected_label': spec.encoded_positive_label,
