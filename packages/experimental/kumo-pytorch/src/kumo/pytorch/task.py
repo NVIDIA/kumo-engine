@@ -176,7 +176,7 @@ class Task:
 
     @property
     def task_index_info(self) -> dict[str, Any] | None:
-        """Build ID and path for a task-local index, or ``None``. ``reused`` is always false."""
+        """Build ID, path and reuse status for a fitted graph, or ``None``."""
         return None if self._task_index_info is None else self._task_index_info.copy()
 
     @property

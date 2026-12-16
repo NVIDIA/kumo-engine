@@ -4,8 +4,8 @@
 
 """Task-owned seeds served by the same native iterator as Engine GNN tasks.
 
-Managed task extensions and optional fitted graphs live under the Kumo
-root. Cleanup removes task data and preserves base graph files.
+Task extensions are temporary. Their parent graph, ordinary or fitted,
+can serve multiple tasks and survives cleanup.
 Python keeps bindings and stage counts, not a second full anchor column store.
 """
 
@@ -24,7 +24,7 @@ from typing import Any
 
 from diskgraph import RuntimeLengthCache, SamplingPlan
 
-from kumo.pytorch._storage import anchor_index_path, verify_task_manifest
+from kumo.pytorch._storage import verify_task_manifest
 from kumo.pytorch.anchors import ALL_ANCHORS, AllAnchors, AnchorTable
 from kumo.pytorch.contract.dtypes import _arrow_scalar_value, _arrow_values
 from kumo.pytorch.contract.sample import SampleRequest, TargetValue, sample_value_types
@@ -226,16 +226,10 @@ class NativeAnchors:
         from kumo.pytorch.engines.fitted_columns import fitted_columns
 
         spec = fitted_columns(self._source, contract, assembler)
-        # Use the fitting reader until the projection is written. The final
-        # graph and its anchors share one task directory under the base build.
-        directory = self._source.new_task_directory()
-        try:
-            source, info = self._source.bind_task_index(spec, directory)
-        except BaseException:
-            directory.cleanup()
-            raise
+        source, info = self._source.bind_task_index(spec)
+        # Release the fitting reader before re-ingesting this task's anchors
+        # in place. The fitted graph lives outside the ingest destination.
         self._close_runtime()
-        self._temporary = directory
         self._source = source
         if spec.anchor_fields:
             features = source._materialized_values.features
@@ -255,7 +249,7 @@ class NativeAnchors:
     def _ingest_stages(self, pq):
         pa, table = self._pa, self._table
         view = Path(self._source._index_path)
-        extension = anchor_index_path(Path(self._temporary.name), view)
+        extension = Path(self._temporary.name)
         stage_manifest: dict[str, dict[str, object]] = {}
         manifest = {
             "kind": "diskgraph_task_dataset",
@@ -1222,12 +1216,12 @@ class NativeAnchors:
             getattr(self, "_token_length_arrays", {}).clear()
             self._token_maps = []
             self._event_costs = {}
+            self._temporary.cleanup()
             self._scratch.cleanup()
 
     def _close_runtime(self):
         self._source._release_sampler(getattr(self, "_history_engine", None))
         self._runtime = self._history_engine = None
-        self._temporary.cleanup()
 
     def validate_columnar(self, assembler, selection):
         """Refuse unsupported contracts before constructing a native iterator."""

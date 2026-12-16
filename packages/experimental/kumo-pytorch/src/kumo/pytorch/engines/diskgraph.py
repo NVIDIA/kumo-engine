@@ -886,15 +886,16 @@ class DiskGraphSource:
         bound._materialized_reference = _ModelValuesSource(self, values, contract)
         return bound
 
-    def bind_task_index(self, spec, directory: TaskDirectory):
+    def bind_task_index(self, spec):
         """Keep the plan's graph, column cache and sampler isolated from this task."""
         import copy
 
-        destination = Path(directory.name) / "encoded"
+        destination = self._paths.task_dir("encoded")
         info = spec.materialize(self._index_path, destination, self._sampler)
         bound = copy.copy(self)
         bound._index_path = info["index_path"]
-        bound._column_cache = ColumnCache(bound._index_path)
+        cache = managed_paths(info["build_id"], root=self._paths.root).cache_dir
+        bound._column_cache = ColumnCache(bound._index_path, cache)
         bound._cache_root = bound._column_cache.root
         bound._sampler = None
         bound._fitted_history_fields = spec.fitted_fields

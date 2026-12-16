@@ -268,7 +268,7 @@ class Plan:
         cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
         seconds, a date or a datetime.
 
-        With a DiskGraph ``AnchorTable``, ``task_index=True`` builds
+        With a DiskGraph ``AnchorTable``, ``task_index=True`` builds or reuses
         an experimental index for direct temporal histories of static entities.
         It stores fitted token IDs for eligible columns across all rows of the
         participating tables. History selection, masking and padding still run
@@ -277,10 +277,12 @@ class Plan:
         stay raw. Unsupported contracts raise an error. The default leaves
         the base index in use.
 
-        The encoded graph and anchors share the task directory. All epochs of
-        this task use that graph. Closing the task removes both. A new task
-        rebuilds the graph even when reusing fitted state. Inspect its path
-        with ``task.task_index_info["index_path"]`` while the task is open.
+        Each task owns its temporary anchors. The encoded graph survives
+        task close and can serve other anchors on the same base build when
+        the stored columns, relations, fitted encoders and final IDs match.
+        Refitting on different anchors can change these IDs. Inspect
+        ``task.task_index_info["reused"]`` and ``task.task_index_info["index_path"]``
+        to check reuse and location.
 
         Reused state applies unchanged: nothing refits, grows or renumbers.
         Complete state requires an equal `DataLoaderSpec.fingerprint`;

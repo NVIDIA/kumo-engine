@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise private graph projection and publication independently of any model frontend."""
+"""Exercise projection, publication and reuse independently of any model frontend."""
 
 import json
 from pathlib import Path
@@ -55,7 +55,7 @@ def test_projected_index(projection, tmp_path):
 
     with pytest.raises(diskgraph.DiskgraphConfigError, match="encoding failed"):
         ages_index("age", fail)
-    assert not (tmp_path / "encoded").exists()
+    assert not list((tmp_path / "encoded").iterdir())
 
     def encode(ages):
         return pc.cast(pc.add(ages, 1), pa.int32())
@@ -82,16 +82,56 @@ def test_projected_index(projection, tmp_path):
 
     assert ages(graph) == [36, 26, 31]
     assert ages(sampler) == [35, 25, 30]
-    assert view == tmp_path / "encoded"
-    with pytest.raises(FileExistsError):
-        ages_index("age", fail)
+    assert view.parent == tmp_path / "encoded"
+    # A hit must not invoke the encoder, even while another reader is live.
+    assert ages_index("age", fail) == dict(first, reused=True)
+    changed = ages_index("new mapping", encode)
+    assert not changed["reused"]
+    assert changed["build_id"] != first["build_id"]
     assert ages(graph) == [36, 26, 31]
+
+
+@pytest.mark.parametrize("key", ["fingerprint", "build_id"])
+def test_incompatible_projection_is_not_reused(projection, key):
+    _, project = projection
+    path = Path(project()["index_path"]) / "fitted.json"
+    receipt = json.loads(path.read_text())
+    receipt[key] = "wrong"
+    path.write_text(json.dumps(receipt))
+    with pytest.raises(ValueError, match="incompatible fitted task index"):
+        project()
+
+
+def test_concurrent_publication_reopens_winner(projection, monkeypatch):
+    _, project = projection
+    rename = Path.rename
+    winner = []
+
+    def publish_other_first(staged, destination):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "rename", rename)
+            winner.append(project())
+        return rename(staged, destination)
+
+    monkeypatch.setattr(Path, "rename", publish_other_first)
+    other = project()
+    assert not winner[0]["reused"]
+    assert other == dict(winner[0], reused=True)
 
 
 def test_destination_must_be_outside_base(projection, orders_graph):
     _, project = projection
     with pytest.raises(ValueError, match="separate task directory"):
         project(destination=Path(orders_graph) / "encoded")
+
+
+def test_reuse_refuses_redirected_graph(projection, tmp_path):
+    _, project = projection
+    view = Path(project()["index_path"])
+    original = view.rename(tmp_path / "original")
+    view.symlink_to(original, target_is_directory=True)
+    with pytest.raises(ValueError, match="must not redirect"):
+        project()
 
 
 def test_incomplete_shard_is_not_published(projection, tmp_path, monkeypatch):
@@ -107,16 +147,16 @@ def test_incomplete_shard_is_not_published(projection, tmp_path, monkeypatch):
     monkeypatch.setattr(_c, "_write_task_table", incomplete)
     with pytest.raises(diskgraph.DiskgraphSystemError):
         project()
-    assert not (tmp_path / "encoded").exists()
+    assert not list((tmp_path / "encoded").iterdir())
 
 
-def test_fitted_scalar_ids_use_varints(projection, tmp_path):
+def test_fitted_scalar_ids_use_varints(projection):
     _, project = projection
 
     def round_trip(values):
         expected = pa.array(values, type=pa.int32())
         column = FittedColumn(str(values), lambda _: expected)
-        result = project(users={"age": column}, destination=tmp_path / str(values[1]))
+        result = project(users={"age": column})
         view = Path(result["index_path"])
         graph = diskgraph.SamplerEngine(str(view), num_threads=2)
         request = {
@@ -192,4 +232,4 @@ def test_oversize_fitted_list_is_not_published(projection, tmp_path):
 
     with pytest.raises(diskgraph.DiskgraphConfigError, match="RowPack limit"):
         project(users={"age": FittedColumn("pieces", encode, pieces=True)})
-    assert not (tmp_path / "encoded").exists()
+    assert not list((tmp_path / "encoded").iterdir())
