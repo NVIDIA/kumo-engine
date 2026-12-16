@@ -49,11 +49,11 @@ def _identifier(value):
     return value
 
 
-def _read(path):
+def _read(path, code='invalid_evidence'):
     try:
         return json.loads(Path(path).read_text())
     except (ValueError, OSError) as error:
-        raise RecordRemovalError('invalid_evidence',
+        raise RecordRemovalError(code,
                                  f'Cannot read {Path(path).name}') from error
 
 
@@ -137,7 +137,7 @@ class RemovalEvidence:
 
     def validate(self, prediction_id=None):
         """Validate one prediction, or explicitly audit every retained payload."""
-        self.manifest
+        manifest = self.manifest
         identifiers = ([_identifier(prediction_id)]
                        if prediction_id is not None else [
                            name[5:-5] for name in self._metadata[1]
@@ -158,13 +158,14 @@ class RemovalEvidence:
                     actual.add(path.relative_to(self.root).as_posix())
             if actual != expected or _digest(
                     self.root /
-                    'inventory.jsonl') != self.manifest['inventory_sha256']:
+                    'inventory.jsonl') != manifest['inventory_sha256']:
                 raise RecordRemovalError(
                     'invalid_evidence', 'Unlisted or missing retained payload')
         return {'valid': True, 'records': len(identifiers)}
 
     def _prediction(self, identifier):
-        record, sample = self.record(identifier), self.sample(identifier)
+        record = self._payload(f'rows/{identifier}.json')
+        sample = self._payload(f'samples/{identifier}.json')
         if (record.get('prediction_id') != identifier
                 or record.get('origin') != 'original_forward'
                 or sample.get('origin') != 'original_forward' or hashlib.sha256(
@@ -174,7 +175,6 @@ class RemovalEvidence:
         return record, sample
 
     def _payload(self, relative):
-        self.manifest
         expected = self._metadata[1].get(relative)
         if expected is None:
             raise RecordRemovalError('invalid_identity',
@@ -198,9 +198,11 @@ class RemovalEvidence:
                 yield self.record(name[5:-5])
 
     def record(self, prediction_id):
+        self.manifest
         return self._payload(f'rows/{_identifier(prediction_id)}.json')
 
     def sample(self, prediction_id):
+        self.manifest
         return self._payload(f'samples/{_identifier(prediction_id)}.json')
 
     def export(self, destination):
@@ -272,7 +274,7 @@ class RecordRemovalResult:
 
     @classmethod
     def load(cls, path):
-        envelope = _read(Path(path))
+        envelope = _read(Path(path), code='invalid_result')
         if not isinstance(envelope, dict):
             raise RecordRemovalError('invalid_result',
                                      'Expected a result object')
@@ -308,11 +310,10 @@ def record_removals(bundle, *, model, prediction_id, method, records,
                     diagnostics, max_records, timeout_seconds,
                     max_sample_bytes):
     """Run bounded CPU scoring without changing the caller's Torch settings."""
-    if sys.platform == 'win32':
+    if sys.platform != 'linux':
         raise RecordRemovalError(
             'unsupported_runtime',
-            'Record removal requires a qualified Linux CPU runtime; native Windows is not supported'
-        )
+            'Record removal requires a qualified Linux CPU runtime')
     _identifier(prediction_id)
     if method not in ('exact', 'estimator'):
         raise RecordRemovalError('unsupported_method',
@@ -338,25 +339,31 @@ def record_removals(bundle, *, model, prediction_id, method, records,
     if sample_path.stat().st_size > max_sample_bytes:
         raise RecordRemovalError('budget_exceeded',
                                  'Retained sample exceeds max_sample_bytes')
+    manifest = bundle.manifest
     record, sample = bundle._prediction(prediction_id)
     request = {
         'sample': sample,
         'record': record,
-        'provenance': bundle.manifest['provenance'],
+        'provenance': manifest['provenance'],
         'prediction_id': prediction_id,
         'method': method,
         'records': records,
         'diagnostics': diagnostics,
         'max_records': max_records,
-        'parent_manifest_sha256': _digest(bundle.root / 'manifest.json')
+        'parent_manifest_sha256': bundle._metadata[0]
     }
     with tempfile.TemporaryDirectory(prefix='record-removals-') as temporary:
         root = Path(temporary)
         if hasattr(model, '_fitted'):
             from kumo_core.artifacts import stage_model_bundle
-            training = model._fitted('record_removals')
-            model_dir = stage_model_bundle(training.artifact_paths,
-                                           root / 'model')
+            try:
+                training = model._fitted('record_removals')
+                model_dir = stage_model_bundle(training.artifact_paths,
+                                               root / 'model')
+            except (ValueError, OSError, KeyError) as error:
+                raise RecordRemovalError(
+                    'model_mismatch',
+                    'Cannot load fitted model artifacts') from error
         else:
             from kumo_core.artifacts import stage_model_bundle
 

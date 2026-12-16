@@ -342,6 +342,7 @@ Source data is never changed and replacement neighbors are not sampled.
 The initial scope is Linux CPU binary node classification with binary cross-entropy or focal loss, float32 weights and one Torch thread.
 Exact removal uses the native model and does not require an estimator architecture profile.
 Replay requires the original Torch version and compatible CPU numerical settings.
+Construct the trainer with `accelerator="cpu"` before fitting, or reload a saved model with `Trainer.load(model_dir, accelerator="cpu")`; the default `"auto"` is not accepted for retention.
 
 ```python
 import torch

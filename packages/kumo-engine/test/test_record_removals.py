@@ -185,8 +185,7 @@ def test_exact_native_model_contract(monkeypatch, request):
         calibrator=SimpleNamespace(is_fitted=False), common_step=common_step)
     monkeypatch.setattr(removal_capture, 'load_scoring_module',
                         lambda *_: module)
-    mapping = list(
-        removal_capture.verify_binary_module(module, None).label_mapping)
+    mapping = list(removal_capture.verify_binary_module(module).label_mapping)
     owners, _, _ = owner_index(sample, 'snapshot')
     identifier = next(k for k, v in owners.items()
                       if v['table'] == 'event' and v['key'] == 1)
@@ -259,7 +258,7 @@ def _native_removal_payload(module, sample) -> tuple[dict[str, Any], dict]:
         original = module.common_step(removal_capture.reconstruct_batch(sample))
         probability = removal_capture.emitted_probabilities(module, original)[0,
                                                                               1]
-    spec = removal_capture.verify_binary_module(module, None)
+    spec = removal_capture.verify_binary_module(module)
     record = dict(
         prediction_id='test', origin='original_forward', entity=7,
         task_row_id=None, time_ns=None,
@@ -813,9 +812,11 @@ def test_result_nonobject_envelope_is_typed_refusal(tmp_path, payload):
     assert error.value.code == 'invalid_result'
 
 
-def test_windows_refuses_before_scoring(monkeypatch):
+@pytest.mark.parametrize('runtime', ['win32', 'darwin'])
+def test_unqualified_runtime_refuses_retention_and_scoring(
+        monkeypatch, runtime):
     from kumo.engine import removals
-    monkeypatch.setattr(removals.sys, 'platform', 'win32')
+    monkeypatch.setattr(removals.sys, 'platform', runtime)
     with pytest.raises(RecordRemovalError) as error:
         removals.record_removals(None, model=None, prediction_id='0' * 64,
                                  method='exact', records=(), diagnostics=False,
@@ -823,6 +824,17 @@ def test_windows_refuses_before_scoring(monkeypatch):
                                  max_sample_bytes=1)
     assert error.value.code == 'unsupported_runtime'
     assert 'Linux' in str(error.value)
+    trainer = object.__new__(kumo.Trainer)
+    trainer._accelerator = 'cpu'
+    with pytest.raises(RecordRemovalError) as error:
+        trainer.predict(retain_removal_inputs=True)
+    assert error.value.code == 'unsupported_runtime'
+    from kumo_core.explain.removal_capture import (
+        RemovalCapture,
+        UnsupportedRemoval,
+    )
+    with pytest.raises(UnsupportedRemoval, match='Linux'):
+        RemovalCapture('unused', {}).on_predict_start(None, None)
 
 
 @pytest.fixture
@@ -916,6 +928,8 @@ def test_requested_prediction_validation_is_local(evidence, monkeypatch):
                              records=[])
     assert sum('/samples/' in name for name in reads) == 1
     assert sum('/rows/' in name for name in reads) == 1
+    assert sum(name.endswith('/manifest.json') for name in reads) == 1
+    assert sum(name.endswith('/_SUCCESS') for name in reads) == 1
     (evidence / 'samples' / f'{requested}.json').write_text('{}')
     with pytest.raises(RecordRemovalError, match='payload changed'):
         retained.validate(requested)
@@ -936,3 +950,21 @@ def test_prediction_result_type_hints_resolve():
     from kumo.engine.trainer.trainer import PredictionResult
     assert get_type_hints(
         PredictionResult)['removal_evidence'] == RemovalEvidence | None
+
+
+def test_missing_trainer_checkpoint_is_typed_refusal(evidence):
+    training = SimpleNamespace(
+        artifact_paths={'selected_checkpoint': str(evidence / 'deleted.ckpt')})
+    trainer = SimpleNamespace(_fitted=lambda operation: training)
+    with pytest.raises(RecordRemovalError) as error:
+        RemovalEvidence.load(evidence).record_removals(model=trainer,
+                                                       prediction_id='a' * 64)
+    assert error.value.code == 'model_mismatch'
+
+
+def test_truncated_result_is_typed_refusal(tmp_path):
+    path = tmp_path / 'truncated.json'
+    path.write_text('{"result":')
+    with pytest.raises(RecordRemovalError) as error:
+        RecordRemovalResult.load(path)
+    assert error.value.code == 'invalid_result'

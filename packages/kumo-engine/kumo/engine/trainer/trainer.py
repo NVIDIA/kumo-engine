@@ -11,6 +11,7 @@ import logging
 import os
 import platform
 import shutil
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field, replace
@@ -1726,6 +1727,11 @@ class Trainer:
         """
         if type(retain_removal_inputs) is not bool:
             raise TypeError('retain_removal_inputs must be a boolean')
+        if retain_removal_inputs and sys.platform != 'linux':
+            from kumo.engine.removals import RecordRemovalError
+            raise RecordRemovalError(
+                'unsupported_runtime',
+                'Record removal retention requires a qualified Linux CPU runtime')
         if retain_removal_inputs and (self._accelerator != 'cpu' or num_workers != 1):
             raise ValueError('Record removal retention requires accelerator=cpu and num_workers=1')
         if not isinstance(explanations, (bool, PredictionExplanationOptions)):

@@ -176,7 +176,7 @@ def remove_occurrences(sample, removed):
         edge['num_sampled_edges'] = _counts(edge['num_sampled_edges'], keep)
         edge['edge_index'] = [[positions[src][s] for s, k in zip(sources, keep) if k],
                               [positions[dst][t] for t, k in zip(targets, keep) if k]]
-        edge['original_edge_index'] = None
+        edge.pop('original_edge_index', None)
     out['origin'] = 'fixed_sample_record_removal'
     return out
 
@@ -320,7 +320,7 @@ def evaluate(request):
             if error.name != name:
                 raise
             raise RemovalError('unsupported_method', 'Record Removal Estimator is not installed') from error
-    spec = verify_binary_module(module, None)
+    spec = verify_binary_module(module)
     binary = provenance.get('binary_output') or {}
     _require(binary.get('calibration') == calibration_record(module)
              and binary.get('label_mapping') == list(spec.label_mapping),
@@ -416,7 +416,6 @@ def evaluate(request):
             'parent_manifest_sha256': request['parent_manifest_sha256'],
             'graph_snapshot_id': provenance['graph_snapshot_id'],
             'target': record['entity'], 'prediction_time_ns': record['time_ns'],
-            'temporal_validation': record.get('temporal_validation'),
             'implementation_sha256': {Path(p).name: hashlib.sha256(Path(p).read_bytes()).hexdigest()
                                       for p in ([__file__] + ([estimator.__file__, str(Path(estimator.__file__).with_name('removal_estimator_capture.py'))] if estimator is not None else []))},
             'intervention': 'fixed_sample_physical_record_omission',

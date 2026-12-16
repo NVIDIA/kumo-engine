@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -96,13 +97,8 @@ PLATT_WEIGHT_FLOOR = 1e-3
 @dataclass(frozen=True)
 class BinarySpec:
     """Per-model class orientation, verified once per run."""
-    loss: str
     label_mapping: tuple
-    target_encoder_reverse: bool
     encoded_positive_label: object
-    selected_class_label: object
-    selected_class_source: str
-    logit_sign: int
 
 
 def same_label(a, b):
@@ -110,7 +106,7 @@ def same_label(a, b):
     return type(a) is type(b) and a == b
 
 
-def verify_binary_module(module, selected_class):
+def verify_binary_module(module):
     """Verify native binary loss and fitted target-label orientation."""
     import pyarrow as pa
 
@@ -146,20 +142,8 @@ def verify_binary_module(module, selected_class):
     if not torch.equal(loss.to_probability(grid)[..., 1], grid.sigmoid()[..., 0]):
         raise UnsupportedRemoval('Loss probability is not sigmoid(z) for class 1')
     positive = next(entry['raw_label'] for entry in mapping if entry['encoded_class'] == 1)
-    if selected_class is None:
-        selected, source = positive, 'encoded_positive_default'
-    else:
-        matches = [entry['raw_label'] for entry in mapping
-                   if same_label(entry['raw_label'], selected_class)]
-        if not matches:
-            raise UnsupportedRemoval(
-                f'selected_class {selected_class!r} is not a label of this model')
-        selected, source = matches[0], 'config'
-    return BinarySpec(loss=type(loss).__name__, label_mapping=tuple(mapping),
-                      target_encoder_reverse=bool(encoder.reverse),
-                      encoded_positive_label=positive, selected_class_label=selected,
-                      selected_class_source=source,
-                      logit_sign=1 if same_label(selected, positive) else -1)
+    return BinarySpec(label_mapping=tuple(mapping),
+                      encoded_positive_label=positive)
 
 
 def calibration_record(module):
@@ -232,7 +216,7 @@ def load_scoring_module(model_dir: str, provenance: dict[str, Any]):
         train_table_name=spec['metadata']['train_table_name'],
         ckpt_path=trainer.best_ckpt)
     module = trainer.pl_model
-    verify_binary_module(module, None)
+    verify_binary_module(module)
     return module.cpu().eval()
 
 
@@ -374,19 +358,20 @@ class RemovalCapture(Callback):
         self.count = 0
 
     def on_predict_start(self, trainer, pl_module):
+        if sys.platform != 'linux':
+            raise UnsupportedRemoval('Input retention requires a qualified Linux CPU runtime')
         if pl_module.device.type != 'cpu' or torch.get_num_threads() != 1:
             raise UnsupportedRemoval('Input retention requires CPU execution and one Torch thread')
         if pl_module.task_type != TaskType.BINARY_CLASSIFICATION:
             raise UnsupportedRemoval('Input retention requires binary node classification')
-        spec = verify_binary_module(pl_module, None)
+        spec = verify_binary_module(pl_module)
         self.root.mkdir(parents=True, exist_ok=False)
         (self.root / 'rows').mkdir()
         (self.root / 'samples').mkdir()
-        pk_columns, time_columns = trainer.datamodule._load_index_pk_and_time_cols()
+        pk_columns, _ = trainer.datamodule._load_index_pk_and_time_cols()
         self.provenance.update(
             schema='removal_evidence/v1', origin='original_forward', device='cpu',
             numerics=capture_numerics(), source_pk_columns=pk_columns,
-            temporal_boundary={'source_time_columns': time_columns},
             binary_output={'label_mapping': list(spec.label_mapping),
                            'calibration': calibration_record(pl_module)},
         )
@@ -422,7 +407,6 @@ class RemovalCapture(Callback):
             'prediction': float(emitted_probabilities(pl_module, logits)[0, 1]),
             'output': {'task_type': 'binary_classification', 'head_output': float(logits.item())},
             'sample_sha256': _digest(sample), 'status': 'retained',
-            'temporal_validation': self._temporal_validation(sample, identity),
         }
         with (self.root / 'rows' / f'{identifier}.json').open('x') as stream:
             stream.write(_encoded(record))
@@ -511,9 +495,7 @@ class RemovalCapture(Callback):
                 'edge_index':
                 _plain(block.edge_index),
                 'num_sampled_edges':
-                _plain(block.get('num_sampled_edges')),
-                'original_edge_index':
-                _plain(getattr(block, '_orig_edge_index', None))
+                _plain(block.get('num_sampled_edges'))
             })
         return {
             'origin':
@@ -528,56 +510,4 @@ class RemovalCapture(Callback):
             nodes,
             'edges':
             edges
-        }
-
-
-    def _temporal_validation(self, sample, identity):
-        spec = self.provenance.get('model_reconstruction', {})
-        if not spec.get('metadata', {}).get('is_temporal', False):
-            return {'status': 'not_applicable', 'reason': 'static_task'}
-        cutoff = identity['time_ns']
-        if not isinstance(cutoff, list) or len(cutoff) != 1:
-            return {
-                'status': 'unavailable',
-                'reason': 'prediction_cutoff_unavailable'
-            }
-        columns = self.provenance['temporal_boundary']['source_time_columns']
-        checked, violations, missing = 0, [], []
-        for table, node in sample['nodes'].items():
-            if not columns.get(table) or not node['num_nodes']:
-                continue
-            times = node.get('times_ns')
-            if times is None or len(times) != node['num_nodes']:
-                missing.append(table)
-                continue
-            for local_id, timestamp in enumerate(times):
-                if timestamp is None:
-                    missing.append(table)
-                else:
-                    checked += 1
-                    if timestamp >= cutoff[0]:
-                        violations.append({
-                            'table': table,
-                            'local_id': local_id,
-                            'pkey': node['pkeys'][local_id],
-                            'source_time_column': columns[table],
-                            'time_ns': timestamp
-                        })
-        status = 'violated' if violations else (
-            'unavailable' if missing else 'valid')
-        return {
-            'status':
-            status,
-            'checked_records':
-            checked,
-            'reason': ('strict_temporal_boundary_violation' if violations else
-                       'source_timestamps_unavailable' if missing else None),
-            'unavailable_tables':
-            sorted(set(missing)),
-            'violations':
-            violations,
-            'cutoff_ns':
-            cutoff[0],
-            'coordinate':
-            'unix_nanoseconds'
         }
