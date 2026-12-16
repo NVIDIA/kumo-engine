@@ -137,25 +137,10 @@ class HeadLayer:
 @dataclass
 class HeadTrace:
     x: torch.Tensor  # seed embedding row [d]
-    w1: torch.Tensor | None  # first hidden block (legacy two-linear fields)
-    b1: torch.Tensor | None
-    u: torch.Tensor | None  # observed first linear output (LayerNorm input)
-    ln_w: torch.Tensor | None
-    ln_b: torch.Tensor | None
-    ln_eps: float | None
-    y: torch.Tensor | None  # observed activation input when norm is active
     w2: torch.Tensor  # final linear
     b2: torch.Tensor
-    hidden: list | None = None  # every hidden HeadLayer; None = legacy w1 block
+    hidden: list[HeadLayer]
     time_enc: torch.Tensor | None = None  # constant prediction-time encoding row
-
-
-def _head_layers(ht):
-    """Hidden head blocks; legacy traces describe one block in ``w1``..``y``."""
-    if ht.hidden is not None:
-        return ht.hidden
-    y = ht.u if ht.y is None else ht.y
-    return [HeadLayer(ht.w1, ht.b1, ht.u, y, ht.ln_w, ht.ln_b, ht.ln_eps, None, None)]
 
 
 @dataclass
@@ -603,16 +588,8 @@ def _capture_head(head, seed_x, seed_time, row, head_post):
         )
     final = mlp.lins[-1]
     same &= torch.equal(F.linear(a, final.weight, final.bias), raw_t)
-    first = hidden[0] if hidden else HeadLayer(*([None] * 9))
     ht = HeadTrace(
         x=seed_x[row].detach().clone(),
-        w1=first.w,
-        b1=first.b,
-        u=first.u,
-        ln_w=first.norm_w,
-        ln_b=first.norm_b,
-        ln_eps=first.eps,
-        y=first.y if kind is not None else None,
         w2=final.weight.detach().clone(),
         b2=final.bias.detach().clone(),
         hidden=hidden,
@@ -824,7 +801,7 @@ def _aggregate(kind, values, dst, n_dst):
 
 
 
-def _spread(kind, hv, hn, pk, K, alive_s, alive_t, sk, tu, tv=None, *, _cache=None):
+def _spread(kind, hv, hn, pk, K, alive_s, alive_t, sk, tu, tv=None, *, _cache=None, diagnostics=False):
     """Native var/std shock and transported jets with native std-floor masks."""
     cache = {} if _cache is None else _cache
 
@@ -841,19 +818,20 @@ def _spread(kind, hv, hn, pk, K, alive_s, alive_t, sk, tu, tv=None, *, _cache=No
     w = alive_t.unsqueeze(1).to(F64)
     cent = (hv - m_t[pk]) * w
     u = 2.0 * _seg(cent * tu, pk, K, 'sum') / c_t
-    a = (tu - (_seg(tu * w, pk, K, 'sum') / c_t)[pk]) * w
-    spread = _seg(a * a, pk, K, 'sum') / c_t
+    spread = None
+    if tv is not None or (diagnostics and kind == 'std'):
+        a = (tu - (_seg(tu * w, pk, K, 'sum') / c_t)[pk]) * w
+        spread = _seg(a * a, pk, K, 'sum') / c_t
     v = None
     if tv is not None:
+        assert spread is not None
         v = 2.0 * _seg(cent * tv, pk, K, 'sum') / c_t - spread
-    if kind == 'std':
-        shocked = sk > 0
-        moving = _seg((tu != 0).to(F64) * w, pk, K, 'sum') > 0
-        if tv is not None:
-            moving |= _seg((tv != 0).to(F64) * w, pk, K, 'sum') > 0
-        keep = [_std_keep(x) for x in var_n]
-        off = [(x > STD_CLAMP) != k for x, k in zip(var64, keep)]
+    second = None
+    if diagnostics and kind == 'std':
+        assert spread is not None
         second = v if v is not None else -spread
+    if kind == 'std':
+        keep = [_std_keep(x) for x in var_n]
     if kind == 'var':
         blk64 = var64
     else:
@@ -867,6 +845,14 @@ def _spread(kind, hv, hn, pk, K, alive_s, alive_t, sk, tu, tv=None, *, _cache=No
     u_std = torch.where(keep[2], u / (2.0 * safe), zero)
     if v is not None:
         v = torch.where(keep[2], v / (2.0 * safe) + u * u / (8.0 * safe ** 3), zero)
+    if not diagnostics:
+        return (dA, u_std, v, None, None)
+    shocked = sk > 0
+    moving = _seg((tu != 0).to(F64) * w, pk, K, 'sum') > 0
+    if tv is not None:
+        moving |= _seg((tv != 0).to(F64) * w, pk, K, 'sum') > 0
+    off = [(x > STD_CLAMP) != k for x, k in zip(var64, keep)]
+    assert second is not None
     end = var64[2] - u - second
     near = [(x - STD_CLAMP).abs() <= 0.01 * STD_CLAMP for x in var64]
     near = (near[0] | near[1]) & shocked | near[2] | moving & ((end > STD_CLAMP) != keep[2])
@@ -1377,7 +1363,7 @@ def _propagate(trace, plan, removed, diag):
                 elif kind in ("var", "std"):
                     dA, T, _, near, off = _spread(
                         kind, hv, lt.h[s][pu], pk, K, alive_s, alive_t, sk, dv,
-                        _cache=spread_cache,
+                        _cache=spread_cache, diagnostics=diag is not None,
                     )
                     if diag is not None and near is not None:
                         for key, mask in (
@@ -1479,10 +1465,6 @@ def _propagate(trace, plan, removed, diag):
                         var=var,
                     )
                     _amax_into(diag["shock_ln_ratio_max"], sc // n_t, sratio)
-                gone = removed[kb, offsets[t] + kv] & (dh != 0).any(1)
-                diag["returning_rows"].index_add_(
-                    0, kb[gone], torch.ones(int(gone.sum()), dtype=torch.long)
-                )
                 diag["active_rows"].index_add_(
                     0, kb, torch.ones(len(kb), dtype=torch.long)
                 )
@@ -1498,7 +1480,7 @@ def _propagate(trace, plan, removed, diag):
         sel = loc == seed_r
         b, val = b[sel], val[sel]
         dg = val
-        for hl in _head_layers(ht):
+        for hl in ht.hidden:
             du = dg @ _tangent_weight(hl.w, dg.size(1)).T
             if trace.head_post == "identity":
                 dg = du
@@ -1558,10 +1540,11 @@ def _max_diag(
     diag["tie_channels_original"].index_add_(0, kb, (n_all > 1).sum(1))
     diag["tie_channels_transport"].index_add_(0, kb, (n_t > 1).sum(1))
     sk = shock.unsqueeze(1)
-    dropped = sk & (g_alive < g_all)
+    endpoint = torch.where(torch.isinf(g_alive), torch.zeros_like(g_alive), g_alive)
+    changed = sk & (endpoint != g_all)
     removed_winner = _seg((win_all & rem_m.unsqueeze(1)).to(F64), pk, K, "sum") > 0
     if f"{kind}_value_changes" in diag:
-        diag[f"{kind}_value_changes"].index_add_(0, kb, dropped.sum(1))
+        diag[f"{kind}_value_changes"].index_add_(0, kb, changed.sum(1))
         diag[f"{kind}_tied_winner_removed_same_value"].index_add_(
             0, kb, (sk & removed_winner & (g_alive == g_all)).sum(1)
         )
@@ -1575,7 +1558,6 @@ DIAG_INT = (
     "max_tied_winner_removed_same_value",
     "tie_channels_original",
     "tie_channels_transport",
-    "returning_rows",
     "active_rows",
 )
 DIAG_FLOAT = ("ln_ratio_max", "shock_ln_ratio_max", "head_ln_ratio")
@@ -1601,7 +1583,7 @@ class Explanation:
 
 
 def _local_row(value):
-    if isinstance(value, (bool, np.bool_)):
+    if isinstance(value, (bool, np.bool_)) or (isinstance(value, torch.Tensor) and value.dtype == torch.bool):
         raise ValueError("occurrence row must be an integer")
     try:
         return operator.index(value)
@@ -1610,7 +1592,14 @@ def _local_row(value):
 
 
 def _protected_occurrences(trace, supplied):
-    protected = {(t, _local_row(i)) for t, i in supplied if t in trace.num_nodes}
+    protected = set()
+    for table, row in supplied:
+        index = _local_row(row)
+        if table not in trace.num_nodes:
+            continue
+        if not 0 <= index < trace.num_nodes[table]:
+            raise ValueError("protected occurrence outside the cut")
+        protected.add((table, index))
     # Removing any query seed changes the native scoring batch and may make
     # the packer promote another occurrence into its seed prefix.
     protected.update((trace.seed[0], i) for i in range(trace.seed_batch_size))

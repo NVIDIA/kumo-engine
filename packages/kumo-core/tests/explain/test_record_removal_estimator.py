@@ -75,7 +75,7 @@ def test_subset_is_independent_and_empty_is_valid():
             np.testing.assert_allclose(subset_diag.diagnostics[key], values[:len(keys)], atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.parametrize('malformation', ['missing', 'protected', 'outside', 'duplicate', 'empty', 'fractional', 'string', 'boolean', 'protected_fractional'])
+@pytest.mark.parametrize('malformation', ['missing', 'protected', 'outside', 'duplicate', 'empty', 'fractional', 'string', 'boolean', 'protected_fractional', 'torch_boolean', 'protected_outside'])
 def test_bad_ownership_is_explicit(malformation):
     _, _, owners, protected, trace, _ = case()
     broken = dict(owners)
@@ -87,10 +87,12 @@ def test_bad_ownership_is_explicit(malformation):
         broken['bad'] = [('a', 100000)]
     elif malformation == 'duplicate':
         broken['duplicate'] = broken[next(iter(broken))]
-    elif malformation in ('fractional', 'string', 'boolean'):
+    elif malformation in ('fractional', 'string', 'boolean', 'torch_boolean'):
         key = next(iter(broken))
         table, row = broken[key][0]
-        broken[key] = [(table, {'fractional': row + 0.75, 'string': str(row), 'boolean': True}[malformation])]
+        broken[key] = [(table, {'fractional': row + 0.75, 'string': str(row), 'boolean': True, 'torch_boolean': torch.tensor(True)}[malformation])]
+    elif malformation == 'protected_outside':
+        protected = [('a', 99999)]
     elif malformation == 'protected_fractional':
         protected = [('a', 0.75)]
     else:
@@ -135,10 +137,15 @@ def test_inferred_profile_with_linear_head():
         in_channels=8, out_channels=1, num_layers=1,
         act='gelu', norm='layer_norm', param_keys=[],
     ).eval()
-    trace, original = capture.capture_original(module, cut)
-    actual = estimator.estimate(trace, owners, protected)
-    exact = [fixtures.native_raw(module, fixtures.induced(cut, set(owners[o]))) - original for o in owners]
-    np.testing.assert_allclose(actual.scores['raw_change'], exact, atol=0.02, rtol=0.02)
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        trace, original = capture.capture_original(module, cut)
+        actual = estimator.estimate(trace, owners, protected)
+        exact = [fixtures.native_raw(module, fixtures.induced(cut, set(owners[o]))) - original for o in owners]
+        np.testing.assert_allclose(actual.scores['raw_change'], exact, atol=0.02, rtol=0.02)
+    finally:
+        torch.set_num_threads(previous_threads)
 
 
 @pytest.mark.parametrize('batch_size', [0, -1])
@@ -155,3 +162,25 @@ def test_supported_post_blocks_have_identical_diagnostic_modes(post):
     detailed = estimator.estimate(trace, owners, protected, diagnostics=True)
     np.testing.assert_array_equal(default.scores['raw_change'], detailed.scores['raw_change'])
     assert np.isfinite(default.scores['raw_change']).all()
+
+
+@pytest.mark.parametrize('kind', ['max', 'min'])
+@pytest.mark.parametrize('value', [0.0, -1.0, 1.0])
+def test_empty_extrema_diagnostics_match_native_endpoints(kind, value):
+    from torch_geometric.utils import scatter
+
+    values = torch.tensor([[value]], dtype=torch.float64)
+    index = torch.zeros(1, dtype=torch.long)
+    original = scatter(values, index, dim=0, dim_size=1, reduce=kind)
+    removed = scatter(values[:0], index[:0], dim=0, dim_size=1, reduce=kind)
+    mirrored = values if kind == 'max' else -values
+    keys = (*capture.DIAG_INT, *capture.reducer_diag_keys((kind,)))
+    diagnostics = {key: torch.zeros(1, dtype=torch.long) for key in keys}
+    capture._max_diag(
+        diagnostics, index, index, 1, mirrored, mirrored,
+        torch.full_like(mirrored, -torch.inf),
+        torch.zeros_like(mirrored, dtype=torch.bool),
+        torch.ones(1, dtype=torch.bool), torch.ones(1, dtype=torch.bool), kind,
+    )
+    assert diagnostics[f'{kind}_value_changes'].item() == int((original != removed).sum())
+    assert diagnostics[f'{kind}_tied_winner_removed_same_value'].item() == 0

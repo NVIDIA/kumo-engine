@@ -8,9 +8,12 @@ This is a numerical sensitivity estimate, not a causal intervention or a guarant
 ## Captured-input interface
 
 ```python
+import torch
+
 from kumo_core.explain import removal_estimator_capture
 from kumo_core.explain.record_removal_estimator import estimate
 
+torch.set_num_threads(1)
 trace, original_raw = removal_estimator_capture.capture_original(module, cut)
 result = estimate(trace, owner_occurrences, protected_occurrences)
 raw_without = original_raw + result.scores["raw_change"]
@@ -19,6 +22,7 @@ raw_without = original_raw + result.scores["raw_change"]
 `module` supplies the native GNN, binary prediction head and entity table.
 `cut` contains encoded node tensors, edge indices, and native sampling counts from the prediction.
 `owner_occurrences` maps physical record identifiers to their `(table, local_row)` occurrences.
+Inferred capture requires one Torch CPU thread; configure it explicitly as above.
 Capturing performs a native forward and validates the architecture, tensor boundary and reconstruction.
 Estimation consumes the captured computation and never calls a model or exact-removal scorer.
 
@@ -36,7 +40,7 @@ An empty subset returns empty results.
 
 ## Supported computation and failures
 
-The implementation captures CPU native GNNs with supported learned affine projections, scalar binary heads, and sum, mean, minimum, maximum, variance, standard deviation or power-sum aggregation.
+The implementation captures CPU native GNNs with supported learned affine projections, scalar binary heads, and sum, mean, minimum, maximum, variance or standard deviation aggregation.
 Supported post blocks use no normalization, LayerNorm or evaluation BatchNorm and supported GELU, ELU, ReLU or LeakyReLU activations.
 The architecture checks enforce the exact operator composition and reject unsupported settings explicitly.
 This interface does not support transformer capture, joint removals, recomputing denormalized features or resampling the neighborhood.

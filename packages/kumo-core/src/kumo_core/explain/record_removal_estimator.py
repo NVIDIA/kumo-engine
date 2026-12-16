@@ -77,7 +77,7 @@ def _head_jet2(ht, head_post, U, V):
     """Project seed-row jets through the captured binary head."""
     gu, gv = U, V
     n = len(U)
-    for hl in nl._head_layers(ht):
+    for hl in ht.hidden:
         w = nl._tangent_weight(hl.w, gu.size(1)).T
         gu, gv = ln_activation_jet2(
             gu @ w,
@@ -103,7 +103,7 @@ def _head_gauss2(ht, post, displacement):
             enc = ht.time_enc.to(F64).expand(len(x), -1)
             x = torch.cat([x, enc], dim=1)
             tangent = torch.cat([tangent, torch.zeros_like(enc)], dim=1)
-        for hl in nl._head_layers(ht):
+        for hl in ht.hidden:
             z = nl.F.linear(x, hl.w.to(F64), hl.b.to(F64))
             params = [
                 p.to(F64) if isinstance(p, torch.Tensor) else p
