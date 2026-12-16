@@ -27,7 +27,8 @@ Capturing performs a native forward and validates the architecture, tensor bound
 Estimation consumes the captured computation and never calls a model or exact-removal scorer.
 
 Effects use **WITHOUT minus ORIGINAL**.
-Raw effects are logits; calibrated probability changes require applying the model's calibrator separately to each endpoint, then subtracting.
+Raw effects are logits.
+For calibrated probability changes, cast both raw endpoints to the native logit dtype, apply the fitted calibrator (if present), then call `module.loss.to_probability` and subtract the positive-class probabilities.
 For percentage points, multiply the probability difference by 100.
 Do not apply the calibrator to a raw difference.
 
@@ -36,6 +37,8 @@ Pass `diagnostics=True` for transport and curvature diagnostics; this does not c
 Tie diagnostics count sampled occurrences; they do not infer distinct physical identities for unlisted records.
 For a subset, provide only the selected owners with `complete=False`, retaining every occurrence of each selected owner.
 The default `complete=True` checks that every unprotected occurrence has an owner.
+Protection entries for tables absent from the encoded trace are ignored, allowing synthetic training-table entries from the full retained batch; the trace seed and seed prefix are always protected.
+Protection rows for represented tables must have valid integer indices within the cut.
 An empty subset returns empty results.
 
 ## Supported computation and failures

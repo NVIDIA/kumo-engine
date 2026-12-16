@@ -111,7 +111,8 @@ def _head_gauss2(ht, post, displacement):
             ]
             y = nl._apply_norm(z, kind, *params)
             tangent = nl._ln_gelu_jvp(
-                tangent @ hl.w.to(F64).T, z, y, params[0], hl.eps, post, var=hl.var
+                tangent @ hl.w.to(F64).T, z, y, params[0], hl.eps, post, var=hl.var,
+                with_ratio=False
             )[0]
             x = nl._apply_act(y, act)
         result += 0.5 * (tangent @ ht.w2.to(F64).T).squeeze(1)
@@ -430,8 +431,9 @@ def estimate_removals(
 ):
     """Adapt a retained native batch to independent record-removal estimates."""
     seed_time = batch[module.train_table_name].get('time')
-    encoded = module.encoder(batch.tf_dict, batch.batch_dict,
-                             batch.collect('time', True), seed_time)
+    shared = importlib.import_module("kumo_core.explain.record_removal")
+    RemovalError = shared.RemovalError
+    encoded = shared._encode_tables(module, batch)
     seed_batch_size = encoded.pop(module.train_table_name).size(0)
     cut = {
         'x_dict': encoded,
@@ -441,8 +443,6 @@ def estimate_removals(
         'num_sampled_edges_dict': batch.collect('num_sampled_edges', True),
         'seed_time': seed_time,
     }
-    RemovalError = importlib.import_module("kumo_core.explain.record_removal").RemovalError
-
     try:
         trace, captured_raw = nl.capture_original(module, cut)
         if float(captured_raw) != raw:

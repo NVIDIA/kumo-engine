@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Native synthetic graph capture and first-order transport controls."""
+"""Native graph fixtures and an independent record-deletion oracle."""
 
 import dataclasses
 from types import SimpleNamespace
@@ -10,9 +10,6 @@ import torch
 from kumo_core.explain import removal_estimator_capture as nl
 from kumo_core.modeling.gnn.hetero import HeteroGNN
 from kumo_core.modeling.heads.node_prediction import NodePredHead
-
-if not __debug__:
-    raise RuntimeError("tests require assertions")
 
 F64 = torch.float64
 META = (

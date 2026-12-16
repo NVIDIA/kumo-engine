@@ -138,7 +138,6 @@ class HeadLayer:
 class HeadTrace:
     x: torch.Tensor  # seed embedding row [d]
     w2: torch.Tensor  # final linear
-    b2: torch.Tensor
     hidden: list[HeadLayer]
     time_enc: torch.Tensor | None = None  # constant prediction-time encoding row
 
@@ -591,7 +590,6 @@ def _capture_head(head, seed_x, seed_time, row, head_post):
     ht = HeadTrace(
         x=seed_x[row].detach().clone(),
         w2=final.weight.detach().clone(),
-        b2=final.bias.detach().clone(),
         hidden=hidden,
         time_enc=xin[row, d:].clone() if xin.size(1) > d else None,
     )
@@ -1177,16 +1175,17 @@ def _act_derivs(y, yu, yv, act):
     return gprime, torch.zeros_like(y)
 
 
-def _ln_gelu_jvp(dz, z, y, gamma, eps, post, var=None):
+def _ln_gelu_jvp(dz, z, y, gamma, eps, post, var=None, *, with_ratio=True):
     """J_act(y) J_norm(z) dz at observed primals for any ``parse_post`` block.
 
-    Also returns rms(centered dz)/sigma for LayerNorm (zero otherwise).  The
+    With ``with_ratio=True``, also returns rms(centered dz)/sigma for LayerNorm
+    (zero otherwise); disabled ratio output is None.  The
     eval BatchNorm Jacobian is diag(gamma / sqrt(running_var + eps)).
     """
     if post == "identity":
-        return dz, torch.zeros(dz.size(0), dtype=F64)
+        return dz, torch.zeros(dz.size(0), dtype=F64) if with_ratio else None
     kind, act = parse_post(post)
-    ratio = torch.zeros(dz.size(0), dtype=F64)
+    ratio = torch.zeros(dz.size(0), dtype=F64) if with_ratio else None
     if kind == "layer_norm":
         z = z.to(F64)
         xc = z - z.mean(-1, keepdim=True)
@@ -1194,7 +1193,8 @@ def _ln_gelu_jvp(dz, z, y, gamma, eps, post, var=None):
         xhat = xc / sigma
         dzc = dz - dz.mean(-1, keepdim=True)
         dxhat = (dzc - xhat * (xhat * dzc).mean(-1, keepdim=True)) / sigma
-        ratio = torch.sqrt((dzc * dzc).mean(-1)) / sigma.squeeze(-1)
+        if with_ratio:
+            ratio = torch.sqrt((dzc * dzc).mean(-1)) / sigma.squeeze(-1)
         scale, base = gamma.to(F64), dxhat
     elif kind == "batch_norm":
         scale, base = gamma.to(F64) / torch.sqrt(var.to(F64) + eps), dz
@@ -1443,9 +1443,11 @@ def _propagate(trace, plan, removed, diag):
             gamma = lt.ln_w.get(t)
             var = (lt.bn_var or {}).get(t)
             dh, ratio = _ln_gelu_jvp(
-                dz, lt.z[t][kv], y, gamma, lt.ln_eps.get(t), trace.post, var=var
+                dz, lt.z[t][kv], y, gamma, lt.ln_eps.get(t), trace.post, var=var,
+                with_ratio=diag is not None
             )
             if diag is not None:
+                assert ratio is not None
                 _amax_into(diag["ln_ratio_max"], kb, ratio)
                 if shock_contrib[t]:
                     sb = torch.cat([c[0] for c in shock_contrib[t]])
@@ -1464,6 +1466,7 @@ def _propagate(trace, plan, removed, diag):
                         trace.post,
                         var=var,
                     )
+                    assert sratio is not None
                     _amax_into(diag["shock_ln_ratio_max"], sc // n_t, sratio)
                 diag["active_rows"].index_add_(
                     0, kb, torch.ones(len(kb), dtype=torch.long)
@@ -1493,8 +1496,10 @@ def _propagate(trace, plan, removed, diag):
                 hl.eps,
                 trace.head_post,
                 var=hl.var,
+                with_ratio=diag is not None,
             )
             if diag is not None:
+                assert ratio is not None
                 diag["head_ln_ratio"][b] = torch.maximum(
                     diag["head_ln_ratio"][b], ratio
                 )
@@ -1570,16 +1575,6 @@ class Explanation:
     diagnostics: dict
     summary: dict = field(default_factory=dict)
 
-    def records(self):
-        out = []
-        for n, owner in enumerate(self.owners):
-            item = {"owner": list(owner) if isinstance(owner, tuple) else owner}
-            for name, values in self.scores.items():
-                item[name] = float(values[n])
-            for name, values in self.diagnostics.items():
-                item[name] = values[n].item()
-            out.append(item)
-        return out
 
 
 def _local_row(value):
@@ -1651,9 +1646,10 @@ def _first_order(
     n = len(owners)
     scores = np.zeros(n)
     integer_keys = (*DIAG_INT, *reducer_diag_keys(trace.aggr))
-    diagnostics = {k: torch.zeros(n, dtype=torch.long) for k in integer_keys}
-    diagnostics.update({k: torch.zeros(n, dtype=F64) for k in DIAG_FLOAT})
+    diagnostics = {}
     if _diagnostics:
+        diagnostics = {k: torch.zeros(n, dtype=torch.long) for k in integer_keys}
+        diagnostics.update({k: torch.zeros(n, dtype=F64) for k in DIAG_FLOAT})
         diagnostics["occurrences"] = torch.tensor([len(o) for o in occ], dtype=torch.long)
         diagnostics["removed_destination_rows"] = torch.zeros(n, dtype=torch.long)
     for lo in range(0, n, batch_size):
