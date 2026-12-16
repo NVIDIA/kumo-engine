@@ -15,7 +15,7 @@ from kumo_core.train.trainer import Trainer as CoreTrainer
 import pytest
 from kumo_core.artifacts import VitalArtifactSources
 from kumo_core.io.json import load_json, save_json
-from kumo_core.model_plan import ModelPlan
+from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 from kumo_core.resolved_task import (
     ResolvedNumericalTask,
     ResolvedTaskGraph,
@@ -513,6 +513,28 @@ def test_warm_start_resolves_selected_model_without_copying_training_controls(
     assert destination.model_architecture.channels == [16]
     assert destination.optimization.max_epochs == 7
     assert destination.training_job.refit_full is False
+
+
+def test_warm_start_rejects_graph_transformer_source(tmp_path):
+    source = ModelPlan()
+    source.model_architecture.model = [GraphTransformerModelPlan()]
+    plan_path = tmp_path / 'model_plan.json'
+    save_json(source, str(plan_path))
+    schema_path = tmp_path / 'prediction_schema.json'
+    save_json({'task_type': TaskType.BINARY_CLASSIFICATION.value},
+              str(schema_path))
+    artifacts = {
+        'prediction_schema': str(schema_path),
+        'selected_checkpoint': str(tmp_path / 'checkpoint'),
+        'resolved_model_plan': str(plan_path),
+        'encoders': str(tmp_path / 'encoders.json'),
+    }
+    destination = ModelPlan()
+    with pytest.raises(ValueError, match='GraphTransformer model is not'):
+        automl_runtime.resolve_warm_start(
+            destination, numerical_task(TaskType.BINARY_CLASSIFICATION),
+            Runtime(), artifacts=artifacts)
+    assert destination.model_architecture == ModelPlan().model_architecture
 
 
 @pytest.mark.parametrize('current,source,message', [

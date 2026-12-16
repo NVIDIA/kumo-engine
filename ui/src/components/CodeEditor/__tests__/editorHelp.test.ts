@@ -80,9 +80,7 @@ describe("bundled editor help", () => {
             registry
         );
         expect(hints.explicit_alias).toEqual(hints[registry.hints[0].key]);
-        expect(
-            parseHintsFromMintlify("YAML", {}).gnn_dropout
-        ).toBeUndefined();
+        expect(parseHintsFromMintlify("YAML", {}).gnn_dropout).toBeUndefined();
     });
 
     it.each([
