@@ -39,9 +39,13 @@ fn fitted_value(array: &dyn Array, row: usize) -> Result<ValueRef<'_>> {
         .context("expected int32 token IDs")?;
     ensure!(ids.null_count() == 0, "NULL token in a fitted list");
     let offsets = lists.value_offsets();
-    Ok(ValueRef::Int32Array(
-        &ids.values()[offsets[row] as usize..offsets[row + 1] as usize],
-    ))
+    let pieces = &ids.values()[offsets[row] as usize..offsets[row + 1] as usize];
+    ensure!(
+        pieces.len() <= diskgraph_rowpack::MAX_ARRAY_LEN,
+        "fitted token list exceeds the RowPack limit of {} values",
+        diskgraph_rowpack::MAX_ARRAY_LEN
+    );
+    Ok(ValueRef::Int32Array(pieces))
 }
 
 #[pyfunction]

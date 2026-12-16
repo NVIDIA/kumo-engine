@@ -14,7 +14,8 @@ import pytest
 from diskgraph.task_index import FittedColumn, TaskIndexSpec
 
 
-def test_projected_index(orders_graph, tmp_path):
+@pytest.fixture
+def projection(orders_graph, tmp_path):
     base = Path(orders_graph)
     sampler = diskgraph.SamplerEngine(str(base), num_threads=2)
     meta = json.loads((base / "index_metadata.json").read_text())
@@ -24,30 +25,43 @@ def test_projected_index(orders_graph, tmp_path):
         if "merchants" not in {r["src_type"], r["dst_type"]}
     }
 
-    def spec(identity, encode):
+    def project(*, users=None, orders=None):
         return TaskIndexSpec(
             {
-                "users": {"user_id": None, "age": FittedColumn(identity, encode)},
-                "orders_parquet": {"order_id": None, "timestamp": None},
+                "users": {"user_id": None, **(users or {})},
+                "orders_parquet": {
+                    "order_id": None,
+                    "timestamp": None,
+                    **(orders or {}),
+                },
             },
             relations,
             {("orders_parquet", "user_id", "users")},
             "users",
             {},
             {},
-        )
+        ).materialize(base, tmp_path, sampler)
+
+    return sampler, project
+
+
+def test_projected_index(projection, tmp_path):
+    sampler, project = projection
+
+    def ages_index(identity, encode):
+        return project(users={"age": FittedColumn(identity, encode)})
 
     def fail(_):
         raise ValueError("encoding failed")
 
     with pytest.raises(diskgraph.DiskgraphConfigError, match="encoding failed"):
-        spec("age", fail).materialize(base, tmp_path, sampler)
+        ages_index("age", fail)
     assert not list((tmp_path / "task_indexes").iterdir())
 
     def encode(ages):
         return pc.cast(pc.add(ages, 1), pa.int32())
 
-    first = spec("age", encode).materialize(base, tmp_path, sampler)
+    first = ages_index("age", encode)
     assert not first["reused"]
     view = Path(first["index_path"])
     assert not (view / "nodes" / "merchants").exists()
@@ -67,13 +81,69 @@ def test_projected_index(orders_graph, tmp_path):
 
     assert ages(graph) == [36, 26, 31]
     assert ages(sampler) == [35, 25, 30]
-    again = spec("age", fail).materialize(base, tmp_path, sampler)
+    again = ages_index("age", fail)
     assert again == {**first, "reused": True}
-    other = spec("new mapping", encode).materialize(base, tmp_path, sampler)
+    other = ages_index("new mapping", encode)
     assert other["build_id"] != first["build_id"]
     assert other["index_path"] != first["index_path"]
     (view / "fitted.json").write_text(
         json.dumps({"fingerprint": "wrong", "build_id": first["build_id"]})
     )
     with pytest.raises(ValueError, match="incompatible"):
-        spec("age", fail).materialize(base, tmp_path, sampler)
+        ages_index("age", fail)
+
+
+@pytest.mark.parametrize("pieces,width", [(2, 2), (3500, 3), (850_000, 4)])
+def test_fitted_record_width(projection, pieces, width):
+    _, project = projection
+    # Four columns of five-byte IDs can cross the 24-bit record limit while
+    # each individual list stays within the RowPack reader's array bound.
+    fields = ("amount", "channel", "user_id", "merchant_id")
+    values = pa.concat_arrays(
+        [
+            pa.array([11], pa.int32()),
+            pa.repeat(pa.scalar(1 << 29, pa.int32()), pieces),
+            pa.array([22], pa.int32()),
+        ]
+    )
+    expected = pa.ListArray.from_arrays([0, 1, pieces + 1, pieces + 2], values)
+    calls = []
+
+    def encode(raw):
+        calls.append(len(raw))
+        return expected
+
+    result = project(
+        orders={key: FittedColumn(key, encode, pieces=True) for key in fields}
+    )
+    assert calls == [3] * len(fields)
+    view = Path(result["index_path"])
+    for table, size in (("users", 2), ("orders_parquet", width)):
+        offsets = view / "nodes" / table / "shard-00000" / "offsets.bin"
+        assert offsets.read_bytes()[24:26] == bytes([size, size])
+
+    # The middle row can widen the shard. Read both neighbors to exercise
+    # the rewritten prefix and subsequent rows.
+    graph = diskgraph.SamplerEngine(str(view), num_threads=2)
+    request = {
+        "node_type": "orders_parquet",
+        "node_ids": [0, 1, 2],
+        "feature_names": ["amount"],
+    }
+    batches = [
+        p["batch"] for p in graph.fetch_features([request]) if p["type"] == "feature"
+    ]
+    actual = pa.Table.from_batches(batches)["amount"].combine_chunks()
+    assert actual.cast(expected.type).equals(expected)
+
+
+def test_oversize_fitted_list_is_not_published(projection, tmp_path):
+    _, project = projection
+
+    def encode(_):
+        values = pa.repeat(pa.scalar(1, pa.int32()), 1_000_001)
+        return pa.ListArray.from_arrays([0, 0, len(values), len(values)], values)
+
+    with pytest.raises(diskgraph.DiskgraphConfigError, match="RowPack limit"):
+        project(users={"age": FittedColumn("pieces", encode, pieces=True)})
+    assert not list((tmp_path / "task_indexes").iterdir())

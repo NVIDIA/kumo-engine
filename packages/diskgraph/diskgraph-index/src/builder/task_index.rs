@@ -5,7 +5,10 @@
 //! Project existing shards in node order. The caller supplies fitted values in
 //! bounded Arrow batches, so each field has exactly one encoder implementation.
 use crate::{
-    builder::{compute_relation_layouts, OffsetChunkWriter},
+    builder::{
+        compute_relation_layouts, count_len, max_delta_for_bytes, write_len_le, OffsetChunkWriter,
+    },
+    layout::{RelationLayout, EDGES_FILENAME, OFFSETS_FILENAME},
     reader::ShardReader,
 };
 use anyhow::{ensure, Context, Result};
@@ -24,6 +27,86 @@ use std::{
 /// Borrow final model IDs from one bounded batch, in projected column order.
 pub trait FittedBatch {
     fn append_row<'a>(&'a self, row: usize, values: &mut Vec<ValueRef<'a>>) -> Result<()>;
+}
+
+// A delta spans the full projected record, including the length field itself.
+// Use the same width for the delta and length, as the ordinary builder does.
+fn record_width(bytes_without_length: u64) -> Result<u8> {
+    (2..=4)
+        .find(|&width| bytes_without_length <= max_delta_for_bytes(width) - u64::from(width))
+        .context("projected record exceeds the four-byte DiskGraph limit")
+}
+
+struct ProjectedShard {
+    output: BufWriter<File>,
+    offsets: OffsetChunkWriter,
+    pos: u64,
+}
+
+impl ProjectedShard {
+    fn new(dir: &Path, width: u8) -> Result<Self> {
+        let output = BufWriter::new(
+            File::options()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(EDGES_FILENAME))?,
+        );
+        let mut offsets = OffsetChunkWriter::try_new(&dir.join(OFFSETS_FILENAME), width, width)?;
+        offsets.push(0)?;
+        Ok(Self {
+            output,
+            offsets,
+            pos: 0,
+        })
+    }
+
+    fn end_record(&mut self, bytes: u64) -> Result<()> {
+        self.pos += bytes;
+        self.offsets.push(self.pos)
+    }
+
+    fn finish(mut self, rows: u64, edges: u64) -> Result<()> {
+        self.output.flush()?;
+        self.offsets.finish(rows, edges)?;
+        Ok(())
+    }
+
+    // Widths are shard-wide. Only an overflow needs a second pass over the
+    // prefix. Reuse the stored IDs and adjacency without calling the encoders again.
+    fn widen(
+        self,
+        dir: &Path,
+        width: u8,
+        layouts: Arc<Vec<RelationLayout>>,
+        rows: u64,
+        edges: u64,
+    ) -> Result<Self> {
+        let padding = usize::from(width - self.offsets.node_data_len_bytes);
+        self.finish(rows, edges)?;
+        let old = tempfile::tempdir_in(dir)?;
+        for name in [EDGES_FILENAME, OFFSETS_FILENAME] {
+            fs::rename(dir.join(name), old.path().join(name))?;
+        }
+        let mut next = Self::new(dir, width)?;
+        if rows > 0 {
+            let previous = ShardReader::open(old.path(), layouts, true)?;
+            for i in 0..rows {
+                let record = previous.edges_for_node(i)?;
+                let (segments, _) = record.parse()?;
+                let counts: usize = segments
+                    .iter()
+                    .map(|s| count_len(s.count as usize) as usize)
+                    .sum();
+                // Zero-extend just the little-endian length after the count prefixes.
+                let split = counts + usize::from(record.node_data_len_bytes);
+                next.output.write_all(&record.raw[..split])?;
+                next.output.write_all(&[0; 2][..padding])?;
+                next.output.write_all(&record.raw[split..])?;
+                next.end_record((record.raw.len() + padding) as u64)?;
+            }
+        }
+        Ok(next)
+    }
 }
 
 /// Write the projected shards without changing node IDs or temporal edge order.
@@ -90,6 +173,12 @@ pub fn write_task_table<B: FittedBatch>(
         .collect::<Vec<_>>();
     ensure!(!selected.is_empty(), "no projected relation for {table}");
 
+    let projected_layouts = Arc::new(
+        selected
+            .iter()
+            .map(|&i| layouts[i].clone())
+            .collect::<Vec<_>>(),
+    );
     for (shard, bounds) in node.shards.iter().enumerate() {
         if bounds.min_id > bounds.max_id {
             continue;
@@ -103,13 +192,8 @@ pub fn write_task_table<B: FittedBatch>(
         );
         let dir = dst.join(name);
         fs::create_dir(&dir)?;
-        let mut output = BufWriter::new(
-            File::options()
-                .write(true)
-                .create_new(true)
-                .open(dir.join("edges.bin"))?,
-        );
-        let mut offsets = OffsetChunkWriter::try_new(&dir.join("offsets.bin"), 4, 4)?;
+        let mut writer = ProjectedShard::new(&dir, 2)?;
+        let mut prefix = Vec::new();
         let mut scratch = RowPackScratch::new(encoder.context());
         let mut raw_scratch: Vec<_> = indices
             .iter()
@@ -117,8 +201,6 @@ pub fn write_task_table<B: FittedBatch>(
             .collect();
         let mut payload = Vec::new();
         let mut edge_count = 0u64;
-        let mut pos = 0;
-        offsets.push(0)?;
         for start in (0..rows).step_by(8192) {
             let count = (rows - start).min(8192) as usize;
             let batch = if fitted.is_empty() {
@@ -131,13 +213,16 @@ pub fn write_task_table<B: FittedBatch>(
                 let (segments, data) = record.parse()?;
                 // The parent and child use the same destination ID and clock widths.
                 // Copy selected count prefixes and packed edges in original order.
+                prefix.clear();
+                let mut edge_bytes = 0;
+                let mut row_edges = 0;
                 let mut cursor = 0;
                 for (i, segment) in segments.iter().enumerate() {
-                    let end = cursor + super::count_len(segment.count as usize) as usize;
+                    let end = cursor + count_len(segment.count as usize) as usize;
                     if selected.contains(&i) {
-                        output.write_all(&record.raw[cursor..end])?;
-                        pos += (end - cursor + segment.data.len()) as u64;
-                        edge_count += u64::from(segment.count);
+                        prefix.extend_from_slice(&record.raw[cursor..end]);
+                        edge_bytes += segment.data.len() as u64;
+                        row_edges += u64::from(segment.count);
                     }
                     cursor = end;
                 }
@@ -150,18 +235,47 @@ pub fn write_task_table<B: FittedBatch>(
                     batch.append_row(row, &mut values)?;
                 }
                 encoder.encode_row_into(&values, &mut payload, &mut scratch)?;
-                let len = u32::try_from(payload.len())?;
-                output.write_all(&len.to_le_bytes())?;
-                for &i in &selected {
-                    output.write_all(segments[i].data)?;
+                let size = prefix.len() as u64 + edge_bytes + payload.len() as u64;
+                let width = record_width(size)?;
+                if width > writer.offsets.delta_bytes {
+                    writer = writer.widen(
+                        &dir,
+                        width,
+                        projected_layouts.clone(),
+                        start + row as u64,
+                        edge_count,
+                    )?;
                 }
-                output.write_all(&payload)?;
-                pos += 4 + u64::from(len);
-                offsets.push(pos)?;
+                let width = writer.offsets.node_data_len_bytes;
+                write_len_le(&mut prefix, u32::try_from(payload.len())?, width)?;
+                writer.output.write_all(&prefix)?;
+                for &i in &selected {
+                    writer.output.write_all(segments[i].data)?;
+                }
+                writer.output.write_all(&payload)?;
+                writer.end_record(size + u64::from(width))?;
+                edge_count += row_edges;
             }
         }
-        output.flush()?;
-        offsets.finish(rows, edge_count)?;
+        writer.finish(rows, edge_count)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_width_includes_the_length_prefix() {
+        for (width, maximum) in [(2, 0xffff), (3, 0xff_ffff), (4, 0xffff_ffff)] {
+            let exact = maximum - u64::from(width);
+            assert_eq!(record_width(exact).unwrap(), width);
+            if width == 4 {
+                assert!(record_width(exact + 1).is_err());
+            } else {
+                assert_eq!(record_width(exact + 1).unwrap(), width + 1);
+            }
+        }
+    }
 }
