@@ -70,7 +70,7 @@ def test_invalid_batch_size(case, batch_size):
 
 
 @pytest.mark.parametrize("classes", [None, {}, {0: "no"}, {0: "same", 1: "same"},
-                                      {0: "a", 1: "b", 2: "c"}])
+                                      {False: 0, True: "0"}, {0: "a", 1: "b", 2: "c"}])
 def test_invalid_class_maps(case, classes):
     with pytest.raises(ValueError, match="two-entry"):
         prepare(case[0], task="binary_classification", classes=classes)
@@ -94,8 +94,6 @@ def test_unknown_budget_key_is_rejected(case):
         pass
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason="#391 review 4687200537: default strategy should resolve to recent")
 def test_default_strategy_matches_explicit_recent(case):
     engine, keys, _ = case
     population = fm.Query(entities=keys, at=instant(30))
@@ -114,8 +112,6 @@ def test_unprojected_unsupported_columns_do_not_block_fm(tmp_path, dtype):
     assert "unused" not in batch.tables("predict")["related_tables"]["events"].column_names
 
 
-@pytest.mark.xfail(strict=True, raises=pytest.fail.Exception,
-                   reason="#391 review 4687200483: generated edge feature name collision")
 def test_generated_edge_feature_name_is_reserved(case):
     engine, _, _ = case
     tables = tuple(api.TableSpec(t.name, t.primary_key,
@@ -129,9 +125,7 @@ def test_generated_edge_feature_name_is_reserved(case):
                                      {"users": [], "events": ["__fm_edge_activity"]}))
 
 
-@pytest.mark.parametrize("batch_size", [pytest.param(1, marks=pytest.mark.xfail(
-    strict=True, raises=pytest.fail.Exception,
-    reason="#391 review 4687200497: candidate budget checked per batch instead of request")), 100])
+@pytest.mark.parametrize("batch_size", [1, 100])
 def test_candidate_budget_is_independent_of_batch_size(case, batch_size):
     engine, keys, _ = case
     with (prepare(engine, batch_size=batch_size, budgets={"max_candidate_rows": 10}) as loader,

@@ -4,11 +4,13 @@
 
 """FM assembly consumes the public ColumnarGraph ownership and topology contract."""
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
 from kumo.fm._assembly import assemble_graph
 from kumo.fm._contract import _Budgets, _PayloadSpec, _SchemaView, _TargetSpec
+from kumo.fm._snapshot import _FMLoader
 from kumo.pytorch import api
 
 
@@ -74,15 +76,43 @@ def test_empty_related_tables_keep_their_typed_schema(parent_first):
     assert result["users"]["id"].to_pylist() == [10, 10, 99]
 
 
-@pytest.mark.parametrize("limit,accepted", [(8, False), (9, True)])
-def test_candidate_budget_counts_nodes_and_edges_including_duplicate_pairs(limit, accepted):
-    # Three root nodes, three related nodes and three selected edges.
+@pytest.mark.parametrize("repeat_edges,limit,accepted", [
+    (False, 8, False),
+    (False, 9, True),
+    (True, 11, False),
+    (True, 12, True),
+])
+def test_candidate_budget_counts_nodes_and_edges_including_duplicate_pairs(repeat_edges, limit, accepted):
+    # Three root nodes, three related nodes and three (or six repeated) selected edges.
     work = payload(budgets=_Budgets(max_candidate_rows=limit))
+    batch_seeds = seeds()
+    columnar = graph(repeat_edges=repeat_edges)
+
+    class _Task:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def batches(self, **_):
+            yield SimpleNamespace(
+                inputs={"graph": columnar},
+                metadata={"sample_ids": [row["instance_id"] for row in batch_seeds]},
+            )
+
+    loader = object.__new__(_FMLoader)
+    loader._payload = work
+    loader._schema_view = work.schema_view
+    loader._batch_size = len(batch_seeds)
+    loader._graphs = SimpleNamespace(materialize=lambda _anchor: _Task())
     if accepted:
-        assert len(assemble_graph(work, seeds(), graph())["events"]) == 3
+        related, remaining = loader._graphs_for(None, batch_seeds, limit)
+        assert len(related["events"]) == 3
+        assert remaining == 0
     else:
         with pytest.raises(ValueError, match="node-plus-edge budget"):
-            assemble_graph(work, seeds(), graph())
+            loader._graphs_for(None, batch_seeds, limit)
 
 
 def test_row_budget_is_checked_before_assembly():

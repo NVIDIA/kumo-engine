@@ -840,12 +840,8 @@ for source in (args[-1:] if args[2] == 'wheel' else args[-2:]):
         f'kumo_engine-{version}-{native_tag}.whl')
 
 
-@pytest.mark.parametrize('tag', [
-    'cp311-abi3-manylinux_2_34_x86_64',
-    'cp312-cp312-manylinux_2_34_x86_64',
-])
-def test_default_install_uses_bundled_fm_pytorch_and_stable_abi(
-        tmp_path, monkeypatch, tag):
+def test_default_install_uses_bundled_pure_python_fm_and_pytorch(
+        tmp_path, monkeypatch):
     import setuptools
     from packaging.requirements import Requirement
 
@@ -864,20 +860,17 @@ def test_default_install_uses_bundled_fm_pytorch_and_stable_abi(
     })
     monkeypatch.setitem(COMPONENTS, 'kumo-fm', {
         'requires': dependencies('packages/experimental/kumo-fm'),
-        'tag': tag, 'files': {'kumo/fm/_native_json.abi3.so': 'native encoder'},
+        'files': {'kumo/fm/native_json.py': '# pure-Python FM JSON wrapper'},
     })
     monkeypatch.setitem(COMPONENTS, 'kumo-pytorch', {
         'requires': dependencies('packages/experimental/kumo-pytorch'),
     })
     result = _merge(tmp_path, [*CORE_COMPONENTS, 'kumo-settings',
                                'kumo-pytorch', 'kumo-fm'])
-    if 'abi3' not in tag:
-        assert result.returncode != 0
-        assert 'not py3-none-any or abi3' in result.stderr
-        return
     assert result.returncode == 0, result.stderr
     metadata, _, names = _read_wheel(tmp_path)
-    assert 'kumo/fm/_native_json.abi3.so' in names
+    assert 'kumo/fm/native_json.py' in names
+    assert not any(name.startswith('kumo/fm/_native_json') for name in names)
     requirements = metadata.get_all('Requires-Dist')
     default_requirements = [Requirement(r) for r in requirements
                             if not Requirement(r).marker or

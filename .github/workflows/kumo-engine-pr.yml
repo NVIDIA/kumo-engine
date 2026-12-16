@@ -346,9 +346,10 @@ jobs:
           cd "$RUNNER_TEMP/fm-stage"
           ../fm-env/bin/python -I -c '
           import importlib.util, sys
-          import kumo.engine, kumo.fm, kumo.fm._native_json, kumo.pytorch
-          for module in (kumo.engine, kumo.fm, kumo.fm._native_json, kumo.pytorch):
+          import diskgraph, kumo.engine, kumo.fm, kumo.fm.native_json, kumo.pytorch
+          for module in (diskgraph, kumo.engine, kumo.fm, kumo.fm.native_json, kumo.pytorch):
               assert module.__file__.startswith(sys.prefix), module.__file__
+          assert hasattr(diskgraph, "encode_fm_rows")
           assert kumo.fm.__version__ == kumo.engine.__version__
           assert importlib.util.find_spec("duckdb") is None
           '

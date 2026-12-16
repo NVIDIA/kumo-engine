@@ -130,8 +130,8 @@ class PublicRunnerTest(unittest.TestCase):
                         target.write_text('# workspace metadata fixture\n')
                 component_files = [
                     Path('packages/experimental/kumo-pytorch/src/kumo/pytorch/__init__.py'),
-                    Path('packages/experimental/kumo-fm/setup.py'),
-                    Path('packages/experimental/kumo-fm/src/kumo/fm/_native_json.cpp'),
+                    Path('packages/experimental/kumo-fm/src/kumo/fm/__init__.py'),
+                    Path('packages/experimental/kumo-fm/src/kumo/fm/native_json.py'),
                 ] if profile == 'public_setup' else []
                 for component in component_files:
                     target = context / component

@@ -127,8 +127,8 @@ or in-repository HTTP consumer is supplied or exercised by this PR.
 The candidate merged release wheel includes FM and PyTorch code. Install it
 with `pip install kumo-engine`, including FM runtime dependencies;
 SDM remains a separate optional install for inference. The arrays encoder uses
-CPython's stable ABI from Python 3.11. This is experimental and its API may
-change between releases.
+`diskgraph.encode_fm_rows` from DiskGraph's Rust extension. This is experimental
+and its API may change between releases.
 
 ## Source installation
 

@@ -145,11 +145,6 @@ def verify_wheel(path: Path, platform_tag: str) -> dict[str, list[str]]:
                      n.endswith('.pyd' if windows else '.so')]
         if len(extension) != 1:
             raise ValueError('Expected one DiskGraph native extension')
-        fm_extension = [n for n in names if n.startswith('kumo/fm/_native_json')
-                        and n.endswith('.pyd' if windows else '.abi3.so')]
-        if len(fm_extension) != 1:
-            raise ValueError('Expected one stable-ABI FM arrays encoder')
-        extension += fm_extension
         for name in required:
             if not wheel.read(name):
                 raise ValueError(f'Empty required wheel member: {name}')

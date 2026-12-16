@@ -21,11 +21,11 @@
 # accident); `--release` stamps exactly `<version>`. CI only passes --release
 # for a published GitHub release tagged `kumo-engine-v<version>`.
 #
-# Wheel tag: DiskGraph and the FM arrays encoder use the stable ABI
-# (abi3), so one wheel serves every CPython at or above their floor,
-# currently 3.11. The merger intersects every component Requires-Python
-# constraint for the resulting wheel. Linux uses manylinux_<MAX_GLIBC>,
-# backed by check_glibc_floor. macOS and Windows inherit DiskGraph's native tag.
+# Wheel tag: DiskGraph uses the stable ABI (abi3), so one wheel serves every
+# CPython at or above its floor, currently 3.11. The merger intersects every
+# component Requires-Python constraint for the resulting wheel. Linux uses
+# manylinux_<MAX_GLIBC>, backed by check_glibc_floor. macOS and Windows inherit
+# DiskGraph's native tag.
 #
 # Bundled first-party and native components:
 #
@@ -36,9 +36,10 @@
 #                      kumo-sdk: it ships the hosted `kumoai_studio` SDK,
 #                      and this wheel is the local-only closure.
 #     kumo-pytorch     packages/experimental/kumo-pytorch
-#     kumo-fm          packages/experimental/kumo-fm -- stable-ABI arrays encoder
-#     diskgraph        packages/diskgraph -- native abi3 extension plus the
-#                      standalone `ingest` binary
+#     kumo-fm          packages/experimental/kumo-fm (pure Python)
+#     diskgraph        packages/diskgraph -- native abi3 extension (including
+#                      FM Arrow JSON encoding) plus the standalone `ingest`
+#                      binary
 #
 # kumo-api, kumo-pql, kumo-core, kumo-pytorch, kumo-fm and every provider
 # are always bundled.
@@ -165,9 +166,9 @@ if [ "${HOST_OS}" = "Windows" ] && [ -n "${VERIFY_IMAGE}" ]; then
     die "--verify-image requires a Linux Docker runtime; qualify Windows wheels natively"
 fi
 
-# The build host's interpreter drives pip and the merge. Python components
-# are built with `pip wheel`; FM uses abi3 and DiskGraph's tag comes from its
-# abi3 build config, not from this interpreter.
+# The build host's interpreter drives pip and the merge. Pure-Python components
+# (including kumo-fm) are built with `pip wheel`; DiskGraph's tag comes from
+# its abi3 build config, not from this interpreter.
 PYTHON="${PYTHON:-python3}"
 command -v "${PYTHON}" >/dev/null 2>&1 || die "no ${PYTHON} on PATH"
 "${PYTHON}" -m pip --version >/dev/null 2>&1 \

@@ -45,7 +45,7 @@ RUN --network=none python -I - <<'PY'
 from importlib.metadata import distributions, version
 import kumo.engine
 import kumo.fm
-import kumo.fm._native_json
+import kumo.fm.native_json
 import kumo.pytorch
 import torch
 

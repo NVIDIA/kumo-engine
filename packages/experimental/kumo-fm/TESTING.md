@@ -83,29 +83,27 @@ FM_DEV_ENTITIES=4 FM_DEV_EVENTS=15 FM_DEV_OCCURRENCES=8 FM_DEV_REPEATS=1 \
 Use `-k randomized` or `-k four_hop` to isolate a campaign. Pytest node IDs contain
 the random seed and key type, so a failure can be replayed without new data.
 
-## Review regressions and remaining gaps
+## Review regressions
 
 Links refer to [PR #391](https://github.com/NVIDIA/kumo-engine/pull/391).
-Fixed regressions are ordinary passing tests, including unprojected dtypes,
-lossless int32→int64 and float32→float64 widening, budget-key rejection, and
-loads that keep system temporary storage empty. The public task name is
-`binary_classification`; the ambiguous `classification` alias is rejected.
-Three outstanding regression cases retain narrowly scoped
-`xfail(strict=True, raises=...)` markers with review IDs. A fix becomes an XPASS failure: remove its marker and keep its assertions.
-Do not turn an unrelated failure into an xfail. Use `--runxfail -k TEST_NAME` to
-see the current failure directly.
+All tracked regressions are ordinary passing tests, including default strategy
+resolution, generated `__fm_edge_*` collision rejection, batch-size-independent
+candidate budgets, unprojected dtypes, lossless int32→int64 and float32→float64
+widening, budget-key rejection, and loads that keep system temporary storage
+empty. The public task name is `binary_classification`; the ambiguous
+`classification` alias is rejected.
 
 | Review finding | Executable coverage |
 | --- | --- |
 | Self-relation endpoint inversion; declared forward/reverse (4674512212, 4687200471, 4687361954) | Existing snapshot API matrix; new native self-relation and PK/FK-left oracle tests |
 | `instance_id` PK/feature collision (4674512220, 4687200483, 4687361973) | Existing snapshot API rejection tests |
-| Generated `__fm_edge_*` collision (4687200483) | Strict xfail: `test_generated_edge_feature_name_is_reserved` |
+| Generated `__fm_edge_*` collision (4687200483) | Passing `test_generated_edge_feature_name_is_reserved` and integration collision matrix |
 | Unprojected int32/float32/decimal columns block FM (4687200488) | Passing native tests for unprojected columns (also binary) and lossless projected int32/float32 widening |
 | Population allocated before checking limit (4674512222, 4687200497) | Existing budget-before-validation and bounded-generator tests; new malformed populations |
-| Candidate cap changes with batch size (4687200497) | `test_candidate_budget_is_independent_of_batch_size`: large batch rejects; single-row batches strict xfail |
+| Candidate cap changes with batch size (4687200497) | Passing `test_candidate_budget_is_independent_of_batch_size` (batch sizes 1 and 100) and integration budget tests |
 | Unknown budget names (4687200524) | Passing `test_unknown_budget_key_is_rejected` |
 | Temporary anchors retained until close (4687200529) | Passing repeated-load and developer tests check empty system temporary storage through `tempfile.tempdir`, without accessing loader internals |
-| Default strategy rejected (4687200537) | Strict xfail: `test_default_strategy_matches_explicit_recent` |
+| Default strategy rejected (4687200537) | Passing `test_default_strategy_matches_explicit_recent` |
 | Occurrence join integrity and binary-only classification (4687200541) | Corrupt-label rejection matrix, task-name validation, invalid classes, both wire encodings |
 | Extension ABI, platform flags, unaligned reads (4687200564, 4687200570) | Existing pure Python artifact checks; Python CI matrix; new unaligned-buffer tests |
 | Wheel dependency/install path and stale lock (4687200550, 4674512227) | Existing locked install, fresh-wheel `pip check`, connector/engine wheel install |
