@@ -10,7 +10,7 @@ import torch
 from pydantic import ValidationError
 
 from tfm.compositions.gnn import GNNEncoder
-from tfm.config import RecipeConfig
+from tfm.config import GranularityConfig, RecipeConfig
 from tfm.contracts.errors import SchemaError
 from tfm.contracts.graph import (
     STATIC_TIME,
@@ -168,3 +168,12 @@ def test_config_refuses_schema_agnostic_python_loader():
                 },
             }
         )
+
+
+def test_schema_agnostic_fields_preserve_legacy_config_serialization():
+    legacy = GranularityConfig(type="gnn_encoder").model_dump(mode="json")
+    assert "schema_agnostic_fields" not in legacy
+    shared = GranularityConfig(type="gnn_encoder", encoder_type="schema_agnostic")
+    assert shared.model_dump(mode="json")["schema_agnostic_fields"] == "projected"
+    shared = shared.model_copy(update={"schema_agnostic_fields": "table"})
+    assert shared.model_dump(mode="json")["schema_agnostic_fields"] == "table"

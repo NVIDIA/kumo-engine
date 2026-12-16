@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class StrictConfig(BaseModel):
@@ -372,6 +380,14 @@ class GranularityConfig(StrictConfig):
         if stray:
             raise ValueError(f"granularity.type {self.type!r} does not use {stray}.")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_granularity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = handler(self)
+        # Preserve the configuration identity of existing checkpoints and recipes.
+        if self.encoder_type != "schema_agnostic":
+            result.pop("schema_agnostic_fields", None)
+        return result
 
 
 class CompositionConfig(StrictConfig):
