@@ -181,6 +181,7 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
     def run(variant, model_dir, stage, encoder=None):
         raw = yaml.safe_load(Path(f"recipes/gnn_encoder/config.{variant}.yaml").read_text())
         raw["model"]["composition"]["granularity"]["encoder_type"] = "schema_agnostic"
+        raw["model"]["composition"]["granularity"]["schema_agnostic_fields"] = "table"
         raw["training"]["max_steps"] = 1
         if encoder is not None:
             raw["runtime"]["encoder_checkpoint"] = str(encoder)
@@ -198,3 +199,12 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
     assert upstream.keys() == downstream.keys()
     for key in upstream:
         torch.testing.assert_close(upstream[key], downstream[key], rtol=0, atol=0)
+    for command in ("infer", "evaluate"):
+        run_command(
+            command,
+            config_path=tmp_path / "downstream.yaml",
+            run_dir=down,
+            device="cpu",
+            reuse_checkpoint=True,
+        )
+        assert (down / "embeddings.npz").is_file()

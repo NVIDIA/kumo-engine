@@ -305,6 +305,8 @@ class GranularityConfig(StrictConfig):
     trim: bool = True
     encoder_type: str = "gnn_encoder"
     """Graph-history encoder factory, or `schema_agnostic` for native graph-only stages."""
+    schema_agnostic_fields: Literal["projected", "table"] = "projected"
+    """Use the existing graph projection when supplied, or opt into typed table allowlists."""
     history_model: str | None = None
     """Registered/importable context-aware history factory; None uses the shared stack."""
     task_head: str | None = None
@@ -346,6 +348,7 @@ class GranularityConfig(StrictConfig):
             "target_depth",
             "trim",
             "encoder_type",
+            "schema_agnostic_fields",
             "history_model",
             "task_head",
         }
@@ -883,6 +886,8 @@ class RecipeConfig(StrictConfig):
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
         gran = self.model.composition.granularity
+        if gran.schema_agnostic_fields == "table" and gran.encoder_type != "schema_agnostic":
+            raise ValueError("schema_agnostic_fields requires encoder_type: schema_agnostic")
         if gran.encoder_type == "schema_agnostic" and (
             self.recipe_family != "graph"
             or gran.type != "gnn_encoder"

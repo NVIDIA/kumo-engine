@@ -38,7 +38,7 @@ from tfm.data.native_source import (
 from tfm.data.native_spec import anchor_fitted_engine, history_contract, with_graph
 from tfm.data.native_tensors import NativeTensorAdapter
 from tfm.data.native_views import SourceRows, source_view
-from tfm.data.schema_agnostic import TypedGraphRows
+from tfm.data.schema_agnostic import prepare_typed_graph
 from tfm.extras.kumo_pytorch import SOURCE_REVISION, native_api
 from tfm.training.distributed import distributed_info, launcher_topology
 
@@ -92,7 +92,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         num_threads: int | None = None,
         features: FeaturesConfig | None = None,
         graph_only: bool = False,
-        raw_graph_features: bool = False,
+        schema_agnostic_fields: Literal["projected", "table"] | None = None,
     ) -> None:
         self._preparation_started = time.perf_counter()
         self.preparation_seconds: dict[str, float] = {}
@@ -114,7 +114,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         self._closed = False
         self.root, self.depth, self.fanout = root, depth, fanout
         self.graph_only = graph_only
-        self.raw_graph_features = raw_graph_features
+        self.raw_graph_features = schema_agnostic_fields == "table"
         self.max_events, self.batch_size = max_events, batch_size
         self.fit_split = fit_split
         self.split_families = dict(split_families or {})
@@ -164,6 +164,15 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
                 self.loader.provenance.get("graph_order") == "canonical_key_asc_uint32_v1"
             )
             self.source = self.normalized.source
+            self.typed_rows = None
+            if schema_agnostic_fields is not None:
+                started = time.perf_counter()
+                self.typed_rows = prepare_typed_graph(
+                    self.source,
+                    self.directory / "typed-rows",
+                    use_table_features=self.raw_graph_features,
+                )
+                self.preparation_seconds["typed_graph_rows"] = time.perf_counter() - started
             if exclusive_terminal_paths:
                 if set(history_paths.values()) != {("events",), ("window_events",)}:
                     raise UnsupportedCombinationError(
@@ -608,7 +617,6 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         decorate: Callable[[Any], Any] | None = None,
         view: str | None = None,
         history_limit: int | None = None,
-        typed_rows: TypedGraphRows | None = None,
     ) -> NativeBatches[Any]:
         """One native seeded iterator per epoch, with one owned CPU lookahead."""
         if sharing == "shared" and mode in {"graph", "hybrid"}:
@@ -643,7 +651,8 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             hop_trim=hop_trim,
             target_level=self.target_level,
             history_limit=history_limit,
-            typed_rows=typed_rows,
+            typed_rows=self.typed_rows if mode in {"graph", "hybrid"} else None,
+            raw_graph_features=self.raw_graph_features,
         )
 
         def post_adapt(batch: Any) -> Any:

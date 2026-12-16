@@ -66,6 +66,20 @@ def test_typed_sidecars_follow_native_row_ids_and_keep_missing_values(tmp_path):
     assert cols["typed-value:0"]["values"].tolist() == [0.0, words.index("credit")]
     assert cols["typed-value:1"]["values"].tolist() == [2.0, 0.0]
     assert cols["typed-present:2"]["values"].tolist() == [1.0, 1.0]
+    projected = TableSource(
+        (table,), (), {"items": path}, graph_numeric={"items": {"value": "amount"}}
+    )
+    restricted = prepare_typed_graph(projected, tmp_path / "projected", embed_text=embed)
+    assert restricted.schema.fields["items"] == ((1, NUMBER),)
+    assert restricted.features("items", torch.tensor([0])) == {}
+    expanded = prepare_typed_graph(
+        projected, tmp_path / "table-fields", embed_text=embed, use_table_features=True
+    )
+    assert expanded.schema.fields == rows.schema.fields
+    torch.testing.assert_close(
+        expanded.features("items", torch.tensor([1, 0]))["typed-value:1"]["values"],
+        cols["typed-value:1"]["values"],
+    )
     with pytest.raises(SchemaError, match="outside the typed sidecar"):
         rows.features("items", torch.tensor([-1]))
     invalid = RelationalTable("items", ("id",), text={"identifier": "id"}, immutable=True)

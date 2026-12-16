@@ -190,6 +190,7 @@ class NativeTensorAdapter:
         target_level: Literal["entity", "sequence"] = "entity",
         history_limit: int | None = None,
         typed_rows: TypedGraphRows | None = None,
+        raw_graph_features: bool = False,
     ) -> None:
         if max_tokens < (2 if mode == "flat" else 1):
             raise ValueError("Native history needs a positive per-event token cap")
@@ -201,6 +202,7 @@ class NativeTensorAdapter:
             raise ValueError("Native history limit must be positive")
         self.history_limit = history_limit
         self.typed_rows = typed_rows
+        self.raw_graph_features = raw_graph_features
 
     def encode_input(self, name: str, spec: Any, encode_tokens: Any, boundaries: Any) -> Any:
         """Reuse fitted kumo.pytorch token encoding, constructing final event axes once.
@@ -407,7 +409,7 @@ class NativeTensorAdapter:
         """Bind features and availability to delivered source identities and edges."""
         payload = delivered.inputs["graph"]
         nodes, columns, clocks = {}, {}, {}
-        projected = self.source.graph_numeric
+        projected = None if self.raw_graph_features else self.source.graph_numeric
         tables = {
             table.name: table
             for table in self.source.tables
@@ -421,12 +423,8 @@ class NativeTensorAdapter:
                 else AVAILABLE_US
             )
             node = payload["nodes"].get(name)
-            raw_numeric = projected is None or self.typed_rows is not None
-            numeric = (
-                table.numeric
-                if projected is None or self.typed_rows is not None
-                else projected[name]
-            )
+            numeric = table.numeric if projected is None else projected[name]
+            pairs = projected is None or self.typed_rows is not None
             if node is None:
                 node = {
                     "ids": torch.empty(0, dtype=torch.long),
@@ -459,8 +457,8 @@ class NativeTensorAdapter:
                 if bool((observed & torch.isfinite(raw_values) & ~torch.isfinite(values)).any()):
                     raise SchemaError(f"{name}.{column}: graph value overflows float32")
                 finite = observed & torch.isfinite(values)
-                feature = f"value:{alias}" if raw_numeric else alias
-                if not raw_numeric and not bool(finite.all()):
+                feature = f"value:{alias}" if pairs else alias
+                if projected is not None and not bool(finite.all()):
                     raise SchemaError(
                         f"{name}.{column}: explicit graph features must be finite and present"
                     )
@@ -468,7 +466,7 @@ class NativeTensorAdapter:
                     "values": values.masked_fill(~finite, 0),
                     "valid": torch.ones_like(finite),
                 }
-                if raw_numeric:
+                if pairs:
                     features[f"present:{alias}"] = {
                         "values": finite.float(),
                         "valid": torch.ones_like(finite),

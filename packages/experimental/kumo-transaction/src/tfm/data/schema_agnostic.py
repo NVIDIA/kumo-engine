@@ -67,7 +67,7 @@ class TypedGraphRows:
 def embed_schema_text(texts: list[str]) -> Tensor:
     """Apply a fixed text model to each string independently without fitting."""
     require_extra("huggingface", "transformers")
-    from transformers import AutoModel, AutoTokenizer
+    from transformers import AutoModel, AutoTokenizer  # type: ignore[import-not-found]
 
     with torch.random.fork_rng(devices=[]):
         model = AutoModel.from_pretrained(TEXT_MODEL, revision=TEXT_REVISION).eval()
@@ -125,6 +125,7 @@ def prepare_typed_graph(
     directory: Path,
     *,
     embed_text: Callable[[list[str]], Tensor] | None = None,
+    use_table_features: bool = False,
 ) -> TypedGraphRows:
     """Prepare raw input features from a normalized, allowlisted source.
 
@@ -155,6 +156,12 @@ def prepare_typed_graph(
     )
     for i, table in enumerate(tables):
         parquet = pq.ParquetFile(source.files[table.name])
+        if source.graph_numeric is not None and not use_table_features:
+            fields[table.name] = tuple(
+                (token(f"{table.name}: {alias.replace('_', ' ')}"), NUMBER)
+                for alias in source.graph_numeric[table.name]
+            )
+            continue
         extra = [
             (alias, column, _kind(parquet.schema_arrow.field(column).type))
             for mapping in (table.categorical, table.text)

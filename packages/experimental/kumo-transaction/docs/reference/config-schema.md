@@ -261,6 +261,8 @@ Blueprint v2. `time_features` reads named `batch.events` arrays.
 For native graph-only recipes, `encoder_type: schema_agnostic` selects shared
 typed row and relation layers for FutureSubgraph pretraining or frozen binary
 downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/README.md#schema-agnostic-graph-encoding).
+`schema_agnostic_fields: projected` preserves declared graph-only projections;
+`table` opts into the source's raw typed table feature allowlists.
 The default uses the direct Kumo Engine implementation, no substitute.
 `GraphBuildContext` is the same public schema/encoder context passed to a
 user model factory and to built-ins.

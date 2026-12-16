@@ -49,7 +49,7 @@ class _RowEncoder(nn.Module):
         self.text_decoder = nn.Linear(ROW_WIDTH, text_width, bias=False)
 
     def cells(
-        self, raw: Tensor, present: Tensor, kinds: Tensor, projected_text: Tensor
+        self, raw: Tensor, present: Tensor, kinds: Tensor, semantic: Tensor
     ) -> tuple[Tensor, tuple[Tensor, Tensor, Tensor]]:
         number = raw.masked_fill(kinds != NUMBER, 0).float()
         fraction, exponent = torch.frexp(number)
@@ -73,10 +73,12 @@ class _RowEncoder(nn.Module):
             dim=-1,
         )
         text_ids = raw.masked_fill(kinds != TEXT, 0).long()
+        unique, inverse = torch.unique(text_ids, return_inverse=True)
+        text = self.text(semantic[unique])[inverse]
         values = torch.where(
             (kinds == NUMBER)[:, None],
             self.number(numeric),
-            torch.where((kinds == DATE)[:, None], self.date(date), projected_text[text_ids]),
+            torch.where((kinds == DATE)[:, None], self.date(date), text),
         )
         return torch.where(present[:, :, None], values, self.missing[kinds]), (
             numeric,
@@ -220,7 +222,6 @@ class SchemaAgnosticGraphEncoder(nn.Module):
         ):
             raise ValueError("Graph batch differs from the typed graph specification")
         semantic = self.semantic
-        projected_text = self.rows.text(semantic)
         row_states, losses = [], []
         starts: dict[str, int] = {}
         offset = 0
@@ -237,7 +238,7 @@ class SchemaAgnosticGraphEncoder(nn.Module):
             kinds: Tensor = getattr(self, f"kinds_{i}")
             raw, present = matrix[:, 0::2], matrix[:, 1::2].bool()
             keys = self.rows.header(semantic[headers])
-            values, (numeric, text, date) = self.rows.cells(raw, present, kinds, projected_text)
+            values, (numeric, text, date) = self.rows.cells(raw, present, kinds, semantic)
             row_states.append(self.rows(keys, values))
             if reconstruct:
                 ids = torch.randperm(len(matrix), device=matrix.device)[:96]

@@ -135,6 +135,12 @@ maximum across roles. The pretraining loss adds masked-cell reconstruction
 to FutureSubgraph with weight 0.25. Checkpoint selection uses the full
 FutureSubgraph validation loss.
 
+With a source that declares graph-only projections, the encoder uses those
+columns by default. Set `schema_agnostic_fields: table` to opt into all
+allowlisted table features for the same graph tables. For categorical KL,
+declare date fields in the text input allowlist so categorical targets use
+the supported string, boolean, and integer columns.
+
 Use `uv sync --extra kumo --extra huggingface` for this option. The first run
 loads the pinned E5 checkpoint through the Hugging Face cache and encodes strings
 locally. This preset uses six recent-neighbor hops, a 30-day forecast, and
@@ -149,6 +155,7 @@ model:
     granularity:
       type: gnn_encoder
       encoder_type: schema_agnostic
+      schema_agnostic_fields: table
       hidden_size: 512
       depth: 6
       fanout: 10

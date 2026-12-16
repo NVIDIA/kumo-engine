@@ -41,7 +41,6 @@ from tfm.data.native_inputs import Mode, NativeInputs
 from tfm.data.native_targets import NativeFutureTargets
 from tfm.data.native_validation import require_training_amount, validate_graph_policy
 from tfm.data.relational_batches import RelationalBatch
-from tfm.data.schema_agnostic import prepare_typed_graph
 from tfm.data.splits.temporal import parse_duration, parse_timestamp
 from tfm.evaluation.fraud.baselines import fit_predict_probe
 from tfm.evaluation.fraud.metrics import classification_metrics
@@ -250,7 +249,7 @@ def run_command(
         amount_key=config.data.amount_field,
         features=config.features,
         graph_only=not needs_history,
-        raw_graph_features=schema_agnostic,
+        schema_agnostic_fields=gran.schema_agnostic_fields if schema_agnostic else None,
     ) as inputs:
         if payload is not None:
             if payload["metadata"].get("format") != "tfm.source-native-experiment.v1" or payload[
@@ -302,12 +301,9 @@ def run_command(
             if table.role == "input"
             and (source.graph_numeric is None or table.name in source.graph_numeric)
         ]
-        typed_rows = None
-        if schema_agnostic:
-            typed_started = time.perf_counter()
-            typed_rows = prepare_typed_graph(inputs.source, inputs.directory / "typed-rows")
+        typed_rows = inputs.typed_rows
+        if typed_rows is not None:
             graph_tables.sort(key=lambda table: table.name)
-            inputs.preparation_seconds["typed_graph_rows"] = time.perf_counter() - typed_started
         names = {table.name for table in graph_tables}
         relations = [
             (role.parent, role.name, role.child)
@@ -453,7 +449,6 @@ def run_command(
                 require_labels=require_labels,
                 sharing=sharing,
                 hop_trim=gran.trim,
-                typed_rows=typed_rows,
             )
 
         graph_stage = None
@@ -499,7 +494,6 @@ def run_command(
                             sharing=config.data.training_graphs,
                             hop_trim=gran.trim,
                             decorate=targets,
-                            typed_rows=typed_rows,
                         ),
                         inputs.batches(
                             ssl_validation,
@@ -507,7 +501,6 @@ def run_command(
                             batch_size=config.training.batch_size,
                             hop_trim=gran.trim,
                             decorate=targets,
-                            typed_rows=typed_rows,
                         ),
                         config.training,
                         seed=config.seed,
