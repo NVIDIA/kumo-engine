@@ -969,3 +969,41 @@ def test_truncated_result_is_typed_refusal(tmp_path):
     with pytest.raises(RecordRemovalError) as error:
         RecordRemovalResult.load(path)
     assert error.value.code == 'invalid_result'
+
+
+@pytest.mark.parametrize('accelerator,workers,threads', [('auto', 1, 1),
+                                                         ('cpu', 2, 1),
+                                                         ('cpu', 1, 2),
+                                                         ('cluster', 1, 1)])
+def test_retention_runtime_config_is_typed(monkeypatch, accelerator, workers,
+                                           threads):
+    trainer = object.__new__(kumo.Trainer)
+    trainer._accelerator = accelerator
+    previous = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        with pytest.raises(RecordRemovalError) as error:
+            if accelerator == 'cluster':
+                from kumo.engine import _compute_cluster
+                monkeypatch.setattr(_compute_cluster, 'compute_cluster',
+                                    lambda: object())
+                trainer._predict(cast(Any, None), snapshot=cast(Any, None),
+                                 retain_removal_inputs=True)
+            else:
+                trainer.predict(retain_removal_inputs=True, num_workers=workers)
+        assert error.value.code == 'unsupported_runtime'
+    finally:
+        torch.set_num_threads(previous)
+
+
+@pytest.mark.parametrize('artifact', ['evidence', 'result'])
+def test_export_preserves_other_retained_bundle(evidence, tmp_path, artifact):
+    retained = RemovalEvidence.load(evidence)
+    other = retained.export(tmp_path / 'other-evidence')
+    exporting = retained if artifact == 'evidence' else RecordRemovalResult(
+        {'rows': []})
+    with pytest.raises(RecordRemovalError) as error:
+        exporting.export(other.root / 'nested-export')
+    assert error.value.code == 'protected_destination'
+    assert other.validate() == {'valid': True, 'records': 2}
+    assert retained.validate() == {'valid': True, 'records': 2}

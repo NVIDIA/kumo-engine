@@ -68,10 +68,20 @@ def _path(root, relative):
 
 
 def _export_destination(source, destination):
-    source, destination = Path(source).resolve(), Path(destination).resolve()
-    if destination.is_relative_to(source) or source.is_relative_to(destination):
-        raise RecordRemovalError('protected_destination',
-                                 'Export outside the source evidence tree')
+    destination = Path(destination).absolute()
+    resolved = destination.resolve()
+    for parent in resolved.parents:
+        if (parent / 'manifest.json').is_file() and (
+                parent / 'inventory.jsonl').is_file():
+            raise RecordRemovalError(
+                'protected_destination',
+                'Removal exports must stay outside retained evidence directories'
+            )
+    if source is not None:
+        source = Path(source).resolve()
+        if resolved.is_relative_to(source) or source.is_relative_to(resolved):
+            raise RecordRemovalError('protected_destination',
+                                     'Export outside the source evidence tree')
     return destination
 
 
@@ -252,18 +262,7 @@ class RecordRemovalResult:
 
     def export(self, path):
         """Write a new JSON file containing results and provenance, never weights."""
-        path = Path(path).absolute()
-        # Identify protected bundles from the destination, never from a loaded
-        # result's untrusted path metadata. This also covers resolved aliases.
-        for parent in path.resolve().parents:
-            if (parent / 'manifest.json').is_file() and (
-                    parent / 'inventory.jsonl').is_file():
-                raise RecordRemovalError(
-                    'protected_destination',
-                    'Removal exports must stay outside retained evidence directories'
-                )
-        if self._source_root is not None:
-            path = _export_destination(self._source_root, path)
+        path = _export_destination(self._source_root, path)
         payload = _json({
             'result': self.data,
             'sha256': hashlib.sha256(_json(self.data)).hexdigest()
