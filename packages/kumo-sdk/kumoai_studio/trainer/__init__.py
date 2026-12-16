@@ -11,7 +11,6 @@ from kumoapi.model_plan import (
     ModelArchitecturePlan,
     ModelPlan,
     GNNModelPlan,
-    GraphTransformerModelPlan,
 )
 from kumoai_studio.artifact_export import (
     ArtifactExportJob,
@@ -36,7 +35,6 @@ __all__ = [
     'ModelArchitecturePlan',
     'ModelPlan',
     'GNNModelPlan',
-    'GraphTransformerModelPlan',
     'Trainer',
     'TrainingJobResult',
     'TrainingJob',

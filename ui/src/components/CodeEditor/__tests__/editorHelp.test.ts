@@ -43,7 +43,7 @@ describe("bundled editor help", () => {
         ["YAML", "activation"],
         ["PQLANG_V2", "predict"],
         ["PQLANG_V2", "for each"],
-        ["YAML", "num_layers"]
+        ["YAML", "dropout"]
     ])("renders the bundled %s help for %s", (language, key) => {
         const hints = parseHintsFromMintlify(language, {});
         const entry = data.hints.find(
@@ -81,7 +81,7 @@ describe("bundled editor help", () => {
         );
         expect(hints.explicit_alias).toEqual(hints[registry.hints[0].key]);
         expect(
-            parseHintsFromMintlify("YAML", {}).gt_num_layers
+            parseHintsFromMintlify("YAML", {}).gnn_dropout
         ).toBeUndefined();
     });
 

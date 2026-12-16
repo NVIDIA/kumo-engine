@@ -1118,9 +1118,11 @@ def test_model_plan_validate_incompatible_option():
             has_train_table_time_col=False,
             run_mode=RunMode.FAST,
         )
-    # GraphTransformerModelPlan is not supported for link prediction
+    # GraphTransformerModelPlan is not supported for any task type
     for task_type in [
-            TaskType.STATIC_LINK_PREDICTION, TaskType.TEMPORAL_LINK_PREDICTION
+            TaskType.BINARY_CLASSIFICATION,
+            TaskType.STATIC_LINK_PREDICTION,
+            TaskType.TEMPORAL_LINK_PREDICTION,
     ]:
         plan = ModelPlan.from_default(
             task_type=task_type,
@@ -1135,10 +1137,8 @@ def test_model_plan_validate_incompatible_option():
                 num_layers=[2],
             )
         ]
-        with pytest.raises(
-                ValueError,
-                match=r"GraphTransformer models are not supported for "
-                r"Link Prediction"):
+        with pytest.raises(ValueError,
+                           match=r"GraphTransformer models are not supported"):
             plan.validate(
                 task_type=task_type,
                 query_type=QueryType.STATIC,
@@ -1159,7 +1159,10 @@ def test_model_plan_validate_incompatible_option():
             channels=[16],
             aggregation=[['sum', 'mean']],
         ),
-        GraphTransformerModelPlan(channels=[16]),
+        GNNModelPlan(
+            channels=[32],
+            aggregation=[['sum']],
+        ),
     ]
     plan.model_architecture.aggregation = [['sum', 'mean']]
     plan.model_architecture.channels = [16]
@@ -1169,10 +1172,11 @@ def test_model_plan_validate_incompatible_option():
         has_train_table_time_col=False,
         run_mode=RunMode.FAST,
     )
-    assert len(warnings) == 3
+    assert len(warnings) == 4
     assert "deprecated 'model_architecture.channels" in warnings[0].message
     assert "deprecated 'model_architecture.aggregation" in warnings[1].message
     assert "deprecated 'model_architecture.channels" in warnings[2].message
+    assert "deprecated 'model_architecture.aggregation" in warnings[3].message
 
     # Setting `forecast_length` for incompatible task:
     plan = ModelPlan.from_default(
@@ -1511,7 +1515,7 @@ def test_model_plan_validate_models():
     assert len(errors) == 0
     assert len(warnings) == 0
 
-    # Error: GT are not for link pred
+    # Error: GT are not supported
     plan.model_architecture.model = [
         GraphTransformerModelPlan(
             channels=[16],
@@ -1521,21 +1525,7 @@ def test_model_plan_validate_models():
     errors, warnings = validate_plan(plan)
     assert len(errors) == 1
     assert len(warnings) == 0
-    assert "Link Prediction" in str(errors[0])
-
-    # Error: channels is not divisible by num_heads, GT are not for link pred
-    plan.model_architecture.model = [
-        GraphTransformerModelPlan(
-            channels=[16],
-            num_heads=[3],
-            num_layers=[1],
-            dropout=[0.1],
-        ),
-    ]
-    errors, warnings = validate_plan(plan)
-    assert len(errors) == 2
-    assert len(warnings) == 0
-    assert "must be divisible" in str(errors[0])
+    assert "GraphTransformer models are not supported" in str(errors[0])
 
     # Error: Warning about large number of aggregation operators
     plan.model_architecture.model = [
@@ -1549,7 +1539,7 @@ def test_model_plan_validate_models():
     assert len(warnings) == 1
     assert "aggregation" in str(warnings[0])
 
-    # GT are not for link pred, everything else is good
+    # GT are not supported, everything else is good
     plan.model_architecture.model = [
         GraphTransformerModelPlan(
             channels=[16, 32],
@@ -1565,7 +1555,7 @@ def test_model_plan_validate_models():
     errors, warnings = validate_plan(plan)
     assert len(errors) == 1
     assert len(warnings) == 0
-    assert "Link Prediction" in str(errors[0])
+    assert "GraphTransformer models are not supported" in str(errors[0])
 
 
 def test_model_plan_serialization():
@@ -1607,7 +1597,7 @@ def test_model_plan_serialization():
     )
     assert len(errors) == 1
     assert len(warnings) == 0
-    assert "Link Prediction" in str(errors[0])
+    assert "GraphTransformer models are not supported" in str(errors[0])
 
 
 @pytest.mark.parametrize('max_steps, expected', [

@@ -593,10 +593,10 @@
             "language": "YAML",
             "key": "dropout",
             "aliases": [],
-            "configuredKeys": ["gt_dropout"],
+            "configuredKeys": ["gnn_dropout"],
             "title": "dropout",
             "syntax": "dropout: <list[float]>",
-            "description": "Lists candidate GraphTransformer dropout rates. Each rate is at least 0 and less than 1. GraphTransformer supports node prediction tasks.",
+            "description": "Lists candidate GNN dropout rates. Each rate is at least 0 and less than 1.",
             "highlightType": "keyword",
             "format": "markdown"
         },
@@ -944,28 +944,6 @@
         },
         {
             "language": "YAML",
-            "key": "num_heads",
-            "aliases": [],
-            "configuredKeys": ["gt_num_heads"],
-            "title": "num_heads",
-            "syntax": "num_heads: <list[int]>",
-            "description": "Lists candidate numbers of attention heads in GraphTransformer. Each value is between 1 and 32. GraphTransformer supports node prediction tasks.",
-            "highlightType": "keyword",
-            "format": "markdown"
-        },
-        {
-            "language": "YAML",
-            "key": "num_layers",
-            "aliases": [],
-            "configuredKeys": ["gt_num_layers"],
-            "title": "num_layers",
-            "syntax": "num_layers: <list[int]>",
-            "description": "Lists candidate numbers of GraphTransformer layers. Each value is between 1 and 12. GraphTransformer supports node prediction tasks.",
-            "highlightType": "keyword",
-            "format": "markdown"
-        },
-        {
-            "language": "YAML",
             "key": "num_neighbors",
             "aliases": [],
             "configuredKeys": ["num_neighbors"],
@@ -1011,17 +989,6 @@
             "highlightType": "keyword",
             "format": "markdown",
             "documentationUrl": "https://docs.nvidia.com/sdgm/kumo-engine/1.0.0/user-code-guide/train-a-model/model-plan-guide#link-prediction-and-embeddings"
-        },
-        {
-            "language": "YAML",
-            "key": "positional_encodings",
-            "aliases": [],
-            "configuredKeys": ["gt_positional_encodings"],
-            "title": "positional_encodings",
-            "syntax": "positional_encodings: <list[list[hop | random_gnn]]>",
-            "description": "Lists combinations of hop and random_gnn positional encodings for GraphTransformer. GraphTransformer supports node prediction tasks.",
-            "highlightType": "keyword",
-            "format": "markdown"
         },
         {
             "language": "YAML",

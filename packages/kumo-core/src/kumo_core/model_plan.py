@@ -2090,19 +2090,9 @@ class GraphTransformerModelPlan(api.GraphTransformerModelPlan, PlanMixin):
             target_to_entity_paths,
             has_train_table_weight_col,
         )
-
-        for num_head in self.num_heads:
-            for channels in self.channels:
-                if channels % num_head != 0:
-                    errors.append(
-                        ValueError(f"'channels' must be divisible by "
-                                   f"'num_heads' (got {channels} and "
-                                   f"{num_head})"))
-
-        if task_type.is_link_pred:
-            errors.append(
-                ValueError("GraphTransformer models are not supported for "
-                           "Link Prediction tasks."))
+        errors.append(
+            ValueError("GraphTransformer models are not supported. Use "
+                       "GNNModelPlan in 'model_architecture.model' instead."))
         return errors, warnings
 
     @classmethod
@@ -2394,11 +2384,6 @@ class ModelArchitecturePlan(api.ModelArchitecturePlan, PlanMixin):
                 GNNModelPlan(
                     channels=[128, 256],
                     aggregation = [[AggregationType.MEAN]],
-                    ...
-                ),
-                GraphTransformerModelPlan(
-                    channels=[64, 128],
-                    num_layers=[2, 4],
                     ...
                 ),
             ]
