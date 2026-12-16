@@ -65,9 +65,17 @@ def test_subset_is_independent_and_empty_is_valid():
     np.testing.assert_allclose(subset.scores['raw_change'], full.scores['raw_change'][:len(keys)], atol=1e-12, rtol=1e-12)
     empty = estimator.estimate(trace, {}, protected, complete=False)
     assert empty.owners == [] and empty.scores['raw_change'].size == 0
+    full_diag = estimator.estimate(trace, owners, protected, diagnostics=True)
+    subset_diag = estimator.estimate(trace, {k: owners[k] for k in keys}, protected, complete=False, diagnostics=True)
+    assert 'tie_channels_distinct_records' not in subset_diag.diagnostics
+    for key, values in full_diag.diagnostics.items():
+        if np.issubdtype(values.dtype, np.integer):
+            np.testing.assert_array_equal(subset_diag.diagnostics[key], values[:len(keys)])
+        else:
+            np.testing.assert_allclose(subset_diag.diagnostics[key], values[:len(keys)], atol=1e-12, rtol=1e-12)
 
 
-@pytest.mark.parametrize('malformation', ['missing', 'protected', 'outside', 'duplicate', 'empty'])
+@pytest.mark.parametrize('malformation', ['missing', 'protected', 'outside', 'duplicate', 'empty', 'fractional', 'string', 'boolean', 'protected_fractional'])
 def test_bad_ownership_is_explicit(malformation):
     _, _, owners, protected, trace, _ = case()
     broken = dict(owners)
@@ -79,6 +87,12 @@ def test_bad_ownership_is_explicit(malformation):
         broken['bad'] = [('a', 100000)]
     elif malformation == 'duplicate':
         broken['duplicate'] = broken[next(iter(broken))]
+    elif malformation in ('fractional', 'string', 'boolean'):
+        key = next(iter(broken))
+        table, row = broken[key][0]
+        broken[key] = [(table, {'fractional': row + 0.75, 'string': str(row), 'boolean': True}[malformation])]
+    elif malformation == 'protected_fractional':
+        protected = [('a', 0.75)]
     else:
         broken['empty'] = []
     with pytest.raises(ValueError):

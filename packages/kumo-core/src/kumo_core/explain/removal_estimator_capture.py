@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import math
+import operator
 from collections import defaultdict
 from dataclasses import dataclass, field
 
@@ -364,7 +365,7 @@ def _norm_params(norm, kind):
 
 
 def _apply_norm(x, kind, weight, bias, eps, mean, var):
-    """Eval-mode Engine norm; used only to verify captured primals bitwise."""
+    """Eval-mode normalization for capture verification and finite endpoints."""
     if kind is None:
         return x
     if kind == "layer_norm":
@@ -749,7 +750,7 @@ def _check_fused_blocks(aggr, declared, edge):
 
 
 def reducer_diag_keys(aggr):
-    """Per-owner integer diagnostics that the reducers in ``aggr`` add to C1."""
+    """Per-owner integer diagnostics for supported reducers."""
     keys = ()
     if "min" in aggr:
         keys += ("min_value_changes", "min_tied_winner_removed_same_value")
@@ -1290,7 +1291,7 @@ def _seg(values, index, size, reduce):
     return out
 
 
-def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
+def _propagate(trace, plan, removed, diag):
     """Batch tangent propagation for removal masks ``removed`` [B, total]."""
     offsets, _, reach, members = plan
     B = removed.size(0)
@@ -1326,10 +1327,7 @@ def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
             rem_dst = removed[:, offsets[t] + dst]
             act_src = idxmap[s][:, src] >= 0
             ok = reach[i][t][dst].unsqueeze(0)
-            if membership == "retained":
-                key_edge = (act_src | rem_src) & ~rem_dst & ok
-            else:
-                key_edge = (act_src | (rem_src & ~rem_dst)) & ok
+            key_edge = (act_src | rem_src) & ~rem_dst & ok
             kb, ke = key_edge.nonzero(as_tuple=True)
             if kb.numel() == 0:
                 continue
@@ -1342,7 +1340,7 @@ def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
             pb, pu = kb[pk], src[pe]
             rem_m = removed[pb, offsets[s] + pu]
             alive_s = ~rem_m
-            alive_t = alive_s if membership == "retained" else torch.ones_like(alive_s)
+            alive_t = alive_s
             hv = lt.h[s][pu].to(F64)
             j = idxmap[s][pb, pu]
             dv = torch.zeros(len(pb), d, dtype=F64)
@@ -1367,7 +1365,7 @@ def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
                 elif kind == "mean":
                     c_all = _seg(ones, pk, K, "sum")
                     c_alive = _seg(ones * alive_s.unsqueeze(1), pk, K, "sum")
-                    c_t = c_alive if membership == "retained" else c_all
+                    c_t = c_alive
                     T = _seg(dv * alive_t.unsqueeze(1), pk, K, "sum") / c_t.clamp(min=1)
                     m_all = _seg(hv, pk, K, "sum") / c_all.clamp(min=1)
                     m_alive = _seg(
@@ -1400,39 +1398,20 @@ def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
                         torch.isinf(g_alive), torch.zeros_like(g_alive), g_alive
                     )
                     dA = (g_all - g_alive0) * sk
-                    g_t = g_alive if membership == "retained" else g_all
+                    g_t = g_alive
                     win = alive_t.unsqueeze(1) & (hs == g_t[pk])
-                    if tie == "min":
-                        T = _seg(
-                            torch.where(win, ds, torch.tensor(math.inf, dtype=F64)),
-                            pk,
-                            K,
-                            "amin",
-                        )
-                        T = torch.where(torch.isinf(T), torch.zeros_like(T), T)
-                    else:
-                        pos = (
-                            torch.arange(len(pk), dtype=F64).unsqueeze(1).expand(-1, d)
-                        )
-                        firstpos = _seg(
-                            torch.where(win, pos, torch.tensor(math.inf, dtype=F64)),
-                            pk,
-                            K,
-                            "amin",
-                        )
-                        has = ~torch.isinf(firstpos)
-                        T = torch.zeros(K, d, dtype=F64)
-                        if has.any():
-                            r, c = has.nonzero(as_tuple=True)
-                            T[r, c] = ds[firstpos[r, c].long(), c]
+                    T = _seg(
+                        torch.where(win, ds, torch.tensor(math.inf, dtype=F64)),
+                        pk,
+                        K,
+                        "amin",
+                    )
+                    T = torch.where(torch.isinf(T), torch.zeros_like(T), T)
                     if diag is not None:
                         _max_diag(
                             diag,
                             kb,
                             pk,
-                            pb,
-                            pe,
-                            pu,
                             K,
                             hs,
                             g_all,
@@ -1440,8 +1419,6 @@ def _propagate(trace, plan, removed, owner_of, membership, tie, diag):
                             win,
                             rem_m,
                             shock,
-                            owner_of,
-                            offsets[s],
                             kind,
                         )
                     if kind == "min":
@@ -1561,9 +1538,6 @@ def _max_diag(
     diag,
     kb,
     pk,
-    pb,
-    pe,
-    pu,
     K,
     hv,
     g_all,
@@ -1571,11 +1545,9 @@ def _max_diag(
     win,
     rem_m,
     shock,
-    owner_of,
-    off,
     kind="max",
 ):
-    """Tie, winner-change and distinct-physical-record tie counts on touched keys.
+    """Occurrence tie and winner-change counts on touched keys.
 
     ``hv`` is negated for ``kind='min'``; tie counts cover both extrema reducers,
     while value-change counts use the reducer's own keys when present.
@@ -1585,13 +1557,6 @@ def _max_diag(
     n_t = _seg(win.to(F64), pk, K, "sum")
     diag["tie_channels_original"].index_add_(0, kb, (n_all > 1).sum(1))
     diag["tie_channels_transport"].index_add_(0, kb, (n_t > 1).sum(1))
-    own = owner_of[off + pu].to(F64).unsqueeze(1).expand_as(hv)
-    big = torch.tensor(math.inf, dtype=F64)
-    lo = _seg(torch.where(win, own, big), pk, K, "amin")
-    hi = _seg(torch.where(win, own, -big), pk, K, "amax")
-    diag["tie_channels_distinct_records"].index_add_(
-        0, kb, ((n_t > 1) & (lo != hi)).sum(1)
-    )
     sk = shock.unsqueeze(1)
     dropped = sk & (g_alive < g_all)
     removed_winner = _seg((win_all & rem_m.unsqueeze(1)).to(F64), pk, K, "sum") > 0
@@ -1610,7 +1575,6 @@ DIAG_INT = (
     "max_tied_winner_removed_same_value",
     "tie_channels_original",
     "tie_channels_transport",
-    "tie_channels_distinct_records",
     "returning_rows",
     "active_rows",
 )
@@ -1636,8 +1600,17 @@ class Explanation:
         return out
 
 
+def _local_row(value):
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("occurrence row must be an integer")
+    try:
+        return operator.index(value)
+    except TypeError as error:
+        raise ValueError("occurrence row must be an integer") from error
+
+
 def _protected_occurrences(trace, supplied):
-    protected = {(t, int(i)) for t, i in supplied if t in trace.num_nodes}
+    protected = {(t, _local_row(i)) for t, i in supplied if t in trace.num_nodes}
     # Removing any query seed changes the native scoring batch and may make
     # the packer promote another occurrence into its seed prefix.
     protected.update((trace.seed[0], i) for i in range(trace.seed_batch_size))
@@ -1662,7 +1635,7 @@ def _first_order(
     owner_of = torch.full((total,), -1, dtype=torch.long)
     occ = []
     for n, owner in enumerate(owners):
-        items = sorted({(t, int(i)) for t, i in owner_occurrences[owner]})
+        items = sorted({(t, _local_row(i)) for t, i in owner_occurrences[owner]})
         if not items:
             raise ValueError(f"owner {owner!r} has no occurrences")
         g = []
@@ -1686,9 +1659,6 @@ def _first_order(
         raise ValueError(
             f"{len(unlisted_unprotected)} unprotected occurrences belong to no listed owner"
         )
-    # Each unlisted or protected occurrence counts as its own physical record in tie diagnostics.
-    owner_of_tie = owner_of.clone()
-    owner_of_tie[unlisted] = len(owners) + torch.arange(len(unlisted))
     n = len(owners)
     scores = np.zeros(n)
     integer_keys = (*DIAG_INT, *reducer_diag_keys(trace.aggr))
@@ -1704,7 +1674,7 @@ def _first_order(
             removed[k - lo, occ[k]] = True
         diag = ({k: torch.zeros(hi-lo, dtype=diagnostics[k].dtype)
                  for k in (*integer_keys, *DIAG_FLOAT)} if _diagnostics else None)
-        values = _propagate(trace, plan, removed, owner_of_tie, "retained", "min", diag)
+        values = _propagate(trace, plan, removed, diag)
         scores[lo:hi] = values.numpy()
         if diag is not None:
             for k in (*integer_keys, *DIAG_FLOAT):
@@ -1717,7 +1687,7 @@ def _first_order(
         owners=owners, scores={"first_order": scores},
         diagnostics={k: v.numpy() for k, v in diagnostics.items()} if _diagnostics else {},
         summary={"owners": n, "all_finite": True},
-    )
+    ), occ
 
 
 def _occ_name(offsets, trace, g):
@@ -1737,41 +1707,3 @@ def _removed_destinations(trace, plan, occ):
             if loc < lt.n_dst[t] and bool(reach[i][t][loc]):
                 count += 1
     return count
-
-
-def _tie_census(trace, plan, owner_of):
-    """Global max-tie prevalence over every FK destination group and channel."""
-    offsets = plan[0]
-    out = {"layers": []}
-    if "max" not in trace.aggr:
-        return out
-    for i, lt in enumerate(trace.layers):
-        groups = channels = ties = distinct = 0
-        for edge, e in lt.edges.items():
-            if edge in trace.gather or e.size(1) == 0:
-                continue
-            s, _, t = edge
-            src, dst = e
-            hv = lt.h[s][src].to(F64)
-            n_t = lt.n_dst[t]
-            g = _seg(hv, dst, n_t, "amax")
-            win = hv == g[dst]
-            nw = _seg(win.to(F64), dst, n_t, "sum")
-            present = torch.bincount(dst, minlength=n_t) > 0
-            own = owner_of[offsets[s] + src].to(F64).unsqueeze(1).expand_as(hv)
-            big = torch.tensor(math.inf, dtype=F64)
-            lo = _seg(torch.where(win, own, big), dst, n_t, "amin")
-            hi = _seg(torch.where(win, own, -big), dst, n_t, "amax")
-            groups += int(present.sum())
-            channels += int(present.sum()) * hv.size(1)
-            ties += int(((nw > 1) & present.unsqueeze(1)).sum())
-            distinct += int(((nw > 1) & (lo != hi) & present.unsqueeze(1)).sum())
-        out["layers"].append(
-            {
-                "groups": groups,
-                "channels": channels,
-                "tie_channels": ties,
-                "distinct_record_tie_channels": distinct,
-            }
-        )
-    return out

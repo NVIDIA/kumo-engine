@@ -73,11 +73,11 @@ def make_module(width, aggr, post, dtype, seed, meta=META):
     return SimpleNamespace(model=model, head=head, entity_table_name="a")
 
 
-def random_sample(width, dtype, seed, pools=(4, 5), unique=False):
+def random_sample(width, dtype, seed, pools=(4, 5)):
     """A sampled-tree cut mirroring native hop/block ordering, with duplicate owners.
 
     Child at hop h sampled from its parent: child->parent message in block h,
-    parent->child reverse message in block h+1 (dropped beyond 3).  Hop-3 b
+    parent->child reverse message in block h+1 (dropped beyond 3).  Hop-3 a
     records are FK parents of hop-2 c records (message is a rev gather).
     """
     g = torch.Generator().manual_seed(seed)
@@ -131,8 +131,6 @@ def random_sample(width, dtype, seed, pools=(4, 5), unique=False):
         for new, old in enumerate(o):
             pk, hop = nodes[t][old]
             vec = feats[t][pk].clone()
-            if unique:
-                vec += 1e-3 * torch.randn(width, generator=g, dtype=F64)
             rows.append(vec)
             owners.setdefault((t, pk), []).append((t, new))
         x[t] = (

@@ -29,6 +29,7 @@ Do not apply the calibrator to a raw difference.
 
 Diagnostics are omitted by default.
 Pass `diagnostics=True` for transport and curvature diagnostics; this does not change the returned estimates.
+Tie diagnostics count sampled occurrences; they do not infer distinct physical identities for unlisted records.
 For a subset, provide only the selected owners with `complete=False`, retaining every occurrence of each selected owner.
 The default `complete=True` checks that every unprotected occurrence has an owner.
 An empty subset returns empty results.
