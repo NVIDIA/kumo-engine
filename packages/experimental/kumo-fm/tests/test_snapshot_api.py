@@ -20,6 +20,7 @@ from kumo.fm._snapshot import (
     _schema_view,
     _selected_graph,
     _target_horizon,
+    _validate_external_target,
 )
 from kumo.pytorch import api
 
@@ -70,13 +71,123 @@ def test_schema_alias_projection_and_target_window():
     assert projections == {"orders": ["order_id", "amount"], "users": ["user_id"]}
     assert {item.field for item in fields["orders"].fields} == {
         "order_id", "amount", "at", "user_id"}
-    with pytest.raises(ValueError, match="uniformly into timeless"):
-        reverse_layer = api.GraphLayer((api.GraphSample(
-            "alias", direction="reverse", fanout=2, strategy="recent"),))
-        reverse_sample = api.SampleSpec(
-            entity=api.EntitySpec("orders"),
-            neighborhoods={"history": api.NeighborhoodSpec((reverse_layer,))})
-        _selected_graph(schema(), reverse_sample, {"orders": [], "users": []}, bundle)
+    # Child -> parent FK-to-PK lookup into timeless users is deterministic and accepted.
+    parent_lookup_layer = api.GraphLayer((api.GraphSample(
+        "alias", direction="reverse", fanout=2, strategy=None),))
+    parent_lookup_sample = api.SampleSpec(
+        entity=api.EntitySpec("orders"),
+        neighborhoods={"history": api.NeighborhoodSpec((parent_lookup_layer,))})
+    result = _selected_graph(schema(), parent_lookup_sample, {"orders": [], "users": []}, bundle)
+    assert result[2] == {"orders", "users"}
+
+
+def test_timeless_destination_validation_allows_parent_lookup_and_versioned_targets():
+    from types import SimpleNamespace
+
+    timeless_schema = api.DataSchema(
+        tables=(
+            api.TableSpec("users", "user_id", {"user_id": api.DType("int64")},
+                          time_column=api.NON_TEMPORAL),
+            api.TableSpec("profiles", "profile_id", {
+                "profile_id": api.DType("int64"), "user_id": api.DType("int64")},
+                time_column=api.NON_TEMPORAL),
+        ),
+        relations=(api.RelationSpec("profile_user", "profiles", "user_id", "users", "user_id"),),
+    )
+    # 1. Forward FK-to-PK lookup (profiles -> users) into timeless parent is accepted.
+    for strategy in (None, "uniform"):
+        fwd = api.SampleSpec(
+            entity=api.EntitySpec("profiles"),
+            neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+                api.GraphSample("profile_user", direction="forward", fanout=1, strategy=strategy),
+            )),))})
+        bundle = _schema_view(timeless_schema, fwd, {"profiles": [], "users": []})
+        assert _selected_graph(timeless_schema, fwd, {"profiles": [], "users": []}, bundle)[2] == {
+            "profiles", "users"}
+
+    # Explicit strategy="recent" into a timeless destination is refused.
+    fwd_recent = api.SampleSpec(
+        entity=api.EntitySpec("profiles"),
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("profile_user", direction="forward", fanout=1, strategy="recent"),
+        )),))})
+    bundle = _schema_view(timeless_schema, fwd_recent, {"profiles": [], "users": []})
+    with pytest.raises(ValueError, match="strategy 'recent' into timeless table users"):
+        _selected_graph(timeless_schema, fwd_recent, {"profiles": [], "users": []}, bundle)
+
+    # 2. Reverse 1-to-many hop (users -> profiles) into unversioned timeless table is refused.
+    for strategy in (None, "uniform", "recent"):
+        rev = api.SampleSpec(
+            entity=api.EntitySpec("users"),
+            neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+                api.GraphSample("profile_user", direction="reverse", fanout=2, strategy=strategy),
+            )),))})
+        bundle = _schema_view(timeless_schema, rev, {"users": [], "profiles": []})
+        with pytest.raises(ValueError, match="uniformly into timeless table profiles"):
+            _selected_graph(timeless_schema, rev, {"users": [], "profiles": []}, bundle)
+
+    for strategy in (None, "uniform"):
+        rev = api.SampleSpec(
+            entity=api.EntitySpec("users"),
+            neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+                api.GraphSample("profile_user", direction="reverse", fanout=2, strategy=strategy),
+            )),))})
+        bundle = _schema_view(timeless_schema, rev, {"users": [], "profiles": []})
+
+        # 3. Accepted when destination table is in engine.versioned_tables.
+        ver_table_engine = SimpleNamespace(
+            versioned_tables=frozenset({"profiles"}),
+            has_versioned_relation=lambda rel, direction, *, schema=None: False,
+        )
+        assert _selected_graph(
+            timeless_schema, rev, {"users": [], "profiles": []}, bundle, engine=ver_table_engine
+        )[2] == {"users", "profiles"}
+
+        # 4. Accepted when relation+direction is versioned on the engine (and schema is forwarded).
+        seen_schemas = []
+
+        def _has_ver_rel(rel, direction, *, schema=None):
+            seen_schemas.append(schema)
+            return (rel, direction) == ("profile_user", "reverse")
+
+        ver_rel_engine = SimpleNamespace(
+            versioned_tables=frozenset(),
+            has_versioned_relation=_has_ver_rel,
+        )
+        assert _selected_graph(
+            timeless_schema, rev, {"users": [], "profiles": []}, bundle, engine=ver_rel_engine
+        )[2] == {"users", "profiles"}
+        assert seen_schemas == [timeless_schema]
+
+    # Explicit strategy="recent" into versioned timeless destination is also refused.
+    rev_recent = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("profile_user", direction="reverse", fanout=2, strategy="recent"),
+        )),))})
+    bundle = _schema_view(timeless_schema, rev_recent, {"users": [], "profiles": []})
+    ver_table_engine = SimpleNamespace(
+        versioned_tables=frozenset({"profiles"}),
+        has_versioned_relation=lambda rel, direction, *, schema=None: False,
+    )
+    with pytest.raises(ValueError, match="strategy 'recent' into timeless table profiles"):
+        _selected_graph(
+            timeless_schema, rev_recent, {"users": [], "profiles": []}, bundle, engine=ver_table_engine
+        )
+
+    # 5. PK-on-left orientation still refuses parent -> unversioned timeless child hop.
+    pk_left = api.DataSchema(
+        tables=timeless_schema.tables,
+        relations=(api.RelationSpec("user_profile", "users", "user_id", "profiles", "user_id"),),
+    )
+    pk_left_child_hop = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("user_profile", direction="forward", fanout=2, strategy=None),
+        )),))})
+    bundle = _schema_view(pk_left, pk_left_child_hop, {"users": [], "profiles": []})
+    with pytest.raises(ValueError, match="uniformly into timeless table profiles"):
+        _selected_graph(pk_left, pk_left_child_hop, {"users": [], "profiles": []}, bundle)
 
 
 def test_context_labels_join_by_occurrence_id_across_batches():
@@ -279,3 +390,19 @@ def test_class_mapping_preserves_numeric_equality_and_python_class_names(values,
 def test_class_mapping_rejects_values_outside_exact_declared_classes(values, classes):
     with pytest.raises(ValueError, match="outside declared classes"):
         _class_labels(pa.array(values), classes)
+
+
+@pytest.mark.parametrize("dtype_name,classes", [
+    ("int64", {1.5: "yes", 1.0: "no"}),
+    ("int64", {"1": "a", 1: "b"}),
+    ("float64", {float("inf"): "a", 0.0: "b"}),
+    ("float64", {float("-inf"): "a", 0.0: "b"}),
+    ("float64", {float("nan"): "a", 0.0: "b"}),
+    ("float64", {"0.0": "a", 0.0: "b"}),
+    ("bool", {"0": "a", 0: "b"}),
+])
+def test_validate_external_target_rejects_lossy_or_non_finite_class_keys(dtype_name, classes):
+    with pytest.raises(ValueError, match="incompatible with ExternalTarget dtype"):
+        _validate_external_target(
+            api.ExternalTarget(api.DType(dtype_name)), "binary_classification", classes
+        )

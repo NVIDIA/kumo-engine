@@ -5,6 +5,7 @@
 """FM orchestration over an already indexed public PyTorch engine."""
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -29,11 +30,17 @@ class Context:
 
     A pair may include a third, explicit int64 occurrence ID. Repeated pairs
     remain distinct; omitted IDs are their zero-based positions in the split.
+
+    For ``ExternalTarget`` tasks, supply per-occurrence ``labels`` (in
+    occurrence order) and optionally ``label_known_at`` timestamps (or ``None``
+    entries to check ``anchor_time <= min(query.anchor_time)``).
     """
 
     entities: Iterable[int | str] = ()
     times: Iterable[date | datetime | str] = ()
     pairs: Iterable[tuple[int | str, date | datetime | str] | tuple[int | str, date | datetime | str, int]] = ()
+    labels: Iterable[object] | None = None
+    label_known_at: Iterable[date | datetime | str | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,24 @@ def _rows(population, split, key_dtype, max_instances=10000):
         seen.add(identifier)
         result.append({"instance_id": identifier, "entity_key": entity,
                        "anchor_time": instant})
+    if split == "context":
+        if population.labels is not None:
+            if isinstance(population.labels, (str, bytes)):
+                raise TypeError("Context labels must be an iterable of per-occurrence values")
+            labels = bounded(population.labels)
+            if len(labels) != len(result):
+                raise ValueError("Context labels length must match occurrences")
+            for row, label in zip(result, labels, strict=True):
+                row["label"] = label.as_py() if isinstance(label, pa.Scalar) else label
+        if population.label_known_at is not None:
+            if isinstance(population.label_known_at, (str, bytes)):
+                raise TypeError("Context label_known_at must be an iterable of per-occurrence timestamps")
+            known_at = bounded(population.label_known_at)
+            if len(known_at) != len(result):
+                raise ValueError("Context label_known_at length must match occurrences")
+            for row, known in zip(result, known_at, strict=True):
+                known = known.as_py() if isinstance(known, pa.Scalar) else known
+                row["label_known_at"] = None if known is None else timestamp(known)
     return result
 
 
@@ -167,7 +192,7 @@ def _target_horizon(value):
     return window.stop
 
 
-def _selected_graph(schema, sample, features, schema_view):
+def _selected_graph(schema, sample, features, schema_view, engine=None):
     from kumo.pytorch import api
     from kumo.pytorch.contract.sample import resolve_sample_types
 
@@ -178,6 +203,7 @@ def _selected_graph(schema, sample, features, schema_view):
     graph_name, neighborhood = next(iter(sample.neighborhoods.items()))
     frontier = {sample.entity.table}
     tables, relations = set(frontier), set()
+    versioned_tables = engine.versioned_tables if engine is not None else frozenset()
     if not neighborhood.layers:
         raise ValueError("FM requires at least one graph layer")
     for layer in neighborhood.layers:
@@ -193,10 +219,28 @@ def _selected_graph(schema, sample, features, schema_view):
             source, dest = (left, right) if step.direction == "forward" else (right, left)
             if source not in frontier:
                 raise ValueError(f"Unreachable graph layer: {source}")
-            if schema_view.tables[dest]["time_column"] is None:
-                raise ValueError(f"FM cannot sample uniformly into timeless table {dest}")
-            if step.strategy != "recent" or not step.fanout or step.fanout < 0:
+            if type(step.fanout) is not int or step.fanout <= 0:
                 raise ValueError("FM supports bounded recent graph sampling only")
+            if schema_view.tables[dest]["time_column"] is not None:
+                if step.strategy != "recent":
+                    raise ValueError("FM supports bounded recent graph sampling only")
+            else:
+                is_parent_lookup = (step.direction == "forward") != rel["parent_is_source"]
+                is_versioned = (
+                    dest in versioned_tables
+                    or (
+                        engine is not None
+                        and (
+                            engine.has_versioned_relation(step.relation, step.direction)
+                            if schema is None
+                            else engine.has_versioned_relation(step.relation, step.direction, schema=schema)
+                        )
+                    )
+                )
+                if not (is_parent_lookup or is_versioned):
+                    raise ValueError(f"FM cannot sample uniformly into timeless table {dest}")
+                if step.strategy != "uniform":
+                    raise ValueError(f"FM cannot use strategy {step.strategy!r} into timeless table {dest}")
             following.add(dest)
             tables.update((source, dest))
             relations.add(step.relation)
@@ -235,38 +279,131 @@ def _label_array(values):
     return values if isinstance(values, (pa.Array, pa.ChunkedArray)) else pa.array(np.asarray(values))
 
 
-def _class_labels(values, classes):
-    # Only the two declared class keys/names cross Python; labels stay columnar.
+def _class_keys(dtype, classes):
     keys, names = [], []
-    dtype = values.type
     for key in classes:
         if pa.types.is_string(dtype):
             if not isinstance(key, str):
                 continue
             normalized = key
         else:
+            raw = key.item() if isinstance(key, np.generic) else key
+            if isinstance(raw, (str, bytes)):
+                continue
             try:
-                numeric = key.real if isinstance(key, Complex) and key.imag == 0 else key
+                numeric = raw.real if isinstance(raw, Complex) and raw.imag == 0 else raw
                 if pa.types.is_boolean(dtype):
-                    if key not in (0, 1):
+                    if not isinstance(numeric, (bool, int, float)) or numeric not in (0, 1):
                         continue
-                    normalized = bool(key)
+                    normalized = bool(numeric)
                 elif pa.types.is_integer(dtype):
+                    if not isinstance(numeric, (bool, int, float)):
+                        continue
+                    if isinstance(numeric, float) and not math.isfinite(numeric):
+                        continue
                     normalized = int(numeric)
                 elif pa.types.is_floating(dtype):
+                    if not isinstance(numeric, (bool, int, float)):
+                        continue
                     normalized = float(numeric)
+                    if not math.isfinite(normalized):
+                        continue
                 else:
                     continue
                 normalized = pa.scalar(normalized, type=dtype).as_py()
             except (ValueError, TypeError, OverflowError):
                 continue
+            if pa.types.is_floating(dtype) and not math.isfinite(normalized):
+                continue
+            if normalized != raw:
+                continue
         if normalized in classes:
             keys.append(normalized)
             names.append(str(classes[normalized]))
+    return keys, names
+
+
+def _class_labels(values, classes):
+    # Only the two declared class keys/names cross Python; labels stay columnar.
+    dtype = values.type
+    keys, names = _class_keys(dtype, classes)
     indices = pc.index_in(values, value_set=pa.array(keys, type=dtype))
     if indices.null_count:
         raise ValueError("Context label is outside declared classes")
     return pc.take(pa.array(names, type=pa.string()), indices)
+
+
+def _validate_external_target(target_spec, task, classes):
+    arrow = target_spec.dtype.to_arrow()
+    if task == "regression":
+        if not (pa.types.is_floating(arrow) or pa.types.is_integer(arrow)):
+            raise ValueError(f"Regression ExternalTarget requires a numeric dtype, got {arrow}")
+        return arrow
+    if not (pa.types.is_boolean(arrow) or pa.types.is_integer(arrow)
+            or pa.types.is_floating(arrow) or pa.types.is_string(arrow)):
+        raise ValueError(
+            f"Binary classification ExternalTarget requires a bool, numeric, or string dtype, got {arrow}"
+        )
+    keys, _ = _class_keys(arrow, classes)
+    if len(keys) != len(classes) or len(set(keys)) != len(classes):
+        raise ValueError(
+            f"Binary classification classes {sorted(classes, key=repr)} are incompatible "
+            f"with ExternalTarget dtype {arrow}"
+        )
+    return arrow
+
+
+def _external_labels_array(seeds, *, target, dtype, task, classes):
+    null_ids = [seed["instance_id"] for seed in seeds if seed.get("label") is None]
+    if null_ids:
+        raise ValueError(
+            f"FM context target {target!r} is null for occurrence IDs {null_ids}; "
+            "context targets must be non-null for every occurrence"
+        )
+    raw = [seed["label"] for seed in seeds]
+    try:
+        if task == "regression":
+            for value in raw:
+                if isinstance(value, (bool, np.bool_)):
+                    raise ValueError(f"FM regression target {target!r} does not accept booleans: {value!r}")
+                if pa.types.is_integer(dtype):
+                    if not isinstance(value, (int, np.integer)):
+                        raise ValueError(f"FM context target {target!r} does not match {dtype}: {value!r}")
+                elif not isinstance(value, (int, float, np.integer, np.floating)):
+                    raise ValueError(f"FM context target {target!r} does not match {dtype}: {value!r}")
+            values = (pa.array([int(v) for v in raw], type=dtype) if pa.types.is_integer(dtype)
+                      else pa.array([float(v) for v in raw], type=dtype))
+            floats = pc.cast(values, pa.float64())
+            if not pc.all(pc.is_finite(floats)).as_py():
+                raise ValueError(f"FM context target {target!r} must contain finite numbers")
+            return floats
+        if pa.types.is_string(dtype):
+            if any(not isinstance(v, str) for v in raw):
+                raise ValueError(f"FM context target {target!r} expects string labels")
+            arr = pa.array(raw, type=pa.string())
+        elif pa.types.is_boolean(dtype):
+            normalized = []
+            for value in raw:
+                if isinstance(value, (bool, np.bool_)):
+                    normalized.append(bool(value))
+                elif isinstance(value, (int, np.integer)) and value in (0, 1):
+                    normalized.append(bool(value))
+                else:
+                    raise ValueError(f"FM context target {target!r} expects boolean labels: {value!r}")
+            arr = pa.array(normalized, type=pa.bool_())
+        elif pa.types.is_integer(dtype):
+            if any(not isinstance(v, (int, np.integer, bool, np.bool_)) for v in raw):
+                raise ValueError(f"FM context target {target!r} expects integer labels")
+            arr = pa.array([int(v) for v in raw], type=dtype)
+        else:
+            if any(not isinstance(v, (int, float, np.integer, np.floating, bool, np.bool_)) for v in raw):
+                raise ValueError(f"FM context target {target!r} expects numeric labels")
+            arr = pa.array([float(v) for v in raw], type=dtype)
+            if not pc.all(pc.is_finite(arr)).as_py():
+                raise ValueError(f"FM context target {target!r} must contain finite numbers")
+    except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError, TypeError) as error:
+        raise ValueError(f"Invalid external context labels for {target!r}: {error}") from error
+    return _class_labels(arr, classes)
 
 
 def _align_context_labels(parts, expected, *, target, classes):
@@ -300,9 +437,10 @@ def _align_context_labels(parts, expected, *, target, classes):
 class PreparedRequest:
     """Resolved anchors; every load call samples exactly once per included split."""
 
-    def __init__(self, loader, splits):
+    def __init__(self, loader, splits, *, external_labels=None):
         self._loader = loader
         self._splits = splits
+        self._external_labels = external_labels
         self._closed = False
 
     def __enter__(self):
@@ -317,7 +455,7 @@ class PreparedRequest:
     def load(self):
         if self._closed or self._loader._closed:
             raise RuntimeError("Prepared request or loader is closed")
-        return self._loader._load(self._splits)
+        return self._loader._load(self._splits, external_labels=self._external_labels)
 
 
 class _FMLoader:
@@ -343,7 +481,6 @@ class _FMLoader:
         self._entity = sample.entity.table
         self._key_type = self._schema_view.tables[self._entity]["columns"][
             self._schema_view.tables[self._entity]["primary_key"]]["dtype"]
-        self._horizon = _target_horizon(sample.targets[target])
         self._kind = task
         if self._kind == "regression":
             if classes is not None:
@@ -351,12 +488,24 @@ class _FMLoader:
             self._classes = None
             target_spec = _TargetSpec("float64")
         else:
-            if not isinstance(classes, dict) or len(classes) != 2 or len(set(classes.values())) != 2:
+            if (
+                not isinstance(classes, dict)
+                or len(classes) != 2
+                or len({str(value) for value in classes.values()}) != 2
+            ):
                 raise ValueError("Binary classification requires a two-entry raw-value to class-name map")
             self._classes = dict(classes)
             target_spec = _TargetSpec("string", tuple(str(value) for value in classes.values()))
+        declared_target = sample.targets[target]
+        self._external_target = isinstance(declared_target, api.ExternalTarget)
+        if self._external_target:
+            self._external_dtype = _validate_external_target(declared_target, self._kind, self._classes)
+            self._horizon = None
+        else:
+            self._external_dtype = None
+            self._horizon = _target_horizon(declared_target)
         graph_name, fields, tables, relations, projections = _selected_graph(
-            schema, sample, features, self._schema_view)
+            schema, sample, features, self._schema_view, engine=engine)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         if budgets is not None and not isinstance(budgets, Mapping):
@@ -371,22 +520,30 @@ class _FMLoader:
                                      relation_names=frozenset(relations), projections=projections, budgets=limits)
         self._stack = ExitStack()
         pk = self._schema_view.tables[self._entity]["primary_key"]
-        label_sample = api.SampleSpec(entity=sample.entity,
-                                      entity_values={pk: api.Field(pk)}, targets={target: sample.targets[target]})
-        label_batch = api.BatchSpec(inputs={"entity": api.Input(
-            api.EntitySource(), api.Fields((api.Encode(pk, api.Raw()),)), api.Separate())},
-            targets={"label": api.LabelTarget(target, api.Raw())},
-            batching=api.Batching(max_samples=self._batch_size))
         graph_sample = api.SampleSpec(entity=sample.entity,
                                       neighborhoods={graph_name: sample.neighborhoods[graph_name]})
         graph_batch = api.BatchSpec(inputs={"graph": api.Input(
             api.NeighborhoodSource(graph_name), api.Graph(node_fields=fields), None)},
             batching=api.Batching(max_samples=self._batch_size))
+        graph_contract = api.DataLoaderSpec(schema, graph_sample, graph_batch)
+        self._graph_needs_time = (
+            graph_contract.requires_anchor_time or bool(getattr(engine, "has_history", False))
+        )
         try:
-            self._labels = self._stack.enter_context(api.prepare(
-                contract=api.DataLoaderSpec(schema, label_sample, label_batch), engine=engine))
+            if self._external_target:
+                self._labels = None
+            else:
+                label_sample = api.SampleSpec(entity=sample.entity,
+                                              entity_values={pk: api.Field(pk)},
+                                              targets={target: declared_target})
+                label_batch = api.BatchSpec(inputs={"entity": api.Input(
+                    api.EntitySource(), api.Fields((api.Encode(pk, api.Raw()),)), api.Separate())},
+                    targets={"label": api.LabelTarget(target, api.Raw())},
+                    batching=api.Batching(max_samples=self._batch_size))
+                self._labels = self._stack.enter_context(api.prepare(
+                    contract=api.DataLoaderSpec(schema, label_sample, label_batch), engine=engine))
             self._graphs = self._stack.enter_context(api.prepare(
-                contract=api.DataLoaderSpec(schema, graph_sample, graph_batch), engine=engine))
+                contract=graph_contract, engine=engine))
         except BaseException:
             self.close()
             raise
@@ -407,32 +564,64 @@ class _FMLoader:
             raise RuntimeError("Loader is closed")
         if context is None and query is None:
             raise ValueError("Provide context or query occurrences")
+        if context is not None:
+            if not isinstance(context, Context):
+                raise TypeError("context requires fm.Context")
+            if self._external_target:
+                if context.labels is None:
+                    raise ValueError(f"ExternalTarget {self._target!r} requires context labels")
+            elif context.labels is not None or context.label_known_at is not None:
+                raise ValueError(
+                    f"Computed target {self._target!r} cannot be mixed with caller-supplied "
+                    "context labels or label_known_at"
+                )
         splits = {}
         for split, population in (("context", context), ("predict", query)):
             if population is not None:
                 seeds = _rows(population, split, self._key_type,
                               self._payload.budgets.max_instances)
                 splits[split] = seeds
+        external_labels = None
         if "context" in splits:
             if "predict" not in splits:
                 raise ValueError("Context labels require a query cutoff")
             cutoff = min(row["anchor_time"] for row in splits["predict"])
-            if any(row["anchor_time"] + timedelta(seconds=self._horizon) > cutoff
-                   for row in splits["context"]):
+            if self._external_target:
+                for row in splits["context"]:
+                    known = row.get("label_known_at")
+                    if known is not None:
+                        if known < row["anchor_time"]:
+                            raise ValueError("Context label_known_at cannot precede anchor_time")
+                        if known > cutoff:
+                            raise ValueError(
+                                "Context label_known_at is not observable before the earliest query"
+                            )
+                    elif row["anchor_time"] > cutoff:
+                        raise ValueError("Context anchor_time is not observable before the earliest query")
+                external_labels = _external_labels_array(
+                    splits["context"], target=self._target, dtype=self._external_dtype,
+                    task=self._kind, classes=self._classes)
+            elif any(row["anchor_time"] + timedelta(seconds=self._horizon) > cutoff
+                     for row in splits["context"]):
                 raise ValueError("Context label window is not observable before the earliest query")
-        return PreparedRequest(self, splits)
+        return PreparedRequest(self, splits, external_labels=external_labels)
 
     def load(self, *, context=None, query=None):
         with self.materialize(context=context, query=query) as request:
             return request.load()
 
-    def _anchor(self, seeds):
+    def _anchor(self, seeds, *, include_time=True):
         from kumo.pytorch import api
 
+        if include_time:
+            return api.AnchorTable(api.InMemoryRows([
+                {"entity": seed["entity_key"], "sample": seed["instance_id"], "at": seed["anchor_time"]}
+                for seed in seeds
+            ]), entity_id="entity", sample_id="sample", as_of_time="at")
         return api.AnchorTable(api.InMemoryRows([
-            {"entity": seed["entity_key"], "sample": seed["instance_id"], "at": seed["anchor_time"]}
+            {"entity": seed["entity_key"], "sample": seed["instance_id"]}
             for seed in seeds
-        ]), entity_id="entity", sample_id="sample", as_of_time="at")
+        ]), entity_id="entity", sample_id="sample")
 
     def _labels_for(self, anchor, seeds):
         expected = pa.array([seed["instance_id"] for seed in seeds], pa.int64())
@@ -485,14 +674,21 @@ class _FMLoader:
             result[name] = table
         return result, remaining_candidates
 
-    def _load(self, splits):
+    def _load(self, splits, *, external_labels=None):
         if self._closed:
             raise RuntimeError("Loader is closed")
         ready = {}
         remaining_candidates = self._payload.budgets.max_candidate_rows
         for split, seeds in splits.items():
-            anchor = self._anchor(seeds)
-            labels = self._labels_for(anchor, seeds) if split == "context" else None
-            related, remaining_candidates = self._graphs_for(anchor, seeds, remaining_candidates)
+            graph_anchor = self._anchor(seeds, include_time=self._graph_needs_time)
+            if split == "context":
+                if self._external_target:
+                    labels = external_labels
+                else:
+                    label_anchor = graph_anchor if self._graph_needs_time else self._anchor(seeds, include_time=True)
+                    labels = self._labels_for(label_anchor, seeds)
+            else:
+                labels = None
+            related, remaining_candidates = self._graphs_for(graph_anchor, seeds, remaining_candidates)
             ready[split] = _SplitPayload(seeds, related, labels)
         return PayloadBatch(self._payload, ready)

@@ -253,15 +253,67 @@ def test_default_graph_strategy_matches_explicit_recent_for_timed_destinations(f
                                         ("9007199254740993", 13, -5)]
 
 
-@pytest.mark.parametrize("strategy", [None, "uniform", "recent"])
-def test_fm_rejects_timeless_destinations_after_default_strategy_resolution(fm_inputs, strategy):
+@pytest.mark.parametrize("strategy", [None, "uniform"])
+def test_fm_allows_forward_fk_lookup_into_timeless_table(fm_inputs, strategy):
     target = api.Aggregate(api.Rows(path=(), time=api.TimeWindow("at", start=0, stop=86400)), "count")
     layer = api.GraphLayer((api.GraphSample("order_user", direction="forward", fanout=1,
                                             strategy=strategy),))
     sample = api.SampleSpec(entity=api.EntitySpec("orders"), targets={"next": target},
                             neighborhoods={"history": api.NeighborhoodSpec((layer,))})
-    with pytest.raises(ValueError, match="timeless table users"):
-        fm.prepare(**{**fm_inputs, "sample": sample})
+    with fm.prepare(**{**fm_inputs, "sample": sample}) as loader:
+        batch = loader.load(query=fm.Query(pairs=[(11, when(10), 1), (13, when(10), 2)]))
+    related = batch.tables("predict")["related_tables"]
+    assert related["orders"]["order_id"].to_pylist() == [11, 13]
+    assert related["orders"]["__fm_edge_order_user"].to_pylist() == [LARGE, -5]
+    assert related["users"]["user_id"].to_pylist() == [LARGE, -5]
+
+
+@pytest.mark.parametrize("strategy", [None, "uniform", "recent"])
+def test_fm_rejects_unversioned_reverse_hop_into_timeless_table(tmp_path, strategy):
+    users = pa.table({"user_id": [1, 2]})
+    profiles = pa.table({"profile_id": [10, 20], "user_id": [1, 2]})
+    orders = pa.table({"order_id": [100], "user_id": [1], "at": [when(5)]})
+    sources = {}
+    for name, frame in (("users", users), ("profiles", profiles), ("orders", orders)):
+        path = tmp_path / f"{name}.parquet"
+        pq.write_table(frame, path)
+        sources[name] = api.Parquet(str(path))
+    schema = api.DataSchema(
+        tables=(
+            api.TableSpec("users", "user_id", {"user_id": api.DType("int64")}, time_column=api.NON_TEMPORAL),
+            api.TableSpec("profiles", "profile_id", {
+                "profile_id": api.DType("int64"), "user_id": api.DType("int64")}, time_column=api.NON_TEMPORAL),
+            api.TableSpec("orders", "order_id", {
+                "order_id": api.DType("int64"), "user_id": api.DType("int64"),
+                "at": api.DType("timestamp", unit="us", timezone="UTC")}, time_column="at"),
+        ),
+        relations=(
+            api.RelationSpec("profile_user", "profiles", "user_id", "users", "user_id"),
+            api.RelationSpec("order_user", "orders", "user_id", "users", "user_id"),
+        ),
+    )
+    target = api.Aggregate(api.Rows(path=("order_user",), time=api.TimeWindow("at", start=0, stop=86400)), "count")
+    base_sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        targets={"next": target},
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("order_user", direction="reverse", fanout=1, strategy="recent"),
+        )),))})
+    contract = api.DataLoaderSpec(schema, base_sample, api.BatchSpec(inputs={
+        "graph": api.Input(api.NeighborhoodSource("history"), api.Graph(), None)}))
+    producer = api.DiskGraphEngine(num_threads=2)
+    with api.prepare(contract=contract, dataset=api.Dataset(sources), engine=producer):
+        pass
+    engine = api.DiskGraphEngine.from_snapshot(SimpleNamespace(index_path=producer.index, id="timeless-rev"))
+    rev_sample = api.SampleSpec(
+        entity=api.EntitySpec("users"),
+        targets={"next": target},
+        neighborhoods={"history": api.NeighborhoodSpec((api.GraphLayer((
+            api.GraphSample("profile_user", direction="reverse", fanout=1, strategy=strategy),
+        )),))})
+    with pytest.raises(ValueError, match="timeless table profiles"):
+        fm.prepare(engine=engine, sample=rev_sample, target="next", task="regression",
+                   features={"users": [], "profiles": []})
 
 
 def test_resolved_uniform_strategy_is_refused_for_timed_destinations(fm_inputs):
