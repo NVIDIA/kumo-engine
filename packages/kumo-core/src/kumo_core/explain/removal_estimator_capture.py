@@ -16,6 +16,7 @@ import torch
 import torch.nn.functional as F
 
 HETERO_SHA256 = "423e6d99df82fc0d1b70df28514093f7389f36af9e33a087c9dd6c61de28f7a1"
+REPLAY_HETERO_SHA256 = "a5635fb0f06302b7a296f6ee863c33f495281f699670cc136459aed40baecafd"
 F64 = torch.float64
 
 
@@ -405,8 +406,11 @@ def _check_model(model, profile):
     from torch_geometric.nn import MultiAggregation
 
     _refuse(type(model) is not HeteroGNN, "requires native HeteroGNN")
+    supported_sources = {profile.hetero_sha256}
+    if profile.hetero_sha256 == HETERO_SHA256:
+        supported_sources.add(REPLAY_HETERO_SHA256)
     _refuse(
-        _sha(inspect.getfile(HeteroGNN)) != profile.hetero_sha256,
+        _sha(inspect.getfile(HeteroGNN)) not in supported_sources,
         "HeteroGNN source hash differs",
     )
     norm, act = parse_post(profile.post)
@@ -1224,7 +1228,7 @@ def _plan(trace):
     if L == 0:
         # With no message passing, a surviving seed is independent of other rows.
         return offsets, total, [], []
-    reach = [None] * L
+    reach = [{} for _ in range(L)]
     seed_t, seed_r = trace.seed
     reach[L - 1] = {
         t: torch.zeros(trace.layers[L - 1].n_dst[t], dtype=torch.bool)
@@ -1702,7 +1706,7 @@ def _first_order(
                  for k in (*integer_keys, *DIAG_FLOAT)} if _diagnostics else None)
         values = _propagate(trace, plan, removed, owner_of_tie, "retained", "min", diag)
         scores[lo:hi] = values.numpy()
-        if _diagnostics:
+        if diag is not None:
             for k in (*integer_keys, *DIAG_FLOAT):
                 diagnostics[k][lo:hi] = diag[k]
             for k in range(lo, hi):

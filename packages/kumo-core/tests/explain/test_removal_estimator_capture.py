@@ -218,12 +218,3 @@ def native_raw(module, cut):
         )
         return float(module.head(out["a"][0:1]).item())
 
-
-def oracle(module, cut, owners):
-    base = native_raw(module, cut)
-    return {
-        o: base - native_raw(module, induced(cut, set(occ)))
-        for o, occ in owners.items()
-    }
-
-

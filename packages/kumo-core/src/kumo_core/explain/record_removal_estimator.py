@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import time
 from collections import defaultdict
@@ -250,6 +251,7 @@ def _propagate2(trace, plan, removed, diag):
                         nl._seg(dr * alive.unsqueeze(1), pk, K, "sum") if finite_post else None,
                     )
                 if kind in ("sum", "gather"):
+                    assert linear_sums is not None
                     Tu, Tv = linear_sums[:2]
                     dA = nl._seg(hv * rem_m.unsqueeze(1), pk, K, "sum") * sk
                 elif kind == "pow_sum":  # sum_i h_i^2: u = 2 h u_i, v = 2 h v_i - u_i^2
@@ -258,6 +260,7 @@ def _propagate2(trace, plan, removed, diag):
                     Tv = nl._seg((2.0 * hv * dv - du * du) * a, pk, K, "sum")
                     dA = nl._seg(hv * hv * rem_m.unsqueeze(1), pk, K, "sum") * sk
                 elif kind == "mean":
+                    assert linear_sums is not None
                     c_all = nl._seg(ones, pk, K, "sum")
                     c_alive = nl._seg(ones * alive.unsqueeze(1), pk, K, "sum")
                     Tu = linear_sums[0] / c_alive.clamp(min=1)
@@ -295,6 +298,7 @@ def _propagate2(trace, plan, removed, diag):
                     raise nl.UnsupportedArchitecture(f"reducer {kind!r} unsupported")
                 if finite_post:
                     if kind in ("sum", "gather", "mean"):
+                        assert linear_sums is not None
                         Tr = linear_sums[2]
                         if kind == "mean":
                             Tr = Tr / c_alive.clamp(min=1)
@@ -467,15 +471,18 @@ def estimate_removals(
 ):
     """Adapt a retained native batch to independent record-removal estimates."""
     seed_time = batch[module.train_table_name].get('time')
+    encoded = module.encoder(batch.tf_dict, batch.batch_dict,
+                             batch.collect('time', True), seed_time)
+    seed_batch_size = encoded.pop(module.train_table_name).size(0)
     cut = {
-        'x_dict': module.encoder(batch.tf_dict, batch.batch_dict,
-                                 batch.collect('time', True), seed_time),
+        'x_dict': encoded,
+        'batch_size': seed_batch_size,
         'edge_index_dict': batch.collect('edge_index', True),
         'num_sampled_nodes_dict': batch.collect('num_sampled_nodes', True),
         'num_sampled_edges_dict': batch.collect('num_sampled_edges', True),
         'seed_time': seed_time,
     }
-    from kumo_core.explain.record_removal import RemovalError
+    RemovalError = importlib.import_module("kumo_core.explain.record_removal").RemovalError
 
     try:
         trace, captured_raw = nl.capture_original(module, cut)
