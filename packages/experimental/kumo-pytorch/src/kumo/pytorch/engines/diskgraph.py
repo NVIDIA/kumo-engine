@@ -646,9 +646,16 @@ class DiskGraphSource:
     def _release_sampler(self, sampler):
         if self._sampler_context is sampler:
             self._sampler_context = None
+        parent = self._sampler_parent()
+        if parent is not None:
+            parent._release_sampler(sampler)
+
+    def _sampler_parent(self):
+        # The reference source reads raw values. Never bind it to a projected graph.
         reference = getattr(self, "_materialized_reference", None)
-        if reference is not None:
-            reference.source._release_sampler(sampler)
+        if reference is not None and reference.source._index_path == self._index_path:
+            return reference.source
+        return None
 
     def _bind_sampler(self, sampler):
         """Keep source decoding aligned with the reader used by native batches."""
@@ -656,11 +663,9 @@ class DiskGraphSource:
         mapping = json.loads(sampler.get_type_mapping())
         self._node_types = tuple(mapping["node_types"])
         self._relations_by_id = tuple(mapping["edge_relations"])
-        # Materialized-value sources are task views of the plan's source.
-        # Their reference fallback must share this context too.
-        reference = getattr(self, "_materialized_reference", None)
-        if reference is not None:
-            reference.source._bind_sampler(sampler)
+        parent = self._sampler_parent()
+        if parent is not None:
+            parent._bind_sampler(sampler)
 
     @property
     def _tick_nanos(self):
@@ -880,6 +885,21 @@ class DiskGraphSource:
         # native batches consume the typed seed columns directly.
         bound._materialized_reference = _ModelValuesSource(self, values, contract)
         return bound
+
+    def bind_task_index(self, spec):
+        """Keep the plan's graph, column cache and sampler isolated from this task."""
+        import copy
+
+        info = spec.materialize(self._index_path, self._paths.cache_dir, self._sampler)
+        bound = copy.copy(self)
+        bound._index_path = info["index_path"]
+        bound._paths = managed_paths(info["build_id"], root=self._paths.root)
+        bound._column_cache = ColumnCache(bound._index_path, bound._paths.cache_dir)
+        bound._cache_root = bound._column_cache.root
+        bound._sampler = None
+        bound._fitted_history_fields = spec.fitted_fields
+        bound._fitted_profile_fields = spec.anchor_fields
+        return bound, info
 
     def string_lookup(self, keys):
         return self._diskgraph.StringLookup(keys).lookup

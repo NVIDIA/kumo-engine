@@ -32,7 +32,6 @@ class TaskIndexSpec:
 
     columns: dict[str, dict[str, FittedColumn | None]]
     relations: set[str]
-    foreign_keys: set[tuple[str, str, str]]
     root: str
     static: dict[str, str]
     scalars: dict[str, FittedColumn]
@@ -52,18 +51,16 @@ class TaskIndexSpec:
 
     def materialize(self, base, cache, sampler):
         """Build or reuse the graph. Anchor-only features are independent of its identity."""
-        return _materialize(
-            base, cache, sampler, self.columns, self.relations, self.foreign_keys
-        )
+        return _materialize(base, cache, sampler, self.columns, self.relations)
 
-    def fit_stage(self, path, sampler, aliases):
-        """Encode one task's anchor columns using their physical names."""
+    def fit_stage(self, path, sampler, fields):
+        """Encode one task's anchor columns using their staged names and payload types."""
         return _fit_stage(
             path,
             sampler,
             self.root,
-            {aliases[k]: v for k, v in self.static.items()},
-            {aliases[k]: v for k, v in self.scalars.items()},
+            {fields[k][0]: v for k, v in self.static.items()},
+            {fields[k][0]: (v, fields[k][1]) for k, v in self.scalars.items()},
         )
 
 
@@ -80,7 +77,7 @@ def _features(sampler, table, ids, names):
 
 def _write_table(base, dest, sampler, table, columns, relations):
     name = table["name"]
-    src, dst = (p / "nodes" / name for p in (base, dest))
+    src, dst = (p / "nodes" / name.lower() for p in (base, dest))
     dst.mkdir(parents=True)
     # Node numbers are unchanged. The immutable key lookup can share storage.
     for file in src.iterdir():
@@ -110,15 +107,14 @@ def _write_table(base, dest, sampler, table, columns, relations):
     return raw
 
 
-def _materialize(base, cache, sampler, columns, relations, foreign_keys):
+def _materialize(base, cache, sampler, columns, relations):
     """Build once per physical recipe. Concurrent builders publish complete directories only."""
     base = Path(base)
     meta = json.loads((base / "index_metadata.json").read_text())
     recipe = {
-        "version": 3,  # Rebuild projections with variable-length scalar IDs.
+        "version": 4,  # Earlier builds could omit empty shards.
         "base": meta["index_build_id"],
         "relations": sorted(relations),
-        "foreign_keys": sorted(foreign_keys),
         "columns": {
             table: {k: (v.identity, v.pieces) if v else None for k, v in fields.items()}
             for table, fields in columns.items()
@@ -166,11 +162,8 @@ def _materialize(base, cache, sampler, columns, relations, foreign_keys):
             raise ValueError("task projection does not match the base graph")
         for table in cfg["tables"]:
             name = table["name"]
-            table["fkeys"] = [
-                f
-                for f in table.get("fkeys", [])
-                if (name, f["src_column"], f["dst_table"]) in foreign_keys
-            ]
+            # This private view uses packed edges. Source FK columns may be absent.
+            table["fkeys"] = []
             raw = _write_table(
                 base, dest, sampler, table, columns[name], sorted(relations)
             )
@@ -184,6 +177,8 @@ def _materialize(base, cache, sampler, columns, relations, foreign_keys):
             ("fitted", receipt),
         ):
             (dest / f"{filename}.json").write_text(json.dumps(data))
+        # Check the staged shards and key maps with the normal reader before publication.
+        _c.SamplerEngine(str(dest), num_threads=1)
         try:
             dest.rename(path)
         except OSError:
@@ -207,11 +202,13 @@ def _fit_stage(path, sampler, root, static, scalars):
                     batch = batch.set_column(
                         batch.schema.get_field_index(key), key, values[field]
                     )
-                for key, col in scalars.items():
+                for key, (col, dtype) in scalars.items():
+                    # Staged timestamps can have a different tick unit from the graph clock.
+                    raw = batch.column(key).cast(dtype)
                     batch = batch.set_column(
                         batch.schema.get_field_index(key),
                         key,
-                        col.encode(batch.column(key)),
+                        col.encode(raw),
                     )
                 writer.write_batch(batch)
     return output

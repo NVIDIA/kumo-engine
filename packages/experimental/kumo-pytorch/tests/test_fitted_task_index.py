@@ -5,6 +5,7 @@
 """Exercise the all-row public build and reopen with empty histories, ties and nulls."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pyarrow as pa
@@ -93,6 +94,10 @@ def test_build_then_reopen(history_data, tmp_path, missing):
                     list(fitted.batches(output_format="inspectable"))
                 with pytest.raises(ValueError, match="AnchorTable"):
                     list(fitted.request_batches([]))
+                with pytest.raises(ValueError, match="AnchorTable"):
+                    fitted.preview([api.SampleRequest(2, 1, 5)])
+            # Releasing this task must leave the original sampler usable.
+            assert len(list(baseline.batches(batch_size=2, output_format="model"))) == 2
             # Same graph, new anchors and cutoff. Row 70 was outside all original histories.
             other = tmp_path / "new.parquet"
             pq.write_table(pa.table({"id": [1, 2], "cutoff": [7, 2]}), other)
@@ -105,6 +110,149 @@ def test_build_then_reopen(history_data, tmp_path, missing):
                 assert reopened.task_index_info["reused"]
                 assert reopened.task_index_info["index_path"] == str(view)
                 _compare(expected, reopened)
+
+
+@pytest.fixture
+def token_task(history_data, tmp_path):
+    schema, dataset, _, _ = history_data
+    rows = api.Rows(("orders",), api.TimeWindow("at", stop=0))
+    sample = api.SampleSpec(
+        api.EntitySpec("users"),
+        events={
+            "history": api.EventSpec(
+                rows,
+                {k: api.Field(k) for k in ("id", "amount", "kind")},
+            )
+        },
+    )
+    batch = api.BatchSpec(
+        inputs={
+            "history": api.Input(
+                api.EventSource(("history",)),
+                api.Fields(
+                    (
+                        api.Encode("amount", api.Buckets(bins=2), id_space="ids"),
+                        api.Encode("kind", api.Vocabulary(), id_space="ids"),
+                    ),
+                    row=api.Tokens(),
+                ),
+                api.Nested(fields=api.Packed(), events=api.Padded()),
+            ),
+        },
+        id_spaces={"ids": api.IdSpace(specials={k: k for k in ("pad", "unknown", "missing")})},
+    )
+    path = tmp_path / "anchors.parquet"
+    pq.write_table(pa.table({"id": [1, 2, 3], "cutoff": [5, 5, 3]}), path)
+    anchors = api.AnchorTable(api.Parquet(str(path)), "id", "cutoff")
+    return api.DataLoaderSpec(schema, sample, batch), dataset, anchors
+
+
+@pytest.mark.parametrize(
+    ("token_key", "raw_key"),
+    [("entity/count", None), ("count", "entity/count"), ("entity/count", "count")],
+)
+def test_qualified_entity_consumer(token_task, token_key, raw_key):
+    spec, dataset, anchors = token_task
+    sample = replace(
+        spec.sample,
+        entity_values={"count": api.Aggregate(spec.sample.events["history"].rows, "count", "id")},
+    )
+    inputs = dict(spec.batch.inputs)
+    inputs["tokens"] = api.Input(
+        api.EntitySource(),
+        api.Fields((api.Encode(token_key, api.Vocabulary(), id_space="ids"),), row=api.Tokens()),
+        api.Padded(),
+    )
+    if raw_key:
+        inputs["raw"] = api.Input(
+            api.EntitySource(), api.Fields((api.Encode(raw_key, api.Raw()),)), api.Separate()
+        )
+    spec = replace(spec, sample=sample, batch=replace(spec.batch, inputs=inputs))
+    with (
+        api.prepare(spec, dataset, api.DiskGraphEngine(num_threads=2)) as plan,
+        plan.materialize(anchors) as ordinary,
+        plan.materialize(anchors, task_index=True) as fitted,
+    ):
+        _compare(ordinary, fitted)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms"])
+def test_fitted_anchor_timestamp_uses_payload_ticks(token_task, unit):
+    spec, dataset, anchors = token_task
+    stamp = api.Constant(5000, api.DType("timestamp", unit=unit, timezone="UTC"))
+    sample = replace(spec.sample, entity_values={"stamp": stamp})
+    tokens = api.Input(
+        api.EntitySource(),
+        api.Fields((api.Encode("stamp", api.Vocabulary(), id_space="ids"),), row=api.Tokens()),
+        api.Padded(),
+    )
+    batch = replace(spec.batch, inputs={**spec.batch.inputs, "stamp": tokens})
+    spec = replace(spec, sample=sample, batch=batch)
+    with (
+        api.prepare(spec, dataset, api.DiskGraphEngine(num_threads=2)) as plan,
+        plan.materialize(anchors) as ordinary,
+        plan.materialize(anchors, task_index=True) as fitted,
+    ):
+        _compare(ordinary, fitted)
+
+
+@pytest.mark.parametrize("label", ["raw", "threshold", "no_eligible_columns"])
+def test_aligned_target_reads_raw_alias(token_task, label):
+    spec, dataset, anchors = token_task
+    event = spec.sample.events["history"]
+    event = replace(event, fields={**event.fields, "alias": api.Field("amount")})
+    sample = replace(spec.sample, events={"history": event})
+    other = "kind" if label == "no_eligible_columns" else "id"
+    columns = api.Input(
+        api.EventSource(("history",)),
+        api.Fields((api.Encode(other, api.Vocabulary()),)),
+        api.Padded(),
+    )
+    if label == "threshold":
+        threshold = api.ThresholdEventLabel(
+            "high", "alias", api.DType("string"), api.Vocabulary(), threshold=25
+        )
+        target = api.AlignedEventTarget("other", (), derived=(threshold,))
+    else:
+        target = api.AlignedEventTarget("other", (api.Encode("alias", api.Raw()),))
+    batch = replace(
+        spec.batch, inputs={**spec.batch.inputs, "other": columns}, targets={"label": target}
+    )
+    with (
+        api.prepare(
+            replace(spec, sample=sample, batch=batch), dataset, api.DiskGraphEngine(num_threads=2)
+        ) as plan,
+        plan.materialize(anchors) as ordinary,
+    ):
+        if label == "no_eligible_columns":
+            with pytest.raises(ValueError, match="directly encodable"):
+                plan.materialize(anchors, task_index=True)
+        else:
+            with plan.materialize(anchors, task_index=True) as fitted:
+                _compare(ordinary, fitted)
+
+
+def test_projected_empty_shards_and_mixed_case_tables(token_task):
+    spec, dataset, anchors = token_task
+    tables = {t.name: t for t in spec.schema.tables}
+    schema = api.DataSchema(
+        (replace(tables["users"], name="Users"), tables["orders"]),
+        (api.RelationSpec("orders", "Users", "id", "orders", "owner"),),
+    )
+    sample = replace(spec.sample, entity=api.EntitySpec("Users"))
+    dataset = api.Dataset({"Users": dataset.tables["users"], "orders": dataset.tables["orders"]})
+    # More shards than users guarantees an empty shard.
+    engine = api.DiskGraphEngine(num_threads=2, num_shards=5)
+    with (
+        api.prepare(replace(spec, schema=schema, sample=sample), dataset, engine) as plan,
+        plan.materialize(anchors) as ordinary,
+    ):
+        for reused in (False, True):
+            with plan.materialize(anchors, fitted=ordinary.fitted_state, task_index=True) as task:
+                assert task.task_index_info["reused"] is reused
+                _compare(ordinary, task)
+                with pytest.raises(ValueError, match="AnchorTable"):
+                    task.preview([api.SampleRequest(2, 1, 5)])
 
 
 def _compare(baseline, fitted):

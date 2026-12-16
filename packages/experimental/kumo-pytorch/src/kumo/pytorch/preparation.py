@@ -272,8 +272,10 @@ class Plan:
         an experimental index for direct temporal histories of static entities.
         It stores fitted token IDs for eligible columns across all rows of the
         participating tables. History selection, masking and padding still run
-        when reading ``task.batches(output_format="model")``. Unsupported
-        contracts raise an error. The default leaves the base index in use.
+        when reading ``task.batches(output_format="model")``. Explicit requests
+        and previews require an ordinary task. Fields needed as raw values
+        stay raw. Unsupported contracts raise an error. The default leaves
+        the base index in use.
 
         The additional index persists after the task closes. Check
         ``task.task_index_info["reused"]`` and ``task.task_index_info["index_path"]``

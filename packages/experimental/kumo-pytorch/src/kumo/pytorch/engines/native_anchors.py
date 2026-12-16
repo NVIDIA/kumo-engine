@@ -221,30 +221,22 @@ class NativeAnchors:
 
     def materialize_task_index(self, assembler, contract):
         """Bind only this task to the graph built from the fitted contract."""
-        import copy
-
         import pyarrow.parquet as pq
 
-        from kumo.pytorch._storage import managed_paths
         from kumo.pytorch.engines.fitted_columns import fitted_columns
 
-        source = copy.copy(self._source)
-        spec = fitted_columns(source, contract, assembler)
-        info = spec.materialize(source._index_path, source._paths.cache_dir, source._sampler)
-        # Keep the plan and other tasks bound to the original graph.
-        source.__dict__.pop("_materialized_reference", None)
-        source._paths = managed_paths(info["build_id"], root=source._paths.root)
-        source._index_path = info["index_path"]
-        source._sampler = None
-        source._fitted_history_fields = spec.fitted_fields
-        source._fitted_profile_fields = spec.anchor_fields
+        spec = fitted_columns(self._source, contract, assembler)
+        source, info = self._source.bind_task_index(spec)
         if spec.anchor_fields:
             features = source._materialized_values.features
-            aliases = {key: self._aliases[features[key]] for key in spec.anchor_fields}
+            fields = {
+                key: (self._aliases[features[key]], self._types[features[key]])
+                for key in spec.anchor_fields
+            }
             for key in spec.anchor_fields:
                 self._types[features[key]] = self._pa.int32()
             for stage in self._stages:
-                stage["path"] = spec.fit_stage(stage["path"], source._sampler, aliases)
+                stage["path"] = spec.fit_stage(stage["path"], source._sampler, fields)
         self._close_runtime()
         self._source = source
         self._temporary = source.new_task_directory()

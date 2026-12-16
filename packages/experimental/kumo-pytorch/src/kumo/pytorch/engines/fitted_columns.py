@@ -4,11 +4,14 @@
 
 """Field bindings and model-value transport for fitted temporal task indexes."""
 
+from collections import defaultdict
+
 import pyarrow as pa
 import pyarrow.compute as pc
 
 from kumo.pytorch.assembly import _fingerprint
 from kumo.pytorch.contract.batch import (
+    AlignedEventTarget,
     Buckets,
     EntitySource,
     EventsOf,
@@ -50,6 +53,14 @@ def _column(binding, source):
     return FittedColumn(identity, encode, isinstance(encoder.config, Text))
 
 
+def _shared_column(consumers):
+    """Replace a value only if every consumer agrees on the final IDs."""
+    first = consumers[0]
+    if first is None or any(c is None or c.identity != first.identity for c in consumers):
+        return None
+    return first
+
+
 def fitted_columns(source, contract, assembler):
     """Resolve the contract into direct row encodings and per-anchor scalar encodings."""
     from diskgraph.task_index import TaskIndexSpec
@@ -80,7 +91,8 @@ def fitted_columns(source, contract, assembler):
         )
     columns = {root.name: {root.primary_key: None}}
     histories = {}
-    relations, foreign_keys, keep_raw = set(), set(), set()
+    relations = set()
+    consumers = defaultdict(list)
     for name, event in sample.events.items():
         rows = event.rows
         if (
@@ -109,9 +121,9 @@ def fitted_columns(source, contract, assembler):
         histories[name] = dest
         mapping = source._relation_mapping[rel.name]
         relations.update((mapping["forward"], mapping["reverse"]))
-        foreign_keys.add((dest, fk, root.name))
         fields = columns.setdefault(dest, {table.primary_key: None, table.time_column: None})
-        keep_raw.update((dest, k) for k in (table.primary_key, table.time_column, fk))
+        for k in (table.primary_key, table.time_column, fk):
+            consumers[dest, k].append(None)
         for f in event.fields.values():
             if isinstance(f, Field):
                 if f.path or f.selection != "one":
@@ -121,67 +133,71 @@ def fitted_columns(source, contract, assembler):
                 for key in f.inputs:
                     dependency = event.fields[key]
                     if isinstance(dependency, Field):
-                        keep_raw.add((dest, dependency.column))
+                        consumers[dest, dependency.column].append(None)
 
-    static, scalars = {}, {}
-    raw_profile = set()
+    profiles = defaultdict(list)
     merged = []
-    for inp in assembler._prepared_inputs.values():
+    # Aligned labels read raw event fields, even when a threshold uses an input field.
+    labels = {
+        (target.input, use.field)
+        for target in contract.batch.targets.values()
+        if isinstance(target, AlignedEventTarget)
+        for use in (*target.fields, *target.derived)
+    }
+    for name, inp in assembler._prepared_inputs.items():
         if not isinstance(inp.spec.representation, Fields) or not isinstance(
             inp.spec.source, (EntitySource, EventSource, EventsOf)
         ):
             raise ValueError("task_index requires field inputs from entities and histories")
-        for key, binding in inp.state.items():
-            token = isinstance(inp.spec.representation.row, Tokens) and isinstance(
-                binding.encoder.config, (Vocabulary, Buckets, Text)
-            )
-            if isinstance(inp.spec.source, EntitySource):
-                if not token or isinstance(binding.encoder.config, Text):
-                    raw_profile.add(key)
-                    continue
-                f = sample.entity_values[key]
-                if not isinstance(f, Field) or f.path or f.column == root.primary_key:
-                    fitted = _column(binding, source)
-                    if key in scalars and scalars[key].identity != fitted.identity:
-                        raise ValueError(f"task_index has conflicting encodings for {key}")
-                    scalars[key] = fitted
-                    continue
-                static[key] = f.column
-                physical = [(root.name, f.column)]
-            else:
-                physical = []
-                for path, *_ in inp.declarations[key]:
-                    field = sample.events[path[-2]].fields[path[-1]]
-                    if isinstance(field, Field):
-                        physical.append((histories[path[-2]], field.column))
-                if len(physical) > 1:
-                    merged.append(physical)
-                # Merged columns must be uniformly raw or uniformly fitted. A
-                # component-specific field has raw NULL padding in the other streams.
-                if (
-                    not token
-                    or not isinstance(inp.spec.source, EventSource)
-                    or len(physical) != len(inp.spec.source.events)
-                ):
-                    keep_raw.update(physical)
-                    continue
-            for table, col in physical:
+        for key, resolved in inp.declarations.items():
+            binding = inp.state.get(key)
+            fitted = None
+            if (
+                binding is not None
+                and (name, key) not in labels
+                and isinstance(inp.spec.representation.row, Tokens)
+                and isinstance(binding.encoder.config, (Vocabulary, Buckets, Text))
+            ):
                 fitted = _column(binding, source)
-                prior = columns[table].get(col)
-                if prior is not None and prior.identity != fitted.identity:
-                    raise ValueError(f"task_index has conflicting encodings for {table}.{col}")
-                columns[table][col] = fitted
-    for key in raw_profile:
-        static.pop(key, None)
-        scalars.pop(key, None)
-    if any(
-        any(pair in keep_raw for pair in group) and not all(pair in keep_raw for pair in group)
-        for group in merged
-    ):
-        raise ValueError("task_index cannot mix raw and fitted components of one field")
-    for table, col in keep_raw:
-        if col in columns[table]:
-            columns[table][col] = None
+            if isinstance(inp.spec.source, EntitySource):
+                ((path, _, _),) = resolved
+                # Anchor columns can carry scalar IDs only.
+                profiles[path[-1]].append(None if fitted and fitted.pieces else fitted)
+                continue
+            physical = []
+            for path, *_ in resolved:
+                field = sample.events[path[-2]].fields[path[-1]]
+                if isinstance(field, Field):
+                    physical.append((histories[path[-2]], field.column))
+            if len(physical) > 1:
+                merged.append(physical)
+            # Component-specific fields need raw NULL padding in other streams.
+            if not isinstance(inp.spec.source, EventSource) or len(physical) != len(
+                inp.spec.source.events
+            ):
+                fitted = None
+            for pair in physical:
+                consumers[pair].append(fitted)
+
+    static, scalars = {}, {}
+    for key, uses in profiles.items():
+        fitted = _shared_column(uses)
+        if fitted is None:
+            continue
+        field = sample.entity_values[key]
+        if isinstance(field, Field) and not field.path and field.column != root.primary_key:
+            static[key] = field.column
+            consumers[root.name, field.column].append(fitted)
+        else:
+            scalars[key] = fitted
+    for (table, col), uses in consumers.items():
+        choice = _shared_column(uses)
+        if choice or col in columns[table]:
+            columns[table][col] = choice
+    static = {k: col for k, col in static.items() if columns[root.name].get(col)}
+    for group in merged:
+        if len({columns[t][c] is None for t, c in group}) > 1:
+            raise ValueError("task_index cannot mix raw and fitted components of one field")
     if not any(any(fields.values()) for fields in columns.values()):
         raise ValueError("task_index needs at least one directly encodable token column")
-    return TaskIndexSpec(columns, relations, foreign_keys, root.name, static, scalars)
+    return TaskIndexSpec(columns, relations, root.name, static, scalars)

@@ -36,7 +36,6 @@ def projection(orders_graph, tmp_path):
                 },
             },
             relations,
-            {("orders_parquet", "user_id", "users")},
             "users",
             {},
             {},
@@ -64,6 +63,8 @@ def test_projected_index(projection, tmp_path):
     first = ages_index("age", encode)
     assert not first["reused"]
     view = Path(first["index_path"])
+    config = json.loads((view / "diskgraph_config.json").read_text())
+    assert all(not table["fkeys"] for table in config["tables"])
     assert not (view / "nodes" / "merchants").exists()
     graph = diskgraph.SamplerEngine(str(view), num_threads=2)
     keys = pa.array(["u3", "u1", "u2"])
@@ -91,6 +92,22 @@ def test_projected_index(projection, tmp_path):
     )
     with pytest.raises(ValueError, match="incompatible"):
         ages_index("age", fail)
+
+
+def test_incomplete_shard_is_not_published(projection, tmp_path, monkeypatch):
+    from diskgraph import _c
+
+    _, project = projection
+    write = _c._write_task_table
+
+    def incomplete(base, dest, name, *args):
+        write(base, dest, name, *args)
+        next((dest / "nodes" / name).glob("shard-*/offsets.bin")).unlink()
+
+    monkeypatch.setattr(_c, "_write_task_table", incomplete)
+    with pytest.raises(diskgraph.DiskgraphSystemError):
+        project()
+    assert not list((tmp_path / "task_indexes").iterdir())
 
 
 def test_fitted_scalar_ids_use_varints(projection):

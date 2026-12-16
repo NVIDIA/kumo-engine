@@ -6,7 +6,8 @@
 //! bounded Arrow batches, so each field has exactly one encoder implementation.
 use crate::{
     builder::{
-        compute_relation_layouts, count_len, max_delta_for_bytes, write_len_le, OffsetChunkWriter,
+        compute_relation_layouts, count_len, max_delta_for_bytes, shard_node_count, write_len_le,
+        OffsetChunkWriter,
     },
     layout::{RelationLayout, EDGES_FILENAME, OFFSETS_FILENAME},
     reader::ShardReader,
@@ -127,8 +128,9 @@ pub fn write_task_table<B: FittedBatch>(
         .iter()
         .find(|t| t.name == table)
         .context("unknown table")?;
-    let src = base.join("nodes").join(table);
-    let dst = destination.join("nodes").join(table);
+    let table_dir = table.to_lowercase();
+    let src = base.join("nodes").join(&table_dir);
+    let dst = destination.join("nodes").join(&table_dir);
     let ctx = RowPackContext::from_bytes(&fs::read(src.join("node_data.ctx"))?)?;
     let indices = raw
         .iter()
@@ -188,14 +190,12 @@ pub fn write_task_table<B: FittedBatch>(
             .collect::<Vec<_>>(),
     );
     for (shard, bounds) in node.shards.iter().enumerate() {
-        if bounds.min_id > bounds.max_id {
-            continue;
-        }
+        // Every metadata entry needs a readable shard, including zero-row shards.
         let name = format!("shard-{shard:05}");
         let source = ShardReader::open(&src.join(&name), layouts.clone(), true)?;
         let rows = source.header().nodes;
         ensure!(
-            rows == bounds.max_id - bounds.min_id + 1,
+            rows == shard_node_count(node, shard)?,
             "shard bounds differ"
         );
         let dir = dst.join(name);
