@@ -122,6 +122,14 @@ Tests compare arrays/IPC serialization with retained Arrow tables locally.
 Those checks do not establish parity with a live HTTP endpoint; no live endpoint
 or in-repository HTTP consumer is supplied or exercised by this PR.
 
+## Installation
+
+The candidate merged release wheel includes FM and PyTorch code. Install it
+with `pip install kumo-engine`, including FM runtime dependencies;
+SDM remains a separate optional install for inference. The arrays encoder uses
+CPython's stable ABI from Python 3.11. This is experimental and its API may
+change between releases.
+
 ## Source installation
 
 Build and install matching DiskGraph, settings and PyTorch wheels from this
