@@ -322,6 +322,81 @@ def test_serving_perturb_matches_task_perturb():
     assert batch.metadata["edits"].equals(expected.metadata["edits"])
 
 
+def _edited_orders(edits) -> dict[str, pa.Table]:
+    """``TABLES`` with ``edits`` to orders applied in plain Python; an insert is appended."""
+    rows = TABLES["orders"].to_pylist()
+    for edit in edits:
+        if isinstance(edit, DeleteRows):
+            rows = [row for row in rows if row["id"] not in edit.keys]
+        elif isinstance(edit, InsertRow):
+            rows.append(dict(edit.row))
+        else:
+            rows = [
+                dict(row, **{edit.column: edit.value}) if row["id"] == edit.key else row
+                for row in rows
+            ]
+    return dict(TABLES, orders=pa.Table.from_pylist(rows, schema=TABLES["orders"].schema))
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_later_edits_see_a_deleted_row_inserted_again(engine, tmp_path):
+    """Delete, insert the same key, then edit it: equal to preparing the edited rows."""
+    replacement = dict(TABLES["orders"].to_pylist()[4], value=99.0)
+    replace_row = [DeleteRows("orders", ["o4"]), InsertRow("orders", replacement)]
+    variants = [
+        replace_row,
+        [*replace_row, SetCell("orders", "o4", "value", 123.0)],
+        [*replace_row, DeleteRows("orders", ["o4"])],
+    ]
+    request = api.SampleRequest("a", 1, AT)
+    plan, anchors = _task(engine, tmp_path / "full")
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        (batch,) = task.perturb(request, variants)
+        built = _variants(task, request, variants)
+        with pytest.raises(ValueError, match="repeats orders key 'o4'"):
+            task.perturb(request, [[*replace_row, InsertRow("orders", replacement)]])
+    assert batch.metadata["edits"]["applied"].to_pylist() == [True] * 8
+    for index, edits in enumerate(variants, start=1):
+        plan, _anchors = _task(engine, tmp_path / f"edited-{index}", tables=_edited_orders(edits))
+        with plan:
+            expected = _expected(plan, fitted, engine, tmp_path / f"edited-{index}", 1)
+        assert _same(built[index], _inputs(expected)), edits
+    history = [batch.inputs["history"]["value"]["values"][index].tolist() for index in (1, 2, 3)]
+    assert history == [[2.0, 3.0, 99.0], [2.0, 3.0, 123.0], [1000.0, 2.0, 3.0]]
+
+
+def test_inserted_keyless_rows_keep_their_own_row_ids():
+    """Deleting an inserted keyless row does not give its row ID to the next insert."""
+    keyless = api.DataSchema(
+        tables=tuple(
+            replace(
+                table,
+                primary_key=None,
+                columns={k: v for k, v in table.columns.items() if k != "id"},
+            )
+            if table.name == "visits"
+            else table
+            for table in SCHEMA.tables
+        ),
+        relations=SCHEMA.relations,
+    )
+    contract = replace(_contract(), schema=keyless)
+    tables = dict(TABLES, visits=TABLES["visits"].drop_columns(["id"]))
+    plan, anchors = _task("in_memory", Path("unused"), contract=contract, tables=tables)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        server = api.ServingAssembler(task.to_artifact())
+    rows = {name: table.to_pylist() for name, table in tables.items()}
+
+    def visit(time, value):
+        return InsertRow("visits", {"user": 1, "time": time, "value": value, "kind": "w"})
+
+    # The three stored visits are rows 0..2, so the inserts are rows 3, 4 and 5.
+    edits = [visit(91, 7.0), visit(92, 8.0), DeleteRows("visits", [3]), visit(93, 9.0)]
+    (_reference, batch) = server.perturb(rows, api.SampleRequest("a", 1, AT), [edits], batch_size=1)
+    assert batch.inputs["history"]["value"]["values"][0].tolist() == [4.0, 8.0, 9.0]
+
+
 @pytest.mark.parametrize(
     "edit,message",
     [

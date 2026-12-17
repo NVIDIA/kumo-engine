@@ -403,51 +403,47 @@ class Variants:
         from kumo.pytorch.engines.in_memory.samples import _Row
 
         base = self._base._tables
+        # Per table, the base rows an edit replaced or deleted (``None``) and the
+        # inserted rows by identity, in insertion order. A deleted base key that is
+        # inserted again is an inserted row.
         changed: dict[str, dict[Any, Any]] = {}
-        added: dict[str, list[Any]] = {}
+        added: dict[str, dict[Any, Any]] = {}
+        inserts: dict[str, int] = {}
         report = []
 
         def current(table: str, key: Any) -> Any:
+            if key in added.get(table, {}):
+                return added[table][key]
             if key in changed.get(table, {}):
                 return changed[table][key]
             position = self._positions[table].get(key)
-            if position is not None:
-                return base[table][position]
-            for row in added.get(table, ()):
-                if self._identity(table, row) == key:
-                    return row
-            return None
+            return None if position is None else base[table][position]
 
         def put(table: str, key: Any, row: Any) -> None:
-            if key in self._positions[table] or key in changed.get(table, {}):
-                changed.setdefault(table, {})[key] = row
-            else:
-                rows = added[table]
-                index = next(i for i, item in enumerate(rows) if self._identity(table, item) == key)
+            if key in added.get(table, {}):
                 if row is None:
-                    del rows[index]
+                    del added[table][key]
                 else:
-                    rows[index] = row
+                    added[table][key] = row
+            else:
+                changed.setdefault(table, {})[key] = row
 
         for edit in edits:
             table = edit.table
             definition = self._tables[table]
             if isinstance(edit, InsertRow):
-                ordinal = (
-                    max((row.ordinal for row in base[table]), default=-1)
-                    + 1
-                    + len(added.get(table, ()))
-                )
+                # Ordinals are never reused, even after deleting an inserted row.
+                ordinal = max((row.ordinal for row in base[table]), default=-1) + 1
+                ordinal += inserts.get(table, 0)
+                inserts[table] = inserts.get(table, 0) + 1
                 row = _Row(table, dict(edit.row), ordinal)
                 key = self._identity(table, row)
                 if current(table, key) is not None:
-                    raise ValueError(
-                        f"InsertRow repeats {table} key {key!r} of a row the anchor reads"
-                    )
+                    raise ValueError(f"InsertRow repeats {table} key {key!r} of an existing row")
                 if self._late(table, row.values):
                     report.append((False, "dated after the as-of time; not added"))
                     continue
-                added.setdefault(table, []).append(row)
+                added.setdefault(table, {})[key] = row
                 report.append((True, None))
                 continue
             keys = edit.keys if isinstance(edit, (DeleteRows, ShiftTime)) else (edit.key,)
@@ -490,7 +486,7 @@ class Variants:
                 row = edited.get(key, row)
                 if row is not None:
                     rows.append(row)
-            tables[table] = (*rows, *added.get(table, ()))
+            tables[table] = (*rows, *added.get(table, {}).values())
         builder._tables = tables
         builder._indices = {
             key: value
