@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an opt-in DiskGraph future-target teacher for exact global numeric
+  reductions across cutoffs, with disk-backed numeric columns and bounded
+  caches for terminal row IDs.
+
 - Bulk-prepare fixed-window native FutureSubgraph targets using DiskGraph
   numeric reductions and indexed categorical counts. Share matching label
   banks across runs with `runtime.future_target_cache`. Prepared benchmark

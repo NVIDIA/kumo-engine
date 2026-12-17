@@ -338,10 +338,13 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             directory, bank_key(settings, anchors), categorical=self.categories is not None
         )
 
-    def _prepare_reference(self, splits: tuple[str, ...]) -> None:
+    def _prepare_reference_numbers(self) -> None:
         if isinstance(self.source, PreparedFutureSource):
             raise ValueError("Prepared future targets require one fixed SSL cutoff")
         self.source.ensure_numbers(self._numeric_fields)
+
+    def _prepare_reference(self, splits: tuple[str, ...]) -> None:
+        self._prepare_reference_numbers()
         for split in splits:
             cursor = self.db.execute(
                 "SELECT sample_id,root,cutoff FROM anchors WHERE split=? ORDER BY rowid", (split,)
