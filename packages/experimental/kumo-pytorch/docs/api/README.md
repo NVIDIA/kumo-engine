@@ -18,7 +18,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, what-if variants of one request, and baselines for explanations. |
 | [Object-linked authoring (experimental)](authoring.md) | `kumo.pytorch.build` links declarations through Python objects and lowers them to the ordinary `DataLoaderSpec`. It is experimental: names and arguments may change. |
 | [Example datasets](datasets.md) | Seeded synthetic datasets with planted signals, used by the example notebooks. |
-| [Model adapters and explanation records](explain.md) | `kumo.pytorch.explain`: the protocol explainers call a model through, adapters for user and reference models, bridges to Captum and SHAP that map attributions back to source rows, and the records explanations are saved as. |
+| [Model adapters, explanation records and faithfulness checks](explain.md) | `kumo.pytorch.explain`: the protocol explainers call a model through, adapters for user and reference models, bridges to Captum and SHAP that map attributions back to source rows, the records explanations are saved as, and checks that an attribution is faithful to the model. |
 
 ## Symbols
 
@@ -211,3 +211,20 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`Explanations`](explain.md#explanations) | `kumo.pytorch.explain` | A list of `Explanation` records that writes to Parquet and JSON and reads back equal. |
 | [`ModelIdentity`](explain.md#modelidentity) | `kumo.pytorch.explain` | The model an explanation explains: its artifact, contract, weights and package version. |
 | [`weights_fingerprint`](explain.md#weights_fingerprint) | `kumo.pytorch.explain` | SHA-256 of a model's `state_dict()`: names, dtypes, shapes and bytes, in name order. |
+| [`Unit`](explain.md#unit) | `kumo.pytorch.explain` | Something an attribution scores and a deletion test removes. |
+| [`event_units`](explain.md#event_units) | `kumo.pytorch.explain` | One unit per source row behind an event input of one sample, in input order. |
+| [`unit_attributions`](explain.md#unit_attributions) | `kumo.pytorch.explain` | Per unit, the sum of a `decode` table's attributions over the rows it deletes. |
+| [`by_attribution`](explain.md#by_attribution) | `kumo.pytorch.explain` | Unit labels, highest attribution first; units without one go last, in unit order. |
+| [`newest_first`](explain.md#newest_first) | `kumo.pytorch.explain` | Unit labels, most recent first; ties keep unit order reversed. |
+| [`oldest_first`](explain.md#oldest_first) | `kumo.pytorch.explain` | Unit labels, oldest first; ties keep unit order. |
+| [`random_order`](explain.md#random_order) | `kumo.pytorch.explain` | Unit labels in a random order, the same for the same seed. |
+| [`Faithfulness`](explain.md#faithfulness) | `kumo.pytorch.explain` | Deletion tests for one anchor's units, scored through the model adapter. |
+| [`Curve`](explain.md#curve) | `kumo.pytorch.explain` | Scores as units are removed, kept or aged, in one order. |
+| [`REPORT_SCHEMA`](explain.md#report_schema) | `kumo.pytorch.explain` | The Arrow schema of every faithfulness report (`Faithfulness.report`, `seed_report`, `noise_report`), one row per check; `Faithfulness.report` lists the columns. |
+| [`rank_agreement`](explain.md#rank_agreement) | `kumo.pytorch.explain` | How much two attributions of one anchor agree, over the units both score. |
+| [`seed_report`](explain.md#seed_report) | `kumo.pytorch.explain` | `rank_agreement` for every pair of seeds, per anchor, as a `REPORT_SCHEMA` table. |
+| [`add_noise_column`](explain.md#add_noise_column) | `kumo.pytorch.explain` | A copy of `contract` and `dataset` with a random column the label cannot depend on. |
+| [`noise_report`](explain.md#noise_report) | `kumo.pytorch.explain` | The noise field's share of absolute attribution, per sample, as a `REPORT_SCHEMA` table. |
+| [`plant_canaries`](explain.md#plant_canaries) | `kumo.pytorch.explain` | A copy of `dataset` with planted episodes in `table`, and their answer key. |
+| [`elapsed_since`](explain.md#elapsed_since) | `kumo.pytorch.explain` | Per sample, seconds from the newest included event among `keys` to the as-of time. |
+| [`score_by_elapsed`](explain.md#score_by_elapsed) | `kumo.pytorch.explain` | Mean score and observed label rate by time since an event, one row per bin. |

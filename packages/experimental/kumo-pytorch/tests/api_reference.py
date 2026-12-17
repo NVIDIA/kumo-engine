@@ -295,11 +295,12 @@ DATASETS_PAGE = Page(
 
 EXPLAIN_PAGE = Page(
     file="explain.md",
-    title="Model adapters and explanation records",
+    title="Model adapters, explanation records and faithfulness checks",
     intro=(
         "`kumo.pytorch.explain`: the protocol explainers call a model through, adapters for "
         "user and reference models, bridges to Captum and SHAP that map attributions back "
-        "to source rows, and the records explanations are saved as."
+        "to source rows, the records explanations are saved as, and checks that an "
+        "attribution is faithful to the model."
     ),
     module="kumo.pytorch.explain",
     symbols=(),
@@ -309,6 +310,10 @@ VALUE_DOCS: dict[str, str] = {
     "NON_TEMPORAL": (
         "The `NonTemporal` marker: pass it as `TableSpec(time_column=NON_TEMPORAL)` for a table "
         "whose rows have no time semantics."
+    ),
+    "REPORT_SCHEMA": (
+        "The Arrow schema of every faithfulness report (`Faithfulness.report`, `seed_report`, "
+        "`noise_report`), one row per check; `Faithfulness.report` lists the columns."
     ),
     "ALL_ANCHORS": (
         "The `AllAnchors` selector: pass it as `fit_split` or `split` to select every anchor, "

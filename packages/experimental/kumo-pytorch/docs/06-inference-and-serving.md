@@ -1144,6 +1144,116 @@ print(batch.metadata["explanations"] == [record])
 True
 ```
 
+### Checking that an explanation is faithful
+
+An attribution can look plausible and still be wrong about the model. The
+standard check is a deletion test: remove the inputs it ranks highest, one at a
+time, and watch the score. `explain.Faithfulness` runs it on source rows, not
+tokens. Every point is a `perturb` variant scored through the adapter, so the
+purchase count and the window are rebuilt each time. The units it removes are
+yours to choose; `event_units` gives one per purchase in the sample. Compare
+the attribution's order with plain baselines such as newest first:
+
+```python
+units = explain.event_units(traced, "recent")
+per_purchase = explain.unit_attributions(table, units)  # gradient x input, summed per row
+check = explain.Faithfulness(adapter, server, request, units, rows=user_3)
+orders = {
+    "gradient x input": explain.by_attribution(per_purchase, units),
+    "newest first": explain.newest_first(units),
+    "leave-one-out": explain.by_attribution(check.single_deletions(), units),
+}
+for name, order in orders.items():
+    curve = check.deletion(order, steps=3)
+    print(f"{name:16s}", " ".join(f"{score:+.2f}" for score in curve.scores))
+```
+
+<!-- test: output -->
+```text
+gradient x input +0.60 +1.33 +1.73 +2.39
+newest first     +0.60 +2.08 +2.56 +3.36
+leave-one-out    +0.60 +1.33 +1.73 +2.39
+```
+
+Each line is the score (a logit) with 0, 1, 2 and 3 purchases deleted.
+Gradient x input says the top purchases push the score up, so deleting them
+should lower it. It rises instead, and leave-one-out shows every single
+deletion raises it: removing a purchase also lowers the purchase count the
+model reads, which gradient x input on the purchase embeddings can't see.
+Newest first moves the score furthest. When an attribution's order does no
+better than newest first, the honest explanation is recency. `insertion` adds units
+back to an anchor without any, `deletions_to_flip` counts the deletions until
+the score crosses a threshold, and `aging` moves rows back in time with
+`ShiftTime`. `report` runs the deletion and insertion curves for an
+attribution and the baselines (random orders with several seeds included) in
+one `perturb` call, and returns an Arrow table in `explain.REPORT_SCHEMA`.
+The deletion rows' `value` is the area under the curve, the mean score as
+units are removed:
+
+```python
+import pyarrow.compute as pc
+
+report = check.report("gradient_x_input", per_purchase, seeds=(0, 1), threshold=0.0)
+summary = report.filter(pc.equal(report["check"], "deletion")).select(["subject", "seed", "value"])
+for row in summary.to_pylist():
+    print(row["subject"], row["seed"], f"{row['value']:+.3f}")
+print(check.variants_built, "variants")
+```
+
+<!-- test: output -->
+```text
+attribution None +3.120
+newest_first None +4.137
+oldest_first None +3.199
+random 0 +3.382
+random 1 +3.214
+50 variants
+```
+
+Three more checks need a model you retrain, which kumo-pytorch leaves to you:
+
+- `add_noise_column` copies the contract and data with a random digit column
+  read as one more field. Retrain on the copy; `noise_report` gives the
+  digit's share of the attribution, which should be near zero. If it isn't,
+  the method or the model is wrong.
+- `plant_canaries` copies the data with planted episodes: a rare event,
+  followed by the label, and an answer key. Retrain on the copy and check that
+  the attribution ranks the planted row first for anchors that see one.
+- `rank_agreement` and `seed_report` compare one method's attributions from
+  models trained with different seeds: rank correlation and top-k agreement.
+  A unit with a NaN or infinite attribution in either is left out, so a
+  method that failed everywhere gets NaN, not perfect agreement.
+
+```python
+from shop import contract, dataset, tables
+
+noisy, noisy_data = explain.add_noise_column(
+    contract(), dataset(tables()), "purchases", workdir / "noise", inputs=["recent"]
+)
+print([use.field for use in noisy.batch.inputs["recent"].representation.fields])
+planted, answers = explain.plant_canaries(
+    contract(),
+    dataset(tables()),
+    "purchases",
+    workdir / "canary",
+    entity_column="user_id",
+    trigger={"category": "gift card"},
+    outcome={"amount": 120.0},
+    entities=0.2,
+)
+print(answers.num_rows, "planted rows;", pc.sum(pc.equal(answers["role"], "trigger")), "triggers")
+```
+
+<!-- test: output -->
+```text
+['amount', 'category', 'noise']
+58 planted rows; 30 triggers
+```
+
+`elapsed_since` and `score_by_elapsed` check timing: the mean score against the
+observed label rate by time since an event, such as a planted trigger. A model
+that times the event right tracks the rate as it falls.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases
