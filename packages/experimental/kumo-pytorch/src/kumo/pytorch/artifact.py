@@ -27,6 +27,7 @@ refuses them under any other.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -53,6 +54,8 @@ __all__ = ["Artifact", "FitRecord", "FittedState", "load_weights", "save_weights
 
 _FILES = ("contract.json", "fitted-state.json", "task.json", "manifest.json")
 _BACKGROUND = "background.json"  # optional; older artifacts have none
+_EXPLANATIONS = "explanations"  # optional folder
+_RECORDS = f"{_EXPLANATIONS}/records.parquet"
 _WEIGHTS_VERSION = 1
 
 
@@ -209,6 +212,8 @@ class Artifact:
     :param manifest: the manifest as written, without its file digests.
     :param background: a `Background` sample of fit-split anchors, or ``None``.
         It is outside every fingerprint, so adding one leaves weights valid.
+    :param explanations: `Explanations` written for this artifact, or ``None``.
+        Outside every fingerprint, like ``background``.
     """
 
     contract: DataLoaderSpec
@@ -218,6 +223,7 @@ class Artifact:
     output_schema: Mapping[str, Any]
     manifest: Mapping[str, Any]
     background: Background | None = None
+    explanations: Any = None
 
     def with_background(self, background: Background) -> Artifact:
         """This artifact with ``background`` (from `Task.background`) stored beside it."""
@@ -225,6 +231,19 @@ class Artifact:
         if background.input_fingerprint != self.contract.input_fingerprint:
             raise ValueError("background was drawn for a contract with other inputs")
         return dataclass_replace(self, background=background)
+
+    def with_explanations(self, explanations: Any) -> Artifact:
+        """This artifact with ``explanations`` stored beside it.
+
+        ``explanations`` are `kumo.pytorch.explain.Explanation` records; records
+        written for another artifact or contract are refused.
+        """
+
+        from kumo.pytorch.explain.records import Explanations
+
+        explanations = Explanations(tuple(explanations))
+        explanations.check(self)
+        return dataclass_replace(self, explanations=explanations)
 
     def save(self, path: str | Path) -> None:
         """Write the contract, fitted state, identity and manifest; `Artifact.load` reads them.
@@ -235,9 +254,11 @@ class Artifact:
         fingerprints the state was fitted for, and the ``fit`` record);
         ``task.json`` (fingerprints and output schema); ``manifest.json``
         (summaries, fingerprints and digests); with a background,
-        ``background.json``. Saving over an earlier artifact removes its
-        ``background.json`` when this one has none; other files are left alone.
-        The digests catch files not written together; they are not a signature.
+        ``background.json``; with explanations, ``explanations/records.parquet``
+        (`Explanations.write_parquet`). Saving over an earlier artifact removes
+        its ``background.json`` and explanations when this one has none; other
+        files are left alone. The digests catch files not written together;
+        they are not a signature.
         """
 
         identity = {"fingerprints": dict(self.fingerprints), "output_schema": self.output_schema}
@@ -249,6 +270,7 @@ class Artifact:
         }
         if self.background is not None:
             texts[_BACKGROUND] = _json_text(self.background.to_dict())
+        digests = artifact_digests(texts)
         output = Path(path)
         output.mkdir(parents=True, exist_ok=True)
         for name, text in texts.items():
@@ -257,8 +279,15 @@ class Artifact:
         if self.background is None:
             # A background an earlier save wrote here is not this artifact's.
             (output / _BACKGROUND).unlink(missing_ok=True)
+        if self.explanations is not None:
+            data = self.explanations.parquet_bytes()
+            (output / _EXPLANATIONS).mkdir(exist_ok=True)
+            (output / _RECORDS).write_bytes(data)
+            digests[_RECORDS] = hashlib.sha256(data).hexdigest()
+        else:
+            (output / _RECORDS).unlink(missing_ok=True)
         (output / "manifest.json").write_text(
-            _json_text({**self.manifest, ARTIFACT_DIGESTS: artifact_digests(texts)})
+            _json_text({**self.manifest, ARTIFACT_DIGESTS: digests})
         )
 
     @classmethod
@@ -270,7 +299,7 @@ class Artifact:
         contract's declared encodings.
 
         :raises FileNotFoundError: when one of the four files is missing, or the
-            ``background.json`` the manifest records.
+            ``background.json`` or explanations the manifest records.
         :raises ValueError: naming the file and, where it applies, the field: a
             digest mismatch, or a manifest without digests; state
             fitted for another contract; target state for other targets; state
@@ -308,6 +337,7 @@ class Artifact:
                     f"{root / name} does not match the digest manifest.json records for it; "
                     "the artifact's files were not written together"
                 )
+        records = _read_explanations(root, recorded)
         contract = DataLoaderSpec.from_json(texts["contract.json"])
         serialized, fit, fitted_for = _split_fit(root / "fitted-state.json")
         task: dict[str, Any] = json.loads(texts["task.json"])
@@ -333,7 +363,7 @@ class Artifact:
             background = Background.from_dict(json.loads(texts[_BACKGROUND]))
             if background.input_fingerprint != contract.input_fingerprint:
                 raise ValueError(f"{root / _BACKGROUND} was drawn for a contract with other inputs")
-        return cls(
+        artifact = cls(
             contract=contract,
             bound_contract=bound,
             fitted_state=fitted,
@@ -342,6 +372,42 @@ class Artifact:
             manifest=manifest,
             background=background,
         )
+        if records is not None:
+            from kumo.pytorch.explain.records import Explanations
+
+            try:
+                artifact = artifact.with_explanations(Explanations.read_parquet(records))
+            except ValueError as error:
+                raise ValueError(f"{root / _RECORDS}: {error}") from error
+        return artifact
+
+
+def _read_explanations(root: Path, recorded: Mapping[str, Any]) -> bytes | None:
+    """The explanations file's bytes, after checking them against the manifest's digest.
+
+    Older artifacts have no ``explanations/`` folder. A file there that the
+    manifest doesn't record is refused, as is a recorded one that is missing.
+    """
+
+    folder = root / _EXPLANATIONS
+    present = sorted(p.relative_to(root).as_posix() for p in folder.rglob("*") if p.is_file())
+    unrecorded = [name for name in present if name not in recorded]
+    if unrecorded:
+        raise ValueError(
+            f"{root}: {unrecorded} are not recorded in manifest.json; "
+            "write explanations with Artifact.with_explanations and Artifact.save"
+        )
+    if _RECORDS not in recorded:
+        return None
+    if not (root / _RECORDS).is_file():
+        raise FileNotFoundError(f"{root} is missing {_RECORDS}, which its manifest records")
+    data = (root / _RECORDS).read_bytes()
+    if hashlib.sha256(data).hexdigest() != recorded[_RECORDS]:
+        raise ValueError(
+            f"{root / _RECORDS} does not match the digest manifest.json records for it; "
+            "the artifact's files were not written together"
+        )
+    return data
 
 
 def _split_fit(

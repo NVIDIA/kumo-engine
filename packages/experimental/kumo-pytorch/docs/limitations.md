@@ -398,6 +398,19 @@ stand-ins that follow their calling conventions. The hybrid link-prediction
 readout of the kumo-core HeteroGNN isn't wrapped; `CandidateAdapter` scores the
 candidates of a `CandidateSource` input instead.
 
+[Explanation records](06-inference-and-serving.md#explanation-records) store
+keys, times, labels and parameters in Parquet as tagged JSON text, so a query
+on a key decodes it first. `decode` turns a mix of key types into strings, and
+records built from it keep those strings. An artifact holds one set of records,
+which `with_explanations` replaces; its digests catch files not written
+together, not a rewritten manifest. Weights are checked only when passed to
+`Explanations.check`. `assemble(explain=...)` runs the explainer in the
+calling thread, one request after another, and its budget counts variants
+built through `ServingAssembler.perturb` and `perturb_many`, not time or model calls. Only column
+scores convert to the platform's `GraphGradientScore`; there is no converter
+to its per-entity `Subgraph` view, and built-in HeteroGNN explanations aren't
+written to the artifact.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed
