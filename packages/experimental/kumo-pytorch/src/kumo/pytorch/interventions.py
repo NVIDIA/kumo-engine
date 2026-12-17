@@ -553,7 +553,8 @@ class _ViewSource:
     """Builds samples from the rows the anchors read, with rewritten tables swapped in.
 
     Rows are read through the task's own source, a chunk of anchors at a time,
-    and built by the in-memory builder, so nothing is rewritten on disk.
+    and built by the in-memory builder, so nothing is rewritten on disk. Each
+    read keeps its window, since a view changes no key or time column.
     """
 
     def __init__(self, source: Any, schema: DataSchema, server: Any, rewrite: Rewrite):
@@ -578,7 +579,8 @@ class _ViewSource:
         from kumo.pytorch.edits import reachable_keys, read_keys
         from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
 
-        found = reachable_keys(self._source, self.schema, spec, requests)
+        # A view changes no key or time column, so each read keeps its window.
+        found = reachable_keys(self._source, self.schema, spec, requests, windows=True)
         fetched = read_keys(self._source, self.schema, found)
         rows: dict[str, Any] = {table.name: [] for table in self.schema.tables}
         ordinals = {}
@@ -718,20 +720,27 @@ def intervene(
         view = _ViewSource(task._assembler._source, contract.schema, server, rewrite)
         plan = server._plan.with_source(view)
 
+        policy = contract.batch.batching
+
         def produce(*, batch_size, output_format, provenance):
-            return request_batches(
-                plan,
-                requests,
-                batch_size=batch_size or default_size or len(requests),
-                epoch=0,
-                seed=0,
-                shuffle=False,
-                rank=0,
-                world_size=1,
-                drop_last=False,
-                output_format="inspectable",  # the same tensors as "model"
-                provenance=provenance,
-            )
+            size = batch_size or default_size
+            # Each batch builds only its own anchors, unless lengths order the whole split.
+            whole = size is None or policy.bucket_by_length or policy.max_tokens is not None
+            step = len(requests) if whole else size
+            for start in range(0, len(requests), step):
+                yield from request_batches(
+                    plan,
+                    requests[start : start + step],
+                    batch_size=size or len(requests),
+                    epoch=0,
+                    seed=0,
+                    shuffle=False,
+                    rank=0,
+                    world_size=1,
+                    drop_last=False,
+                    output_format="inspectable",  # the same tensors as "model"
+                    provenance=provenance,
+                )
 
         return Intervened(rewrite=rewrite, requests=requests, mode=mode, produce=produce)
 

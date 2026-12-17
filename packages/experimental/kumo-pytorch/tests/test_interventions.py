@@ -693,3 +693,119 @@ def test_an_entity_row_dated_after_its_anchor_keeps_its_values():
         record = rewrite.permutations[0].to_pylist()
         assert [row["donor_row"] for row in record[3:]] == [3, 4, 5]
         assert {row["donor_row"] for row in record[:3]} == {0, 1, 2}
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_a_view_reads_about_what_its_samples_hold(engine, tmp_path):
+    """One user, ``n`` orders and an anchor after each; every sample holds one order.
+
+    A view used to rebuild every anchor's whole history before the first batch,
+    ``n * (n + 1) / 2`` events. Now each batch reads only its own anchors' windows.
+    """
+    schema = api.DataSchema(
+        tables=(
+            api.TableSpec(
+                "users",
+                "id",
+                {"id": api.DType("int64"), "age": api.DType("int64")},
+                time_column=api.NON_TEMPORAL,
+            ),
+            api.TableSpec(
+                "orders",
+                "id",
+                {
+                    "id": api.DType("int64"),
+                    "user": api.DType("int64"),
+                    "time": TS,
+                    "value": api.DType("float64"),
+                },
+                time_column="time",
+            ),
+        ),
+        relations=(api.RelationSpec("orders", "users", "id", "orders", "user"),),
+    )
+    sample = api.SampleSpec(
+        api.EntitySpec("users"),
+        entity_values={"age": api.Field("age")},
+        events={
+            "orders": api.EventSpec(
+                api.Rows(("orders",), time=api.TimeWindow("time", -1, 0)),
+                {"value": api.Field("value")},
+            )
+        },
+    )
+    contract = api.DataLoaderSpec(
+        schema,
+        sample,
+        api.BatchSpec(
+            inputs={
+                "history": api.Input(
+                    api.EventSource(("orders",)),
+                    api.Fields((api.Encode("value", api.Raw()),)),
+                    api.Padded(),
+                ),
+                "profile": api.Input(
+                    api.EntitySource(), api.Fields((api.Encode("age", api.Raw()),)), api.Separate()
+                ),
+            },
+            batching=api.Batching(max_samples=16),
+        ),
+    )
+    n = 300
+    tables = {
+        "users": pa.table({"id": [0], "age": [30]}),
+        "orders": pa.table(
+            {
+                "id": list(range(n)),
+                "user": [0] * n,
+                "time": pa.array(range(1, n + 1), STORED),
+                "value": [float(i) for i in range(n)],
+            }
+        ),
+    }
+    rows = [{"sid": "fit", "id": 0, "at": 1, "split": "fit"}]
+    rows += [{"sid": f"t{i}", "id": 0, "at": i, "split": "test"} for i in range(1, n + 1)]
+    if engine == "in_memory":
+        dataset = _dataset(tables)
+        anchors = api.AnchorTable(
+            api.InMemoryRows(rows), "id", "at", sample_id="sid", split="split"
+        )
+        bound = api.InMemoryEngine()
+    else:
+        pytest.importorskip("diskgraph")
+        for name, table in tables.items():
+            pq.write_table(table, tmp_path / f"{name}.parquet")
+        pq.write_table(pa.Table.from_pylist(rows), tmp_path / "anchors.parquet")
+        dataset = api.Dataset({n: api.Parquet(str(tmp_path / f"{n}.parquet")) for n in tables})
+        anchors = api.AnchorTable(
+            api.Parquet(str(tmp_path / "anchors.parquet")),
+            "id",
+            "at",
+            sample_id="sid",
+            split="split",
+        )
+        bound = api.DiskGraphEngine(num_threads=1, num_shards=1)
+    item = [Override("users", "age", 40)]
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split="fit") as task:
+            source = task._assembler._source
+            build, built = source.build, []
+
+            def counted(spec, requests):
+                samples = build(spec, requests)
+                built.append((len(requests), sum(len(s.history.events) for s in samples)))
+                return samples
+
+            source.build = counted
+            with task.intervene(item, split="test") as run:
+                first = next(iter(run.batches(batch_size=1)))
+                assert built == [(1, 1)]
+                built.clear()
+                got = list(run.batches())
+            with task.intervene(item, split="test", mode="rewrite") as copy:
+                expected = list(copy.batches())
+    # Each sample holds one order, and the reads hold one per anchor.
+    assert sum(events for _, events in built) == n
+    assert sum(requests for requests, _ in built) == n
+    assert list(first.metadata["sample_ids"]) == ["t1"]
+    _same_batches(got, expected)

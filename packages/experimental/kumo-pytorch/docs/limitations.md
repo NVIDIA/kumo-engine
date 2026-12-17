@@ -430,6 +430,9 @@ prepared on an existing index needs `dataset=`. The default `mode="view"`
 rebuilds the split in Python, like `perturb` (about 2 ms per anchor on the
 banking fraud contract), and has the same limits, whole-second clocks included; it also refuses relation keys,
 window time columns and keyless tables, whose row IDs differ between engines.
+Each batch reads its own anchors' windows as it is yielded, ignoring their
+filters and event limits, which a permuted column may change; with length
+bucketing or a token budget the whole split is built before the first batch.
 DiskGraph has no native column override, so `mode="rewrite"` handles those by
 writing the changed tables and ingesting a fresh index, at the cost of a full
 ingest per intervention. `rule="cut"` keeps donors at or before every cutoff of
