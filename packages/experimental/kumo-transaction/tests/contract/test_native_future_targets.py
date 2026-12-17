@@ -574,6 +574,109 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
     )
 
 
+def test_bulk_matches_reference_with_pooled_roundoff_and_sparse_values(tmp_path):
+    from datetime import timedelta
+
+    import pyarrow as pa
+
+    from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+    from tfm.contracts.table_source import TableSource
+
+    cutoff = datetime(2024, 1, 1, tzinfo=UTC)
+    at = cutoff + timedelta(seconds=1)
+    noise = 5000
+    data = {
+        "owners": pa.table({"id": [0, 1, 2]}),
+        "groups": pa.table({"id": [0, 1, 2], "owner": [0, 0, 2]}),
+        "events": pa.table(
+            {
+                "id": range(noise + 4),
+                "group": [0, 0, 1, 1] + [2] * noise,
+                "at": [at] * (noise + 4),
+                "amount": [1e16, 1.0, -1e16, 128.0] + [4.0] * noise,
+                "offset": [1e16, 1e16 + 2, 1e16 + 4, 1e16 + 6] + [10.0] * noise,
+                "sparse": [None, float("nan"), float("inf"), 5.0] + [None] * noise,
+            }
+        ),
+    }
+    files = {name: tmp_path / f"{name}.parquet" for name in data}
+    for name, table in data.items():
+        pq.write_table(table, files[name])
+    source = TableSource(
+        (
+            RelationalTable("owners", ("id",), immutable=True),
+            RelationalTable("groups", ("id",), immutable=True),
+            RelationalTable(
+                "events",
+                ("id",),
+                numeric={name: name for name in ("amount", "offset", "sparse")},
+                event_time="at",
+                available_at="at",
+            ),
+        ),
+        (
+            RelationalForeignKey("groups", "owners", "groups", ("owner",)),
+            RelationalForeignKey("events", "groups", "events", ("group",)),
+        ),
+        files,
+    )
+    anchors = (GraphAnchor("selected", "0", cutoff), GraphAnchor("empty", "1", cutoff))
+    output = {}
+    for bulk in (False, True):
+        with (
+            NativeSourceFiles(source, tmp_path / f"rows-{bulk}") as normalized,
+            NativeFutureTargets(
+                normalized,
+                root="owners",
+                depth=2,
+                fanout=2,
+                horizon_us=1_000_000,
+                observed_through_us=utc_us(at),
+                partition_end_us=utc_us(at),
+                bulk=bulk,
+            ) as targets,
+        ):
+            db = normalized.connection
+            db.execute(
+                "CREATE TABLE anchors (sample_id TEXT PRIMARY KEY,root INTEGER,cutoff INTEGER,split TEXT)"
+            )
+            db.executemany(
+                "INSERT INTO anchors VALUES (?,?,?,?)",
+                (
+                    (a.sample_id, i, utc_us(cutoff) // 1_000_000, "train")
+                    for i, a in enumerate(anchors)
+                ),
+            )
+            db.commit()
+            if not bulk:
+                normalized.ensure_numbers(targets._numeric_fields)
+                instructions = 0
+
+                def progress():
+                    nonlocal instructions
+                    instructions += 1000
+                    return 0
+
+                db.set_progress_handler(progress, 1000)
+                try:
+                    targets._raw(0, utc_us(cutoff))
+                finally:
+                    db.set_progress_handler(None, 0)
+                assert instructions < 10_000
+            targets.prepare(("train",))
+            output[bulk] = targets.raw(anchors)
+    actual, expected = output[True], output[False]
+    assert actual.columns == expected.columns
+    torch.testing.assert_close(actual.values, expected.values, rtol=0, atol=0)
+    torch.testing.assert_close(actual.valid, expected.valid, rtol=0, atol=0)
+    torch.testing.assert_close(actual.available_us, expected.available_us, rtol=0, atol=0)
+    assert actual.values[0, actual.columns.index("2/groups/events/events/raw:amount/sum")] == 129
+    assert (
+        actual.values[0, actual.columns.index("2/groups/events/events/raw:sparse/finite_count")]
+        == 1
+    )
+
+
 def test_bulk_membership_orders_static_times_after_timed_neighbors():
     import sqlite3
     from types import SimpleNamespace

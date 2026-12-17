@@ -193,8 +193,14 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
                 available = max(available, known + self.delay)
             if self.categories is not None and sample_id is not None:
                 self.categories.collect(sample_id, f"{hop}/{parent}/{name}/{child}", child)
+            if not count:
+                for _ in self.targets[child]:
+                    values.extend((0.0,) * 6)
+                    valid.extend((True, True, False, False, False, False))
+                continue
             for _, field in self.targets[child]:
-                query = "SELECT v.value FROM future_terminal t JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
+                # Drive the lookup from selected terminals using the complete numeric PK.
+                query = "SELECT v.value FROM future_terminal t CROSS JOIN numbers v ON v.table_name=? AND v.code=t.code AND v.field=? WHERE v.value IS NOT NULL ORDER BY t.code"
                 parameters = child, field
                 n = self.db.execute("SELECT COUNT(*) FROM (" + query + ")", parameters).fetchone()[
                     0
@@ -326,6 +332,8 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         if isinstance(self.source, PreparedFutureSource):
             settings["prepared_keys"] = self.source.original_keys
             settings["binary_categorical"] = sorted(self.source.binary_categorical)
+        if self.bulk:
+            settings["bulk_revision"] = 2
         return FutureTargetBank(
             directory, bank_key(settings, anchors), categorical=self.categories is not None
         )

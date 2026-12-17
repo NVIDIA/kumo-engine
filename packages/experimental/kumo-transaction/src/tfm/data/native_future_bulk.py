@@ -31,7 +31,8 @@ CategoryCount = tuple[str, str, int]
 TargetRow = tuple[str, list[float], list[bool], int, list[CategoryCount]]
 WORKERS = 8
 BLOCK = 65_536
-FLOAT_EPSILON = np.finfo(np.float64).eps
+FLOAT64_EPSILON = np.finfo(np.float64).eps
+FLOAT32_EPSILON = np.finfo(np.float32).eps
 pc: Any = arrow_compute
 
 
@@ -360,10 +361,13 @@ def bulk_targets(
                             else reduced.for_codes(parents)
                         )
                         stats = _pool(parts)
-                        n, total, _, low, high, _ = stats
-                        # Near cancellation, rounded parent totals can hide
-                        # low-order source values. Sum the exact terminal set.
-                        if low < 0 < high and abs(total) <= FLOAT_EPSILON * n * max(-low, high):
+                        n, total, _, low, high, std = stats
+                        # Re-read the terminal values when roundoff at their
+                        # scale can affect the published float32 sum or spread.
+                        resolution = FLOAT64_EPSILON * max(abs(low), abs(high)) / FLOAT32_EPSILON
+                        cancellation = low < 0 < high and abs(total) <= n * resolution
+                        tight_spread = low != high and std <= resolution
+                        if cancellation or tight_spread:
                             if not len(unique):
                                 unique = np.concatenate([terminal.codes[part] for part in slices])
                             stats = _statistics(numbers[stop][field][unique])

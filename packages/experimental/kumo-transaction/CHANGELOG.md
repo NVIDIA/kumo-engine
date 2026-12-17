@@ -6,6 +6,8 @@
   numeric reductions and indexed categorical counts. Share matching label
   banks across runs with `runtime.future_target_cache`. Prepared benchmark
   artifacts can read normalized graph files directly with `PreparedFutureSource`.
+  The reference path uses terminal-first numeric lookups and skips empty groups.
+  Bulk reduction rereads terminal values when pooled moments lose precision.
 
 - Add opt-in schema-agnostic row and relation encoders for native
   FutureSubgraph pretraining and frozen binary downstream adaptation.
