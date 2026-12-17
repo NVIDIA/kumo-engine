@@ -48,6 +48,27 @@ is a `RuntimeHistory` dataclass with typed `sequences`, `aggregates`,
 named Arrow offset/order pairs. These classes support ordinary pickle transport;
 all processes must use a matching DiskGraph version.
 
+### Experimental page prefetch on Linux
+
+Set `DISKGRAPH_PREFETCH=adaptive` before creating an iterator to try targeted
+page reads. The default is off. Use `DISKGRAPH_PREFETCH=always` as a control
+that issues hints even for cached data. Unrecognized modes and non-Linux
+hosts use ordinary reads. No index rebuild is needed.
+
+The native runtime can request pages for selected history rows, graph
+frontiers and node features. The worker resolves offsets, coalesces adjacent
+or overlapping pages and calls `MADV_WILLNEED` before consuming the records in
+the original order. The iterator keeps separate decisions for each operation
+and table within a prepared plan. Adaptive mode observes a small prefix of
+real reads and bypasses page planning when data appears cached. Short groups
+of fewer than eight records always use ordinary reads in adaptive mode.
+
+`DISKGRAPH_PREFETCH_WINDOW` sets the maximum records considered together by
+one worker (1–512, default 128). It does not limit bytes in flight or total
+memory across workers. A hint can cover the entire adjacency list even when
+sampling few edges. Large windows can increase disk traffic under pressure.
+Compare both cold and repeated requests with the same seed and worker count.
+This option leaves offset read-ahead and the sampling plan unchanged.
 
 ### Sampling defaults and compatibility
 

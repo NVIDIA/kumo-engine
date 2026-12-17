@@ -9,6 +9,7 @@
 //! projections/reductions it needs.  Each distinct row frame is traversed and
 //! decoded once, then shared by sequence and aggregate consumers.
 
+use diskgraph_index::prefetch::{ReadPolicy, DIRECT};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -71,6 +72,7 @@ impl QueryPlan {
 }
 
 struct PreparedFrame {
+    reads: Option<Arc<ReadPolicy>>,
     path: FramePath,
     table: Arc<TableReader>,
     primary_key: Option<String>,
@@ -92,6 +94,7 @@ impl PreparedFrame {
         }
         let projection = projection(&table, &columns)?;
         Ok(Self {
+            reads: None,
             path,
             table,
             primary_key,
@@ -433,6 +436,7 @@ fn projection(table: &TableReader, names: &[String]) -> Result<Vec<usize>, Strin
 
 fn table_rows(
     table: &TableReader,
+    reads: Option<&ReadPolicy>,
     node_ids: &[u64],
     projection_indices: &[usize],
 ) -> Result<RecordBatch, String> {
@@ -448,18 +452,17 @@ fn table_rows(
         .node_data_decoder()
         .ok_or_else(|| format!("table {:?} has no rowpack data", table.node_type()))?;
     let mut rows = Vec::with_capacity(node_ids.len());
-    for &node_id in node_ids {
-        let view = table
-            .edges_for_node(node_id)
-            .map_err(|error| error.to_string())?;
-        rows.push(
-            decoder.row_or_null(
-                view.node_data()
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("node {node_id} has no rowpack data"))?,
-            ),
-        );
-    }
+    reads.unwrap_or(&DIRECT).visit(
+        node_ids,
+        |&id| table.edges_for_node(id),
+        |&id, view| {
+            let view = view.map_err(|error| error.to_string())?;
+            let data = view.node_data().map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("node {id} has no rowpack data"))?;
+            rows.push(decoder.row_or_null(data));
+            Ok::<_, String>(())
+        },
+    )?;
     decoder
         .decode_batch_to_arrow(&rows, projection_indices)
         .map_err(|error| error.to_string())
@@ -1094,7 +1097,7 @@ fn materialize_frame(
         stats.rows_decoded += flat_nodes.len();
     }
     stats.values_decoded += flat_nodes.len() * projection_indices.len();
-    let decoded = table_rows(table.as_ref(), &flat_nodes, &projection_indices)?;
+    let decoded = table_rows(table.as_ref(), prepared.reads.as_deref(), &flat_nodes, &projection_indices)?;
 
     let mut input_offsets = Vec::with_capacity(rows_by_anchor.len() + 1);
     input_offsets.push(0usize);
@@ -1176,6 +1179,7 @@ fn sequence_result(
     reader: &GraphIndexReader,
     frame: &MaterializedFrame,
     plan: &SequencePlan,
+    reads: Option<&ReadPolicy>,
     stats: &mut QueryStats,
 ) -> Result<SequenceResult, String> {
     let mut selected = Vec::<u64>::new();
@@ -1228,7 +1232,7 @@ fn sequence_result(
         let table = reader
             .table(&frame.destination)
             .ok_or_else(|| format!("unknown destination table {:?}", frame.destination))?;
-        let extra = table_rows(table.as_ref(), &node_ids, &missing)?;
+        let extra = table_rows(table.as_ref(), reads, &node_ids, &missing)?;
         stats.rows_decoded += node_ids.len();
         stats.values_decoded += node_ids.len() * missing.len();
         let indices = UInt64Array::from(selected);
@@ -1694,7 +1698,7 @@ fn count_frame(
                 .flatten()
                 .map(|(node_id, _)| *node_id)
                 .collect::<Vec<_>>();
-            let decoded = table_rows(table.as_ref(), &flat_nodes, &projection_indices)?;
+            let decoded = table_rows(table.as_ref(), None, &flat_nodes, &projection_indices)?;
             let mut row = 0;
             for (anchor, rows) in rows_by_anchor.iter().enumerate() {
                 let (lower, upper) =
@@ -2488,7 +2492,14 @@ impl PreparedTemporalPlan {
             }
             frame.cutoff_unit = Some(reader.metadata().timestamp_unit);
         }
-        Self::from_query(reader, root, query)
+        let mut plan = Self::from_query(reader, root, query)?;
+        let mut by_table = HashMap::new();
+        for frame in plan.query.prepared_frames.values_mut() {
+            let reads = by_table.entry(frame.path.1.clone())
+                .or_insert_with(|| Arc::new(ReadPolicy::from_env()));
+            frame.reads = Some(Arc::clone(reads));
+        }
+        Ok(plan)
     }
 
     fn from_query(reader: &GraphIndexReader, root: &str, mut query: QueryPlan) -> Result<Self, String> {
@@ -2753,7 +2764,8 @@ fn execute_query(
                     sequence.name, sequence.frame
                 )
             })?;
-            sequence_result(reader, frame, sequence, &mut stats)
+            let reads = plan.prepared_frames.get(&sequence.frame).and_then(|f| f.reads.as_deref());
+            sequence_result(reader, frame, sequence, reads, &mut stats)
         })
         .collect::<Result<Vec<_>, String>>()?;
     timings.sequence_assembly = elapsed_ns(sequence_started);
@@ -3154,7 +3166,7 @@ mod tests {
         let reader = GraphIndexReader::open(&output.join("index_metadata.json"), &output).unwrap();
 
         let table = reader.table("Notes").unwrap();
-        let rows = table_rows(&table, &[0], &[0, 1]).unwrap();
+        let rows = table_rows(&table, None, &[0], &[0, 1]).unwrap();
         assert!(rows.columns().iter().all(|column| column.is_null(0)));
         let value = crate::ttgen_traversal::read_column_value_nullable(&table, 0, 1);
         assert_eq!(value, Some(None));

@@ -873,7 +873,7 @@ fn test_fetch_features_fused_excludes_weight() {
     // `ResolvedProjection`.
     graph
         .sampler
-        .accumulate_features_from_ids_builder(0, &[0], &mut type_state, &mut scratch, &mut output)
+        .accumulate_features_from_ids_builder(0, &[0], &mut type_state, &mut scratch, &mut output, &Default::default())
         .unwrap();
     graph
         .sampler
