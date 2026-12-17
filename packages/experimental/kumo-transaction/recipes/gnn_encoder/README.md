@@ -166,7 +166,7 @@ training:
   future_subgraph_hop_balanced: true
   future_subgraph_categorical_kl: true
   batch_size: 32
-  learning_rate: 0.0003
+  learning_rate: 0.001
   precision: bf16
   shuffle: true
   optimizer:
@@ -177,7 +177,7 @@ runtime:
 ```
 
 Apply the preset to a copy of `config.pretrain_only_smoke.yaml` or a compatible
-source config. For 40 epochs, set `training.max_steps` to 40 times the minibatches
+source config. For 60 epochs, set `training.max_steps` to 60 times the minibatches
 per epoch for that source. Use `precision: fp32` and a short step budget for a CPU
 smoke.
 
