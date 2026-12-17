@@ -29,6 +29,7 @@ from tfm.data.native_future_bulk import bulk_targets
 from tfm.data.native_future_cache import FutureTargetBank, bank_key
 from tfm.data.native_future_categories import NativeFutureCategories
 from tfm.data.native_source import NativeSourceFiles, source_entity_id, source_key_values
+from tfm.data.prepared_future_source import PreparedFutureSource
 from tfm.extras.kumo_pytorch import SOURCE_REVISION
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
 
     def __init__(
         self,
-        source: NativeSourceFiles,
+        source: NativeSourceFiles | PreparedFutureSource,
         *,
         root: str,
         depth: int,
@@ -64,6 +65,10 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             partition_end_us,
             label_delay_us,
         )
+        if isinstance(source, PreparedFutureSource):
+            if not bulk or root != source.root or snapshot is not None:
+                raise ValueError("Use the prepared root, fixed-window builder and bound snapshot")
+            snapshot = source.snapshot
         self.snapshot, self.bulk = snapshot, bulk
         self.cache_directory = cache_directory
         self.reused_bank = False
@@ -318,11 +323,16 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             "bulk": self.bulk,
             "native": SOURCE_REVISION if self.snapshot is not None else None,
         }
+        if isinstance(self.source, PreparedFutureSource):
+            settings["prepared_keys"] = self.source.original_keys
+            settings["binary_categorical"] = sorted(self.source.binary_categorical)
         return FutureTargetBank(
             directory, bank_key(settings, anchors), categorical=self.categories is not None
         )
 
     def _prepare_reference(self, splits: tuple[str, ...]) -> None:
+        if isinstance(self.source, PreparedFutureSource):
+            raise ValueError("Prepared future targets require one fixed SSL cutoff")
         self.source.ensure_numbers(self._numeric_fields)
         for split in splits:
             cursor = self.db.execute(

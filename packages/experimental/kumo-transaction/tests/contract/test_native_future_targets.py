@@ -353,10 +353,12 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
 
     import pyarrow as pa
 
+    from tfm.contracts.errors import SchemaError
     from tfm.contracts.relational import RelationalForeignKey, RelationalTable
     from tfm.contracts.table_source import TableSource
     from tfm.data import native_future_bulk
     from tfm.data.native_spec import with_graph
+    from tfm.data.prepared_future_source import PreparedFutureSource
     from tfm.extras.kumo_pytorch import native_api, temporary_engine
 
     pytest.importorskip("kumo.pytorch.api")
@@ -370,12 +372,13 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
         "owners": {"id": ["a", "b", "c"]},
         "venues": {"id": [0, 1], "at": times([11, 12]), "fee": [7.0, 9.0]},
         "events": {
-            "id": list(range(9)),
+            "id": [30, 2, 11, 10, 4, 5, 6, 7, 8],
             "owner": ["a", "a", "a", "a", "b", "b", "c", "c", "c"],
             "venue": [0, 0, 1, 1, 0, 1, 0, 0, 1],
-            "at": times([10, 11, 12, 20, 17, 17, 13, 19, 21]),
+            "at": times([10, 20, 20, 20, 17, 17, 13, 19, 21]),
             "amount": [100.0, -2.25, None, 4.0, 8.0, 12.5, None, -5.25, 50.0],
             "kind": ["past", "one", "one", "two", "one", "two", "unseen", "one", "too-late"],
+            "flag": [1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
         },
     }
     for name, data in rows.items():
@@ -390,7 +393,7 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
             RelationalTable(
                 "events",
                 ("id",),
-                numeric={"amount": "amount"},
+                numeric={"amount": "amount", "flag": "flag"},
                 categorical={"kind": "kind"},
                 event_time="at",
                 available_at="at",
@@ -404,7 +407,7 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
     )
     cutoff = start + timedelta(seconds=10)
     anchors = tuple(GraphAnchor(owner, owner, cutoff) for owner in rows["owners"]["id"])
-    output = []
+    output = {}
     diskgraph_calls = []
     native = native_future_bulk.diskgraph_reductions
 
@@ -414,7 +417,7 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
         return value
 
     monkeypatch.setattr(native_future_bulk, "diskgraph_reductions", tracked)
-    for mode in ("reference", "cold", "warm", "recovery", "changed-window"):
+    for mode in ("reference", "cold", "warm", "recovery", "changed-window", "prepared", "retyped"):
         bulk = mode != "reference"
         if mode == "recovery":
             archive = next((tmp_path / "shared-labels").glob("*.sqlite"))
@@ -446,9 +449,89 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
                 engine = temporary_engine(stack)
                 stack.enter_context(api.prepare(contract, dataset, engine))
                 snapshot = SimpleNamespace(index_path=engine.index, id=None)
+            original = normalized
+            if mode in {"prepared", "retyped"}:
+                declaration = normalized.source
+                if mode == "retyped":
+                    declaration = replace(
+                        declaration,
+                        tables=tuple(
+                            replace(
+                                table,
+                                numeric={"amount": "amount"},
+                                categorical={"kind": "kind", "flag": "flag"},
+                            )
+                            if table.name == "events"
+                            else table
+                            for table in declaration.tables
+                        ),
+                    )
+                anchor_path = tmp_path / f"anchors-{mode}.parquet"
+                pq.write_table(
+                    pa.Table.from_pylist(
+                        [
+                            dict(
+                                sample_id=a.sample_id,
+                                root=j,
+                                cutoff=cutoff,
+                                split="train" if j < 2 else "validation",
+                                entity_id=a.entity_id,
+                            )
+                            for j, a in enumerate(anchors)
+                        ]
+                    ),
+                    anchor_path,
+                )
+                options = dict(
+                    root="owners",
+                    anchors=anchor_path,
+                    splits=("train", "validation"),
+                    original_keys={table.name: table.key for table in source.tables},
+                    snapshot=snapshot,
+                )
+                if mode == "prepared":
+                    wrong_anchors = tmp_path / "wrong-anchors.parquet"
+                    bad = pq.read_table(anchor_path)
+                    pq.write_table(
+                        bad.set_column(
+                            bad.schema.get_field_index("entity_id"),
+                            "entity_id",
+                            pa.array(["wrong", "b", "c"]),
+                        ),
+                        wrong_anchors,
+                    )
+                    with pytest.raises(SchemaError, match="anchor identity"):
+                        PreparedFutureSource(
+                            declaration,
+                            tmp_path / "rejected",
+                            **(options | {"anchors": wrong_anchors}),
+                        )
+                    assert not (tmp_path / "rejected" / "keys.sqlite").exists()
+                    other = tmp_path / "other-events.parquet"
+                    other.write_bytes(declaration.files["events"].read_bytes())
+                    with pytest.raises(ValueError, match="dataset|Parquet"):
+                        PreparedFutureSource(
+                            replace(declaration, files=dict(declaration.files) | {"events": other}),
+                            tmp_path / "rejected",
+                            **options,
+                        )
+                original = stack.enter_context(
+                    PreparedFutureSource(
+                        declaration,
+                        tmp_path / f"targets-{mode}",
+                        binary_categorical=frozenset({("events", "flag")})
+                        if mode == "retyped"
+                        else frozenset(),
+                        **options,
+                    )
+                )
+                assert original.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+                ).fetchall() == [("anchors",), ("identities",)]
+                snapshot = None
             cache = stack.enter_context(
                 NativeFutureTargets(
-                    normalized,
+                    original,
                     root="owners",
                     depth=3,
                     fanout=2,
@@ -458,29 +541,37 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
                     categorical_kl=True,
                     snapshot=snapshot,
                     bulk=bulk,
-                    cache_directory=tmp_path / "shared-labels" if bulk else None,
+                    cache_directory=tmp_path / "shared-labels"
+                    if bulk and mode not in {"prepared", "retyped"}
+                    else None,
                 )
             )
             cache.prepare()
             assert cache.reused_bank == (mode == "warm")
             transform = cache.fit()
-            output.append(
-                (
-                    cache.raw(anchors),
-                    cache.normalized(anchors, transform),
-                    cache.categories.vocabularies,
-                )
+            output[mode] = (
+                cache.raw(anchors),
+                cache.normalized(anchors, transform),
+                cache.categories.vocabularies,
             )
-    assert len(diskgraph_calls) == 3 and min(diskgraph_calls) >= 1
+    assert len(diskgraph_calls) == 5 and min(diskgraph_calls) >= 1
     assert len(list((tmp_path / "shared-labels").glob("*.sqlite"))) == 2
-    assert not torch.equal(output[0][0].values, output[-1][0].values)
-    for retrieved in output[1:4]:
-        for expected, actual in zip(output[0][:2], retrieved[:2], strict=True):
+    expected_result = output["reference"]
+    venue_count = expected_result[0].columns.index("2/events/rev_venue/venues/count")
+    assert expected_result[0].values[0, venue_count] == 1
+    assert not torch.equal(expected_result[0].values, output["changed-window"][0].values)
+    for mode in ("cold", "warm", "recovery", "prepared"):
+        retrieved = output[mode]
+        for expected, actual in zip(expected_result[:2], retrieved[:2], strict=True):
             assert expected.columns == actual.columns
             torch.testing.assert_close(expected.values, actual.values)
             torch.testing.assert_close(expected.valid, actual.valid, rtol=0, atol=0)
             torch.testing.assert_close(expected.available_us, actual.available_us, rtol=0, atol=0)
-        assert output[0][2] == retrieved[2]
+        assert expected_result[2] == retrieved[2]
+    assert any(
+        group.group.endswith("categorical:flag") and group.categories == ("False", "True")
+        for group in output["retyped"][2]
+    )
 
 
 def test_bulk_membership_orders_static_times_after_timed_neighbors():

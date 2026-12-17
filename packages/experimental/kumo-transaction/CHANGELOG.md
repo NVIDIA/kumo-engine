@@ -4,7 +4,8 @@
 
 - Bulk-prepare fixed-window native FutureSubgraph targets using DiskGraph
   numeric reductions and indexed categorical counts. Share matching label
-  banks across runs with `runtime.future_target_cache`.
+  banks across runs with `runtime.future_target_cache`. Prepared benchmark
+  artifacts can read normalized graph files directly with `PreparedFutureSource`.
 
 - Add opt-in schema-agnostic row and relation encoders for native
   FutureSubgraph pretraining and frozen binary downstream adaptation.

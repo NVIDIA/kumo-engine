@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as arrow_compute
 import pyarrow.parquet as pq
 
 from tfm.contracts.graph import STATIC_TIME
 from tfm.contracts.relational import RelationalForeignKey, RelationalTable
 from tfm.data.native_future_reductions import diskgraph_reductions
+from tfm.data.prepared_future_source import PreparedFutureSource
 
 if TYPE_CHECKING:
     from tfm.data.native_source import NativeSourceFiles
@@ -30,6 +32,7 @@ TargetRow = tuple[str, list[float], list[bool], int, list[CategoryCount]]
 WORKERS = 8
 BLOCK = 65_536
 FLOAT_EPSILON = np.finfo(np.float64).eps
+pc: Any = arrow_compute
 
 
 def _blocks(cursor: Any) -> Iterator[np.ndarray]:
@@ -60,7 +63,7 @@ def _rows(size: int, parent: np.ndarray, child: np.ndarray, known: np.ndarray) -
 class _Index:
     def __init__(
         self,
-        source: NativeSourceFiles,
+        source: NativeSourceFiles | PreparedFutureSource,
         tables: Mapping[str, RelationalTable],
         directions: Sequence[Direction],
         cutoff: int,
@@ -69,6 +72,9 @@ class _Index:
         db = source.connection
         self.event, self.available, ranks = {}, {}, {}
         for table in tables:
+            if isinstance(source, PreparedFutureSource):
+                self.event[table], self.available[table], ranks[table] = source.table_index(table)
+                continue
             size = source.counts[table]
             event, available, rank = (np.empty(size, dtype=np.int64) for _ in range(3))
             offset = 0
@@ -88,20 +94,28 @@ class _Index:
 
         self.membership, self.terminal = {}, {}
         self.outgoing: dict[str, list[Direction]] = {name: [] for name in tables}
+        previous_role = None
+        empty = np.empty(0, dtype=np.int64)
+        role_rows = (empty, empty, empty)
         for direction in directions:
             role, forward, start, stop, _ = direction
-            origin, destination = ("parent", "child") if forward else ("child", "parent")
-            cursor = db.execute(
-                f"SELECT {origin}, {destination}, COALESCE(available_us,?) FROM links "
-                "WHERE role=? AND COALESCE(available_us,?)<=?",
-                (STATIC_TIME, role.name, STATIC_TIME, end),
-            )
+            if role != previous_role:
+                if isinstance(source, PreparedFutureSource):
+                    role_rows = source.role_index(role, self.available[role.child], end)
+                else:
+                    cursor = db.execute(
+                        "SELECT parent, child, COALESCE(available_us,?) FROM links "
+                        "WHERE role=? AND COALESCE(available_us,?)<=?",
+                        (STATIC_TIME, role.name, STATIC_TIME, end),
+                    )
+                    chunks = list(_blocks(cursor))
+                    links = np.concatenate(chunks) if chunks else np.empty((0, 3), dtype=np.int64)
+                    role_rows = (links[:, 0], links[:, 1], links[:, 2])
+                    del chunks
+                previous_role = role
+            owners, dependants, link_available = role_rows
+            parent, child = (owners, dependants) if forward else (dependants, owners)
             size = source.counts[start]
-            chunks = list(_blocks(cursor))
-            parent, child, link_available = (
-                np.concatenate(chunks).T if chunks else np.empty((3, 0), dtype=np.int64)
-            )
-            del chunks
             event = self.event[stop][child]
             node_available = self.available[stop][child]
             # Complement preserves descending order even for the minimum int64.
@@ -152,11 +166,26 @@ def _array(path: Any, column: str) -> pa.ChunkedArray:
     return pq.ParquetFile(path).read(columns=[column])[column]
 
 
-def _categories(column: pa.ChunkedArray) -> tuple[np.ndarray, tuple[str, ...]]:
+def _categories(
+    column: pa.ChunkedArray,
+    *,
+    binary: bool = False,
+) -> tuple[np.ndarray, tuple[str, ...]]:
     # Encode once across chunks, retaining the reference builder's string values.
     values: Any = column.combine_chunks()
     if pa.types.is_dictionary(values.type):
         values = values.dictionary_decode()
+    if binary and not pa.types.is_boolean(values.type):
+        if not (pa.types.is_integer(values.type) or pa.types.is_floating(values.type)):
+            raise ValueError(
+                "Prepared binary categorical fields require numeric or boolean storage"
+            )
+        values = pc.if_else(pc.is_finite(values), values, None)
+        observed = pc.drop_null(values)
+        known = pc.is_in(observed, value_set=pa.array([0, 1], type=values.type))
+        if len(observed) and not pc.all(known).as_py():
+            raise ValueError("Prepared binary categorical fields require finite values in {0, 1}")
+        values = pc.cast(values, pa.bool_())
     encoded = values.dictionary_encode()
     words = tuple(str(value) for value in encoded.dictionary.to_pylist())
     return encoded.indices.fill_null(-1).to_numpy(), words
@@ -210,7 +239,7 @@ def _statistics(column: np.ndarray) -> tuple[float, ...]:
 
 
 def bulk_targets(
-    source: NativeSourceFiles,
+    source: NativeSourceFiles | PreparedFutureSource,
     *,
     root: str,
     tables: Mapping[str, RelationalTable],
@@ -239,10 +268,14 @@ def bulk_targets(
         }
         for name in terminal_tables
     }
+    binary = source.binary_categorical if isinstance(source, PreparedFutureSource) else frozenset()
     categories = (
         {
             name: {
-                alias: _categories(_array(source.source.files[name], column))
+                alias: _categories(
+                    _array(source.source.files[name], column),
+                    binary=(name, alias) in binary,
+                )
                 for alias, column in tables[name].categorical.items()
             }
             for name in terminal_tables

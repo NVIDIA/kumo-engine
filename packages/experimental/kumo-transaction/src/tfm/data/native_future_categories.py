@@ -18,6 +18,7 @@ from torch import Tensor
 
 from tfm.contracts.relational import RelationalTable
 from tfm.data.native_source import NativeSourceFiles
+from tfm.data.prepared_future_source import PreparedFutureSource
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,9 @@ class CategoryVocabulary:
 
 
 class NativeFutureCategories:
-    def __init__(self, source: NativeSourceFiles, tables: Iterable[RelationalTable]) -> None:
+    def __init__(
+        self, source: NativeSourceFiles | PreparedFutureSource, tables: Iterable[RelationalTable]
+    ) -> None:
         self.db = source.connection
         self.fields: dict[str, tuple[str, ...]] = {}
         self.vocabularies: tuple[CategoryVocabulary, ...] = ()
@@ -53,11 +56,16 @@ class NativeFutureCategories:
         self.source = source
         self.tables = tuple(tables)
         self._registered = False
+        binary = (
+            source.binary_categorical if isinstance(source, PreparedFutureSource) else frozenset()
+        )
         for table in self.tables:
             schema = pq.ParquetFile(source.source.files[table.name]).schema_arrow
             for alias, column in table.categorical.items():
                 dtype = schema.field(column).type
-                if not self._category_type(dtype):
+                if not self._category_type(dtype) and not (
+                    (table.name, alias) in binary and pa.types.is_floating(dtype)
+                ):
                     raise ValueError(
                         f"{table.name}.{alias}: categorical targets require string, boolean, "
                         f"or integer columns, got {dtype}"
