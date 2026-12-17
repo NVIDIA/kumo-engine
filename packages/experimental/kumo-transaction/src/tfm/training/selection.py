@@ -169,7 +169,10 @@ def fit_selected(
     Select at epoch boundaries and the last step, restore the whole best model
     including buffers, then discard that stage's optimizer. Initially eager only.
     """
-    if settings.backend != "eager" or settings.packing or settings.max_steps < 1:
+    max_steps = settings.max_steps
+    if settings.max_epochs is not None:
+        max_steps = len(train) * settings.max_epochs
+    if settings.backend != "eager" or settings.packing or max_steps < 1:
         raise ValueError("Graph stages currently require eager, unpacked, positive-step training")
     if isinstance(train, Sequence) and not any(batch.has_supervision for batch in train):
         raise ValueError("Training split has no valid target entries")
@@ -178,7 +181,7 @@ def fit_selected(
     stats = build_trainer("eager").fit(
         model,
         train if observed is None else observed,
-        max_steps=settings.max_steps,
+        max_steps=max_steps,
         learning_rate=settings.learning_rate,
         seed=seed,
         device=device,

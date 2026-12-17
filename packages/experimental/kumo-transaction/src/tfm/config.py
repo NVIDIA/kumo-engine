@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 
 class StrictConfig(BaseModel):
@@ -304,6 +312,9 @@ class GranularityConfig(StrictConfig):
     target_depth: int = Field(default=2, ge=1)
     trim: bool = True
     encoder_type: str = "gnn_encoder"
+    """Graph-history encoder factory, or `schema_agnostic` for native graph-only stages."""
+    schema_agnostic_fields: Literal["projected", "table"] = "projected"
+    """Select graph projections or typed table allowlists in a schema-agnostic recipe."""
     history_model: str | None = None
     """Registered/importable context-aware history factory; None uses the shared stack."""
     task_head: str | None = None
@@ -345,6 +356,7 @@ class GranularityConfig(StrictConfig):
             "target_depth",
             "trim",
             "encoder_type",
+            "schema_agnostic_fields",
             "history_model",
             "task_head",
         }
@@ -368,6 +380,14 @@ class GranularityConfig(StrictConfig):
         if stray:
             raise ValueError(f"granularity.type {self.type!r} does not use {stray}.")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_granularity(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = handler(self)
+        # Preserve the configuration identity of existing checkpoints and recipes.
+        if self.encoder_type != "schema_agnostic":
+            result.pop("schema_agnostic_fields", None)
+        return result
 
 
 class CompositionConfig(StrictConfig):
@@ -544,6 +564,8 @@ class TrainingConfig(StrictConfig):
     }
 
     max_steps: int = 20
+    max_epochs: int | None = Field(default=None, ge=1)
+    """Full training passes for native schema-agnostic pretraining, instead of `max_steps`."""
     log_every: int | None = Field(default=None, ge=1)
     """Print step, epoch, loss, learning rate, gradient norm, throughput, and
     time left every this many steps (first rank only). `None` prints nothing;
@@ -569,8 +591,17 @@ class TrainingConfig(StrictConfig):
     """
     optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
 
+    @model_serializer(mode="wrap")
+    def _serialize_budget(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result = handler(self)
+        # Keep the serialized configuration of step-based recipes stable.
+        result.pop("max_epochs" if self.max_epochs is None else "max_steps", None)
+        return result
+
     @model_validator(mode="after")
     def _future_subgraph_options(self) -> TrainingConfig:
+        if self.max_epochs is not None and "max_steps" in self.model_fields_set:
+            raise ValueError("Set only one of training.max_epochs and training.max_steps")
         if self.objective != "future_subgraph" and (
             self.future_subgraph_hop_balanced or self.future_subgraph_categorical_kl
         ):
@@ -830,11 +861,40 @@ class RecipeConfig(StrictConfig):
         result = plain(copy.deepcopy(value))
         result.setdefault("recipe_family", "graph")
         data = result.setdefault("data", {})
+        composition = result.setdefault("model", {}).setdefault("composition", {})
+        gran = composition.setdefault("granularity", {})
+        training = result.setdefault("training", {})
+        schema_agnostic = gran.get("encoder_type") == "schema_agnostic"
+        stage = result.get("runtime", {}).get("stage")
+        if schema_agnostic:
+            for key, default in {
+                "schema_agnostic_fields": "table",
+                "hidden_size": 512,
+                "depth": 6,
+                "fanout": 10,
+                "target_depth": 6,
+            }.items():
+                gran.setdefault(key, default)
+        if schema_agnostic and stage == "pretrain":
+            data.setdefault("horizon_days", 30)
+            composition.setdefault("objective", "future_subgraph")
+            for key, default in {
+                "objective": "future_subgraph",
+                "future_subgraph_hop_balanced": True,
+                "future_subgraph_categorical_kl": True,
+                "batch_size": 32,
+                "learning_rate": 0.001,
+                "precision": "bf16",
+                "shuffle": True,
+            }.items():
+                training.setdefault(key, default)
+            if "max_steps" not in training:
+                training.setdefault("max_epochs", 60)
+            optimizer = training.setdefault("optimizer", {})
+            optimizer.setdefault("weight_decay", 0.002)
+            optimizer.setdefault("max_grad_norm", 1.0)
         data.setdefault("sample_seed", result.get("seed", 42))
-        pretrain_only = (
-            result.get("runtime", {}).get("stage") == "pretrain"
-            and result.get("training", {}).get("objective") == "future_subgraph"
-        )
+        pretrain_only = stage == "pretrain" and training.get("objective") == "future_subgraph"
         data.setdefault("load_labels", not pretrain_only)
         data.setdefault("stratify_by_fraud", False)
         features = result.setdefault("features", {})
@@ -855,17 +915,16 @@ class RecipeConfig(StrictConfig):
                 "validation_end": data.get("probe_cutoff", "2024-03-10T00:00:00Z"),
             },
         )
-        composition = result.setdefault("model", {}).setdefault("composition", {})
         composition.setdefault("objective", "binary")
         composition.setdefault("attention", "sdpa")
         composition.setdefault("position", "time_rope")
-        gran = composition.setdefault("granularity", {})
         gran.setdefault("type", "gnn_encoder")
         decoder = gran.setdefault("decoder", {})
         for key, default in {"hidden_size": 32, "num_heads": 4, "depth": 1, "dropout": 0.0}.items():
             decoder.setdefault(key, default)
-        training = result.setdefault("training", {})
-        for key, default in {"max_steps": 6, "batch_size": 8, "learning_rate": 0.003}.items():
+        if training.get("max_epochs") is None:
+            training.setdefault("max_steps", 6)
+        for key, default in {"batch_size": 8, "learning_rate": 0.003}.items():
             training.setdefault(key, default)
         return result
 
@@ -881,6 +940,27 @@ class RecipeConfig(StrictConfig):
 
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
+        gran = self.model.composition.granularity
+        if gran.schema_agnostic_fields == "table" and gran.encoder_type != "schema_agnostic":
+            raise ValueError("schema_agnostic_fields requires encoder_type: schema_agnostic")
+        if gran.encoder_type == "schema_agnostic" and (
+            self.recipe_family != "graph"
+            or gran.type != "gnn_encoder"
+            or self.data.loader != "kumo_pytorch"
+            or not (
+                (self.runtime.stage == "pretrain" and self.training.objective == "future_subgraph")
+                or (self.runtime.stage == "downstream" and self.training.objective == "binary")
+            )
+        ):
+            raise ValueError(
+                "Schema-agnostic encoding requires a native graph-only FutureSubgraph pretrain "
+                "or a binary downstream stage"
+            )
+        if self.sequence_training.max_epochs is not None or (
+            self.training.max_epochs is not None
+            and (gran.encoder_type != "schema_agnostic" or self.runtime.stage != "pretrain")
+        ):
+            raise ValueError("training.max_epochs requires native schema-agnostic pretraining")
         if self.sequence_training.future_subgraph_hop_balanced or (
             self.sequence_training.future_subgraph_categorical_kl
         ):
@@ -1138,6 +1218,13 @@ class RecipeConfig(StrictConfig):
         # Preserve the serialized identity of recipes and checkpoints that
         # use the original future objective or direct binary supervision.
         for section in ("training", "sequence_training"):
+            if (
+                section == "training"
+                and self.runtime.stage == "pretrain"
+                and self.model.composition.granularity.encoder_type == "schema_agnostic"
+            ):
+                # Explicit opt-outs must survive reload with the schema-agnostic defaults.
+                continue
             for key in ("future_subgraph_hop_balanced", "future_subgraph_categorical_kl"):
                 if not result[section][key]:
                     result[section].pop(key)

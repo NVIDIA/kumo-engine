@@ -32,6 +32,7 @@ from tfm.data.adapters.kumo_graph import from_kumo_graph
 from tfm.data.graph import order_graph_by_hop
 from tfm.data.native_source import AVAILABLE_US
 from tfm.data.native_spec import NATIVE_EVENT_ARRAYS
+from tfm.data.schema_agnostic import TypedGraphRows
 
 
 def _pad_events(value: Tensor) -> Tensor:
@@ -188,6 +189,8 @@ class NativeTensorAdapter:
         hop_trim: bool = True,
         target_level: Literal["entity", "sequence"] = "entity",
         history_limit: int | None = None,
+        typed_rows: TypedGraphRows | None = None,
+        raw_graph_features: bool = False,
     ) -> None:
         if max_tokens < (2 if mode == "flat" else 1):
             raise ValueError("Native history needs a positive per-event token cap")
@@ -198,6 +201,8 @@ class NativeTensorAdapter:
         if history_limit is not None and history_limit < 1:
             raise ValueError("Native history limit must be positive")
         self.history_limit = history_limit
+        self.typed_rows = typed_rows
+        self.raw_graph_features = raw_graph_features
 
     def encode_input(self, name: str, spec: Any, encode_tokens: Any, boundaries: Any) -> Any:
         """Reuse fitted kumo.pytorch token encoding, constructing final event axes once.
@@ -404,6 +409,7 @@ class NativeTensorAdapter:
         """Bind features and availability to delivered source identities and edges."""
         payload = delivered.inputs["graph"]
         nodes, columns, clocks = {}, {}, {}
+        projected = None if self.raw_graph_features else self.source.graph_numeric
         tables = {
             table.name: table
             for table in self.source.tables
@@ -417,12 +423,9 @@ class NativeTensorAdapter:
                 else AVAILABLE_US
             )
             node = payload["nodes"].get(name)
+            numeric = table.numeric if projected is None else projected[name]
+            pairs = projected is None or self.typed_rows is not None
             if node is None:
-                numeric = (
-                    table.numeric
-                    if self.source.graph_numeric is None
-                    else self.source.graph_numeric[name]
-                )
                 node = {
                     "ids": torch.empty(0, dtype=torch.long),
                     "batch": torch.empty(0, dtype=torch.long),
@@ -445,11 +448,6 @@ class NativeTensorAdapter:
                 raise SchemaError(f"{name}: native graph omitted source identities")
             ids = _owned(key["values"].long())
             features = {}
-            numeric = (
-                table.numeric
-                if self.source.graph_numeric is None
-                else self.source.graph_numeric[name]
-            )
             for alias, column in numeric.items():
                 raw_values = fields[column]["values"]
                 # Borrow only until from_kumo_graph stacks fresh feature storage.
@@ -459,8 +457,8 @@ class NativeTensorAdapter:
                 if bool((observed & torch.isfinite(raw_values) & ~torch.isfinite(values)).any()):
                     raise SchemaError(f"{name}.{column}: graph value overflows float32")
                 finite = observed & torch.isfinite(values)
-                feature = f"value:{alias}" if self.source.graph_numeric is None else alias
-                if self.source.graph_numeric is not None and not bool(finite.all()):
+                feature = f"value:{alias}" if pairs else alias
+                if projected is not None and not bool(finite.all()):
                     raise SchemaError(
                         f"{name}.{column}: explicit graph features must be finite and present"
                     )
@@ -468,11 +466,13 @@ class NativeTensorAdapter:
                     "values": values.masked_fill(~finite, 0),
                     "valid": torch.ones_like(finite),
                 }
-                if self.source.graph_numeric is None:
+                if pairs:
                     features[f"present:{alias}"] = {
                         "values": finite.float(),
                         "valid": torch.ones_like(finite),
                     }
+            if self.typed_rows is not None:
+                features.update(self.typed_rows.features(name, ids))
             if not features:
                 features["bias"] = {
                     "values": torch.ones(len(ids)),
