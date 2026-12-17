@@ -139,6 +139,7 @@ class ServingAssembler:
         *,
         batch_size: int | None = None,
         seed: int = 0,
+        provenance: bool = False,
     ) -> list[Batch]:
         """Inference batches for ``requests``, built only from the supplied ``rows``.
 
@@ -155,6 +156,8 @@ class ServingAssembler:
         :param batch_size: samples per batch; defaults to all requests in one, which
             a token budget in the contract can still split.
         :param seed: the seed batch inference used, for seeded graph sampling.
+        :param provenance: add `Provenance` naming the supplied row behind each
+            event, by primary key or, for a keyless table, its index in ``rows``.
         """
 
         if not requests:
@@ -174,6 +177,7 @@ class ServingAssembler:
                     rank=0,
                     world_size=1,
                     drop_last=False,
+                    provenance=provenance,
                 )
             )
         finally:
