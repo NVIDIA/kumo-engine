@@ -909,7 +909,7 @@ def default_units(contract: DataLoaderSpec) -> dict[str, Unit]
 The units used when a contract declares none.
 
 - `"{table}"`: every row of each table the sample reads, other than the
-  entity table.
+  entity table, along relation paths or through a graph neighborhood.
 - `"{table}.row"`: each row of each table read as events, within `"{table}"`.
 - `"{entity}.{column}"`: each column of the entity table an entity
   value reads directly.

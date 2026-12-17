@@ -517,8 +517,7 @@ class Baselines:
             raise ValueError(f"{where}: {table}.{column} is the primary key")
         value = baseline.value if isinstance(baseline, Reference) else None
         if isinstance(baseline, Marginal):
-            from kumo.pytorch.contract.sample import destination_table
-            from kumo.pytorch.edits import _read_paths
+            from kumo.pytorch.units import _tables_read
 
             if definition.primary_key is None:
                 raise ValueError(
@@ -526,11 +525,7 @@ class Baselines:
                     "rows the fit split reads"
                 )
             entity = self._contract.sample.entity.table
-            related = {
-                destination_table(self._contract.schema, entity, path[:depth])
-                for path in _read_paths(self._contract.sample)
-                for depth in range(1, len(path) + 1)
-            }
+            related, _events, _graph = _tables_read(self._contract.schema, self._contract.sample)
             if table != entity and table not in related:
                 raise ValueError(
                     f"{where}: Marginal draws from rows the sample reads along its relation "

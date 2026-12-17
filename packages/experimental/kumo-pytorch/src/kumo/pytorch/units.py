@@ -181,9 +181,11 @@ def units_fingerprint(units: Mapping[str, Unit]) -> str:
     return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
-def _tables_read(schema: DataSchema, sample: SampleSpec) -> tuple[set[str], set[str]]:
-    """The tables the sample reads, and those it reads as event rows."""
+def _tables_read(schema: DataSchema, sample: SampleSpec) -> tuple[set[str], set[str], set[str]]:
+    """Other than the entity table: the tables the sample reads along relation
+    paths, those it reads as event rows, and those its graph neighborhoods reach."""
 
+    from kumo.pytorch.edit_graphs import _traversals
     from kumo.pytorch.edits import _read_paths
 
     entity = sample.entity.table
@@ -195,14 +197,19 @@ def _tables_read(schema: DataSchema, sample: SampleSpec) -> tuple[set[str], set[
         destination_table(schema, entity, spec.rows.path)
         for spec in (*sample.events.values(), *sample.current_events.values())
     }
-    return tables - {entity}, events - {entity}
+    relations = {relation.name: relation for relation in schema.relations}
+    graph = set()
+    for traversal in _traversals(sample):
+        relation = relations[traversal.relation]
+        graph |= {relation.left_table, relation.right_table}
+    return tables - {entity}, events - {entity}, graph - {entity}
 
 
 def default_units(contract: DataLoaderSpec) -> dict[str, Unit]:
     """The units used when a contract declares none.
 
     - ``"{table}"``: every row of each table the sample reads, other than the
-      entity table.
+      entity table, along relation paths or through a graph neighborhood.
     - ``"{table}.row"``: each row of each table read as events, within ``"{table}"``.
     - ``"{entity}.{column}"``: each column of the entity table an entity
       value reads directly.
@@ -211,9 +218,9 @@ def default_units(contract: DataLoaderSpec) -> dict[str, Unit]:
     schema, sample = contract.schema, contract.sample
     entity = sample.entity.table
     definition = next(table for table in schema.tables if table.name == entity)
-    related, events = _tables_read(schema, sample)
+    related, events, graph = _tables_read(schema, sample)
     result: dict[str, Unit] = {}
-    for table in sorted(related):
+    for table in sorted(related | graph):
         result[table] = Unit(table)
         if table in events:
             result[f"{table}.row"] = Unit(table, each_row=True, within=table)
@@ -236,7 +243,8 @@ def unit_issues(
     tables = {table.name: table for table in schema.tables}
     entity = sample.entity.table
     try:
-        related, _events = _tables_read(schema, sample)
+        related, _events, graph = _tables_read(schema, sample)
+        related |= graph
     except (KeyError, ValueError):
         related = set(tables) - {entity}
     issues = []
@@ -340,15 +348,24 @@ def resolve(
     """Group the rows ``request`` may read in ``builder`` into ``units``.
 
     ``builder`` is an in-memory sample builder over the request's rows; the
-    rows grouped are those the widened relation paths of `fetch_rows` reach.
-    ``provenance``, from the unedited sample, marks keys in or truncated from
-    event inputs.
+    rows grouped are those the widened relation paths of `fetch_rows` reach,
+    and, other than the entity's, those its graph neighborhoods reach from the
+    anchor without fanout limits (`edit_graphs.reach`). ``provenance``, from
+    the unedited sample, marks keys in or truncated from event inputs, and
+    graph rows in the sampled neighborhood as in an input.
     """
 
     from kumo.pytorch.edits import reachable_keys
 
     definitions = {table.name: table for table in schema.tables}
     reachable = reachable_keys(builder, schema, sample, request)
+    if sample.neighborhoods:
+        from kumo.pytorch.edit_graphs import MemoryGraphs, _memory_reach, _RowsGraph
+
+        graph = _RowsGraph(MemoryGraphs(schema), builder)
+        for table, keys in _memory_reach(graph, sample, request, set()).items():
+            if table != sample.entity.table:
+                reachable.setdefault(table, []).extend(keys)
     rows: dict[str, list[Any]] = {}
     for table, keys in reachable.items():
         definition = definitions[table]
@@ -458,30 +475,41 @@ def _order(units: Mapping[str, Unit]) -> list[str]:
 
 
 def _status(definitions: Mapping[str, Any], provenance: Any) -> dict[str, dict[Any, str]]:
-    """Per table and key, ``"input"`` or ``"truncated"`` from event provenance."""
+    """Per table and key, ``"input"`` or ``"truncated"`` from event provenance,
+    and ``"input"`` for graph nodes."""
 
     result: dict[str, dict[Any, str]] = {}
     if provenance is None:
         return result
-    for events in provenance.events.values():
+    found = [
+        (table, key, excluded)
+        for events in provenance.events.values()
         for table, key, excluded in zip(
             events["table"].to_pylist(),
             events["key"].to_pylist(),
             events["excluded"].to_pylist(),
             strict=True,
-        ):
-            if key is None:
-                continue
-            definition = definitions[table]
-            if definition.primary_key is None:
-                key = int(key)
-            elif isinstance(key, str):
-                key = _key(definition.columns[definition.primary_key], key)
-            seen = result.setdefault(table, {})
-            if not excluded:
-                seen[key] = "input"
-            else:
-                seen.setdefault(key, "truncated")
+        )
+    ]
+    found += [
+        (table, key, False)
+        for tables in provenance.nodes.values()
+        for table, nodes in tables.items()
+        for key in nodes["key"].to_pylist()
+    ]
+    for table, key, excluded in found:
+        if key is None:
+            continue
+        definition = definitions[table]
+        if definition.primary_key is None:
+            key = int(key)
+        elif isinstance(key, str):
+            key = _key(definition.columns[definition.primary_key], key)
+        seen = result.setdefault(table, {})
+        if not excluded:
+            seen[key] = "input"
+        else:
+            seen.setdefault(key, "truncated")
     return result
 
 

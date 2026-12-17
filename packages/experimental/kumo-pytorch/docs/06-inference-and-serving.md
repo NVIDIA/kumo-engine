@@ -965,6 +965,12 @@ declared or given, `kp.default_units` are used: every table the sample reads,
 each event row within its table, and each entity column an entity value reads.
 On a task, `task.units(request)` reads the rows as `task.perturb` does.
 
+A table a graph neighborhood reaches gets units too. Its unit holds every row
+the hops could visit from the anchor with no fanout limit (recent hops up to
+the as-of time), so removing it leaves nothing for a hop to refill;
+`in_input` names the rows in the sampled neighborhood. A column unit on the
+entity table clears the anchor's own value only, not that of other entities
+the neighborhood reaches.
 `RemoveUnit` works in `perturb_many` and with `output_format="model"` as any
 other edit; each anchor resolves its own units.
 
