@@ -271,6 +271,7 @@ together in one directory:
 | `fitted-state.json` | The fitted values, readable, and where they were fitted (the `fit` record). |
 | `task.json` | The task's fingerprints and output schema. |
 | `manifest.json` | Summaries, fingerprints, and the SHA-256 digest of every file. |
+| `background.json` | Optional: a background sample of training anchors ([Baselines](#baselines-for-explanations)). |
 
 `task.to_artifact()` builds it in memory; `Artifact.save` writes it. The files
 belong together: don't edit them, and don't mix files from different saves.
@@ -815,6 +816,94 @@ print(len(scores), anchors_of.count(0), anchors_of.count(1))
 Both formats report edits alike. An edit to a row the sample holds but an
 input's `max_events` leaves out of the batch is reported as applied, though it
 doesn't change the tensors.
+
+### Baselines for explanations
+
+Shapley values and integrated gradients compare a prediction with one where some
+inputs are "absent", and the value put in their place changes the answer. Give
+each source column a baseline with `Baselines`:
+
+| Baseline | Value | Level |
+| --- | --- | --- |
+| `Marginal()` | Drawn from the column's rows dated at or before both the request's cutoff and the end of training | Source row, as `SetCell` |
+| `Marginal(within="col")` | Same, from rows sharing the edited row's value of `col` | Source row, as `SetCell` |
+| `Reference(value)` | The value you give | Source row, as `SetCell` |
+| `Missing()` | `None`: the missing ID or an invalid value | Source row, as `SetCell` |
+| `Mask()` | The field's mask ID, or its unknown ID | Encoded input field |
+
+Source baselines become `SetCell` edits for `perturb`, so the purchase count, the
+window and the encoders see them exactly as they would see stored data.
+`task.background(size, seed=...)` draws a fixed sample of training anchors (by
+default from the split the inputs were fitted on), and `with_background` stores
+it in the artifact, so a later process explains against the same anchors. The
+background also bounds `Marginal` draws at its latest cutoff, so no draw comes
+from after training:
+
+```python
+from shop import TRAIN_AT, anchors, dataset, tables
+
+data = dataset(tables())
+with kp.prepare(artifact.contract, data, kp.InMemoryEngine(), inference=True) as plan:
+    training = anchors(TRAIN_AT, split="train")
+    with plan.materialize(training, fitted=artifact.fitted_state) as task:
+        background = task.background(10, seed=0)
+artifact.with_background(background).save(workdir / "explained")
+explained = kp.Artifact.load(workdir / "explained")
+assert explained.background == background
+
+baselines = kp.Baselines(
+    explained,
+    {("users", "segment"): kp.Marginal(), ("purchases", "amount"): kp.Reference(0.0)},
+    dataset=data,
+    seed=0,
+    background=explained.background,
+)
+cells = [("users", 3, "segment")] + [
+    ("purchases", row["purchase_id"], "amount") for row in by_time[-2:]
+]
+changed = baselines.edits(request, cells)
+(batch,) = server.perturb(user_3, request, [list(changed.edits)])
+with torch.no_grad():
+    scores = torch.sigmoid(model(batch)).tolist()
+print(f"{scores[0]:.3f} -> {scores[1]:.3f}", changed.edits[0])
+for row in changed.record.to_pylist():
+    print(row["table"], row["column"], row["baseline"], row["value"], row["cutoff"])
+```
+
+<!-- test: output -->
+```text
+0.647 -> 0.093 SetCell(table='users', key=3, column='segment', value='dormant')
+users segment Marginal None 1728000
+purchases amount Reference 0.0 1728000
+```
+
+A `Marginal` draw depends only on the seed, the request, the cell and `draw=`
+(pass `draw=1, 2, ...` for more draws to average over), so it repeats in any
+process that reads the same data. `changed.record` (or `baselines.record()`) says which
+baseline each column used, with the seed, the cutoff and the background's
+fingerprint; keep it with the explanation.
+
+`Mask` is keyed by input field, since no stored value encodes to a mask ID. Use
+`mask_id` to put that ID in an encoded batch or embedding. A model only learns
+a meaning for the mask ID when a `MaskedValuesTarget` masks that field in
+training, so `Baselines` warns with `MaskBaselineWarning` otherwise:
+
+```python
+import warnings
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    masked = kp.Baselines(explained, fields={("recent", "category"): kp.Mask()})
+print(masked.mask_id("recent", "category"), caught[0].category.__name__)
+```
+
+<!-- test: output -->
+```text
+1 MaskBaselineWarning
+```
+
+The category vocabulary has no ID space with a mask role, so `Mask` falls back
+to its unknown ID, 1, which this model never trained on.
 
 ## Pitfalls
 

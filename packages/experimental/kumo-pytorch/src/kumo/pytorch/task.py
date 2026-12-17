@@ -38,6 +38,7 @@ from kumo.pytorch.anchors import (
 )
 from kumo.pytorch.artifact import Artifact, FitRecord, FittedState
 from kumo.pytorch.assembly import PreparedBatchPlan, PreviewResult, _fingerprint, preview_plan
+from kumo.pytorch.baselines import Background, draw_background
 from kumo.pytorch.contract.batch import Batch
 from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.engine import AnchorTask
@@ -698,6 +699,23 @@ class Task:
             provenance=provenance,
             seed=seed,
         )
+
+    def background(
+        self,
+        size: int = 100,
+        *,
+        seed: int = 0,
+        split: str | Collection[str | None] | AllAnchors | None = None,
+    ) -> Background:
+        """A `Background`: ``size`` anchors of ``split`` drawn without replacement with ``seed``.
+
+        ``split`` defaults to the split the inputs were fitted on. The same task
+        and seed give the same anchors in any process; store them with
+        `Artifact.with_background`. The background's ``cutoff`` is the latest
+        as-of time in ``split``.
+        """
+
+        return draw_background(self, size, seed, split)
 
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""

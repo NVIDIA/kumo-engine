@@ -360,6 +360,17 @@ An edit that sets a relation column to a key no hop reaches brings that row
 and what it reaches in only when the column refers to a primary key. Graph
 times are compared in whole seconds, as the in-memory engine compares them.
 
+[Baselines](06-inference-and-serving.md#baselines-for-explanations) are per
+source column or input field. `Marginal` reads the whole column from the
+`Dataset` (local Parquet or in-memory rows) once per `Baselines`, not through the
+engine; draws repeat only while the table's rows up to the cutoff are unchanged,
+and a non-temporal table has no cutoff. `Marginal(within=...)` groups by a
+column of the same table, not of a related one. `Mask` gives an ID; it does not
+edit batches, and it warns from the contract's `MaskedValuesTarget`s alone, so a
+model pretrained with masking under another contract warns too. The background
+stores each anchor's sample ID, entity, cutoff and split, not its targets,
+metadata or candidates.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

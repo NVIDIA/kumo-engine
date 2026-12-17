@@ -46,11 +46,13 @@ from kumo.pytorch.assembly import (
     fitted_target_names,
     restore_fitted_state,
 )
+from kumo.pytorch.baselines import Background
 from kumo.pytorch.spec import DataLoaderSpec
 
 __all__ = ["Artifact", "FitRecord", "FittedState", "load_weights", "save_weights"]
 
 _FILES = ("contract.json", "fitted-state.json", "task.json", "manifest.json")
+_BACKGROUND = "background.json"  # optional; older artifacts have none
 _WEIGHTS_VERSION = 1
 
 
@@ -205,6 +207,8 @@ class Artifact:
     :param fingerprints: the task's identity as written (`Task.fingerprints`).
     :param output_schema: the task's output schema as written.
     :param manifest: the manifest as written, without its file digests.
+    :param background: a `Background` sample of fit-split anchors, or ``None``.
+        It is outside every fingerprint, so adding one leaves weights valid.
     """
 
     contract: DataLoaderSpec
@@ -213,6 +217,14 @@ class Artifact:
     fingerprints: Mapping[str, str]
     output_schema: Mapping[str, Any]
     manifest: Mapping[str, Any]
+    background: Background | None = None
+
+    def with_background(self, background: Background) -> Artifact:
+        """This artifact with ``background`` (from `Task.background`) stored beside it."""
+
+        if background.input_fingerprint != self.contract.input_fingerprint:
+            raise ValueError("background was drawn for a contract with other inputs")
+        return dataclass_replace(self, background=background)
 
     def save(self, path: str | Path) -> None:
         """Write the contract, fitted state, identity and manifest; `Artifact.load` reads them.
@@ -222,8 +234,9 @@ class Artifact:
         Files: ``contract.json``; ``fitted-state.json`` (fitted values, the
         fingerprints the state was fitted for, and the ``fit`` record);
         ``task.json`` (fingerprints and output schema); ``manifest.json``
-        (summaries, fingerprints and digests). The digests catch files not
-        written together; they are not a signature.
+        (summaries, fingerprints and digests); with a background,
+        ``background.json``. The digests catch files not written together;
+        they are not a signature.
         """
 
         identity = {"fingerprints": dict(self.fingerprints), "output_schema": self.output_schema}
@@ -233,6 +246,8 @@ class Artifact:
             "task.json": _json_text(identity),
             "manifest.json": _json_text(self.manifest),
         }
+        if self.background is not None:
+            texts[_BACKGROUND] = _json_text(self.background.to_dict())
         output = Path(path)
         output.mkdir(parents=True, exist_ok=True)
         for name, text in texts.items():
@@ -250,7 +265,8 @@ class Artifact:
         manifest records for it, and the fitted state must rebuild exactly under the
         contract's declared encodings.
 
-        :raises FileNotFoundError: when one of the four files is missing.
+        :raises FileNotFoundError: when one of the four files is missing, or the
+            ``background.json`` the manifest records.
         :raises ValueError: naming the file and, where it applies, the field: a
             digest mismatch, or a manifest without digests; state
             fitted for another contract; target state for other targets; state
@@ -269,12 +285,20 @@ class Artifact:
         texts = {name: (root / name).read_text() for name in _FILES}
         manifest: dict[str, Any] = json.loads(texts["manifest.json"])
         recorded = manifest.pop(ARTIFACT_DIGESTS, None)
-        actual = artifact_digests(texts)
         if not isinstance(recorded, dict):
             raise ValueError(
                 f"{root / 'manifest.json'} records no file digests; write it with Artifact.save"
             )
-        for name in _FILES:
+        names = _FILES
+        if _BACKGROUND in recorded or (root / _BACKGROUND).exists():
+            names = (*_FILES, _BACKGROUND)
+            if not (root / _BACKGROUND).is_file():
+                raise FileNotFoundError(
+                    f"{root} is missing {_BACKGROUND}, which its manifest records"
+                )
+            texts[_BACKGROUND] = (root / _BACKGROUND).read_text()
+        actual = artifact_digests(texts)
+        for name in names:
             if recorded.get(name) != actual[name]:
                 raise ValueError(
                     f"{root / name} does not match the digest manifest.json records for it; "
@@ -300,6 +324,11 @@ class Artifact:
             manifest["artifact_fingerprint"] = rebuilt["artifact_fingerprint"]
         _require_same(root / "manifest.json", manifest, rebuilt)
         _require_same(root / "task.json", task, _task_identity(contract, serialized, rebuilt, task))
+        background = None
+        if _BACKGROUND in texts:
+            background = Background.from_dict(json.loads(texts[_BACKGROUND]))
+            if background.input_fingerprint != contract.input_fingerprint:
+                raise ValueError(f"{root / _BACKGROUND} was drawn for a contract with other inputs")
         return cls(
             contract=contract,
             bound_contract=bound,
@@ -307,6 +336,7 @@ class Artifact:
             fingerprints=dict(task["fingerprints"]),
             output_schema=task["output_schema"],
             manifest=manifest,
+            background=background,
         )
 
 
