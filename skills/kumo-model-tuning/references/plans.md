@@ -20,7 +20,7 @@ are not quality guarantees or permission for larger workloads. Keep the requeste
 | `column_processing` | `encoder_overrides` by `table.column`; `na_strategy` by semantic type |
 | `neighbor_sampling` | `num_neighbors`, `adaptive_sampling`, static-task `sample_from_entity_table` |
 | `optimization` | `max_epochs`, step limits, `base_lr`, `batch_size`, supported loss/optimizer choices |
-| `model_architecture` | Task-compatible `model` candidates (GNNModelPlan) |
+| `model_architecture` | Task-compatible `model` candidates such as GNNModelPlan and GraphTransformerModelPlan |
 
 Some tunable fields take lists of candidates, not scalar values. Public dataclasses validate
 assignments, and task validation further restricts options. Do not copy arbitrary fields from
