@@ -675,17 +675,23 @@ class NativeGraphs:
         state: Any,
         roots: Sequence[tuple[GraphRoot, Any]],
         seed: int,
+        walkers: Sequence[NativeGraphs] | None = None,
     ) -> tuple[dict[str, Any], list[Any]]:
         """One batch's graph, each root walked over its own rows, laid out as DiskGraph does.
 
         Several samples are laid out hop by hop, then sample by sample. Also
-        returns each sample's nodes and edges, to compare variants.
+        returns each sample's nodes and edges, to compare variants. Each root
+        is walked by its own anchor's ``walkers`` entry, by default this one.
         """
 
         neighborhood = sample.neighborhoods[spec.source]
         plan = self._plans[spec.source]
         hops = len(neighborhood.layers)
-        walks = [self.walk(builder, spec.source, root, seed) for root, builder in roots]
+        walkers = walkers or [self] * len(roots)
+        walks = [
+            walker.walk(builder, spec.source, root, seed)
+            for (root, builder), walker in zip(roots, walkers, strict=True)
+        ]
         logical = sorted({item.relation for layer in neighborhood.layers for item in layer.samples})
         tables = {sample.entity.table, *spec.node_fields}
         for name in logical:

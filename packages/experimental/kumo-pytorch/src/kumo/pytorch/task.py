@@ -597,6 +597,7 @@ class Task:
         variants: Sequence[Sequence[Any]],
         *,
         batch_size: int | None = None,
+        output_format: Literal["inspectable", "model"] = "inspectable",
         provenance: bool = False,
         seed: int = 0,
     ) -> list[Batch]:
@@ -625,38 +626,75 @@ class Task:
         page): a uniform hop with more neighbors than its fanout after an edit
         that inserts, deletes or relinks a graph row or changes its time, and
         keeping a neighbor whose equally timed neighbors include a row an edit
-        inserted, relinked or moved. Candidate sets are not supported yet. See
-        `ServingAssembler.perturb` for the ``variants`` and ``edits`` metadata.
+        inserted, relinked or moved. Candidate sets are not supported yet.
+        ``output_format="model"`` is the fast path for many variants. See
+        `ServingAssembler.perturb` for ``output_format`` and the ``anchors``,
+        ``variants`` and ``edits`` metadata.
         """
 
-        from kumo.pytorch.edit_graphs import NativeGraphs
-        from kumo.pytorch.edits import check_edits, fetch_rows
-        from kumo.pytorch.serving import ServingAssembler
+        return self.perturb_many(
+            [(request, variants)],
+            batch_size=batch_size,
+            output_format=output_format,
+            provenance=provenance,
+            seed=seed,
+        )
+
+    def perturb_many(
+        self,
+        anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Any]]]],
+        *,
+        batch_size: int | None = None,
+        output_format: Literal["inspectable", "model"] = "inspectable",
+        provenance: bool = False,
+        seed: int = 0,
+    ) -> list[Batch]:
+        """`perturb` for several anchors, each ``(request, variants)``, in one call.
+
+        Every edit set is checked first; then each anchor's rows are read once.
+        Samples run anchor by anchor, as `ServingAssembler.perturb_many` lays
+        them out.
+        """
+
+        from kumo.pytorch.edit_graphs import NativeGraphs, is_native
+        from kumo.pytorch.edits import fetch_rows
+        from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
+        from kumo.pytorch.serving import ServingAssembler, _checked
 
         server = self.__dict__.get("_serving")
         if server is None:
             server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
         contract = server.contract
-        checked = check_edits(contract.schema, contract.sample, variants)
+        checked = _checked(contract, anchors)
         source = self._assembler._source
-        fetched, layout = fetch_rows(source, contract.schema, contract.sample, request, checked)
-        graphs = None
-        if layout is not None:
-            graphs = NativeGraphs.for_anchor(
-                source, contract.schema, contract.sample, request, layout
-            )
-        rows = {table.name: [] for table in contract.schema.tables}
-        rows.update({name: table for name, (table, _ids) in fetched.items()})
-        tables = server._tables(rows)
-        server._require_entities(tables, [request])
-        ordinals = {name: ids for name, (_table, ids) in fetched.items() if ids is not None}
+        built = []
+        for (request, _), edits in zip(anchors, checked, strict=True):
+            fetched, layout = fetch_rows(source, contract.schema, contract.sample, request, edits)
+            graphs = None
+            if layout is not None:
+                graphs = NativeGraphs.for_anchor(
+                    source, contract.schema, contract.sample, request, layout
+                )
+            rows = {table.name: [] for table in contract.schema.tables}
+            rows.update({name: table for name, (table, _ids) in fetched.items()})
+            tables = server._tables(rows)
+            server._require_entities(tables, [request])
+            base = InMemorySampleBuilder(contract.schema, tables)
+            base._event_cache = {}
+            base._native_reductions = is_native(source)
+            for name, (_table, ids) in fetched.items():
+                # Keyless rows are addressed by their provenance row ID.
+                if ids is not None:
+                    base._tables[name] = tuple(
+                        _Row(name, row.values, ids[row.ordinal]) for row in base._tables[name]
+                    )
+            if graphs is not None:
+                graphs.bind(base)
+            built.append((base, request, edits, graphs))
         return server._perturb(
-            tables,
-            request,
-            checked,
-            ordinals,
-            graphs,
+            built,
             batch_size=batch_size,
+            output_format=output_format,
             provenance=provenance,
             seed=seed,
         )

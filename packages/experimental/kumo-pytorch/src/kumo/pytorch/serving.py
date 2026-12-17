@@ -35,7 +35,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 import pyarrow as pa
 
@@ -47,10 +47,11 @@ from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.data.records import Scalar
 from kumo.pytorch.dataset import Dataset, InMemoryRows
 from kumo.pytorch.edit_graphs import MemoryGraphs
-from kumo.pytorch.edits import Edit, Variants, check_edits, same_sample
+from kumo.pytorch.edits import Edit, Variants, check_edits
 from kumo.pytorch.engines.in_memory import InMemoryEngine
-from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
+from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder
 from kumo.pytorch.engines.in_memory.source import InMemorySource
+from kumo.pytorch.engines.in_memory.variants import PerturbedAnchor, VariantSource
 from kumo.pytorch.preparation import _check, reused_state
 from kumo.pytorch.serving_rows import (
     ColumnRole,
@@ -195,6 +196,7 @@ class ServingAssembler:
         variants: Sequence[Sequence[Edit]],
         *,
         batch_size: int | None = None,
+        output_format: Literal["inspectable", "model"] = "inspectable",
         provenance: bool = False,
         seed: int = 0,
     ) -> list[Batch]:
@@ -202,126 +204,145 @@ class ServingAssembler:
 
         Sample 0 is the unedited request, equal to what `assemble` builds;
         sample ``k`` applies ``variants[k - 1]`` in order to the supplied rows.
-        Batches are inspectable; their tensors equal those of
-        ``output_format="model"``. Each variant is rebuilt as serving builds
-        any request: windows, limits, aggregates and fitted encoders all see
-        the edited rows. Rows are checked and indexed once; a variant shares
-        every table its edits leave alone. Edits are checked before any row is
-        read. Graph neighborhoods are sampled from each variant's rows as
-        `assemble` samples them: a deleted row takes its node and edges with
-        it, and the next neighbor takes its place. Every variant draws uniform
-        hops with the request's own sample ID and ``seed``, so variants differ
-        only by their edits.
+        Each variant is rebuilt as serving builds any request: windows,
+        limits, aggregates and fitted encoders all see the edited rows. Rows
+        are checked and indexed once; a variant shares every row its edits
+        leave alone. Edits are checked before any row is read. Graph
+        neighborhoods are sampled from each variant's rows as `assemble`
+        samples them: a deleted row takes its node and edges with it, and the
+        next neighbor takes its place. Every variant draws uniform hops with
+        the request's own sample ID and ``seed``, so variants differ only by
+        their edits.
 
-        Each batch's metadata adds ``variants``, the variant index per sample,
-        and ``edits``, an Arrow table with one row per edit: ``sample``,
-        ``variant``, ``edit`` (its index in the edit set), ``kind``, ``table``,
-        ``applied`` and ``reason``. An edit is not applied when no supplied row
-        has its key, when an inserted row is dated after the as-of time, or
-        when its whole variant builds the same sample as sample 0. A row
-        moved after the as-of time is dropped and its edit says so.
+        ``output_format="model"`` builds every variant at once from row masks
+        over the anchor's rows and is the fast path for many variants; its
+        tensors equal the inspectable ones. It supports entity values,
+        events and graph neighborhoods, not targets or dated entity values.
+
+        Each batch's metadata adds ``anchors`` and ``variants``, the anchor
+        (here 0) and variant index per sample, and ``edits``, an Arrow table
+        with one row per edit: ``sample``, ``anchor``, ``variant``, ``edit``
+        (its index in the edit set), ``kind``, ``table``, ``applied`` and
+        ``reason``. An edit is not applied when no supplied row has its key,
+        when an inserted row is dated after the as-of time, or when its whole
+        variant builds the same sample as sample 0: every value, event and
+        graph, including events an input's limit leaves out of the batch.
+        Both formats report alike. A row moved after the as-of time is
+        dropped and its edit says so.
 
         :param rows: as for `assemble`. A keyless table's rows are addressed
             by their index in ``rows``.
         :param variants: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and
             `InsertRow` edits.
         :param batch_size: samples per batch; defaults to all in one.
+        :param output_format: ``"inspectable"`` or ``"model"``, as for `Task.batches`.
         :param provenance: as for `assemble`, per variant.
         :param seed: as for `assemble`.
         """
 
-        checked = check_edits(self.contract.schema, self.contract.sample, variants)
-        tables = self._tables(rows)
-        self._require_entities(tables, [request])
-        return self._perturb(
-            tables,
-            request,
-            checked,
-            None,
-            None,
+        return self.perturb_many(
+            rows,
+            [(request, variants)],
             batch_size=batch_size,
+            output_format=output_format,
+            provenance=provenance,
+            seed=seed,
+        )
+
+    def perturb_many(
+        self,
+        rows: ServingRows,
+        anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Edit]]]],
+        *,
+        batch_size: int | None = None,
+        output_format: Literal["inspectable", "model"] = "inspectable",
+        provenance: bool = False,
+        seed: int = 0,
+    ) -> list[Batch]:
+        """`perturb` for several anchors, each ``(request, variants)``, in one call.
+
+        Samples run anchor by anchor: the unedited request, then one per edit
+        set. Sample IDs are ``<request sample ID>:<k>``, so request sample IDs
+        must differ. ``metadata["anchors"]`` gives each sample's index in
+        ``anchors``. ``rows`` must hold every anchor's rows.
+        """
+
+        checked = _checked(self.contract, anchors)
+        tables = self._tables(rows)
+        self._require_entities(tables, [request for request, _ in anchors])
+        base = InMemorySampleBuilder(self.contract.schema, tables)
+        base._event_cache = {}
+        return self._perturb(
+            [
+                (base, request, edits, None)
+                for (request, _), edits in zip(anchors, checked, strict=True)
+            ],
+            batch_size=batch_size,
+            output_format=output_format,
             provenance=provenance,
             seed=seed,
         )
 
     def _perturb(
         self,
-        tables: Mapping[str, Sequence[Mapping[str, ServingValue]]],
-        request: SampleRequest,
-        checked: Sequence[Sequence[Edit]],
-        ordinals: Mapping[str, Sequence[int]] | None,
-        graphs: Any,
+        anchors: Sequence[
+            tuple[InMemorySampleBuilder, SampleRequest, Sequence[Sequence[Edit]], Any]
+        ],
         *,
         batch_size: int | None,
+        output_format: str,
         provenance: bool,
         seed: int,
     ) -> list[Batch]:
-        import pyarrow as pa
-
-        schema = self.contract.schema
-        base = InMemorySampleBuilder(schema, tables)
-        base._event_cache = {}
-        for name, ids in (ordinals or {}).items():
-            base._tables[name] = tuple(
-                _Row(name, row.values, ids[row.ordinal]) for row in base._tables[name]
-            )
-        requests = [
-            dataclasses.replace(request, sample_id=f"{request.sample_id}:{index}")
-            for index in range(len(checked) + 1)
-        ]
-        if graphs is None and self.contract.sample.neighborhoods:
-            graphs = MemoryGraphs(schema)
-        elif graphs is not None:
-            graphs.bind(base)
-        source = _VariantSource(
+        if output_format not in {"inspectable", "model"}:
+            raise ValueError("output_format must be 'inspectable' or 'model'")
+        schema, sample = self.contract.schema, self.contract.sample
+        # Each anchor's graph sampler, or one shared in-memory one.
+        memory = MemoryGraphs(schema) if sample.neighborhoods else None
+        source = VariantSource(
             schema,
-            base,
-            Variants(base, schema, self.contract.sample, request),
-            {item.sample_id: (None, *checked)[index] for index, item in enumerate(requests)},
-            graphs,
-            request.sample_id,
+            sample,
+            [
+                PerturbedAnchor(
+                    request,
+                    base,
+                    Variants(base, schema, sample, request),
+                    ((), *edits),
+                    memory if graphs is None else graphs,
+                )
+                for base, request, edits, graphs in anchors
+            ],
         )
-        batches = request_batches(
-            self._plan.with_source(source),
-            requests,
-            batch_size=len(requests) if batch_size is None else batch_size,
-            epoch=0,
-            seed=seed,
-            shuffle=False,
-            rank=0,
-            world_size=1,
-            drop_last=False,
-            provenance=provenance,
+        requests = source.requests
+        # Every sample is built and sampled before any edit report compares them.
+        batches = list(
+            request_batches(
+                self._plan.with_source(source),
+                requests,
+                batch_size=len(requests) if batch_size is None else batch_size,
+                epoch=0,
+                seed=seed,
+                shuffle=False,
+                rank=0,
+                world_size=1,
+                drop_last=False,
+                output_format=output_format,
+                provenance=provenance,
+            )
         )
-        variant = {item.sample_id: index for index, item in enumerate(requests)}
-        reference = requests[0].sample_id
         result = []
         for batch in batches:
-            columns: dict[str, list[Any]] = {
-                "sample": [],
-                "variant": [],
-                "edit": [],
-                "kind": [],
-                "table": [],
-                "applied": [],
-                "reason": [],
-            }
-            indices = [variant[sample_id] for sample_id in batch.metadata["sample_ids"]]
-            for sample, (sample_id, index) in enumerate(
-                zip(batch.metadata["sample_ids"], indices, strict=True)
+            columns: dict[str, list[Any]] = {name: [] for name in _EDIT_COLUMNS}
+            where = [source.locate(sample_id) for sample_id in batch.metadata["sample_ids"]]
+            for sample, (sample_id, (anchor, variant)) in enumerate(
+                zip(batch.metadata["sample_ids"], where, strict=True)
             ):
-                if index == 0:
-                    continue
-                unchanged = same_sample(
-                    source.built[sample_id], source.built[reference]
-                ) and source.graphs.get(sample_id) == source.graphs.get(reference)
-                for position, (applied, reason) in enumerate(source.reports[sample_id]):
-                    if applied and unchanged:
-                        applied, reason = False, "the sample is the same as sample 0"
-                    edit = checked[index - 1][position]
+                for position, (applied, reason) in enumerate(source.report(sample_id)):
+                    edit = anchors[anchor][2][variant - 1][position]
                     for name, value in (
                         ("sample", sample),
-                        ("variant", index),
+                        ("anchor", anchor),
+                        ("variant", variant),
                         ("edit", position),
                         ("kind", type(edit).__name__),
                         ("table", edit.table),
@@ -330,17 +351,14 @@ class ServingAssembler:
                     ):
                         columns[name].append(value)
             report = pa.table(
-                {
-                    "sample": pa.array(columns["sample"], pa.int64()),
-                    "variant": pa.array(columns["variant"], pa.int64()),
-                    "edit": pa.array(columns["edit"], pa.int64()),
-                    "kind": pa.array(columns["kind"], pa.string()),
-                    "table": pa.array(columns["table"], pa.string()),
-                    "applied": pa.array(columns["applied"], pa.bool_()),
-                    "reason": pa.array(columns["reason"], pa.string()),
-                }
+                {name: pa.array(columns[name], dtype) for name, dtype in _EDIT_COLUMNS.items()}
             )
-            metadata = {**batch.metadata, "variants": indices, "edits": report}
+            metadata = {
+                **batch.metadata,
+                "anchors": [anchor for anchor, _ in where],
+                "variants": [variant for _, variant in where],
+                "edits": report,
+            }
             result.append(dataclasses.replace(batch, metadata=metadata))
         return result
 
@@ -493,63 +511,40 @@ class ServingAssembler:
                     )
 
 
-class _VariantSource:
-    """Builds each variant's sample, and its graph neighborhoods, from its own edited rows."""
+_EDIT_COLUMNS = {
+    "sample": pa.int64(),
+    "anchor": pa.int64(),
+    "variant": pa.int64(),
+    "edit": pa.int64(),
+    "kind": pa.string(),
+    "table": pa.string(),
+    "applied": pa.bool_(),
+    "reason": pa.string(),
+}
 
-    def __init__(
-        self,
-        schema: Any,
-        base: InMemorySampleBuilder,
-        variants: Variants,
-        edits: Mapping[Any, Sequence[Edit] | None],
-        graphs: Any,
-        anchor: Any,
-    ) -> None:
-        self.schema = schema
-        self._base = base
-        self._variants = variants
-        self._edits = edits
-        self._graphs = graphs
-        self._anchor = anchor
-        self._builders: dict[Any, InMemorySampleBuilder] = {}
-        self.built: dict[Any, Any] = {}
-        self.reports: dict[Any, list[tuple[bool, str | None]]] = {}
-        self.graphs: dict[Any, dict[str, Any]] = {}
 
-    def build(self, spec: Any, requests: Sequence[SampleRequest]) -> list[Any]:
-        result = []
-        for request in requests:
-            edits = self._edits[request.sample_id]
-            builder = self._base
-            if edits is not None:
-                # Built on first use, after sample 0 has indexed the shared tables.
-                builder, self.reports[request.sample_id] = self._variants.builder(edits)
-            if self._graphs is not None:
-                self._builders[request.sample_id] = builder
-            (sample,) = builder.build(spec, [request])
-            self.built[request.sample_id] = sample
-            result.append(sample)
-        return result
+def _checked(
+    contract: DataLoaderSpec, anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Edit]]]]
+) -> list[tuple[tuple[Edit, ...], ...]]:
+    """Each anchor's edit sets, checked; an error names the anchor when there are several."""
 
-    def sample_graph(
-        self, sample: Any, spec: Any, state: Any, roots: Sequence[Any], seed: int, epoch: int
-    ) -> Any:
-        """Each variant's neighborhood from its own rows, drawn as the unedited anchor's."""
-
-        # Every variant samples as the anchor itself: uniform draws differ only by the edits.
-        anchored = [dataclasses.replace(root, sample_id=self._anchor) for root in roots]
-        builders = [self._builders[root.sample_id] for root in roots]
-        roots_ = list(zip(anchored, builders, strict=True))
-        if isinstance(self._graphs, MemoryGraphs):
-            output, signatures = self._graphs.sample(sample, spec, state, roots_, seed, epoch)
-        else:
-            output, signatures = self._graphs.sample(sample, spec, state, roots_, seed)
-        for root, signature in zip(roots, signatures, strict=True):
-            self.graphs.setdefault(root.sample_id, {})[spec.source] = signature
-        return output
-
-    def close(self) -> None:
-        """Nothing is held open."""
+    if isinstance(anchors, (str, bytes)) or not isinstance(anchors, Sequence) or not anchors:
+        raise ValueError("perturb needs at least one (request, variants) pair")
+    result = []
+    for index, item in enumerate(anchors):
+        if (
+            not isinstance(item, Sequence)
+            or len(item) != 2
+            or not isinstance(item[0], SampleRequest)
+        ):
+            raise TypeError(f"anchors[{index}] must be a (SampleRequest, variants) pair")
+        try:
+            result.append(check_edits(contract.schema, contract.sample, item[1]))
+        except (TypeError, ValueError) as error:
+            if len(anchors) == 1:
+                raise
+            raise type(error)(f"anchors[{index}]: {error}") from None
+    return result
 
 
 def _suggest(name: str, options: Iterable[str]) -> str:

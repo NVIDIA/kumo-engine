@@ -515,6 +515,7 @@ Task.perturb(
     variants: Sequence[Sequence[Any]],
     *,
     batch_size: int | None = None,
+    output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
 ) -> list[Batch]
@@ -545,8 +546,29 @@ times depend on its index, two cases are refused (see the limitations
 page): a uniform hop with more neighbors than its fanout after an edit
 that inserts, deletes or relinks a graph row or changes its time, and
 keeping a neighbor whose equally timed neighbors include a row an edit
-inserted, relinked or moved. Candidate sets are not supported yet. See
-`ServingAssembler.perturb` for the `variants` and `edits` metadata.
+inserted, relinked or moved. Candidate sets are not supported yet.
+`output_format="model"` is the fast path for many variants. See
+`ServingAssembler.perturb` for `output_format` and the `anchors`,
+`variants` and `edits` metadata.
+
+#### `Task.perturb_many`
+
+```python
+Task.perturb_many(
+    anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Any]]]],
+    *,
+    batch_size: int | None = None,
+    output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
+    seed: int = 0,
+) -> list[Batch]
+```
+
+`perturb` for several anchors, each `(request, variants)`, in one call.
+
+Every edit set is checked first; then each anchor's rows are read once.
+Samples run anchor by anchor, as `ServingAssembler.perturb_many` lays
+them out.
 
 #### `Task.preview`
 

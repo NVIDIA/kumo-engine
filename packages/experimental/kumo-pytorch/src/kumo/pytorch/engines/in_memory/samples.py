@@ -13,6 +13,7 @@ what that engine ends up calling once `InMemorySource` has opened a dataset.
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 import struct
 from collections import Counter, defaultdict
@@ -76,6 +77,27 @@ def _sort_value(value: Any) -> tuple[str, str]:
     return type(value).__name__, repr(value)
 
 
+_MOMENTS = {"mean", "var_population", "var_sample", "std_population", "std_sample"}
+
+
+def _running_moment(values: Sequence[float], operation: str) -> float | None:
+    """A mean, variance or deviation accumulated row by row, as DiskGraph's Welford sums."""
+
+    count, mean, m2 = 0, 0.0, 0.0
+    for value in values:
+        count += 1
+        delta = value - mean
+        mean += delta / count
+        m2 += delta * (value - mean)
+    if operation == "mean":
+        return mean
+    degrees = count - (operation in {"var_sample", "std_sample"})
+    if degrees <= 0:
+        return None
+    variance = m2 / degrees
+    return math.sqrt(variance) if operation.startswith("std") else variance
+
+
 def _reduction_key(value: Any) -> Any:
     # Raw float reductions use stored-bit identity, independently of vocabularies.
     return struct.pack("!d", value) if isinstance(value, float) else value
@@ -108,6 +130,10 @@ class InMemorySampleBuilder:
     # that read only their own columns. ``perturb`` turns it on: its variants
     # share every row object no edit replaced.
     _event_cache: dict[tuple, tuple] | None = None
+    # Reduce floats as DiskGraph does: rows by (time, key), sums in that order
+    # and running means and variances. ``Task.perturb`` turns it on for DiskGraph
+    # tasks, so its samples equal the native ones bit for bit.
+    _native_reductions = False
 
     def __init__(
         self,
@@ -476,17 +502,15 @@ class InMemorySampleBuilder:
                 identity = (row.table, self._identity(row))
                 unique[identity] = row
             selected = list(unique.values())
-        selected = [
-            row
-            for row in selected
-            if all(
-                condition.matches(
-                    row.values, self._table_specs[row.table].columns[condition.column]
-                )
-                for condition in spec.filters
-            )
-        ]
+        admits = self._admits(entity, spec, cutoff)
+        return sorted((row for row in selected if admits(row)), key=self._row_sort_key)
+
+    def _admits(self, entity: _Row, spec: Rows, cutoff: int) -> Any:
+        """Whether a row ``spec`` reaches passes its filters, time window and active interval."""
+
+        columns = self._table_specs
         time_column = self._rows_clock(entity.table, spec)
+        lower = upper = None
         if time_column is not None:
             lower = (
                 cutoff + spec.time.start
@@ -500,15 +524,22 @@ class InMemorySampleBuilder:
                 if spec.time is None
                 else None
             )
-            selected = [
-                row
-                for row in selected
-                if (lower is None or self._timestamp(row, time_column) > lower)
-                and (upper is None or self._timestamp(row, time_column) <= upper)
-            ]
-        if spec.active is not None:
-            selected = [row for row in selected if self._active_at(row, spec.active, cutoff)]
-        return sorted(selected, key=self._row_sort_key)
+
+        def admits(row: _Row) -> bool:
+            if not all(
+                condition.matches(row.values, columns[row.table].columns[condition.column])
+                for condition in spec.filters
+            ):
+                return False
+            if time_column is not None:
+                timestamp = self._timestamp(row, time_column)
+                if (lower is not None and timestamp <= lower) or (
+                    upper is not None and timestamp > upper
+                ):
+                    return False
+            return spec.active is None or self._active_at(row, spec.active, cutoff)
+
+        return admits
 
     def _active_at(self, row: _Row, interval: ActiveInterval, cutoff: int) -> bool:
         start = self._timestamp(row, interval.start_column)
@@ -578,7 +609,8 @@ class InMemorySampleBuilder:
         cutoff: int,
     ) -> FieldValue | None:
         rows = self._evaluate_source(entity, spec.source, cutoff)
-        result = self._reduce(rows, Reduce(spec.operation, spec.column, dtype=spec.dtype), cutoff)
+        reduction = Reduce(spec.operation, spec.column, dtype=spec.dtype)
+        result = self._reduce(rows, reduction, cutoff, native=self._native_reductions)
         if result is None:
             return None
         return FieldValue(name, spec.dtype.normalize(result, path=f"aggregate.{name}"), spec.dtype)
@@ -606,7 +638,10 @@ class InMemorySampleBuilder:
         cutoff: int,
     ) -> list[Mapping[str, Any]]:
         if isinstance(source, Rows):
-            return [row.values for row in self._select_rows(entity, source, cutoff)]
+            selected = self._select_rows(entity, source, cutoff)
+            if self._native_reductions:
+                selected = self._native_frame(entity, source, selected)
+            return [row.values for row in selected]
         rows = self._evaluate_source(entity, source.source, cutoff)
         grouped: dict[tuple[Any, ...], list[Mapping[str, Any]]] = defaultdict(list)
         for row in rows:
@@ -620,16 +655,40 @@ class InMemorySampleBuilder:
             output = dict(zip(source.keys, key, strict=True))
             for name, reduction in source.values.items():
                 output[name] = reduction.dtype.normalize(
-                    self._reduce(grouped[key], reduction, cutoff), path=f"group.{name}"
+                    self._reduce(grouped[key], reduction, cutoff, native=self._native_reductions),
+                    path=f"group.{name}",
                 )
             result.append(output)
         return result
+
+    def _native_frame(self, entity: _Row, spec: Rows, rows: list[_Row]) -> list[_Row]:
+        """``rows`` in DiskGraph's frame order: by time (missing first), then key."""
+
+        clock = self._rows_clock(entity.table, spec)
+
+        def key(row: _Row) -> tuple:
+            time = None if clock is None else row.values.get(clock)
+            # A keyless row's key is its DiskGraph node ID, the row ID perturb gives it.
+            identity = (
+                _sort_value(row.ordinal)
+                if self._table_specs[row.table].primary_key is None
+                else self._row_sort_key(row)
+            )
+            if time is None:
+                return (False, 0, 0), identity
+            # Native ticks keep sub-second order; epoch seconds alone would tie.
+            fraction = time.microsecond if isinstance(time, dt.datetime) else 0
+            return (True, timestamp_to_epoch(time), fraction), identity
+
+        return sorted(rows, key=key)
 
     @staticmethod
     def _reduce(
         rows: Sequence[Mapping[str, Any]],
         spec: Reduce,
         cutoff: int,
+        *,
+        native: bool = False,
     ) -> Any | None:
         if spec.operation == "count":
             return len(rows)
@@ -659,6 +718,15 @@ class InMemorySampleBuilder:
         if spec.operation == "recency":
             latest = max(timestamp_to_epoch(value) for value in values)
             return float(cutoff - latest)
+        if native and spec.dtype.name.startswith("float"):
+            numbers = [float(value) for value in values]
+            if spec.operation == "sum":
+                total = 0.0
+                for value in numbers:
+                    total += value
+                return total
+            if spec.operation in _MOMENTS:
+                return _running_moment(numbers, spec.operation)
         if spec.operation == "sum":
             if spec.dtype.name == "float64":
                 total = 0.0

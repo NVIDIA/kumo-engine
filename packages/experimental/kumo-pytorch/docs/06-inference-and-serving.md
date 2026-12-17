@@ -780,6 +780,42 @@ sample 0 equals `task.batches` for that anchor, including with
 `topology="sampled"` on DiskGraph. DiskGraph refuses the variants it can't replay
 exactly; see [Fitting, saved state, and batching](limitations.md#fitting-saved-state-and-batching).
 
+Explainers such as KernelSHAP score thousands of variants per request. Pass
+`output_format="model"` for them: it builds all of a request's variants at once
+from masks over its rows, with the same tensors as inspectable batches.
+`perturb_many` takes several `(request, variants)` pairs in one call, and
+`metadata["anchors"]` gives the pair each sample came from:
+
+```python
+user_5 = rows_for(5, SCORE_AT)
+both = {name: user_3[name] + user_5[name] for name in user_3}
+other = kp.SampleRequest("user-5-at-34", entity_id=5, as_of_time=SCORE_AT)
+keys = [row["purchase_id"] for row in by_time]
+masks = torch.rand((256, len(keys)), generator=torch.Generator().manual_seed(0)) < 0.5
+coalitions = [
+    [kp.DeleteRows("purchases", [key for key, kept in zip(keys, mask) if not kept])]
+    if not mask.all()
+    else []
+    for mask in masks
+]
+batches = server.perturb_many(
+    both, [(request, coalitions), (other, [[]])], batch_size=128, output_format="model"
+)
+with torch.no_grad():
+    scores = torch.cat([torch.sigmoid(model(batch)) for batch in batches])
+anchors_of = [anchor for batch in batches for anchor in batch.metadata["anchors"]]
+print(len(scores), anchors_of.count(0), anchors_of.count(1))
+```
+
+<!-- test: output -->
+```text
+259 257 2
+```
+
+Both formats report edits alike. An edit to a row the sample holds but an
+input's `max_events` leaves out of the batch is reported as applied, though it
+doesn't change the tensors.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases

@@ -491,6 +491,23 @@ class Variants:
     def builder(self, edits: Sequence[Edit]) -> tuple[Any, list[tuple[bool, str | None]]]:
         """The sample builder for ``edits`` and, per edit, (applied, reason)."""
 
+        base = self._base._tables
+        changed, added, report = self.changes(edits)
+        delta = {}
+        for table in {*changed, *added}:
+            edited = changed.get(table, {})
+            old = [base[table][self._positions[table][key]] for key in edited]
+            new = [row for row in edited.values() if row is not None]
+            delta[table] = _Delta(set(edited), old, [*new, *added.get(table, ())])
+        return _variant_builder(self._base, delta, self._identity), report
+
+    def changes(self, edits: Sequence[Edit]) -> tuple[dict, dict, list[tuple[bool, str | None]]]:
+        """What ``edits`` do to the unedited rows.
+
+        Per table: unedited rows replaced, by key, with their edited row or
+        ``None`` when removed; rows added; and per edit, (applied, reason).
+        """
+
         from kumo.pytorch.engines.in_memory.samples import _Row
 
         base = self._base._tables
@@ -567,13 +584,7 @@ class Variants:
             if dropped:
                 reasons.append(f"moved after the as-of time, so dropped: {_listed(dropped)}")
             report.append((applied, "; ".join(reasons) or None))
-        delta = {}
-        for table in {*changed, *added}:
-            edited = changed.get(table, {})
-            old = [base[table][self._positions[table][key]] for key in edited]
-            new = [row for row in edited.values() if row is not None]
-            delta[table] = _Delta(set(edited), old, [*new, *added.get(table, {}).values()])
-        return _variant_builder(self._base, delta, self._identity), report
+        return changed, {table: list(rows.values()) for table, rows in added.items()}, report
 
 
 @dataclass(frozen=True)

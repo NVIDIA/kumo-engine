@@ -262,6 +262,7 @@ ServingAssembler.perturb(
     variants: Sequence[Sequence[Edit]],
     *,
     batch_size: int | None = None,
+    output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
 ) -> list[Batch]
@@ -271,32 +272,61 @@ Batches of `request` built from `rows` once unedited, then once per edit set.
 
 Sample 0 is the unedited request, equal to what `assemble` builds;
 sample `k` applies `variants[k - 1]` in order to the supplied rows.
-Batches are inspectable; their tensors equal those of
-`output_format="model"`. Each variant is rebuilt as serving builds
-any request: windows, limits, aggregates and fitted encoders all see
-the edited rows. Rows are checked and indexed once; a variant shares
-every table its edits leave alone. Edits are checked before any row is
-read. Graph neighborhoods are sampled from each variant's rows as
-`assemble` samples them: a deleted row takes its node and edges with
-it, and the next neighbor takes its place. Every variant draws uniform
-hops with the request's own sample ID and `seed`, so variants differ
-only by their edits.
+Each variant is rebuilt as serving builds any request: windows,
+limits, aggregates and fitted encoders all see the edited rows. Rows
+are checked and indexed once; a variant shares every row its edits
+leave alone. Edits are checked before any row is read. Graph
+neighborhoods are sampled from each variant's rows as `assemble`
+samples them: a deleted row takes its node and edges with it, and the
+next neighbor takes its place. Every variant draws uniform hops with
+the request's own sample ID and `seed`, so variants differ only by
+their edits.
 
-Each batch's metadata adds `variants`, the variant index per sample,
-and `edits`, an Arrow table with one row per edit: `sample`,
-`variant`, `edit` (its index in the edit set), `kind`, `table`,
-`applied` and `reason`. An edit is not applied when no supplied row
-has its key, when an inserted row is dated after the as-of time, or
-when its whole variant builds the same sample as sample 0. A row
-moved after the as-of time is dropped and its edit says so.
+`output_format="model"` builds every variant at once from row masks
+over the anchor's rows and is the fast path for many variants; its
+tensors equal the inspectable ones. It supports entity values,
+events and graph neighborhoods, not targets or dated entity values.
+
+Each batch's metadata adds `anchors` and `variants`, the anchor
+(here 0) and variant index per sample, and `edits`, an Arrow table
+with one row per edit: `sample`, `anchor`, `variant`, `edit`
+(its index in the edit set), `kind`, `table`, `applied` and
+`reason`. An edit is not applied when no supplied row has its key,
+when an inserted row is dated after the as-of time, or when its whole
+variant builds the same sample as sample 0: every value, event and
+graph, including events an input's limit leaves out of the batch.
+Both formats report alike. A row moved after the as-of time is
+dropped and its edit says so.
 
 **Parameters**
 
 - `rows`: as for `assemble`. A keyless table's rows are addressed by their index in `rows`.
 - `variants`: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and `InsertRow` edits.
 - `batch_size`: samples per batch; defaults to all in one.
+- `output_format`: `"inspectable"` or `"model"`, as for `Task.batches`.
 - `provenance`: as for `assemble`, per variant.
 - `seed`: as for `assemble`.
+
+#### `ServingAssembler.perturb_many`
+
+```python
+ServingAssembler.perturb_many(
+    rows: ServingRows,
+    anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Edit]]]],
+    *,
+    batch_size: int | None = None,
+    output_format: Literal['inspectable', 'model'] = 'inspectable',
+    provenance: bool = False,
+    seed: int = 0,
+) -> list[Batch]
+```
+
+`perturb` for several anchors, each `(request, variants)`, in one call.
+
+Samples run anchor by anchor: the unedited request, then one per edit
+set. Sample IDs are `<request sample ID>:<k>`, so request sample IDs
+must differ. `metadata["anchors"]` gives each sample's index in
+`anchors`. `rows` must hold every anchor's rows.
 
 ### `ServingRowsSpec`
 
