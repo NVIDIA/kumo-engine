@@ -475,3 +475,221 @@ def test_interventions_are_checked_before_any_row_is_read(item, message):
         check_interventions(schema, _contract().sample, [item], "view")
     if "primary key" in message and "is the" not in message:
         check_interventions(schema, _contract().sample, [item], "rewrite")
+
+
+TS = api.DType("timestamp", unit="s", timezone=UTC)
+STORED = pa.timestamp("s", tz=UTC)
+
+
+def _two_clocks(engine: str, directory: Path):
+    """Orders declared by ``ingested`` but read by ``time``; one user anchored at second 10."""
+    schema = api.DataSchema(
+        tables=(
+            api.TableSpec(
+                "users",
+                "id",
+                {"id": api.DType("int64"), "age": api.DType("int64")},
+                time_column=api.NON_TEMPORAL,
+            ),
+            api.TableSpec(
+                "orders",
+                "id",
+                {
+                    "id": api.DType("int64"),
+                    "user": api.DType("int64"),
+                    "time": TS,
+                    "ingested": TS,
+                    "value": api.DType("float64"),
+                },
+                time_column="ingested",
+            ),
+        ),
+        relations=(api.RelationSpec("orders", "users", "id", "orders", "user"),),
+    )
+    sample = api.SampleSpec(
+        api.EntitySpec("users"),
+        entity_values={"age": api.Field("age")},
+        events={
+            "orders": api.EventSpec(
+                api.Rows(("orders",), time=api.TimeWindow("time", None, 0)),
+                {"value": api.Field("value")},
+            )
+        },
+    )
+    batch = api.BatchSpec(
+        inputs={
+            "history": api.Input(
+                api.EventSource(("orders",)),
+                api.Fields((api.Encode("value", api.Raw()),)),
+                api.Padded(),
+            )
+        },
+        batching=api.Batching(max_samples=4),
+    )
+    times = [2, 4, 6, 12, 14, 16]  # three before the as-of time, three after
+    tables = {
+        "users": pa.table({"id": [0], "age": [30]}),
+        "orders": pa.table(
+            {
+                "id": list(range(6)),
+                "user": [0] * 6,
+                "time": pa.array(times, STORED),
+                "ingested": pa.array([20 + t for t in times], STORED),  # all after it
+                "value": [1.0, 2.0, 3.0, 97.0, 98.0, 99.0],
+            }
+        ),
+    }
+    rows = [{"sid": split, "id": 0, "at": 10, "split": split} for split in ("fit", "test")]
+    directory.mkdir(parents=True, exist_ok=True)
+    if engine == "in_memory":
+        dataset = api.Dataset({n: api.InMemoryRows(t.to_pylist()) for n, t in tables.items()})
+        anchors = api.AnchorTable(
+            api.InMemoryRows(rows), "id", "at", sample_id="sid", split="split"
+        )
+        bound = api.InMemoryEngine()
+    else:
+        pytest.importorskip("diskgraph")
+        for name, table in tables.items():
+            pq.write_table(table, directory / f"{name}.parquet")
+        pq.write_table(pa.Table.from_pylist(rows), directory / "anchors.parquet")
+        dataset = api.Dataset({n: api.Parquet(str(directory / f"{n}.parquet")) for n in tables})
+        anchors = api.AnchorTable(
+            api.Parquet(str(directory / "anchors.parquet")),
+            "id",
+            "at",
+            sample_id="sid",
+            split="split",
+        )
+        bound = api.DiskGraphEngine(num_threads=1, num_shards=1)
+    return api.DataLoaderSpec(schema, sample, batch), tables, dataset, anchors, bound
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+@pytest.mark.parametrize("mode", ["view", "rewrite"])
+def test_donors_are_cut_on_the_clock_the_sample_reads(engine, mode, tmp_path):
+    """The window reads ``time``, not the declared ``ingested``: no value from after second 10."""
+    contract, tables, dataset, anchors, bound = _two_clocks(engine, tmp_path / "data")
+    item = Permute("orders", ("value",), bucket=None)
+    moved = 0
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split="fit") as task:
+            fitted = task.fitted_state
+            for seed in range(8):
+                with task.intervene([item], split="test", seed=seed, mode=mode) as run:
+                    (batch,) = run.batches()
+                    seen = batch.inputs["history"]["value"]["values"].flatten().tolist()
+                    donors = run.permutations[0]
+                assert sorted(seen) == [1.0, 2.0, 3.0]
+                record = donors.to_pylist()
+                moved += sum(row["donor_row"] != row["row"] for row in record)
+                # ``time`` is reported, as the clock the sample reads.
+                assert [row["time"] for row in record] == [2, 4, 6, 12, 14, 16]
+                assert all((r["time"] <= 10) == (r["donor_time"] <= 10) for r in record)
+                rewritten = dict(tables)
+                values = tables["orders"]["value"].take(pa.array(donors["donor_row"].to_numpy()))
+                rewritten["orders"] = tables["orders"].set_column(4, "value", values)
+                if seed < 2:  # a copy rewritten by hand and prepared from scratch agrees
+                    _, _, data, anchors2, bound2 = _two_clocks(engine, tmp_path / f"{mode}{seed}")
+                    if engine == "in_memory":
+                        data = _dataset(rewritten)
+                    else:
+                        path = tmp_path / f"{mode}{seed}" / "orders.parquet"
+                        pq.write_table(rewritten["orders"], path)
+                    with api.prepare(contract, data, bound2, inference=True) as copy:
+                        with copy.materialize(anchors2, fitted=fitted, inference=True) as again:
+                            (expected,) = again.batches(split="test", shuffle=False)
+                    _same_batches([batch], [expected])
+    assert moved > 0
+
+
+@pytest.mark.parametrize(
+    "sample,item,message",
+    [
+        pytest.param(
+            replace(
+                _contract().sample,
+                neighborhoods={
+                    "g": api.NeighborhoodSpec(
+                        (api.GraphLayer((api.GraphSample("orders", 3, "forward", "uniform"),)),)
+                    )
+                },
+            ),
+            Permute("orders", ("value",)),
+            "uniform hop 'orders'",
+            id="uniform-hop",
+        ),
+        pytest.param(
+            replace(
+                _contract().sample,
+                events={
+                    "orders": api.EventSpec(
+                        api.Rows(("orders",), time=api.TimeWindow("time", None, 0)),
+                        {"value": api.Field("value")},
+                    ),
+                    "visits": api.EventSpec(
+                        api.Rows(("orders", "orders", "visits")), {"value": api.Field("value")}
+                    ),
+                },
+            ),
+            Permute("orders", ("user",)),
+            "follows its key",
+            id="key-followed-through",
+        ),
+        pytest.param(
+            replace(
+                _contract().sample,
+                events={
+                    "orders": api.EventSpec(
+                        api.Rows(("orders",), time=api.TimeWindow("time", None, 0)),
+                        {"value": api.Field("value")},
+                    ),
+                    "late": api.EventSpec(
+                        api.Rows(("orders",), time=api.TimeWindow("ingested", None, 0)),
+                        {"value": api.Field("value")},
+                    ),
+                },
+            ),
+            Permute("orders", ("value",), rule="earlier"),
+            "do not order its rows",
+            id="earlier-over-two-clocks",
+        ),
+    ],
+)
+def test_permutations_no_clock_dates_are_refused(sample, item, message):
+    from kumo.pytorch.interventions import check_interventions
+
+    orders = next(t for t in SCHEMA.tables if t.name == "orders")
+    schema = replace(
+        SCHEMA,
+        tables=tuple(
+            replace(t, columns={**t.columns, "ingested": TS}) if t is orders else t
+            for t in SCHEMA.tables
+        ),
+    )
+    with pytest.raises(ValueError, match=message):
+        check_interventions(schema, sample, [item], "rewrite")
+    # The same permutation under the plain contract is accepted.
+    check_interventions(schema, _contract().sample, [replace(item, rule="cut")], "rewrite")
+
+
+def test_an_entity_row_dated_after_its_anchor_keeps_its_values():
+    """An anchor reads its own entity row whatever its date; such a row neither gives nor takes."""
+    from kumo.pytorch.interventions import permute_clocks
+
+    users = next(t for t in SCHEMA.tables if t.name == "users")
+    dated = replace(users, columns={**users.columns, "joined": TS}, time_column="joined")
+    schema = replace(SCHEMA, tables=tuple(dated if t is users else t for t in SCHEMA.tables))
+    tables = _tables()
+    joined = [5, 5, 5, 50, 50, 50]  # users 3-5 join after their as-of time 20 below
+    tables["users"] = tables["users"].append_column("joined", pa.array(joined, STORED))
+    item = Permute("users", ("age",), bucket=None)
+    sample = _contract().sample
+    assert permute_clocks(schema, sample, item).own
+    anchors = dict.fromkeys(range(6), 20)
+    for seed in range(10):
+        rewrite = Rewrite(
+            schema, _dataset(tables), [item], cuts=[20], seed=seed, sample=sample, anchors=anchors
+        )
+        record = rewrite.permutations[0].to_pylist()
+        assert [row["donor_row"] for row in record[3:]] == [3, 4, 5]
+        assert {row["donor_row"] for row in record[:3]} == {0, 1, 2}

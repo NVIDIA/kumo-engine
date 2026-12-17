@@ -1311,7 +1311,9 @@ The segment carries the planted signal; the amount carries none, so its drop is
 noise across 60 anchors. A permuted
 value never comes from a row dated after the cutoff of an anchor that can see
 it: rows are permuted within time buckets (30 days by default) cut at every
-cutoff of the split, and within the `within` columns you name. `columns` moves
+cutoff of the split, and within the `within` columns you name. A row's date is
+every clock the contract reads its table by: a window's column, a field's or
+graph hop's `time_column`, or else the declared clock. `columns` moves
 several columns together, and leaving it out moves every column but keys and
 the clock. A permutation is seeded, and `run.permutations` names each row's
 donor. The default `mode="view"` reads each chunk's rows through the task's

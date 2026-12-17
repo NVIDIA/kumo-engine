@@ -953,11 +953,18 @@ class Permute(
 
 Shuffle columns of one table among its rows, moving them together.
 
-Rows are grouped by their `within` values and, when the table has a
-clock, by time bucket: windows `bucket` wide, aligned to the epoch. With
-`rule="cut"` each group is cut again at every as-of time of the split and
+Rows are grouped by their `within` values and, when the table is dated,
+by time bucket: windows `bucket` wide, aligned to the epoch. A table is
+dated by the clocks the sample reads it by (a window's column, a field's or
+graph hop's `time_column`, else the declared clock); buckets use the
+declared clock when it is one of them. With `rule="cut"` each group is
+cut again at every as-of time of the split on each of those clocks and
 permuted, so values keep their marginal distribution and no anchor sees a
-value from a row dated after its as-of time. When as-of times are so dense
+value from a row dated after its as-of time. An entity row dated after one
+of its own anchors keeps its values, since that anchor reads it anyway.
+Refused: permuting a dated table the sample reads without a time filter
+(a uniform graph hop, a relation key followed through it, a candidate's own
+row), and `rule="earlier"` over several clocks. When as-of times are so dense
 that cut groups are tiny, `rule="earlier"` instead gives each row the
 values of a row drawn uniformly from its group dated at or before it;
 values can then repeat.

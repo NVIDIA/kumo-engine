@@ -435,8 +435,13 @@ writing the changed tables and ingesting a fresh index, at the cost of a full
 ingest per intervention. `rule="cut"` keeps donors at or before every cutoff of
 the split by cutting groups at those cutoffs; when cutoffs are dense, groups
 shrink and little is permuted (`record["groups"]` and `rows_changed` show it), so
-use `rule="earlier"`, which draws with replacement. A `DropTable` clears the
-relation keys that reach the table rather than removing its rows.
+use `rule="earlier"`, which draws with replacement. `Permute` refuses a dated
+table that the contract reads without a time filter (a uniform graph hop, a
+relation key followed through the table, a candidate's own row), since no cut
+keeps its donors in the past, and `rule="earlier"` on a table read by several
+clocks. An entity row dated after one of its own anchors is not permuted. A
+`DropTable` clears the relation keys that reach the table rather than removing
+its rows.
 
 ## Engine support
 

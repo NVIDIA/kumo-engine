@@ -11,7 +11,8 @@ preparing on a physically rewritten copy would: windows, aggregates and the
 fitted encoders all see the new values.
 
 A permuted value always comes from a row dated at or before the as-of time of
-every anchor that can see the row receiving it.
+every anchor that can see the row receiving it, by every clock the sample reads
+the table by.
 """
 
 from __future__ import annotations
@@ -44,11 +45,18 @@ __all__ = ["DropRelation", "DropTable", "Intervened", "Intervention", "Override"
 class Permute:
     """Shuffle columns of one table among its rows, moving them together.
 
-    Rows are grouped by their ``within`` values and, when the table has a
-    clock, by time bucket: windows ``bucket`` wide, aligned to the epoch. With
-    ``rule="cut"`` each group is cut again at every as-of time of the split and
+    Rows are grouped by their ``within`` values and, when the table is dated,
+    by time bucket: windows ``bucket`` wide, aligned to the epoch. A table is
+    dated by the clocks the sample reads it by (a window's column, a field's or
+    graph hop's ``time_column``, else the declared clock); buckets use the
+    declared clock when it is one of them. With ``rule="cut"`` each group is
+    cut again at every as-of time of the split on each of those clocks and
     permuted, so values keep their marginal distribution and no anchor sees a
-    value from a row dated after its as-of time. When as-of times are so dense
+    value from a row dated after its as-of time. An entity row dated after one
+    of its own anchors keeps its values, since that anchor reads it anyway.
+    Refused: permuting a dated table the sample reads without a time filter
+    (a uniform graph hop, a relation key followed through it, a candidate's own
+    row), and ``rule="earlier"`` over several clocks. When as-of times are so dense
     that cut groups are tiny, ``rule="earlier"`` instead gives each row the
     values of a row drawn uniformly from its group dated at or before it;
     values can then repeat.
@@ -218,6 +226,11 @@ def check_interventions(
                     f"{where}: {table.name}.{name} decides which rows an anchor reads; "
                     "use mode='rewrite' to intervene on it"
                 )
+        if isinstance(item, Permute):
+            try:
+                permute_clocks(schema, sample, item)
+            except ValueError as error:
+                raise ValueError(f"{where}: {error}") from None
         if isinstance(item, Override):
             dtype = table.columns[item.column]
             try:
@@ -252,6 +265,97 @@ def _foreign_keys(schema: DataSchema, relations: Sequence[Any]) -> list[tuple[st
     ]
 
 
+@dataclass(frozen=True)
+class _Clocks:
+    """How the sample dates the rows of a permuted table.
+
+    ``columns``: every clock a read of the table filters on, the one the
+    permutation buckets and records first. ``own``: the table is the anchors'
+    entity table, whose own row an anchor reads whatever its date.
+    """
+
+    columns: tuple[str, ...]
+    own: bool
+
+
+def permute_clocks(schema: DataSchema, sample: SampleSpec, item: Permute) -> _Clocks:
+    """The clocks a donor of ``item`` must match, refusing reads no clock dates.
+
+    A cut on every clock an input reads the table by keeps donors on the
+    anchor's side of each one. Refused: a dated table whose permuted columns
+    are read without a time filter (a uniform graph hop, a relation key
+    followed through it, a candidate's own row), and ``rule="earlier"`` over
+    several clocks, which do not order rows.
+    """
+
+    from kumo.pytorch.edits import _read_paths
+
+    tables = {table.name: table for table in schema.tables}
+    relations = {relation.name: relation for relation in schema.relations}
+    columns = set(item.columns)
+    clocks: set[str] = set()
+    unfiltered: list[str] = []
+
+    def walk(entity: str, spec: SampleSpec) -> None:
+        for path, times in _read_paths(spec).items():
+            table = entity
+            for depth, name in enumerate(path, 1):
+                relation = relations[name]
+                forward = table == relation.left_table
+                arrive = relation.right_key if forward else relation.left_key
+                table = relation.right_table if forward else relation.left_table
+                if table != item.table:
+                    continue
+                if depth == len(path):
+                    for time in times:
+                        time = time or table_clock(tables[table])
+                        if time is None:
+                            unfiltered.append(f"relation path {list(path)}")
+                        else:
+                            clocks.add(time)
+                    continue
+                after = relations[path[depth]]
+                leave = after.left_key if table == after.left_table else after.right_key
+                if columns & {arrive, leave}:
+                    unfiltered.append(f"relation path {list(path)}, which follows its key")
+
+    walk(sample.entity.table, sample)
+    for name, candidates in sample.candidate_sets.items():
+        if candidates.entity.table == item.table:
+            unfiltered.append(f"candidate set {name!r}")
+        walk(candidates.entity.table, candidates.sample_spec())
+    for name, neighborhood in sample.neighborhoods.items():
+        for layer in neighborhood.layers:
+            for hop in layer.samples:
+                relation = relations[hop.relation]
+                forward = hop.direction == "forward"
+                table = relation.right_table if forward else relation.left_table
+                if table != item.table:
+                    continue
+                clock = hop.time_column or table_clock(tables[table])
+                strategy = hop.strategy or ("recent" if table_clock(tables[table]) else "uniform")
+                if strategy == "recent" and clock is not None:
+                    clocks.add(clock)
+                else:
+                    unfiltered.append(f"neighborhood {name!r} ({strategy} hop {hop.relation!r})")
+    declared = table_clock(tables[item.table])
+    if unfiltered and (clocks or declared):
+        raise ValueError(
+            f"Permute of {item.table!r}: {unfiltered[0]} reads its rows without a time filter, "
+            "so a donor could be dated after an anchor that sees the row; permute another "
+            "table or columns"
+        )
+    if not clocks and declared is not None:
+        clocks.add(declared)
+    if item.rule == "earlier" and len(clocks) > 1:
+        raise ValueError(
+            f"Permute of {item.table!r}: the sample reads it by clocks {sorted(clocks)}, which "
+            "do not order its rows; use rule='cut'"
+        )
+    ordered = sorted(clocks, key=lambda name: (name != declared, name))
+    return _Clocks(tuple(ordered), item.table == sample.entity.table and bool(ordered))
+
+
 def _time_columns(schema: DataSchema, sample: SampleSpec) -> set[tuple[str, str]]:
     from kumo.pytorch.edits import _read_paths
 
@@ -278,10 +382,17 @@ class Rewrite:
         *,
         cuts: Sequence[int],
         seed: int,
+        sample: SampleSpec | None = None,
+        anchors: Mapping[Any, int] | None = None,
     ) -> None:
+        """``sample`` names the clocks a permuted table is read by (its declared
+        clock without it); ``anchors`` maps each entity to its earliest as-of time."""
+
         import pyarrow as pa
 
         self._schema = schema
+        self._sample = sample
+        self._anchors = dict(anchors or {})
         self._definitions = {table.name: table for table in schema.tables}
         self.cuts = np.unique(np.asarray(cuts, dtype=np.int64))
         self.tables: dict[str, Any] = {}
@@ -362,17 +473,32 @@ class Rewrite:
 
         definition = self._definitions[item.table]
         size = len(data)
-        clock = table_clock(definition)
-        codes = [_codes(data[name]) for name in item.within]
-        if clock is None:
-            seconds = np.zeros(size, np.int64)
-            valid = np.ones(size, bool)
+        if self._sample is None:
+            declared = table_clock(definition)
+            clocks = _Clocks(() if declared is None else (declared,), own=False)
         else:
-            seconds, valid = _epoch_seconds(data[clock].combine_chunks())
-            width = _seconds(item.bucket, "bucket")
-            codes.append(seconds // width if width else np.zeros(size, np.int64))
-            if item.rule == "cut":
-                codes.append(np.searchsorted(self.cuts, seconds, "left"))
+            clocks = permute_clocks(self._schema, self._sample, item)
+        clock = clocks.columns[0] if clocks.columns else None
+        codes = [_codes(data[name]) for name in item.within]
+        seconds = np.zeros(size, np.int64)
+        valid, shown = np.ones(size, bool), np.ones(size, bool)
+        latest = np.full(size, np.iinfo(np.int64).min)
+        for position, name in enumerate(clocks.columns):
+            times, dated = _epoch_seconds(data[name].combine_chunks())
+            valid &= dated
+            latest = np.maximum(latest, times)
+            if position == 0:
+                seconds, shown = times, dated
+                width = _seconds(item.bucket, "bucket")
+                codes.append(times // width if width else np.zeros(size, np.int64))
+            if item.rule == "cut":  # a donor is on each row's side of every as-of time
+                codes.append(np.searchsorted(self.cuts, times, "left"))
+        if clocks.own:
+            # An anchor reads its own entity row whatever its date; a row dated after
+            # one of its anchors keeps its values.
+            keys = data[definition.primary_key].to_pylist()
+            first = np.array([self._anchors.get(key, np.iinfo(np.int64).max) for key in keys])
+            valid &= latest <= first
         codes.append(np.where(valid, 0, np.arange(1, size + 1)))  # an undated row stays put
         _, group = np.unique(np.stack(codes, axis=1), axis=0, return_inverse=True)
         group = group.reshape(-1).astype(np.int64)
@@ -400,9 +526,9 @@ class Rewrite:
                 "donor_row": donors,
                 "donor_key": identity.take(pa.array(donors)),
                 "group": group,
-                "time": pa.array(seconds, mask=~valid) if clock else pa.nulls(size, pa.int64()),
+                "time": pa.array(seconds, mask=~shown) if clock else pa.nulls(size, pa.int64()),
                 "donor_time": (
-                    pa.array(seconds[donors], mask=~valid[donors])
+                    pa.array(seconds[donors], mask=~shown[donors])
                     if clock
                     else pa.nulls(size, pa.int64())
                 ),
@@ -571,7 +697,20 @@ def intervene(
     order = anchors.order(selection, seed=0, epoch=0, shuffle=False, rank=0, world_size=1)
     requests = list(anchors.fetch(selection, list(order)))
     cuts = [cutoff_to_epoch(r.as_of_time) for r in requests if r.as_of_time is not None]
-    rewrite = Rewrite(contract.schema, dataset, checked, cuts=cuts, seed=seed)
+    first: dict[Any, int] = {}
+    for request in requests:
+        if request.as_of_time is not None:
+            cut = cutoff_to_epoch(request.as_of_time)
+            first[request.entity_id] = min(cut, first.get(request.entity_id, cut))
+    rewrite = Rewrite(
+        contract.schema,
+        dataset,
+        checked,
+        cuts=cuts,
+        seed=seed,
+        sample=contract.sample,
+        anchors=first,
+    )
     default_size = contract.batch.batching.max_samples
 
     if mode == "view":

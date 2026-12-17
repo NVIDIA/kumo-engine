@@ -773,7 +773,7 @@ class Task:
         rewritten copy of the data, with this task's fitted state. Permutations
         are seeded by ``seed`` and recorded; a permuted value comes from a row
         dated at or before the as-of time of every anchor of ``split`` that can
-        see the row receiving it.
+        see the row receiving it, on every clock the sample reads the table by.
 
         ``mode="view"`` rewrites nothing on disk: each chunk of anchors reads
         its rows through this task's engine and is rebuilt with the changed
