@@ -1257,6 +1257,78 @@ print(answers.num_rows, "planted rows;", pc.sum(pc.equal(answers["role"], "trigg
 observed label rate by time since an event, such as a planted trigger. A model
 that times the event right tracks the rate as it falls.
 
+### Reference explainers
+
+`kumo.pytorch.explain` ships four explainers over explanation units, each
+returning one `Explanation` per request. Players are unit instances: by default
+every unit no other unit is `within`, so each purchase and each entity column.
+An absent player has its rows deleted, or for a column unit its cells set to
+their `Baselines` value. Every coalition is a `perturb_many` variant in model
+format, so the purchase count and the window see each one:
+
+| Function | Attributes | Absent player |
+| --- | --- | --- |
+| `kernel_shap` | Shapley values, exact for few players, else `budget` sampled coalitions | Rows deleted; columns at their baseline |
+| `leave_one_out` | Score minus the score without that one player | Same |
+| `field_shapley` | Shapley values of the entity's columns | Baseline, averaged over `draws` `Marginal` draws |
+| `integrated_gradients` | Gradients along the path from `Mask` embeddings, summed per player | `Mask` ID in the embedding |
+
+Here the weeks are the players again. With 5 weeks, `kernel_shap` enumerates
+all 32 coalitions, so it gives the exact Shapley values computed by hand above:
+
+```python
+weekly = {"week": kp.Unit("purchases", bucket="week")}
+(shap,) = explain.kernel_shap(adapter, server, request, rows=user_3, units=weekly)
+for week in shap.attributions:
+    print(f"{week.label:%Y-%m-%d} {week.value:+.3f}")
+print("additive:", abs(shap.residual) < 1e-9, "coalitions:", shap.parameters["coalitions"])
+print({order: round(area, 2) for order, area in shap.parameters["faithfulness"]["area"].items()})
+(loo,) = explain.leave_one_out(adapter, server, request, rows=user_3, units=weekly)
+print("leave-one-out", [round(week.value, 3) for week in loo.attributions])
+```
+
+<!-- test: output -->
+```text
+1969-12-29 +0.933
+1970-01-12 -1.775
+1970-01-19 -2.274
+1970-01-26 -1.391
+1970-02-02 -2.016
+additive: True coalitions: 32
+{'attribution': 3.65, 'newest_first': 5.87, 'random': 4.79}
+leave-one-out [-0.534, -1.603, -2.536, -1.326, -1.958]
+```
+
+Every record carries a deletion check in `parameters["faithfulness"]`: the
+area under the score as players are removed in the attribution's order, newest
+first and in three random orders (`random` is their mean). Lower is better: an
+attribution that doesn't beat newest first explains recency, not the model.
+`deletion_check` adds the same check to records from other methods.
+
+`field_shapley` and `integrated_gradients` take the baselines of the section
+above. The segment is the user's only entity column; its Shapley value compares
+the score with the average over 8 segments drawn for this user:
+
+```python
+(fields,) = explain.field_shapley(adapter, server, request, baselines, rows=user_3, draws=8)
+print([(field.column, round(field.value, 3)) for field in fields.attributions])
+(gradients,) = explain.integrated_gradients(adapter, server, request, masked, rows=user_3)
+top = sorted(gradients.attributions, key=lambda item: -abs(item.value))[:2]
+print([(item.label, round(item.value, 3)) for item in top], f"residual {gradients.residual:+.3f}")
+```
+
+<!-- test: output -->
+```text
+[('segment', 1.638)]
+[(6, 0.118), (7, 0.118)] residual -0.001
+```
+
+The players of integrated gradients are purchases here (the default units);
+the attributions sum to the score at the input minus the score at the `Mask`
+embeddings, up to the integration error in `residual`. Attention
+weights are not offered as attributions: they say where a layer looked, not
+what changed the score.
+
 ### Interventions over a split
 
 Global questions, such as which columns the model relies on or how the score
@@ -1340,6 +1412,50 @@ donor. The default `mode="view"` reads each chunk's rows through the task's
 engine and rebuilds them, as `perturb` does; `mode="rewrite"` writes the
 changed tables and prepares them on a fresh engine, which also covers graph
 neighborhoods and rewiring relation keys at the cost of an ingest.
+
+### Permutation importance and effect curves
+
+`explain.permutation_importance` runs those permutations for you: every column
+(`by=["column"]`), every table read with its columns moved together
+(`"table"`) and every explanation unit (`"unit"`), each with three seeds by
+default. It returns one global `Explanation` keyed by column, table or unit,
+with each group's drops per seed, their mean and standard deviation, and each
+run's `record` in `parameters["groups"]`. `explain.effect_curves` overrides one
+column over a grid of values: a partial dependence record (`"pdp"`) with the
+mean score at each value, and one `"ice"` record per anchor:
+
+```python
+def active(batch) -> torch.Tensor:
+    return batch.targets["active"]["values"] > 0
+
+
+with kp.prepare(artifact.contract, dataset(tables()), kp.InMemoryEngine()) as plan:
+    with plan.materialize(held_out, fitted=artifact.fitted_state) as task:
+        (importance,) = explain.permutation_importance(
+            adapter, task, metric=auroc, labels=active, split="test", by=["column"]
+        )
+        curves = explain.effect_curves(adapter, task, "users", "segment", split="test")
+for name, group in importance.parameters["groups"].items():
+    print(f"{name}: {group['mean']:+.3f} ± {group['std']:.3f}")
+pdp, *ice = curves
+print([(point.label, round(point.value, 2)) for point in pdp.attributions], len(ice))
+```
+
+<!-- test: output -->
+```text
+column:purchases.amount: -0.020 ± 0.009
+column:purchases.category: -0.043 ± 0.023
+column:users.segment: +0.283 ± 0.030
+[('casual', -1.55), ('dormant', -2.85), ('loyal', 5.19)] 60
+```
+
+The drops equal the loop above; the scores are the model's logits.
+
+For a numeric column of the entity table, `effect_curves` also returns
+accumulated local effects (`"ale"`): anchors are binned by their own value, and
+each bin averages the score change from moving the column across the bin. On
+DiskGraph, `mode="rewrite"` is usually faster for a whole split than the
+default view, which rebuilds every anchor in Python.
 
 ## Pitfalls
 

@@ -122,6 +122,7 @@ class ServingAssembler:
                 "load the training task's artifact with Artifact.load(directory)"
             )
         input_state, target_encoders = reused_state(contract, fitted, None)
+        self._artifact = artifact  # for explanation records' ModelIdentity
         self.contract: DataLoaderSpec = contract
         self.rows_spec: ServingRowsSpec = ServingRowsSpec.from_contract(contract)
         self._plan = fit_plan(

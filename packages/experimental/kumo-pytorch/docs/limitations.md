@@ -413,6 +413,28 @@ scores convert to the platform's `GraphGradientScore`; there is no converter
 to its per-entity `Subgraph` view, and built-in HeteroGNN explanations aren't
 written to the artifact.
 
+[Reference explainers](06-inference-and-serving.md#reference-explainers)
+(`kernel_shap`, `leave_one_out`, `field_shapley`, `integrated_gradients`) take
+players that share no rows; a row unit is absent when its rows are deleted, so
+an older row can move into a limited input, unlike token deletion. Column units
+on the entity table are decoded from integrated gradients only when the input
+names their column; entity token inputs don't, so those attributions stay one
+per element. `field_shapley` draws each absent column independently, not as one
+background row. The deletion check puts column units at draw 0 of their
+baseline and orders players without a time last in newest first. Attention
+weights are not offered as attributions.
+
+[Permutation importance and effect curves](06-inference-and-serving.md#permutation-importance-and-effect-curves)
+run one `Task.intervene` per group, seed or grid value, so their cost is that
+of rebuilding the split each time; on banking (800 test anchors, DiskGraph) a
+run takes about 1.9 s in view mode and 0.5 s in rewrite mode. Correlated
+columns share importance unless you permute them together in `groups=`; the
+default groups permute each column alone. The metric and labels are yours.
+ALE needs a numeric column of the entity table, so each anchor has one value;
+an `Override` moves every row of the table, so on contracts whose anchors read
+XX
+and grid value, which is large for big splits.
+
 [Faithfulness checks](06-inference-and-serving.md#checking-that-an-explanation-is-faithful)
 (`explain.Faithfulness`) score one anchor per instance and have no
 nearest-hop-first ordering for graph neighborhoods. Units are

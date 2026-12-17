@@ -1294,3 +1294,285 @@ Anchors with no event (`None`) form the last row, `stop` null.
 **Returns**
 
 - an Arrow table: `start`, `stop`, `anchors`, `mean_score`, `label_rate`.
+
+### `kernel_shap`
+
+*function* · `kumo.pytorch.explain.kernel_shap`
+
+```python
+def kernel_shap(
+    adapter: Any,
+    source: Any,
+    requests: SampleRequest | Sequence[SampleRequest],
+    *,
+    units: Mapping[str, Any] | None = None,
+    players: str | Sequence[str] | None = None,
+    baselines: Any = None,
+    budget: int = 2048,
+    exact: int | None = None,
+    seed: int = 0,
+    draws: int = 1,
+    output: int | str = 0,
+    rows: Any = None,
+    identity: ModelIdentity | None = None,
+    faithfulness: bool = True,
+    batch_size: int | None = 4096,
+    method: str = 'kernel_shap',
+) -> Explanations
+```
+
+KernelSHAP over explanation units, one `Explanation` per request.
+
+Players are the instances of the `players` units (by default every unit no
+other unit is `within`) among `units` (the contract's, or `default_units`).
+A coalition keeps its players and makes the others absent: a row unit's rows
+are deleted, a column unit's cells set to their `baselines` value (`Marginal`,
+`Reference` or `Missing`; null without one). With `exact` players or fewer
+(default: as many as `budget` coalitions enumerate) every coalition is
+evaluated and the values are exact Shapley values; otherwise `budget`
+coalitions are sampled, sizes in proportion to the Shapley kernel, each with
+its complement. The values solve the KernelSHAP weighted least squares with
+their sum fixed to the full minus the empty coalition's score, so the record's
+`residual` is zero up to rounding. `draws` averages that many `Marginal`
+draws per coalition. Every coalition of every request is built in one
+`perturb_many` call in model format and scored with `adapter`.
+
+**Parameters**
+
+- `adapter`: the model, as a `ModelAdapter`.
+- `source`: a `Task`, or a `ServingAssembler` with `rows`.
+- `requests`: one request or several, each explained on its own.
+- `budget`: coalitions per request, including the empty and full ones.
+- `seed`: seeds the coalition sample.
+- `output`: the explained output, by index or name.
+- `identity`: the `ModelIdentity` to record; by default the source's artifact and the weights of `adapter.model` when it has one.
+- `faithfulness`: add a `deletion_check` to each record.
+- `batch_size`: variants per perturb batch.
+
+### `leave_one_out`
+
+*function* · `kumo.pytorch.explain.leave_one_out`
+
+```python
+def leave_one_out(
+    adapter: Any,
+    source: Any,
+    requests: SampleRequest | Sequence[SampleRequest],
+    *,
+    units: Mapping[str, Any] | None = None,
+    players: str | Sequence[str] | None = None,
+    baselines: Any = None,
+    draws: int = 1,
+    output: int | str = 0,
+    rows: Any = None,
+    identity: ModelIdentity | None = None,
+    faithfulness: bool = True,
+    batch_size: int | None = 4096,
+) -> Explanations
+```
+
+Leave-one-out over explanation units: each player's attribution is the score
+minus the score with only that player absent. Players, absence, `draws` and
+the other parameters are as for `kernel_shap`; the records are not additive.
+
+### `field_shapley`
+
+*function* · `kumo.pytorch.explain.field_shapley`
+
+```python
+def field_shapley(
+    adapter: Any,
+    source: Any,
+    requests: SampleRequest | Sequence[SampleRequest],
+    baselines: Any,
+    *,
+    columns: Sequence[str] | None = None,
+    draws: int = 32,
+    budget: int = 2048,
+    output: int | str = 0,
+    rows: Any = None,
+    identity: ModelIdentity | None = None,
+    faithfulness: bool = True,
+    batch_size: int | None = 4096,
+) -> Explanations
+```
+
+Shapley values of the anchor entity's columns, with absent columns at their baseline.
+
+Players are one column unit per entity column (by default each one an entity
+value reads, as in `default_units`); an absent column takes its `baselines`
+value, typically `Marginal`, averaged over `draws` draws. Exact for up to
+`log2(budget)` columns. Other parameters are as for `kernel_shap`.
+
+### `integrated_gradients`
+
+*function* · `kumo.pytorch.explain.integrated_gradients`
+
+```python
+def integrated_gradients(
+    adapter: Any,
+    source: Any,
+    requests: SampleRequest | Sequence[SampleRequest],
+    baselines: Any,
+    *,
+    embeddings: Sequence[str] | None = None,
+    steps: int = 64,
+    units: Mapping[str, Any] | None = None,
+    players: str | Sequence[str] | None = None,
+    output: int | str = 0,
+    rows: Any = None,
+    identity: ModelIdentity | None = None,
+    faithfulness: bool = True,
+    batch_size: int | None = 4096,
+) -> Explanations
+```
+
+Integrated gradients on input embeddings, from the `Mask` baseline to the input.
+
+`adapter` is a `GradientAdapter`. The baseline of an embedding is the
+embedding of the same batch with each element of a field that `baselines`
+gives `Mask` (`fields={(input, field): Mask()}`) replaced by its mask ID. The
+path is straight in embedding space, integrated with `steps` midpoints. The
+attributions of each element are summed into the player that owns its source
+row (as `kernel_shap` chooses players); other elements, such as an entity
+token, are kept as one attribution each. `baseline_score` is the score at the
+baseline embeddings, so the `residual` is the integration error.
+
+**Parameters**
+
+- `embeddings`: embedding names (`Embeddings` keys) to attribute; by default every one computed from an input that has a `Mask` field.
+
+### `deletion_check`
+
+*function* · `kumo.pytorch.explain.deletion_check`
+
+```python
+def deletion_check(
+    adapter: Any,
+    source: Any,
+    explanations: Sequence[Explanation],
+    *,
+    units: Mapping[str, Any] | None = None,
+    players: str | Sequence[str] | None = None,
+    baselines: Any = None,
+    rows: Any = None,
+    seeds: Sequence[int] = (0, 1, 2),
+    batch_size: int | None = 4096,
+) -> Explanations
+```
+
+`explanations` with a deletion check in each record's `parameters["faithfulness"]`.
+
+Each record's players are removed in order of its attributions, newest first
+(by their latest row; players without a time last) and in random orders, one
+player more per step, through `perturb_many`; all curves of all anchors are built
+in one call. `faithfulness` holds the `output`, each order's `area` under
+the deletion curve (the mean score as players are removed, `Curve.area`;
+`random` averages the seeds; lower is better), the `curves` and the
+`seeds`. Records must have one attribution per player, as the explainers here
+return.
+
+### `permutation_importance`
+
+*function* · `kumo.pytorch.explain.permutation_importance`
+
+```python
+def permutation_importance(
+    adapter: Any,
+    task: Any,
+    *,
+    metric: Any,
+    labels: Any,
+    split: Any = 'test',
+    by: Sequence[str] = ('column', 'table', 'unit'),
+    groups: Mapping[str, Any] | None = None,
+    units: Mapping[str, Any] | None = None,
+    seeds: Sequence[int] = (0, 1, 2),
+    rule: str = 'cut',
+    bucket: Any = '30d',
+    mode: str = 'view',
+    output: int | str = 0,
+    batch_size: int | None = None,
+    identity: ModelIdentity | None = None,
+    dataset: Any = None,
+) -> Explanations
+```
+
+Permutation importance over a split, as one global `Explanation`.
+
+Each group is permuted with `Task.intervene` once per seed, the split is
+rebuilt and scored with `adapter`, and its attribution is the mean drop
+`metric(labels, unchanged scores) - metric(labels, permuted scores)`.
+The groups are, per `by`: every column of the entity table and of each
+table the sample reads (`"column"`, keyed by `table` and `column`);
+each such table, all its columns moved together (`"table"`); and each
+explanation unit (`"unit"`, `units` or the contract's or `default_units`),
+its column, or its table's columns for a row unit. Columns `mode` cannot
+permute (keys and clocks; in `"view"` also relation keys and window time
+columns) are listed under `parameters["skipped"]`. `groups` replaces
+them with named lists of interventions (`Permute`, `Override`, `DropTable`,
+`DropRelation`), each keyed by `label`; one without a `Permute` runs once.
+
+`parameters["groups"]` holds, per group, the interventions, the drop per
+seed, its mean and standard deviation, and each run's `Intervened.record`
+rows with a SHA-256 of the donor rows of each `Permute`.
+
+**Parameters**
+
+- `metric`: `metric(labels, scores) -> float`, higher is better, such as `datasets.auroc`.
+- `labels`: `labels(batch)`: one label per sample of a batch of `task.batches(split=split, shuffle=False)` (`Task.request_batches` for a task materialized from requests).
+- `seeds`: permutation seeds.
+- `rule`: `Permute` `rule` of the default groups.
+- `bucket`: `Permute` `bucket` of the default groups.
+- `mode`: `Task.intervene` `mode`.
+
+### `effect_curves`
+
+*function* · `kumo.pytorch.explain.effect_curves`
+
+```python
+def effect_curves(
+    adapter: Any,
+    task: Any,
+    table: str,
+    column: str,
+    *,
+    split: Any = 'test',
+    grid: Sequence[Any] | None = None,
+    grid_size: int = 10,
+    kinds: Sequence[str] | None = None,
+    bins: int = 10,
+    mode: str = 'view',
+    output: int | str = 0,
+    batch_size: int | None = None,
+    identity: ModelIdentity | None = None,
+    dataset: Any = None,
+) -> Explanations
+```
+
+Partial dependence (PDP), individual conditional expectation (ICE) and
+accumulated local effects (ALE) of one source column over a split.
+
+For each value `v` of `grid` the split is rebuilt with
+`Override(table, column, v)`, every row of the table at `v`, and scored
+with `adapter`. ICE is one local `Explanation` per anchor (`method="ice"`)
+whose attributions are its scores, keyed by `label=v`; PDP is one global
+record (`method="pdp"`) of their means. `prediction` is the unchanged
+score, or its mean.
+
+ALE (`method="ale"`) is for a numeric column of the entity table, where an
+anchor has one value. Anchors are binned at `bins` quantiles of their
+values (each edge a value some anchor has); an anchor in bin `(a, b]`
+contributes its score with the column overridden to `b` minus that at
+`a`. The per-bin means are summed up to each edge and centered so the mean
+effect over the anchors is zero (Apley and Zhu); attributions are keyed by
+the edge, `parameters` holds the edges, bin counts and mean differences.
+Overriding the column for every row also moves other entities' values, so
+on a contract whose anchors read other entities' rows (graph neighborhoods,
+relations back to the entity table) ALE and ICE move those too.
+
+**Parameters**
+
+- `grid`: the values; by default `grid_size` quantiles of a numeric column, or its `grid_size` most frequent values.
+- `kinds`: any of `"pdp"`, `"ice"` and `"ale"`; by default PDP and ICE, and ALE when the column allows it.
+- `mode`: `Task.intervene` `mode`.

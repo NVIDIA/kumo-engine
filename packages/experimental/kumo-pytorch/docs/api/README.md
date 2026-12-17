@@ -234,3 +234,10 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`plant_canaries`](explain.md#plant_canaries) | `kumo.pytorch.explain` | A copy of `dataset` with planted episodes in `table`, and their answer key. |
 | [`elapsed_since`](explain.md#elapsed_since) | `kumo.pytorch.explain` | Per sample, seconds from the newest included event among `keys` to the as-of time. |
 | [`score_by_elapsed`](explain.md#score_by_elapsed) | `kumo.pytorch.explain` | Mean score and observed label rate by time since an event, one row per bin. |
+| [`kernel_shap`](explain.md#kernel_shap) | `kumo.pytorch.explain` | KernelSHAP over explanation units, one `Explanation` per request. |
+| [`leave_one_out`](explain.md#leave_one_out) | `kumo.pytorch.explain` | Leave-one-out over explanation units: each player's attribution is the score minus the score with only that player absent. Players, absence, `draws` and the other parameters are as for `kernel_shap`; the records are not additive. |
+| [`field_shapley`](explain.md#field_shapley) | `kumo.pytorch.explain` | Shapley values of the anchor entity's columns, with absent columns at their baseline. |
+| [`integrated_gradients`](explain.md#integrated_gradients) | `kumo.pytorch.explain` | Integrated gradients on input embeddings, from the `Mask` baseline to the input. |
+| [`deletion_check`](explain.md#deletion_check) | `kumo.pytorch.explain` | `explanations` with a deletion check in each record's `parameters["faithfulness"]`. |
+| [`permutation_importance`](explain.md#permutation_importance) | `kumo.pytorch.explain` | Permutation importance over a split, as one global `Explanation`. |
+| [`effect_curves`](explain.md#effect_curves) | `kumo.pytorch.explain` | Partial dependence (PDP), individual conditional expectation (ICE) and accumulated local effects (ALE) of one source column over a split. |
