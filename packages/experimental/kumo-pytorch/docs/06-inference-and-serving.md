@@ -763,8 +763,22 @@ same without `rows`: it reads the request's rows from the engine once, including
 rows a window or limit leaves out, so an edit can bring them in. It also reads
 the rows the edits name and the row an edited foreign key of the request's own
 row points at, so `SetCell("users", 3, "account", 20)` reads account 20. A
-keyless table's rows are addressed by the row ID provenance reports. Graph
-neighborhoods and candidate sets aren't supported yet.
+keyless table's rows are addressed by the row ID provenance reports. Candidate
+sets aren't supported yet.
+
+Graph neighborhoods are rebuilt from each variant's rows too. Deleting a row
+removes its node, its edges and any node reachable only through it, and with
+recent sampling the next-newest neighbor takes the freed place, as it would if
+the row had never been stored. An edit that points a relation column at
+another row, or inserts a row, adds the edges its keys make. Every variant
+draws uniform hops with the request's own sample ID and the call's `seed`, so
+variants differ only by their edits. With `provenance=True`, each variant's
+graph nodes report their table, key, hop and path as in
+[Tracing inputs to source rows](05-training-batches.md#tracing-inputs-to-source-rows).
+On a task, each variant is sampled the way the task's engine samples, so
+sample 0 equals `task.batches` for that anchor, including with
+`topology="sampled"` on DiskGraph. DiskGraph refuses the variants it can't replay
+exactly; see [Fitting, saved state, and batching](limitations.md#fitting-saved-state-and-batching).
 
 ## Pitfalls
 

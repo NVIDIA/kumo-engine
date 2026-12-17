@@ -46,6 +46,7 @@ from kumo.pytorch.contract.dtypes import DType
 from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.data.records import Scalar
 from kumo.pytorch.dataset import Dataset, InMemoryRows
+from kumo.pytorch.edit_graphs import MemoryGraphs
 from kumo.pytorch.edits import Edit, Variants, check_edits, same_sample
 from kumo.pytorch.engines.in_memory import InMemoryEngine
 from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder, _Row
@@ -206,7 +207,11 @@ class ServingAssembler:
         any request: windows, limits, aggregates and fitted encoders all see
         the edited rows. Rows are checked and indexed once; a variant shares
         every table its edits leave alone. Edits are checked before any row is
-        read.
+        read. Graph neighborhoods are sampled from each variant's rows as
+        `assemble` samples them: a deleted row takes its node and edges with
+        it, and the next neighbor takes its place. Every variant draws uniform
+        hops with the request's own sample ID and ``seed``, so variants differ
+        only by their edits.
 
         Each batch's metadata adds ``variants``, the variant index per sample,
         and ``edits``, an Arrow table with one row per edit: ``sample``,
@@ -222,6 +227,7 @@ class ServingAssembler:
             `InsertRow` edits.
         :param batch_size: samples per batch; defaults to all in one.
         :param provenance: as for `assemble`, per variant.
+        :param seed: as for `assemble`.
         """
 
         checked = check_edits(self.contract.schema, self.contract.sample, variants)
@@ -231,6 +237,7 @@ class ServingAssembler:
             tables,
             request,
             checked,
+            None,
             None,
             batch_size=batch_size,
             provenance=provenance,
@@ -243,6 +250,7 @@ class ServingAssembler:
         request: SampleRequest,
         checked: Sequence[Sequence[Edit]],
         ordinals: Mapping[str, Sequence[int]] | None,
+        graphs: Any,
         *,
         batch_size: int | None,
         provenance: bool,
@@ -261,11 +269,17 @@ class ServingAssembler:
             dataclasses.replace(request, sample_id=f"{request.sample_id}:{index}")
             for index in range(len(checked) + 1)
         ]
+        if graphs is None and self.contract.sample.neighborhoods:
+            graphs = MemoryGraphs(schema)
+        elif graphs is not None:
+            graphs.bind(base)
         source = _VariantSource(
             schema,
             base,
             Variants(base, schema, self.contract.sample, request),
             {item.sample_id: (None, *checked)[index] for index, item in enumerate(requests)},
+            graphs,
+            request.sample_id,
         )
         batches = request_batches(
             self._plan.with_source(source),
@@ -298,7 +312,9 @@ class ServingAssembler:
             ):
                 if index == 0:
                     continue
-                unchanged = same_sample(source.built[sample_id], source.built[reference])
+                unchanged = same_sample(
+                    source.built[sample_id], source.built[reference]
+                ) and source.graphs.get(sample_id) == source.graphs.get(reference)
                 for position, (applied, reason) in enumerate(source.reports[sample_id]):
                     if applied and unchanged:
                         applied, reason = False, "the sample is the same as sample 0"
@@ -478,7 +494,7 @@ class ServingAssembler:
 
 
 class _VariantSource:
-    """Builds each variant's sample from its own edited rows."""
+    """Builds each variant's sample, and its graph neighborhoods, from its own edited rows."""
 
     def __init__(
         self,
@@ -486,13 +502,19 @@ class _VariantSource:
         base: InMemorySampleBuilder,
         variants: Variants,
         edits: Mapping[Any, Sequence[Edit] | None],
+        graphs: Any,
+        anchor: Any,
     ) -> None:
         self.schema = schema
         self._base = base
         self._variants = variants
         self._edits = edits
+        self._graphs = graphs
+        self._anchor = anchor
+        self._builders: dict[Any, InMemorySampleBuilder] = {}
         self.built: dict[Any, Any] = {}
         self.reports: dict[Any, list[tuple[bool, str | None]]] = {}
+        self.graphs: dict[Any, dict[str, Any]] = {}
 
     def build(self, spec: Any, requests: Sequence[SampleRequest]) -> list[Any]:
         result = []
@@ -502,10 +524,29 @@ class _VariantSource:
             if edits is not None:
                 # Built on first use, after sample 0 has indexed the shared tables.
                 builder, self.reports[request.sample_id] = self._variants.builder(edits)
+            if self._graphs is not None:
+                self._builders[request.sample_id] = builder
             (sample,) = builder.build(spec, [request])
             self.built[request.sample_id] = sample
             result.append(sample)
         return result
+
+    def sample_graph(
+        self, sample: Any, spec: Any, state: Any, roots: Sequence[Any], seed: int, epoch: int
+    ) -> Any:
+        """Each variant's neighborhood from its own rows, drawn as the unedited anchor's."""
+
+        # Every variant samples as the anchor itself: uniform draws differ only by the edits.
+        anchored = [dataclasses.replace(root, sample_id=self._anchor) for root in roots]
+        builders = [self._builders[root.sample_id] for root in roots]
+        roots_ = list(zip(anchored, builders, strict=True))
+        if isinstance(self._graphs, MemoryGraphs):
+            output, signatures = self._graphs.sample(sample, spec, state, roots_, seed, epoch)
+        else:
+            output, signatures = self._graphs.sample(sample, spec, state, roots_, seed)
+        for root, signature in zip(roots, signatures, strict=True):
+            self.graphs.setdefault(root.sample_id, {})[spec.source] = signature
+        return output
 
     def close(self) -> None:
         """Nothing is held open."""

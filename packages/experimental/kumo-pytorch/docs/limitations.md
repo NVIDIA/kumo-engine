@@ -102,8 +102,10 @@ Relations join
 one column on each side; composite keys and arbitrary join predicates are not
 expressible. DiskGraph applies its native ingestion rules: rows it rejects,
 such as rows with a NULL clock, are dropped, and building the index reports how
-many were dropped. The in-memory test engine requires declared primary keys to
-be unique and non-NULL.
+many were dropped. The in-memory engine keeps rows with a NULL clock, so a
+uniform graph hop there can reach a row DiskGraph dropped; `perturb` can edit
+such a row on the in-memory engine and in serving. The in-memory test engine
+requires declared primary keys to be unique and non-NULL.
 
 A column's type doesn't choose its encoding; you do. Values keep their declared
 type: kumo-pytorch won't turn numbers into strings, parse numeric strings, or
@@ -316,12 +318,36 @@ dropped by that limit. Keyless row IDs differ between engines.
 [What-if variants](06-inference-and-serving.md#what-if-variants-of-one-request)
 (`Task.perturb`, `ServingAssembler.perturb`) rebuild each variant in Python with
 the in-memory sample builder, one request per call, at about a millisecond or
-more per variant. They don't support graph neighborhoods or candidate sets.
+more per variant. They don't support candidate sets.
 `Task.perturb` needs a clock on every table a relation path reaches, to find the
 rows a request may read. It refuses a relation path of more than one relation,
 and an edit to the request's own row that links it through a relation whose
 other side isn't a primary key, since it can't find those rows by key; use
 `ServingAssembler.perturb` with the rows for both.
+
+For graph neighborhoods, `Task.perturb` reads every row each hop could reach
+without fanout limits once per call, which for a large three-hop neighborhood
+takes a few hundred milliseconds. On DiskGraph:
+
+- Variants replay the native walk in Python. Native uniform draws depend on
+  the whole index layout, so a variant whose neighborhood has a uniform hop
+  with more neighbors than its fanout is refused when an edit inserts,
+  deletes or relinks a graph row or changes its time. Edits to other columns
+  keep sample 0's draws, as preparing the edited data again would.
+- Neighbors of equal time, and all neighbors in a table without a clock, keep
+  the order of the task's index. Building an index from the edited data can
+  order them differently (see [Time](#time)), so keeping a neighbor whose
+  equally timed neighbors include a row an edit inserted, relinked or moved in
+  time is refused.
+- An inserted row is placed after every stored row, as if appended to its
+  Parquet file, even when it replaces a deleted row of the same key. A
+  deleted keyless row keeps the other rows' IDs, where preparing the data
+  without it would renumber them.
+- Several samples in one batch are laid out hop by hop, then sample by sample.
+
+An edit that sets a relation column to a key no hop reaches brings that row
+and what it reaches in only when the column refers to a primary key. Graph
+times are compared in whole seconds, as the in-memory engine compares them.
 
 ## Engine support
 

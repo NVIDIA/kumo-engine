@@ -276,7 +276,11 @@ Batches are inspectable; their tensors equal those of
 any request: windows, limits, aggregates and fitted encoders all see
 the edited rows. Rows are checked and indexed once; a variant shares
 every table its edits leave alone. Edits are checked before any row is
-read.
+read. Graph neighborhoods are sampled from each variant's rows as
+`assemble` samples them: a deleted row takes its node and edges with
+it, and the next neighbor takes its place. Every variant draws uniform
+hops with the request's own sample ID and `seed`, so variants differ
+only by their edits.
 
 Each batch's metadata adds `variants`, the variant index per sample,
 and `edits`, an Arrow table with one row per edit: `sample`,
@@ -292,6 +296,7 @@ moved after the as-of time is dropped and its edit says so.
 - `variants`: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and `InsertRow` edits.
 - `batch_size`: samples per batch; defaults to all in one.
 - `provenance`: as for `assemble`, per variant.
+- `seed`: as for `assemble`.
 
 ### `ServingRowsSpec`
 
