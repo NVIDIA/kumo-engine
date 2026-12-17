@@ -3535,7 +3535,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.6.1" },
     { name = "sqlglot", specifier = "==30.17.*" },
     { name = "tabulate", specifier = ">=0.8.10,<1" },
-    { name = "torch", specifier = ">=2.7.0,<3" },
+    { name = "torch", specifier = ">=2.7.0,<2.16" },
     { name = "torch-geometric", specifier = ">=2.8.1,<3" },
     { name = "torchmetrics", specifier = "==1.8.1" },
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.23" },
@@ -3791,7 +3791,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=15,<27" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "tokenizers", specifier = ">=0.21.0,<1" },
-    { name = "torch", specifier = ">=2.7,<3" },
+    { name = "torch", specifier = ">=2.7,<2.16" },
     { name = "torch-geometric", marker = "extra == 'examples'", specifier = ">=2.7,<3" },
 ]
 provides-extras = ["dev", "examples"]
