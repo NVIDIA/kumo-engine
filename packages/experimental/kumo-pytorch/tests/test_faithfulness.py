@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import math
 from dataclasses import replace
 
@@ -428,3 +429,133 @@ def test_score_by_time_since_an_event(task):
         {"start": 15.0, "stop": 30.0, "anchors": 1, "mean_score": 0.5, "label_rate": 0.0},
         {"start": None, "stop": None, "anchors": 1, "mean_score": 0.1, "label_rate": 0.0},
     ]
+
+
+def test_resolved_units_are_converted_to_edit_groups(task):
+    """Weeks from `Task.units` become edit groups; each drop matches a plain recount."""
+    weeks = {"week": kp.Unit("purchases", bucket="week")}
+    resolved = task.units(REQUEST, units=weeks)
+    with pytest.raises(TypeError, match="edit_groups"):
+        explain.Faithfulness(Counter(), task, REQUEST, resolved)
+    groups = explain.edit_groups(resolved)
+    rows = _history()
+    by_week: dict[int, list] = {}
+    for row in rows:  # Monday-based UTC weeks; the epoch was a Thursday
+        by_week.setdefault((row["at"] // DAY + 3) // 7, []).append(row)
+    assert len(groups) == len(by_week)
+    drops = explain.Faithfulness(Counter(), task, REQUEST, groups).single_deletions()
+    for group, members in zip(groups, by_week.values(), strict=True):
+        start = dt.datetime.fromtimestamp(
+            ((members[0]["at"] // DAY + 3) // 7 * 7 - 3) * DAY, dt.UTC
+        )
+        assert group.label == f"week:{start.isoformat()}"
+        assert group.time == max(row["at"] for row in members)
+        removed = {row["purchase_id"] for row in members}
+        assert drops[group.label] == _recount(rows) - _recount(rows, removed)
+
+
+def test_a_row_in_overlapping_units_counts_toward_each():
+    decoded = pa.table(
+        {
+            "sample": [0, 0, 1],
+            "table": ["t", "t", "t"],
+            "key": [1, 2, 1],
+            "attribution": [3.0, 7.0, 5.0],
+        }
+    )
+    units = [
+        explain.EditGroup("all", (kp.DeleteRows("t", [1, 2]),)),
+        explain.EditGroup("first", (kp.DeleteRows("t", [1]),)),
+    ]
+    assert explain.unit_attributions(decoded, units) == {"all": 10.0, "first": 3.0}
+    assert explain.unit_attributions(decoded, units[::-1]) == {"first": 3.0, "all": 10.0}
+
+
+def test_rank_agreement_leaves_out_non_finite_values():
+    nan = math.nan
+    left = {"a": 4.0, "b": 3.0, "c": 2.0, "d": 1.0}
+    for result in (
+        explain.rank_agreement(dict.fromkeys(left, nan), dict.fromkeys(left, nan)),
+        explain.rank_agreement(dict.fromkeys(left, nan), left),
+    ):
+        assert math.isnan(result["rank_correlation"]) and math.isnan(result["top_k_agreement"])
+    # "b" is undefined on one side: the others are compared alone, ranks (2, 1, 0) both.
+    partial = {**left, "b": math.inf}
+    reverse = {key: -value for key, value in left.items()}
+    assert explain.rank_agreement(partial, left, k=2) == {
+        "rank_correlation": 1.0,
+        "top_k_agreement": 1.0,
+    }
+    assert explain.rank_agreement(partial, reverse, k=2)["rank_correlation"] == -1.0
+    single = {"a": 1.0, "b": nan}
+    assert math.isnan(explain.rank_agreement(single, single)["rank_correlation"])
+
+
+def _string_key_contract() -> kp.DataLoaderSpec:
+    contract = shop.contract()
+    tables = tuple(
+        replace(t, columns={**t.columns, "purchase_id": kp.DType("string")})
+        if t.name == "purchases"
+        else t
+        for t in contract.schema.tables
+    )
+    return replace(contract, schema=replace(contract.schema, tables=tables))
+
+
+@pytest.mark.parametrize("keys", [["9", "10"], ["purchase-A", "canary-0"]])
+def test_canaries_get_new_string_keys(keys, tmp_path):
+    contract = _string_key_contract()
+    rows = {
+        "users": [{"user_id": 1, "segment": "casual"}],
+        "purchases": [
+            {
+                "purchase_id": key,
+                "user_id": 1,
+                "at": 100 * (i + 1),
+                "category": "books",
+                "amount": 2.0,
+            }
+            for i, key in enumerate(keys)
+        ],
+    }
+    copy, answer = explain.plant_canaries(
+        contract,
+        shop.dataset(rows),
+        "purchases",
+        tmp_path,
+        entity_column="user_id",
+        trigger={"category": "CANARY"},
+        entities=[1],
+        episodes=3,
+        start=100,
+        stop=200,
+    )
+    planted = [row["purchase_id"] for row in copy.tables["purchases"].rows]
+    assert len(set(planted)) == len(planted) == 5
+    assert planted[:2] == keys and answer["key"].to_pylist() == planted[2:]
+    assert answer.schema.field("key").type == pa.string()
+    for row in copy.tables["purchases"].rows[2:]:
+        assert row["category"] == "CANARY"
+    with kp.prepare(contract, copy, kp.InMemoryEngine()) as plan:  # keys must be unique
+        with plan.materialize([kp.SampleRequest("s", 1, 300, split="train")], fit_split="train"):
+            pass
+
+
+def test_canary_columns_and_values_are_checked_before_anything_is_planted(tmp_path):
+    options = {"entity_column": "user_id", "entities": [1], "episodes": 1}
+    data = shop.dataset(shop.tables())
+    with pytest.raises(ValueError, match=r"trigger sets \['catgory'\]"):
+        explain.plant_canaries(
+            shop.contract(), data, "purchases", tmp_path, trigger={"catgory": "x"}, **options
+        )
+    with pytest.raises(ValueError, match="outcome"):
+        explain.plant_canaries(
+            shop.contract(),
+            data,
+            "purchases",
+            tmp_path,
+            trigger={"category": "x"},
+            outcome={"amount": "not a number"},
+            **options,
+        )
+    assert not any(tmp_path.iterdir())

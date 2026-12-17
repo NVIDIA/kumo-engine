@@ -732,15 +732,19 @@ def weights_fingerprint(state: Mapping[str, Tensor]) -> str
 
 SHA-256 of a model's `state_dict()`: names, dtypes, shapes and bytes, in name order.
 
-### `Unit`
+### `EditGroup`
 
-*class* · `kumo.pytorch.explain.Unit`
+*class* · `kumo.pytorch.explain.EditGroup`
 
 ```python
-class Unit(label: str, edits: tuple[Edit, ...], time: int | None = None)
+class EditGroup(label: str, edits: tuple[Edit, ...], time: int | None = None)
 ```
 
-Something an attribution scores and a deletion test removes.
+A unit a faithfulness check removes: a label and the edits that remove it.
+
+Not a contract `kumo.pytorch.Unit` declaration: turn the `UnitInstance`
+objects `Task.units` resolves into edit groups with `EditGroup.of` or
+`edit_groups`.
 
 **Parameters**
 
@@ -748,12 +752,34 @@ Something an attribution scores and a deletion test removes.
 - `edits`: the edits that remove the unit, for example one `DeleteRows`.
 - `time`: when the unit happened, for the newest-first and oldest-first orderings; any consistent unit, such as provenance event times.
 
+#### `EditGroup.of`
+
+*classmethod*
+
+```python
+EditGroup.of(instance: Any) -> EditGroup
+```
+
+The edit group of a `UnitInstance`: its edits, a label of the unit's name
+and its path (`"week:2024-01-01T00:00:00+00:00"`), and its newest row's
+time in epoch seconds.
+
+### `edit_groups`
+
+*function* · `kumo.pytorch.explain.edit_groups`
+
+```python
+def edit_groups(units: Sequence[Any]) -> tuple[EditGroup, ...]
+```
+
+`EditGroup.of` each `UnitInstance` of `units`, such as `Task.units(request)`.
+
 ### `event_units`
 
 *function* · `kumo.pytorch.explain.event_units`
 
 ```python
-def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[Unit, ...]
+def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[EditGroup, ...]
 ```
 
 One unit per source row behind an event input of one sample, in input order.
@@ -775,7 +801,7 @@ its limit are not units.
 ```python
 def unit_attributions(
     decoded: Any,
-    units: Sequence[Unit],
+    units: Sequence[EditGroup],
     *,
     sample: int = 0,
 ) -> dict[str, float]
@@ -785,7 +811,8 @@ Per unit, the sum of a `decode` table's attributions over the rows it deletes.
 
 Elements of `decoded` (from `decode`, `captum_attribute` or
 `shap_attribute`) are matched to units by source table and key; elements
-no unit deletes, such as entity values, are left out.
+no unit deletes, such as entity values, are left out. A row in several
+units, such as a day within a week, counts toward each.
 
 **Parameters**
 
@@ -800,7 +827,7 @@ no unit deletes, such as entity values, are left out.
 ```python
 def by_attribution(
     attributions: Mapping[str, float],
-    units: Sequence[Unit],
+    units: Sequence[EditGroup],
 ) -> tuple[str, ...]
 ```
 
@@ -811,7 +838,7 @@ Unit labels, highest attribution first; units without one go last, in unit order
 *function* · `kumo.pytorch.explain.newest_first`
 
 ```python
-def newest_first(units: Sequence[Unit]) -> tuple[str, ...]
+def newest_first(units: Sequence[EditGroup]) -> tuple[str, ...]
 ```
 
 Unit labels, most recent first; ties keep unit order reversed.
@@ -821,7 +848,7 @@ Unit labels, most recent first; ties keep unit order reversed.
 *function* · `kumo.pytorch.explain.oldest_first`
 
 ```python
-def oldest_first(units: Sequence[Unit]) -> tuple[str, ...]
+def oldest_first(units: Sequence[EditGroup]) -> tuple[str, ...]
 ```
 
 Unit labels, oldest first; ties keep unit order.
@@ -831,7 +858,7 @@ Unit labels, oldest first; ties keep unit order.
 *function* · `kumo.pytorch.explain.random_order`
 
 ```python
-def random_order(units: Sequence[Unit], seed: int) -> tuple[str, ...]
+def random_order(units: Sequence[EditGroup], seed: int) -> tuple[str, ...]
 ```
 
 Unit labels in a random order, the same for the same seed.
@@ -845,7 +872,7 @@ class Faithfulness(
     adapter: Any,
     source: Any,
     request: SampleRequest,
-    units: Sequence[Unit],
+    units: Sequence[EditGroup],
     *,
     rows: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     output: int | str = 0,
@@ -1084,7 +1111,9 @@ How much two attributions of one anchor agree, over the units both score.
 
 Returns `rank_correlation` (Spearman, ties averaged; NaN when either is
 constant) and `top_k_agreement` (the share of the top `k` units by
-attribution that both put in their top `k`).
+attribution that both put in their top `k`). A unit with a NaN or
+infinite value in either is left out; with fewer than two units left the
+correlation is NaN, and with none left both are.
 
 ### `seed_report`
 
@@ -1203,7 +1232,11 @@ copy, then check that attributions rank the trigger first.
 
 Parquet tables are written to `directory`, with the answer key as
 `canaries.parquet`: `episode`, `entity`, `role` (`trigger` or
-`outcome`), `key` and `time` (seconds).
+`outcome`), `key` and `time` (seconds). New keys follow the largest
+integer key, or for a string key are `"canary-<n>"` values the table
+doesn't hold; `key` has the key's type (`int64` for any integer).
+`trigger` and `outcome` must name declared columns, with values of
+their types.
 
 **Parameters**
 

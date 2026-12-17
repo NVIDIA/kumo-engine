@@ -305,6 +305,9 @@ def test_empty_keys_and_labels_survive_parquet():
 
 
 def test_records_take_only_contract_units_so_a_saved_artifact_always_loads():
+    g8 = explain.EditGroup("one", (kp.DeleteRows("purchases", [1]),))
+    with pytest.raises(TypeError, match="not contract Unit declarations"):
+        explain.Explanation("m", IDENTITY, (), units={"one": g8})
     with pytest.raises(TypeError, match="not contract Unit declarations"):
         explain.Explanation("m", IDENTITY, (), units={"one": "day"})
 

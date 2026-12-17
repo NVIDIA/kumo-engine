@@ -416,11 +416,11 @@ written to the artifact.
 [Faithfulness checks](06-inference-and-serving.md#checking-that-an-explanation-is-faithful)
 (`explain.Faithfulness`) score one anchor per instance and have no
 nearest-hop-first ordering for graph neighborhoods. Units are
-lists of edits you supply; `event_units` gives one per event row, and grouped
-units (visits, days) must be built by hand. Removing a unit means applying its
+`EditGroup`s, lists of edits you supply; `event_units` gives one per event
+row, and `edit_groups` converts resolved explanation units (visits, days). Removing a unit means applying its
 edits; insertion starts from an anchor with every unit removed. The noise
 column and canaries copy whole Parquet tables into memory and onto disk, and
-only one table per call. Retraining on the copies, and deciding how much noise
+only one table per call. Canaries need an integer or string primary key. Retraining on the copies, and deciding how much noise
 attribution or seed disagreement is acceptable, are up to you. The report is
 its own table (`REPORT_SCHEMA`), not an `Explanation` record.
 

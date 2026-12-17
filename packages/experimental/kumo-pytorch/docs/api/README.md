@@ -211,7 +211,8 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`Explanations`](explain.md#explanations) | `kumo.pytorch.explain` | A list of `Explanation` records that writes to Parquet and JSON and reads back equal. |
 | [`ModelIdentity`](explain.md#modelidentity) | `kumo.pytorch.explain` | The model an explanation explains: its artifact, contract, weights and package version. |
 | [`weights_fingerprint`](explain.md#weights_fingerprint) | `kumo.pytorch.explain` | SHA-256 of a model's `state_dict()`: names, dtypes, shapes and bytes, in name order. |
-| [`Unit`](explain.md#unit) | `kumo.pytorch.explain` | Something an attribution scores and a deletion test removes. |
+| [`EditGroup`](explain.md#editgroup) | `kumo.pytorch.explain` | A unit a faithfulness check removes: a label and the edits that remove it. |
+| [`edit_groups`](explain.md#edit_groups) | `kumo.pytorch.explain` | `EditGroup.of` each `UnitInstance` of `units`, such as `Task.units(request)`. |
 | [`event_units`](explain.md#event_units) | `kumo.pytorch.explain` | One unit per source row behind an event input of one sample, in input order. |
 | [`unit_attributions`](explain.md#unit_attributions) | `kumo.pytorch.explain` | Per unit, the sum of a `decode` table's attributions over the rows it deletes. |
 | [`by_attribution`](explain.md#by_attribution) | `kumo.pytorch.explain` | Unit labels, highest attribution first; units without one go last, in unit order. |

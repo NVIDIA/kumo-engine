@@ -1151,8 +1151,11 @@ standard check is a deletion test: remove the inputs it ranks highest, one at a
 time, and watch the score. `explain.Faithfulness` runs it on source rows, not
 tokens. Every point is a `perturb` variant scored through the adapter, so the
 purchase count and the window are rebuilt each time. The units it removes are
-yours to choose; `event_units` gives one per purchase in the sample. Compare
-the attribution's order with plain baselines such as newest first:
+`explain.EditGroup`s, a label and the edits that remove it, and are yours to
+choose: `event_units` gives one per purchase in the sample, and
+`edit_groups(server.units(...))` turns resolved explanation units, such as
+the weeks above, into edit groups. Compare the attribution's order with plain
+baselines such as newest first:
 
 ```python
 units = explain.event_units(traced, "recent")

@@ -30,10 +30,11 @@ from kumo.pytorch.edits import DeleteRows, Edit, ShiftTime
 __all__ = [
     "REPORT_SCHEMA",
     "Curve",
+    "EditGroup",
     "Faithfulness",
-    "Unit",
     "add_noise_column",
     "by_attribution",
+    "edit_groups",
     "elapsed_since",
     "event_units",
     "newest_first",
@@ -52,8 +53,12 @@ __all__ = [
 
 
 @dataclass(frozen=True)
-class Unit:
-    """Something an attribution scores and a deletion test removes.
+class EditGroup:
+    """A unit a faithfulness check removes: a label and the edits that remove it.
+
+    Not a contract `kumo.pytorch.Unit` declaration: turn the `UnitInstance`
+    objects `Task.units` resolves into edit groups with `EditGroup.of` or
+    `edit_groups`.
 
     :param label: a name, unique among the units of one anchor.
     :param edits: the edits that remove the unit, for example one `DeleteRows`.
@@ -70,8 +75,46 @@ class Unit:
         if not self.edits:
             raise ValueError(f"unit {self.label!r} needs at least one edit")
 
+    @classmethod
+    def of(cls, instance: Any) -> EditGroup:
+        """The edit group of a `UnitInstance`: its edits, a label of the unit's name
+        and its path (``"week:2024-01-01T00:00:00+00:00"``), and its newest row's
+        time in epoch seconds."""
 
-def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[Unit, ...]:
+        from kumo.pytorch.data.records import timestamp_to_epoch
+        from kumo.pytorch.units import UnitInstance, label_text
+
+        if not isinstance(instance, UnitInstance):
+            raise TypeError(f"EditGroup.of takes a UnitInstance, not {type(instance).__name__}")
+        path = "/".join(str(label_text(label)) for label in instance.path)
+        end = instance.end
+        return cls(
+            f"{instance.unit}:{path}",
+            instance.edits(),
+            None if end is None else timestamp_to_epoch(end),
+        )
+
+
+def edit_groups(units: Sequence[Any]) -> tuple[EditGroup, ...]:
+    """`EditGroup.of` each `UnitInstance` of ``units``, such as `Task.units(request)`."""
+
+    return tuple(EditGroup.of(instance) for instance in units)
+
+
+def _groups(units: Sequence[Any]) -> tuple[EditGroup, ...]:
+    units = tuple(units)
+    for unit in units:
+        if not isinstance(unit, EditGroup):
+            hint = (
+                "; convert resolved units with edit_groups(units)"
+                if type(unit).__name__ == "UnitInstance"
+                else ""
+            )
+            raise TypeError(f"units must be EditGroup, not {type(unit).__name__}{hint}")
+    return units
+
+
+def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[EditGroup, ...]:
     """One unit per source row behind an event input of one sample, in input order.
 
     Each unit deletes its row (`DeleteRows`) and is labeled ``"table:key"``;
@@ -91,7 +134,7 @@ def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[Unit, ...
         raise KeyError(
             f"no event provenance for input {input!r}; inputs: {sorted(provenance.events)}"
         )
-    units: dict[tuple[str, Any], Unit] = {}
+    units: dict[tuple[str, Any], EditGroup] = {}
     records = provenance.events[input].to_pylist()
     for record in sorted(
         (r for r in records if r["sample"] == sample and not r["excluded"]),
@@ -99,7 +142,7 @@ def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[Unit, ...
     ):
         identity = (record["table"], record["key"])
         if identity not in units:
-            units[identity] = Unit(
+            units[identity] = EditGroup(
                 f"{record['table']}:{record['key']}",
                 (DeleteRows(record["table"], [record["key"]]),),
                 record["time"],
@@ -107,12 +150,15 @@ def event_units(batch: Batch, input: str, *, sample: int = 0) -> tuple[Unit, ...
     return tuple(units.values())
 
 
-def unit_attributions(decoded: Any, units: Sequence[Unit], *, sample: int = 0) -> dict[str, float]:
+def unit_attributions(
+    decoded: Any, units: Sequence[EditGroup], *, sample: int = 0
+) -> dict[str, float]:
     """Per unit, the sum of a `decode` table's attributions over the rows it deletes.
 
     Elements of ``decoded`` (from `decode`, `captum_attribute` or
     `shap_attribute`) are matched to units by source table and key; elements
-    no unit deletes, such as entity values, are left out.
+    no unit deletes, such as entity values, are left out. A row in several
+    units, such as a day within a week, counts toward each.
 
     :param decoded: an Arrow table with ``sample``, ``table``, ``key`` and
         ``attribution`` columns.
@@ -120,29 +166,32 @@ def unit_attributions(decoded: Any, units: Sequence[Unit], *, sample: int = 0) -
     :param sample: the sample in the decoded batch.
     """
 
-    owner: dict[tuple[str, str], str] = {}
-    for unit in units:
+    owners: dict[tuple[str, str], dict[str, None]] = {}
+    for unit in _groups(units):
         for edit in unit.edits:
             if isinstance(edit, DeleteRows):
                 for key in edit.keys:
-                    owner[(edit.table, str(key))] = unit.label
+                    owners.setdefault((edit.table, str(key)), {})[unit.label] = None
     totals = dict.fromkeys((unit.label for unit in units), 0.0)
     columns = decoded.select(["sample", "table", "key", "attribution"]).to_pydict()
     for at, table, key, value in zip(*columns.values(), strict=True):
-        label = owner.get((table, str(key))) if at == sample else None
-        if label is not None and value is not None and not math.isnan(value):
+        if at != sample or value is None or math.isnan(value):
+            continue
+        for label in owners.get((table, str(key)), ()):
             totals[label] += float(value)
     return totals
 
 
-def _labels(units: Sequence[Unit]) -> list[str]:
-    labels = [unit.label for unit in units]
+def _labels(units: Sequence[EditGroup]) -> list[str]:
+    labels = [unit.label for unit in _groups(units)]
     if len(set(labels)) != len(labels):
         raise ValueError("unit labels must be unique")
     return labels
 
 
-def by_attribution(attributions: Mapping[str, float], units: Sequence[Unit]) -> tuple[str, ...]:
+def by_attribution(
+    attributions: Mapping[str, float], units: Sequence[EditGroup]
+) -> tuple[str, ...]:
     """Unit labels, highest attribution first; units without one go last, in unit order."""
 
     labels = _labels(units)
@@ -162,7 +211,7 @@ def by_attribution(attributions: Mapping[str, float], units: Sequence[Unit]) -> 
     )
 
 
-def _timed(units: Sequence[Unit], newest: bool) -> tuple[str, ...]:
+def _timed(units: Sequence[EditGroup], newest: bool) -> tuple[str, ...]:
     _labels(units)
     untimed = [unit.label for unit in units if unit.time is None]
     if untimed:
@@ -171,19 +220,19 @@ def _timed(units: Sequence[Unit], newest: bool) -> tuple[str, ...]:
     return tuple(units[i].label for i in (reversed(order) if newest else order))
 
 
-def newest_first(units: Sequence[Unit]) -> tuple[str, ...]:
+def newest_first(units: Sequence[EditGroup]) -> tuple[str, ...]:
     """Unit labels, most recent first; ties keep unit order reversed."""
 
     return _timed(units, newest=True)
 
 
-def oldest_first(units: Sequence[Unit]) -> tuple[str, ...]:
+def oldest_first(units: Sequence[EditGroup]) -> tuple[str, ...]:
     """Unit labels, oldest first; ties keep unit order."""
 
     return _timed(units, newest=False)
 
 
-def random_order(units: Sequence[Unit], seed: int) -> tuple[str, ...]:
+def random_order(units: Sequence[EditGroup], seed: int) -> tuple[str, ...]:
     """Unit labels in a random order, the same for the same seed."""
 
     labels = _labels(units)
@@ -264,14 +313,14 @@ class Faithfulness:
         adapter: Any,
         source: Any,
         request: SampleRequest,
-        units: Sequence[Unit],
+        units: Sequence[EditGroup],
         *,
         rows: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
         output: int | str = 0,
         batch_size: int = 256,
     ) -> None:
         self.adapter, self.source, self.request, self.rows = adapter, source, request, rows
-        self.units = tuple(units)
+        self.units = _groups(units)
         self._index = {label: i for i, label in enumerate(_labels(self.units))}
         names = tuple(adapter.output_names)
         if isinstance(output, str):
@@ -619,7 +668,9 @@ def rank_agreement(
 
     Returns ``rank_correlation`` (Spearman, ties averaged; NaN when either is
     constant) and ``top_k_agreement`` (the share of the top ``k`` units by
-    attribution that both put in their top ``k``).
+    attribution that both put in their top ``k``). A unit with a NaN or
+    infinite value in either is left out; with fewer than two units left the
+    correlation is NaN, and with none left both are.
     """
 
     units = [unit for unit in left if unit in right]
@@ -627,8 +678,13 @@ def rank_agreement(
         raise ValueError("the attributions share no units")
     a = np.array([left[u] for u in units], dtype=float)
     b = np.array([right[u] for u in units], dtype=float)
+    finite = np.isfinite(a) & np.isfinite(b)
+    units = [unit for unit, keep in zip(units, finite, strict=True) if keep]
+    a, b = a[finite], b[finite]
+    if not units:
+        return {"rank_correlation": math.nan, "top_k_agreement": math.nan}
     ra, rb = _ranks(a), _ranks(b)
-    if ra.std() == 0 or rb.std() == 0:
+    if len(units) < 2 or ra.std() == 0 or rb.std() == 0:
         correlation = math.nan
     else:
         correlation = float(np.corrcoef(ra, rb)[0, 1])
@@ -842,6 +898,32 @@ def _times(seconds: np.ndarray, kind: Any) -> Any:
     return pa.array(seconds * scale, pa.int64()).cast(kind)
 
 
+def _key_allocator(table: str, column: str, keys: Any) -> Any:
+    """A function giving primary keys none of ``keys`` has, of their type."""
+
+    import pyarrow.compute as pc
+
+    kind = keys.type
+    if pa.types.is_integer(kind):
+        start = pc.max(keys).as_py()
+        counter = iter(range(0 if start is None else int(start) + 1, 1 << 62))
+        return lambda: next(counter)
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        taken = set(keys.to_pylist())
+        counter = iter(range(1 << 62))
+
+        def text() -> str:
+            while (value := f"canary-{next(counter)}") in taken:
+                pass
+            return value
+
+        return text
+    raise ValueError(
+        f"canaries need an integer or string primary key to allocate new {table}.{column} "
+        f"values; it is {kind}"
+    )
+
+
 def plant_canaries(
     contract: Any,
     dataset: Any,
@@ -872,7 +954,11 @@ def plant_canaries(
 
     Parquet tables are written to ``directory``, with the answer key as
     ``canaries.parquet``: ``episode``, ``entity``, ``role`` (``trigger`` or
-    ``outcome``), ``key`` and ``time`` (seconds).
+    ``outcome``), ``key`` and ``time`` (seconds). New keys follow the largest
+    integer key, or for a string key are ``"canary-<n>"`` values the table
+    doesn't hold; ``key`` has the key's type (``int64`` for any integer).
+    ``trigger`` and ``outcome`` must name declared columns, with values of
+    their types.
 
     :param contract: the contract whose schema declares ``table``.
     :param entity_column: the column of ``table`` naming the entity.
@@ -882,7 +968,6 @@ def plant_canaries(
     :returns: the dataset copy and the answer key, as an Arrow table.
     """
 
-    import pyarrow.compute as pc
     import pyarrow.parquet as pq
 
     from kumo.pytorch.contract.schema import table_clock
@@ -896,11 +981,20 @@ def plant_canaries(
         raise ValueError(
             f"canaries need a table with a clock and a primary key; {table!r} lacks one"
         )
-    for name, values in (("trigger", trigger), ("outcome", outcome or {})):
+    planned = {"trigger": dict(trigger), "outcome": dict(outcome or {})}
+    for name, values in planned.items():
         reserved = {key, clock, entity_column} & set(values)
         if reserved:
             raise ValueError(f"{name} may not set {sorted(reserved)}; they are chosen per episode")
+        unknown = sorted(set(values) - set(spec.columns))
+        if unknown:
+            raise ValueError(f"{name} sets {unknown}, which {table!r} does not declare")
+        for column, value in values.items():
+            values[column] = spec.columns[column].normalize(value, path=f"{name}[{column!r}]")
+    trigger = planned["trigger"]
+    outcome = planned["outcome"] if outcome is not None else None
     data, source = _read(dataset, spec)
+    new_key = _key_allocator(table, key, data[key])
     rng = np.random.default_rng(seed)
     times = _seconds(data[clock])
     owners = data[entity_column].to_pylist()
@@ -920,7 +1014,6 @@ def plant_canaries(
     low = cutoff_to_epoch(start) if start is not None else int(times.min())
     high = cutoff_to_epoch(stop) if stop is not None else int(times.max())
     lo, hi = (ShiftTime("_", (0,), bound).seconds for bound in delay)
-    next_key = int(pc.max(data[key]).as_py()) + 1
     templates, planted, answer = [], [], []
     episode = 0
     for entity in chosen:
@@ -930,10 +1023,10 @@ def plant_canaries(
             if outcome is not None and rng.random() < outcome_probability:
                 roles.append(("outcome", at + int(rng.integers(lo, hi + 1)), outcome))
             for role, when, values in roles:
+                planted_key = new_key()
                 templates.append(int(rng.choice(rows_of[entity])))
-                planted.append((next_key, when, values))
-                answer.append((episode, str(entity), role, next_key, when))
-                next_key += 1
+                planted.append((planted_key, when, values))
+                answer.append((episode, str(entity), role, planted_key, when))
             episode += 1
     copies = data.take(pa.array(templates, pa.int64()))
     columns = {}
@@ -955,7 +1048,10 @@ def plant_canaries(
             "episode": pa.array([a[0] for a in answer], pa.int64()),
             "entity": pa.array([a[1] for a in answer], pa.string()),
             "role": pa.array([a[2] for a in answer], pa.string()),
-            "key": pa.array([a[3] for a in answer], pa.int64()),
+            "key": pa.array(
+                [a[3] for a in answer],
+                pa.string() if pa.types.is_string(data.schema.field(key).type) else pa.int64(),
+            ),
             "time": pa.array([a[4] for a in answer], pa.int64()),
         }
     )
