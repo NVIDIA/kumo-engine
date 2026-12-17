@@ -31,6 +31,7 @@ are sub-skills and references it loads:
 | `kumo-model-persistence/` | Saving and reloading trained models |
 | `kumo-custom-populations/` | Custom entity populations |
 | `kumo-model-tuning/` | Model tuning |
+| `kumo-mlops/` | Recording runs under `kumo.MLOps` and reloading stored artifacts |
 
 ## Packaging
 
@@ -192,6 +193,7 @@ skill's own files document. Each set has one negative case (`expected_skill: nul
 | `kumo-model-explanations` | [x] `kumo-model-explanations/skill-card.md` | [x] `kumo-model-explanations/evals/evals.json` |
 | `kumo-model-persistence` | [x] `kumo-model-persistence/skill-card.md` | [x] `kumo-model-persistence/evals/evals.json` |
 | `kumo-model-tuning` | [x] `kumo-model-tuning/skill-card.md` | [x] `kumo-model-tuning/evals/evals.json` |
+| `kumo-mlops` | [x] `kumo-mlops/skill-card.md` | [x] `kumo-mlops/evals/evals.json` |
 | `kumo-training-diagnostics` | [x] `kumo-training-diagnostics/skill-card.md` | [x] `kumo-training-diagnostics/evals/evals.json` |
 
 - [x] the `NVSKILLS_CI_DISPATCH_TOKEN` repository secret, from the NVSkills CI maintainers;
