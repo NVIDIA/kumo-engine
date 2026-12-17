@@ -6,13 +6,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+import os
+import shutil
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from datetime import date, datetime, timedelta
 from itertools import islice
 from numbers import Complex
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -20,7 +24,14 @@ import pyarrow.compute as pc
 
 from ._assembly import assemble_graph
 from ._contract import _Budgets, _PayloadSpec, _SchemaView, _TargetSpec
-from ._types import TYPES, timestamp, validate_scalar
+from ._types import (
+    EPOCH,
+    TYPES,
+    coerce_anchor_timestamp,
+    coerce_anchor_timestamps_arrow,
+    timestamp,
+    validate_scalar,
+)
 from .batch import PayloadBatch, _SplitPayload
 
 
@@ -59,6 +70,8 @@ def _rows(population, split, key_dtype, max_instances=10000):
         raise TypeError("query requires fm.Query")
 
     def bounded(values):
+        if max_instances is None:
+            return list(values)
         result = list(islice(values, max_instances + 1))
         if len(result) > max_instances:
             raise ValueError("FM instance budget exceeded")
@@ -71,7 +84,7 @@ def _rows(population, split, key_dtype, max_instances=10000):
                   (split == "predict" and population.at is not None)):
         raise ValueError("Choose explicit pairs or entities with times")
     if not pairs:
-        if len(entities) * len(times) > max_instances:
+        if max_instances is not None and len(entities) * len(times) > max_instances:
             raise ValueError("FM instance budget exceeded")
         if not entities or not times:
             raise ValueError(f"{split} needs at least one occurrence")
@@ -434,6 +447,537 @@ def _align_context_labels(parts, expected, *, target, classes):
     return pc.cast(values, pa.float64()) if classes is None else _class_labels(values, classes)
 
 
+def default_neighborhood(schema, entity, *, hops=2, fanout=8, engine=None):
+    """Auto-derive a valid FM NeighborhoodSpec starting from ``entity`` over ``schema``."""
+    from kumo.pytorch import api
+    from kumo.pytorch.contract.schema import table_clock
+
+    if not isinstance(schema, api.DataSchema):
+        raise TypeError("schema must be a kumo.pytorch.api.DataSchema")
+    entity_name = entity.table if isinstance(entity, api.EntitySpec) else entity
+    if not isinstance(entity_name, str) or not entity_name:
+        raise TypeError("entity must be a table name or EntitySpec")
+    if type(hops) is not int or hops < 1:
+        raise ValueError("hops must be a positive integer")
+    if type(fanout) is not int or fanout < 1:
+        raise ValueError("fanout must be a positive integer")
+    tables_by_name = {table.name: table for table in schema.tables}
+    if entity_name not in tables_by_name:
+        raise ValueError(f"Unknown entity table: {entity_name!r}")
+    clocks = {table.name: table_clock(table) for table in schema.tables}
+    versioned_tables = engine.versioned_tables if engine is not None else frozenset()
+
+    rel_info = []
+    for rel in schema.relations:
+        left_table = tables_by_name.get(rel.left_table)
+        right_table = tables_by_name.get(rel.right_table)
+        if (
+            left_table is None
+            or right_table is None
+            or left_table.primary_key is None
+            or right_table.primary_key is None
+        ):
+            continue
+        if rel.right_key == right_table.primary_key:
+            parent_is_source = False
+        elif rel.left_key == left_table.primary_key:
+            parent_is_source = True
+        else:
+            continue
+        rel_info.append((rel, parent_is_source))
+
+    layers = []
+    frontier = {entity_name}
+    for _ in range(hops):
+        samples = []
+        seen_in_layer = set()
+        following = set()
+        for rel, parent_is_source in rel_info:
+            for direction in ("forward", "reverse"):
+                source, dest = (
+                    (rel.left_table, rel.right_table)
+                    if direction == "forward"
+                    else (rel.right_table, rel.left_table)
+                )
+                if source not in frontier or (rel.name, direction) in seen_in_layer:
+                    continue
+                is_parent_lookup = (direction == "forward") != parent_is_source
+                if clocks[dest] is not None:
+                    step_fanout = 1 if is_parent_lookup else fanout
+                    samples.append(api.GraphSample(
+                        rel.name, fanout=step_fanout, direction=direction, strategy="recent"
+                    ))
+                    seen_in_layer.add((rel.name, direction))
+                    following.add(dest)
+                elif is_parent_lookup:
+                    samples.append(api.GraphSample(
+                        rel.name, fanout=1, direction=direction, strategy="uniform"
+                    ))
+                    seen_in_layer.add((rel.name, direction))
+                    following.add(dest)
+                else:
+                    is_versioned = (
+                        dest in versioned_tables
+                        or (
+                            engine is not None
+                            and engine.has_versioned_relation(rel.name, direction, schema=schema)
+                        )
+                    )
+                    if is_versioned:
+                        samples.append(api.GraphSample(
+                            rel.name, fanout=fanout, direction=direction, strategy="uniform"
+                        ))
+                        seen_in_layer.add((rel.name, direction))
+                        following.add(dest)
+        if not samples:
+            break
+        layers.append(api.GraphLayer(tuple(samples)))
+        frontier = following
+    if not layers:
+        raise ValueError(f"No valid FM neighborhood hops from entity table {entity_name!r}")
+    return api.NeighborhoodSpec(tuple(layers))
+
+
+def _is_training_table(obj) -> bool:
+    try:
+        from kumo.engine.pquery.training_table import TrainingTable
+        if isinstance(obj, TrainingTable):
+            return True
+    except ImportError:
+        pass
+    return (
+        hasattr(obj, "staging_dir")
+        and hasattr(obj, "train_table_path")
+        and hasattr(obj, "required_stages")
+        and hasattr(obj, "generation_plan")
+    )
+
+
+def _is_prediction_table(obj) -> bool:
+    try:
+        from kumo.engine.pquery.prediction_table import PredictionTable
+        if isinstance(obj, PredictionTable):
+            return True
+    except ImportError:
+        pass
+    return (
+        hasattr(obj, "table_path")
+        and hasattr(obj, "staging_dir")
+        and hasattr(obj, "row_count")
+        and hasattr(obj, "tt_id")
+        and not hasattr(obj, "train_table_path")
+    )
+
+
+def _parquet_source_for_paths(paths: list[Path], stack: ExitStack):
+    from kumo.pytorch import api
+
+    if not paths:
+        raise ValueError("No Parquet part files found")
+    resolved = [p.resolve() for p in paths]
+    if len(resolved) == 1:
+        return api.Parquet(str(resolved[0]))
+    parents = {p.parent for p in resolved}
+    if len(parents) == 1:
+        parent = next(iter(parents))
+        existing = sorted(p.resolve() for p in parent.rglob("*.parquet") if p.is_file())
+        if existing == sorted(resolved):
+            return api.Parquet(str(parent))
+    staged = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="kumo-fm-parts-")))
+    for index, src in enumerate(resolved):
+        dst = staged / f"part-{index:05d}.parquet"
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+    return api.Parquet(str(staged))
+
+
+def _training_table_to_anchor(tt, *, split: str, target_name: str, include_target: bool, stack: ExitStack):
+    import pyarrow.parquet as pq
+    from kumo_core.training.export import read_spec
+    from kumo.pytorch import api
+
+    if not isinstance(split, str) or not split:
+        raise ValueError("TrainingTable split must be a non-empty stage name (e.g. 'train', 'val', 'test')")
+    spec = read_spec(str(tt.staging_dir))
+    stages = {stage["key"]: list(stage["parts"]) for stage in spec.get("split_stages") or []}
+    if split not in stages or not stages[split]:
+        raise ValueError(
+            f"TrainingTable has no staged rows for split {split!r}; available splits: {sorted(stages)}"
+        )
+    root = Path(tt.staging_dir)
+    part_paths = [root / part for part in stages[split]]
+    schema = pq.read_schema(part_paths[0])
+    if "ENTITY1" not in schema.names:
+        raise ValueError(f"TrainingTable staged Parquet {part_paths[0]!r} lacks 'ENTITY1' column")
+    as_of_time = "TIMESTAMP" if "TIMESTAMP" in schema.names else None
+    targets: dict[str, str] = {}
+    if include_target:
+        if "TARGET1" not in schema.names:
+            raise ValueError(f"TrainingTable staged Parquet {part_paths[0]!r} lacks 'TARGET1' column")
+        targets = {target_name: "TARGET1"}
+    source = _parquet_source_for_paths(part_paths, stack)
+    return api.AnchorTable(source, entity_id="ENTITY1", as_of_time=as_of_time, targets=targets)
+
+
+def _prediction_table_to_anchor(pt):
+    import pyarrow.parquet as pq
+    from kumo.pytorch import api
+    from kumo.pytorch.dataset import _local_parquet_files
+
+    table_path = str(pt.table_path)
+    files = _local_parquet_files(table_path)
+    schema = pq.read_schema(files[0])
+    if "ENTITY1" not in schema.names:
+        raise ValueError(f"PredictionTable Parquet {files[0]!r} lacks 'ENTITY1' column")
+    as_of_time = "TIMESTAMP" if "TIMESTAMP" in schema.names else None
+    return api.AnchorTable(api.Parquet(table_path), entity_id="ENTITY1", as_of_time=as_of_time)
+
+
+def _strip_graph_anchor(anchor, *, include_time: bool, carry_time_metadata: bool):
+    from kumo.pytorch import api
+
+    time_col = anchor.as_of_time
+    if include_time and time_col is None:
+        raise ValueError("This FM loader requires an as_of_time column on AnchorTable")
+    source = anchor.source
+    graph_time_col = time_col if include_time else None
+    time_meta_key = None
+    metadata: tuple[str, ...] = ()
+    if carry_time_metadata and time_col is not None:
+        if time_col != "split":
+            metadata = (time_col,)
+            time_meta_key = time_col
+        elif isinstance(source, api.Parquet):
+            renames = dict(source.columns)
+            physical_time = next((k for k, v in renames.items() if v == "split"), "split")
+            renames[physical_time] = "__fm_anchor_time"
+            source = api.Parquet(source.path, columns=renames)
+            graph_time_col = "__fm_anchor_time" if include_time else None
+            metadata = ("__fm_anchor_time",)
+            time_meta_key = "__fm_anchor_time"
+    stripped = api.AnchorTable(
+        source=source,
+        entity_id=anchor.entity_id,
+        as_of_time=graph_time_col,
+        sample_id=anchor.sample_id,
+        split=anchor.split,
+        targets={},
+        metadata=metadata,
+        candidates=anchor.candidates,
+    )
+    return stripped, time_meta_key
+
+
+def _external_labels_from_arrow(values, instance_ids, *, target, dtype, task, classes):
+    if isinstance(values, pa.ChunkedArray):
+        values = values.combine_chunks() if values.num_chunks else pa.array([], type=values.type)
+    if values.null_count:
+        null_mask = pc.is_null(values)
+        null_ids = instance_ids.filter(null_mask).to_pylist()
+        raise ValueError(
+            f"FM context target {target!r} is null for occurrence IDs {null_ids}; "
+            "context targets must be non-null for every occurrence"
+        )
+    vtype = values.type
+    try:
+        if task == "regression":
+            if pa.types.is_boolean(vtype):
+                raise ValueError(f"FM regression target {target!r} does not accept booleans")
+            if pa.types.is_integer(dtype):
+                if not pa.types.is_integer(vtype):
+                    raise ValueError(f"FM context target {target!r} does not match {dtype}: {vtype}")
+                typed = pc.cast(values, dtype, safe=True)
+            else:
+                if not (pa.types.is_integer(vtype) or pa.types.is_floating(vtype)):
+                    raise ValueError(f"FM context target {target!r} does not match {dtype}: {vtype}")
+                typed = pc.cast(values, dtype, safe=False) if pa.types.is_floating(vtype) else pc.cast(values, dtype, safe=True)
+            floats = pc.cast(typed, pa.float64())
+            if not pc.all(pc.is_finite(floats)).as_py():
+                raise ValueError(f"FM context target {target!r} must contain finite numbers")
+            return floats
+        if pa.types.is_string(dtype):
+            if not (pa.types.is_string(vtype) or pa.types.is_large_string(vtype)):
+                raise ValueError(f"FM context target {target!r} expects string labels")
+            arr = pc.cast(values, pa.string())
+        elif pa.types.is_boolean(dtype):
+            if pa.types.is_boolean(vtype):
+                arr = values
+            elif pa.types.is_integer(vtype):
+                invalid = pc.invert(pc.is_in(values, value_set=pa.array([0, 1], type=vtype)))
+                if pc.any(invalid).as_py():
+                    raise ValueError(f"FM context target {target!r} expects boolean labels")
+                arr = pc.cast(values, pa.bool_())
+            else:
+                raise ValueError(f"FM context target {target!r} expects boolean labels")
+        elif pa.types.is_integer(dtype):
+            if not (pa.types.is_integer(vtype) or pa.types.is_boolean(vtype)):
+                raise ValueError(f"FM context target {target!r} expects integer labels")
+            arr = pc.cast(values, dtype, safe=True)
+        else:
+            if not (pa.types.is_integer(vtype) or pa.types.is_floating(vtype) or pa.types.is_boolean(vtype)):
+                raise ValueError(f"FM context target {target!r} expects numeric labels")
+            arr = pc.cast(values, dtype, safe=False) if pa.types.is_floating(vtype) else pc.cast(values, dtype, safe=True)
+            if not pc.all(pc.is_finite(arr)).as_py():
+                raise ValueError(f"FM context target {target!r} must contain finite numbers")
+    except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError, TypeError) as error:
+        raise ValueError(f"Invalid external context labels for {target!r}: {error}") from error
+    return _class_labels(arr, classes)
+
+
+def _read_anchor_context(
+    anchor,
+    *,
+    key_type: str,
+    external_target: bool,
+    target_name: str,
+    external_dtype,
+    task: str,
+    classes,
+    horizon: int | None,
+    cutoff: datetime,
+    max_instances: int,
+    selected_split: str | None,
+    graph_needs_time: bool,
+):
+    import pyarrow.parquet as pq
+    from kumo.pytorch import api
+    from kumo.pytorch.dataset import _local_parquet_files
+
+    has_known_at = "label_known_at" in anchor.metadata
+    if external_target:
+        if target_name in anchor.targets:
+            target_col = anchor.targets[target_name]
+        elif len(anchor.targets) == 1:
+            target_col = next(iter(anchor.targets.values()))
+        else:
+            raise ValueError(
+                f"ExternalTarget {target_name!r} requires a matching entry in AnchorTable.targets"
+            )
+    else:
+        if target_name in anchor.targets:
+            raise ValueError(
+                f"Computed target {target_name!r} cannot be mixed with caller-supplied AnchorTable.targets"
+            )
+        if has_known_at:
+            raise ValueError(
+                f"Computed target {target_name!r} cannot be mixed with caller-supplied "
+                "context labels or label_known_at"
+            )
+        target_col = None
+
+    if anchor.as_of_time is None and (graph_needs_time or not external_target):
+        raise ValueError("This FM loader requires an as_of_time column on context AnchorTable")
+
+    needed = [anchor.entity_id]
+    if anchor.as_of_time is not None:
+        needed.append(anchor.as_of_time)
+    if anchor.sample_id is not None:
+        needed.append(anchor.sample_id)
+    if selected_split is not None and anchor.split is not None:
+        needed.append(anchor.split)
+    if target_col is not None:
+        needed.append(target_col)
+    if has_known_at:
+        needed.append("label_known_at")
+    needed = list(dict.fromkeys(needed))
+
+    if isinstance(anchor.source, api.Parquet):
+        physical = anchor.source._bind_columns(tuple(needed))
+        projected = sorted(set(physical.values()))
+        files = _local_parquet_files(anchor.source.path)
+
+        def iter_batches():
+            for file_path in files:
+                with pq.ParquetFile(file_path) as pf:
+                    for rb in pf.iter_batches(columns=projected, batch_size=32768):
+                        yield {col: rb.column(physical[col]) for col in needed}, rb.num_rows
+    elif isinstance(anchor.source, api.InMemoryRows):
+        if not anchor.source.rows:
+            raise ValueError("context needs at least one occurrence")
+        table = pa.Table.from_pylist([{col: row[col] for col in needed} for row in anchor.source.rows])
+
+        def iter_batches():
+            for rb in table.to_batches(max_chunksize=32768):
+                yield {col: rb.column(col) for col in needed}, rb.num_rows
+    else:
+        raise TypeError(f"Unsupported AnchorTable source: {anchor.source!r}")
+
+    pos_chunks = []
+    id_chunks = []
+    key_chunks = []
+    time_chunks = []
+    known_chunks = []
+    target_chunks = []
+    global_pos = 0
+    total_rows = 0
+    for cols, num_rows in iter_batches():
+        positions = pa.array(range(global_pos, global_pos + num_rows), type=pa.int64())
+        global_pos += num_rows
+        if selected_split is not None and anchor.split is not None:
+            split_arr = cols[anchor.split]
+            if split_arr.type != pa.string():
+                split_arr = pc.cast(split_arr, pa.string(), safe=True)
+            mask = pc.equal(split_arr, selected_split)
+            positions = positions.filter(mask)
+            cols = {name: arr.filter(mask) for name, arr in cols.items()}
+            selected_n = len(positions)
+        else:
+            selected_n = num_rows
+        if selected_n == 0:
+            continue
+        total_rows += selected_n
+        if total_rows > max_instances:
+            raise ValueError("FM instance budget exceeded")
+        pos_chunks.append(positions)
+        if anchor.sample_id is not None:
+            id_chunks.append(cols[anchor.sample_id])
+        key_chunks.append(cols[anchor.entity_id])
+        if anchor.as_of_time is not None:
+            time_chunks.append(cols[anchor.as_of_time])
+        if has_known_at:
+            known_chunks.append(cols["label_known_at"])
+        if target_col is not None:
+            target_chunks.append(cols[target_col])
+
+    if total_rows == 0:
+        raise ValueError("context needs at least one occurrence")
+
+    if anchor.sample_id is not None:
+        raw_ids = pa.concat_arrays(id_chunks)
+        if raw_ids.null_count:
+            raise ValueError("Unexpected null value in sample_id")
+        if pa.types.is_boolean(raw_ids.type) or not pa.types.is_integer(raw_ids.type):
+            raise ValueError(f"FM requires int64 sample_id values, got {raw_ids.type}")
+        ids_arr = pc.cast(raw_ids, pa.int64(), safe=True)
+        if len(pc.unique(ids_arr)) != len(ids_arr):
+            raise ValueError("Duplicate occurrence ID within a split")
+    else:
+        ids_arr = pa.concat_arrays(pos_chunks)
+
+    raw_keys = pa.concat_arrays(key_chunks)
+    if raw_keys.null_count:
+        raise ValueError("Unexpected null value in entity_id")
+    if key_type == "int64":
+        if pa.types.is_boolean(raw_keys.type) or not (
+            pa.types.is_integer(raw_keys.type) or pa.types.is_decimal(raw_keys.type)
+        ):
+            raise ValueError(f"Value does not match int64: {raw_keys.type}")
+        keys_arr = pc.cast(raw_keys, pa.int64(), safe=True)
+    else:
+        if not (pa.types.is_string(raw_keys.type) or pa.types.is_large_string(raw_keys.type)):
+            raise ValueError(f"Value does not match string: {raw_keys.type}")
+        keys_arr = pc.cast(raw_keys, pa.string())
+
+    if anchor.as_of_time is not None:
+        times_arr = coerce_anchor_timestamps_arrow(pa.concat_arrays(time_chunks))
+        anchor_times = times_arr.to_pylist()
+    else:
+        anchor_times = [EPOCH] * total_rows
+
+    if external_target:
+        if has_known_at:
+            known_arr = pa.concat_arrays(known_chunks)
+            for anchor_dt, known_scalar in zip(anchor_times, known_arr, strict=True):
+                if known_scalar.is_valid:
+                    known_dt = coerce_anchor_timestamp(known_scalar)
+                    if known_dt < anchor_dt:
+                        raise ValueError("Context label_known_at cannot precede anchor_time")
+                    if known_dt > cutoff:
+                        raise ValueError(
+                            "Context label_known_at is not observable before the earliest query"
+                        )
+                elif anchor_dt > cutoff:
+                    raise ValueError(
+                        "Context anchor_time is not observable before the earliest query"
+                    )
+        elif any(anchor_dt > cutoff for anchor_dt in anchor_times):
+            raise ValueError("Context anchor_time is not observable before the earliest query")
+        external_labels = _external_labels_from_arrow(
+            pa.concat_arrays(target_chunks),
+            ids_arr,
+            target=target_name,
+            dtype=external_dtype,
+            task=task,
+            classes=classes,
+        )
+    else:
+        if any(anchor_dt + timedelta(seconds=horizon) > cutoff for anchor_dt in anchor_times):
+            raise ValueError("Context label window is not observable before the earliest query")
+        external_labels = None
+
+    seeds = [
+        {"instance_id": int(identifier), "entity_key": key, "anchor_time": anchor_dt}
+        for identifier, key, anchor_dt in zip(
+            ids_arr.to_pylist(), keys_arr.to_pylist(), anchor_times, strict=True
+        )
+    ]
+    return seeds, external_labels
+
+
+def _tick_to_datetime(tick: int, unit: str) -> datetime:
+    if unit == "seconds":
+        return EPOCH + timedelta(seconds=int(tick))
+    if unit == "milliseconds":
+        return EPOCH + timedelta(milliseconds=int(tick))
+    if unit == "microseconds":
+        return EPOCH + timedelta(microseconds=int(tick))
+    if unit == "nanoseconds":
+        return EPOCH + timedelta(microseconds=int(tick) // 1000)
+    raise ValueError(f"Unsupported DiskGraph timestamp_unit: {unit!r}")
+
+
+def _seeds_from_columnar_batch(batch, *, key_type: str, time_meta_key: str | None, include_time: bool):
+    raw_ids = batch.metadata["sample_ids"]
+    raw_entities = batch.metadata["entity_ids"]
+    entity_list = raw_entities.tolist() if hasattr(raw_entities, "tolist") else list(raw_entities)
+    request_meta = batch.metadata.get("request_metadata", ())
+    raw_times = batch.metadata.get("as_of_time")
+    time_list = raw_times.tolist() if raw_times is not None and hasattr(raw_times, "tolist") else None
+    unit = batch.metadata.get("timestamp_unit", "seconds")
+
+    chunk_seeds = []
+    for i, (sample_id, entity_key) in enumerate(zip(raw_ids, entity_list, strict=True)):
+        identifier = int(sample_id) if isinstance(sample_id, np.integer) else sample_id
+        validate_scalar(identifier, "int64")
+        validate_scalar(entity_key, key_type)
+        if time_meta_key is not None and i < len(request_meta) and time_meta_key in request_meta[i]:
+            anchor_dt = coerce_anchor_timestamp(request_meta[i][time_meta_key])
+        elif include_time and time_list is not None:
+            anchor_dt = _tick_to_datetime(time_list[i], unit)
+        else:
+            anchor_dt = EPOCH
+        chunk_seeds.append({
+            "instance_id": identifier,
+            "entity_key": entity_key,
+            "anchor_time": anchor_dt,
+        })
+    return chunk_seeds
+
+
+def _materialize_kwargs(anchor, split):
+    from kumo.pytorch import api
+
+    if anchor is None or getattr(anchor, "split", None) is None:
+        return {}
+    return {"fit_split": api.ALL_ANCHORS if split is None else split}
+
+
+def _sort_related_tables(tables_by_name, order, schema_view):
+    result = {}
+    for name, table in tables_by_name.items():
+        if len(table):
+            rank = pc.index_in(table["instance_id"], value_set=order)
+            index = pc.sort_indices(
+                pa.table({"rank": rank, "key": table[schema_view.tables[name]["primary_key"]]}),
+                sort_keys=[("rank", "ascending"), ("key", "ascending")],
+            )
+            table = table.take(index)
+        result[name] = table
+    return result
+
+
 class PreparedRequest:
     """Resolved anchors; every load call samples exactly once per included split."""
 
@@ -559,11 +1103,12 @@ class _FMLoader:
             self._closed = True
             self._stack.close()
 
-    def materialize(self, *, context=None, query=None):
+    def materialize(self, *, context=None, query=None, cutoff=None):
         if self._closed:
             raise RuntimeError("Loader is closed")
         if context is None and query is None:
             raise ValueError("Provide context or query occurrences")
+        parsed_cutoff = None if cutoff is None else timestamp(cutoff)
         if context is not None:
             if not isinstance(context, Context):
                 raise TypeError("context requires fm.Context")
@@ -581,34 +1126,272 @@ class _FMLoader:
                 seeds = _rows(population, split, self._key_type,
                               self._payload.budgets.max_instances)
                 splits[split] = seeds
+        if "predict" in splits and parsed_cutoff is not None:
+            earliest_query = min(row["anchor_time"] for row in splits["predict"])
+            if parsed_cutoff > earliest_query:
+                raise ValueError("Cutoff cannot exceed the earliest query anchor_time")
         external_labels = None
         if "context" in splits:
-            if "predict" not in splits:
+            if "predict" in splits:
+                effective_cutoff = (
+                    parsed_cutoff
+                    if parsed_cutoff is not None
+                    else min(row["anchor_time"] for row in splits["predict"])
+                )
+            elif parsed_cutoff is not None:
+                effective_cutoff = parsed_cutoff
+            else:
                 raise ValueError("Context labels require a query cutoff")
-            cutoff = min(row["anchor_time"] for row in splits["predict"])
             if self._external_target:
                 for row in splits["context"]:
                     known = row.get("label_known_at")
                     if known is not None:
                         if known < row["anchor_time"]:
                             raise ValueError("Context label_known_at cannot precede anchor_time")
-                        if known > cutoff:
+                        if known > effective_cutoff:
                             raise ValueError(
                                 "Context label_known_at is not observable before the earliest query"
                             )
-                    elif row["anchor_time"] > cutoff:
+                    elif row["anchor_time"] > effective_cutoff:
                         raise ValueError("Context anchor_time is not observable before the earliest query")
                 external_labels = _external_labels_array(
                     splits["context"], target=self._target, dtype=self._external_dtype,
                     task=self._kind, classes=self._classes)
-            elif any(row["anchor_time"] + timedelta(seconds=self._horizon) > cutoff
+            elif any(row["anchor_time"] + timedelta(seconds=self._horizon) > effective_cutoff
                      for row in splits["context"]):
                 raise ValueError("Context label window is not observable before the earliest query")
         return PreparedRequest(self, splits, external_labels=external_labels)
 
-    def load(self, *, context=None, query=None):
-        with self.materialize(context=context, query=query) as request:
+    def load(self, *, context=None, query=None, cutoff=None):
+        with self.materialize(context=context, query=query, cutoff=cutoff) as request:
             return request.load()
+
+    def load_context(self, context, *, cutoff, split="train") -> PayloadBatch:
+        """Load a context-only PayloadBatch from Context, AnchorTable, or TrainingTable."""
+        from kumo.pytorch import api
+
+        if self._closed:
+            raise RuntimeError("Loader is closed")
+        if cutoff is None:
+            raise ValueError("Context labels require a query cutoff")
+        parsed_cutoff = timestamp(cutoff)
+
+        if isinstance(context, Context):
+            return self.load(context=context, cutoff=parsed_cutoff)
+
+        with ExitStack() as stack:
+            if _is_training_table(context):
+                stage_split = "train" if split is None else split
+                anchor = _training_table_to_anchor(
+                    context,
+                    split=stage_split,
+                    target_name=self._target,
+                    include_target=self._external_target,
+                    stack=stack,
+                )
+                selected_split = None
+            elif isinstance(context, api.AnchorTable):
+                anchor = context
+                if anchor.split is None:
+                    if split not in (None, "train"):
+                        raise ValueError(
+                            f"AnchorTable has no split column; cannot select split {split!r}"
+                        )
+                    selected_split = None
+                else:
+                    if split is not None and (not isinstance(split, str) or not split):
+                        raise ValueError("split must be a non-empty string or None")
+                    selected_split = split
+            else:
+                raise TypeError(
+                    "load_context requires fm.Context, kumo.pytorch.api.AnchorTable, "
+                    "or kumo.engine.TrainingTable"
+                )
+
+            seeds, external_labels = _read_anchor_context(
+                anchor,
+                key_type=self._key_type,
+                external_target=self._external_target,
+                target_name=self._target,
+                external_dtype=self._external_dtype,
+                task=self._kind,
+                classes=self._classes,
+                horizon=self._horizon,
+                cutoff=parsed_cutoff,
+                max_instances=self._payload.budgets.max_instances,
+                selected_split=selected_split,
+                graph_needs_time=self._graph_needs_time,
+            )
+            graph_anchor, _ = _strip_graph_anchor(
+                anchor, include_time=self._graph_needs_time, carry_time_metadata=False
+            )
+            if self._external_target:
+                labels = external_labels
+            else:
+                label_anchor = api.AnchorTable(
+                    source=anchor.source,
+                    entity_id=anchor.entity_id,
+                    as_of_time=anchor.as_of_time,
+                    sample_id=anchor.sample_id,
+                    split=anchor.split,
+                    targets={},
+                    metadata=(),
+                    candidates=anchor.candidates,
+                )
+                labels = self._labels_for(label_anchor, seeds, split=selected_split)
+            related, _ = self._graphs_for(
+                graph_anchor, seeds, self._payload.budgets.max_candidate_rows, split=selected_split
+            )
+            return PayloadBatch(self._payload, {"context": _SplitPayload(seeds, related, labels)})
+
+    def iter_query(self, query, *, batch_size=None, split=None) -> Iterator[PayloadBatch]:
+        """Materialize query anchors ONCE into DiskGraph and stream predict-only PayloadBatches."""
+        from kumo.pytorch import api
+
+        if self._closed:
+            raise RuntimeError("Loader is closed")
+        if batch_size is not None and (type(batch_size) is not int or batch_size < 1):
+            raise ValueError("batch_size must be a positive integer")
+        chunk_size = self._batch_size if batch_size is None else batch_size
+
+        query_kind: str
+        seeds_by_id: dict[int, dict] | None = None
+        if isinstance(query, Query):
+            if split is not None:
+                raise ValueError("fm.Query does not have splits; omit split or pass split=None")
+            query_kind = "query"
+            seeds = _rows(query, "predict", self._key_type, max_instances=None)
+            seeds_by_id = {seed["instance_id"]: seed for seed in seeds}
+        elif _is_prediction_table(query):
+            if split is not None:
+                raise ValueError(
+                    "PredictionTable does not have splits; omit split or pass split=None"
+                )
+            query_kind = "prediction_table"
+            seeds = None
+        elif _is_training_table(query):
+            target_split = "test" if split is None else split
+            if not isinstance(target_split, str) or not target_split:
+                raise ValueError(
+                    "TrainingTable split must be a non-empty stage name (e.g. 'train', 'val', 'test')"
+                )
+            query_kind = "training_table"
+            seeds = None
+        elif isinstance(query, api.AnchorTable):
+            if query.split is None and split is not None:
+                raise ValueError(
+                    f"AnchorTable has no split column; cannot select split {split!r}"
+                )
+            if split is not None and (not isinstance(split, str) or not split):
+                raise ValueError("split must be a non-empty string or None")
+            if self._graph_needs_time and query.as_of_time is None:
+                raise ValueError("This FM loader requires an as_of_time column on query AnchorTable")
+            query_kind = "anchor_table"
+            seeds = None
+        else:
+            raise TypeError(
+                "iter_query requires fm.Query, kumo.pytorch.api.AnchorTable, "
+                "kumo.engine.PredictionTable, or kumo.engine.TrainingTable"
+            )
+
+        def _stream() -> Iterator[PayloadBatch]:
+            if self._closed:
+                raise RuntimeError("Loader is closed")
+            with ExitStack() as stack:
+                selected_split = None
+                time_meta_key = None
+                explicit_sample_id = False
+                if query_kind == "query":
+                    graph_anchor = self._anchor(seeds, include_time=self._graph_needs_time)
+                    explicit_sample_id = True
+                elif query_kind == "prediction_table":
+                    anchor = _prediction_table_to_anchor(query)
+                    graph_anchor, time_meta_key = _strip_graph_anchor(
+                        anchor, include_time=self._graph_needs_time, carry_time_metadata=True
+                    )
+                elif query_kind == "training_table":
+                    stage_split = "test" if split is None else split
+                    anchor = _training_table_to_anchor(
+                        query,
+                        split=stage_split,
+                        target_name=self._target,
+                        include_target=False,
+                        stack=stack,
+                    )
+                    graph_anchor, time_meta_key = _strip_graph_anchor(
+                        anchor, include_time=self._graph_needs_time, carry_time_metadata=True
+                    )
+                else:
+                    graph_anchor, time_meta_key = _strip_graph_anchor(
+                        query, include_time=self._graph_needs_time, carry_time_metadata=True
+                    )
+                    selected_split = split
+                    explicit_sample_id = query.sample_id is not None
+
+                seen_ids: set[int] = set()
+                emitted_any = False
+                batch_kwargs = {"split": selected_split} if selected_split is not None else {}
+                mat_kwargs = _materialize_kwargs(graph_anchor, selected_split)
+                with self._graphs.materialize(graph_anchor, **mat_kwargs) as task:
+                    if task.count(**batch_kwargs) == 0:
+                        raise ValueError("predict needs at least one occurrence")
+                    for batch in task.batches(
+                        output_format="columnar",
+                        shuffle=False,
+                        batch_size=chunk_size,
+                        **batch_kwargs,
+                    ):
+                        if self._closed:
+                            raise RuntimeError("Loader is closed")
+                        graph = batch.inputs["graph"]
+                        count = sum(len(node.ids) for node in graph.nodes.values()) + sum(
+                            len(edge.index) for edge in graph.edges.values()
+                        )
+                        if count > self._payload.budgets.max_candidate_rows:
+                            raise ValueError(
+                                "FM sampled node-plus-edge budget exceeded for the load request"
+                            )
+                        if seeds_by_id is not None:
+                            identifiers = [int(value) for value in batch.metadata["sample_ids"]]
+                            if (
+                                len(identifiers) != len(set(identifiers))
+                                or any(
+                                    value not in seeds_by_id or value in seen_ids
+                                    for value in identifiers
+                                )
+                            ):
+                                raise ValueError("Duplicate or unexpected FM graph occurrence")
+                            seen_ids.update(identifiers)
+                            chunk_seeds = [seeds_by_id[value] for value in identifiers]
+                        else:
+                            chunk_seeds = _seeds_from_columnar_batch(
+                                batch,
+                                key_type=self._key_type,
+                                time_meta_key=time_meta_key,
+                                include_time=self._graph_needs_time,
+                            )
+                            if explicit_sample_id:
+                                chunk_ids = [seed["instance_id"] for seed in chunk_seeds]
+                                if len(chunk_ids) != len(set(chunk_ids)) or any(
+                                    identifier in seen_ids for identifier in chunk_ids
+                                ):
+                                    raise ValueError("Duplicate occurrence ID within a split")
+                                seen_ids.update(chunk_ids)
+                        if len(chunk_seeds) > self._payload.budgets.max_instances:
+                            raise ValueError("FM instance budget exceeded")
+                        related = assemble_graph(self._payload, chunk_seeds, graph)
+                        order = pa.array([seed["instance_id"] for seed in chunk_seeds], pa.int64())
+                        related = _sort_related_tables(related, order, self._schema_view)
+                        emitted_any = True
+                        yield PayloadBatch(
+                            self._payload, {"predict": _SplitPayload(chunk_seeds, related, None)}
+                        )
+                if not emitted_any:
+                    raise ValueError("predict needs at least one occurrence")
+                if seeds_by_id is not None and seen_ids != set(seeds_by_id):
+                    raise ValueError("Missing FM graph occurrences")
+
+        return _stream()
 
     def _anchor(self, seeds, *, include_time=True):
         from kumo.pytorch import api
@@ -623,12 +1406,14 @@ class _FMLoader:
             for seed in seeds
         ]), entity_id="entity", sample_id="sample")
 
-    def _labels_for(self, anchor, seeds):
+    def _labels_for(self, anchor, seeds, *, split=None):
         expected = pa.array([seed["instance_id"] for seed in seeds], pa.int64())
         parts = []
-        with self._labels.materialize(anchor) as task:
+        batch_kwargs = {"split": split} if split is not None else {}
+        mat_kwargs = _materialize_kwargs(anchor, split)
+        with self._labels.materialize(anchor, **mat_kwargs) as task:
             for batch in task.batches(output_format="inspectable", shuffle=False,
-                                      batch_size=self._batch_size):
+                                      batch_size=self._batch_size, **batch_kwargs):
                 label = batch.targets["label"]
                 identifiers = pa.array(batch.metadata["sample_ids"], pa.int64())
                 values, valid = _label_array(label["values"]), _label_array(label["valid"])
@@ -637,13 +1422,15 @@ class _FMLoader:
                 parts.append(pa.table({"id": identifiers, "value": values, "valid": valid}))
         return _align_context_labels(parts, expected, target=self._target, classes=self._classes)
 
-    def _graphs_for(self, anchor, seeds, remaining_candidates):
+    def _graphs_for(self, anchor, seeds, remaining_candidates, *, split=None):
         expected = {s["instance_id"]: s for s in seeds}
         seen = set()
         parts = {name: [] for name in self._payload._metadata["schema"]["related_tables"]}
-        with self._graphs.materialize(anchor) as task:
+        batch_kwargs = {"split": split} if split is not None else {}
+        mat_kwargs = _materialize_kwargs(anchor, split)
+        with self._graphs.materialize(anchor, **mat_kwargs) as task:
             for batch in task.batches(output_format="columnar", shuffle=False,
-                                      batch_size=self._batch_size):
+                                      batch_size=self._batch_size, **batch_kwargs):
                 graph = batch.inputs["graph"]
                 count = sum(len(node.ids) for node in graph.nodes.values()) + sum(
                     len(edge.index) for edge in graph.edges.values())
@@ -662,17 +1449,11 @@ class _FMLoader:
         if seen != set(expected):
             raise ValueError("Missing FM graph occurrences")
         order = pa.array([seed["instance_id"] for seed in seeds], pa.int64())
-        result = {}
-        for name, chunks in parts.items():
-            table = pa.concat_tables(chunks) if chunks else pa.table({})
-            if len(table):
-                rank = pc.index_in(table["instance_id"], value_set=order)
-                index = pc.sort_indices(pa.table({"rank": rank,
-                                                  "key": table[self._schema_view.tables[name]["primary_key"]]}),
-                                        sort_keys=[("rank", "ascending"), ("key", "ascending")])
-                table = table.take(index)
-            result[name] = table
-        return result, remaining_candidates
+        concatenated = {
+            name: (pa.concat_tables(chunks) if chunks else pa.table({}))
+            for name, chunks in parts.items()
+        }
+        return _sort_related_tables(concatenated, order, self._schema_view), remaining_candidates
 
     def _load(self, splits, *, external_labels=None):
         if self._closed:

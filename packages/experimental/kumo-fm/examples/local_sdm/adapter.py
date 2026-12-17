@@ -18,16 +18,7 @@ def _compatible_buffers(table):
     return table
 
 
-def arrow_to_sdm(batch):
-    """Return the one-shot KumoRelational arguments from one retained batch."""
-    from sdm import RelatedTables, TableTensor
-
-    payload = batch.as_arrow_request()
-    if not {"context", "predict"} <= payload.keys():
-        raise ValueError("SDM prediction needs both context and predict splits")
-    schema = payload["schema"]
-    target = payload["task"]["target"]["column_name"]
-    target_stype = "numerical" if payload["task"]["kind"] == "regression" else "categorical"
+def _schema_links(schema):
     relationships, links = [], []
     for relation in schema["relationships"]:
         if relation.get("source_table", "instance_table") == "instance_table":
@@ -39,34 +30,84 @@ def arrow_to_sdm(batch):
                                       left_columns=relation["source_columns"],
                                       right_table=relation["target_table"],
                                       right_columns=relation["target_columns"]))
-    instances, related = {}, {}
-    for split in ("context", "predict"):
-        tables = {}
-        entries = {"instance_table": payload[split]["instance_table"],
-                   **payload[split]["related_tables"]}
-        for name, table in entries.items():
-            spec = schema["instance_table"] if name == "instance_table" else schema["related_tables"][name]
-            stypes = {}
-            for column in table.column_names:
-                field = spec["columns"][column]
-                stype = field.get("stype")
-                if name == "instance_table" and column == target:
-                    stype = target_stype
-                elif stype is None:
-                    stype = {"bool": "categorical", "string": "categorical",
-                             "timestamp[us]": "datetime", "date": "datetime"}.get(
-                                 field["dtype"], "numerical")
-                stypes[column] = {"timestamp": "datetime", "id": "id"}.get(
-                    stype.lower(), stype.lower())
-            tables[name] = TableTensor.from_arrow(
-                _compatible_buffers(table), stypes=stypes, device="cpu")
-        instances[split] = tables.pop("instance_table")
-        related[split] = RelatedTables(
-            tables=tables, relationships=relationships, task_links=links)
-    if target in instances["predict"].stypes:
+    return relationships, links
+
+
+def _convert_split(payload, split, *, relationships, links):
+    from sdm import RelatedTables, TableTensor
+
+    schema = payload["schema"]
+    target = payload["task"]["target"]["column_name"]
+    target_stype = "numerical" if payload["task"]["kind"] == "regression" else "categorical"
+    tables = {}
+    entries = {"instance_table": payload[split]["instance_table"],
+               **payload[split]["related_tables"]}
+    for name, table in entries.items():
+        spec = schema["instance_table"] if name == "instance_table" else schema["related_tables"][name]
+        stypes = {}
+        for column in table.column_names:
+            field = spec["columns"][column]
+            stype = field.get("stype")
+            if name == "instance_table" and column == target:
+                stype = target_stype
+            elif stype is None:
+                stype = {"bool": "categorical", "string": "categorical",
+                         "timestamp[us]": "datetime", "date": "datetime"}.get(
+                             field["dtype"], "numerical")
+            stypes[column] = {"timestamp": "datetime", "id": "id"}.get(
+                stype.lower(), stype.lower())
+        tables[name] = TableTensor.from_arrow(
+            _compatible_buffers(table), stypes=stypes, device="cpu")
+    instance = tables.pop("instance_table")
+    related = RelatedTables(
+        tables=tables, relationships=relationships, task_links=links)
+    return instance, related
+
+
+def arrow_to_sdm_context(batch):
+    """Return KumoRelational fit arguments from a context PayloadBatch."""
+    payload = batch.as_arrow_request()
+    if "context" not in payload:
+        raise ValueError("SDM context conversion needs a context split")
+    target = payload["task"]["target"]["column_name"]
+    relationships, links = _schema_links(payload["schema"])
+    instance, related = _convert_split(
+        payload, "context", relationships=relationships, links=links)
+    return dict(x_context=instance.drop_columns(target),
+                y_context=instance[[target]],
+                related_context_tables=related)
+
+
+def arrow_to_sdm_query(batch):
+    """Return KumoRelational predict arguments from a predict PayloadBatch."""
+    payload = batch.as_arrow_request()
+    if "predict" not in payload:
+        raise ValueError("SDM query conversion needs a predict split")
+    target = payload["task"]["target"]["column_name"]
+    relationships, links = _schema_links(payload["schema"])
+    instance, related = _convert_split(
+        payload, "predict", relationships=relationships, links=links)
+    if target in instance.stypes:
         raise ValueError("Prediction inputs must not contain the target")
-    return dict(x_context=instances["context"].drop_columns(target),
-                y_context=instances["context"][[target]],
-                x_query=instances["predict"],
-                related_context_tables=related["context"],
-                related_query_tables=related["predict"])
+    return dict(x_query=instance,
+                related_query_tables=related)
+
+
+def arrow_to_sdm(batch):
+    """Return the one-shot KumoRelational arguments from one retained batch."""
+    payload = batch.as_arrow_request()
+    if not {"context", "predict"} <= payload.keys():
+        raise ValueError("SDM prediction needs both context and predict splits")
+    target = payload["task"]["target"]["column_name"]
+    relationships, links = _schema_links(payload["schema"])
+    ctx_instance, ctx_related = _convert_split(
+        payload, "context", relationships=relationships, links=links)
+    pred_instance, pred_related = _convert_split(
+        payload, "predict", relationships=relationships, links=links)
+    if target in pred_instance.stypes:
+        raise ValueError("Prediction inputs must not contain the target")
+    return dict(x_context=ctx_instance.drop_columns(target),
+                y_context=ctx_instance[[target]],
+                x_query=pred_instance,
+                related_context_tables=ctx_related,
+                related_query_tables=pred_related)
