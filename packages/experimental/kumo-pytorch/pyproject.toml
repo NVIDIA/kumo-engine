@@ -34,7 +34,7 @@ dependencies = [
   "numpy>=1.26,<3",
   "pyarrow>=15,<27",
   "tokenizers>=0.21.0,<1",
-  "torch>=2.7,<3",
+  "torch>=2.7,<2.16",
 ]
 urls = {Homepage = "https://github.com/NVIDIA/kumo-engine/tree/main/packages/experimental/kumo-pytorch", Issues = "https://github.com/NVIDIA/kumo-engine/issues", Repository = "https://github.com/NVIDIA/kumo-engine"}
 
