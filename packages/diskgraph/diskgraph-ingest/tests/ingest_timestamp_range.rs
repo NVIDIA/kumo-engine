@@ -112,7 +112,7 @@ fn check_string_timestamp_filtering(col_stats: bool) -> Result<()> {
                 "fkeys": [{
                     "src_column": "hub_id",
                     "dst_table": "Hub",
-                    "forward": {"time": {"table": "Events", "column": "ts", "unit": "s"}}
+                    "reverse": {"time": {"table": "Events", "column": "ts", "unit": "s"}}
                 }]
             },
             {
@@ -262,7 +262,7 @@ fn test_date32_out_of_range_drops_rows() -> Result<()> {
                 "fkeys": [{
                     "src_column": "hub_id",
                     "dst_table": "Hub",
-                    "forward": {"time": {"table": "Events", "column": "ts", "unit": "days"}}
+                    "reverse": {"time": {"table": "Events", "column": "ts", "unit": "days"}}
                 }]
             }
         ]
@@ -524,7 +524,7 @@ fn test_time64_microsecond_create_time_does_not_drop_rows() -> Result<()> {
                 "fkeys": [{
                     "src_column": "hub_id",
                     "dst_table": "Hub",
-                    "forward": {"time": {"table": "Events", "column": "ts", "unit": "s"}}
+                    "reverse": {"time": {"table": "Events", "column": "ts", "unit": "s"}}
                 }]
             }
         ]
