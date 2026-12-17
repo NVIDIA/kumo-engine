@@ -313,6 +313,16 @@ past an `EventSpec` limit, aren't listed as excluded. DiskGraph applies
 `max_events` while reading, so with `output_format="model"` it lists no events
 dropped by that limit. Keyless row IDs differ between engines.
 
+[What-if variants](06-inference-and-serving.md#what-if-variants-of-one-request)
+(`Task.perturb`, `ServingAssembler.perturb`) rebuild each variant in Python with
+the in-memory sample builder, one request per call, at about a millisecond or
+more per variant. They don't support graph neighborhoods or candidate sets.
+`Task.perturb` needs a clock on every table a relation path reaches, to find the
+rows a request may read. It refuses a relation path of more than one relation,
+and an edit to the request's own row that links it through a relation whose
+other side isn't a primary key, since it can't find those rows by key; use
+`ServingAssembler.perturb` with the rows for both.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

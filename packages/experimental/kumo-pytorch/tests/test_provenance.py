@@ -384,3 +384,11 @@ def test_mixed_binary_keys_are_hex_strings(tmp_path):
     orders = {bytes.fromhex(row["key"]) for row in rows if row["table"] == "orders"}
     assert orders <= {f"o{i}".encode() for i in range(8)} and orders
     assert {row["key"] for row in rows if row["table"] == "visits"} <= {"100", "101", "102"}
+
+
+def test_a_batch_without_events_has_empty_provenance():
+    dataset, anchors, bound = _binding("in_memory", Path("unused"))
+    with api.prepare(_contract(), dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            (batch,) = task.request_batches([api.SampleRequest("early", 2, 5)], provenance=True)
+    assert batch.metadata["provenance"].events["history"].num_rows == 0

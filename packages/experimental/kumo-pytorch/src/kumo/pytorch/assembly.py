@@ -270,6 +270,8 @@ def _typed_keys(origin: _RowOrigin, take: np.ndarray | None, types: Sequence[Any
         keys = pa.concat_arrays(parts) if len(parts) > 1 else parts[0]
         return keys if take is None else pc.take(keys, pa.array(take))
     rows = np.arange(len(origin.owners)) if take is None else take
+    if not types:
+        return pa.array([], type=pa.null())
     if not mixed:
         return pa.array([origin.keys[row] for row in rows.tolist()], type=types[0])
     codes = origin.components[rows]
