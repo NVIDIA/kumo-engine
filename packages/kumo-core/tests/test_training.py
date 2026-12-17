@@ -17,7 +17,11 @@ import pytest
 from kumo_core.artifacts import VitalArtifactSources
 from kumo_core.errors import TrainingValidationError
 from kumo_core.io.json import load_json, save_json
-from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
+from kumo_core.model_plan import (
+    GNNModelPlan,
+    GraphTransformerModelPlan,
+    ModelPlan,
+)
 from kumo_core.resolved_task import (
     ResolvedNumericalTask,
     ResolvedTaskGraph,
@@ -343,14 +347,17 @@ def test_warm_start_from_gnn_replaces_graph_transformer_destination(
         GraphTransformerModelPlan()
     ]
 
-    run_callable_training(
-        training_input,
-        bindings=make_bindings(task, auto_trainer, calls, monkeypatch),
-    )
+    bindings = make_bindings(task, auto_trainer, calls, monkeypatch)
+    source = ModelPlan()
+    source.model_architecture.model = [GNNModelPlan()]
+    monkeypatch.setattr(automl_runtime, "load_json", lambda path, cls: source)
+
+    run_callable_training(training_input, bindings=bindings)
 
     assert auto_trainer.run_calls
-    assert training_input.model_plan.model_architecture == (
-        ModelPlan().model_architecture)
+    assert training_input.model_plan.model_architecture.model == [
+        GNNModelPlan()
+    ]
 
 
 def test_graph_transformer_guard_follows_the_enable_flag(monkeypatch):
