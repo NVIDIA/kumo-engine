@@ -150,7 +150,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`ShiftTime`](artifacts-and-serving.md#shifttime) | `kumo.pytorch` | Move rows in time by changing their table's clock column. |
 | [`InsertRow`](artifacts-and-serving.md#insertrow) | `kumo.pytorch` | Add a row. Columns left out are `None`; the primary key is required. |
 | [`Baselines`](artifacts-and-serving.md#baselines) | `kumo.pytorch` | Named baselines per source column and per input field, for one task or artifact. |
-| [`Marginal`](artifacts-and-serving.md#marginal) | `kumo.pytorch` | A value drawn from the column over the fit period, never after the anchor's as-of time. |
+| [`Marginal`](artifacts-and-serving.md#marginal) | `kumo.pytorch` | A value drawn from the column over the fit split, never after the anchor's as-of time. |
 | [`Reference`](artifacts-and-serving.md#reference) | `kumo.pytorch` | A value the caller gives, of the column's declared type. |
 | [`Missing`](artifacts-and-serving.md#missing) | `kumo.pytorch` | `None`: the encoder's missing ID or an invalid value, as for a stored null. |
 | [`Mask`](artifacts-and-serving.md#mask) | `kumo.pytorch` | The field's mask ID, or its unknown ID when it has no mask ID (encoded level). |

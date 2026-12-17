@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import subprocess
 import sys
@@ -165,28 +166,112 @@ def test_marginal_draws_stop_at_the_background_cutoff(engine, tmp_path):
 
 def test_marginal_draws_are_reproducible(tmp_path):
     plan, anchors = _task("in_memory", tmp_path)
-    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
-        artifact = task.to_artifact().with_background(task.background(2, seed=5))
-    artifact.save(tmp_path / "artifact")
-    loaded = api.Artifact.load(tmp_path / "artifact")
     columns = {("orders", "value"): api.Marginal(), ("orders", "kind"): api.Marginal()}
     dataset = _dataset("in_memory", tmp_path)
     request = api.SampleRequest("a", 1, AT)
     cells = [(table, f"o{key}", column) for key in range(5) for table, column in columns]
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        artifact = task.to_artifact().with_background(task.background(2, seed=5))
+        artifact.save(tmp_path / "artifact")
+        loaded = api.Artifact.load(tmp_path / "artifact")
 
-    def draws(source, order):
-        baselines = api.Baselines(
-            source, columns, dataset=dataset, seed=7, background=source.background
+        def draws(source, order):
+            baselines = api.Baselines(
+                source,
+                columns,
+                dataset=dataset,
+                seed=7,
+                background=artifact.background,
+                population=task,
+            )
+            return {cell: baselines.value(request, *cell, draw=d) for cell in order for d in (0, 1)}
+
+        before = draws(artifact, cells)
+        assert draws(loaded, cells[::-1]) == before
+        assert draws(loaded, cells) == before
+        assert draws(task, cells) == before
+        other = api.Baselines(loaded, columns, dataset=dataset, seed=8, population=task)
+        assert {cell: other.value(request, *cell) for cell in cells} != {
+            cell: before[cell] for cell in cells
+        }
+        with pytest.raises(ValueError, match="pass population="):
+            api.Baselines(loaded, columns, dataset=dataset)
+
+
+def _split_anchors(engine: str, tmp_path: Path) -> api.AnchorTable:
+    """User 1 at 25 trains; user 2 at 100 is held out."""
+    rows = [{"id": 1, "at": 25, "split": "train"}, {"id": 2, "at": 100, "split": "test"}]
+    if engine == "in_memory":
+        return api.AnchorTable(api.InMemoryRows(rows), "id", "at", split="split")
+    path = tmp_path / "split-anchors.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), path)
+    return api.AnchorTable(api.Parquet(str(path)), "id", "at", split="split")
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_marginal_draws_come_only_from_rows_the_fit_split_reads(engine, tmp_path):
+    """Held-out users' rows, and the fit anchors' rows after their as-of, are never drawn."""
+    plan, _ = _task(engine, tmp_path)
+    raw = TABLES["orders"].to_pylist()  # as stored, for either engine
+
+    def fit_values(at: int) -> set:  # rows training user 1 reads at 25, dated by ``at``
+        return {r["value"] for r in raw if r["user"] == 1 and r["time"].timestamp() <= min(25, at)}
+
+    with plan, plan.materialize(_split_anchors(engine, tmp_path), fit_split="train") as task:
+        background = task.background()
+        artifact = task.to_artifact().with_background(background)
+        sources = [
+            api.Baselines(
+                task, {("orders", "value"): api.Marginal()}, dataset=_dataset(engine, tmp_path)
+            ),
+            api.Baselines(
+                artifact,
+                {("orders", "value"): api.Marginal()},
+                dataset=_dataset(engine, tmp_path),
+                background=background,
+                population=task,
+            ),
+        ]
+        within = api.Baselines(
+            task,
+            {("orders", "value"): api.Marginal(within="kind")},
+            dataset=_dataset(engine, tmp_path),
         )
-        return {cell: baselines.value(request, *cell, draw=d) for cell in order for d in (0, 1)}
+    assert fit_values(AT) == {0.0, 1.0} and fit_values(15) == {0.0}
+    for baselines in sources:
+        for user in (1, 2):
+            for at in (AT, 15):
+                request = api.SampleRequest("r", user, at)
+                drawn = {
+                    baselines.value(request, "orders", "o0", "value", draw=d) for d in range(200)
+                }
+                assert drawn == fit_values(at), (user, at)
+        assert baselines.record()["cutoff"].to_pylist() == [25]
+    # o5 has kind "a", as o0 does; o1 has kind "b". Only o0 is an "a" the fit split reads.
+    request = api.SampleRequest("r", 2, AT)
+    assert {within.value(request, "orders", "o5", "value", draw=d) for d in range(50)} == {0.0}
+    assert {within.value(request, "orders", "o4", "value", draw=d) for d in range(50)} == {1.0}
 
-    before = draws(artifact, cells)
-    assert draws(loaded, cells[::-1]) == before
-    assert draws(loaded, cells) == before
-    other = api.Baselines(loaded, columns, dataset=dataset, seed=8)
-    assert {cell: other.value(request, *cell) for cell in cells} != {
-        cell: before[cell] for cell in cells
-    }
+
+def test_reference_times_and_unusual_values_are_recorded_as_tagged_json(tmp_path):
+    plan, anchors = _task("in_memory", tmp_path)
+    when = dt.datetime(1970, 1, 1, 0, 0, 30, tzinfo=dt.UTC)
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        baselines = api.Baselines(
+            task,
+            {
+                ("orders", "time"): api.Reference(when),
+                ("orders", "kind"): api.Reference("a"),
+                ("orders", "value"): api.Reference(float("nan")),
+            },
+        )
+        request = api.SampleRequest("a", 1, AT)
+        changed = baselines.edits(request, [("orders", "o0", "time"), ("orders", "o0", "kind")])
+        (batch,) = task.perturb(request, [list(changed.edits)])
+    assert changed.edits[0] == api.SetCell("orders", "o0", "time", when)
+    assert batch.metadata["edits"]["applied"].to_pylist() == [True, True]
+    values = [json.loads(text) for text in baselines.record()["value"].to_pylist()]
+    assert values == [{"$timestamp": when.isoformat()}, "a", {"$float": "nan"}]
 
 
 @pytest.mark.parametrize("engine", ENGINES)

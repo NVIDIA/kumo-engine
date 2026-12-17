@@ -59,8 +59,9 @@ Files: `contract.json`; `fitted-state.json` (fitted values, the
 fingerprints the state was fitted for, and the `fit` record);
 `task.json` (fingerprints and output schema); `manifest.json`
 (summaries, fingerprints and digests); with a background,
-`background.json`. The digests catch files not written together;
-they are not a signature.
+`background.json`. Saving over an earlier artifact removes its
+`background.json` when this one has none; other files are left alone.
+The digests catch files not written together; they are not a signature.
 
 #### `Artifact.load`
 
@@ -480,6 +481,7 @@ class Baselines(
     dataset: Any = None,
     seed: int = 0,
     background: Background | None = None,
+    population: Any = None,
 )
 ```
 
@@ -491,11 +493,18 @@ Source columns, keyed `(table, column)`, take `Marginal`, `Reference` or
 for a field that no `MaskedValuesTarget` of the contract masks warns with
 `MaskBaselineWarning`: the model may never have seen that ID.
 
-`Marginal` draws are a function of the seed, the request's entity and
-as-of time, the cell and `draw`, so they do not depend on call order and
-repeat across processes for the same data. The pool of each column is read
-once from `dataset`, sorted by clock, and each draw is a binary search for
-the as-of time plus one hashed index.
+`Marginal` draws come only from the fit split: the rows that the anchors
+of the split the inputs were fitted on may read, each up to its own as-of
+time, along the sample's relation paths (without window starts, row limits
+or filters, as `Task.perturb` reads rows), and no later than the split's
+latest as-of time. `population`, a `Task` over those anchors, finds the
+rows through its engine once, when `Baselines` is made; values are read
+from `dataset`.
+
+Draws are a function of the seed, the request's entity and as-of time,
+the cell and `draw`, so they do not depend on call order and repeat
+across processes for the same data and anchors. Each draw is a binary
+search for the as-of time plus one hashed index.
 
 **Parameters**
 
@@ -504,7 +513,8 @@ the as-of time plus one hashed index.
 - `fields`: `(input, field)` to `Mask`.
 - `dataset`: the `Dataset` `Marginal` draws from; required when one is used.
 - `seed`: seeds `Marginal` draws.
-- `background`: a `Background`; its cutoff bounds `Marginal` draws, and its fingerprint is recorded.
+- `background`: a `Background`; its cutoff, when earlier than the fit split's, bounds `Marginal` draws, and its fingerprint is recorded.
+- `population`: the `Task` whose fit-split anchors `Marginal` draws from; defaults to `source` when it is a `Task`, and is required for an `Artifact`. Its inputs must be the source's.
 
 #### `Baselines.mask_id`
 
@@ -556,9 +566,10 @@ Which baseline each column and field uses, as an Arrow table.
 One row per source column (`level="source"`, with `table` and
 `column`) and per input field (`level="encoded"`, with `input`,
 `field`, the `id` and its `role`, and `trained_with_mask`).
-`value` is a `Reference` value as JSON text, `within` a `Marginal`
-group column. Every row carries the
-`seed`, the Marginal `cutoff` (epoch seconds) and the `background`
+`value` is a `Reference` value as JSON text (a time, date, bytes,
+decimal or non-finite float as `encoding.json_value` tags it),
+`within` a `Marginal` group column. Every row carries the `seed`,
+the Marginal `cutoff` (epoch seconds) and the `background`
 fingerprint. `columns` limits the source rows; fields are always listed.
 
 ### `Marginal`
@@ -569,11 +580,12 @@ fingerprint. `columns` limits the source rows; fields are always listed.
 class Marginal(within: str | None = None)
 ```
 
-A value drawn from the column over the fit period, never after the anchor's as-of time.
+A value drawn from the column over the fit split, never after the anchor's as-of time.
 
-Draws come from the table's rows whose clock is at or before both the
-anchor's as-of time and the fit cutoff (the background's, when given); a
-non-temporal table's rows are all eligible. Nulls are drawn like any value.
+Draws come from the rows the fit split's anchors may read, each up to its
+own as-of time (see `Baselines`), whose clock is also at or before both
+the explained anchor's as-of time and the fit cutoff (or the background's,
+when earlier). Nulls are drawn like any value.
 
 **Parameters**
 

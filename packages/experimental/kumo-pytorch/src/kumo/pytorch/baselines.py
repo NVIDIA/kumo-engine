@@ -22,7 +22,7 @@ import hashlib
 import json
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -49,11 +49,12 @@ _BACKGROUND_VERSION = 1
 
 @dataclass(frozen=True)
 class Marginal:
-    """A value drawn from the column over the fit period, never after the anchor's as-of time.
+    """A value drawn from the column over the fit split, never after the anchor's as-of time.
 
-    Draws come from the table's rows whose clock is at or before both the
-    anchor's as-of time and the fit cutoff (the background's, when given); a
-    non-temporal table's rows are all eligible. Nulls are drawn like any value.
+    Draws come from the rows the fit split's anchors may read, each up to its
+    own as-of time (see `Baselines`), whose clock is also at or before both
+    the explained anchor's as-of time and the fit cutoff (or the background's,
+    when earlier). Nulls are drawn like any value.
 
     :param within: a column of the same table; draws come only from rows with
         the edited row's value in it (for example the same segment). Needs a
@@ -168,6 +169,17 @@ def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
+def _value_text(value: Any) -> str:
+    """A baseline value as JSON; values JSON has no type for are tagged."""
+
+    from kumo.pytorch.encoding import json_value
+
+    try:
+        return json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError):
+        return _json(json_value(value))
+
+
 def _scalar(value: Any) -> Any:
     """A JSON form that reads back to the same Python value and type."""
 
@@ -209,19 +221,17 @@ def _unscalar(value: Any) -> Any:
 def draw_background(task: Any, size: int, seed: int, split: Any) -> Background:
     """``size`` anchors of ``split`` (default: the inputs' fit split), drawn with ``seed``."""
 
-    from kumo.pytorch.anchors import ALL_ANCHORS, describe_selection, split_selection
+    from kumo.pytorch.anchors import describe_selection, split_selection
 
     if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
         raise ValueError("background size must be a positive integer")
     if split is None:
-        record = task.fitted_state.fit.get("inputs")
-        if record is None:
+        split = _fit_split(task.fitted_state)
+        if split is None:
             raise ValueError(
                 "this task's inputs were not fitted here, so it does not know their fit "
                 "split; pass split="
             )
-        named = record["fit_split"]
-        split = ALL_ANCHORS if named == "ALL_ANCHORS" else set(named)
     selection = split_selection(split)
     anchors = task._anchors
     population = anchors.count(selection)
@@ -239,24 +249,133 @@ def draw_background(task: Any, size: int, seed: int, split: Any) -> Background:
         )
         for request in anchors.fetch(selection, [int(position) for position in positions])
     )
-    cutoff = None
-    if task.contract.requires_anchor_time:
-        latest = getattr(anchors, "latest_time", None)
-        if latest is not None:
-            cutoff = cutoff_to_epoch(latest(selection))
-        else:
-            cutoff = max(
-                cutoff_to_epoch(request.as_of_time)
-                for start in range(0, population, 4096)
-                for request in anchors.fetch(selection, range(start, min(start + 4096, population)))
-            )
     return Background(
         requests=requests,
         seed=seed,
         split=describe_selection(selection),
         population=population,
-        cutoff=cutoff,
+        cutoff=_latest(task, selection, population),
         input_fingerprint=task.contract.input_fingerprint,
+    )
+
+
+def _fit_split(fitted_state: Any) -> Any:
+    """The split selection the inputs were fitted on, or ``None`` when not recorded."""
+
+    from kumo.pytorch.anchors import ALL_ANCHORS
+
+    record = fitted_state.fit.get("inputs")
+    if record is None:
+        return None
+    named = record["fit_split"]
+    return ALL_ANCHORS if named == "ALL_ANCHORS" else set(named)
+
+
+def _latest(task: Any, selection: Any, population: int) -> int | None:
+    """The latest as-of time in ``selection``, in epoch seconds; ``None`` when not temporal."""
+
+    if not task.contract.requires_anchor_time:
+        return None
+    anchors = task._anchors
+    latest = getattr(anchors, "latest_time", None)
+    if latest is not None:
+        return cutoff_to_epoch(latest(selection))
+    return max(
+        cutoff_to_epoch(request.as_of_time)
+        for start in range(0, population, 4096)
+        for request in anchors.fetch(selection, range(start, min(start + 4096, population)))
+    )
+
+
+@dataclass(frozen=True)
+class _Population:
+    """Keys of the rows the fit split's anchors may read, per table, and its cutoff."""
+
+    keys: Mapping[str, frozenset]
+    cutoff: int | None
+
+
+def fit_population(task: Any, split: Any, tables: Iterable[str]) -> _Population:
+    """The rows of ``tables`` that ``split``'s anchors in ``task`` may read.
+
+    A row counts when one of the split's anchors reads it along the sample's
+    relation paths up to the anchor's as-of time, without window starts, row
+    limits or filters, as `Task.perturb` fetches rows. Reads only grow with
+    the as-of time, so each entity is read once, at its latest anchor.
+    """
+
+    from kumo.pytorch.anchors import describe_selection, split_selection
+    from kumo.pytorch.contract.dtypes import DType
+    from kumo.pytorch.contract.sample import (
+        Constant,
+        EventSpec,
+        Rows,
+        SampleSpec,
+        TimeWindow,
+        destination_table,
+    )
+    from kumo.pytorch.edits import _read_paths
+
+    selection = split_selection(split)
+    anchors = task._anchors
+    count = anchors.count(selection)
+    if count == 0:
+        raise ValueError(
+            f"the population task holds no anchors of the fit split {describe_selection(selection)}"
+        )
+    latest: dict[Any, tuple[int, SampleRequest]] = {}
+    for start in range(0, count, 4096):
+        for request in anchors.fetch(selection, range(start, min(start + 4096, count))):
+            epoch = -1 if request.as_of_time is None else cutoff_to_epoch(request.as_of_time)
+            known = latest.get(request.entity_id)
+            if known is None or epoch > known[0]:
+                latest[request.entity_id] = (epoch, request)
+    contract = task.contract
+    schema, sample = contract.schema, contract.sample
+    definitions = {table.name: table for table in schema.tables}
+    entity = sample.entity.table
+    wanted = set(tables)
+    keys: dict[str, set] = {table: set() for table in wanted}
+    if entity in keys:
+        keys[entity].update(latest)
+    fetches: dict[str, EventSpec] = {}
+    names: dict[str, str] = {}
+    for path, columns in _read_paths(sample).items():
+        for depth in range(1, len(path) + 1):
+            prefix = path[:depth]
+            table = definitions[destination_table(schema, entity, prefix)]
+            if table.name not in wanted:
+                continue
+            final = depth == len(path)
+            for column in sorted(columns, key=str) if final else (None,):
+                column = column or table_clock(table)
+                if column is None:
+                    raise ValueError(
+                        f"Marginal needs a clock on table {table.name!r} to find the rows "
+                        f"relation path {list(prefix)} reaches"
+                    )
+                name = f"{len(fetches)}"
+                names[name] = table.name
+                fetches[name] = EventSpec(
+                    Rows(
+                        prefix, time=TimeWindow(column, None, 0 if final else None), distinct=True
+                    ),
+                    {"_": Constant(None, DType("int64"))},
+                )
+    if fetches:
+        source = task._assembler._source
+        spec = SampleSpec(sample.entity, events=fetches)
+        requests = [
+            replace(request, targets=(), candidates={}) for _epoch, request in latest.values()
+        ]
+        for start in range(0, len(requests), 1024):
+            for built in source.build(spec, requests[start : start + 1024]):
+                for event in built.history.events:
+                    if event.key is not None:
+                        keys[names[event.source]].add(event.key)
+    return _Population(
+        {table: frozenset(found) for table, found in keys.items()},
+        _latest(task, selection, count),
     )
 
 
@@ -285,19 +404,29 @@ class Baselines:
     for a field that no `MaskedValuesTarget` of the contract masks warns with
     `MaskBaselineWarning`: the model may never have seen that ID.
 
-    `Marginal` draws are a function of the seed, the request's entity and
-    as-of time, the cell and ``draw``, so they do not depend on call order and
-    repeat across processes for the same data. The pool of each column is read
-    once from ``dataset``, sorted by clock, and each draw is a binary search for
-    the as-of time plus one hashed index.
+    `Marginal` draws come only from the fit split: the rows that the anchors
+    of the split the inputs were fitted on may read, each up to its own as-of
+    time, along the sample's relation paths (without window starts, row limits
+    or filters, as `Task.perturb` reads rows), and no later than the split's
+    latest as-of time. ``population``, a `Task` over those anchors, finds the
+    rows through its engine once, when `Baselines` is made; values are read
+    from ``dataset``.
+
+    Draws are a function of the seed, the request's entity and as-of time,
+    the cell and ``draw``, so they do not depend on call order and repeat
+    across processes for the same data and anchors. Each draw is a binary
+    search for the as-of time plus one hashed index.
 
     :param source: a `Task` or `Artifact`.
     :param columns: ``(table, column)`` to a source-level baseline.
     :param fields: ``(input, field)`` to `Mask`.
     :param dataset: the `Dataset` `Marginal` draws from; required when one is used.
     :param seed: seeds `Marginal` draws.
-    :param background: a `Background`; its cutoff bounds `Marginal` draws, and
-        its fingerprint is recorded.
+    :param background: a `Background`; its cutoff, when earlier than the fit
+        split's, bounds `Marginal` draws, and its fingerprint is recorded.
+    :param population: the `Task` whose fit-split anchors `Marginal` draws
+        from; defaults to ``source`` when it is a `Task`, and is required for
+        an `Artifact`. Its inputs must be the source's.
     """
 
     def __init__(
@@ -309,7 +438,10 @@ class Baselines:
         dataset: Any = None,
         seed: int = 0,
         background: Background | None = None,
+        population: Any = None,
     ) -> None:
+        from kumo.pytorch.task import Task
+
         self._contract = source.contract
         self._state = source.fitted_state._input_state
         if background is not None and background.input_fingerprint != (
@@ -330,12 +462,41 @@ class Baselines:
                     "Marginal, Reference or Missing under columns="
                 )
             self._fields[(name, field_name)] = self._mask(name, field_name)
-        if dataset is None and any(isinstance(b, Marginal) for b in self._columns.values()):
+        marginal = {table for (table, _), b in self._columns.items() if isinstance(b, Marginal)}
+        if dataset is None and marginal:
             raise ValueError("Marginal baselines draw from data: pass dataset=")
         self._dataset = dataset
         self.seed = int(seed)
         self.background = background
         self._pools: dict[tuple[str, str, str | None], tuple[dict, dict | None]] = {}
+        self._population: _Population | None = None
+        if population is None and isinstance(source, Task):
+            population = source
+        if marginal:
+            self._population = self._fit_population(source, population, marginal)
+        cutoffs = [
+            item.cutoff
+            for item in (self._population, background)
+            if item is not None and item.cutoff is not None
+        ]
+        self._cutoff = min(cutoffs) if cutoffs else None
+
+    def _fit_population(self, source: Any, population: Any, tables: set[str]) -> _Population:
+        from kumo.pytorch.task import Task
+
+        if not isinstance(population, Task):
+            raise ValueError(
+                "Marginal draws come from the rows the fit split reads: pass population=, "
+                "a Task over the anchors the inputs were fitted on"
+            )
+        if population.contract.input_fingerprint != self._contract.input_fingerprint:
+            raise ValueError("population is a task for a contract with other inputs")
+        split = _fit_split(source.fitted_state)
+        if split is None:
+            split = _fit_split(population.fitted_state)
+        if split is None:
+            raise ValueError("the fitted state does not record the split its inputs were fit on")
+        return fit_population(population, split, tables)
 
     def _check_column(self, table: str, column: str, baseline: Any) -> Baseline:
         definition = self._tables.get(table)
@@ -355,6 +516,26 @@ class Baselines:
         if column == definition.primary_key:
             raise ValueError(f"{where}: {table}.{column} is the primary key")
         value = baseline.value if isinstance(baseline, Reference) else None
+        if isinstance(baseline, Marginal):
+            from kumo.pytorch.contract.sample import destination_table
+            from kumo.pytorch.edits import _read_paths
+
+            if definition.primary_key is None:
+                raise ValueError(
+                    f"{where}: Marginal needs {table!r} to have a primary key, to tell which "
+                    "rows the fit split reads"
+                )
+            entity = self._contract.sample.entity.table
+            related = {
+                destination_table(self._contract.schema, entity, path[:depth])
+                for path in _read_paths(self._contract.sample)
+                for depth in range(1, len(path) + 1)
+            }
+            if table != entity and table not in related:
+                raise ValueError(
+                    f"{where}: Marginal draws from rows the sample reads along its relation "
+                    f"paths, and it reads no rows of {table!r} that way"
+                )
         if isinstance(baseline, Marginal) and baseline.within is not None:
             if baseline.within not in definition.columns or baseline.within == column:
                 raise ValueError(f"{where}: within must name another column of {table!r}")
@@ -486,6 +667,7 @@ class Baselines:
         pool = self._pools.get((table, column, within))
         if pool is None:
             import pyarrow as pa
+            import pyarrow.compute as pc
 
             definition = self._tables[table]
             clock = table_clock(definition)
@@ -499,14 +681,19 @@ class Baselines:
             )
             order = [(key, "ascending")] if key else []
             data = data.append_column("_row", pa.array(np.arange(len(data))))
+            assert self._population is not None
+            fit = list(self._population.keys[table])
+            keep = pc.is_in(data[key], value_set=pa.array(fit, data[key].type))
+            keep = keep.to_numpy(zero_copy_only=False).astype(bool)
             if clock is not None:
                 stored = _read_columns(self._dataset, definition, [clock], typed=False)[clock]
-                seconds, keep = _epoch_seconds(stored.combine_chunks())
-                cutoff = None if self.background is None else self.background.cutoff
-                if cutoff is not None:
-                    keep &= seconds <= cutoff
-                data = data.append_column("_clock", pa.array(seconds)).filter(pa.array(keep))
+                seconds, valid = _epoch_seconds(stored.combine_chunks())
+                keep &= valid
+                if self._cutoff is not None:
+                    keep &= seconds <= self._cutoff
+                data = data.append_column("_clock", pa.array(seconds))
                 order = [("_clock", "ascending"), *order]
+            data = data.filter(pa.array(keep))
             data = data.sort_by([*order, ("_row", "ascending")])
             clocks = (
                 data["_clock"].to_numpy() if clock is not None else np.zeros(len(data), np.int64)
@@ -531,9 +718,10 @@ class Baselines:
         One row per source column (``level="source"``, with ``table`` and
         ``column``) and per input field (``level="encoded"``, with ``input``,
         ``field``, the ``id`` and its ``role``, and ``trained_with_mask``).
-        ``value`` is a `Reference` value as JSON text, ``within`` a `Marginal`
-        group column. Every row carries the
-        ``seed``, the Marginal ``cutoff`` (epoch seconds) and the ``background``
+        ``value`` is a `Reference` value as JSON text (a time, date, bytes,
+        decimal or non-finite float as `encoding.json_value` tags it),
+        ``within`` a `Marginal` group column. Every row carries the ``seed``,
+        the Marginal ``cutoff`` (epoch seconds) and the ``background``
         fingerprint. ``columns`` limits the source rows; fields are always listed.
         """
 
@@ -541,7 +729,7 @@ class Baselines:
 
         rows = []
         chosen = self._columns if columns is None else {key: self._columns[key] for key in columns}
-        cutoff = None if self.background is None else self.background.cutoff
+        cutoff = self._cutoff
         background = None if self.background is None else self.background.fingerprint
         for (table, column), baseline in chosen.items():
             rows.append(
@@ -550,7 +738,9 @@ class Baselines:
                     "table": table,
                     "column": column,
                     "baseline": type(baseline).__name__,
-                    "value": _json(baseline.value) if isinstance(baseline, Reference) else None,
+                    "value": _value_text(baseline.value)
+                    if isinstance(baseline, Reference)
+                    else None,
                     "within": baseline.within if isinstance(baseline, Marginal) else None,
                 }
             )

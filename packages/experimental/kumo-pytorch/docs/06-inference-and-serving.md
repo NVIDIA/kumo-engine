@@ -825,7 +825,7 @@ each source column a baseline with `Baselines`:
 
 | Baseline | Value | Level |
 | --- | --- | --- |
-| `Marginal()` | Drawn from the column's rows dated at or before both the request's cutoff and the end of training | Source row, as `SetCell` |
+| `Marginal()` | Drawn from the column's rows the training anchors read, dated at or before both the request's cutoff and the end of training | Source row, as `SetCell` |
 | `Marginal(within="col")` | Same, from rows sharing the edited row's value of `col` | Source row, as `SetCell` |
 | `Reference(value)` | The value you give | Source row, as `SetCell` |
 | `Missing()` | `None`: the missing ID or an invalid value | Source row, as `SetCell` |
@@ -835,9 +835,13 @@ Source baselines become `SetCell` edits for `perturb`, so the purchase count, th
 window and the encoders see them exactly as they would see stored data.
 `task.background(size, seed=...)` draws a fixed sample of training anchors (by
 default from the split the inputs were fitted on), and `with_background` stores
-it in the artifact, so a later process explains against the same anchors. The
-background also bounds `Marginal` draws at its latest cutoff, so no draw comes
-from after training:
+it in the artifact, so a later process explains against the same anchors.
+
+`Marginal` draws come only from the split the inputs were fitted on: the rows
+its anchors read, each up to its own as-of time, and none after the split's
+latest as-of time, so no held-out entity's rows and nothing after training. A
+task over the training anchors finds those rows once, through its engine; on a
+task it is the task itself, and for an artifact you pass it as `population=`:
 
 ```python
 from shop import TRAIN_AT, anchors, dataset, tables
@@ -847,17 +851,18 @@ with kp.prepare(artifact.contract, data, kp.InMemoryEngine(), inference=True) as
     training = anchors(TRAIN_AT, split="train")
     with plan.materialize(training, fitted=artifact.fitted_state) as task:
         background = task.background(10, seed=0)
-artifact.with_background(background).save(workdir / "explained")
-explained = kp.Artifact.load(workdir / "explained")
+        artifact.with_background(background).save(workdir / "explained")
+        explained = kp.Artifact.load(workdir / "explained")
+        baselines = kp.Baselines(
+            explained,
+            {("users", "segment"): kp.Marginal(), ("purchases", "amount"): kp.Reference(0.0)},
+            dataset=data,
+            seed=0,
+            background=explained.background,
+            population=task,
+        )
 assert explained.background == background
 
-baselines = kp.Baselines(
-    explained,
-    {("users", "segment"): kp.Marginal(), ("purchases", "amount"): kp.Reference(0.0)},
-    dataset=data,
-    seed=0,
-    background=explained.background,
-)
 cells = [("users", 3, "segment")] + [
     ("purchases", row["purchase_id"], "amount") for row in by_time[-2:]
 ]
@@ -879,9 +884,10 @@ purchases amount Reference 0.0 1728000
 
 A `Marginal` draw depends only on the seed, the request, the cell and `draw=`
 (pass `draw=1, 2, ...` for more draws to average over), so it repeats in any
-process that reads the same data. `changed.record` (or `baselines.record()`) says which
-baseline each column used, with the seed, the cutoff and the background's
-fingerprint; keep it with the explanation.
+process that reads the same data and training anchors. `changed.record` (or
+`baselines.record()`) says which baseline each column used, with the seed, the
+cutoff and the background's fingerprint; keep it with the explanation. A
+`Reference` time, date, bytes or decimal value is recorded as tagged JSON.
 
 `Mask` is keyed by input field, since no stored value encodes to a mask ID. Use
 `mask_id` to put that ID in an encoded batch or embedding. A model only learns

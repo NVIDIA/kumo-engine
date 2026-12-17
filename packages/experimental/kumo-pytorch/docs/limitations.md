@@ -361,11 +361,14 @@ and what it reaches in only when the column refers to a primary key. Graph
 times are compared in whole seconds, as the in-memory engine compares them.
 
 [Baselines](06-inference-and-serving.md#baselines-for-explanations) are per
-source column or input field. `Marginal` reads the whole column from the
-`Dataset` (local Parquet or in-memory rows) once per `Baselines`, not through the
-engine; draws repeat only while the table's rows up to the cutoff are unchanged,
-and a non-temporal table has no cutoff. `Marginal(within=...)` groups by a
-column of the same table, not of a related one. `Mask` gives an ID; it does not
+source column or input field. `Marginal` reads the column from the `Dataset`
+(local Parquet or in-memory rows) once per `Baselines`, and finds which of its
+rows the fit split reads through the population task's engine, once per
+`Baselines`, with one build per training entity; draws repeat only while
+those rows are unchanged. It needs a table with a primary key, read along a
+relation path or as the entity table, not one reached only through a graph
+neighborhood; an artifact needs a task over its training anchors to draw from.
+`Marginal(within=...)` groups by a column of the same table, not of a related one. `Mask` gives an ID; it does not
 edit batches, and it warns from the contract's `MaskedValuesTarget`s alone, so a
 model pretrained with masking under another contract warns too. The background
 stores each anchor's sample ID, entity, cutoff and split, not its targets,

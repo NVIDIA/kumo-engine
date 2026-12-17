@@ -235,8 +235,9 @@ class Artifact:
         fingerprints the state was fitted for, and the ``fit`` record);
         ``task.json`` (fingerprints and output schema); ``manifest.json``
         (summaries, fingerprints and digests); with a background,
-        ``background.json``. The digests catch files not written together;
-        they are not a signature.
+        ``background.json``. Saving over an earlier artifact removes its
+        ``background.json`` when this one has none; other files are left alone.
+        The digests catch files not written together; they are not a signature.
         """
 
         identity = {"fingerprints": dict(self.fingerprints), "output_schema": self.output_schema}
@@ -253,6 +254,9 @@ class Artifact:
         for name, text in texts.items():
             if name != "manifest.json":
                 (output / name).write_text(text)
+        if self.background is None:
+            # A background an earlier save wrote here is not this artifact's.
+            (output / _BACKGROUND).unlink(missing_ok=True)
         (output / "manifest.json").write_text(
             _json_text({**self.manifest, ARTIFACT_DIGESTS: artifact_digests(texts)})
         )
