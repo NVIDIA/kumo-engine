@@ -119,6 +119,11 @@ def repr_to_object(object_str: str, classes: dict[str, Any]) -> Any:
 # there); this monkeypatch can be removed once that lands.
 api._NumNeighborsConfig = api.NumNeighborsConfig
 
+GRAPH_TRANSFORMER_ENABLED = False
+GRAPH_TRANSFORMER_UNSUPPORTED = (
+    "GraphTransformer models are not supported. Use GNNModelPlan in "
+    "'model_architecture.model' instead.")
+
 MIN_INFERRED_NUM_NEIGHBORS = 64
 MAX_INFERRED_NUM_NEIGHBORS = 512
 RHS_NUM_EMB_SIZE_LIMIT = (5_000_000, 64)
@@ -2090,9 +2095,22 @@ class GraphTransformerModelPlan(api.GraphTransformerModelPlan, PlanMixin):
             target_to_entity_paths,
             has_train_table_weight_col,
         )
-        errors.append(
-            ValueError("GraphTransformer models are not supported. Use "
-                       "GNNModelPlan in 'model_architecture.model' instead."))
+        if not GRAPH_TRANSFORMER_ENABLED:
+            errors.append(ValueError(GRAPH_TRANSFORMER_UNSUPPORTED))
+            return errors, warnings
+
+        for num_head in self.num_heads:
+            for channels in self.channels:
+                if channels % num_head != 0:
+                    errors.append(
+                        ValueError(f"'channels' must be divisible by "
+                                   f"'num_heads' (got {channels} and "
+                                   f"{num_head})"))
+
+        if task_type.is_link_pred:
+            errors.append(
+                ValueError("GraphTransformer models are not supported for "
+                           "Link Prediction tasks."))
         return errors, warnings
 
     @classmethod

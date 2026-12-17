@@ -13,6 +13,7 @@ from collections import defaultdict
 from collections.abc import Collection, Mapping
 from typing import Any, Protocol, get_args, get_type_hints
 
+import kumo_core.model_plan as core_model_plan
 from kumo_core.io.json import load_json
 from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 from kumo_core.types import TaskType
@@ -177,9 +178,10 @@ def validate_warm_start_task_type(
 
 def reject_graph_transformer_models(
     plan: ModelPlan,
-    message: str = ("GraphTransformer models are not supported. Use "
-                    "GNNModelPlan in 'model_architecture.model' instead."),
+    message: str = core_model_plan.GRAPH_TRANSFORMER_UNSUPPORTED,
 ) -> None:
+    if core_model_plan.GRAPH_TRANSFORMER_ENABLED:
+        return
     models = plan.model_architecture.model
     if isinstance(models, list) and any(
             isinstance(model, GraphTransformerModelPlan) for model in models):

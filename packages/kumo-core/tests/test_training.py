@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import kumo_core.training.orchestration as training_module
 import kumo_core.automl.runtime as automl_runtime
+import kumo_core.model_plan as core_model_plan
 from kumo_core.train.trainer import Trainer as CoreTrainer
 import pytest
 from kumo_core.artifacts import VitalArtifactSources
@@ -328,6 +329,17 @@ def test_callable_training_rejects_graph_transformer_plan(monkeypatch):
         )
 
     assert not any(call[0] == "publish" for call in calls)
+
+
+def test_graph_transformer_guard_follows_the_enable_flag(monkeypatch):
+    plan = ModelPlan()
+    plan.model_architecture.model = [GraphTransformerModelPlan()]
+
+    with pytest.raises(ValueError, match="GraphTransformer models are not"):
+        automl_runtime.reject_graph_transformer_models(plan)
+
+    monkeypatch.setattr(core_model_plan, "GRAPH_TRANSFORMER_ENABLED", True)
+    automl_runtime.reject_graph_transformer_models(plan)
 
 
 def test_failed_training_does_not_publish_artifacts(monkeypatch):
