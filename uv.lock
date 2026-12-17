@@ -3535,7 +3535,7 @@ requires-dist = [
     { name = "scikit-learn", specifier = ">=1.6.1" },
     { name = "sqlglot", specifier = "==30.17.*" },
     { name = "tabulate", specifier = ">=0.8.10,<1" },
-    { name = "torch", specifier = ">=2.7.0,<3" },
+    { name = "torch", specifier = ">=2.7.0,<2.16" },
     { name = "torch-geometric", specifier = ">=2.8.1,<3" },
     { name = "torchmetrics", specifier = "==1.8.1" },
     { name = "ty", marker = "extra == 'dev'", specifier = "==0.0.23" },
