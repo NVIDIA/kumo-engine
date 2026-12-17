@@ -400,7 +400,9 @@ candidates of a `CandidateSource` input instead.
 
 [Explanation records](06-inference-and-serving.md#explanation-records) store
 keys, times, labels and parameters in Parquet as tagged JSON text, so a query
-on a key decodes it first. `decode` turns a mix of key types into strings, and
+on a key decodes it first. A time with nanoseconds is kept as an Arrow
+`timestamp("ns", "UTC")` scalar, and one without a zone is read as UTC; a
+record's `units` must be contract `Unit` declarations. `decode` turns a mix of key types into strings, and
 records built from it keep those strings. An artifact holds one set of records,
 which `with_explanations` replaces; its digests catch files not written
 together, not a rewritten manifest. Weights are checked only when passed to

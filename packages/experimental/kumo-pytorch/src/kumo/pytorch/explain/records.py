@@ -39,21 +39,44 @@ VERSION = 1
 
 
 def _plain(value: Any) -> Any:
-    """NumPy, torch and pandas scalars as Python values, recursively."""
+    """NumPy, torch and pandas scalars as Python values, recursively.
 
+    Pandas and NumPy nulls (``NA``, ``NaT``) become ``None``. A time with
+    nanoseconds becomes an Arrow ``timestamp("ns", "UTC")`` scalar, the form the
+    package's tagged JSON keeps whole (a time without a zone is read as UTC);
+    other times become ``datetime``.
+    """
+
+    if type(value).__name__ in ("NAType", "NaTType"):
+        return None
     if isinstance(value, torch.Tensor):
         value = value.item() if value.ndim == 0 else value.tolist()
+    if isinstance(value, np.datetime64):
+        if np.isnat(value):
+            return None
+        nanos = int(value.astype("datetime64[ns]").astype(np.int64))
+        if nanos % 1000:
+            return _nanoseconds(nanos)
+        value = value.astype("datetime64[us]").item()
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, np.ndarray):
         value = value.tolist()
     if type(value).__name__ == "Timestamp" and hasattr(value, "to_pydatetime"):
+        if value.nanosecond:
+            return _nanoseconds(int(value.value))
         value = value.to_pydatetime()
     if isinstance(value, Mapping):
         return {_plain(key): _plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return tuple(_plain(item) for item in value)
     return value
+
+
+def _nanoseconds(value: int) -> Any:
+    import pyarrow as pa
+
+    return pa.scalar(value, pa.int64()).cast(pa.timestamp("ns", tz="UTC"))
 
 
 def _encoded(value: Any) -> Any:
@@ -118,7 +141,10 @@ class ModelIdentity:
     :param artifact: the artifact's ``artifact_fingerprint`` (its manifest).
     :param contract: `DataLoaderSpec.fingerprint`.
     :param inputs: `DataLoaderSpec.input_fingerprint`.
-    :param weights: `weights_fingerprint` of the model's state, or ``None``.
+    :param weights: `weights_fingerprint` of the model's state, or ``None``
+        for a model without one: an adapter needs only ``score``, so a model
+        served elsewhere or outside torch has no state to hash. A record
+        without it fails `Explanations.check` when weights are given.
     :param version: the ``kumo.pytorch`` version that wrote the record.
     """
 
@@ -323,7 +349,15 @@ class Explanation:
         object.__setattr__(self, "baselines", tuple(_canonical(dict(r)) for r in baselines))
         units = dict(self.units)
         if units:
+            from kumo.pytorch.contract.units import Unit
             from kumo.pytorch.units import units_fingerprint
+
+            wrong = sorted(name for name, unit in units.items() if not isinstance(unit, Unit))
+            if wrong:
+                raise TypeError(
+                    f"units {wrong} are not contract Unit declarations (kumo.pytorch.Unit); "
+                    "a record names the declarations its players come from"
+                )
 
             fingerprint = units_fingerprint(units)
             if self.units_fingerprint not in (None, fingerprint):
@@ -515,9 +549,9 @@ class Explanations(Sequence[Explanation]):
                             "field": a.field,
                             "index": list(a.index),
                             **{
-                                name: _text(getattr(a, name))
-                                if getattr(a, name) not in (None, ())
-                                else None
+                                name: None
+                                if _is_empty(name, getattr(a, name))
+                                else _text(getattr(a, name))
                                 for name in _TEXT_FIELDS
                             },
                         }
@@ -687,3 +721,9 @@ class Explanations(Sequence[Explanation]):
 
 def _empty(name: str) -> Any:
     return () if name in ("path", "keys") else None
+
+
+def _is_empty(name: str, value: Any) -> bool:
+    """Whether ``value`` is ``name``'s default, which Parquet stores as null."""
+
+    return value is None if name not in ("path", "keys") else value == ()

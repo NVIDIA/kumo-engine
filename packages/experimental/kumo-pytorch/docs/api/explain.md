@@ -706,7 +706,7 @@ Build it with `ModelIdentity.of`.
 - `artifact`: the artifact's `artifact_fingerprint` (its manifest).
 - `contract`: `DataLoaderSpec.fingerprint`.
 - `inputs`: `DataLoaderSpec.input_fingerprint`.
-- `weights`: `weights_fingerprint` of the model's state, or `None`.
+- `weights`: `weights_fingerprint` of the model's state, or `None` for a model without one: an adapter needs only `score`, so a model served elsewhere or outside torch has no state to hash. A record without it fails `Explanations.check` when weights are given.
 - `version`: the `kumo.pytorch` version that wrote the record.
 
 #### `ModelIdentity.of`

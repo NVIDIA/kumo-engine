@@ -261,6 +261,62 @@ def test_records_round_trip_through_parquet_and_json_without_loss(tmp_path):
     json.loads((tmp_path / "records.json").read_text())  # strict JSON: no NaN literals
 
 
+def _both_ways(records: explain.Explanations) -> list[explain.Explanations]:
+    return [
+        explain.Explanations.read_parquet(records.parquet_bytes()),
+        explain.Explanations.from_json(records.to_json()),
+    ]
+
+
+def test_nanosecond_times_and_pandas_nulls_keep_their_values():
+    pd = pytest.importorskip("pandas")
+    import pyarrow as pa
+
+    exact = 1_704_067_200_123_456_789  # 2024-01-01T00:00:00.123456789Z
+    inputs = [
+        pd.Timestamp(exact, unit="ns", tz="UTC"),
+        pd.Timestamp(exact, unit="ns"),  # no zone: read as UTC
+        np.datetime64(exact, "ns"),
+    ]
+    for value in inputs:
+        record = explain.Explanation("m", IDENTITY, (), as_of_time=value)
+        for loaded in _both_ways(explain.Explanations([record])):
+            assert loaded[0] == record
+            assert loaded[0].as_of_time.cast(pa.int64()).as_py() == exact
+    micro = pd.Timestamp("2024-01-01T00:00:00.123456Z")
+    record = explain.Explanation(
+        "m", IDENTITY, (), as_of_time=micro, sample_id=np.datetime64(1, "s")
+    )
+    assert record.as_of_time == micro.to_pydatetime()
+    assert record.sample_id == dt.datetime(1970, 1, 1, 0, 0, 1)
+    for null in (pd.NA, pd.NaT, np.datetime64("NaT")):
+        record = explain.Explanation("m", IDENTITY, (), entity_id=null)
+        assert record.entity_id is None
+        assert all(loaded[0] == record for loaded in _both_ways(explain.Explanations([record])))
+
+
+def test_empty_keys_and_labels_survive_parquet():
+    attribution = explain.Attribution(1.0, key=(), label=(), time=())
+    records = explain.Explanations([explain.Explanation("m", IDENTITY, [attribution])])
+    for loaded in _both_ways(records):
+        (got,) = loaded[0].attributions
+        assert (got.key, got.label, got.time, got.path, got.keys) == ((), (), (), (), ())
+        assert loaded == records
+
+
+def test_records_take_only_contract_units_so_a_saved_artifact_always_loads():
+    with pytest.raises(TypeError, match="not contract Unit declarations"):
+        explain.Explanation("m", IDENTITY, (), units={"one": "day"})
+
+
+def test_a_record_without_a_weights_hash_fails_a_weights_check(trained):
+    artifact, model = trained
+    record = explain.Explanation("m", explain.ModelIdentity.of(artifact), ())
+    explain.Explanations([record]).check(artifact)
+    with pytest.raises(ValueError, match="written for weights None"):
+        explain.Explanations([record]).check(artifact, model.state_dict())
+
+
 def test_a_tampered_residual_or_foreign_document_is_refused():
     record = explain.Explanation(
         "shap",

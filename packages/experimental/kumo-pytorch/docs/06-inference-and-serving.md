@@ -1035,7 +1035,10 @@ For the reference architectures in `kumo.pytorch.architectures`,
 the method and its parameters, the prediction, one `Attribution` per player
 (keyed by table, key, column and time, or by unit, label and the unit's source
 keys), the baselines and unit definitions used, and `ModelIdentity`: the
-artifact, contract and weights fingerprints and the kumo-pytorch version. For
+artifact, contract and weights fingerprints and the kumo-pytorch version. The
+weights fingerprint is optional, since an adapter needs only `score` and a model
+served elsewhere has no `state_dict` to hash; pass the weights whenever you have
+them, and a record without them fails `Explanations.check(artifact, weights)`. For
 an additive method, `residual` is the prediction minus the baseline score
 minus the attributions. Here are Shapley values with the weeks above as
 players, computed exactly from all 32 coalitions in one `perturb` call:
