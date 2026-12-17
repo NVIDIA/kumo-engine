@@ -270,63 +270,132 @@ def _key(dtype: DType, value: Any) -> Any:
 # -- reading the anchor's rows once -----------------------------------------------
 
 
-def fetch_rows(source: Any, schema: DataSchema, sample: SampleSpec, request: SampleRequest):
+def fetch_rows(
+    source: Any,
+    schema: DataSchema,
+    sample: SampleSpec,
+    request: SampleRequest,
+    variants: Sequence[Sequence[Edit]] = (),
+):
     """Every row the anchor's variants may read, as Arrow tables, plus keyless row IDs.
 
     Each relation path the sample reads is fetched without its window start,
     row limit, filters or active interval, so an edit can bring older rows into
-    a window or let the next row fill a limit. Destination rows stop at the
-    as-of time; tables a path passes through are read at any time.
-    """
+    a window or let the next row fill a limit. Rows stop at the as-of time.
+    Rows the ``variants`` name by primary key are fetched too, and so are the
+    rows an edited relation column of the anchor's row points at, so an
+    edited foreign key reads what the new key reaches.
 
-    import pyarrow as pa
+    Refused: a path of more than one relation, and an edit to the anchor's
+    row that links it to rows found by a column other than their primary key.
+    """
 
     tables = {table.name: table for table in schema.tables}
     entity = sample.entity.table
+    paths = _read_paths(sample)
+    for path in paths:
+        if len(path) > 1:
+            raise ValueError(
+                f"Task.perturb reads relation paths of one relation, not {list(path)}; "
+                "use ServingAssembler.perturb with the rows instead"
+            )
+    named = _edited_rows(schema, entity, paths, request, variants)
     fetches: dict[str, EventSpec] = {}
-    for path, columns in _read_paths(sample).items():
-        for depth in range(1, len(path) + 1):
-            prefix = path[:depth]
-            table = tables[destination_table(schema, entity, prefix)]
-            clock = table_clock(table)
-            final = depth == len(path)
-            for column in sorted(columns, key=str) if final else (None,):
-                column = column or clock
-                if column is None:
-                    raise ValueError(
-                        f"perturb needs a clock on table {table.name!r} to find the rows "
-                        f"relation path {list(prefix)} reaches"
-                    )
-                window = TimeWindow(column, None, 0 if final else None)
-                name = f"{len(fetches)}"
-                fetches[name] = EventSpec(
-                    Rows(prefix, time=window, distinct=True),
-                    {"_": Constant(None, DType("int64"))},
+    names: dict[str, str] = {}
+    for (relation,), columns in paths.items():
+        table = tables[destination_table(schema, entity, (relation,))]
+        for column in sorted(columns, key=str):
+            column = column or table_clock(table)
+            if column is None:
+                raise ValueError(
+                    f"perturb needs a clock on table {table.name!r} to find the rows "
+                    f"relation path {[relation]} reaches"
                 )
-    key_type = tables[entity].columns[tables[entity].primary_key].to_arrow()
+            name = f"{len(fetches)}"
+            names[name] = table.name
+            fetches[name] = EventSpec(
+                Rows((relation,), time=TimeWindow(column, None, 0), distinct=True),
+                {"_": Constant(None, DType("int64"))},
+            )
     found: dict[str, list[Any]] = {entity: [request.entity_id]}
     if fetches:
         spec = SampleSpec(sample.entity, events=fetches)
         (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
-        names = {
-            name: destination_table(schema, entity, item.rows.path)
-            for name, item in fetches.items()
-        }
         for event in built.history.events:
             if event.key is not None:
                 found.setdefault(names[event.source], []).append(event.key)
+    cutoff = cutoff_to_epoch(request.as_of_time)
+    for name, keys in named.items():
+        definition = tables[name]
+        rows = source.source_rows(name, _key_array(definition, sorted(keys, key=repr)))
+        stored = rows[definition.primary_key].to_pylist()
+        clock = table_clock(definition)
+        if clock is not None and name != entity:
+            # As for the rows a path reaches, rows after the as-of time are dropped.
+            times = rows[clock].to_pylist()
+            stored = [
+                key
+                for key, time in zip(stored, times, strict=True)
+                if time is None or timestamp_to_epoch(time) <= cutoff
+            ]
+        found.setdefault(name, []).extend(stored)
     result = {}
     for name, keys in found.items():
         definition = tables[name]
         unique = list(dict.fromkeys(keys))
-        if definition.primary_key is None:
-            array = pa.array(unique, type=pa.int64())
-        else:
-            arrow = definition.columns[definition.primary_key].to_arrow()
-            array = pa.array(unique, type=arrow if name != entity else key_type)
-        rows = source.source_rows(name, array)
+        rows = source.source_rows(name, _key_array(definition, unique))
         result[name] = (rows, unique if definition.primary_key is None else None)
     return result
+
+
+def _key_array(definition: Any, keys: Sequence[Any]) -> Any:
+    import pyarrow as pa
+
+    if definition.primary_key is None:
+        return pa.array(keys, type=pa.int64())
+    return pa.array(keys, type=definition.columns[definition.primary_key].to_arrow())
+
+
+def _edited_rows(
+    schema: DataSchema,
+    entity: str,
+    paths: Mapping[tuple[str, ...], Any],
+    request: SampleRequest,
+    variants: Sequence[Sequence[Edit]],
+) -> dict[str, set[Any]]:
+    """Primary keys of the rows edits name, and of the rows an edit to the anchor's row
+    points a read relation at. Refuses a link to rows not found by their primary key."""
+
+    tables = {table.name: table for table in schema.tables}
+    relations = {relation.name: relation for relation in schema.relations}
+    keys: dict[str, set[Any]] = {}
+    for edit in (edit for edits in variants for edit in edits):
+        key = tables[edit.table].primary_key
+        if key is not None:
+            if isinstance(edit, InsertRow):
+                keys.setdefault(edit.table, set()).add(edit.row[key])
+            else:
+                named = edit.keys if isinstance(edit, (DeleteRows, ShiftTime)) else (edit.key,)
+                keys.setdefault(edit.table, set()).update(named)
+        # Only the anchor's row starts a path: an inserted row is never the anchor.
+        if not isinstance(edit, SetCell) or (edit.table, edit.key) != (entity, request.entity_id):
+            continue
+        for (name,) in paths:
+            relation = relations[name]
+            if relation.left_table == entity:
+                column, there, other = relation.left_key, relation.right_table, relation.right_key
+            else:
+                column, there, other = relation.right_key, relation.left_table, relation.left_key
+            if edit.column != column or edit.value is None:
+                continue
+            if other != tables[there].primary_key:
+                raise ValueError(
+                    f"Task.perturb cannot find the {there} rows whose {other} is "
+                    f"{edit.value!r}, which SetCell on {entity}.{column} links to; "
+                    "use ServingAssembler.perturb with the rows instead"
+                )
+            keys.setdefault(there, set()).add(edit.value)
+    return keys
 
 
 def _read_paths(sample: SampleSpec) -> dict[tuple[str, ...], set[str | None]]:

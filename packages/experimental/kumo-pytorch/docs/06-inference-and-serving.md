@@ -760,8 +760,10 @@ after the cutoff; the `edits` table says so. An edit whose key matches no row
 the request reads, or whose variant builds the same sample as sample 0, is
 reported as not applied. On a task, `task.perturb(request, variants)` does the
 same without `rows`: it reads the request's rows from the engine once, including
-rows a window or limit leaves out, so an edit can bring them in. A keyless
-table's rows are addressed by the row ID provenance reports. Graph
+rows a window or limit leaves out, so an edit can bring them in. It also reads
+the rows the edits name and the row an edited foreign key of the request's own
+row points at, so `SetCell("users", 3, "account", 20)` reads account 20. A
+keyless table's rows are addressed by the row ID provenance reports. Graph
 neighborhoods and candidate sets aren't supported yet.
 
 ## Pitfalls

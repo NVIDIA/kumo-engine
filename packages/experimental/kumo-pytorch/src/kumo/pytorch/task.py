@@ -608,11 +608,13 @@ class Task:
         applies ``variants[k - 1]``. The rows fetched are those the sample's
         relation paths reach, up to the as-of time and without the contract's
         window starts, row limits or filters, so an edit can let the next row
-        fill a limit or move an older row into a window. Rows after the as-of
-        time are never read. A keyless table's rows are addressed by the row
-        ID provenance reports. Graph neighborhoods and candidate sets are not
-        supported yet. See `ServingAssembler.perturb` for the ``variants`` and
-        ``edits`` metadata.
+        fill a limit or move an older row into a window. Rows the edits name,
+        and the row an edited relation column of the request's row points
+        at, are read too. Rows after the as-of time are never used. A keyless
+        table's rows are addressed by the row ID provenance reports. Relation
+        paths of more than one relation, graph neighborhoods and candidate
+        sets are not supported yet. See `ServingAssembler.perturb` for the
+        ``variants`` and ``edits`` metadata.
         """
 
         from kumo.pytorch.edits import check_edits, fetch_rows
@@ -623,7 +625,9 @@ class Task:
             server = self.__dict__["_serving"] = ServingAssembler(self.to_artifact())
         contract = server.contract
         checked = check_edits(contract.schema, contract.sample, variants)
-        fetched = fetch_rows(self._assembler._source, contract.schema, contract.sample, request)
+        fetched = fetch_rows(
+            self._assembler._source, contract.schema, contract.sample, request, checked
+        )
         rows = {table.name: [] for table in contract.schema.tables}
         rows.update({name: table for name, (table, _ids) in fetched.items()})
         tables = server._tables(rows)

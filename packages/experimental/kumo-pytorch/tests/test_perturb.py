@@ -427,3 +427,178 @@ def _raised(task, edit) -> Exception:
     except ValueError as error:
         return error
     raise AssertionError("not refused")
+
+
+# A user reads its account and its own txns; txns also carry an account.
+LINK_TS = api.DType("timestamp", unit="s", timezone="UTC")
+LINKED = api.DataSchema(
+    tables=(
+        api.TableSpec(
+            "users",
+            "id",
+            {"id": api.DType("int64"), "account": api.DType("int64")},
+            time_column=api.NON_TEMPORAL,
+        ),
+        api.TableSpec(
+            "accounts",
+            "id",
+            {"id": api.DType("int64"), "time": LINK_TS, "amount": api.DType("float64")},
+            time_column="time",
+        ),
+        api.TableSpec(
+            "txns",
+            "id",
+            {
+                "id": api.DType("string"),
+                "user": api.DType("int64"),
+                "account": api.DType("int64"),
+                "time": LINK_TS,
+                "value": api.DType("float64"),
+            },
+            time_column="time",
+        ),
+    ),
+    relations=(
+        api.RelationSpec("account", "users", "account", "accounts", "id"),
+        api.RelationSpec("txns", "users", "id", "txns", "user"),
+    ),
+)
+LINKED_TABLES = {
+    "users": pa.table({"id": [1, 2], "account": [10, 20]}),
+    "accounts": pa.table(
+        {
+            "id": [10, 20, 30],
+            "time": pa.array([10, 20, 200], type=pa.timestamp("s", tz="UTC")),
+            "amount": [1.0, 99.0, 7.0],
+        }
+    ),
+    "txns": pa.table(
+        {
+            "id": ["t1", "t2", "t3"],
+            "user": [1, 2, 2],
+            "account": [10, 20, 20],
+            "time": pa.array([30, 40, 50], type=pa.timestamp("s", tz="UTC")),
+            "value": [1.0, 2.0, 3.0],
+        }
+    ),
+}
+
+
+def _linked_contract(schema=LINKED, **paths) -> api.DataLoaderSpec:
+    paths = {"account": ("account", "amount"), "txns": ("txns", "value"), **paths}
+    events = {
+        name: api.EventSpec(api.Rows(tuple(path)), {field: api.Field(field)})
+        for name, (*path, field) in paths.items()
+    }
+    inputs = {
+        name: api.Input(
+            api.EventSource((name,)), api.Fields((api.Encode(field, api.Raw()),)), api.Padded()
+        )
+        for name, (*_path, field) in paths.items()
+    }
+    sample = api.SampleSpec(api.EntitySpec("users"), events=events)
+    return api.DataLoaderSpec(schema, sample, api.BatchSpec(inputs=inputs))
+
+
+def _linked_plan(engine: str, tables: dict[str, pa.Table], path: Path, contract=None):
+    if engine == "in_memory":
+        rows = {name: api.InMemoryRows(table.to_pylist()) for name, table in tables.items()}
+        anchors = api.AnchorTable(api.InMemoryRows([{"id": 1, "at": AT}]), "id", "at")
+        bound = api.InMemoryEngine()
+        dataset = api.Dataset(rows)
+    else:
+        pytest.importorskip("diskgraph")
+        path.mkdir(parents=True, exist_ok=True)
+        for name, table in tables.items():
+            pq.write_table(table, path / f"{name}.parquet")
+        pq.write_table(pa.table({"id": [1], "at": [AT]}), path / "anchors.parquet")
+        anchors = api.AnchorTable(api.Parquet(str(path / "anchors.parquet")), "id", "at")
+        bound = api.DiskGraphEngine(num_threads=1, num_shards=1)
+        dataset = api.Dataset({name: api.Parquet(str(path / f"{name}.parquet")) for name in tables})
+    return api.prepare(contract or _linked_contract(), dataset, bound), anchors
+
+
+def _linked_apply(edits) -> dict[str, pa.Table]:
+    """``LINKED_TABLES`` with ``edits`` applied in plain Python; an insert is appended."""
+    rows = {name: table.to_pylist() for name, table in LINKED_TABLES.items()}
+    for edit in edits:
+        if isinstance(edit, InsertRow):
+            row = dict(edit.row)
+            if "time" in row:
+                row["time"] = dt.datetime.fromtimestamp(row["time"], dt.UTC)
+            rows[edit.table].append(row)
+        else:
+            rows[edit.table] = [
+                dict(row, **{edit.column: edit.value}) if row["id"] == edit.key else row
+                for row in rows[edit.table]
+            ]
+    return {
+        name: pa.Table.from_pylist(items, schema=LINKED_TABLES[name].schema)
+        for name, items in rows.items()
+    }
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, tmp_path):
+    """Each variant equals preparing the edited rows, though no path reached the new rows."""
+    account_40 = InsertRow("accounts", {"id": 40, "time": 5, "amount": 4.0})
+    variants = [
+        [SetCell("users", 1, "account", 20)],
+        [SetCell("users", 1, "account", 30)],  # account 30 is after the as-of time
+        [account_40],  # not linked: no change
+        [account_40, SetCell("users", 1, "account", 40)],
+        [SetCell("txns", "t2", "user", 1)],  # another user's txn
+        [
+            SetCell("users", 1, "account", 20),
+            SetCell("txns", "t3", "user", 1),
+            SetCell("txns", "t3", "value", 33.0),
+        ],
+        [InsertRow("txns", {"id": "t9", "user": 1, "time": 70, "value": 9.0})],
+    ]
+    request = api.SampleRequest("a", 1, AT)
+    plan, anchors = _linked_plan(engine, LINKED_TABLES, tmp_path / "base")
+    with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+        fitted = task.fitted_state
+        (batch,) = task.perturb(request, variants)
+        built = _variants(task, request, variants)
+        # Keys of rows the anchor does not read are still taken.
+        for table, row in [("accounts", {"id": 20, "time": 5}), ("txns", {"id": "t2", "time": 5})]:
+            with pytest.raises(ValueError, match=f"repeats {table} key {row['id']!r}"):
+                task.perturb(request, [[InsertRow(table, row)]])
+    applied = batch.metadata["edits"]["applied"].to_pylist()
+    assert applied == [True, True, False, True, True, True, True, True, True, True]
+    amounts = batch.inputs["account"]["amount"]["values"]
+    assert [amounts[index].tolist() for index in (1, 4, 6)] == [[99.0], [4.0], [99.0]]
+    assert batch.inputs["account"]["valid"][2].tolist() == [False]
+    values = batch.inputs["txns"]["value"]["values"]
+    assert [values[index].tolist() for index in (5, 6)] == [[1.0, 2.0], [1.0, 33.0]]
+    for index, edits in enumerate(variants, start=1):
+        path = tmp_path / f"edited-{index}"
+        plan, anchors = _linked_plan(engine, _linked_apply(edits), path)
+        with plan, plan.materialize(anchors, fitted=fitted, inference=True) as task:
+            (expected,) = task.batches(batch_size=1)
+        assert _same(built[index], _inputs(expected)), edits
+
+
+def test_links_task_perturb_cannot_fetch_are_refused():
+    """A link found by a non-key column, and a path of several relations, are refused."""
+    by_account = api.RelationSpec("by_account", "users", "account", "txns", "account")
+    schema = replace(LINKED, relations=(*LINKED.relations, by_account))
+    contracts = {
+        "cannot find the txns rows whose account is 20": _linked_contract(
+            schema, shared=("by_account", "value")
+        ),
+        r"relation paths of one relation, not \['txns', 'txns', 'account'\]": _linked_contract(
+            two_hops=("txns", "txns", "account", "amount")
+        ),
+    }
+    for message, contract in contracts.items():
+        plan, anchors = _linked_plan("in_memory", LINKED_TABLES, Path("unused"), contract)
+        with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            server = api.ServingAssembler(task.to_artifact())
+            edits = [[SetCell("users", 1, "account", 20)]]
+            request = api.SampleRequest("a", 1, AT)
+            with pytest.raises(ValueError, match=message):
+                task.perturb(request, edits)
+        rows = {name: table.to_pylist() for name, table in LINKED_TABLES.items()}
+        server.perturb(rows, request, edits)  # serving has the rows
