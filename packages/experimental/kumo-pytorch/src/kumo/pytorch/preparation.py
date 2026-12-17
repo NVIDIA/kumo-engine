@@ -468,6 +468,12 @@ class Plan:
             fit=fit,
             has_targets=not input_only,
         )
+        # What Task.intervene needs to reread a table or prepare a rewritten copy.
+        task._binding = (
+            self.dataset,
+            self.engine,
+            logical_anchors if isinstance(logical_anchors, AnchorTable) else None,
+        )
         self._tasks.add(task)
         return task
 

@@ -45,6 +45,7 @@ from kumo.pytorch.engine import AnchorTask
 from kumo.pytorch.spec import DataLoaderSpec
 
 if TYPE_CHECKING:
+    from kumo.pytorch.interventions import Intervened
     from kumo.pytorch.units import Units
 
 __all__ = ["Task", "TaskBatches"]
@@ -754,6 +755,40 @@ class Task:
         if graphs is not None:
             graphs.bind(base)
         return base, graphs
+
+    def intervene(
+        self,
+        interventions: Sequence[Any],
+        *,
+        split: str | Collection[str | None] | AllAnchors | None = None,
+        seed: int = 0,
+        mode: Literal["view", "rewrite"] = "view",
+        dataset: Any = None,
+    ) -> Intervened:
+        """Inference batches of ``split`` over source data changed by ``interventions``.
+
+        Applies `Permute`, `Override`, `DropTable` and `DropRelation`, in order,
+        to every row of the tables they name, and returns an `Intervened` whose
+        ``batches`` equal those of an inference task prepared on a physically
+        rewritten copy of the data, with this task's fitted state. Permutations
+        are seeded by ``seed`` and recorded; a permuted value comes from a row
+        dated at or before the as-of time of every anchor of ``split`` that can
+        see the row receiving it.
+
+        ``mode="view"`` rewrites nothing on disk: each chunk of anchors reads
+        its rows through this task's engine and is rebuilt with the changed
+        tables swapped in, as `perturb` does. It refuses graph neighborhoods,
+        candidate sets, relation keys and window time columns.
+        ``mode="rewrite"`` writes the changed tables and prepares a fresh plan
+        on the same kind of engine, which handles everything at the cost of an
+        ingest; `Intervened.close` removes it. The changed tables are read from
+        the plan's dataset, or ``dataset`` for a task prepared on an existing
+        index.
+        """
+
+        from kumo.pytorch.interventions import intervene
+
+        return intervene(self, interventions, split=split, seed=seed, mode=mode, dataset=dataset)
 
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""

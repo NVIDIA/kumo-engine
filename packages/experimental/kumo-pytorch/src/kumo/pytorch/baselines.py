@@ -775,7 +775,10 @@ class Baselines:
 
 
 def _read_columns(dataset: Any, definition: Any, names: Sequence[str], typed: bool = True) -> Any:
-    """``names`` of one table, read from ``dataset`` with their declared types or as stored."""
+    """``names`` of one table, read from ``dataset`` with their declared types or as stored.
+
+    `InMemoryRows` have no stored type, so they always take the declared ones.
+    """
 
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -785,7 +788,7 @@ def _read_columns(dataset: Any, definition: Any, names: Sequence[str], typed: bo
     source = dataset.tables.get(definition.name)
     if source is None:
         raise ValueError(f"dataset does not bind table {definition.name!r}")
-    types = {name: definition.columns[name].to_arrow() if typed else None for name in names}
+    types = {name: definition.columns[name].to_arrow() for name in names}
     if isinstance(source, InMemoryRows):
         return pa.table(
             {

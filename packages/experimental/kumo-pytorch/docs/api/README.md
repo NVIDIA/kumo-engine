@@ -15,7 +15,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [Targets](targets.md) | Explicitly encoded labels and input-derived objectives. |
 | [Lifecycle](lifecycle.md) | The contract, validation, preparation, anchors, fitting, batch iteration and previews. |
 | [Datasets and engines](engines.md) | Where table bytes live, which engine executes the contract, and what it supports. |
-| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, what-if variants of one request, and baselines for explanations. |
+| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, what-if variants of one request, interventions over a split, and baselines for explanations. |
 | [Object-linked authoring (experimental)](authoring.md) | `kumo.pytorch.build` links declarations through Python objects and lowers them to the ordinary `DataLoaderSpec`. It is experimental: names and arguments may change. |
 | [Example datasets](datasets.md) | Seeded synthetic datasets with planted signals, used by the example notebooks. |
 | [Model adapters, explanation records and faithfulness checks](explain.md) | `kumo.pytorch.explain`: the protocol explainers call a model through, adapters for user and reference models, bridges to Captum and SHAP that map attributions back to source rows, the records explanations are saved as, and checks that an attribution is faithful to the model. |
@@ -163,6 +163,11 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`Units`](artifacts-and-serving.md#units) | `kumo.pytorch` | The units of one request, parents before the units within them. |
 | [`UnitInstance`](artifacts-and-serving.md#unitinstance) | `kumo.pytorch` | One unit of one request: the source rows it groups. |
 | [`default_units`](artifacts-and-serving.md#default_units) | `kumo.pytorch` | The units used when a contract declares none. |
+| [`Permute`](artifacts-and-serving.md#permute) | `kumo.pytorch` | Shuffle columns of one table among its rows, moving them together. |
+| [`Override`](artifacts-and-serving.md#override) | `kumo.pytorch` | Set one column of every row of a table to `value` (PDP and ICE grids). |
+| [`DropTable`](artifacts-and-serving.md#droptable) | `kumo.pytorch` | Cut a table off: clear the foreign keys of every relation that reaches it. |
+| [`DropRelation`](artifacts-and-serving.md#droprelation) | `kumo.pytorch` | Remove every edge of a relation by clearing its foreign key column. |
+| [`Intervened`](artifacts-and-serving.md#intervened) | `kumo.pytorch` | Inference batches of one split over source data with interventions applied. |
 | [`Batch`](authoring.md#batch) | `kumo.pytorch.build` | Named inputs and the same shared resources as BatchSpec. |
 | [`Column`](authoring.md#column) | `kumo.pytorch.build` | A declared column carrying its table and stored type. |
 | [`Count`](authoring.md#count) | `kumo.pytorch.build` | `count` over the rows reached by `via`, lowered to an `Aggregate`. |

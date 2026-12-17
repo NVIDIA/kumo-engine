@@ -368,13 +368,22 @@ def fetch_rows(
         reached, layout = reach(source, schema, sample, request, linked)
         for name, keys in reached.items():
             found.setdefault(name, []).extend(keys)
+    return read_keys(source, schema, found), layout
+
+
+def read_keys(
+    source: Any, schema: DataSchema, found: Mapping[str, Sequence[Any]]
+) -> dict[str, tuple[Any, list[Any] | None]]:
+    """The rows of ``found`` keys per table, each read once, plus keyless row IDs."""
+
+    tables = {table.name: table for table in schema.tables}
     result = {}
     for name, keys in found.items():
         definition = tables[name]
         unique = list(dict.fromkeys(keys))
         rows = source.source_rows(name, _key_array(definition, unique))
         result[name] = (rows, unique if definition.primary_key is None else None)
-    return result, layout
+    return result
 
 
 def _key_array(definition: Any, keys: Sequence[Any]) -> Any:
@@ -430,9 +439,17 @@ def _edited_rows(
 
 
 def reachable_keys(
-    source: Any, schema: DataSchema, sample: SampleSpec, request: SampleRequest
+    source: Any,
+    schema: DataSchema,
+    sample: SampleSpec,
+    request: SampleRequest | Sequence[SampleRequest],
 ) -> dict[str, list[Any]]:
-    """Keys (row IDs for a keyless table) of the rows `fetch_rows` reads, per table."""
+    """Keys (row IDs for a keyless table) of the rows `fetch_rows` reads, per table.
+
+    Given several requests, the keys any of them reaches, in request order.
+    """
+
+    requests = [request] if isinstance(request, SampleRequest) else list(request)
 
     tables = {table.name: table for table in schema.tables}
     entity = sample.entity.table
@@ -447,7 +464,7 @@ def reachable_keys(
                 column = column or clock
                 if column is None:
                     raise ValueError(
-                        f"perturb needs a clock on table {table.name!r} to find the rows "
+                        f"a clock is needed on table {table.name!r} to find the rows "
                         f"relation path {list(prefix)} reaches"
                     )
                 window = TimeWindow(column, None, 0 if final else None)
@@ -456,17 +473,18 @@ def reachable_keys(
                     Rows(prefix, time=window, distinct=True),
                     {"_": Constant(None, DType("int64"))},
                 )
-    found: dict[str, list[Any]] = {entity: [request.entity_id]}
+    found: dict[str, list[Any]] = {entity: [request.entity_id for request in requests]}
     if fetches:
         spec = SampleSpec(sample.entity, events=fetches)
-        (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
+        bare = [replace(request, targets=(), candidates={}) for request in requests]
         names = {
             name: destination_table(schema, entity, item.rows.path)
             for name, item in fetches.items()
         }
-        for event in built.history.events:
-            if event.key is not None:
-                found.setdefault(names[event.source], []).append(event.key)
+        for built in source.build(spec, bare):
+            for event in built.history.events:
+                if event.key is not None:
+                    found.setdefault(names[event.source], []).append(event.key)
     return found
 
 

@@ -62,7 +62,9 @@ class TransactionEncoder(nn.Module):
         )
         mean = (out * keep.unsqueeze(-1)).sum(1) / keep.sum(1, keepdim=True).clamp(min=1)
         latest = sequence["valid"].sum(1).sub(1).clamp(min=0)
-        last = in_slots[torch.arange(size), latest] * sequence["valid"].any(1, keepdim=True)
+        # A batch whose histories are all empty has no slots; their last transaction is zero.
+        last = in_slots[torch.arange(size), latest] if in_slots.shape[1] else in_slots.sum(1)
+        last = last * sequence["valid"].any(1, keepdim=True)
         profile_context = out[:, : people.shape[1]].flatten(1)
         return torch.cat((profile_context, mean, last), -1), values + context[event_of]
 

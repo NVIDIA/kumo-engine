@@ -1257,6 +1257,68 @@ print(answers.num_rows, "planted rows;", pc.sum(pc.equal(answers["role"], "trigg
 observed label rate by time since an event, such as a planted trigger. A model
 that times the event right tracks the rate as it falls.
 
+### Interventions over a split
+
+Global questions, such as which columns the model relies on or how the score
+moves with a value, change a column for every row and rebuild a whole split.
+`task.intervene` does that on the source rows, so the purchase count, the last
+8 purchases and the encoders see the change, as they would on a rewritten copy
+of the data. `Permute` shuffles columns among rows; `Override` sets a column to
+one value; `DropTable` and `DropRelation` cut rows off. Batches follow the
+order of the task's anchors in that split, so labels from the unchanged task
+line up:
+
+```python
+from kumo.pytorch.datasets import auroc
+from shop import anchors, dataset, tables
+
+
+def scores(batches) -> torch.Tensor:
+    with torch.no_grad():
+        return torch.cat([torch.sigmoid(model(batch)) for batch in batches])
+
+
+with kp.prepare(artifact.contract, dataset(tables()), kp.InMemoryEngine()) as plan:
+    held_out = anchors(SCORE_AT, split="test")
+    with plan.materialize(held_out, fitted=artifact.fitted_state) as task:
+        labels = torch.cat(
+            [batch.targets["active"]["values"] > 0 for batch in task.request_batches(held_out)]
+        )
+        base = auroc(labels.numpy(), scores(task.intervene([], split="test").batches()).numpy())
+        for table, column in (("users", "segment"), ("purchases", "amount")):
+            drops = []
+            for seed in range(3):
+                run = task.intervene([kp.Permute(table, (column,))], split="test", seed=seed)
+                drops.append(base - auroc(labels.numpy(), scores(run.batches()).numpy()))
+            print(f"{table}.{column}: AUC drop {sum(drops) / 3:.3f}")
+        for segment in ("loyal", "casual", "dormant"):
+            run = task.intervene([kp.Override("users", "segment", segment)], split="test")
+            print(f"everyone {segment}: mean score {scores(run.batches()).mean():.3f}")
+print(run.record.select(["kind", "target", "columns", "value", "rows_changed"]).to_pylist())
+```
+
+<!-- test: output -->
+```text
+users.segment: AUC drop 0.283
+purchases.amount: AUC drop -0.020
+everyone loyal: mean score 0.931
+everyone casual: mean score 0.199
+everyone dormant: mean score 0.065
+[{'kind': 'Override', 'target': 'users', 'columns': ['segment'], 'value': '"dormant"', 'rows_changed': 60}]
+```
+
+The segment carries the planted signal; the amount carries none, so its drop is
+noise across 60 anchors. A permuted
+value never comes from a row dated after the cutoff of an anchor that can see
+it: rows are permuted within time buckets (30 days by default) cut at every
+cutoff of the split, and within the `within` columns you name. `columns` moves
+several columns together, and leaving it out moves every column but keys and
+the clock. A permutation is seeded, and `run.permutations` names each row's
+donor. The default `mode="view"` reads each chunk's rows through the task's
+engine and rebuilds them, as `perturb` does; `mode="rewrite"` writes the
+changed tables and prepares them on a fresh engine, which also covers graph
+neighborhoods and rewiring relation keys at the cost of an ingest.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases

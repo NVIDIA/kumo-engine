@@ -424,6 +424,20 @@ only one table per call. Canaries need an integer or string primary key. Retrain
 attribution or seed disagreement is acceptable, are up to you. The report is
 its own table (`REPORT_SCHEMA`), not an `Explanation` record.
 
+[Interventions over a split](06-inference-and-serving.md#interventions-over-a-split)
+(`Task.intervene`) read the changed tables whole from the `Dataset`, so a task
+prepared on an existing index needs `dataset=`. The default `mode="view"`
+rebuilds the split in Python, like `perturb` (about 2 ms per anchor on the
+banking fraud contract), and has the same limits, whole-second clocks included; it also refuses relation keys,
+window time columns and keyless tables, whose row IDs differ between engines.
+DiskGraph has no native column override, so `mode="rewrite"` handles those by
+writing the changed tables and ingesting a fresh index, at the cost of a full
+ingest per intervention. `rule="cut"` keeps donors at or before every cutoff of
+the split by cutting groups at those cutoffs; when cutoffs are dense, groups
+shrink and little is permuted (`record["groups"]` and `rows_changed` show it), so
+use `rule="earlier"`, which draws with replacement. A `DropTable` clears the
+relation keys that reach the table rather than removing its rows.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

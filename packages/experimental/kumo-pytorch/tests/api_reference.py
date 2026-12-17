@@ -225,7 +225,8 @@ API_PAGES: tuple[Page, ...] = (
         title="Artifacts and serving",
         intro=(
             "Saving and loading fitted state, model weights, serving from caller-supplied rows, "
-            "what-if variants of one request, and baselines for explanations."
+            "what-if variants of one request, interventions over a split, and baselines for "
+            "explanations."
         ),
         module="kumo.pytorch",
         symbols=(
@@ -253,6 +254,11 @@ API_PAGES: tuple[Page, ...] = (
             "Units",
             "UnitInstance",
             "default_units",
+            "Permute",
+            "Override",
+            "DropTable",
+            "DropRelation",
+            "Intervened",
         ),
         groups={
             "DeleteRows": (
@@ -269,6 +275,11 @@ API_PAGES: tuple[Page, ...] = (
                 "Explanation units",
                 "Groups of source rows an explanation adds or removes as one, declared on "
                 "`DataLoaderSpec.units` and resolved by `Task.units` and `ServingAssembler.units`.",
+            ),
+            "Permute": (
+                "Interventions over a split",
+                "Changes `Task.intervene` applies to every row of a table before rebuilding "
+                "a whole split, for permutation importance and effect curves.",
             ),
         },
     ),
