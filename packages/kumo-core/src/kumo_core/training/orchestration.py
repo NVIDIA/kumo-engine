@@ -13,7 +13,11 @@ from typing import Any, Callable, Mapping, Protocol
 
 import kumo_core.resolved_task as resolved_task
 from kumo_core.automl.auto_trainer import AutoTrainer
-from kumo_core.automl.runtime import AutoTrainingRuntime, resolve_warm_start
+from kumo_core.automl.runtime import (
+    AutoTrainingRuntime,
+    reject_graph_transformer_models,
+    resolve_warm_start,
+)
 from kumo_core.instrumentation import TrainingInstrumentation
 from kumo_core.io.json import save_json
 from kumo_core.job_config import BestTrainerConfig
@@ -274,6 +278,7 @@ def _create_auto_trainer(
 ) -> AutoTrainer:
     """Construct the core AutoTrainer from already-resolved numerical input."""
     model_plan = training_input.model_plan
+    reject_graph_transformer_models(model_plan)
     checkpoint_path, checkpoint_encoder_dir = resolve_warm_start(
         model_plan,
         training_input.task,

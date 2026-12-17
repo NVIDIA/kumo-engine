@@ -175,13 +175,15 @@ def validate_warm_start_task_type(
                          f"is different from the current task type {current}")
 
 
-def _reject_unsupported_warm_start_models(source: ModelPlan) -> None:
-    models = source.model_architecture.model
+def reject_graph_transformer_models(
+    plan: ModelPlan,
+    message: str = ("GraphTransformer models are not supported. Use "
+                    "GNNModelPlan in 'model_architecture.model' instead."),
+) -> None:
+    models = plan.model_architecture.model
     if isinstance(models, list) and any(
             isinstance(model, GraphTransformerModelPlan) for model in models):
-        raise ValueError("Warm start from a GraphTransformer model is not "
-                         "supported. Train a new model with GNNModelPlan "
-                         "instead.")
+        raise ValueError(message)
 
 
 def inherit_warm_start_model_plan(space: ModelPlan, source: ModelPlan) -> None:
@@ -226,7 +228,9 @@ def resolve_warm_start(
     else:
         return None, None
     source = load_json(plan_path, ModelPlan)
-    _reject_unsupported_warm_start_models(source)
+    reject_graph_transformer_models(
+        source, "Warm start from a GraphTransformer model is not supported. "
+        "Train a new model with GNNModelPlan instead.")
     inherit_warm_start_model_plan(space, source)
     return checkpoint, encoder_dir
 

@@ -312,6 +312,24 @@ def test_callable_flow_omits_non_finite_metrics(monkeypatch):
     json.dumps(result.to_stage_output(), allow_nan=False)
 
 
+def test_callable_training_rejects_graph_transformer_plan(monkeypatch):
+    calls = []
+    task = SimpleNamespace(task_type="binary_classification")
+    training_input = resolved(task)
+    training_input.model_plan.model_architecture.model = [
+        GraphTransformerModelPlan()
+    ]
+
+    with pytest.raises(ValueError, match="GraphTransformer models are not"):
+        run_callable_training(
+            training_input,
+            bindings=make_bindings(task, AutoTrainer(Trainer()), calls,
+                                   monkeypatch),
+        )
+
+    assert not any(call[0] == "publish" for call in calls)
+
+
 def test_failed_training_does_not_publish_artifacts(monkeypatch):
     calls = []
     task = SimpleNamespace(task_type="binary_classification")
