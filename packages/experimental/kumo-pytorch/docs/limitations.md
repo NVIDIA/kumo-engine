@@ -421,7 +421,10 @@ on the entity table are decoded from integrated gradients only when the input
 names their column; entity token inputs don't, so those attributions stay one
 per element. `field_shapley` draws each absent column independently, not as one
 background row. The deletion check puts column units at draw 0 of their
-baseline and orders players without a time last in newest first. Attention
+baseline and orders players without a time last in newest first; called on its
+own, `deletion_check` needs the explained requests, since a record does not keep
+a request's `metadata` or `split`. Sampled `kernel_shap` needs a `budget` of at
+least 4 coalitions. Attention
 weights are not offered as attributions.
 
 [Permutation importance and effect curves](06-inference-and-serving.md#permutation-importance-and-effect-curves)
@@ -432,7 +435,8 @@ columns share importance unless you permute them together in `groups=`; the
 default groups permute each column alone. The metric and labels are yours.
 ALE needs a numeric column of the entity table, so each anchor has one value;
 an `Override` moves every row of the table, so on contracts whose anchors read
-XX
+other entities' rows (graph neighborhoods, relations back to the entity table)
+ALE and ICE move those too. Effect curves rebuild the split once per ALE edge
 and grid value, which is large for big splits.
 
 [Faithfulness checks](06-inference-and-serving.md#checking-that-an-explanation-is-faithful)

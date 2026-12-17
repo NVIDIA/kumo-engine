@@ -241,8 +241,16 @@ def _coalitions(n: int, budget: int, exact: int, seed: int) -> tuple[np.ndarray,
     Shapley kernel, each with its complement, plus the empty and full coalitions.
     """
 
+    if n == 0:  # a cold-start anchor: one coalition, empty and full at once
+        return np.zeros((1, 0), bool), True
     if n <= max(exact, 1):
         return np.array(list(itertools.product([False, True], repeat=n)), bool).reshape(-1, n), True
+    if budget < 4:
+        raise ValueError(
+            f"budget {budget} cannot sample coalitions of {n} players: sampling needs at least 4 "
+            "(the empty and full coalitions and one complementary pair); raise budget, or set "
+            "exact= to enumerate every coalition"
+        )
     rng = np.random.default_rng(seed)
     sizes = np.arange(1, n)
     weights = (n - 1) / (sizes * (n - sizes))
@@ -300,6 +308,7 @@ def deletion_check(
     adapter: Any,
     source: Any,
     explanations: Sequence[Explanation],
+    requests: SampleRequest | Sequence[SampleRequest],
     *,
     units: Mapping[str, Any] | None = None,
     players: str | Sequence[str] | None = None,
@@ -309,6 +318,10 @@ def deletion_check(
     batch_size: int | None = 4096,
 ) -> Explanations:
     """``explanations`` with a deletion check in each record's ``parameters["faithfulness"]``.
+
+    ``requests`` are the requests the records explain, matched by sample ID, so
+    the check scores the same inputs: a record keeps only the sample ID, entity
+    and time, not a request's ``metadata``, ``split`` or targets.
 
     Each record's players are removed in order of its attributions, newest first
     (by their latest row; players without a time last) and in random orders, one
@@ -323,7 +336,7 @@ def deletion_check(
     from kumo.pytorch.explain.faithfulness import Curve
 
     where = _source(source, rows)
-    requests = [_request(record) for record in explanations]
+    requests = _matched(explanations, _requests(requests))
     anchors = [_players(where, request, units, players) for request in requests]
     plans = []
     for record, anchor in zip(explanations, anchors, strict=True):
@@ -366,10 +379,27 @@ def _replace(record: Explanation, **changes: Any) -> Explanation:
     return Explanation(**values)
 
 
-def _request(record: Explanation) -> SampleRequest:
-    if record.scope != "local":
-        raise ValueError("a deletion check needs local explanations")
-    return SampleRequest(record.sample_id, record.entity_id, record.as_of_time)
+def _matched(
+    records: Sequence[Explanation], requests: Sequence[SampleRequest]
+) -> list[SampleRequest]:
+    """Each record's request, by sample ID; its entity and time must agree."""
+
+    by_id = {request.sample_id: request for request in requests}
+    result = []
+    for record in records:
+        if record.scope != "local":
+            raise ValueError("a deletion check needs local explanations")
+        request = by_id.get(record.sample_id)
+        if request is None:
+            raise ValueError(f"no request has the sample ID {record.sample_id!r} of a record")
+        if (request.entity_id, request.as_of_time) != (record.entity_id, record.as_of_time):
+            raise ValueError(
+                f"request {record.sample_id!r} is for entity {request.entity_id!r} at "
+                f"{request.as_of_time!r}, its record for {record.entity_id!r} at "
+                f"{record.as_of_time!r}"
+            )
+        result.append(request)
+    return result
 
 
 def _values_by_player(record: Explanation, anchor: _Players) -> list[float]:
@@ -455,7 +485,8 @@ def kernel_shap(
     coalitions are sampled, sizes in proportion to the Shapley kernel, each with
     its complement. The values solve the KernelSHAP weighted least squares with
     their sum fixed to the full minus the empty coalition's score, so the record's
-    ``residual`` is zero up to rounding. ``draws`` averages that many `Marginal`
+    ``residual`` is zero up to rounding. Sampling needs a ``budget`` of at least 4;
+    an anchor with no players gets no attributions. ``draws`` averages that many `Marginal`
     draws per coalition. Every coalition of every request is built in one
     `perturb_many` call in model format and scored with ``adapter``.
 
@@ -517,6 +548,7 @@ def kernel_shap(
             adapter,
             source,
             result,
+            requests,
             units=units,
             players=players,
             baselines=baselines,
@@ -575,6 +607,7 @@ def leave_one_out(
             adapter,
             source,
             result,
+            requests,
             units=units,
             players=players,
             baselines=baselines,
@@ -663,36 +696,131 @@ def integrated_gradients(
     ``adapter`` is a `GradientAdapter`. The baseline of an embedding is the
     embedding of the same batch with each element of a field that ``baselines``
     gives `Mask` (``fields={(input, field): Mask()}``) replaced by its mask ID. The
-    path is straight in embedding space, integrated with ``steps`` midpoints. The
+    path is straight in embedding space, integrated with ``steps`` midpoints. A
+    null field of a real row is an element like any other, moving from the mask
+    to the missing ID; padding keeps its ID, so it is attributed nothing. The
     attributions of each element are summed into the player that owns its source
     row (as `kernel_shap` chooses players); other elements, such as an entity
     token, are kept as one attribution each. ``baseline_score`` is the score at the
-    baseline embeddings, so the ``residual`` is the integration error.
+    baseline embeddings, so the ``residual`` is the integration error. Requests
+    are built in batches of ``batch_size`` under the contract's batching, and each
+    sample is matched to its request through the batch's ``anchors`` metadata.
 
     :param embeddings: embedding names (`Embeddings` keys) to attribute; by default
         every one computed from an input that has a `Mask` field.
     """
 
-    from kumo.pytorch.explain.decode import decode, positions
-
     where = _source(source, rows)
     requests = _requests(requests)
     index, name = _output(adapter, output)
     anchors = [_players(where, request, units, players) for request in requests]
-    (batch,) = where.perturb_many(
-        [(request, []) for request in requests], output_format="model", provenance=True
+    batches = where.perturb_many(
+        [(request, []) for request in requests],
+        batch_size=batch_size,
+        output_format="model",
+        provenance=True,
     )
     masks = {key: baselines.mask_id(*key) for key in baselines._fields}
+    found: list[tuple[float, float, list[dict]] | None] = [None] * len(requests)
+    names: list[str] = []
+    for batch in batches:
+        used, table, predicted, baseline = _integrate(
+            adapter, batch, masks, embeddings, steps, index
+        )
+        names.extend(n for n in used if n not in names)
+        by_sample: dict[int, list[dict]] = {}
+        for row in table:
+            by_sample.setdefault(row["sample"], []).append(row)
+        # Batches may hold several anchors in any order (length bucketing, token budgets).
+        for sample, anchor in enumerate(batch.metadata["anchors"]):
+            found[anchor] = (predicted[sample], baseline[sample], by_sample.get(sample, []))
+    identity = identity or where.identity(adapter)
+    records = []
+    for anchor, (prediction, baseline_score, decoded) in zip(anchors, found, strict=True):
+        owner: dict[tuple[str, Any], int] = {}
+        for i, item in enumerate(anchor.instances):
+            for key in item.keys:
+                owner.setdefault((item.table, key, item.column), i)
+        values = [0.0] * len(anchor)
+        extra = []
+        for row in decoded:
+            column = row["column"]
+            if column and row["table"] and column.startswith(f"{row['table']}."):
+                column = column[len(row["table"]) + 1 :]
+            hit = owner.get((row["table"], row["key"], None))
+            if hit is None:
+                hit = owner.get((row["table"], row["key"], column))
+            if hit is not None:
+                values[hit] += row["attribution"]
+            else:
+                extra.append(row)
+        record = _record(
+            "integrated_gradients",
+            identity,
+            anchor,
+            values,
+            name,
+            {"steps": steps, "embeddings": names, "players": sorted(anchor.definitions)},
+            None,
+            prediction=prediction,
+            baseline_score=baseline_score,
+            additive=True,
+            baseline_rows=baselines.record([]).to_pylist(),
+        )
+        if extra:
+            import pyarrow as pa
+
+            others = Attribution.from_decoded(pa.Table.from_pylist(extra))
+            record = _replace(record, attributions=(*record.attributions, *others))
+        records.append(record)
+    result = Explanations(records)
+    if faithfulness:
+        result = deletion_check(
+            adapter,
+            source,
+            result,
+            requests,
+            units=units,
+            players=players,
+            rows=rows,
+            batch_size=batch_size,
+        )
+    return result
+
+
+def _integrate(
+    adapter: Any,
+    batch: Any,
+    masks: Mapping[tuple[str, str], int | None],
+    embeddings: Sequence[str] | None,
+    steps: int,
+    index: int,
+) -> tuple[list[str], list[dict], list[float], list[float]]:
+    """Integrated gradients of one batch: the embeddings, their decoded attributions
+    without padding, and each sample's score at the input and at the baseline."""
+
+    from kumo.pytorch.explain.decode import decode, positions
+
     found = adapter.embed(batch)
     names = list(embeddings) if embeddings is not None else []
     replaced = {}
     for embedding, path in found.paths.items():
         if path is None or (embeddings is not None and embedding not in embeddings):
             continue
-        located = positions(batch, {embedding: path}).select(["input", "field"]).to_pydict()
-        ids = [masks.get((i, f)) for i, f in zip(located["input"], located["field"], strict=True)]
+        located = positions(batch, {embedding: path}).to_pydict()
+        # Padding (invalid, from no source row) keeps its ID; a null field of a real
+        # row is an element like any other and moves to the mask.
+        ids = [
+            None if valid is False and table is None else masks.get((i, f))
+            for i, f, valid, table in zip(
+                located["input"], located["field"], located["valid"], located["table"], strict=True
+            )
+        ]
         if all(i is None for i in ids):
-            if embeddings is not None:
+            if embeddings is not None and not any(
+                masks.get((i, f)) is not None
+                for i, f in zip(located["input"], located["field"], strict=True)
+            ):
                 raise ValueError(f"no Mask baseline for any field of embedding {embedding!r}")
             continue
         tensor = leaf(batch, path)
@@ -723,58 +851,12 @@ def integrated_gradients(
     with torch.no_grad():
         predicted = adapter.score(batch)[:, index].double().tolist()
         baseline = adapter.score_from_embeddings(batch, b)[:, index].double().tolist()
-    table = decode(batch, attributions, found.paths).to_pylist()
-    identity = identity or where.identity(adapter)
-    records = []
-    for sample, anchor in enumerate(anchors):
-        owner: dict[tuple[str, Any], int] = {}
-        for i, item in enumerate(anchor.instances):
-            for key in item.keys:
-                owner.setdefault((item.table, key, item.column), i)
-        values = [0.0] * len(anchor)
-        extra = []
-        for row in table:
-            if row["sample"] != sample or row["valid"] is False:
-                continue
-            column = row["column"].split(".", 1)[1] if row["column"] else None
-            hit = owner.get((row["table"], row["key"], None))
-            if hit is None:
-                hit = owner.get((row["table"], row["key"], column))
-            if hit is not None:
-                values[hit] += row["attribution"]
-            else:
-                extra.append(row)
-        record = _record(
-            "integrated_gradients",
-            identity,
-            anchor,
-            values,
-            name,
-            {"steps": steps, "embeddings": names, "players": sorted(anchor.definitions)},
-            None,
-            prediction=predicted[sample],
-            baseline_score=baseline[sample],
-            additive=True,
-            baseline_rows=baselines.record([]).to_pylist(),
-        )
-        if extra:
-            import pyarrow as pa
-
-            others = Attribution.from_decoded(pa.Table.from_pylist(extra))
-            record = _replace(record, attributions=(*record.attributions, *others))
-        records.append(record)
-    result = Explanations(records)
-    if faithfulness:
-        result = deletion_check(
-            adapter,
-            source,
-            result,
-            units=units,
-            players=players,
-            rows=rows,
-            batch_size=batch_size,
-        )
-    return result
+    table = [
+        row
+        for row in decode(batch, attributions, found.paths).to_pylist()
+        if not (row["valid"] is False and row["table"] is None)
+    ]
+    return names, table, predicted, baseline
 
 
 # -- global: permutation importance and effect curves ---------------------------------
@@ -1139,9 +1221,10 @@ def effect_curves(
     anchor has one value. Anchors are binned at ``bins`` quantiles of their
     values (each edge a value some anchor has); an anchor in bin ``(a, b]``
     contributes its score with the column overridden to ``b`` minus that at
-    ``a``. The per-bin means are summed up to each edge and centered so the mean
-    effect over the anchors is zero (Apley and Zhu); attributions are keyed by
-    the edge, ``parameters`` holds the edges, bin counts and mean differences.
+    ``a``. The per-bin means are summed up to each edge, giving a curve linear
+    between edges, and centered so its mean at the anchors' own values is zero
+    (Apley and Zhu); attributions are keyed by the edge, ``parameters`` holds the
+    edges, bin counts, mean differences and the ``center`` subtracted.
     Overriding the column for every row also moves other entities' values, so
     on a contract whose anchors read other entities' rows (graph neighborhoods,
     relations back to the entity table) ALE and ICE move those too.
@@ -1286,7 +1369,8 @@ def _ale(
         diff = at[k][members] - at[k - 1][members]
         means.append(float(diff.mean()) if members.any() else 0.0)
     effect = np.concatenate([[0.0], np.cumsum(means)])
-    center = float(np.dot(counts, (effect[:-1] + effect[1:]) / 2) / sum(counts))
+    # The mean of the curve over the anchors' observed values, not over bin midpoints.
+    center = float(np.interp(x[known], np.array(edges, float), effect).mean())
     return Explanation(
         method="ale",
         identity=identity,

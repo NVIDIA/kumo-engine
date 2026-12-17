@@ -1333,7 +1333,8 @@ evaluated and the values are exact Shapley values; otherwise `budget`
 coalitions are sampled, sizes in proportion to the Shapley kernel, each with
 its complement. The values solve the KernelSHAP weighted least squares with
 their sum fixed to the full minus the empty coalition's score, so the record's
-`residual` is zero up to rounding. `draws` averages that many `Marginal`
+`residual` is zero up to rounding. Sampling needs a `budget` of at least 4;
+an anchor with no players gets no attributions. `draws` averages that many `Marginal`
 draws per coalition. Every coalition of every request is built in one
 `perturb_many` call in model format and scored with `adapter`.
 
@@ -1432,11 +1433,15 @@ Integrated gradients on input embeddings, from the `Mask` baseline to the input.
 `adapter` is a `GradientAdapter`. The baseline of an embedding is the
 embedding of the same batch with each element of a field that `baselines`
 gives `Mask` (`fields={(input, field): Mask()}`) replaced by its mask ID. The
-path is straight in embedding space, integrated with `steps` midpoints. The
+path is straight in embedding space, integrated with `steps` midpoints. A
+null field of a real row is an element like any other, moving from the mask
+to the missing ID; padding keeps its ID, so it is attributed nothing. The
 attributions of each element are summed into the player that owns its source
 row (as `kernel_shap` chooses players); other elements, such as an entity
 token, are kept as one attribution each. `baseline_score` is the score at the
-baseline embeddings, so the `residual` is the integration error.
+baseline embeddings, so the `residual` is the integration error. Requests
+are built in batches of `batch_size` under the contract's batching, and each
+sample is matched to its request through the batch's `anchors` metadata.
 
 **Parameters**
 
@@ -1451,6 +1456,7 @@ def deletion_check(
     adapter: Any,
     source: Any,
     explanations: Sequence[Explanation],
+    requests: SampleRequest | Sequence[SampleRequest],
     *,
     units: Mapping[str, Any] | None = None,
     players: str | Sequence[str] | None = None,
@@ -1462,6 +1468,10 @@ def deletion_check(
 ```
 
 `explanations` with a deletion check in each record's `parameters["faithfulness"]`.
+
+`requests` are the requests the records explain, matched by sample ID, so
+the check scores the same inputs: a record keeps only the sample ID, entity
+and time, not a request's `metadata`, `split` or targets.
 
 Each record's players are removed in order of its attributions, newest first
 (by their latest row; players without a time last) and in random orders, one
@@ -1564,9 +1574,10 @@ ALE (`method="ale"`) is for a numeric column of the entity table, where an
 anchor has one value. Anchors are binned at `bins` quantiles of their
 values (each edge a value some anchor has); an anchor in bin `(a, b]`
 contributes its score with the column overridden to `b` minus that at
-`a`. The per-bin means are summed up to each edge and centered so the mean
-effect over the anchors is zero (Apley and Zhu); attributions are keyed by
-the edge, `parameters` holds the edges, bin counts and mean differences.
+`a`. The per-bin means are summed up to each edge, giving a curve linear
+between edges, and centered so its mean at the anchors' own values is zero
+(Apley and Zhu); attributions are keyed by the edge, `parameters` holds the
+edges, bin counts, mean differences and the `center` subtracted.
 Overriding the column for every row also moves other entities' values, so
 on a contract whose anchors read other entities' rows (graph neighborhoods,
 relations back to the entity table) ALE and ICE move those too.

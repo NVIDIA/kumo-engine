@@ -1303,7 +1303,9 @@ Every record carries a deletion check in `parameters["faithfulness"]`: the
 area under the score as players are removed in the attribution's order, newest
 first and in three random orders (`random` is their mean). Lower is better: an
 attribution that doesn't beat newest first explains recency, not the model.
-`deletion_check` adds the same check to records from other methods.
+`deletion_check(adapter, source, records, requests)` adds the same check to
+records from other methods; it takes the requests they explain, so it scores
+them with their `metadata` and `split`.
 
 `field_shapley` and `integrated_gradients` take the baselines of the section
 above. The segment is the user's only entity column; its Shapley value compares

@@ -166,14 +166,16 @@ def test_effect_curves_equal_scoring_overridden_copies(setup, tmp_path):
         [np.mean(list(references[v].values())) for v in grid]
     )
     # The score is linear in age, so ALE rises by AGE per year between edges,
-    # and is centered so its mean over the anchors is zero.
+    # and is centered so its mean at the anchors' own ages is zero: it equals
+    # AGE * (age - mean age), as the score minus its mean over the anchors does.
     edges = ale.parameters["edges"]
     effect = [a.value for a in ale.attributions]
     assert np.diff(effect) == pytest.approx(AGE * np.diff(edges))
-    counts = np.array(ale.parameters["counts"])
-    middle = (np.array(effect[:-1]) + np.array(effect[1:])) / 2
-    assert float(np.dot(counts, middle)) == pytest.approx(0, abs=1e-9)
-    assert sum(counts) == len(ice)
+    ages = dict(zip(tables["users"]["id"].to_pylist(), tables["users"]["age"].to_pylist()))
+    observed = np.array([ages[record.entity_id] for record in ice], float)
+    assert effect == pytest.approx(AGE * (np.array(edges) - observed.mean()))
+    assert np.interp(observed, edges, effect).mean() == pytest.approx(0, abs=1e-9)
+    assert sum(ale.parameters["counts"]) == len(ice)
 
 
 def test_effect_curves_of_an_event_column(setup, tmp_path):
