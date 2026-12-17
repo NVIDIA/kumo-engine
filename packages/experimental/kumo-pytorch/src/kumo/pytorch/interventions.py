@@ -609,9 +609,10 @@ class _ViewSource:
 class Intervened:
     """Inference batches of one split over source data with interventions applied.
 
-    Returned by `Task.intervene`. Samples follow the order of
-    ``task.batches(split=..., shuffle=False)``, so labels and predictions from
-    the unchanged task line up by position and ``sample_ids``.
+    Returned by `Task.intervene`. Each batch names its samples in
+    ``metadata["sample_ids"]``; join predictions to the unchanged task's labels
+    on those IDs, since length bucketing over changed data can order samples
+    differently from ``task.batches(split=..., shuffle=False)``.
 
     Attributes: ``record``, an Arrow table with one row per intervention
     (``kind``, ``target`` table or relation, ``columns``, the ``value`` of an
@@ -620,7 +621,7 @@ class Intervened:
     for a `Permute` (``row``, ``key``, ``donor_row``, ``donor_key``, ``group``,
     and epoch-second ``time`` and ``donor_time``) or ``None``; ``tables``, each
     changed table as an Arrow table in stored order; ``requests``, the split's
-    anchors in batch order; and ``mode``.
+    anchors in stored order, not necessarily batch order; and ``mode``.
     """
 
     def __init__(

@@ -1264,36 +1264,56 @@ moves with a value, change a column for every row and rebuild a whole split.
 `task.intervene` does that on the source rows, so the purchase count, the last
 8 purchases and the encoders see the change, as they would on a rewritten copy
 of the data. `Permute` shuffles columns among rows; `Override` sets a column to
-one value; `DropTable` and `DropRelation` cut rows off. Batches follow the
-order of the task's anchors in that split, so labels from the unchanged task
-line up:
+one value; `DropTable` and `DropRelation` cut rows off. Length bucketing can
+order an intervened split differently from the unchanged one, so join
+predictions to labels on `metadata["sample_ids"]`, not by position:
 
 ```python
+import numpy as np
+
 from kumo.pytorch.datasets import auroc
 from shop import anchors, dataset, tables
 
 
-def scores(batches) -> torch.Tensor:
+def scores(batches) -> dict:
     with torch.no_grad():
-        return torch.cat([torch.sigmoid(model(batch)) for batch in batches])
+        return {
+            sample_id: score
+            for batch in batches
+            for sample_id, score in zip(
+                batch.metadata["sample_ids"], torch.sigmoid(model(batch)).tolist(), strict=True
+            )
+        }
+
+
+def auc(labels: dict, scored: dict) -> float:
+    ids = sorted(labels)
+    return auroc(np.array([labels[i] for i in ids]), np.array([scored[i] for i in ids]))
 
 
 with kp.prepare(artifact.contract, dataset(tables()), kp.InMemoryEngine()) as plan:
     held_out = anchors(SCORE_AT, split="test")
     with plan.materialize(held_out, fitted=artifact.fitted_state) as task:
-        labels = torch.cat(
-            [batch.targets["active"]["values"] > 0 for batch in task.request_batches(held_out)]
-        )
-        base = auroc(labels.numpy(), scores(task.intervene([], split="test").batches()).numpy())
+        labels = {
+            sample_id: label
+            for batch in task.request_batches(held_out)
+            for sample_id, label in zip(
+                batch.metadata["sample_ids"],
+                (batch.targets["active"]["values"] > 0).tolist(),
+                strict=True,
+            )
+        }
+        base = auc(labels, scores(task.intervene([], split="test").batches()))
         for table, column in (("users", "segment"), ("purchases", "amount")):
             drops = []
             for seed in range(3):
                 run = task.intervene([kp.Permute(table, (column,))], split="test", seed=seed)
-                drops.append(base - auroc(labels.numpy(), scores(run.batches()).numpy()))
+                drops.append(base - auc(labels, scores(run.batches())))
             print(f"{table}.{column}: AUC drop {sum(drops) / 3:.3f}")
         for segment in ("loyal", "casual", "dormant"):
             run = task.intervene([kp.Override("users", "segment", segment)], split="test")
-            print(f"everyone {segment}: mean score {scores(run.batches()).mean():.3f}")
+            mean = np.mean(list(scores(run.batches()).values()))
+            print(f"everyone {segment}: mean score {mean:.3f}")
 print(run.record.select(["kind", "target", "columns", "value", "rows_changed"]).to_pylist())
 ```
 

@@ -809,3 +809,47 @@ def test_a_view_reads_about_what_its_samples_hold(engine, tmp_path):
     assert sum(requests for requests, _ in built) == n
     assert list(first.metadata["sample_ids"]) == ["t1"]
     _same_batches(got, expected)
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+@pytest.mark.parametrize("mode", ["view", "rewrite"])
+def test_intervened_samples_join_to_labels_by_sample_id(engine, mode, tmp_path):
+    """Length bucketing reorders a split whose lengths changed; ``sample_ids`` join it back."""
+    contract = _contract()
+    batching = api.Batching(max_samples=4, length_input="history", bucket_by_length=True)
+    contract = replace(contract, batch=replace(contract.batch, batching=batching))
+    tables = _tables()
+    item = [DropTable("orders")]
+    dataset, anchors, bound = _binding(engine, tables, tmp_path / "data")
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split="train") as task:
+            fitted = task.fitted_state
+            before = [
+                s
+                for b in task.batches(split="test", shuffle=False)
+                for s in b.metadata["sample_ids"]
+            ]
+            with task.intervene(item, split="test", mode=mode) as run:
+                got = list(run.batches())
+                requests = [r.sample_id for r in run.requests]
+                record, permutations = run.record, run.permutations
+    after = [s for b in got for s in b.metadata["sample_ids"]]
+    assert requests == [f"test-{at}-{user}" for at in CUTOFFS["test"] for user in range(6)]
+    assert sorted(after) == sorted(before) == sorted(requests)
+    assert after != before  # positions no longer match the unchanged task
+    data = _physical(tables, item, record, permutations)
+    expected = _reference(engine, data, fitted, tmp_path / "copy", contract)
+
+    def by_id(batches):
+        rows = {}
+        for batch in batches:
+            values = batch.inputs["profile"]
+            for index, sample_id in enumerate(batch.metadata["sample_ids"]):
+                rows[sample_id] = {
+                    name: tensor[index].tolist()
+                    for name, tensor in _tensors(values)
+                    if tensor.dim()
+                }
+        return rows
+
+    assert by_id(got) == by_id(expected)
