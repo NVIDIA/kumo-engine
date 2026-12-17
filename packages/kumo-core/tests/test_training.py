@@ -15,6 +15,7 @@ import kumo_core.model_plan as core_model_plan
 from kumo_core.train.trainer import Trainer as CoreTrainer
 import pytest
 from kumo_core.artifacts import VitalArtifactSources
+from kumo_core.errors import TrainingValidationError
 from kumo_core.io.json import load_json, save_json
 from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 from kumo_core.resolved_task import (
@@ -321,7 +322,8 @@ def test_callable_training_rejects_graph_transformer_plan(monkeypatch):
         GraphTransformerModelPlan()
     ]
 
-    with pytest.raises(ValueError, match="GraphTransformer models are not"):
+    with pytest.raises(TrainingValidationError,
+                       match="GraphTransformer models are not"):
         run_callable_training(
             training_input,
             bindings=make_bindings(task, AutoTrainer(Trainer()), calls,

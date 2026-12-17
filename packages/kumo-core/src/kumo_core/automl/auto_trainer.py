@@ -31,6 +31,7 @@ from kumo_core.automl.runtime import (
     AutoTrainingRuntime,
     apply_encoder_overrides,
     apply_na_strategy,
+    reject_graph_transformer_models,
     resolve_warm_start,
     with_na_strategy,
 )
@@ -1346,6 +1347,7 @@ class AutoTrainer:
             )
 
         space = runtime.load_automl_config(job_config)
+        reject_graph_transformer_models(space)
         checkpoint_path, checkpoint_encoder_dir = resolve_warm_start(
             space, task, runtime, trainer_dir=job_config.warm_start_trainer_dir)
 

@@ -26,7 +26,9 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from kumo_core.errors import TrainingValidationError
 from kumo_core.instrumentation import NoOpTrainingInstrumentation
+from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 
 from kumo.task.task import Task
 
@@ -128,7 +130,7 @@ def test_from_job_config_threads_bundle_dir(
         base_trainer_dir = None
 
         def load_automl_cfg(self) -> Any:
-            return object()  # opaque space; we patch the constructor below
+            return ModelPlan()
 
     def _fake_init(self: Any, **kwargs: Any) -> None:
         captured["init_kwargs"] = kwargs
@@ -144,6 +146,41 @@ def test_from_job_config_threads_bundle_dir(
     # The bundle_dir was threaded into the AutoTrainer kwargs.
     assert (captured["init_kwargs"]["diskgraph_task_dataset_bundle_dir"] ==
             "/mnt/localssd/foo/bundle")
+
+
+def test_from_job_config_rejects_graph_transformer_plan(
+    monkeypatch: pytest.MonkeyPatch, ) -> None:
+    from kumo_core.automl.auto_trainer import AutoTrainer
+
+    class _FakeTask:
+        name = "fake_task"
+
+    plan = ModelPlan()
+    plan.model_architecture.model = [GraphTransformerModelPlan()]
+
+    class _FakeJobConfig:
+        task_name = "fake_task"
+        home_dir = "/fake/home_dir"
+        diskgraph_task_dataset_bundle_dir = None
+        warm_start_trainer_dir = None
+        base_trainer_dir = None
+
+        def load_automl_cfg(self) -> Any:
+            return plan
+
+    def _unexpected_init(self: Any, **kwargs: Any) -> None:
+        raise AssertionError("AutoTrainer must not be constructed")
+
+    monkeypatch.setattr(AutoTrainer, "__init__", _unexpected_init)
+
+    with pytest.raises(TrainingValidationError,
+                       match="GraphTransformer models are not supported"):
+        AutoTrainer.from_job_config(
+            _FakeJobConfig(),  # type: ignore[arg-type]
+            runtime=_TestRuntime(),
+            instrumentation=NoOpTrainingInstrumentation(),
+            task=_FakeTask(),  # type: ignore[arg-type]
+        )
 
 
 # ---------------------------------------------------------------------------

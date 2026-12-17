@@ -14,6 +14,7 @@ from collections.abc import Collection, Mapping
 from typing import Any, Protocol, get_args, get_type_hints
 
 import kumo_core.model_plan as core_model_plan
+from kumo_core.errors import TrainingValidationError
 from kumo_core.io.json import load_json
 from kumo_core.model_plan import GraphTransformerModelPlan, ModelPlan
 from kumo_core.types import TaskType
@@ -185,7 +186,7 @@ def reject_graph_transformer_models(
     models = plan.model_architecture.model
     if isinstance(models, list) and any(
             isinstance(model, GraphTransformerModelPlan) for model in models):
-        raise ValueError(message)
+        raise TrainingValidationError(message=message)
 
 
 def inherit_warm_start_model_plan(space: ModelPlan, source: ModelPlan) -> None:
