@@ -35,7 +35,7 @@ from __future__ import annotations
 import dataclasses
 import difflib
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
 
@@ -47,7 +47,7 @@ from kumo.pytorch.contract.sample import SampleRequest
 from kumo.pytorch.data.records import Scalar
 from kumo.pytorch.dataset import Dataset, InMemoryRows
 from kumo.pytorch.edit_graphs import MemoryGraphs
-from kumo.pytorch.edits import Edit, Variants, check_edits
+from kumo.pytorch.edits import Edit, RemoveUnit, Variants, check_edits
 from kumo.pytorch.engines.in_memory import InMemoryEngine
 from kumo.pytorch.engines.in_memory.samples import InMemorySampleBuilder
 from kumo.pytorch.engines.in_memory.source import InMemorySource
@@ -65,6 +65,9 @@ from kumo.pytorch.serving_rows import (
 )
 from kumo.pytorch.spec import DataLoaderSpec, ValidationError
 from kumo.pytorch.task import request_batches
+
+if TYPE_CHECKING:
+    from kumo.pytorch.units import Units
 
 __all__ = [
     "ColumnRole",
@@ -199,6 +202,7 @@ class ServingAssembler:
         output_format: Literal["inspectable", "model"] = "inspectable",
         provenance: bool = False,
         seed: int = 0,
+        units: Mapping[str, Any] | None = None,
     ) -> list[Batch]:
         """Batches of ``request`` built from ``rows`` once unedited, then once per edit set.
 
@@ -232,12 +236,14 @@ class ServingAssembler:
 
         :param rows: as for `assemble`. A keyless table's rows are addressed
             by their index in ``rows``.
-        :param variants: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and
-            `InsertRow` edits.
+        :param variants: edit sets: `DeleteRows`, `SetCell`, `ShiftTime`,
+            `InsertRow` and `RemoveUnit` edits. A `RemoveUnit` reports as one edit.
         :param batch_size: samples per batch; defaults to all in one.
         :param output_format: ``"inspectable"`` or ``"model"``, as for `Task.batches`.
         :param provenance: as for `assemble`, per variant.
         :param seed: as for `assemble`.
+        :param units: the `Unit` declarations `RemoveUnit` names; defaults to
+            the contract's, or `default_units`.
         """
 
         return self.perturb_many(
@@ -247,6 +253,7 @@ class ServingAssembler:
             output_format=output_format,
             provenance=provenance,
             seed=seed,
+            units=units,
         )
 
     def perturb_many(
@@ -258,6 +265,7 @@ class ServingAssembler:
         output_format: Literal["inspectable", "model"] = "inspectable",
         provenance: bool = False,
         seed: int = 0,
+        units: Mapping[str, Any] | None = None,
     ) -> list[Batch]:
         """`perturb` for several anchors, each ``(request, variants)``, in one call.
 
@@ -267,11 +275,13 @@ class ServingAssembler:
         ``anchors``. ``rows`` must hold every anchor's rows.
         """
 
-        checked = _checked(self.contract, anchors)
+        from kumo.pytorch.units import checked_units
+
+        units = checked_units(self.contract, units)
+        checked = _checked(self.contract, anchors, units)
         tables = self._tables(rows)
         self._require_entities(tables, [request for request, _ in anchors])
-        base = InMemorySampleBuilder(self.contract.schema, tables)
-        base._event_cache = {}
+        base = self._base(tables)
         return self._perturb(
             [
                 (base, request, edits, None)
@@ -281,7 +291,65 @@ class ServingAssembler:
             output_format=output_format,
             provenance=provenance,
             seed=seed,
+            units=units,
         )
+
+    def units(
+        self,
+        rows: ServingRows,
+        request: SampleRequest,
+        *,
+        units: Mapping[str, Any] | None = None,
+    ) -> Units:
+        """The explanation units of ``request`` over ``rows``, as `Units`.
+
+        Groups the rows the request may read, as `perturb` reads them, by
+        ``units``: the contract's `Unit` declarations unless given, or
+        `default_units` when it declares none. Each `UnitInstance` lists its
+        keys, which of them reach an event input, and which an input read but
+        truncated.
+
+        :param rows: as for `perturb`.
+        :param units: unit declarations to use instead of the contract's.
+        """
+
+        from kumo.pytorch.units import checked_units
+
+        units = checked_units(self.contract, units)
+        tables = self._tables(rows)
+        self._require_entities(tables, [request])
+        return self._units(self._base(tables), request, units)
+
+    def _units(
+        self,
+        base: InMemorySampleBuilder,
+        request: SampleRequest,
+        units: Mapping[str, Any],
+        graphs: Any = None,
+    ) -> Units:
+        from kumo.pytorch.units import resolve
+
+        (batch,) = self._perturb(
+            [(base, request, (), graphs)],
+            batch_size=None,
+            output_format="inspectable",
+            provenance=True,
+            seed=0,
+        )
+        contract = self.contract
+        return resolve(
+            units,
+            contract.schema,
+            contract.sample,
+            request,
+            base,
+            batch.metadata["provenance"],
+        )
+
+    def _base(self, tables: Mapping[str, Sequence[Mapping[str, ServingValue]]]) -> Any:
+        base = InMemorySampleBuilder(self.contract.schema, tables)
+        base._event_cache = {}
+        return base
 
     def _perturb(
         self,
@@ -293,10 +361,27 @@ class ServingAssembler:
         output_format: str,
         provenance: bool,
         seed: int,
+        units: Mapping[str, Any] | None = None,
     ) -> list[Batch]:
         if output_format not in {"inspectable", "model"}:
             raise ValueError("output_format must be 'inspectable' or 'model'")
         schema, sample = self.contract.schema, self.contract.sample
+        if any(_has_units(edits) for _, _, edits, _ in anchors):
+            from kumo.pytorch.units import expand, resolve
+
+            assert units is not None
+            # A unit stands for its row edits, per anchor, before any variant is built.
+            anchors = [
+                (
+                    base,
+                    request,
+                    expand(edits, resolve(units, schema, sample, request, base)),
+                    graphs,
+                )
+                if _has_units(edits)
+                else (base, request, edits, graphs)
+                for base, request, edits, graphs in anchors
+            ]
         # Each anchor's graph sampler, or one shared in-memory one.
         memory = MemoryGraphs(schema) if sample.neighborhoods else None
         source = VariantSource(
@@ -344,7 +429,7 @@ class ServingAssembler:
                         ("anchor", anchor),
                         ("variant", variant),
                         ("edit", position),
-                        ("kind", type(edit).__name__),
+                        ("kind", getattr(edit, "kind", type(edit).__name__)),
                         ("table", edit.table),
                         ("applied", applied),
                         ("reason", reason),
@@ -524,7 +609,9 @@ _EDIT_COLUMNS = {
 
 
 def _checked(
-    contract: DataLoaderSpec, anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Edit]]]]
+    contract: DataLoaderSpec,
+    anchors: Sequence[tuple[SampleRequest, Sequence[Sequence[Edit]]]],
+    units: Mapping[str, Any] | None = None,
 ) -> list[tuple[tuple[Edit, ...], ...]]:
     """Each anchor's edit sets, checked; an error names the anchor when there are several."""
 
@@ -539,12 +626,16 @@ def _checked(
         ):
             raise TypeError(f"anchors[{index}] must be a (SampleRequest, variants) pair")
         try:
-            result.append(check_edits(contract.schema, contract.sample, item[1]))
+            result.append(check_edits(contract.schema, contract.sample, item[1], units))
         except (TypeError, ValueError) as error:
             if len(anchors) == 1:
                 raise
             raise type(error)(f"anchors[{index}]: {error}") from None
     return result
+
+
+def _has_units(variants: Sequence[Sequence[Edit]]) -> bool:
+    return any(isinstance(edit, RemoveUnit) for edits in variants for edit in edits)
 
 
 def _suggest(name: str, options: Iterable[str]) -> str:

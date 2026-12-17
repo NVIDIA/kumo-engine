@@ -16,6 +16,7 @@ class DataLoaderSpec(
     sample: SampleSpec,
     batch: BatchSpec,
     version: int = 3,
+    units: Mapping[str, Unit] = FrozenMapping({}),
 )
 ```
 
@@ -37,6 +38,7 @@ and a next step.
 - `sample`: what one example may read at its prediction time.
 - `batch`: how selected values are encoded and arranged.
 - `version`: contract format; unsupported formats are refused, not decoded heuristically.
+- `units`: named explanation units (`Unit`). They change no batch, so they are left out of `fingerprint` and identified by `units_fingerprint`; a contract without units serializes as before.
 
 #### `DataLoaderSpec.validate`
 
@@ -128,6 +130,15 @@ SHA-256 identity of the resolved contract.
 
 Placement of named definitions does not change it; explicit sequences
 (output fields, operands, composite components, markers) do.
+
+#### `DataLoaderSpec.units_fingerprint`
+
+*property*
+
+SHA-256 identity of the explanation units in use.
+
+Those are `units`, or `default_units` when none are declared. An
+explanation names it next to `fingerprint`.
 
 #### `DataLoaderSpec.explain`
 
@@ -518,6 +529,7 @@ Task.perturb(
     output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
+    units: Mapping[str, Any] | None = None,
 ) -> list[Batch]
 ```
 
@@ -548,8 +560,8 @@ that inserts, deletes or relinks a graph row or changes its time, and
 keeping a neighbor whose equally timed neighbors include a row an edit
 inserted, relinked or moved. Candidate sets are not supported yet.
 `output_format="model"` is the fast path for many variants. See
-`ServingAssembler.perturb` for `output_format` and the `anchors`,
-`variants` and `edits` metadata.
+`ServingAssembler.perturb` for `output_format`, `units` and the
+`anchors`, `variants` and `edits` metadata.
 
 #### `Task.perturb_many`
 
@@ -561,6 +573,7 @@ Task.perturb_many(
     output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
+    units: Mapping[str, Any] | None = None,
 ) -> list[Batch]
 ```
 
@@ -587,6 +600,20 @@ A `Background`: `size` anchors of `split` drawn without replacement with `seed`.
 and seed give the same anchors in any process; store them with
 `Artifact.with_background`. The background's `cutoff` is the latest
 as-of time in `split`.
+
+#### `Task.units`
+
+```python
+Task.units(request: SampleRequest, *, units: Mapping[str, Any] | None = None) -> Units
+```
+
+The explanation units of `request`, as `Units`.
+
+Reads the request's rows as `perturb` does, and groups them by
+`units`: the contract's `Unit` declarations unless given, or
+`default_units` when it declares none. Each `UnitInstance` lists its
+source keys, which reach an event input and which an input truncated,
+and the edits that remove it.
 
 #### `Task.preview`
 

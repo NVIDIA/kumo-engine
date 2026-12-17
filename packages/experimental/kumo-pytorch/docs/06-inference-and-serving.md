@@ -911,6 +911,69 @@ print(masked.mask_id("recent", "category"), caught[0].category.__name__)
 The category vocabulary has no ID space with a mask role, so `Mask` falls back
 to its unknown ID, 1, which this model never trained on.
 
+### Explanation units
+
+People act on a week of purchases or a category, not on one row. Declare such
+groups as `kp.Unit`s: by a column (a basket, session or related entity such as
+a merchant), by a calendar bucket of the table's clock (`"hour"`, `"day"`,
+`"week"`, `"month"`, in UTC), each row, a whole table, or one column. `within`
+nests one unit in another. `units` resolves them for one request: each unit
+lists the keys of its rows, and how many of them reach the model or were
+truncated by an input's limit. `kp.RemoveUnit` removes a unit as one edit:
+
+```python
+units = {
+    "week": kp.Unit("purchases", bucket="week"),
+    "category": kp.Unit("purchases", group_by="category", within="week"),
+}
+resolved = server.units(user_3, request, units=units)
+weeks = resolved.of("week")
+removals = [[kp.RemoveUnit("week", week.label)] for week in weeks]
+(batch,) = server.perturb(user_3, request, removals, units=units)
+with torch.no_grad():
+    scores = torch.sigmoid(model(batch)).tolist()
+print(f"all weeks: {scores[0]:.3f}")
+for week, score in zip(weeks, scores[1:]):
+    print(
+        f"without {week.label:%Y-%m-%d}: {score:.3f}  "
+        f"({len(week.keys)} purchases, {len(week.in_input)} in the history)"
+    )
+newest = [item for item in resolved.of("category") if item.path[0] == weeks[-1].label]
+print("newest week:", [(item.label, len(item.keys)) for item in newest])
+```
+
+<!-- test: output -->
+```text
+all weeks: 0.647
+without 1969-12-29: 0.757  (1 purchases, 0 in the history)
+without 1970-01-12: 0.901  (3 purchases, 0 in the history)
+without 1970-01-19: 0.959  (4 purchases, 4 in the history)
+without 1970-01-26: 0.873  (2 purchases, 2 in the history)
+without 1970-02-02: 0.928  (2 purchases, 2 in the history)
+newest week: [('music', 1), ('games', 1)]
+```
+
+Weeks outside the 8-purchase history still move the score, because
+`purchases_so_far` counts them. Removing a unit removes all its rows, including
+those an input's limit truncated, so older rows can't slide in to replace them.
+Weeks start on Monday; a category `within` a week is split at week boundaries.
+
+Units can also be declared on the contract, as `DataLoaderSpec(units=...)`, and
+are saved with it. They change no batch, so `fingerprint` leaves them out;
+`units_fingerprint` identifies them, for an explanation to record. With no units
+declared or given, `kp.default_units` are used: every table the sample reads,
+each event row within its table, and each entity column an entity value reads.
+On a task, `task.units(request)` reads the rows as `task.perturb` does.
+
+A table a graph neighborhood reaches gets units too. Its unit holds every row
+the hops could visit from the anchor with no fanout limit (recent hops up to
+the as-of time), so removing it leaves nothing for a hop to refill;
+`in_input` names the rows in the sampled neighborhood. A column unit on the
+entity table clears the anchor's own value only, not that of other entities
+the neighborhood reaches.
+`RemoveUnit` works in `perturb_many` and with `output_format="model"` as any
+other edit; each anchor resolves its own units.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases
