@@ -135,12 +135,14 @@ eight CPU workers. Preparation keeps window-end membership, terminal
 deduplication and training-only categorical vocabularies. Sources with
 multiple SSL cutoffs use the SQLite reference traversal.
 
-Set `runtime.future_target_cache` to a shared directory to reuse a prepared
-label bank across runs. Reuse requires matching source content, source field
+Set `runtime.future_target_cache` to a directory writable only by trusted
+runs to share a prepared label bank. Its writers control the cached labels.
+Reuse requires matching source content, source field
 declarations, anchor IDs and cutoffs, graph parameters, forecast window and
 target options. The seed and optimizer settings can vary when they produce
 the same SSL anchors and target options. Each run fits its normalization and
-categorical vocabulary from its own declared training split.
+categorical vocabulary from its own declared training split. Preparation
+rebuilds unreadable or invalid banks from the source.
 
 ## Schema-agnostic graph encoding
 

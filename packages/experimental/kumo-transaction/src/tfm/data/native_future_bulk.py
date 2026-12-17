@@ -104,7 +104,8 @@ class _Index:
             del chunks
             event = self.event[stop][child]
             node_available = self.available[stop][child]
-            order = np.lexsort((ranks[stop][child], -event, parent))
+            # Complement preserves descending order even for the minimum int64.
+            order = np.lexsort((ranks[stop][child], ~event, parent))
             members = order[node_available[order] <= end]
             self.membership[direction] = _rows(
                 size, parent[members], child[members], np.empty(0, dtype=np.int64)

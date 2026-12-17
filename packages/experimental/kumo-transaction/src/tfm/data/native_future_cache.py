@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def bank_key(settings: dict[str, Any], anchors: Iterator[tuple[Any, ...]]) -> str:
@@ -44,6 +47,16 @@ class FutureTargetBank:
     def load(self, db: sqlite3.Connection, expected: int, width: int) -> bool:
         if not self.path.is_file():
             return False
+        try:
+            self._load(db, expected, width)
+        except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+            logger.warning(
+                "Rebuilding invalid FutureSubgraph target bank at %s: %s", self.path, exc
+            )
+            return False
+        return True
+
+    def _load(self, db: sqlite3.Connection, expected: int, width: int) -> None:
         location = self.path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(location, uri=True)) as archive, db:
             identity = archive.execute("SELECT identity FROM bank_identity").fetchall()
@@ -61,10 +74,9 @@ class FutureTargetBank:
                     f"INSERT INTO main.{table} VALUES (?,?,?,?)",
                     archive.execute(f"SELECT * FROM {table}"),
                 )
-        return True
 
     def save(self, db: sqlite3.Connection) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Readers see either the old complete artifact or the new complete artifact.
         with TemporaryDirectory(prefix=".future-targets-", dir=self.path.parent) as directory:
             staging = Path(directory) / "targets.sqlite"

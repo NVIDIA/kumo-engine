@@ -235,6 +235,8 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
                 )
                 bank = self._bank(self.cache_directory, anchors_for_key)
                 self.source.assert_direct_sources()
+                # Keep anchor registration if an invalid archive rolls back its import.
+                self.db.commit()
                 if bank.load(self.db, size, len(self.columns)):
                     self.source.assert_direct_sources()
                     self.reused_bank = True
@@ -277,7 +279,12 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         self.db.commit()
         if bank is not None:
             self.source.assert_direct_sources()
-            bank.save(self.db)
+            try:
+                bank.save(self.db)
+            except (OSError, sqlite3.DatabaseError) as exc:
+                logger.warning(
+                    "Could not publish FutureSubgraph target bank at %s: %s", bank.path, exc
+                )
 
     def _bank(self, directory: Path, anchors: Iterator[tuple[Any, ...]]) -> FutureTargetBank:
         original = self.source.original

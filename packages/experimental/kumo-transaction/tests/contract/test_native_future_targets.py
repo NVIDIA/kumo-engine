@@ -414,8 +414,11 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
         return value
 
     monkeypatch.setattr(native_future_bulk, "diskgraph_reductions", tracked)
-    for mode in ("reference", "cold", "warm", "changed-window"):
+    for mode in ("reference", "cold", "warm", "recovery", "changed-window"):
         bulk = mode != "reference"
+        if mode == "recovery":
+            archive = next((tmp_path / "shared-labels").glob("*.sqlite"))
+            archive.write_bytes(b"invalid label bank")
         with ExitStack() as stack:
             normalized = stack.enter_context(NativeSourceFiles(source, tmp_path / f"tables-{mode}"))
             db = normalized.connection
@@ -468,13 +471,52 @@ def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypa
                     cache.categories.vocabularies,
                 )
             )
-    assert len(diskgraph_calls) == 2 and min(diskgraph_calls) >= 1
+    assert len(diskgraph_calls) == 3 and min(diskgraph_calls) >= 1
     assert len(list((tmp_path / "shared-labels").glob("*.sqlite"))) == 2
     assert not torch.equal(output[0][0].values, output[-1][0].values)
-    for retrieved in output[1:3]:
+    for retrieved in output[1:4]:
         for expected, actual in zip(output[0][:2], retrieved[:2], strict=True):
             assert expected.columns == actual.columns
             torch.testing.assert_close(expected.values, actual.values)
             torch.testing.assert_close(expected.valid, actual.valid, rtol=0, atol=0)
             torch.testing.assert_close(expected.available_us, actual.available_us, rtol=0, atol=0)
         assert output[0][2] == retrieved[2]
+
+
+def test_bulk_membership_orders_static_times_after_timed_neighbors():
+    import sqlite3
+    from types import SimpleNamespace
+
+    from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+    from tfm.data.native_future_bulk import _Index
+
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute(
+            "CREATE TABLE identities (table_name TEXT, code INTEGER, source_key TEXT, "
+            "event_us INTEGER, available_us INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO identities VALUES (?,?,?,?,?)",
+            [
+                ("owners", 0, "x", None, None),
+                ("events", 0, "a", None, None),
+                ("events", 1, "b", 10, 10),
+            ],
+        )
+        db.execute(
+            "CREATE TABLE links (role TEXT,parent INTEGER,child INTEGER,available_us INTEGER)"
+        )
+        db.executemany(
+            "INSERT INTO links VALUES (?,?,?,?)", [("owner", 0, 0, None), ("owner", 0, 1, 10)]
+        )
+        registry = SimpleNamespace(connection=db, counts={"owners": 1, "events": 2})
+        tables = {
+            "owners": RelationalTable("owners", ("id",), immutable=True),
+            "events": RelationalTable("events", ("id",), event_time="at", available_at="at"),
+        }
+        role = RelationalForeignKey("owner", "owners", "events", ("owner",))
+        index = _Index(registry, tables, [(role, True, "owners", "events", "owner")], 5, 15)
+        assert index.shells("owners", 0, 15, depth=2, fanout=1)[1]["events"].tolist() == [1]
+    finally:
+        db.close()
