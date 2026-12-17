@@ -385,6 +385,19 @@ most of the table; other entities' rows of the entity table are not grouped.
 Units share the limits of `perturb`, such as no candidate sets. A removed column is set to null, not to a
 baseline value.
 
+[Model adapters](06-inference-and-serving.md#calling-the-model-through-an-adapter)
+(`kumo.pytorch.explain`) decode attributions on event inputs, token inputs
+over events and entity values. Graph and candidate inputs aren't decoded; the
+tokens of an entity token input name only their sample and entity; an event
+column names its field, not its source column. Embeddings of inputs the model
+reshaped first, as the reference architectures' `adapt` does, have no path, so
+they can be attributed to but not decoded. A module embedded once per call
+must be called as often when its embeddings are replaced. Captum and SHAP are
+optional and aren't installed with kumo-pytorch; the bridges are tested against
+stand-ins that follow their calling conventions. The hybrid link-prediction
+readout of the kumo-core HeteroGNN isn't wrapped; `CandidateAdapter` scores the
+candidates of a `CandidateSource` input instead.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed
