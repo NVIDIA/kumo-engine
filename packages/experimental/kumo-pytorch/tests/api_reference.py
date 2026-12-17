@@ -225,7 +225,7 @@ API_PAGES: tuple[Page, ...] = (
         title="Artifacts and serving",
         intro=(
             "Saving and loading fitted state, model weights, serving from caller-supplied rows, "
-            "and what-if variants of one request."
+            "what-if variants of one request, and baselines for explanations."
         ),
         module="kumo.pytorch",
         symbols=(
@@ -240,12 +240,25 @@ API_PAGES: tuple[Page, ...] = (
             "SetCell",
             "ShiftTime",
             "InsertRow",
+            "Baselines",
+            "Marginal",
+            "Reference",
+            "Missing",
+            "Mask",
+            "BaselineEdits",
+            "Background",
+            "MaskBaselineWarning",
         ),
         groups={
             "DeleteRows": (
                 "Edits for what-if variants",
                 "Edits that `Task.perturb` and `ServingAssembler.perturb` apply to one "
                 "anchor's source rows before rebuilding its sample.",
+            ),
+            "Baselines": (
+                "Baselines and background samples",
+                "Values an explainer puts in place of an absent input, and a fixed sample of "
+                "fit-split anchors saved with the artifact.",
             ),
         },
     ),

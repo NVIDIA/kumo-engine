@@ -14,6 +14,16 @@ from kumo.pytorch.anchors import (
 )
 from kumo.pytorch.artifact import Artifact, FitRecord, FittedState, load_weights, save_weights
 from kumo.pytorch.assembly import PreparedBatchPlan, PreviewResult, prepare_batch_spec
+from kumo.pytorch.baselines import (
+    Background,
+    BaselineEdits,
+    Baselines,
+    Marginal,
+    Mask,
+    MaskBaselineWarning,
+    Missing,
+    Reference,
+)
 from kumo.pytorch.contract.batch import *  # noqa: F403
 from kumo.pytorch.contract.batch import __all__ as _batch_api
 from kumo.pytorch.contract.batch.validation import InputExposureWarning
@@ -150,4 +160,12 @@ __all__ = [
     "save_weights",
     "ServingAssembler",
     "ServingRowsSpec",
+    "Background",
+    "BaselineEdits",
+    "Baselines",
+    "Marginal",
+    "Mask",
+    "MaskBaselineWarning",
+    "Missing",
+    "Reference",
 ]

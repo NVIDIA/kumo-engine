@@ -570,6 +570,24 @@ Every edit set is checked first; then each anchor's rows are read once.
 Samples run anchor by anchor, as `ServingAssembler.perturb_many` lays
 them out.
 
+#### `Task.background`
+
+```python
+Task.background(
+    size: int = 100,
+    *,
+    seed: int = 0,
+    split: str | Collection[str | None] | AllAnchors | None = None,
+) -> Background
+```
+
+A `Background`: `size` anchors of `split` drawn without replacement with `seed`.
+
+`split` defaults to the split the inputs were fitted on. The same task
+and seed give the same anchors in any process; store them with
+`Artifact.with_background`. The background's `cutoff` is the latest
+as-of time in `split`.
+
 #### `Task.preview`
 
 ```python

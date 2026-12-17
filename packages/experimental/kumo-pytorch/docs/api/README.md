@@ -15,7 +15,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [Targets](targets.md) | Explicitly encoded labels and input-derived objectives. |
 | [Lifecycle](lifecycle.md) | The contract, validation, preparation, anchors, fitting, batch iteration and previews. |
 | [Datasets and engines](engines.md) | Where table bytes live, which engine executes the contract, and what it supports. |
-| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, and what-if variants of one request. |
+| [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, what-if variants of one request, and baselines for explanations. |
 | [Object-linked authoring (experimental)](authoring.md) | `kumo.pytorch.build` links declarations through Python objects and lowers them to the ordinary `DataLoaderSpec`. It is experimental: names and arguments may change. |
 | [Example datasets](datasets.md) | Seeded synthetic datasets with planted signals, used by the example notebooks. |
 
@@ -149,6 +149,14 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`SetCell`](artifacts-and-serving.md#setcell) | `kumo.pytorch` | Replace one value of one row. |
 | [`ShiftTime`](artifacts-and-serving.md#shifttime) | `kumo.pytorch` | Move rows in time by changing their table's clock column. |
 | [`InsertRow`](artifacts-and-serving.md#insertrow) | `kumo.pytorch` | Add a row. Columns left out are `None`; the primary key is required. |
+| [`Baselines`](artifacts-and-serving.md#baselines) | `kumo.pytorch` | Named baselines per source column and per input field, for one task or artifact. |
+| [`Marginal`](artifacts-and-serving.md#marginal) | `kumo.pytorch` | A value drawn from the column over the fit split, never after the anchor's as-of time. |
+| [`Reference`](artifacts-and-serving.md#reference) | `kumo.pytorch` | A value the caller gives, of the column's declared type. |
+| [`Missing`](artifacts-and-serving.md#missing) | `kumo.pytorch` | `None`: the encoder's missing ID or an invalid value, as for a stored null. |
+| [`Mask`](artifacts-and-serving.md#mask) | `kumo.pytorch` | The field's mask ID, or its unknown ID when it has no mask ID (encoded level). |
+| [`BaselineEdits`](artifacts-and-serving.md#baselineedits) | `kumo.pytorch` | Edits for one request, and the record of the baselines they used. |
+| [`Background`](artifacts-and-serving.md#background) | `kumo.pytorch` | A fixed, seeded sample of fit-split anchors. |
+| [`MaskBaselineWarning`](artifacts-and-serving.md#maskbaselinewarning) | `kumo.pytorch` | `Mask` is used on a field the contract never masked in training. |
 | [`Batch`](authoring.md#batch) | `kumo.pytorch.build` | Named inputs and the same shared resources as BatchSpec. |
 | [`Column`](authoring.md#column) | `kumo.pytorch.build` | A declared column carrying its table and stored type. |
 | [`Count`](authoring.md#count) | `kumo.pytorch.build` | `count` over the rows reached by `via`, lowered to an `Aggregate`. |
