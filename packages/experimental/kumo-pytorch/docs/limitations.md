@@ -102,8 +102,10 @@ Relations join
 one column on each side; composite keys and arbitrary join predicates are not
 expressible. DiskGraph applies its native ingestion rules: rows it rejects,
 such as rows with a NULL clock, are dropped, and building the index reports how
-many were dropped. The in-memory test engine requires declared primary keys to
-be unique and non-NULL.
+many were dropped. The in-memory engine keeps rows with a NULL clock, so a
+uniform graph hop there can reach a row DiskGraph dropped; `perturb` can edit
+such a row on the in-memory engine and in serving. The in-memory test engine
+requires declared primary keys to be unique and non-NULL.
 
 A column's type doesn't choose its encoding; you do. Values keep their declared
 type: kumo-pytorch won't turn numbers into strings, parse numeric strings, or
@@ -328,17 +330,19 @@ without fanout limits once per call, which for a large three-hop neighborhood
 takes a few hundred milliseconds. On DiskGraph:
 
 - Variants replay the native walk in Python. Native uniform draws depend on
-  the index layout and can't be replayed after an edit, so a uniform hop with
-  more neighbors than its fanout keeps the neighbors sample 0 drew that the
-  variant still has and fills the rest in a seeded order. Preparing the edited
-  data again would draw anew.
-- Neighbors of equal time keep the order of the task's index; an inserted or
-  relinked row comes after them. Building an index from the edited data can
-  order equally timed rows differently (see [Time](#time)), so it can keep a
-  different one of several equally recent neighbors.
+  the whole index layout, so a variant whose neighborhood has a uniform hop
+  with more neighbors than its fanout is refused when an edit inserts,
+  deletes or relinks a graph row or changes its time. Edits to other columns
+  keep sample 0's draws, as preparing the edited data again would.
+- Neighbors of equal time, and all neighbors in a table without a clock, keep
+  the order of the task's index. Building an index from the edited data can
+  order them differently (see [Time](#time)), so keeping a neighbor whose
+  equally timed neighbors include a row an edit inserted, relinked or moved in
+  time is refused.
 - An inserted row is placed after every stored row, as if appended to its
-  Parquet file. A deleted keyless row keeps the other rows' IDs, where
-  preparing the data without it would renumber them.
+  Parquet file, even when it replaces a deleted row of the same key. A
+  deleted keyless row keeps the other rows' IDs, where preparing the data
+  without it would renumber them.
 - Several samples in one batch are laid out hop by hop, then sample by sample.
 
 An edit that sets a relation column to a key no hop reaches brings that row

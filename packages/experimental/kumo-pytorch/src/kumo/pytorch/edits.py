@@ -482,8 +482,11 @@ class Variants:
         return row.ordinal if key is None else row.values[key]
 
     def _late(self, table: str, values: Mapping[str, Any]) -> bool:
+        # The in-memory engine keeps a row without a time where a uniform hop reaches it.
         clock = table_clock(self._tables[table])
-        return clock is not None and timestamp_to_epoch(values[clock]) > self._cutoff
+        if clock is None or values[clock] is None:
+            return False
+        return timestamp_to_epoch(values[clock]) > self._cutoff
 
     def builder(self, edits: Sequence[Edit]) -> tuple[Any, list[tuple[bool, str | None]]]:
         """The sample builder for ``edits`` and, per edit, (applied, reason)."""

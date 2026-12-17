@@ -620,11 +620,13 @@ class Task:
         variant is sampled as this task's engine samples it: recent hops keep
         the newest neighbors left after the edit, and uniform hops draw with
         the request's own sample ID and ``seed``, so variants differ only by
-        their edits. On DiskGraph, a uniform hop with more neighbors than its
-        fanout keeps the neighbors sample 0 drew that the variant still has
-        and fills the rest in a seeded order. Candidate sets are not supported
-        yet. See `ServingAssembler.perturb` for the ``variants`` and ``edits``
-        metadata.
+        their edits. On DiskGraph, whose uniform draws and order among equal
+        times depend on its index, two cases are refused (see the limitations
+        page): a uniform hop with more neighbors than its fanout after an edit
+        that inserts, deletes or relinks a graph row or changes its time, and
+        keeping a neighbor whose equally timed neighbors include a row an edit
+        inserted, relinked or moved. Candidate sets are not supported yet. See
+        `ServingAssembler.perturb` for the ``variants`` and ``edits`` metadata.
         """
 
         from kumo.pytorch.edit_graphs import NativeGraphs

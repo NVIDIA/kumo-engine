@@ -13,10 +13,13 @@ A variant's neighborhood is sampled as the task's engine samples it:
   each node's neighbors in adjacency order (newest first, equal times in the
   index's own order), first sight assigns a node's index, and a node already
   in the sample is not expanded again. Storage order is the stored row order;
-  an inserted row comes after every stored row. Native uniform draws depend
-  on the index layout and cannot be replayed after an edit, so a uniform hop
-  keeps the neighbors the unedited sample drew that the variant still has and
-  fills the rest in a seeded order.
+  an inserted row, even one replacing a deleted row of the same key, comes
+  after every stored row. Refused, as an index built from the edited data
+  could order them differently: keeping a neighbor whose equally timed
+  neighbors include a row an edit inserted, relinked or moved in time, and a
+  uniform hop with more neighbors than its fanout after an edit that inserts,
+  deletes or relinks a graph row or changes its time, since native uniform
+  draws depend on the index layout.
 
 Every variant's uniform draws use the anchor's own sample ID and the call's
 seed, so variants differ only by their edits.
@@ -24,7 +27,6 @@ seed, so variants differ only by their edits.
 
 from __future__ import annotations
 
-import hashlib
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -419,6 +421,18 @@ class NativeGraphs:
         self._picks = picks
         self._sample = sample
         self._sorted: dict[tuple[int, str], tuple[Any, list[tuple]]] = {}
+        self._stored: dict[str, dict[Any, Any]] = {}
+        self._reshaped: dict[int, tuple[Any, bool]] = {}
+        # The columns that place a row in the graph: its clock and relation keys.
+        self._structure: dict[str, set[str]] = defaultdict(set)
+        for traversal in _traversals(sample):
+            relation = self._relations[traversal.relation]
+            self._structure[relation.left_table].add(relation.left_key)
+            self._structure[relation.right_table].add(relation.right_key)
+        for table in list(self._structure):
+            clock = table_clock(self._tables[table])
+            if clock is not None:
+                self._structure[table].add(clock)
         self._plans = {
             name: source._sampling_plan(neighborhood)[1]
             for name, neighborhood in sample.neighborhoods.items()
@@ -473,21 +487,64 @@ class NativeGraphs:
 
     # -- one walk --
 
+    def bind(self, base: Any) -> None:
+        """Take the unedited rows, the variants' sample builder before any edit."""
+
+        self._stored = {
+            table: {self._identity(table, row): row for row in rows}
+            for table, rows in base._tables.items()
+        }
+
     def _identity(self, table: str, row: Any) -> Any:
         key = self._tables[table].primary_key
         return row.ordinal if key is None else row.values[key]
 
+    def _stored_row(self, table: str, row: Any) -> Any:
+        """The stored row ``row`` is a version of, or ``None`` for an inserted row."""
+
+        identity = self._identity(table, row)
+        stored = self._stored.get(table, {}).get(identity)
+        if stored is None or stored.ordinal != row.ordinal:
+            return None  # inserted, perhaps under a deleted row's key
+        return stored if identity in self._node_ids.get(table, {}) else None
+
     def _storage(self, table: str, row: Any) -> tuple[int, int]:
-        node = self._node_ids.get(table, {}).get(self._identity(table, row))
-        return (0, node) if node is not None else (1, row.ordinal)
+        if self._stored_row(table, row) is None:
+            return (1, row.ordinal)
+        return (0, self._node_ids[table][self._identity(table, row)])
+
+    def _reshapes(self, builder: Any) -> bool:
+        """Whether ``builder``'s edits insert, delete or relink a graph row, or move it in time."""
+
+        known = self._reshaped.get(id(builder))
+        if known is not None and known[0] is builder:
+            return known[1]
+        result = False
+        for table, delta in getattr(builder, "_delta", {}).items():
+            columns = self._structure.get(table)
+            if columns is None:
+                continue
+            old = {self._identity(table, row): row for row in delta.old}
+            new = {self._identity(table, row): row for row in delta.new}
+            result = old.keys() != new.keys() or any(
+                new[key].ordinal != row.ordinal
+                or any(new[key].values[column] != row.values[column] for column in columns)
+                for key, row in old.items()
+            )
+            if result:
+                break
+        self._reshaped[id(builder)] = (builder, result)
+        return result
 
     def _adjacency(
         self, builder: Any, physical: str, table: str, column: str, value: Any
     ) -> list[tuple]:
-        """``(time, row)`` of the rows whose ``column`` is ``value``, in adjacency order.
+        """``(time, row, known)`` of the rows whose ``column`` is ``value``, in adjacency order.
 
-        Newest first; rows of equal time keep the stored index's order, and an
-        inserted or relinked row comes after the stored rows of its time.
+        Newest first; rows of equal time keep the stored index's order. A row
+        is ``known`` when it is stored with its time and this link unchanged,
+        so the stored order holds for it; others come after the known rows of
+        their time.
         """
 
         rows = builder._index(table, column).get(value, ())
@@ -499,11 +556,18 @@ class NativeGraphs:
         keyed = []
         for row in rows:
             time = None if clock is None else timestamp_to_epoch(row.values[clock])
-            rank = self._ranks.get((physical, self._identity(table, row)), _EVERY)
-            order = (rank, self._storage(table, row))
-            keyed.append(((order if time is None else (-time, *order)), time, row))
+            rank = self._ranks.get((physical, self._identity(table, row)))
+            stored = self._stored_row(table, row)
+            same = (
+                rank is not None
+                and stored is not None
+                and stored.values[column] == row.values[column]
+                and (clock is None or stored.values[clock] == row.values[clock])
+            )
+            order = (rank if same else _EVERY, self._storage(table, row))
+            keyed.append(((order if time is None else (-time, *order)), time, row, same))
         keyed.sort(key=lambda item: item[0])
-        result = [(time, row) for _key, time, row in keyed]
+        result = [(time, row, same) for _key, time, row, same in keyed]
         self._sorted[(id(rows), physical)] = (rows, result)
         return result
 
@@ -536,29 +600,27 @@ class NativeGraphs:
         adjacency = self._adjacency(builder, physical, target, target_key, value)
         if traversal.strategy == "recent":
             chosen = []
-            for time, item in adjacency:
+            for time, item, _same in adjacency:
                 if time <= root.cutoff:
                     chosen.append(item)
                     if len(chosen) == traversal.fanout:
                         break
+            _require_stored_order(adjacency, chosen, target)
             return target, chosen
-        candidates = [item for _time, item in adjacency]
+        candidates = [item for _time, item, _same in adjacency]
         if len(candidates) <= traversal.fanout:
+            _require_stored_order(adjacency, candidates, target)
             return target, candidates
+        if self._reshapes(builder):
+            raise ValueError(
+                f"perturb cannot replay DiskGraph's uniform draw of {target} rows after an "
+                "edit that inserts, deletes or relinks a graph row or changes its time; "
+                "use recent hops or InMemoryEngine (see the limitations page)"
+            )
+        # No edit changed the graph, so the walk and this hop's draw are sample 0's.
         here = self._identity(table, row)
         by_identity = {self._identity(target, item): item for item in candidates}
-        kept = [
-            by_identity[key] for key in self._picks.get((physical, here), ()) if key in by_identity
-        ][: traversal.fanout]
-        chosen = {id(item) for item in kept}
-        salt = f"{seed}:{root.sample_id}:{physical}:{here!r}"
-        rest = sorted(
-            (item for item in candidates if id(item) not in chosen),
-            key=lambda item: hashlib.sha256(
-                f"{salt}:{self._identity(target, item)!r}".encode()
-            ).digest(),
-        )
-        return target, kept + rest[: traversal.fanout - len(kept)]
+        return target, [by_identity[key] for key in self._picks[(physical, here)]]
 
     def walk(self, builder: Any, name: str, root: GraphRoot, seed: int) -> _Walk:
         """The native walk of neighborhood ``name`` from ``root`` over ``builder``'s rows."""
@@ -734,6 +796,27 @@ class NativeGraphs:
                 for field, encoder in state.get(table, {}).items()
             },
         }
+
+
+def _require_stored_order(adjacency: Sequence[tuple], chosen: Sequence[Any], table: str) -> None:
+    """Refuse keeping a row among equally timed rows whose index order an edit changed.
+
+    Rows of a table without a clock all have equal time.
+    """
+
+    groups: dict[Any, list[bool]] = defaultdict(list)
+    for time, _row, same in adjacency:
+        groups[time].append(same)
+    kept = {id(item) for item in chosen}
+    for time, item, _same in adjacency:
+        group = groups[time]
+        if id(item) in kept and len(group) > 1 and not all(group):
+            raise ValueError(
+                f"perturb cannot replay DiskGraph's order among {table} rows of equal time, "
+                "or of a table without a clock, after an edit inserts, relinks or moves one of "
+                "them; an index built from the edited data could order them differently (see "
+                "the limitations page)"
+            )
 
 
 def _per_hop(hops: Iterable[int], every: range) -> list[int]:

@@ -777,7 +777,8 @@ graph nodes report their table, key, hop and path as in
 [Tracing inputs to source rows](05-training-batches.md#tracing-inputs-to-source-rows).
 On a task, each variant is sampled the way the task's engine samples, so
 sample 0 equals `task.batches` for that anchor, including with
-`topology="sampled"` on DiskGraph.
+`topology="sampled"` on DiskGraph. DiskGraph refuses the variants it can't replay
+exactly; see [Fitting, saved state, and batching](limitations.md#fitting-saved-state-and-batching).
 
 ## Pitfalls
 

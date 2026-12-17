@@ -457,3 +457,125 @@ def test_serving_perturb_samples_graphs_from_the_supplied_rows():
     rows = {name: table.to_pylist() for name, table in tables.items()}
     built = [_inputs(batch) for batch in server.perturb(rows, request, variants, batch_size=1)]
     assert all(_same(left, right) for left, right in zip(built, expected, strict=True))
+
+
+def _graph_contract(engine: str, neighborhood, tables=("users", "txns", "merchants")):
+    """``_contract`` over ``neighborhood``, with node fields for ``tables`` only."""
+    contract = _contract("sampled" if engine == "diskgraph" else "relations", neighborhood)
+    graph = contract.batch.inputs["graph"]
+    fields = {
+        name: value for name, value in graph.representation.node_fields.items() if name in tables
+    }
+    representation = replace(graph.representation, node_fields=fields)
+    inputs = {"graph": replace(graph, representation=representation)}
+    return replace(contract, batch=replace(contract.batch, inputs=inputs))
+
+
+def _user_txns(times, merchants=None, amounts=None) -> dict[str, pa.Table]:
+    """``_tables(1)`` with only user 2's txns, at ``times``."""
+    count = len(times)
+    txns = pa.table(
+        {
+            "id": list(range(1000, 1000 + count)),
+            "user": [2] * count,
+            "merchant": merchants or [100] * count,
+            "time": pa.array(times, TS),
+            "amount": amounts or [float(index + 1) for index in range(count)],
+        }
+    )
+    return dict(_tables(1), txns=txns)
+
+
+def _perturbed_and_expected(engine, contract, tables, edits, tmp_path):
+    """Variant 1 of ``edits`` for user 2 at 700, and the edited data prepared again."""
+    dataset, anchors, bound = _binding(engine, tables, tmp_path / "stored", 2, 700)
+    with api.prepare(contract, dataset, bound) as plan:
+        with plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
+            fitted = task.fitted_state
+            (stored,) = task.batches(batch_size=1, output_format=_format(engine))
+            request = api.SampleRequest(stored.metadata["sample_ids"][0], 2, 700)
+            built = task.perturb(request, [edits], batch_size=1)
+    edited = _apply(tables, edits, 700, future=True)
+    return built[1], _reference(engine, contract, edited, tmp_path / "edited", 2, 700, fitted)
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_a_reinserted_key_is_stored_after_the_other_rows(engine, tmp_path):
+    """Deleting a txn and inserting it again places it last, as preparing the edit would."""
+    neighborhood = api.NeighborhoodSpec(
+        (
+            api.GraphLayer((api.GraphSample("payer", 2, direction="reverse", strategy="recent"),)),
+            api.GraphLayer((api.GraphSample("payee", 1),)),
+        )
+    )
+    tables = _user_txns([100, 200], merchants=[100, 101])
+    replacement = {"id": 1000, "user": 2, "merchant": 100, "time": 100, "amount": 99.0}
+    edits = [DeleteRows("txns", [1000]), InsertRow("txns", replacement)]
+    contract = _graph_contract(engine, neighborhood)
+    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    assert _same(_inputs(built), _inputs(expected))
+    assert built.inputs["graph"]["nodes"]["merchants"]["ids"].tolist() == [101, 100]
+
+
+RECENT_ONE = api.NeighborhoodSpec(
+    (api.GraphLayer((api.GraphSample("payer", 1, direction="reverse", strategy="recent"),)),)
+)
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+@pytest.mark.parametrize("time", [400, 450])
+def test_an_edit_making_equally_recent_neighbors_is_exact_or_refused(engine, time, tmp_path):
+    """Moving txn 1000 to 400 ties it with txn 1003. DiskGraph cannot replay that tie's order."""
+    tables = _user_txns([100, 200, 300, 400])
+    contract = _graph_contract(engine, RECENT_ONE, ("users", "txns"))
+    edits = [SetCell("txns", 1000, "time", time)]
+    if engine == "diskgraph" and time == 400:
+        with pytest.raises(ValueError, match="order among txns rows of equal time"):
+            _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+        return
+    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    assert _same(_inputs(built), _inputs(expected))
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+@pytest.mark.parametrize("edit", ["feature", "delete", "time"])
+def test_uniform_draws_after_a_graph_edit_are_exact_or_refused(engine, edit, tmp_path):
+    """DiskGraph's uniform draws change with the index, so only a feature edit is replayed."""
+    neighborhood = api.NeighborhoodSpec(
+        (api.GraphLayer((api.GraphSample("payer", 3, direction="reverse", strategy="uniform"),)),)
+    )
+    tables = _user_txns([100 * index for index in range(1, 9)])
+    contract = _graph_contract(engine, neighborhood, ("users", "txns"))
+    edits = {
+        "feature": [SetCell("txns", 1003, "amount", 50.0)],
+        "delete": [DeleteRows("txns", [1003])],
+        "time": [ShiftTime("txns", [1003], 30)],
+    }[edit]
+    if engine == "diskgraph" and edit != "feature":
+        with pytest.raises(ValueError, match="uniform draw of txns rows"):
+            _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+        return
+    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    assert _same(_inputs(built), _inputs(expected))
+
+
+@pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
+def test_editing_a_graph_row_without_a_time(engine, tmp_path):
+    """InMemory reaches a txn with no time through a uniform hop; DiskGraph drops it on ingest."""
+    neighborhood = api.NeighborhoodSpec(
+        (api.GraphLayer((api.GraphSample("payer", 5, direction="reverse", strategy="uniform"),)),)
+    )
+    tables = _user_txns([None, 100])
+    contract = _graph_contract(engine, neighborhood, ("users", "txns"))
+    edits = [SetCell("txns", 1000, "amount", 99.0)]
+    with pytest.warns(UserWarning) if engine == "diskgraph" else _nothing():
+        built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    assert _same(_inputs(built), _inputs(expected))
+    amounts = built.inputs["graph"]["nodes"]["txns"]["features"]["amount"]["values"].tolist()
+    assert amounts == ([99.0, 2.0] if engine == "in_memory" else [2.0])
+
+
+def _nothing():
+    import contextlib
+
+    return contextlib.nullcontext()

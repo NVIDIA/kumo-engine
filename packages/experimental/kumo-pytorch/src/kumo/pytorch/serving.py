@@ -271,6 +271,8 @@ class ServingAssembler:
         ]
         if graphs is None and self.contract.sample.neighborhoods:
             graphs = MemoryGraphs(schema)
+        elif graphs is not None:
+            graphs.bind(base)
         source = _VariantSource(
             schema,
             base,
