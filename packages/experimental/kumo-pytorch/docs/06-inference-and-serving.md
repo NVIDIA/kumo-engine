@@ -974,6 +974,61 @@ the neighborhood reaches.
 `RemoveUnit` works in `perturb_many` and with `output_format="model"` as any
 other edit; each anchor resolves its own units.
 
+### Calling the model through an adapter
+
+Explainers reach a model through `kumo.pytorch.explain`, never through its
+internals. `ModuleAdapter` wraps any module that reads a `Batch`: `score`
+returns one row per sample and one column per output name, computed under
+`torch.no_grad()`, and every method refuses a model with a module in training
+mode. For gradient methods, `embed` returns the model's input embeddings: the
+outputs of its `nn.Embedding` layers, read with forward hooks, and any float
+inputs you name by path. `score_from_embeddings` scores the batch with them
+replaced, so gradients flow to each one. The model needs no changes. `decode`
+maps attributions on those inputs back to source rows through provenance:
+
+```python
+from kumo.pytorch import explain
+
+adapter = explain.ModuleAdapter(
+    model, ["active"], embeddings=["segment", "category", ("recent", "amount", "values")]
+)
+(traced,) = server.perturb(user_3, request, variants, provenance=True)
+print([f"{score:.3f}" for score in torch.sigmoid(adapter.score(traced))[:, 0].tolist()])
+
+embeddings = adapter.embed(traced)
+inputs = {name: tensor.requires_grad_() for name, tensor in embeddings.items()}
+adapter.score_from_embeddings(traced, inputs)[0, 0].backward()
+saliency = {name: tensor.grad * tensor for name, tensor in inputs.items()}  # gradient x input
+table = explain.decode(traced, saliency, embeddings.paths)
+rows = [row for row in table.to_pylist() if row["sample"] == 0 and row["valid"]]
+for row in sorted(rows, key=lambda row: -abs(row["attribution"]))[:3]:
+    print(row["field"], row["table"], row["key"], f"{row['attribution']:+.3f}")
+```
+
+<!-- test: output -->
+```text
+['0.647', '0.889', '0.094', '0.757']
+segment users 3 +4.364
+category purchases 13 -0.329
+category purchases 8 +0.327
+```
+
+Each row of `decode`'s table is one input element: the sample, the field, the
+source table and key, and for an event its time. `DenseFunction` and
+`MaskFunction` turn the adapter into the callables Captum and SHAP take;
+`captum_attribute` and `shap_attribute` run them when those libraries are
+installed, which kumo-pytorch doesn't do for you:
+
+<!-- test: skip (needs Captum and SHAP, which kumo-pytorch does not install) -->
+```python
+gradients = explain.captum_attribute(adapter, traced, "IntegratedGradients", n_steps=64)
+shapley = explain.shap_attribute(adapter, traced, sample=0, nsamples=500)
+```
+
+For the reference architectures in `kumo.pytorch.architectures`,
+`explain.for_architecture(model, architecture.adapt)` builds the adapter. See
+[the API reference](api/explain.md) for candidate scores and the rest.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases
