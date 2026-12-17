@@ -65,8 +65,9 @@ from kumo.pytorch.contract.schema import (
     RelationSpec,
     TableSpec,
 )
+from kumo.pytorch.contract.units import Unit
 from kumo.pytorch.dataset import Dataset, InMemoryRows, Parquet
-from kumo.pytorch.edits import DeleteRows, InsertRow, SetCell, ShiftTime
+from kumo.pytorch.edits import DeleteRows, InsertRow, RemoveUnit, SetCell, ShiftTime
 from kumo.pytorch.engine import (
     AnchorTask,
     Engine,
@@ -81,6 +82,7 @@ from kumo.pytorch.preparation import Plan, check, prepare, preview
 from kumo.pytorch.serving import ServingAssembler, ServingRowsSpec
 from kumo.pytorch.spec import DataLoaderSpec, ValidationError, ValidationIssue
 from kumo.pytorch.task import Task, TaskBatches
+from kumo.pytorch.units import UnitInstance, Units, default_units
 
 __all__ = [
     *_batch_api,
@@ -137,8 +139,13 @@ __all__ = [
     "DiskGraphEngine",
     "DeleteRows",
     "InsertRow",
+    "RemoveUnit",
     "SetCell",
     "ShiftTime",
+    "Unit",
+    "UnitInstance",
+    "Units",
+    "default_units",
     "Unsupported",
     "InMemoryEngine",
     "Plan",

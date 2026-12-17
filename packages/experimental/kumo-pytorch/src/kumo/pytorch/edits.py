@@ -42,7 +42,7 @@ from kumo.pytorch.contract.schema import DataSchema, table_clock
 from kumo.pytorch.data.records import cutoff_to_epoch, timestamp_to_epoch
 from kumo.pytorch.serving_rows import dtype_text
 
-__all__ = ["DeleteRows", "Edit", "InsertRow", "SetCell", "ShiftTime"]
+__all__ = ["DeleteRows", "Edit", "InsertRow", "RemoveUnit", "SetCell", "ShiftTime"]
 
 
 @dataclass(frozen=True)
@@ -131,8 +131,34 @@ class InsertRow:
     row: Mapping[str, Any]
 
 
-Edit = DeleteRows | SetCell | ShiftTime | InsertRow
-"""One edit: `DeleteRows`, `SetCell`, `ShiftTime` or `InsertRow`."""
+@dataclass(frozen=True)
+class RemoveUnit:
+    """Remove every row of an explanation unit (`Unit`), or clear its column.
+
+    Expands, for the request being perturbed, to the edits of each
+    `UnitInstance` with this label: one `DeleteRows`, or for a column unit a
+    `SetCell` to ``None`` per row.
+
+    :param unit: a unit name from the contract's units or `default_units`.
+    :param label: the instance's label, or its text as `Units.to_arrow` shows it.
+    """
+
+    unit: str
+    label: Any
+
+
+@dataclass(frozen=True)
+class UnitEdits:
+    """A `RemoveUnit` expanded to row edits for one request."""
+
+    edit: RemoveUnit
+    table: str
+    edits: tuple[Any, ...]
+    kind = "RemoveUnit"
+
+
+Edit = DeleteRows | SetCell | ShiftTime | InsertRow | RemoveUnit
+"""One edit: `DeleteRows`, `SetCell`, `ShiftTime`, `InsertRow` or `RemoveUnit`."""
 
 _UNITS = {"s": 1, "m": 60, "h": 3_600, "d": 86_400, "w": 604_800}
 
@@ -150,14 +176,18 @@ def _keys(keys: Any) -> tuple[Any, ...]:
 
 
 def check_edits(
-    schema: DataSchema, sample: SampleSpec, variants: Sequence[Sequence[Edit]]
+    schema: DataSchema,
+    sample: SampleSpec,
+    variants: Sequence[Sequence[Edit]],
+    units: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[Edit, ...], ...]:
     """``variants`` with keys and values normalized to their declared types.
 
     Refused, naming the variant, edit, table and column: an unknown table or
     column, a value or key not of its declared type, a ``SetCell`` on a primary
-    key or that clears a clock, a ``ShiftTime`` on a table without a clock, and
-    an ``InsertRow`` without a primary key.
+    key or that clears a clock, a ``ShiftTime`` on a table without a clock, an
+    ``InsertRow`` without a primary key, and a ``RemoveUnit`` of a unit not in
+    ``units``.
     """
 
     if isinstance(variants, (str, bytes)) or not isinstance(variants, Sequence):
@@ -170,6 +200,13 @@ def check_edits(
         checked = []
         for e, edit in enumerate(edits):
             where = f"variants[{v}][{e}]"
+            if isinstance(edit, RemoveUnit):
+                if edit.unit not in (units or {}):
+                    raise ValueError(
+                        f"{where}: unknown unit {edit.unit!r}; units are {sorted(units or {})}"
+                    )
+                checked.append(edit)
+                continue
             if not isinstance(edit, (DeleteRows, SetCell, ShiftTime, InsertRow)):
                 raise TypeError(f"{where} is {type(edit).__name__}, not an edit")
             table = tables.get(edit.table)
@@ -302,30 +339,7 @@ def fetch_rows(
                 "use ServingAssembler.perturb with the rows instead"
             )
     named = _edited_rows(schema, entity, paths, request, variants)
-    fetches: dict[str, EventSpec] = {}
-    names: dict[str, str] = {}
-    for (relation,), columns in paths.items():
-        table = tables[destination_table(schema, entity, (relation,))]
-        for column in sorted(columns, key=str):
-            column = column or table_clock(table)
-            if column is None:
-                raise ValueError(
-                    f"perturb needs a clock on table {table.name!r} to find the rows "
-                    f"relation path {[relation]} reaches"
-                )
-            name = f"{len(fetches)}"
-            names[name] = table.name
-            fetches[name] = EventSpec(
-                Rows((relation,), time=TimeWindow(column, None, 0), distinct=True),
-                {"_": Constant(None, DType("int64"))},
-            )
-    found: dict[str, list[Any]] = {entity: [request.entity_id]}
-    if fetches:
-        spec = SampleSpec(sample.entity, events=fetches)
-        (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
-        for event in built.history.events:
-            if event.key is not None:
-                found.setdefault(names[event.source], []).append(event.key)
+    found = reachable_keys(source, schema, sample, request)
     cutoff = cutoff_to_epoch(request.as_of_time)
     kept: dict[str, list[Any]] = {}
     for name, keys in named.items():
@@ -385,6 +399,8 @@ def _edited_rows(
     relations = {relation.name: relation for relation in schema.relations}
     keys: dict[str, set[Any]] = {}
     for edit in (edit for edits in variants for edit in edits):
+        if isinstance(edit, RemoveUnit):
+            continue  # it names rows the anchor already reads
         key = tables[edit.table].primary_key
         if key is not None:
             if isinstance(edit, InsertRow):
@@ -411,6 +427,47 @@ def _edited_rows(
                 )
             keys.setdefault(there, set()).add(edit.value)
     return keys
+
+
+def reachable_keys(
+    source: Any, schema: DataSchema, sample: SampleSpec, request: SampleRequest
+) -> dict[str, list[Any]]:
+    """Keys (row IDs for a keyless table) of the rows `fetch_rows` reads, per table."""
+
+    tables = {table.name: table for table in schema.tables}
+    entity = sample.entity.table
+    fetches: dict[str, EventSpec] = {}
+    for path, columns in _read_paths(sample).items():
+        for depth in range(1, len(path) + 1):
+            prefix = path[:depth]
+            table = tables[destination_table(schema, entity, prefix)]
+            clock = table_clock(table)
+            final = depth == len(path)
+            for column in sorted(columns, key=str) if final else (None,):
+                column = column or clock
+                if column is None:
+                    raise ValueError(
+                        f"perturb needs a clock on table {table.name!r} to find the rows "
+                        f"relation path {list(prefix)} reaches"
+                    )
+                window = TimeWindow(column, None, 0 if final else None)
+                name = f"{len(fetches)}"
+                fetches[name] = EventSpec(
+                    Rows(prefix, time=window, distinct=True),
+                    {"_": Constant(None, DType("int64"))},
+                )
+    found: dict[str, list[Any]] = {entity: [request.entity_id]}
+    if fetches:
+        spec = SampleSpec(sample.entity, events=fetches)
+        (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
+        names = {
+            name: destination_table(schema, entity, item.rows.path)
+            for name, item in fetches.items()
+        }
+        for event in built.history.events:
+            if event.key is not None:
+                found.setdefault(names[event.source], []).append(event.key)
+    return found
 
 
 def _read_paths(sample: SampleSpec) -> dict[tuple[str, ...], set[str | None]]:
@@ -510,6 +567,10 @@ class Variants:
 
         from kumo.pytorch.engines.in_memory.samples import _Row
 
+        # A unit's edits apply in place of it and report as one.
+        grouped = edits
+        origin = [i for i, edit in enumerate(edits) for _ in _flat(edit)]
+        edits = [inner for edit in edits for inner in _flat(edit)]
         base = self._base._tables
         # Per table, the base rows an edit replaced or deleted (``None``) and the
         # inserted rows by identity, in insertion order. A deleted base key that is
@@ -584,7 +645,8 @@ class Variants:
             if dropped:
                 reasons.append(f"moved after the as-of time, so dropped: {_listed(dropped)}")
             report.append((applied, "; ".join(reasons) or None))
-        return changed, {table: list(rows.values()) for table, rows in added.items()}, report
+        added_rows = {table: list(rows.values()) for table, rows in added.items()}
+        return changed, added_rows, _regroup(grouped, origin, report)
 
 
 @dataclass(frozen=True)
@@ -690,6 +752,29 @@ def _patched(base: Mapping[Any, Any], delta: _Delta, column: str, identity: Any,
         rows.extend(row for row in delta.new if row.values[column] == value)
         patch[value] = tuple(sorted(rows, key=order))
     return _Patched(base, patch)
+
+
+def _flat(edit: Any) -> tuple[Any, ...]:
+    return edit.edits if isinstance(edit, UnitEdits) else (edit,)
+
+
+def _regroup(
+    edits: Sequence[Any], origin: list[int], report: list[tuple[bool, str | None]]
+) -> list[tuple[bool, str | None]]:
+    """``report`` of flattened edits, one entry per edit in ``edits``."""
+
+    parts: list[list[tuple[bool, str | None]]] = [[] for _ in edits]
+    for index, item in zip(origin, report, strict=True):
+        parts[index].append(item)
+    result = []
+    for edit, items in zip(edits, parts, strict=True):
+        if isinstance(edit, UnitEdits) and not items:
+            label = edit.edit.label
+            result.append((False, f"no {edit.edit.unit!r} unit has label {label!r}"))
+            continue
+        reasons = [reason for _, reason in items if reason]
+        result.append((any(applied for applied, _ in items), "; ".join(reasons) or None))
+    return result
 
 
 def _shift(value: Any, seconds: int) -> Any:

@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any
@@ -42,6 +42,7 @@ from kumo.pytorch.contract.sample import (
     value_dtype,
 )
 from kumo.pytorch.contract.schema import DataSchema, table_clock
+from kumo.pytorch.contract.units import Unit
 from kumo.pytorch.dataset import Dataset
 
 
@@ -183,16 +184,28 @@ class DataLoaderSpec:
     :param batch: how selected values are encoded and arranged.
     :param version: contract format; unsupported formats are refused, not
         decoded heuristically.
+    :param units: named explanation units (`Unit`). They change no batch, so
+        they are left out of ``fingerprint`` and identified by
+        ``units_fingerprint``; a contract without units serializes as before.
     """
 
     schema: DataSchema
     sample: SampleSpec
     batch: BatchSpec
     version: int = 3
+    units: Mapping[str, Unit] = field(default_factory=FrozenMapping)
 
     def __post_init__(self) -> None:
         if self.version != 3:
             raise ValueError(f"unsupported data-loader specification version {self.version}")
+        if not isinstance(self.units, Mapping):
+            raise TypeError("units must be a mapping of names to Unit")
+        for name, unit in self.units.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("unit names must be non-empty strings")
+            if not isinstance(unit, Unit):
+                raise TypeError(f"units[{name!r}] is {type(unit).__name__}, not a Unit")
+        object.__setattr__(self, "units", FrozenMapping(self.units))
         object.__setattr__(self, "_fingerprints_cacheable", _immutable_declaration(self))
 
     def validate(self) -> None:
@@ -345,11 +358,24 @@ class DataLoaderSpec:
         cached = self.__dict__.get("_fingerprint")
         if cached is not None:
             return cached
-        payload = json.dumps(self.to_dict(), sort_keys=True, allow_nan=False).encode()
+        encoded = self.to_dict()
+        encoded.pop("units", None)
+        payload = json.dumps(encoded, sort_keys=True, allow_nan=False).encode()
         result = "sha256:" + hashlib.sha256(payload).hexdigest()
         if self.__dict__["_fingerprints_cacheable"]:
             object.__setattr__(self, "_fingerprint", result)
         return result
+
+    @property
+    def units_fingerprint(self) -> str:
+        """SHA-256 identity of the explanation units in use.
+
+        Those are ``units``, or `default_units` when none are declared. An
+        explanation names it next to ``fingerprint``.
+        """
+        from kumo.pytorch.units import default_units, units_fingerprint
+
+        return units_fingerprint(self.units or default_units(self))
 
     def explain(self) -> str:
         """A readable multi-line summary of the contract."""
@@ -392,6 +418,16 @@ class DataLoaderSpec:
             )
         for name, value in self.batch.targets.items():
             lines.append(f"batch target {name}: {type(value).__name__}")
+        for name, unit in sorted(self.units.items()):
+            by = {
+                "group": f"by {unit.group_by}",
+                "bucket": f"by {unit.bucket}",
+                "row": "each row",
+                "column": f"column {unit.column}",
+                "table": "all rows",
+            }[unit.kind]
+            within = f", within {unit.within}" if unit.within else ""
+            lines.append(f"unit {name}: {unit.table} {by}{within}")
         return "\n".join(lines)
 
 
@@ -437,6 +473,11 @@ class _Validator:
         self._sample(self.sample, "sample")
         if self.issues:
             return tuple(self.issues)
+        if self.contract.units:
+            from kumo.pytorch.units import unit_issues
+
+            for issue in unit_issues(self.contract, self.contract.units):
+                self.add(*issue)
         from kumo.pytorch.contract.batch.validation import validate_batch
 
         self.issues.extend(validate_batch(self.contract))
@@ -709,10 +750,10 @@ class _Validator:
 
 
 def _known_types() -> dict[str, type[Any]]:
-    from kumo.pytorch.contract import batch, dtypes, sample, schema
+    from kumo.pytorch.contract import batch, dtypes, sample, schema, units
 
     result = {"DataLoaderSpec": DataLoaderSpec}
-    for module in (batch, dtypes, sample, schema):
+    for module in (batch, dtypes, sample, schema, units):
         for value in vars(module).values():
             if isinstance(value, type) and is_dataclass(value):
                 result[value.__name__] = value
@@ -727,6 +768,9 @@ def _encode(value: Any) -> Any:
         if isinstance(value, Graph) and value.topology == "relations":
             # Keep existing artifacts and default graph fingerprints unchanged.
             del arguments["topology"]
+        if isinstance(value, DataLoaderSpec) and not value.units:
+            # Contracts without units serialize as before.
+            del arguments["units"]
         if type(value).__name__ == "IdSpace" and not value.special_ids:
             del arguments["special_ids"]
         if type(value).__name__ == "Vocabulary" and value.values is not None:

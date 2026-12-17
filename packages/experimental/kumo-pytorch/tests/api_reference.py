@@ -248,6 +248,11 @@ API_PAGES: tuple[Page, ...] = (
             "BaselineEdits",
             "Background",
             "MaskBaselineWarning",
+            "RemoveUnit",
+            "Unit",
+            "Units",
+            "UnitInstance",
+            "default_units",
         ),
         groups={
             "DeleteRows": (
@@ -259,6 +264,11 @@ API_PAGES: tuple[Page, ...] = (
                 "Baselines and background samples",
                 "Values an explainer puts in place of an absent input, and a fixed sample of "
                 "fit-split anchors saved with the artifact.",
+            ),
+            "Unit": (
+                "Explanation units",
+                "Groups of source rows an explanation adds or removes as one, declared on "
+                "`DataLoaderSpec.units` and resolved by `Task.units` and `ServingAssembler.units`.",
             ),
         },
     ),

@@ -374,6 +374,16 @@ model pretrained with masking under another contract warns too. The background
 stores each anchor's sample ID, entity, cutoff and split, not its targets,
 metadata or candidates.
 
+[Explanation units](06-inference-and-serving.md#explanation-units) group the rows
+of one table: by a column of that table, by a UTC calendar bucket of its clock,
+per row, or as a whole; a column unit clears one column. They don't group by a
+column reached through a relation (a merchant's category, say) or by time
+relative to the as-of time, and buckets are in UTC only. `within` nests units of
+the same table only. They group the rows a request's relation paths reach, not
+rows reached only through a graph neighborhood, and share the limits of
+`perturb`, such as no candidate sets. A removed column is set to null, not to a
+baseline value.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

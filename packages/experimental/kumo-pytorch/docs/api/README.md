@@ -157,6 +157,11 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`BaselineEdits`](artifacts-and-serving.md#baselineedits) | `kumo.pytorch` | Edits for one request, and the record of the baselines they used. |
 | [`Background`](artifacts-and-serving.md#background) | `kumo.pytorch` | A fixed, seeded sample of fit-split anchors. |
 | [`MaskBaselineWarning`](artifacts-and-serving.md#maskbaselinewarning) | `kumo.pytorch` | `Mask` is used on a field the contract never masked in training. |
+| [`RemoveUnit`](artifacts-and-serving.md#removeunit) | `kumo.pytorch` | Remove every row of an explanation unit (`Unit`), or clear its column. |
+| [`Unit`](artifacts-and-serving.md#unit) | `kumo.pytorch` | A group of one table's rows that an explanation adds or removes as one. |
+| [`Units`](artifacts-and-serving.md#units) | `kumo.pytorch` | The units of one request, parents before the units within them. |
+| [`UnitInstance`](artifacts-and-serving.md#unitinstance) | `kumo.pytorch` | One unit of one request: the source rows it groups. |
+| [`default_units`](artifacts-and-serving.md#default_units) | `kumo.pytorch` | The units used when a contract declares none. |
 | [`Batch`](authoring.md#batch) | `kumo.pytorch.build` | Named inputs and the same shared resources as BatchSpec. |
 | [`Column`](authoring.md#column) | `kumo.pytorch.build` | A declared column carrying its table and stored type. |
 | [`Count`](authoring.md#count) | `kumo.pytorch.build` | `count` over the rows reached by `via`, lowered to an `Aggregate`. |

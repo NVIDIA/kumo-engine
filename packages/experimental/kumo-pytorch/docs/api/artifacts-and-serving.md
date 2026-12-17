@@ -277,6 +277,7 @@ ServingAssembler.perturb(
     output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
+    units: Mapping[str, Any] | None = None,
 ) -> list[Batch]
 ```
 
@@ -313,11 +314,12 @@ dropped and its edit says so.
 **Parameters**
 
 - `rows`: as for `assemble`. A keyless table's rows are addressed by their index in `rows`.
-- `variants`: edit sets: `DeleteRows`, `SetCell`, `ShiftTime` and `InsertRow` edits.
+- `variants`: edit sets: `DeleteRows`, `SetCell`, `ShiftTime`, `InsertRow` and `RemoveUnit` edits. A `RemoveUnit` reports as one edit.
 - `batch_size`: samples per batch; defaults to all in one.
 - `output_format`: `"inspectable"` or `"model"`, as for `Task.batches`.
 - `provenance`: as for `assemble`, per variant.
 - `seed`: as for `assemble`.
+- `units`: the `Unit` declarations `RemoveUnit` names; defaults to the contract's, or `default_units`.
 
 #### `ServingAssembler.perturb_many`
 
@@ -330,6 +332,7 @@ ServingAssembler.perturb_many(
     output_format: Literal['inspectable', 'model'] = 'inspectable',
     provenance: bool = False,
     seed: int = 0,
+    units: Mapping[str, Any] | None = None,
 ) -> list[Batch]
 ```
 
@@ -339,6 +342,30 @@ Samples run anchor by anchor: the unedited request, then one per edit
 set. Sample IDs are `<request sample ID>:<k>`, so request sample IDs
 must differ. `metadata["anchors"]` gives each sample's index in
 `anchors`. `rows` must hold every anchor's rows.
+
+#### `ServingAssembler.units`
+
+```python
+ServingAssembler.units(
+    rows: ServingRows,
+    request: SampleRequest,
+    *,
+    units: Mapping[str, Any] | None = None,
+) -> Units
+```
+
+The explanation units of `request` over `rows`, as `Units`.
+
+Groups the rows the request may read, as `perturb` reads them, by
+`units`: the contract's `Unit` declarations unless given, or
+`default_units` when it declares none. Each `UnitInstance` lists its
+keys, which of them reach an event input, and which an input read but
+truncated.
+
+**Parameters**
+
+- `rows`: as for `perturb`.
+- `units`: unit declarations to use instead of the contract's.
 
 ### `ServingRowsSpec`
 
@@ -695,3 +722,194 @@ Read the form `to_dict` writes.
 *exception* · `kumo.pytorch.MaskBaselineWarning`
 
 `Mask` is used on a field the contract never masked in training.
+
+### `RemoveUnit`
+
+*class* · `kumo.pytorch.RemoveUnit`
+
+```python
+class RemoveUnit(unit: str, label: Any)
+```
+
+Remove every row of an explanation unit (`Unit`), or clear its column.
+
+Expands, for the request being perturbed, to the edits of each
+`UnitInstance` with this label: one `DeleteRows`, or for a column unit a
+`SetCell` to `None` per row.
+
+**Parameters**
+
+- `unit`: a unit name from the contract's units or `default_units`.
+- `label`: the instance's label, or its text as `Units.to_arrow` shows it.
+
+## Explanation units
+
+Groups of source rows an explanation adds or removes as one, declared on `DataLoaderSpec.units` and resolved by `Task.units` and `ServingAssembler.units`.
+
+### `Unit`
+
+*class* · `kumo.pytorch.Unit`
+
+```python
+class Unit(
+    table: str,
+    group_by: str | None = None,
+    bucket: str | None = None,
+    column: str | None = None,
+    each_row: bool = False,
+    within: str | None = None,
+)
+```
+
+A group of one table's rows that an explanation adds or removes as one.
+
+Set at most one of `group_by`, `bucket`, `column` and `each_row`;
+with none, the unit is every row of `table` the sample may read.
+
+- `group_by`: one unit per value of a column, such as a basket or session
+  ID, or a foreign key for a related entity (merchant, device). Rows whose
+  value is null form one unit.
+- `bucket`: one unit per calendar bucket of the table's clock.
+- `each_row`: one unit per row.
+- `column`: the column across every row the sample may read; removing it
+  sets the column to null in those rows. The only kind allowed on the
+  sample's entity table.
+
+`within` names another unit on the same table. Its units are then split
+by that unit first, so a visit within a day that crosses midnight becomes
+two units, one per day.
+
+**Parameters**
+
+- `table`: the table whose rows are grouped.
+- `group_by`: a column of `table`.
+- `bucket`: `"hour"`, `"day"`, `"week"` or `"month"`.
+- `column`: a column of `table` other than its key or clock.
+- `each_row`: one unit per row.
+- `within`: the parent unit's name.
+
+#### `Unit.kind`
+
+*property*
+
+`"table"`, `"group"`, `"bucket"`, `"row"` or `"column"`.
+
+### `Units`
+
+*class* · `kumo.pytorch.Units`
+
+```python
+class Units(
+    instances: tuple[UnitInstance, ...],
+    definitions: Mapping[str, Unit],
+    fingerprint: str,
+)
+```
+
+The units of one request, parents before the units within them.
+
+Units are ordered by name, a parent unit before those within it, and
+within a unit by their parent, then by their earliest row.
+
+**Parameters**
+
+- `instances`: every unit with at least one row.
+- `definitions`: the `Unit` declarations used.
+- `fingerprint`: their identity, as `DataLoaderSpec.units_fingerprint`.
+
+#### `Units.of`
+
+```python
+Units.of(unit: str) -> list[UnitInstance]
+```
+
+The instances of one unit, in order.
+
+#### `Units.find`
+
+```python
+Units.find(unit: str, label: Any) -> list[UnitInstance]
+```
+
+The instances of `unit` whose label equals `label` or its text.
+
+Several match when a unit `within` another was split by its parent.
+
+#### `Units.to_arrow`
+
+```python
+Units.to_arrow()
+```
+
+One row per instance: `index`, `unit`, `label` (as text),
+`parent`, `table`, `column`, `rows`, `in_input`, `truncated`,
+`start` and `end` (as text).
+
+### `UnitInstance`
+
+*class* · `kumo.pytorch.UnitInstance`
+
+```python
+class UnitInstance(
+    unit: str,
+    label: Any,
+    path: tuple[Any, ...],
+    table: str,
+    keys: tuple[Any, ...],
+    in_input: tuple[Any, ...],
+    truncated: tuple[Any, ...],
+    column: str | None = None,
+    parent: int | None = None,
+    start: Any = None,
+    end: Any = None,
+)
+```
+
+One unit of one request: the source rows it groups.
+
+`keys` holds every row of the unit the request may read: up to its as-of
+time on the relation paths the sample follows, without window starts, row
+limits or filters, as `Task.perturb` reads them. Of those, `in_input`
+reached an event input, and `truncated` were read for one but left out
+by its `max_events`/`keep` limit, `missing="skip_event"` or a
+`Flatten` cap. The rest are outside every event window or limit; entity
+values such as counts may still read them.
+
+**Parameters**
+
+- `unit`: the unit's name.
+- `label`: the group value, bucket start (a UTC `datetime`, or a `date` for a `date32` clock), row key, table name or column name.
+- `path`: labels from the outermost unit it is `within` down to this one.
+- `table`: the table its rows are in.
+- `keys`: primary keys, or row IDs for a keyless table, oldest first.
+- `in_input`: the keys in an event input.
+- `truncated`: the keys an event input read but left out.
+- `column`: for a column unit, the column; otherwise `None`.
+- `parent`: the index in `Units` of the unit it is within, or `None`.
+- `start`: the earliest clock value of its rows, or `None`.
+- `end`: the latest clock value of its rows, or `None`.
+
+#### `UnitInstance.edits`
+
+```python
+UnitInstance.edits() -> tuple[Edit, ...]
+```
+
+The edits that remove this unit: one `DeleteRows`, or for a column
+unit a `SetCell` to `None` per row.
+
+### `default_units`
+
+*function* · `kumo.pytorch.default_units`
+
+```python
+def default_units(contract: DataLoaderSpec) -> dict[str, Unit]
+```
+
+The units used when a contract declares none.
+
+- `"{table}"`: every row of each table the sample reads, other than the
+  entity table.
+- `"{table}.row"`: each row of each table read as events, within `"{table}"`.
+- `"{entity}.{column}"`: each column of the entity table an entity
+  value reads directly.
