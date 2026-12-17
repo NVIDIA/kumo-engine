@@ -808,3 +808,184 @@ def test_adapter_decoupled_helpers_match_oneshot_and_guard_missing_splits(tmp_pa
         arrow_to_sdm_query(ctx_only)
     with pytest.raises(ValueError, match="both context and predict"):
         arrow_to_sdm(ctx_only)
+
+
+def test_validate_unique_sample_ids_external_sort_spill_and_guards(tmp_path):
+    """Bounded external-sort uniqueness check across spilled runs, part files, splits, and types."""
+    from kumo.fm._snapshot import _validate_unique_sample_ids
+
+    # 1. Multi-file Parquet with interleaved values + int64 extremes across many spilled runs.
+    unique_dir = tmp_path / "unique_parts"
+    unique_dir.mkdir()
+    part0_ids = [2**63 - 1, 10, -(2**63), 2**53 + 1, 5, 2**53 + 2, -1]
+    part1_ids = [42, 0, 11, 6, 100, -2, 7, 99]
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([1] * len(part0_ids), pa.int64()),
+                "sid": pa.array(part0_ids, pa.int64()),
+                "split": pa.array(["test"] * len(part0_ids), pa.string()),
+            }
+        ),
+        unique_dir / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([1] * len(part1_ids), pa.int64()),
+                "sid": pa.array(part1_ids, pa.int64()),
+                "split": pa.array(["test"] * len(part1_ids), pa.string()),
+            }
+        ),
+        unique_dir / "part-00001.parquet",
+    )
+    unique_anchor = api.AnchorTable(
+        api.Parquet(str(unique_dir)), entity_id="uid", sample_id="sid", split="split"
+    )
+    # Single-pass k-way merge (5 runs of size 3, tiny merge block size=2).
+    _validate_unique_sample_ids(unique_anchor, chunk_size=3, _merge_block_size=2)
+    # Multi-pass merge (_max_open_runs=2 forces hierarchical run merging!).
+    _validate_unique_sample_ids(
+        unique_anchor, chunk_size=3, _max_open_runs=2, _merge_block_size=2
+    )
+
+    # 2. Cross-run & cross-part duplicate caught during external merge (NOT within one chunk!).
+    dup_dir = tmp_path / "dup_parts"
+    dup_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([1, 2, 3, 4, 5], pa.int64()),
+                "raw_sid": pa.array([100, 50, 20, 30, 10], pa.int64()),
+                "split": pa.array(["test", "test", "test", "test", "test"], pa.string()),
+            }
+        ),
+        dup_dir / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([6, 7, 8, 9], pa.int64()),
+                "raw_sid": pa.array([40, 60, 50, 70], pa.int64()),
+                "split": pa.array(["test", "test", "test", "test"], pa.string()),
+            }
+        ),
+        dup_dir / "part-00001.parquet",
+    )
+    dup_anchor = api.AnchorTable(
+        api.Parquet(str(dup_dir), columns={"raw_sid": "sid"}),
+        entity_id="uid",
+        sample_id="sid",
+        split="split",
+    )
+    with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+        _validate_unique_sample_ids(dup_anchor, chunk_size=3, _merge_block_size=2)
+    with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+        _validate_unique_sample_ids(
+            dup_anchor, chunk_size=3, _max_open_runs=2, _merge_block_size=2
+        )
+
+    # 3. Split-scoped validation: duplicate in "train" does not block "test", but blocks all-splits.
+    split_path = tmp_path / "split_dups.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([1, 2, 3, 4, 5, 6, 7, 8], pa.int64()),
+                "sid": pa.array([1, 2, 1, 10, 20, 30, 40, 2], pa.int64()),
+                "split": pa.array(
+                    ["train", "train", "train", "test", "test", "test", "test", "test"],
+                    pa.string(),
+                ),
+            }
+        ),
+        split_path,
+    )
+    split_anchor = api.AnchorTable(
+        api.Parquet(str(split_path)), entity_id="uid", sample_id="sid", split="split"
+    )
+    # "test" has [10, 20, 30, 40, 2] -> unique across multiple spilled runs!
+    _validate_unique_sample_ids(split_anchor, selected_split="test", chunk_size=2)
+    # "train" has [1, 2, 1] -> duplicate!
+    with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+        _validate_unique_sample_ids(split_anchor, selected_split="train", chunk_size=2)
+    # selected_split=None checks all rows together -> duplicates (1 and 2)!
+    with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+        _validate_unique_sample_ids(split_anchor, selected_split=None, chunk_size=2)
+
+    # 4. Null and non-integer sample_id guards on Parquet.
+    for name, col, pattern in (
+        ("null", pa.array([1, None, 3], pa.int64()), "Unexpected null value in sample_id"),
+        ("float", pa.array([1.0, 2.0], pa.float64()), "FM requires int64 sample_id"),
+        ("str", pa.array(["a", "b"], pa.string()), "FM requires int64 sample_id"),
+        ("bool", pa.array([True, False], pa.bool_()), "FM requires int64 sample_id"),
+    ):
+        bad_path = tmp_path / f"bad_{name}.parquet"
+        pq.write_table(
+            pa.table({"uid": pa.array(list(range(len(col))), pa.int64()), "sid": col}),
+            bad_path,
+        )
+        bad_anchor = api.AnchorTable(api.Parquet(str(bad_path)), entity_id="uid", sample_id="sid")
+        with pytest.raises(ValueError, match=pattern):
+            _validate_unique_sample_ids(bad_anchor, chunk_size=2)
+
+    # 5. InMemoryRows: unique, duplicate, split filter, null & non-integer guards.
+    mem_anchor = api.AnchorTable(
+        api.InMemoryRows(
+            [
+                {"uid": 1, "sid": 10, "split": "train"},
+                {"uid": 2, "sid": 10, "split": "train"},
+                {"uid": 3, "sid": 10, "split": "test"},
+                {"uid": 4, "sid": 20, "split": "test"},
+            ]
+        ),
+        entity_id="uid",
+        sample_id="sid",
+        split="split",
+    )
+    _validate_unique_sample_ids(mem_anchor, selected_split="test")
+    with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+        _validate_unique_sample_ids(mem_anchor, selected_split="train")
+    with pytest.raises(ValueError, match="Unexpected null value in sample_id"):
+        _validate_unique_sample_ids(
+            api.AnchorTable(
+                api.InMemoryRows([{"uid": 1, "sid": None}]), entity_id="uid", sample_id="sid"
+            )
+        )
+    with pytest.raises(ValueError, match="FM requires int64 sample_id"):
+        _validate_unique_sample_ids(
+            api.AnchorTable(
+                api.InMemoryRows([{"uid": 1, "sid": True}]), entity_id="uid", sample_id="sid"
+            )
+        )
+
+    # 6. End-to-end iter_query on multi-part Parquet with duplicate across parts raises cleanly.
+    engine, keys, _ = make_case(tmp_path, string_keys=False)
+    e2e_dup_dir = tmp_path / "e2e_dup_parts"
+    e2e_dup_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([keys[0], keys[1]], pa.int64()),
+                "sid": pa.array([101, 102], pa.int64()),
+                "at": pa.array([instant(30), instant(30)], pa.timestamp("us", tz="UTC")),
+            }
+        ),
+        e2e_dup_dir / "part-00000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "uid": pa.array([keys[-1], keys[0]], pa.int64()),
+                "sid": pa.array([103, 101], pa.int64()),
+                "at": pa.array([instant(30), instant(30)], pa.timestamp("us", tz="UTC")),
+            }
+        ),
+        e2e_dup_dir / "part-00001.parquet",
+    )
+    e2e_anchor = api.AnchorTable(
+        api.Parquet(str(e2e_dup_dir)), entity_id="uid", sample_id="sid", as_of_time="at"
+    )
+    with prepare(engine, sample=sample_for(), batch_size=2) as loader:
+        with pytest.raises(ValueError, match="Duplicate occurrence ID within a split"):
+            list(loader.iter_query(e2e_anchor, batch_size=2))
+

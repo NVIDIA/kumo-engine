@@ -5,6 +5,7 @@
 """FM orchestration over an already indexed public PyTorch engine."""
 from __future__ import annotations
 
+import heapq
 import math
 import os
 import shutil
@@ -916,6 +917,266 @@ def _read_anchor_context(
     return seeds, external_labels
 
 
+def _spill_parent_dir() -> str | None:
+    try:
+        from kumo import settings
+
+        scratch = settings.scratch_dir()
+        scratch.mkdir(parents=True, exist_ok=True)
+        return str(scratch)
+    except Exception:
+        return None
+
+
+def _sample_ids_to_int64(col: pa.Array) -> np.ndarray:
+    if col.null_count:
+        raise ValueError("Unexpected null value in sample_id")
+    if pa.types.is_boolean(col.type) or not pa.types.is_integer(col.type):
+        raise ValueError(f"FM requires int64 sample_id values, got {col.type}")
+    try:
+        casted = col if col.type == pa.int64() else pc.cast(col, pa.int64(), safe=True)
+    except (pa.ArrowInvalid, pa.ArrowTypeError, OverflowError) as error:
+        raise ValueError(f"FM requires int64 sample_id values: {error}") from error
+    return np.asarray(casted.to_numpy(zero_copy_only=False), dtype=np.int64)
+
+
+def _merge_sorted_int64_runs_to_file(
+    run_paths: list[Path], out_path: Path, *, block_size: int = 4096
+) -> None:
+    """Merge sorted, internally-unique int64 run files into one sorted run, rejecting duplicates."""
+    with ExitStack() as stack:
+        files = [stack.enter_context(open(path, "rb")) for path in run_paths]
+        out_file = stack.enter_context(open(out_path, "wb"))
+        buffers: list[list[int]] = []
+        positions: list[int] = []
+        heap: list[tuple[int, int]] = []
+        for idx, fh in enumerate(files):
+            block = np.fromfile(fh, dtype=np.int64, count=block_size).tolist()
+            buffers.append(block)
+            positions.append(1)
+            if block:
+                heapq.heappush(heap, (block[0], idx))
+
+        prev: int | None = None
+        out_buf = np.empty(block_size, dtype=np.int64)
+        out_len = 0
+        while heap:
+            val, idx = heap[0]
+            if prev is not None and val == prev:
+                raise ValueError("Duplicate occurrence ID within a split")
+            prev = val
+            out_buf[out_len] = val
+            out_len += 1
+            if out_len == block_size:
+                out_buf.tofile(out_file)
+                out_len = 0
+
+            pos = positions[idx]
+            buf = buffers[idx]
+            if pos >= len(buf):
+                buf = np.fromfile(files[idx], dtype=np.int64, count=block_size).tolist()
+                buffers[idx] = buf
+                pos = 0
+            if buf:
+                positions[idx] = pos + 1
+                heapq.heapreplace(heap, (buf[pos], idx))
+            else:
+                heapq.heappop(heap)
+
+        if out_len:
+            out_buf[:out_len].tofile(out_file)
+
+
+def _check_sorted_int64_runs_unique(
+    run_paths: list[Path], *, block_size: int = 4096
+) -> None:
+    """Verify sorted, internally-unique int64 run files contain no cross-run duplicates."""
+    with ExitStack() as stack:
+        files = [stack.enter_context(open(path, "rb")) for path in run_paths]
+        buffers: list[np.ndarray] = []
+        positions: list[int] = []
+        heap: list[tuple[int, int]] = []
+        for idx, fh in enumerate(files):
+            block = np.fromfile(fh, dtype=np.int64, count=block_size)
+            buffers.append(block)
+            positions.append(1)
+            if block.size:
+                heapq.heappush(heap, (int(block[0]), idx))
+
+        prev: int | None = None
+        while heap:
+            val, idx = heapq.heappop(heap)
+            if prev is not None and val == prev:
+                raise ValueError("Duplicate occurrence ID within a split")
+            prev = val
+            if not heap:
+                break
+
+            other_min = heap[0][0]
+            buf = buffers[idx]
+            pos = positions[idx]
+            while True:
+                if pos >= buf.size:
+                    buf = np.fromfile(files[idx], dtype=np.int64, count=block_size)
+                    buffers[idx] = buf
+                    pos = 0
+                    if buf.size == 0:
+                        break
+                if int(buf[pos]) >= other_min:
+                    positions[idx] = pos + 1
+                    heapq.heappush(heap, (int(buf[pos]), idx))
+                    break
+                if int(buf[-1]) < other_min:
+                    prev = int(buf[-1])
+                    pos = buf.size
+                    continue
+                rel = int(np.searchsorted(buf[pos:], np.int64(other_min), side="left"))
+                new_pos = pos + rel
+                prev = int(buf[new_pos - 1])
+                positions[idx] = new_pos + 1
+                heapq.heappush(heap, (int(buf[new_pos]), idx))
+                break
+
+
+def _validate_unique_sample_ids(
+    anchor,
+    *,
+    selected_split: str | None = None,
+    chunk_size: int = 262_144,
+    _max_open_runs: int = 64,
+    _merge_block_size: int = 4096,
+) -> None:
+    """Validate sample_id values are non-null unique int64s using O(chunk_size) RAM."""
+    import pyarrow.parquet as pq
+    from kumo.pytorch import api
+    from kumo.pytorch.dataset import _local_parquet_files
+
+    if anchor.sample_id is None:
+        return
+    if type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("chunk_size must be a positive integer")
+
+    if isinstance(anchor.source, api.InMemoryRows):
+        ids: list[int] = []
+        split_col = anchor.split if selected_split is not None else None
+        for row in anchor.source.rows:
+            if split_col is not None:
+                split_val = row[split_col]
+                if split_val is None or str(split_val) != selected_split:
+                    continue
+            raw = row[anchor.sample_id]
+            if isinstance(raw, pa.Scalar):
+                if not raw.is_valid:
+                    raise ValueError("Unexpected null value in sample_id")
+                raw = raw.as_py()
+            if raw is None:
+                raise ValueError("Unexpected null value in sample_id")
+            if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+                raise ValueError(f"FM requires int64 sample_id values, got {type(raw).__name__}")
+            ival = int(raw)
+            if ival < -(2**63) or ival >= 2**63:
+                raise ValueError(f"FM requires int64 sample_id values, out of range: {ival!r}")
+            ids.append(ival)
+        if len(ids) > 1:
+            arr = np.asarray(ids, dtype=np.int64)
+            arr.sort()
+            if bool(np.any(arr[1:] == arr[:-1])):
+                raise ValueError("Duplicate occurrence ID within a split")
+        return
+
+    if not isinstance(anchor.source, api.Parquet):
+        raise TypeError(f"Unsupported AnchorTable source: {anchor.source!r}")
+
+    needed = [anchor.sample_id]
+    if selected_split is not None and anchor.split is not None and anchor.split != anchor.sample_id:
+        needed.append(anchor.split)
+    physical = anchor.source._bind_columns(tuple(needed))
+    projected = sorted(set(physical.values()))
+    files = _local_parquet_files(anchor.source.path)
+
+    with ExitStack() as stack:
+        spill_dir: Path | None = None
+        run_paths: list[Path] = []
+        next_run_id = 0
+        first_run: np.ndarray | None = None
+        pending: list[np.ndarray] = []
+        pending_len = 0
+
+        def _spill(arr: np.ndarray) -> None:
+            nonlocal spill_dir, next_run_id
+            if spill_dir is None:
+                spill_dir = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(
+                            prefix="kumo-fm-sid-", dir=_spill_parent_dir()
+                        )
+                    )
+                )
+            run_path = spill_dir / f"run-{next_run_id:06d}.bin"
+            next_run_id += 1
+            with open(run_path, "wb") as fh:
+                arr.tofile(fh)
+            run_paths.append(run_path)
+
+        def _flush() -> None:
+            nonlocal first_run, pending_len
+            if pending_len == 0:
+                return
+            chunk = pending[0].copy() if len(pending) == 1 else np.concatenate(pending)
+            pending.clear()
+            pending_len = 0
+            chunk.sort()
+            if chunk.size > 1 and bool(np.any(chunk[1:] == chunk[:-1])):
+                raise ValueError("Duplicate occurrence ID within a split")
+            if first_run is None and not run_paths:
+                first_run = chunk
+            else:
+                if first_run is not None:
+                    _spill(first_run)
+                    first_run = None
+                _spill(chunk)
+
+        for file_path in files:
+            with pq.ParquetFile(file_path) as pf:
+                for rb in pf.iter_batches(columns=projected, batch_size=chunk_size):
+                    id_col = rb.column(physical[anchor.sample_id])
+                    if selected_split is not None and anchor.split is not None:
+                        split_col = rb.column(physical[anchor.split])
+                        if split_col.type != pa.string():
+                            split_col = pc.cast(split_col, pa.string(), safe=True)
+                        id_col = id_col.filter(pc.equal(split_col, selected_split))
+                    if len(id_col) == 0:
+                        continue
+                    arr = _sample_ids_to_int64(id_col)
+                    offset = 0
+                    total = arr.size
+                    while offset < total:
+                        take = min(chunk_size - pending_len, total - offset)
+                        pending.append(arr[offset : offset + take])
+                        pending_len += take
+                        offset += take
+                        if pending_len == chunk_size:
+                            _flush()
+
+        _flush()
+        first_run = None
+
+        if len(run_paths) <= 1:
+            return
+
+        assert spill_dir is not None
+        while len(run_paths) > _max_open_runs:
+            group = run_paths[:_max_open_runs]
+            merged_path = spill_dir / f"run-{next_run_id:06d}.bin"
+            next_run_id += 1
+            _merge_sorted_int64_runs_to_file(group, merged_path, block_size=_merge_block_size)
+            for old_path in group:
+                old_path.unlink(missing_ok=True)
+            run_paths = run_paths[_max_open_runs:] + [merged_path]
+
+        _check_sorted_int64_runs_unique(run_paths, block_size=_merge_block_size)
+
+
 def _tick_to_datetime(tick: int, unit: str) -> datetime:
     if unit == "seconds":
         return EPOCH + timedelta(seconds=int(tick))
@@ -1300,10 +1561,8 @@ class _FMLoader:
             with ExitStack() as stack:
                 selected_split = None
                 time_meta_key = None
-                explicit_sample_id = False
                 if query_kind == "query":
                     graph_anchor = self._anchor(seeds, include_time=self._graph_needs_time)
-                    explicit_sample_id = True
                 elif query_kind == "prediction_table":
                     anchor = _prediction_table_to_anchor(query)
                     graph_anchor, time_meta_key = _strip_graph_anchor(
@@ -1326,9 +1585,10 @@ class _FMLoader:
                         query, include_time=self._graph_needs_time, carry_time_metadata=True
                     )
                     selected_split = split
-                    explicit_sample_id = query.sample_id is not None
+                    if query.sample_id is not None:
+                        _validate_unique_sample_ids(query, selected_split=selected_split)
 
-                seen_ids: set[int] = set()
+                seen_ids: set[int] | None = set() if seeds_by_id is not None else None
                 emitted_any = False
                 batch_kwargs = {"split": selected_split} if selected_split is not None else {}
                 mat_kwargs = _materialize_kwargs(graph_anchor, selected_split)
@@ -1352,6 +1612,7 @@ class _FMLoader:
                                 "FM sampled node-plus-edge budget exceeded for the load request"
                             )
                         if seeds_by_id is not None:
+                            assert seen_ids is not None
                             identifiers = [int(value) for value in batch.metadata["sample_ids"]]
                             if (
                                 len(identifiers) != len(set(identifiers))
@@ -1370,13 +1631,6 @@ class _FMLoader:
                                 time_meta_key=time_meta_key,
                                 include_time=self._graph_needs_time,
                             )
-                            if explicit_sample_id:
-                                chunk_ids = [seed["instance_id"] for seed in chunk_seeds]
-                                if len(chunk_ids) != len(set(chunk_ids)) or any(
-                                    identifier in seen_ids for identifier in chunk_ids
-                                ):
-                                    raise ValueError("Duplicate occurrence ID within a split")
-                                seen_ids.update(chunk_ids)
                         if len(chunk_seeds) > self._payload.budgets.max_instances:
                             raise ValueError("FM instance budget exceeded")
                         related = assemble_graph(self._payload, chunk_seeds, graph)
