@@ -111,21 +111,6 @@ def prediction_timestamps(prediction_time: Any) -> tuple[int, ...]:
     return (int(moment.timestamp() * 1_000_000_000), )
 
 
-def apply_binary_threshold(predictions: Any, threshold: float | None) -> None:
-    """Preserve positive probabilities and relabel the selected binary output."""
-    if threshold is None:
-        return
-    if predictions is None:
-        raise ValueError(
-            'binary_classification_threshold requires a predictions artifact')
-    if 'True_PROB' not in predictions or 'TARGET_PRED' not in predictions:
-        raise ValueError(
-            'binary_classification_threshold is only valid for a binary '
-            'classification prediction output')
-    predictions['TARGET_PRED'] = predictions['True_PROB'].astype('Float64').gt(
-        float(threshold))
-
-
 class PredictionQueryContract(NamedTuple):
     target: str
     target_filter: str | None

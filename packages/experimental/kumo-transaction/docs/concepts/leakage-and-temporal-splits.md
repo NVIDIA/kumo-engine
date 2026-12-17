@@ -49,6 +49,10 @@ The experimental graph recipes enforce these input and target boundaries:
   target selection/scaling uses valid self-supervised training entries only.
   Direct supervised mode constructs no future targets or statistics. Validation
   reuses fitted transforms.
+- Optional categorical FutureSubgraph targets use the same terminal rows and
+  availability as numeric targets. Fit each category vocabulary from SSL train
+  anchors, and map categories seen only during validation to an unseen slot.
+  Neither the categorical targets nor the fitted vocabulary enter graph inputs.
 - Graph/history alignment uses complete sample identities, including cutoff.
   Repeated entities at different cutoffs have disjoint graph instances.
 - A graph at history end is valid for a cutoff-level embedding but can leak
@@ -80,8 +84,10 @@ do not satisfy the requirement. Individual events may still omit the field.
 
 ### Exact cached native future targets
 
-`tfm.data.native_target_rows.DiskGraphFutureTargets` is an opt-in teacher that
-reuses an existing native graph index. It batches uncapped one-hop terminal-row
+`tfm.data.native_target_rows.DiskGraphFutureTargets` is an opt-in numeric
+teacher for callers that require global reference arithmetic across cutoffs.
+It takes a normalized source registry and reuses its native graph index.
+It batches uncapped one-hop terminal-row
 requests per relation, parent and window, then deduplicates their union before
 reducing numeric fields. It retains the reference's `math.fsum`, centered sample
 standard deviation, per-field finite counts, masks and availability times.
@@ -99,7 +105,7 @@ retain exact SQL terminal selection while sharing numeric reads and reductions.
 Declare `cutoffs` to load only the union of required numeric windows. Requests
 outside that declaration fail. Whole-second native request boundaries remain
 required. `verify_samples` compares the first roots at each cutoff against the
-unchanged reference teacher, including masks and target availability; its
+SQLite reference teacher, including masks and target availability. Its
 one-time reference-store cost belongs in preparation timings. A progress
 callback can record completed labels and elapsed time. Close the teacher before
 its source to remove mapped files, caches and native readers. This optimization

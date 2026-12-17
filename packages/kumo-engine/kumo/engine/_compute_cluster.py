@@ -13,6 +13,10 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
+from kumo_core.diskgraph.ray_sampling import _SamplerReplica
+from kumo_core.ray_runtime import get_ray
+
 from kumo.engine._artifact_repository import (
     _DOWNLOAD_WORKERS,
     ArtifactEvent,
@@ -26,14 +30,17 @@ from kumo.engine.graph import GraphSnapshot
 from kumo.engine.pquery.training_table import TrainingTable
 
 logger = logging.getLogger(__name__)
+_DEFAULT_SAMPLING_THREADS = 2
 
 
 @dataclass(frozen=True)
 class ComputeClusterConfig:
-    """Configure preparation on an already initialized multi-node Ray cluster.
+    """Configure preparation and sampling on an initialized multi-node Ray cluster.
 
     Args:
         mlops: Shared artifact settings with snapshots and training tables enabled.
+        sampling_threads: Native threads per sampler, defaulting to two.
+            None also uses two. Each actor reserves one Ray CPU.
 
     Raises:
         ValueError: Required artifact storage is disabled.
@@ -41,22 +48,19 @@ class ComputeClusterConfig:
     """
 
     mlops: MLOps
+    sampling_threads: int | None = _DEFAULT_SAMPLING_THREADS
 
     def __post_init__(self) -> None:
+        if self.sampling_threads is not None and (
+            type(self.sampling_threads) is not int or self.sampling_threads < 1
+        ):
+            raise ValueError("sampling_threads must be a positive integer.")
         if not isinstance(self.mlops, MLOps):
             raise TypeError("compute_cluster.mlops must be kumo.MLOps settings.")
         if not {"snapshot", "training_table"} <= self.mlops.kinds:
             raise ValueError(
                 "ComputeCluster needs snapshot and training_table storage."
             )
-
-
-def _ray() -> Any:
-    try:
-        import ray
-    except ImportError as error:
-        raise ImportError("Cluster preparation needs kumo-engine[cluster].") from error
-    return ray
 
 
 class _Replica:
@@ -103,13 +107,15 @@ class _Producer:
         self.pending: list[Any] = []
         self._notification_lock = threading.Lock()
         self.max_pending = 16
+        self._sampler: _SamplerReplica | None = None
+        self._sampling_owner: str | None = None
 
     def replica_for(self, node: str) -> Any:
         from ray.util.scheduling_strategies import (
             NodeAffinitySchedulingStrategy,
         )
 
-        ray = _ray()
+        ray = get_ray()
         existing = self.replicas.get(node)
         if existing is not None:
             try:
@@ -142,15 +148,19 @@ class _Producer:
         return actor
 
     def register(self) -> dict[str, Any]:
-        live = {node["NodeID"] for node in _ray().nodes() if node["Alive"]}
+        live = {node["NodeID"] for node in get_ray().nodes() if node["Alive"]}
         for node in self.replicas.keys() - live:
             del self.replicas[node]
         for node in live:
             self.replica_for(node)
         return self.replicas
 
+    def node_id(self) -> str:
+        """Return the ID of the node whose CPU reservation belongs to preparation."""
+        return str(get_ray().get_runtime_context().get_node_id())
+
     def _notify(self, event: ArtifactEvent) -> None:
-        ray = _ray()
+        ray = get_ray()
         producer_node = ray.get_runtime_context().get_node_id()
         with self._notification_lock:
             for node, replica in self.replicas.items():
@@ -162,7 +172,7 @@ class _Producer:
                     ray.get(done)
 
     def _finish(self, artifact: Any, targets: dict[str, Any]) -> ArtifactHandle:
-        ray = _ray()
+        ray = get_ray()
         handle = artifact._artifact_handle
         if not isinstance(handle, ArtifactHandle):
             raise TypeError("Producer did not publish a pinned artifact.")
@@ -198,8 +208,8 @@ class _Producer:
         return self._finish(artifact, targets)
 
     def table(self, query: Any, snapshot: ArtifactHandle, plan: Any) -> ArtifactHandle:
-        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
-        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        replica = self.replica_for(get_ray().get_runtime_context().get_node_id())
+        local_snapshot = get_ray().get(replica.load.remote(snapshot))
 
         artifact = query._generate_training_table(local_snapshot, plan, self.settings)
         handle = ArtifactRepository(self.settings).publish_tt_rows(artifact)
@@ -259,17 +269,83 @@ class _Producer:
     ) -> ArtifactHandle:
         self.pending.clear()
         targets = dict(self.register())
-        replica = self.replica_for(_ray().get_runtime_context().get_node_id())
-        local_snapshot = _ray().get(replica.load.remote(snapshot))
+        replica = self.replica_for(get_ray().get_runtime_context().get_node_id())
+        local_snapshot = get_ray().get(replica.load.remote(snapshot))
         table = self.rows.get(rows)
         if table is None:
             table = ArtifactRepository(self.settings).load(rows)
+        if not isinstance(table, TrainingTable):
+            raise TypeError("Native ingestion requires a training table.")
         artifact = self.ingest_table(table, local_snapshot, tt_id)
         return self._finish(artifact, targets)
 
+    def start_sampling(self, table: ArtifactHandle, spec: object, owner: str) -> None:
+        """Reuse this actor's reserved CPU for sampling when other CPUs are busy.
+
+        Args:
+            table: Published native extension selected by the fit.
+            spec: Serialized fitted encoder and native sampling configuration.
+            owner: Fit identity fencing cleanup after failed or timed-out startup.
+
+        Raises:
+            RuntimeError: Another fit already owns this serial sampler.
+            TypeError: The sampling configuration has an incompatible type.
+        """
+        from kumo.engine._sampling import _sampler_for_table, _SamplingSpec
+
+        if self._sampler is not None:
+            raise RuntimeError("The preparation CPU is already sampling another fit.")
+        if not isinstance(spec, _SamplingSpec):
+            raise TypeError("Expected a fit sampling configuration.")
+        ray = get_ray()
+        replica = self.replica_for(ray.get_runtime_context().get_node_id())
+        self._sampler = _sampler_for_table(ray.get(replica.load.remote(table)), spec)
+        self._sampling_owner = owner
+
+    def ready(self) -> None:
+        """Confirm that this producer has a fit-owned native sampler.
+
+        Raises:
+            RuntimeError: No fit currently owns a sampler on this actor.
+        """
+        if self._sampler is None:
+            raise RuntimeError("The preparation actor has no active sampler.")
+        self._sampler.ready()
+
+    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+        """Sample an explicit request serially using the existing CPU reservation.
+
+        Args:
+            request: Trainer-owned sampling request.
+
+        Returns:
+            Encoded CPU graph payload.
+
+        Raises:
+            RuntimeError: No fit currently owns a sampler on this actor.
+        """
+        if self._sampler is None:
+            raise RuntimeError("The preparation actor has no active sampler.")
+        return self._sampler.sample(request)
+
+    def drain(self) -> None:
+        """Fence earlier sampling calls on this serial preparation actor."""
+        if self._sampler is not None:
+            self._sampler.drain()
+
+    def stop_sampling(self, owner: str) -> None:
+        """Release this fit's sampler while retaining the preparation actor's CPU.
+
+        Args:
+            owner: Fit identity; stale cleanup leaves a different fit intact.
+        """
+        if self._sampling_owner == owner:
+            self._sampler = None
+            self._sampling_owner = None
+
     def shutdown(self) -> None:
         for actor in self.replicas.values():
-            _ray().kill(actor, no_restart=True)
+            get_ray().kill(actor, no_restart=True)
         self.replicas.clear()
 
 
@@ -291,7 +367,7 @@ class ComputeClusterHandle:
         Raises:
             ValueError: Committed contents fail compatibility or integrity checks.
         """
-        ray = _ray()
+        ray = get_ray()
         node = ray.get_runtime_context().get_node_id()
         replica = ray.get(self._producer.replica_for.remote(node))
         return ray.get(replica.load.remote(handle))
@@ -301,9 +377,7 @@ class ComputeCluster:
     """Process-owned remote producer; concurrent matching requests share a future."""
 
     def __init__(self, config: ComputeClusterConfig) -> None:
-        ray = _ray()
-        if not ray.is_initialized():
-            raise RuntimeError("Initialize Ray before configuring compute_cluster.")
+        ray = get_ray(require_initialized=True)
         driver = ray.get_runtime_context().get_node_id()
         workers = [
             node["NodeID"]
@@ -330,7 +404,7 @@ class ComputeCluster:
             NodeLabelSchedulingStrategy,
         )
 
-        ray = _ray()
+        ray = get_ray()
         nodes = [node for node in ray.nodes() if node["NodeID"] in self._workers]
         node_label = next(
             (
@@ -381,7 +455,7 @@ class ComputeCluster:
                     "ComputeCluster is shut down; configure a new cluster."
                 )
             if self._broken:
-                ray = _ray()
+                ray = get_ray()
                 driver = ray.get_runtime_context().get_node_id()
                 workers = [
                     node["NodeID"]
@@ -421,7 +495,7 @@ class ComputeCluster:
             future.set_result(result)
             return result
         except BaseException as error:
-            if isinstance(error, _ray().exceptions.RayActorError):
+            if isinstance(error, get_ray().exceptions.RayActorError):
                 with self._lock:
                     if producer is self.producer:
                         self._broken = True
@@ -443,7 +517,9 @@ class ComputeCluster:
         return self._coalesce(
             ("snapshot", graph.id, precision, record_sources),
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.snapshot.remote(graph, precision, record_sources))
+                get_ray().get(
+                    producer.snapshot.remote(graph, precision, record_sources)
+                )
             ),
         )
 
@@ -459,7 +535,7 @@ class ComputeCluster:
         return self._coalesce(
             None,
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.table.remote(query, handle, plan))
+                get_ray().get(producer.table.remote(query, handle, plan))
             ),
         )
 
@@ -490,7 +566,7 @@ class ComputeCluster:
         return self._coalesce(
             ("ingest", rows, snapshot_handle, tt_id),
             lambda producer, runtime: runtime.load(
-                _ray().get(producer.ingest.remote(rows, snapshot_handle, tt_id))
+                get_ray().get(producer.ingest.remote(rows, snapshot_handle, tt_id))
             ),
         )
 
@@ -499,7 +575,7 @@ class ComputeCluster:
             if self._closed:
                 return
             self._closed = True
-        ray = _ray()
+        ray = get_ray()
         try:
             ray.get(self.producer.shutdown.remote())
         except ray.exceptions.RayActorError:

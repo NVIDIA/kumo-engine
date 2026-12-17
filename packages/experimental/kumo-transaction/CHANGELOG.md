@@ -2,11 +2,25 @@
 
 ## Unreleased
 
-- Add an opt-in cached DiskGraph future-target teacher with uncapped batched
-  terminal selection, exact global numeric reductions, per-field missingness,
-  disk-backed numeric columns, bounded caches and reference verification.
-  Keep reference numeric lookups proportional to selected terminal rows and
-  skip numeric queries for empty terminal groups.
+- Add an opt-in DiskGraph future-target teacher for exact global numeric
+  reductions across cutoffs, with disk-backed numeric columns and bounded
+  caches for terminal row IDs.
+
+- Bulk-prepare fixed-window native FutureSubgraph targets using DiskGraph
+  numeric reductions and indexed categorical counts. Share matching label
+  banks across runs with `runtime.future_target_cache`. Prepared benchmark
+  artifacts can read normalized graph files directly with `PreparedFutureSource`.
+  The reference path uses terminal-first numeric lookups and skips empty groups.
+  Bulk reduction rereads terminal values when pooled moments lose precision.
+
+- Add opt-in schema-agnostic row and relation encoders for native
+  FutureSubgraph pretraining and frozen binary downstream adaptation.
+  Schema-agnostic pretraining defaults to typed table inputs, hop-balanced
+  numeric regression, categorical KL, and 60 epochs at a learning rate of 0.001.
+
+- Add hop-balanced FutureSubgraph regression and native categorical KL with
+  training-only vocabularies. The FutureSubgraph recipe configs enable both
+  losses. Checkpoint selection reduces errors and counts across the validation split.
 
 - Pin the native loader and GNN dependencies to the merged Kumo Engine main
   snapshot, keeping installation, lockfile and encoder provenance aligned after

@@ -258,6 +258,18 @@ Blueprint v2. `time_features` reads named `batch.events` arrays.
 `history_model` and `task_head` optionally select registered/importable factories;
 `model.composition.readout` selects a built-in or user readout spec.
 `encoder_type` selects the graph-stage architecture for a graph-history model.
+For native graph-only recipes, `encoder_type: schema_agnostic` selects shared
+typed row and relation layers for FutureSubgraph pretraining or frozen binary
+downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/README.md#schema-agnostic-graph-encoding).
+`schema_agnostic_fields: projected` preserves declared graph-only projections;
+`table` is the schema-agnostic recipe default and uses the participating tables'
+typed feature allowlists. Schema-agnostic pretraining defaults to hop-balanced
+numeric regression, categorical KL, LR `0.001`, and `training.max_epochs: 60`.
+Use either `max_epochs` or `max_steps` to override the training budget.
+Native FutureSubgraph recipes can set `runtime.future_target_cache` to a
+directory for content-addressed label banks. The option applies to the
+`pretrain` and `full` stages using `data.loader: kumo_pytorch` and
+`training.objective: future_subgraph`.
 The default uses the direct Kumo Engine implementation, no substitute.
 `GraphBuildContext` is the same public schema/encoder context passed to a
 user model factory and to built-ins.
@@ -290,9 +302,10 @@ are rejected. The graph defaults set `stratify_by_fraud: false` and refuse
 label-dependent sampling. The [migration guide](../migration/2.0.0a3-to-2.0.0a4.md)
 lists stage artifacts and plain encoder reuse.
 
-Checkpoint identity covers configuration (apart from device), data, declared
-module types, schema, preprocessing, sampling and stage. Embedded metadata is
-validated before weights are installed; JSON sidecars are derived from it.
+Checkpoint identity covers model and training configuration, data, declared
+module types, schema, preprocessing, sampling and stage. Device and label-bank
+directory are runtime locations. Checkpoint loading validates embedded metadata
+before installing weights and derives JSON sidecars from that metadata.
 Plain encoder manifests bind their bytes and input contract separately.
 Source provenance may be unknown when Git metadata is unavailable.
 

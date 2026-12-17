@@ -13,7 +13,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from tfm.contracts.graph import utc_us
+from tfm.contracts.errors import SchemaError
+from tfm.contracts.graph import GraphAnchor, utc_us
 from tfm.contracts.relational import RelationalForeignKey, RelationalTable
 from tfm.contracts.table_source import TableSource
 from tfm.data.loaders import SourceLoader, register_loader, resolve_loader
@@ -27,7 +28,9 @@ pytest.importorskip("kumo.pytorch.api")
 AT = datetime(2024, 1, 3, tzinfo=UTC)
 
 
-def fixture(tmp_path, *, delayed=False, self_link=False, noise=0, repeated_alias=False):
+def fixture(
+    tmp_path, *, delayed=False, self_link=False, repeated_alias=False, validation_cutoff=AT
+):
     tables = {
         "owners": pa.table({"id": ["a", "b"]}),
         "groups": pa.table({"id": ["g", "h"]}),
@@ -64,21 +67,6 @@ def fixture(tmp_path, *, delayed=False, self_link=False, noise=0, repeated_alias
                     "zero": -0.0,
                 }
             )
-    if noise:
-        tables["groups"] = pa.table({"id": ["g", "h", "unrelated"]})
-        rows.extend(
-            {
-                "id": f"noise{i}",
-                "group": "unrelated",
-                "at": AT + timedelta(seconds=1),
-                "known": AT + timedelta(seconds=1),
-                "amount": 2.0,
-                "offset": 3.0,
-                "nullable": None,
-                "zero": -0.0,
-            }
-            for i in range(noise)
-        )
     if self_link:
         for row in rows:
             index = int(row["id"][1:])
@@ -127,7 +115,12 @@ def fixture(tmp_path, *, delayed=False, self_link=False, noise=0, repeated_alias
         pa.Table.from_pylist(
             [
                 {"id": "a", "sample_id": "train-a", "cutoff": AT, "split": "train"},
-                {"id": "b", "sample_id": "val-b", "cutoff": AT, "split": "validation"},
+                {
+                    "id": "b",
+                    "sample_id": "val-b",
+                    "cutoff": validation_cutoff,
+                    "split": "validation",
+                },
             ]
         ),
         anchors,
@@ -260,8 +253,9 @@ def test_numeric_files_are_removed_on_close(tmp_path):
         inputs.close()
 
 
-def test_reference_numeric_lookup_does_not_scan_unrelated_rows(tmp_path):
-    inputs, index = fixture(tmp_path, noise=5000)
+def test_prepare_uses_exact_backend_at_both_cutoffs_without_sqlite_numbers(tmp_path):
+    later = AT + timedelta(seconds=1)
+    inputs, index = fixture(tmp_path, validation_cutoff=later)
     try:
         with DiskGraphFutureTargets(
             inputs.normalized,
@@ -272,23 +266,57 @@ def test_reference_numeric_lookup_does_not_scan_unrelated_rows(tmp_path):
             horizon_us=3_000_000,
             observed_through_us=utc_us(AT) + 10_000_000,
             partition_end_us=utc_us(AT) + 10_000_000,
+            cutoffs=(utc_us(AT), utc_us(later)),
             verify_samples=0,
         ) as teacher:
-            inputs.normalized.ensure_numbers(teacher._number_fields)
-            instructions = 0
+            teacher.prepare()
+            batch = teacher.raw((GraphAnchor("train-a", "a", AT), GraphAnchor("val-b", "b", later)))
+            assert batch.available_us.tolist() == [
+                utc_us(AT) + 3_000_000,
+                utc_us(later) + 3_000_000,
+            ]
+            assert teacher.completed == 2
+            assert teacher.native_calls > 0
+            assert teacher.db.execute("SELECT count(*) FROM numbers").fetchone() == (0,)
+    finally:
+        inputs.close()
 
-            def progress():
-                nonlocal instructions
-                instructions += 1000
-                return 0
 
-            teacher.db.set_progress_handler(progress, 1000)
-            try:
-                expected = NativeFutureTargets._raw(teacher, 0, utc_us(AT))
-            finally:
-                teacher.db.set_progress_handler(None, 0)
-            assert instructions < 500_000
-            assert teacher._raw(0, utc_us(AT)) == expected
+def test_teacher_checks_source_snapshot_after_loading_numeric_columns(tmp_path, monkeypatch):
+    inputs, index = fixture(tmp_path)
+    try:
+        source = inputs.normalized
+        check = source.assert_direct_sources
+        checks = 0
+
+        def changed_after_loading():
+            nonlocal checks
+            checks += 1
+            check()
+            if checks == 2:
+                assert list(source.directory.glob("future-numeric-*/column-*.npy"))
+                raise SchemaError("source snapshot changed")
+
+        monkeypatch.setattr(source, "assert_direct_sources", changed_after_loading)
+        with pytest.raises(SchemaError, match="source snapshot changed"):
+            DiskGraphFutureTargets(
+                source,
+                index_path=index,
+                root="owners",
+                depth=6,
+                fanout=2,
+                horizon_us=3_000_000,
+                observed_through_us=utc_us(AT) + 10_000_000,
+                partition_end_us=utc_us(AT) + 10_000_000,
+                verify_samples=0,
+            )
+        assert not list(source.directory.glob("future-numeric-*"))
+        assert (
+            source.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='future_cache'"
+            ).fetchone()
+            is None
+        )
     finally:
         inputs.close()
 

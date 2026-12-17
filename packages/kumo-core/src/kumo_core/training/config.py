@@ -294,7 +294,7 @@ class LoaderKwargs(CastMixin):
     pin_memory: bool = False
     # Keeps workers and their sampler state alive across epochs.
     persistent_workers: bool = False
-    # Batches each worker runs ahead. None leaves PyTorch's default of 2.
+    # Local: batches per worker. Remote: buffered batches per loader. Default 2.
     prefetch_factor: int | None = None
 
     @model_validator(mode='before')

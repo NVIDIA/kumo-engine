@@ -48,7 +48,7 @@ class DiskGraphFutureTargets(NativeFutureTargets):
 
     ``cutoffs`` optionally limits numeric loading to the union of requested
     windows; other cutoffs are then rejected. ``verify_samples`` compares the
-    first samples at each cutoff with the unchanged reference implementation;
+    first samples at each cutoff with the SQLite reference implementation;
     this loads its SQLite numeric store once and is included in preparation
     timing. ``progress`` receives completed labels and elapsed seconds.
     """
@@ -88,6 +88,7 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         ):
             raise ValueError("Native terminal requests require whole-second cutoffs and horizons")
         self.cutoffs = None if cutoffs is None else frozenset(cutoffs)
+        self._native_source = source
         self._numeric: dict[tuple[str, str], np.ndarray] = {}
         self._directory = TemporaryDirectory(prefix="future-numeric-", dir=source.directory)
         self._terminal: OrderedDict[tuple[str, bool, int, int, int], tuple[np.ndarray, int]] = (
@@ -103,6 +104,12 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         self._native: Any = None
         self._specs: dict[str, Any] = {}
         self._adjacent = lru_cache(maxsize=adjacency_entries)(self._read_adjacent)
+        db = source.connection
+        try:
+            db.execute("SAVEPOINT exact_future_setup")
+        except BaseException:
+            self._release()
+            raise
         try:
             super().__init__(
                 source,
@@ -113,7 +120,9 @@ class DiskGraphFutureTargets(NativeFutureTargets):
                 observed_through_us=observed_through_us,
                 partition_end_us=partition_end_us,
                 label_delay_us=label_delay_us,
+                bulk=False,
             )
+            self._load_numeric_fields()
             self._tables = {table.name: table for table in source.source.tables}
             self._api = native_api()
             schema = native_schema(source.source)
@@ -122,14 +131,16 @@ class DiskGraphFutureTargets(NativeFutureTargets):
             )
             self._native = engine.open(None, schema)
         except BaseException:
+            db.execute("ROLLBACK TO exact_future_setup")
             self._release()
             raise
+        finally:
+            db.execute("RELEASE exact_future_setup")
 
-    def _load_numeric_fields(self, fields: dict[str, tuple[str, ...]]) -> None:
-        self._number_fields = fields
+    def _load_numeric_fields(self) -> None:
         tables = {table.name: table for table in self.source.source.tables}
         self.source.assert_direct_sources()
-        for name, aliases in fields.items():
+        for name, aliases in self._numeric_fields.items():
             aliases = tuple(dict.fromkeys(aliases))
             if not aliases:
                 continue
@@ -177,6 +188,12 @@ class DiskGraphFutureTargets(NativeFutureTargets):
                     # SQLite REAL canonicalizes signed zero in the reference store.
                     finite[finite == 0] = 0.0
                     self._numeric[name, alias][codes] = finite
+        self.source.assert_direct_sources()
+
+    def _prepare_reference_numbers(self) -> None:
+        # The constructor loaded the disk-backed numbers. Only the optional
+        # reference verification needs SQLite's numeric store.
+        self.source.assert_direct_sources()
 
     def _read_adjacent(self, role_name: str, forward: bool, node: int, end: int) -> tuple[int, ...]:
         role = self.roles[role_name]
@@ -306,7 +323,9 @@ class DiskGraphFutureTargets(NativeFutureTargets):
                 self._remember((role_name, forward, node, cutoff, end), (codes, known))
         return [result[node] for node in parents]
 
-    def _raw(self, code: int, cutoff: int) -> tuple[list[float], list[bool], int]:
+    def _raw(
+        self, code: int, cutoff: int, *, sample_id: str | None = None
+    ) -> tuple[list[float], list[bool], int]:
         if self.cutoffs is not None and cutoff not in self.cutoffs:
             raise ValueError("Cutoff is outside the declared numeric windows")
         end = cutoff + self.horizon_us
@@ -361,8 +380,8 @@ class DiskGraphFutureTargets(NativeFutureTargets):
         result = values, valid, available
         checked = self._checked.get(cutoff, 0)
         if checked < self._verify:
-            self.source.ensure_numbers(self._number_fields)
-            expected = NativeFutureTargets._raw(self, code, cutoff)
+            self._native_source.ensure_numbers(self._numeric_fields)
+            expected = NativeFutureTargets._raw(self, code, cutoff, sample_id=sample_id)
             if result != expected:
                 raise ValueError("Native future targets differ from the reference")
             self._checked[cutoff] = checked + 1

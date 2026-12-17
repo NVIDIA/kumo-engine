@@ -34,6 +34,7 @@ from tfm.layers.kvt_encoders import (
     sinusoidal_position,
 )
 from tfm.layers.profile_event_decoder import CausalSummaryDecoder, decode_history, encode_events
+from tfm.layers.schema_agnostic import MASKED_ROW_LOSS_WEIGHT, SchemaAgnosticGraphEncoder
 from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.pooling.last_token import LastTokenPool
 from tfm.pooling.registry import Readout, readout_module
@@ -128,6 +129,18 @@ class GraphEncoder(nn.Module):
         return hidden[batch.root_type][batch.root_index]
 
 
+class _FuturePredictionHead(nn.Module):
+    def __init__(self, hidden_size: int, numeric: int, categorical: int) -> None:
+        super().__init__()
+        self.numeric = nn.Linear(hidden_size, numeric) if numeric else None
+        self.categorical = nn.Linear(hidden_size, categorical)
+
+    def forward(self, embeddings: Tensor) -> Tensor:
+        if self.numeric is None:
+            return self.categorical(embeddings)
+        return torch.cat((self.numeric(embeddings), self.categorical(embeddings)), dim=-1)
+
+
 class GNNEncoderModel(nn.Module):
     """Graph encoder trained by available binary labels or FutureSubgraph targets."""
 
@@ -138,6 +151,8 @@ class GNNEncoderModel(nn.Module):
         objective: FutureSubgraph | Binary | None = None,
         *,
         head: nn.Module | None = None,
+        encoder: SchemaAgnosticGraphEncoder | None = None,
+        freeze_encoder: bool = False,
     ) -> None:
         super().__init__()
         self.objective = FutureSubgraph() if objective is None else objective
@@ -153,14 +168,41 @@ class GNNEncoderModel(nn.Module):
             raise ValueError(
                 "Binary GNN training needs explicit sequence/entity labels and no future target columns"
             )
-        self.encoder = GraphEncoder(spec)
+        if encoder is not None and encoder.spec != spec:
+            raise ValueError("The supplied encoder must match the GNN specification")
+        if freeze_encoder and isinstance(self.objective, FutureSubgraph):
+            raise ValueError("FutureSubgraph pretraining requires a trainable graph encoder")
+        self.encoder = GraphEncoder(spec) if encoder is None else encoder
+        self.freeze_encoder = freeze_encoder
+        if freeze_encoder:
+            self.encoder.requires_grad_(False).eval()
         self.target_columns = target_columns
         self.output_width = len(target_columns) if isinstance(self.objective, FutureSubgraph) else 1
-        self.head = nn.Linear(spec.hidden_size, self.output_width) if head is None else head
+        categorical = (
+            sum(self.objective.categorical_groups)
+            if isinstance(self.objective, FutureSubgraph)
+            else 0
+        )
+        if not 0 <= categorical <= self.output_width:
+            raise ValueError("Categorical output widths must fit the FutureSubgraph head")
+        if head is not None:
+            self.head = head
+        elif categorical:
+            self.head = _FuturePredictionHead(
+                spec.hidden_size, self.output_width - categorical, categorical
+            )
+        else:
+            self.head = nn.Linear(spec.hidden_size, self.output_width)
 
     @property
     def hidden_size(self) -> int:
         return self.encoder.hidden_size
+
+    def train(self, mode: bool = True) -> GNNEncoderModel:
+        super().train(mode)
+        if self.freeze_encoder:
+            self.encoder.eval()
+        return self
 
     def forward(
         self,
@@ -178,7 +220,16 @@ class GNNEncoderModel(nn.Module):
         graph = (
             batch.graph if isinstance(batch, (GraphTrainingBatch, GraphSupervisedBatch)) else batch
         )
-        z = self.encoder(graph)
+        reconstruction = None
+        if (
+            compute_loss
+            and self.training
+            and isinstance(self.objective, FutureSubgraph)
+            and isinstance(self.encoder, SchemaAgnosticGraphEncoder)
+        ):
+            z, reconstruction = self.encoder.encode(graph, reconstruct=True)
+        else:
+            z = self.encoder(graph)
         prediction = self.head(z)
         if not isinstance(prediction, Tensor) or prediction.shape != (
             graph.batch_size,
@@ -204,16 +255,18 @@ class GNNEncoderModel(nn.Module):
         out = ModelOutput(
             hidden_states=z[:, None], embeddings=z, predictions={self.objective.name: prediction}
         )
+        if isinstance(batch, GraphTrainingBatch) and batch.targets.columns != self.target_columns:
+            raise ValueError("FutureSubgraph training needs aligned targets with matching columns")
         if compute_loss:
-            if (
-                not isinstance(batch, GraphTrainingBatch)
-                or batch.targets.columns != self.target_columns
-            ):
+            if not isinstance(batch, GraphTrainingBatch):
                 raise ValueError(
                     "FutureSubgraph training needs aligned targets with matching columns"
                 )
             out.loss = self.objective.loss(prediction, batch.targets)
             out.losses = {self.objective.name: out.loss}
+            if reconstruction is not None:
+                out.loss = out.loss + MASKED_ROW_LOSS_WEIGHT * reconstruction
+                out.losses["masked_rows"] = reconstruction
         return out
 
 

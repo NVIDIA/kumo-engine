@@ -686,6 +686,19 @@ jobs:
           cd "$RUNNER_TEMP"
           env -u PYTHONPATH python -c "import kumo_core, kumo_core.encoders, kumo_core.evaluation, kumo_core.explain, kumo_core.features, kumo_core.modeling, kumo_core.sampling, kumo_core.training; print(kumo_core.__file__)"
 
+      - name: Test native remote sampling with the locked Ray dependency
+        if: matrix.suite == 'core'
+        env:
+          PYTHONPATH: ${{ github.workspace }}/packages/diskgraph/diskgraph-pybind/python/tests
+        run: |
+          python -c "import ray, kumo_core; print(f'Testing with Ray {ray.__version__}')"
+          python="$VIRTUAL_ENV/bin/python"
+          cd "$RUNNER_TEMP"
+          "$python" -m pytest --import-mode=importlib \
+            --confcutdir="$GITHUB_WORKSPACE/packages/diskgraph" \
+            "$GITHUB_WORKSPACE/packages/diskgraph/diskgraph-pybind/python/tests/test_ray_sampling_backend.py" \
+            "$GITHUB_WORKSPACE/packages/diskgraph/diskgraph-pybind/python/tests/test_ray_datamodule.py" -rs
+
       - name: Run the packages/ test suites
         if: matrix.suite == 'core'
         # Each suite runs from its own package directory and with no PYTHONPATH

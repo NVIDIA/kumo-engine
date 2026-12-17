@@ -46,6 +46,7 @@ from tfm.evaluation.fraud.baselines import fit_predict_probe
 from tfm.evaluation.fraud.metrics import classification_metrics
 from tfm.evaluation.reporting.report import metrics_markdown, write_json
 from tfm.extras.kumo import engine_version
+from tfm.features.schema_agnostic import TEXT_MODEL, TEXT_REVISION, TEXT_WIDTH
 from tfm.heads.binary import Binary
 from tfm.layers.gnn import GNNEncoderModel, SequenceBinaryModel
 from tfm.pooling.registry import build_readout
@@ -206,6 +207,7 @@ def run_command(
     resolved_device = resolve_device(device or config.runtime.device)
     identity_config = config.model_dump_resolved()
     identity_config["runtime"].pop("device", None)
+    identity_config["runtime"].pop("future_target_cache", None)
     payload = (
         read_checkpoint(out / "model.pt")
         if reuse_checkpoint and command != "train" and (out / "model.pt").is_file()
@@ -228,6 +230,8 @@ def run_command(
             "Native history hash projection is required for configured hashed_keys"
         )
     gran = config.model.composition.granularity
+    schema_agnostic = gran.encoder_type == "schema_agnostic"
+    encoder_kind = gran.encoder_type if mode == "hybrid" or schema_agnostic else gran.type
     with NativeInputs(
         source,
         loader=config.data.loader,
@@ -246,6 +250,7 @@ def run_command(
         amount_key=config.data.amount_field,
         features=config.features,
         graph_only=not needs_history,
+        schema_agnostic_fields=gran.schema_agnostic_fields if schema_agnostic else None,
     ) as inputs:
         if payload is not None:
             if payload["metadata"].get("format") != "tfm.source-native-experiment.v1" or payload[
@@ -297,6 +302,9 @@ def run_command(
             if table.role == "input"
             and (source.graph_numeric is None or table.name in source.graph_numeric)
         ]
+        typed_rows = inputs.typed_rows
+        if typed_rows is not None:
+            graph_tables.sort(key=lambda table: table.name)
         names = {table.name for table in graph_tables}
         relations = [
             (role.parent, role.name, role.child)
@@ -309,7 +317,9 @@ def run_command(
                     (
                         table.name,
                         (
-                            len(source.graph_numeric[table.name])
+                            max(1, 2 * len(typed_rows.schema.fields[table.name]))
+                            if typed_rows is not None
+                            else len(source.graph_numeric[table.name])
                             if source.graph_numeric is not None
                             else max(1, 2 * len(table.numeric))
                         ),
@@ -341,6 +351,7 @@ def run_command(
         }
         identity_config = config.model_dump_resolved()
         identity_config["runtime"].pop("device", None)
+        identity_config["runtime"].pop("future_target_cache", None)
         future = (
             mode != "sequence"
             and config.training.objective == "future_subgraph"
@@ -361,6 +372,11 @@ def run_command(
                     ),
                     partition_end_us=utc_us(parse_timestamp(config.data.pretrain_end)),
                     label_delay_us=config.data.label_delay_days * 86_400_000_000,
+                    categorical_kl=config.training.future_subgraph_categorical_kl,
+                    snapshot=inputs.graph_snapshot,
+                    cache_directory=Path(config.runtime.future_target_cache)
+                    if config.runtime.future_target_cache is not None
+                    else None,
                 )
             )
             cache.prepare(
@@ -382,6 +398,17 @@ def run_command(
             "relationships": relations,
             "graph_numeric": _plain(source.graph_numeric),
         }
+        if schema_agnostic:
+            encoder_schema = {
+                "feature_transform": "typed-row-attention-v1",
+                "text_encoder": {
+                    "model": TEXT_MODEL,
+                    "revision": TEXT_REVISION,
+                    "width": TEXT_WIDTH,
+                },
+                "depth": gran.depth,
+                "hidden_size": gran.hidden_size,
+            }
         expected = {
             "format": "tfm.source-native-experiment.v1",
             "architecture": config.model.composition.granularity.type,
@@ -401,6 +428,8 @@ def run_command(
                 "fitted_state": inputs.task("history").fitted_state.fingerprint,
             },
         }
+        if cache is not None and cache.categories is not None:
+            expected["future_category_vocabulary"] = _plain(cache.categories.vocabularies)
         if payload is not None:
             for key, value in expected.items():
                 if _digest(payload["metadata"].get(key)) != _digest(value):
@@ -441,17 +470,22 @@ def run_command(
                     if not isinstance(graph, GraphBatch):
                         raise TypeError("FutureSubgraph inputs require graph batches")
                     return GraphTrainingBatch(
-                        graph, transform.apply(target_cache.raw(graph.anchors))
+                        graph, target_cache.normalized(graph.anchors, transform)
                     )
 
                 columns = tuple(transform.input_columns[i] for i in transform.selected)
+                categories = target_cache.categories
+                if categories is not None:
+                    columns += categories.columns
                 graph_stage = build_graph_architecture(
-                    gran.encoder_type
-                    if mode == "hybrid"
-                    else config.model.composition.granularity.type,
+                    encoder_kind,
                     config,
                     GraphBuildContext(
-                        graph_spec, target_columns=columns, target_level=target_level
+                        graph_spec,
+                        target_columns=columns,
+                        target_level=target_level,
+                        categorical_groups=() if categories is None else categories.widths,
+                        typed_graph=None if typed_rows is None else typed_rows.schema,
                     ),
                 ).to(resolved_device)
                 if payload is None:
@@ -480,11 +514,13 @@ def run_command(
                     )
             else:
                 graph_stage = build_graph_architecture(
-                    gran.encoder_type
-                    if mode == "hybrid"
-                    else config.model.composition.granularity.type,
+                    encoder_kind,
                     config,
-                    GraphBuildContext(graph_spec, target_level=target_level),
+                    GraphBuildContext(
+                        graph_spec,
+                        target_level=target_level,
+                        typed_graph=None if typed_rows is None else typed_rows.schema,
+                    ),
                 ).to(resolved_device)
                 if config.runtime.stage == "downstream":
                     assert config.runtime.encoder_checkpoint is not None

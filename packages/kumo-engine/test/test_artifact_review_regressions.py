@@ -205,7 +205,7 @@ def test_producer_generates_rows_even_with_an_existing_export(
     producer.replica_for = Mock(return_value=replica)
     ray = Mock()
     ray.get.side_effect = lambda value: value
-    monkeypatch.setattr(clusters, "_ray", lambda: ray)
+    monkeypatch.setattr(clusters, "get_ray", lambda **kwargs: ray)
     generate = Mock(wraps=queries.generate_train_table)
     monkeypatch.setattr(queries, "generate_train_table", generate)
     monkeypatch.setattr(

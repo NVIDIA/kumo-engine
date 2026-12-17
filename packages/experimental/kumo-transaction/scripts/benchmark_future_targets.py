@@ -134,7 +134,8 @@ def main() -> None:
             )
             normalized = inputs.normalized
             begin = time.perf_counter()
-            reference = NativeFutureTargets(normalized, **kwargs)
+            reference = NativeFutureTargets(normalized, bulk=False, **kwargs)
+            reference._prepare_reference_numbers()
             reference_setup = time.perf_counter() - begin
             reference_times, expected = [], []
             for repeat in range(args.repeats):

@@ -50,8 +50,8 @@ future normalization, or historical SSL windows are required. The sequence-only
 control trains on the same labels and owner splits without any GNN modules.
 
 Optional FutureSubgraph pretraining uses three historical anchors on training owners. A separate owner
-subset and later historical anchor select the checkpoint by valid-entry-weighted
-self-supervised loss. The historical boundary and all sample mappings are saved.
+subset and later historical anchor select the checkpoint using the loss
+reduced across the full validation split. The historical boundary and all sample mappings are saved.
 In that mode the sequence baseline uses next-event training and its tokenizer
 fits only the earliest historical training anchor. In supervised mode the
 tokenizer fits only training owners at the task cutoff.
@@ -95,6 +95,168 @@ builds the induced graph, omitting transfers to owners outside the sample.
 Existing [dataset roles](../../docs/reference/datasets.md) still apply; never
 combine synthetic-fixture and pragmatiq results. The in-memory graph path is
 intended for small samples.
+
+## FutureSubgraph loss options
+
+The FutureSubgraph recipe configs enable both hop balancing and categorical KL.
+Categorical KL uses the native `kumo_pytorch` loader and observes string,
+boolean, or integer fields in the source's categorical allowlists.
+
+```yaml
+training:
+  objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
+```
+
+Hop balancing gives each observed hop equal weight after averaging its valid
+numeric errors. Categorical KL uses one softmax per hop, FK direction, and
+field. Its labels count distinct terminal rows in the same future window.
+Null values do not contribute. The vocabulary includes all categories observed
+on SSL train anchors in groups with at least two observed categories. Later
+unseen categories use a separate slot, and empty groups are masked. The
+manifest records the fitted vocabularies. The loss averages KL over observed
+example/group pairs and gives the numeric and categorical terms equal weight
+when both are available.
+
+The categorical cache stores nonzero probabilities and expands one minibatch at
+a time. Checkpoint selection sums valid errors and counts over the full
+validation split before averaging hops and categorical groups. To use the Python
+reference loader, set `future_subgraph_categorical_kl: false`.
+The head-free encoder consumes only historical graph features.
+
+### Preparing and sharing future targets
+
+When SSL anchors share a forecast window, native preparation indexes the FK
+relationships once and reuses terminal reductions across anchors. Eligible
+numeric reductions are batched through the existing DiskGraph index.
+Categorical counts use indexed row lookups and cached histograms across up to
+eight CPU workers. Preparation keeps window-end membership, terminal
+deduplication and training-only categorical vocabularies. Sources with
+multiple SSL cutoffs use the SQLite reference traversal.
+
+Set `runtime.future_target_cache` to a directory writable only by trusted
+runs to share a prepared label bank. Its writers control the cached labels.
+Reuse requires matching source content, source field
+declarations, anchor IDs and cutoffs, graph parameters, forecast window and
+target options. The seed and optimizer settings can vary when they produce
+the same SSL anchors and target options. Each run fits its normalization and
+categorical vocabulary from its own declared training split. Preparation
+rebuilds unreadable or invalid banks from the source.
+
+### Preparing labels from an existing graph artifact
+
+Use `PreparedFutureSource` when a fixed-window benchmark already has
+normalized Parquet, an anchor file and a DiskGraph snapshot. This reads
+physical row IDs, clocks and normalized FK columns directly. Its local SQLite
+file holds only the selected anchors, their root identities and target data.
+Use verified prepared artifacts and keep the snapshot's Parquet paths and
+timestamps when staging it. Pass the original key columns from the same
+preparation receipt for lexical tie ordering and root identity checks.
+
+```python
+from tfm.data.native_targets import NativeFutureTargets
+from tfm.data.prepared_future_source import PreparedFutureSource
+
+ssl = ("ssl_graph_train", "ssl_graph_validation")
+with PreparedFutureSource(
+    normalized_source,
+    label_work_dir,
+    root=root_table,
+    anchors=prepared_anchor_parquet,
+    splits=ssl,
+    original_keys=original_key_columns,
+    snapshot=prepared_graph_snapshot,
+) as source:
+    with NativeFutureTargets(
+        source,
+        root=root_table,
+        depth=6,
+        fanout=10,
+        horizon_us=forecast_window_us,
+        observed_through_us=source_coverage_us,
+        partition_end_us=ssl_partition_end_us,
+        categorical_kl=True,
+        cache_directory=shared_target_bank_dir,
+    ) as labels:
+        labels.prepare(ssl)
+        transform = labels.fit(ssl[0])
+        batch_targets = labels.normalized(batch_anchors, transform)
+```
+
+Choose the SSL splits from the prepared anchor file. This path supports one
+shared cutoff and the full source view. Use the native reference preparation
+for anchors with multiple cutoffs or source views. If a verified numeric
+0/1 flag should be a categorical target, declare it categorical in the
+prepared source and list its `(table, alias)` in `binary_categorical`.
+The builder checks the original values and uses booleans in the label bank.
+
+## Schema-agnostic graph encoding
+
+Set `model.composition.granularity.encoder_type: schema_agnostic` in a native
+graph-only pretraining config. A shared row Transformer combines typed numeric,
+categorical, text and date values with frozen E5 column descriptors. Shared
+relation layers average neighbors within each directed FK role and take the
+maximum across roles. The pretraining loss adds masked-cell reconstruction
+to FutureSubgraph with weight 0.25. Checkpoint selection uses the full
+FutureSubgraph validation loss.
+
+The default `schema_agnostic_fields: table` uses the declared typed feature
+allowlists for participating graph tables. Set `schema_agnostic_fields: projected`
+to preserve explicit graph-only column projections. Pretraining uses
+hop-balanced numeric regression and categorical KL. For categorical KL, declare
+date fields in the text input allowlist and use string, boolean, or integer
+categorical columns. Set `future_subgraph_categorical_kl: false` for sources
+without eligible categorical targets.
+
+Use `uv sync --extra kumo --extra huggingface` for this option. The first run
+loads the pinned E5 checkpoint through the Hugging Face cache and encodes strings
+locally. A native graph-only pretraining config that selects
+`encoder_type: schema_agnostic` defaults to these settings when omitted:
+
+```yaml
+data:
+  loader: kumo_pytorch
+  horizon_days: 30
+model:
+  composition:
+    granularity:
+      type: gnn_encoder
+      encoder_type: schema_agnostic
+      schema_agnostic_fields: table
+      hidden_size: 512
+      depth: 6
+      fanout: 10
+      target_depth: 6
+    objective: future_subgraph
+training:
+  objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true
+  max_epochs: 60
+  batch_size: 32
+  learning_rate: 0.001
+  precision: bf16
+  shuffle: true
+  optimizer:
+    weight_decay: 0.002
+    max_grad_norm: 1.0
+runtime:
+  stage: pretrain
+```
+
+The trainer converts `max_epochs` to optimizer steps using the source's training
+minibatch count. When adapting an existing config, replace `training.max_steps`
+with `training.max_epochs: 60` to use the full epoch budget. For a CPU smoke,
+set `precision: fp32` and replace any epoch budget with a short `training.max_steps` budget.
+
+To use the exported `encoder.pt`, select the same `encoder_type`,
+`schema_agnostic_fields`, depth, and hidden size in a binary
+`runtime.stage: downstream` config and set
+`runtime.encoder_checkpoint`. The downstream stage freezes the encoder and
+fits a 256-wide MLP head by default. Use LR `0.0005` for the downstream head.
+The encoder checkpoint binds its text model and dimensions; each source
+supplies its own column and relation descriptors.
 
 ## Minimal composition
 
