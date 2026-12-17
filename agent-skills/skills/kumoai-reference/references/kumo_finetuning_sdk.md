@@ -217,6 +217,11 @@ exact name, then its upper-cased form, so `connector['ENTITY_PROFILE']` never fi
 table names as `table_names()` returns them and column names as `.columns` returns them — in
 `primary_key=`, `time_column=`, column lists and filters.
 
+**Set `primary_key=` only where the confirmed graph names a primary key.** A table the graph
+lists as `no primary key` is built without `primary_key=`, even when it has a column that looks
+like one (`status_event_id`) or an end time column; adding a key changes the graph the user
+confirmed.
+
 **Never exclude a column by a case-sensitive `!=` against a hand-typed literal.** A filter such as
 `c.name != 'END_DATE'` silently keeps a lower-case `end_date` — the comparison never matches, the
 column is never dropped, and nothing raises. Pass the confirmed `Excluded columns` from preflight
@@ -342,6 +347,9 @@ Table.infer_metadata()
   only values. Correct every FK with `.with_column(col, stype=Stype.ID)`.
 - **A TEXT time column needs `dtype=Dtype.date`** declared, or staging will not cast it.
 - `infer_metadata()` takes no arguments.
+- **An interval table sets `end_time_column`** to the column that marks when the row stops being
+  valid, keeps it in `column_names`, and never drops it
+  (`kumo-data-science/accept/preflight.md` §4, `graph_construction.md`).
 - Read-back attributes live under `.definition`: `.definition.pkey`, `.definition.time_col`,
   `.definition.end_time_col`. `.table_name` is on the table itself.
 
@@ -394,13 +402,20 @@ Source: shipped package (`kumo.engine.graph`)
 
 ```python
 pquery = kumo.PredictiveQuery(graph=graph, query=QUERY)
-pquery.validate()
+response = pquery.validate()
 print('task type:', pquery.get_task_type())
+type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch']
+if type_warnings:           # e.g. a SUM over a column typed categorical: the user decides first
+    raise RuntimeError('Query validation warned about a semantic type; resolve before training:\n'
+                       + '\n'.join(type_warnings))
 ```
 
 - The graph is bound at construction; parsing is lazy.
 - **Emit `validate()` with no arguments.** It raises on an invalid query; otherwise it returns a
-  `ValidationResponse` and logs its warnings.
+  `ValidationResponse` and logs its warnings. A warning titled `Semantic Type Mismatch` means a
+  column's inferred type does not fit what the query does with it (`troubleshooting_signals.md`
+  §3), so the notebook stops on one, after printing the task type, and the agent puts it to the
+  user. Other warnings are reported, not stopped on.
 - **Always emit `validate()` then `get_task_type()`** before training. The task type is never
   written in the query — it is inferred from the target's shape — so print it and confirm it
   matches intent. A query that validates can still be the wrong task.
@@ -414,11 +429,75 @@ Source: shipped package (`kumo.engine.pquery.predictive_query`)
 
 ## 7. Snapshot, training and prediction tables
 
-Materialization is **explicit**. `fit` does not do it for you.
+Materialization is **explicit**. `fit` does not do it for you. Emit these as **three separate
+notebook cells**, in order. Keep the required link probes before capture. Only continuation
+materializes tables; running all cells without reviewing warnings therefore stops before training.
+
+**Cell A — capture once.** This cell prints warnings but does not raise merely because they need
+review. It retains the handle and completion evidence in memory; it does not generate tables.
 
 ```python
-snapshot = graph.snapshot()
+snapshot_capture = None   # invalidate old evidence even if this attempt fails
+import warnings
+from collections import namedtuple
+from uuid import uuid4
 
+SnapshotCapture = namedtuple('SnapshotCapture',
+    'token graph graph_id snapshot snapshot_id index_path warnings completion')
+DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
+                 'invalid values found', 'non-null rows')
+snapshot_events = []
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    snapshot = graph.snapshot(callbacks=[snapshot_events.append])
+for w in caught:
+    print(f'{w.category.__name__}: {w.message}')
+data_problems = tuple(str(w.message) for w in caught
+                      if any(s in str(w.message) for s in DATA_WARNINGS))
+completion = tuple((event.params.get('snapshot_id'), event.params.get('reused'))
+                   for event in snapshot_events if event.name == 'snapshot_ended')
+snapshot_capture = SnapshotCapture(
+    uuid4().hex, graph, graph.id, snapshot, snapshot.id, str(snapshot.index_path),
+    data_problems, completion,
+)
+print('Snapshot review token:', snapshot_capture.token)
+print('Captured build:', snapshot_capture.snapshot_id, snapshot_capture.index_path)
+print('Data-warning messages:', snapshot_capture.warnings)
+```
+
+**Cell B — review.** Defaults grant no acceptance. Only after the user explicitly accepts the
+printed warnings, put the printed token here as a **literal string** and list only those exact
+accepted messages. Never derive approval from the current capture variable or copy all current
+warnings automatically. A new capture prints a new token, even if its snapshot ID is unchanged.
+
+```python
+APPROVED_CAPTURE_TOKEN = None   # replace with the reviewed capture's printed token, as a literal
+ACCEPTED_DATA_WARNINGS = set()  # exact warning strings explicitly accepted for that token
+```
+
+**Cell C — continue using the retained handle.** After accepting warnings, rerun **B and C only**,
+not A or the setup cells. Clean captures need no warning approval. A linked reused/unverified
+capture is still blocked; this is not a persistent or ID-only reuse authorization.
+
+```python
+capture = globals().get('snapshot_capture')
+if (capture is None or globals().get('snapshot') is not capture.snapshot
+        or globals().get('graph') is not capture.graph or graph.id != capture.graph_id
+        or snapshot.id != capture.snapshot_id or str(snapshot.index_path) != capture.index_path):
+    raise RuntimeError('Snapshot capture is missing or changed; stopped before training.')
+if graph.edges and (len(capture.completion) != 1
+                    or capture.completion[0][0] != capture.snapshot_id
+                    or capture.completion[0][1] is not False):
+    raise RuntimeError('Live-source counts do not approve a reused or unverified snapshot build; '
+                       'stopped before training. Establish build-specific evidence first.')
+if ((APPROVED_CAPTURE_TOKEN is not None or ACCEPTED_DATA_WARNINGS)
+        and APPROVED_CAPTURE_TOKEN != capture.token):
+    raise RuntimeError('Warning approval belongs to another capture; stopped before training.')
+unreviewed = [message for message in capture.warnings
+              if APPROVED_CAPTURE_TOKEN != capture.token or message not in ACCEPTED_DATA_WARNINGS]
+if unreviewed:
+    raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
+                       + '\n'.join(unreviewed))
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
     snapshot, prediction_time=PREDICTION_TIME,
@@ -428,7 +507,7 @@ prediction_table = pquery.generate_prediction_table(
 Source: shipped package (`kumo.engine.graph`, `kumo.engine.pquery.predictive_query`):
 
 ```
-Graph.snapshot()
+Graph.snapshot(timestamp_precision='seconds', *, record_sources=True, mlops=None, callbacks=())
 PredictiveQuery.generate_training_table(snapshot, plan=None)
 PredictiveQuery.generate_prediction_table(snapshot, *, prediction_time=None, plan=None)
 ```
@@ -436,7 +515,32 @@ PredictiveQuery.generate_prediction_table(snapshot, *, prediction_time=None, pla
 - `snapshot` is **positional** on both. `prediction_time` and `plan` are keyword-only on
   `generate_prediction_table`.
 - `graph.snapshot()` reads every table through its connector and builds an on-disk DiskGraph index
-  under the scratch directory. An unchanged valid snapshot is reused on later runs.
+  under the scratch directory. An unchanged valid snapshot is reused on later runs, and its data
+  warnings are raised again. Reuse is keyed by source versions, not by a live link probe.
+- **Live counts do not approve a reused build.** Snowflake views use hour-bucket versions, so a
+  view can change while `snapshot()` still reuses an older build. Capture the supported
+  `snapshot_ended` callback's `snapshot_id` and `reused` flag as above. For a graph with links,
+  reuse or missing completion evidence stops before table generation/training; accepting a
+  warning or current live counts does not override that stop. Warning approval for a **fresh**
+  capture continues in cell C with the original handle and copied completion evidence, without
+  a second snapshot call. A restarted kernel or a recapture requires new evidence; snapshot ID
+  alone never authorizes reuse. No public per-link match-count
+  accessor was found on `GraphSnapshot`; do not invent one, use private cache internals, or
+  treat `source_changes()` as build-count evidence. Establish counts for the actual build or
+  an immutable source state shared by measurement and ingestion before revising this guard.
+  Do not delete caches or force a rebuild on the user's behalf. A fresh build still does not
+  make a live probe atomic with ingestion; retain the final-read race limitation in
+  `troubleshooting_signals.md` §2.
+- **Continuation stops on unreviewed data warnings.** Repeated or missing primary keys,
+  unparseable values and unmatched foreign keys are warnings, not errors. Capture all messages
+  before review; keep exact data-warning messages in the immutable in-memory capture record.
+  Cell B starts with no token and no accepted messages. Acceptance must name the capture's
+  literal printed token and exact reviewed messages, including table, column and count.
+  Changing the handle, graph, ID, index path or capture invalidates continuation; even a
+  recapture with the same snapshot ID cannot reuse the old token. A failed capture clears old
+  evidence. Do not persist/reconstruct this record or mutate its graph; it is a same-session
+  continuation, not a durable approval. Re-run probes and capture for new inputs, preserving
+  the existing per-link approvals and final-read race limitation.
 - `GraphSnapshot` exposes `.id`, `.index_path`, `.graph_config`.
 - `TrainingTable` exposes `.train_table_path` (ordinary parquet), `.manifest_path`,
   `.required_stages`, `.generation_plan`.
@@ -501,6 +605,9 @@ prediction_table = kumo.PredictionTable.from_source_table(
   contain a target column. The SQL above stages only `ENTITY1`, which suffices for a static query
   on an entity without a timestamp; otherwise also select the anchor time as `TIMESTAMP`.
 - Rows the model trained on are scored too. Say so: those predictions are not out-of-sample.
+- The population table is an input, not a destination. With no confirmed destination
+  (`notebook only`), the notebook stages the population and predicts with no `output_config`;
+  it defines no `OUTPUT_*` names and no output connector.
 
 Source: shipped package (`kumo_core.prediction.generate_prediction_table`,
 `kumo.engine.pquery.prediction_table.PredictionTable.from_source_table`)
@@ -674,7 +781,8 @@ replace steps 1, 7 and 8 with that host `runtime.md`'s connect step, the §9.2 d
 SQL read-back; nothing else changes.
 
 Self-contained: `OUTPUT_DATABASE`, `OUTPUT_SCHEMA` and `OUTPUT_TABLE` are placeholders for the
-confirmed output destination (§12).
+confirmed output destination (§12). Emit the setup and each of 5A/5B/5C as separate notebook
+cells. The split preserves fresh-build evidence while the user reviews warnings (§7).
 
 ```python
 from datetime import datetime
@@ -723,18 +831,143 @@ graph = kumo.Graph(
 )
 graph.validate()
 
+# Every confirmed relationship; approval is recorded only after its printed scope/counts are reviewed.
+LINKS = [
+    ('transaction_events', 'account_id', 'account_profile', 'account_id'),
+    ('transaction_events', 'location_id', 'location_profile', 'location_id'),
+]
+# (account, database, schema, child, fk, parent, pk): (non_null, matched), only after user approval
+ACCEPTED_LINK_COUNTS = {}
+
+def check_links():
+    graph.validate()    # reject incompatible key types before SQL can coerce them into a match
+
+    def q(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    try:
+        reader = connector.session()
+        organization, account = reader.sql(
+            'SELECT CURRENT_ORGANIZATION_NAME(), CURRENT_ACCOUNT_NAME()').collect()[0]
+        database, schema = connector.database, connector.schema_name
+        if not all(isinstance(part, str) and part for part in (organization, account, database, schema)):
+            raise ValueError('source account, database and schema must all be known')
+        source_scope = (f'{organization}.{account}', database, schema)
+    except Exception as err:
+        raise RuntimeError(f'LINK CHECK: unresolved source scope: {err}') from err
+    print('LINK CHECK source scope:', source_scope)
+    for child, fk, parent, pk in LINKS:
+        try:
+            r = reader.sql(
+                f'SELECT COUNT(*) AS N, COUNT(c.{q(fk)}) AS NON_NULL, '
+                f'COALESCE(COUNT_IF(c.{q(fk)} IS NOT NULL AND p.K IS NULL), 0) AS UNMATCHED, '
+                f'COUNT(DISTINCT IFF(p.K IS NULL, c.{q(fk)}, NULL)) AS UNMATCHED_VALUES '
+                f'FROM {database}.{schema}.{q(child)} c LEFT JOIN '
+                f'(SELECT DISTINCT {q(pk)} AS K FROM {database}.{schema}.{q(parent)}) p '
+                f'ON c.{q(fk)} = p.K').collect()[0]
+        except Exception as err:
+            raise RuntimeError(
+                f'LINK CHECK {child}.{fk} -> {parent}.{pk}: unresolved comparison: {err}'
+            ) from err
+        matched = r['NON_NULL'] - r['UNMATCHED']
+        share = matched / r['NON_NULL'] if r['NON_NULL'] else 0.0
+        print(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: {matched} of {r["NON_NULL"]} non-null rows '
+              f'matched ({share:.1%}); {r["UNMATCHED"]} unmatched rows, {r["UNMATCHED_VALUES"]} distinct '
+              f'unmatched values; {r["N"] - r["NON_NULL"]} null')
+        link, counts = (*source_scope, child, fk, parent, pk), (r['NON_NULL'], matched)
+        if ((r['UNMATCHED'] or link in ACCEPTED_LINK_COUNTS)
+                and ACCEPTED_LINK_COUNTS.get(link) != counts):
+            raise RuntimeError(f'LINK CHECK {child}.{fk} -> {parent}.{pk}: '
+                               f'unreviewed counts {counts} for {source_scope}; '
+                               'stopped before snapshot/training.')
+
 # 4. Query — validate, then confirm the inferred task type.
 pquery = kumo.PredictiveQuery(
     graph=graph,
     query=('PREDICT LIST_DISTINCT(transaction_events.location_id, 0, 30, days) '
            'RANK TOP 10 FOR EACH account_profile.account_id'),
 )
-pquery.validate()
+response = pquery.validate()
 print('task type:', pquery.get_task_type())
+type_warnings = [w.message for w in response.warnings if w.title == 'Semantic Type Mismatch']
+if type_warnings:
+    raise RuntimeError('Query validation warned about a semantic type; resolve before training:\n'
+                       + '\n'.join(type_warnings))
 
-# 5. Materialize. PREDICTION_TIME is NAIVE — a tz-aware datetime raises ValueError.
+```
+
+**5A — capture cell.** The executable `check_links()` helper runs again immediately before the
+snapshot, checking every relationship above. Any unmatched rows (including 60/100 matched) stop
+before the snapshot unless that source account/database/schema, relationship and exact counts
+were explicitly approved in `ACCEPTED_LINK_COUNTS`. Edit only those approved literals and retry
+capture; never fill the map automatically from probe output. Keep any other required unprobed
+key/event checks before capture too. No table generation/training happens here.
+`PREDICTION_TIME` is a naive, confirmed anchor.
+
+```python
+snapshot_capture = None   # invalidate old evidence even if this attempt fails
+import warnings
+from collections import namedtuple
+from uuid import uuid4
+
 PREDICTION_TIME = datetime(2026, 8, 1)
-snapshot = graph.snapshot()
+check_links()   # executable source-scoped approval gate; must pass before graph.snapshot()
+SnapshotCapture = namedtuple('SnapshotCapture',
+    'token graph graph_id snapshot snapshot_id index_path warnings completion')
+DATA_WARNINGS = ('duplicate primary-key', 'null or invalid primary key',
+                 'invalid values found', 'non-null rows')
+snapshot_events = []
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter('always')
+    snapshot = graph.snapshot(callbacks=[snapshot_events.append])
+for w in caught:
+    print(f'{w.category.__name__}: {w.message}')
+data_problems = tuple(str(w.message) for w in caught
+                      if any(s in str(w.message) for s in DATA_WARNINGS))
+completion = tuple((event.params.get('snapshot_id'), event.params.get('reused'))
+                   for event in snapshot_events if event.name == 'snapshot_ended')
+snapshot_capture = SnapshotCapture(
+    uuid4().hex, graph, graph.id, snapshot, snapshot.id, str(snapshot.index_path),
+    data_problems, completion,
+)
+print('Snapshot review token:', snapshot_capture.token)
+print('Captured build:', snapshot_capture.snapshot_id, snapshot_capture.index_path)
+print('Data-warning messages:', snapshot_capture.warnings)
+```
+
+**5B — review cell.** After the user explicitly accepts warnings, enter the printed token as a
+literal and only those exact warning messages. Defaults grant no acceptance. Do not fill either
+value automatically from the capture. With no data warnings, leave both defaults unchanged.
+
+```python
+APPROVED_CAPTURE_TOKEN = None   # replace with the reviewed capture's printed token, as a literal
+ACCEPTED_DATA_WARNINGS = set()  # exact warning strings explicitly accepted for that token
+```
+
+**5C — continuation cell, then train/predict.** After warning approval, run **5B and 5C only**:
+do not rerun capture or setup. Continue with the original fresh handle and copied evidence,
+not a new `snapshot()` call. Reused/unverified linked captures still stop (§7); no token or
+warning approval overrides that requirement.
+
+```python
+capture = globals().get('snapshot_capture')
+if (capture is None or globals().get('snapshot') is not capture.snapshot
+        or globals().get('graph') is not capture.graph or graph.id != capture.graph_id
+        or snapshot.id != capture.snapshot_id or str(snapshot.index_path) != capture.index_path):
+    raise RuntimeError('Snapshot capture is missing or changed; stopped before training.')
+if graph.edges and (len(capture.completion) != 1
+                    or capture.completion[0][0] != capture.snapshot_id
+                    or capture.completion[0][1] is not False):
+    raise RuntimeError('Live-source counts do not approve a reused or unverified snapshot build; '
+                       'stopped before training. Establish build-specific evidence first.')
+if ((APPROVED_CAPTURE_TOKEN is not None or ACCEPTED_DATA_WARNINGS)
+        and APPROVED_CAPTURE_TOKEN != capture.token):
+    raise RuntimeError('Warning approval belongs to another capture; stopped before training.')
+unreviewed = [message for message in capture.warnings
+              if APPROVED_CAPTURE_TOKEN != capture.token or message not in ACCEPTED_DATA_WARNINGS]
+if unreviewed:
+    raise RuntimeError('Kumo reported unreviewed data problems; stopped before training:\n'
+                       + '\n'.join(unreviewed))
 training_table = pquery.generate_training_table(snapshot)
 prediction_table = pquery.generate_prediction_table(
     snapshot, prediction_time=PREDICTION_TIME,       # NAIVE datetime, inside the event history
@@ -862,7 +1095,29 @@ targets a superseded build and needs rewriting against §10 — do not copy its 
 - [ ] `with_column(...)` results assigned or chained — it returns a new Table.
 - [ ] `Graph(tables=[...], edges=[Edge(...)])` — list form; `graph.validate()` emitted.
 - [ ] `pquery.validate()` and `get_task_type()` run before training, both called with no arguments.
-- [ ] `graph.snapshot()` before generating any table.
+- [ ] Every link out of an event table that preflight did not probe is probed before
+      `graph.snapshot()`. A non-repeating link is reported for explicit confirmation, not rejected
+      as invalid; record confirmation of the full source-table/FK/parent-table/PK relationship,
+      not only the source column (`troubleshooting_signals.md` §2).
+- [ ] Every link's match rate probed after graph validation and before `graph.snapshot()`;
+      unmatched rows require approval of the source account/database/schema, full relationship
+      and exact non-null/matched counts, even above 50% coverage. Source scope comes from the
+      connector's reader and configuration, not output locations or unrelated session defaults. Changed approved counts require a new decision. If the measured source
+      state cannot be pinned for the snapshot, re-run the probe in the snapshot cell immediately
+      before `graph.snapshot()`, retaining the reviewed counts. Changes after that final read
+      are not detected; this is not an atomic consistent-read guarantee. Live counts also do
+      not cover a reused build: apply the §7 reuse/completion-evidence stop before training,
+      including when a Snowflake view's hour-bucket version has not changed
+      (`troubleshooting_signals.md` §2).
+- [ ] Every primary key preflight did not probe is probed before `graph.snapshot()`; the
+      notebook stops when it repeats (`troubleshooting_signals.md` §1).
+- [ ] Capture/review/continuation are separate cells (§7): capture retains the snapshot handle,
+      warnings and completion evidence but generates no tables; continuation makes no snapshot
+      call and checks that same handle/graph/ID/path and fresh linked-build evidence.
+- [ ] Review defaults to no capture token and no accepted warnings. Only a literal reviewed
+      capture token plus exact accepted messages permits warning continuation. After approval,
+      rerun review and continuation only. Recapture/restart invalidates prior approval; snapshot
+      ID alone never bypasses the reused/unverified linked-build stop.
 - [ ] **`trainer.fit(training_table, snapshot=snapshot)`** — `snapshot=` present.
 - [ ] **`trainer.predict(prediction_table, snapshot=snapshot, ...)`** — `snapshot=` present.
 - [ ] `binary_classification_threshold` / `num_classes_to_return` on `predict`, never on
