@@ -344,3 +344,137 @@ def test_categorical_counts_use_future_windows_and_train_only_vocabularies(
             )
             assert lengths["empty"] == 0 and lengths["validation"] == 16
             assert normalized_target.available_us.tolist() == [end] * len(anchors)
+
+
+def test_bulk_targets_match_sql_with_native_parent_reductions(tmp_path, monkeypatch):
+    from contextlib import ExitStack
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+
+    from tfm.contracts.relational import RelationalForeignKey, RelationalTable
+    from tfm.contracts.table_source import TableSource
+    from tfm.data import native_future_bulk
+    from tfm.data.native_spec import with_graph
+    from tfm.extras.kumo_pytorch import native_api, temporary_engine
+
+    pytest.importorskip("kumo.pytorch.api")
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+
+    def times(seconds):
+        return [start + timedelta(seconds=s) for s in seconds]
+
+    files = {}
+    rows = {
+        "owners": {"id": ["a", "b", "c"]},
+        "venues": {"id": [0, 1], "at": times([11, 12]), "fee": [7.0, 9.0]},
+        "events": {
+            "id": list(range(9)),
+            "owner": ["a", "a", "a", "a", "b", "b", "c", "c", "c"],
+            "venue": [0, 0, 1, 1, 0, 1, 0, 0, 1],
+            "at": times([10, 11, 12, 20, 17, 17, 13, 19, 21]),
+            "amount": [100.0, -2.25, None, 4.0, 8.0, 12.5, None, -5.25, 50.0],
+            "kind": ["past", "one", "one", "two", "one", "two", "unseen", "one", "too-late"],
+        },
+    }
+    for name, data in rows.items():
+        files[name] = tmp_path / f"{name}.parquet"
+        pq.write_table(pa.table(data), files[name])
+    source = TableSource(
+        (
+            RelationalTable("owners", ("id",), immutable=True),
+            RelationalTable(
+                "venues", ("id",), numeric={"fee": "fee"}, event_time="at", available_at="at"
+            ),
+            RelationalTable(
+                "events",
+                ("id",),
+                numeric={"amount": "amount"},
+                categorical={"kind": "kind"},
+                event_time="at",
+                available_at="at",
+            ),
+        ),
+        (
+            RelationalForeignKey("owner", "owners", "events", ("owner",)),
+            RelationalForeignKey("venue", "venues", "events", ("venue",)),
+        ),
+        files,
+    )
+    cutoff = start + timedelta(seconds=10)
+    anchors = tuple(GraphAnchor(owner, owner, cutoff) for owner in rows["owners"]["id"])
+    output = []
+    diskgraph_calls = []
+    native = native_future_bulk.diskgraph_reductions
+
+    def tracked(*args, **kwargs):
+        value = native(*args, **kwargs)
+        diskgraph_calls.append(len(value))
+        return value
+
+    monkeypatch.setattr(native_future_bulk, "diskgraph_reductions", tracked)
+    for mode in ("reference", "cold", "warm", "changed-window"):
+        bulk = mode != "reference"
+        with ExitStack() as stack:
+            normalized = stack.enter_context(NativeSourceFiles(source, tmp_path / f"tables-{mode}"))
+            db = normalized.connection
+            db.execute(
+                "CREATE TABLE anchors (sample_id TEXT,root INTEGER,cutoff INTEGER,split TEXT)"
+            )
+            db.executemany(
+                "INSERT INTO anchors VALUES (?,?,?,?)",
+                (
+                    (a.sample_id, j, int(cutoff.timestamp()), "train" if j < 2 else "validation")
+                    for j, a in enumerate(anchors)
+                ),
+            )
+            db.commit()
+            snapshot = None
+            if bulk:
+                api = native_api()
+                contract = with_graph(None, normalized.source, root="owners", depth=3, fanout=2)
+                dataset = api.Dataset(
+                    {
+                        t.name: api.Parquet(str(normalized.source.files[t.name]))
+                        for t in contract.schema.tables
+                    }
+                )
+                engine = temporary_engine(stack)
+                stack.enter_context(api.prepare(contract, dataset, engine))
+                snapshot = SimpleNamespace(index_path=engine.index, id=None)
+            cache = stack.enter_context(
+                NativeFutureTargets(
+                    normalized,
+                    root="owners",
+                    depth=3,
+                    fanout=2,
+                    horizon_us=9_000_000 if mode == "changed-window" else 10_000_000,
+                    observed_through_us=utc_us(start) + 20_000_000,
+                    partition_end_us=utc_us(start) + 20_000_000,
+                    categorical_kl=True,
+                    snapshot=snapshot,
+                    bulk=bulk,
+                    cache_directory=tmp_path / "shared-labels" if bulk else None,
+                )
+            )
+            cache.prepare()
+            assert cache.reused_bank == (mode == "warm")
+            transform = cache.fit()
+            output.append(
+                (
+                    cache.raw(anchors),
+                    cache.normalized(anchors, transform),
+                    cache.categories.vocabularies,
+                )
+            )
+    assert len(diskgraph_calls) == 2 and min(diskgraph_calls) >= 1
+    assert len(list((tmp_path / "shared-labels").glob("*.sqlite"))) == 2
+    assert not torch.equal(output[0][0].values, output[-1][0].values)
+    for retrieved in output[1:3]:
+        for expected, actual in zip(output[0][:2], retrieved[:2], strict=True):
+            assert expected.columns == actual.columns
+            torch.testing.assert_close(expected.values, actual.values)
+            torch.testing.assert_close(expected.valid, actual.valid, rtol=0, atol=0)
+            torch.testing.assert_close(expected.available_us, actual.available_us, rtol=0, atol=0)
+        assert output[0][2] == retrieved[2]

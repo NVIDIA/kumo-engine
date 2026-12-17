@@ -266,6 +266,8 @@ downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/
 typed feature allowlists. Schema-agnostic pretraining defaults to hop-balanced
 numeric regression, categorical KL, LR `0.001`, and `training.max_epochs: 60`.
 Use either `max_epochs` or `max_steps` to override the training budget.
+Native FutureSubgraph recipes can set `runtime.future_target_cache` to a
+shared directory for content-addressed label banks.
 The default uses the direct Kumo Engine implementation, no substitute.
 `GraphBuildContext` is the same public schema/encoder context passed to a
 user model factory and to built-ins.

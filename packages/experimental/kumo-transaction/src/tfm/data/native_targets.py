@@ -1,22 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Separate FutureSubgraph reference targets, cached on disk by native anchor.
+"""FutureSubgraph targets cached on disk by native anchor.
 
-Historical graph retrieval stays native. Target construction uses window-end
-membership, canonical FK fanout, and uncapped terminal sets in SQLite; it never
-retains a corpus of sampled input graphs or exposes future rows to the model.
+Fixed-window sources share numeric reductions and categorical histograms
+across anchors. Both builders keep future rows separate from model inputs.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
 from collections import deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from threading import RLock
 from typing import Any
 
@@ -24,8 +25,13 @@ import torch
 
 from tfm.contracts.graph import STATIC_TIME, FutureSubgraphTargets, GraphAnchor, utc_us
 from tfm.data.graph import STATISTICS, FutureTargetTransform
+from tfm.data.native_future_bulk import bulk_targets
+from tfm.data.native_future_cache import FutureTargetBank, bank_key
 from tfm.data.native_future_categories import NativeFutureCategories
 from tfm.data.native_source import NativeSourceFiles, source_entity_id, source_key_values
+from tfm.extras.kumo_pytorch import SOURCE_REVISION
+
+logger = logging.getLogger(__name__)
 
 
 class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
@@ -43,6 +49,9 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
         partition_end_us: int,
         label_delay_us: int = 0,
         categorical_kl: bool = False,
+        snapshot: Any = None,
+        bulk: bool = True,
+        cache_directory: Path | None = None,
     ) -> None:
         if depth < 1 or fanout < 1 or horizon_us <= 0 or label_delay_us < 0:
             raise ValueError(
@@ -55,6 +64,9 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             partition_end_us,
             label_delay_us,
         )
+        self.snapshot, self.bulk = snapshot, bulk
+        self.cache_directory = cache_directory
+        self.reused_bank = False
         declaration = source.source
         self.tables = {
             table.name: table
@@ -91,13 +103,11 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
             for name, table in self.tables.items()
         }
         numeric_tables = {item[3] for _hop, item in self.groups}
-        source.ensure_numbers(
-            {
-                name: tuple(field for _column, field in fields)
-                for name, fields in self.targets.items()
-                if name in numeric_tables
-            }
-        )
+        self._numeric_fields = {
+            name: tuple(field for _column, field in fields)
+            for name, fields in self.targets.items()
+            if name in numeric_tables
+        }
         self.columns = tuple(
             f"{hop}/{parent}/{name}/{child}/{field}"
             for hop, (_, _, parent, child, name) in self.groups
@@ -213,24 +223,121 @@ class NativeFutureTargets(AbstractContextManager["NativeFutureTargets"]):
     @torch.inference_mode(False)
     @torch.no_grad()
     def prepare(self, splits: tuple[str, ...] = ("train", "validation")) -> None:
-        """Materialize only target vectors, one anchor at a time, before consumers."""
+        """Materialize the selected target bank once before its first consumer."""
+        placeholders = ",".join("?" for _ in splits)
+        bank = None
+        if self.cache_directory is not None and splits:
+            query = f"FROM anchors WHERE split IN ({placeholders})"
+            size = self.db.execute(f"SELECT count(*) {query}", splits).fetchone()[0]
+            if size:
+                anchors_for_key = self.db.execute(
+                    f"SELECT sample_id,root,cutoff,split {query} ORDER BY sample_id", splits
+                )
+                bank = self._bank(self.cache_directory, anchors_for_key)
+                self.source.assert_direct_sources()
+                if bank.load(self.db, size, len(self.columns)):
+                    self.source.assert_direct_sources()
+                    self.reused_bank = True
+                    logger.info("Reused FutureSubgraph target bank at %s", bank.path)
+                    return
+        cutoffs = self.db.execute(
+            f"SELECT DISTINCT cutoff FROM anchors WHERE split IN ({placeholders}) LIMIT 2",
+            splits,
+        ).fetchall()
+        if self.bulk and len(cutoffs) == 1:
+            cutoff = cutoffs[0][0] * 1_000_000
+            end = cutoff + self.horizon_us
+            if end > self.observed_us:
+                raise ValueError("Incomplete future window beyond declared source coverage")
+            anchors = self.db.execute(
+                f"SELECT sample_id,root FROM anchors WHERE split IN ({placeholders}) ORDER BY rowid",
+                splits,
+            ).fetchall()
+            for sid, values, valid, available, counts in bulk_targets(
+                self.source,
+                root=self.root,
+                tables=self.tables,
+                directions=self.directed,
+                groups=self.groups,
+                targets=self.targets,
+                anchors=anchors,
+                cutoff=cutoff,
+                end=end,
+                depth=self.depth,
+                fanout=self.fanout,
+                delay=self.delay,
+                categorical=self.categories is not None,
+                snapshot=self.snapshot,
+            ):
+                self._publish(sid, values, valid, available)
+                if self.categories is not None:
+                    self.categories.insert(sid, counts)
+        else:
+            self._prepare_reference(splits)
+        self.db.commit()
+        if bank is not None:
+            self.source.assert_direct_sources()
+            bank.save(self.db)
+
+    def _bank(self, directory: Path, anchors: Iterator[tuple[Any, ...]]) -> FutureTargetBank:
+        original = self.source.original
+        declarations = {
+            t.name: (
+                t.key,
+                t.immutable,
+                t.event_time,
+                t.available_at,
+                dict(t.numeric),
+                dict(t.categorical),
+                None
+                if t.name not in original.graph_metadata
+                else asdict(original.graph_metadata[t.name]),
+            )
+            for t in original.tables
+            if t.name in self.tables
+        }
+        settings = {
+            "source": {name: self.source.source_identity[name] for name in declarations},
+            "tables": declarations,
+            "roles": [
+                asdict(role)
+                for role in original.relationships
+                if role.parent in declarations and role.child in declarations
+            ],
+            "targets": self.targets,
+            "window": (self.horizon_us, self.observed_us, self.partition_us, self.delay),
+            "graph": (self.root, self.depth, self.fanout),
+            "categorical": self.categories is not None,
+            "bulk": self.bulk,
+            "native": SOURCE_REVISION if self.snapshot is not None else None,
+        }
+        return FutureTargetBank(
+            directory, bank_key(settings, anchors), categorical=self.categories is not None
+        )
+
+    def _prepare_reference(self, splits: tuple[str, ...]) -> None:
+        self.source.ensure_numbers(self._numeric_fields)
         for split in splits:
             cursor = self.db.execute(
                 "SELECT sample_id,root,cutoff FROM anchors WHERE split=? ORDER BY rowid", (split,)
             )
             for sid, code, cutoff in cursor:
                 values, valid, available = self._raw(code, cutoff * 1_000_000, sample_id=sid)
-                if available > self.partition_us:
-                    raise ValueError("Future target unavailable inside declared partition")
-                tensor = torch.tensor(values, dtype=torch.float32)
-                mask = torch.tensor(valid, dtype=torch.bool)
-                if not bool(torch.isfinite(tensor[mask]).all()):
-                    raise ValueError("Future target statistics exceed finite float32 range")
-                self.db.execute(
-                    "INSERT INTO future_cache VALUES (?,?,?,?)",
-                    (sid, tensor.numpy().tobytes(), mask.numpy().tobytes(), available),
-                )
-        self.db.commit()
+                self._publish(sid, values, valid, available)
+
+    def _publish(self, sid: str, values: list[float], valid: list[bool], available: int) -> None:
+        if available > self.observed_us:
+            raise ValueError("Target availability exceeds declared source coverage")
+        if available > self.partition_us:
+            raise ValueError("Future target unavailable inside declared partition")
+        tensor = torch.tensor(values, dtype=torch.float32)
+        mask = torch.tensor(valid, dtype=torch.bool)
+        if not bool(torch.isfinite(tensor[mask]).all()):
+            raise ValueError("Future target statistics exceed finite float32 range")
+        self.db.execute(
+            "INSERT INTO future_cache VALUES (?,?,?,?)",
+            (sid, tensor.numpy().tobytes(), mask.numpy().tobytes(), available),
+        )
 
     def _reader(self) -> sqlite3.Connection:
         # raw() serializes this small cache read. A bounded shared reader avoids

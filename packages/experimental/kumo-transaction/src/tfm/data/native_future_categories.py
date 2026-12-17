@@ -50,20 +50,31 @@ class NativeFutureCategories:
             "CREATE TABLE future_category_vectors (sample_id TEXT PRIMARY KEY, "
             "indices_blob BLOB, values_blob BLOB)"
         )
-        source.assert_direct_sources()
-        for table in tables:
-            parquet = pq.ParquetFile(source.source.files[table.name])
-            columns = table.categorical
-            for alias, column in columns.items():
-                dtype = parquet.schema_arrow.field(column).type
+        self.source = source
+        self.tables = tuple(tables)
+        self._registered = False
+        for table in self.tables:
+            schema = pq.ParquetFile(source.source.files[table.name]).schema_arrow
+            for alias, column in table.categorical.items():
+                dtype = schema.field(column).type
                 if not self._category_type(dtype):
                     raise ValueError(
                         f"{table.name}.{alias}: categorical targets require string, boolean, "
                         f"or integer columns, got {dtype}"
                     )
-            self.fields[table.name] = tuple(columns)
+            self.fields[table.name] = tuple(table.categorical)
+
+    def _register_values(self) -> None:
+        """Populate the row-value SQL table only for the reference traversal."""
+        if self._registered:
+            return
+        source = self.source
+        source.assert_direct_sources()
+        for table in self.tables:
+            columns = table.categorical
             if not columns:
                 continue
+            parquet = pq.ParquetFile(source.source.files[table.name])
             position = 0
             for block in parquet.iter_batches(
                 batch_size=source.block_size, columns=list(dict.fromkeys(columns.values()))
@@ -79,7 +90,13 @@ class NativeFutureCategories:
                     )
                 position += block.num_rows
             source.assert_direct_sources()
-        self.db.commit()
+        self._registered = True
+
+    def insert(self, sample_id: str, counts: Iterable[tuple[str, str, int]]) -> None:
+        self.db.executemany(
+            "INSERT INTO future_category_counts VALUES (?,?,?,?)",
+            ((sample_id, group, value, count) for group, value, count in counts),
+        )
 
     @staticmethod
     def _category_type(dtype: pa.DataType) -> bool:
@@ -93,6 +110,7 @@ class NativeFutureCategories:
         )
 
     def collect(self, sample_id: str, prefix: str, table: str) -> None:
+        self._register_values()
         for alias in self.fields[table]:
             group = f"{prefix}/categorical:{alias}"
             self.db.execute(

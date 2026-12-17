@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Bulk-prepare fixed-window native FutureSubgraph targets using DiskGraph
+  numeric reductions and indexed categorical counts. Share matching label
+  banks across runs with `runtime.future_target_cache`.
+
 - Add opt-in schema-agnostic row and relation encoders for native
   FutureSubgraph pretraining and frozen binary downstream adaptation.
   Schema-agnostic pretraining defaults to typed table inputs, hop-balanced

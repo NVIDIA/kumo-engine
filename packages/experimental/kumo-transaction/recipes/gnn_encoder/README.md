@@ -125,6 +125,23 @@ validation split before averaging hops and categorical groups. To use the Python
 reference loader, set `future_subgraph_categorical_kl: false`.
 The head-free encoder consumes only historical graph features.
 
+### Preparing and sharing future targets
+
+When SSL anchors share a forecast window, native preparation indexes the FK
+relationships once and reuses terminal reductions across anchors. Eligible
+numeric reductions are batched through the existing DiskGraph index.
+Categorical counts use indexed row lookups and cached histograms across up to
+eight CPU workers. Preparation keeps window-end membership, terminal
+deduplication and training-only categorical vocabularies. Sources with
+multiple SSL cutoffs use the SQLite reference traversal.
+
+Set `runtime.future_target_cache` to a shared directory to reuse a prepared
+label bank across runs. Reuse requires matching source content, source field
+declarations, anchor IDs and cutoffs, graph parameters, forecast window and
+target options. The seed and optimizer settings can vary when they produce
+the same SSL anchors and target options. Each run fits its normalization and
+categorical vocabulary from its own declared training split.
+
 ## Schema-agnostic graph encoding
 
 Set `model.composition.granularity.encoder_type: schema_agnostic` in a native
