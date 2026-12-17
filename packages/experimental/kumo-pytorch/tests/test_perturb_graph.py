@@ -602,7 +602,7 @@ def _user_txns(times, merchants=None, amounts=None) -> dict[str, pa.Table]:
     return dict(_tables(1), txns=txns)
 
 
-def _perturbed_and_expected(engine, contract, tables, edits, tmp_path):
+def _perturbed_and_expected(engine, contract, tables, edits, tmp_path, output_format):
     """Variant 1 of ``edits`` for user 2 at 700, and the edited data prepared again."""
     dataset, anchors, bound = _binding(engine, tables, tmp_path / "stored", 2, 700)
     with api.prepare(contract, dataset, bound) as plan:
@@ -610,13 +610,14 @@ def _perturbed_and_expected(engine, contract, tables, edits, tmp_path):
             fitted = task.fitted_state
             (stored,) = task.batches(batch_size=1, output_format=_format(engine))
             request = api.SampleRequest(stored.metadata["sample_ids"][0], 2, 700)
-            built = task.perturb(request, [edits], batch_size=1)
+            built = task.perturb(request, [edits], batch_size=1, output_format=output_format)
     edited = _apply(tables, edits, 700, future=True)
     return built[1], _reference(engine, contract, edited, tmp_path / "edited", 2, 700, fitted)
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_a_reinserted_key_is_stored_after_the_other_rows(engine, tmp_path):
+def test_a_reinserted_key_is_stored_after_the_other_rows(engine, output_format, tmp_path):
     """Deleting a txn and inserting it again places it last, as preparing the edit would."""
     neighborhood = api.NeighborhoodSpec(
         (
@@ -628,7 +629,9 @@ def test_a_reinserted_key_is_stored_after_the_other_rows(engine, tmp_path):
     replacement = {"id": 1000, "user": 2, "merchant": 100, "time": 100, "amount": 99.0}
     edits = [DeleteRows("txns", [1000]), InsertRow("txns", replacement)]
     contract = _graph_contract(engine, neighborhood)
-    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    built, expected = _perturbed_and_expected(
+        engine, contract, tables, edits, tmp_path, output_format
+    )
     assert _same(_inputs(built), _inputs(expected))
     assert built.inputs["graph"]["nodes"]["merchants"]["ids"].tolist() == [101, 100]
 
@@ -638,24 +641,32 @@ RECENT_ONE = api.NeighborhoodSpec(
 )
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
 @pytest.mark.parametrize("time", [400, 450])
-def test_an_edit_making_equally_recent_neighbors_is_exact_or_refused(engine, time, tmp_path):
+def test_an_edit_making_equally_recent_neighbors_is_exact_or_refused(
+    engine, time, output_format, tmp_path
+):
     """Moving txn 1000 to 400 ties it with txn 1003. DiskGraph cannot replay that tie's order."""
     tables = _user_txns([100, 200, 300, 400])
     contract = _graph_contract(engine, RECENT_ONE, ("users", "txns"))
     edits = [SetCell("txns", 1000, "time", time)]
     if engine == "diskgraph" and time == 400:
         with pytest.raises(ValueError, match="order among txns rows of equal time"):
-            _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+            _perturbed_and_expected(engine, contract, tables, edits, tmp_path, output_format)
         return
-    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    built, expected = _perturbed_and_expected(
+        engine, contract, tables, edits, tmp_path, output_format
+    )
     assert _same(_inputs(built), _inputs(expected))
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
 @pytest.mark.parametrize("edit", ["feature", "delete", "time"])
-def test_uniform_draws_after_a_graph_edit_are_exact_or_refused(engine, edit, tmp_path):
+def test_uniform_draws_after_a_graph_edit_are_exact_or_refused(
+    engine, edit, output_format, tmp_path
+):
     """DiskGraph's uniform draws change with the index, so only a feature edit is replayed."""
     neighborhood = api.NeighborhoodSpec(
         (api.GraphLayer((api.GraphSample("payer", 3, direction="reverse", strategy="uniform"),)),)
@@ -669,14 +680,17 @@ def test_uniform_draws_after_a_graph_edit_are_exact_or_refused(engine, edit, tmp
     }[edit]
     if engine == "diskgraph" and edit != "feature":
         with pytest.raises(ValueError, match="uniform draw of txns rows"):
-            _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+            _perturbed_and_expected(engine, contract, tables, edits, tmp_path, output_format)
         return
-    built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+    built, expected = _perturbed_and_expected(
+        engine, contract, tables, edits, tmp_path, output_format
+    )
     assert _same(_inputs(built), _inputs(expected))
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_editing_a_graph_row_without_a_time(engine, tmp_path):
+def test_editing_a_graph_row_without_a_time(engine, output_format, tmp_path):
     """InMemory reaches a txn with no time through a uniform hop; DiskGraph drops it on ingest."""
     neighborhood = api.NeighborhoodSpec(
         (api.GraphLayer((api.GraphSample("payer", 5, direction="reverse", strategy="uniform"),)),)
@@ -685,7 +699,9 @@ def test_editing_a_graph_row_without_a_time(engine, tmp_path):
     contract = _graph_contract(engine, neighborhood, ("users", "txns"))
     edits = [SetCell("txns", 1000, "amount", 99.0)]
     with pytest.warns(UserWarning) if engine == "diskgraph" else _nothing():
-        built, expected = _perturbed_and_expected(engine, contract, tables, edits, tmp_path)
+        built, expected = _perturbed_and_expected(
+            engine, contract, tables, edits, tmp_path, output_format
+        )
     assert _same(_inputs(built), _inputs(expected))
     amounts = built.inputs["graph"]["nodes"]["txns"]["features"]["amount"]["values"].tolist()
     assert amounts == ([99.0, 2.0] if engine == "in_memory" else [2.0])

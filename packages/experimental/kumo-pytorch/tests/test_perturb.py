@@ -649,8 +649,9 @@ def _edited_orders(edits) -> dict[str, pa.Table]:
     return dict(TABLES, orders=pa.Table.from_pylist(rows, schema=TABLES["orders"].schema))
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_later_edits_see_a_deleted_row_inserted_again(engine, tmp_path):
+def test_later_edits_see_a_deleted_row_inserted_again(engine, output_format, tmp_path):
     """Delete, insert the same key, then edit it: equal to preparing the edited rows."""
     replacement = dict(TABLES["orders"].to_pylist()[4], value=99.0)
     replace_row = [DeleteRows("orders", ["o4"]), InsertRow("orders", replacement)]
@@ -663,10 +664,14 @@ def test_later_edits_see_a_deleted_row_inserted_again(engine, tmp_path):
     plan, anchors = _task(engine, tmp_path / "full")
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         fitted = task.fitted_state
-        (batch,) = task.perturb(request, variants)
-        built = _variants(task, request, variants)
+        (batch,) = task.perturb(request, variants, output_format=output_format)
+        built = _variants(task, request, variants, output_format=output_format)
         with pytest.raises(ValueError, match="repeats orders key 'o4'"):
-            task.perturb(request, [[*replace_row, InsertRow("orders", replacement)]])
+            task.perturb(
+                request,
+                [[*replace_row, InsertRow("orders", replacement)]],
+                output_format=output_format,
+            )
     assert batch.metadata["edits"]["applied"].to_pylist() == [True] * 8
     for index, edits in enumerate(variants, start=1):
         plan, _anchors = _task(engine, tmp_path / f"edited-{index}", tables=_edited_orders(edits))
@@ -677,7 +682,8 @@ def test_later_edits_see_a_deleted_row_inserted_again(engine, tmp_path):
     assert history == [[2.0, 3.0, 99.0], [2.0, 3.0, 123.0], [1000.0, 2.0, 3.0]]
 
 
-def test_inserted_keyless_rows_keep_their_own_row_ids():
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_inserted_keyless_rows_keep_their_own_row_ids(output_format):
     """Deleting an inserted keyless row does not give its row ID to the next insert."""
     keyless = api.DataSchema(
         tables=tuple(
@@ -704,7 +710,10 @@ def test_inserted_keyless_rows_keep_their_own_row_ids():
 
     # The three stored visits are rows 0..2, so the inserts are rows 3, 4 and 5.
     edits = [visit(91, 7.0), visit(92, 8.0), DeleteRows("visits", [3]), visit(93, 9.0)]
-    (_reference, batch) = server.perturb(rows, api.SampleRequest("a", 1, AT), [edits], batch_size=1)
+    request = api.SampleRequest("a", 1, AT)
+    (_reference, batch) = server.perturb(
+        rows, request, [edits], batch_size=1, output_format=output_format
+    )
     assert batch.inputs["history"]["value"]["values"][0].tolist() == [4.0, 8.0, 9.0]
 
 
@@ -817,8 +826,9 @@ def _linked_apply(edits) -> dict[str, pa.Table]:
     }
 
 
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
 @pytest.mark.parametrize("engine", ["in_memory", "diskgraph"])
-def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, tmp_path):
+def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, output_format, tmp_path):
     """Each variant equals preparing the edited rows, though no path reached the new rows."""
     account_40 = InsertRow("accounts", {"id": 40, "time": 5, "amount": 4.0})
     variants = [
@@ -838,12 +848,12 @@ def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, tmp_path):
     plan, anchors = _linked_plan(engine, LINKED_TABLES, tmp_path / "base")
     with plan, plan.materialize(anchors, fit_split=api.ALL_ANCHORS) as task:
         fitted = task.fitted_state
-        (batch,) = task.perturb(request, variants)
-        built = _variants(task, request, variants)
+        (batch,) = task.perturb(request, variants, output_format=output_format)
+        built = _variants(task, request, variants, output_format=output_format)
         # Keys of rows the anchor does not read are still taken.
         for table, row in [("accounts", {"id": 20, "time": 5}), ("txns", {"id": "t2", "time": 5})]:
             with pytest.raises(ValueError, match=f"repeats {table} key {row['id']!r}"):
-                task.perturb(request, [[InsertRow(table, row)]])
+                task.perturb(request, [[InsertRow(table, row)]], output_format=output_format)
     applied = batch.metadata["edits"]["applied"].to_pylist()
     assert applied == [True, True, False, True, True, True, True, True, True, True]
     amounts = batch.inputs["account"]["amount"]["values"]
@@ -859,7 +869,8 @@ def test_an_edited_foreign_key_reads_what_the_new_key_reaches(engine, tmp_path):
         assert _same(built[index], _inputs(expected)), edits
 
 
-def test_links_task_perturb_cannot_fetch_are_refused():
+@pytest.mark.parametrize("output_format", ["inspectable", "model"])
+def test_links_task_perturb_cannot_fetch_are_refused(output_format):
     """A link found by a non-key column, and a path of several relations, are refused."""
     by_account = api.RelationSpec("by_account", "users", "account", "txns", "account")
     schema = replace(LINKED, relations=(*LINKED.relations, by_account))
@@ -878,6 +889,6 @@ def test_links_task_perturb_cannot_fetch_are_refused():
             edits = [[SetCell("users", 1, "account", 20)]]
             request = api.SampleRequest("a", 1, AT)
             with pytest.raises(ValueError, match=message):
-                task.perturb(request, edits)
+                task.perturb(request, edits, output_format=output_format)
         rows = {name: table.to_pylist() for name, table in LINKED_TABLES.items()}
-        server.perturb(rows, request, edits)  # serving has the rows
+        server.perturb(rows, request, edits, output_format=output_format)  # serving has the rows
