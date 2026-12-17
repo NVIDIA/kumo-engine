@@ -6,7 +6,7 @@ use crate::edge_unpacker::EdgeUnpacker;
 use crate::errors::{EngineError, Result};
 use crate::output::OutputHandler;
 use crate::state::{
-    CommitPart, LookupKey, NodeRecord, RawEdge, ResolvedProjection, SamplingState, TypeState,
+    CommitPart, LookupKey, NodeRecord, RawEdge, ResolvedProjection, SamplingState, TableReads, TypeState,
 };
 use diskgraph_core::sampling::*;
 use diskgraph_core::sortkey::SortKeyDecoder;
@@ -21,6 +21,7 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use diskgraph_index::prefetch::{ReadPolicy, DIRECT};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, info, warn};
@@ -1097,7 +1098,11 @@ impl DiskGraphEngine {
             }
         }
 
-        ResolvedProjection { names }
+        let reads = names.iter().map(|_| TableReads {
+            features: ReadPolicy::from_env(),
+            traversal: ReadPolicy::from_env(),
+        }).collect();
+        ResolvedProjection { names, reads }
     }
 
     /// Materialize features for `node_ids` of one type.
@@ -1114,6 +1119,17 @@ impl DiskGraphEngine {
         node_ids: &[u64],
         feature_names: &[String],
         output: &mut impl OutputHandler,
+    ) -> Result<()> {
+        self.fetch_features(node_type_id, node_ids, feature_names, output, &DIRECT)
+    }
+
+    fn fetch_features(
+        &self,
+        node_type_id: usize,
+        node_ids: &[u64],
+        feature_names: &[String],
+        output: &mut impl OutputHandler,
+        reads: &ReadPolicy,
     ) -> Result<()> {
         if node_ids.is_empty() {
             return Ok(());
@@ -1179,6 +1195,7 @@ impl DiskGraphEngine {
             &col_indices,
             decoder,
             output,
+            reads,
         )?;
 
         Ok(())
@@ -1229,6 +1246,7 @@ impl DiskGraphEngine {
             &col_indices,
             decoder,
             output,
+            &DIRECT,
         )?;
 
         Ok(())
@@ -1293,7 +1311,7 @@ impl DiskGraphEngine {
             // symmetric with the seed-src edge filtering above.
             seed_type_ids,
         );
-        self.sample_with_cutoff(request, &mut state, &mut output, cutoff)?;
+        self.sample_with_cutoff(request, &mut state, &mut output, cutoff, &projection.reads)?;
         output.finalize(&state)?;
 
         // 7b. Non-fused path: the sampler doesn't fetch features inline, so
@@ -1332,7 +1350,10 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                self.fetch_features_for_type(*type_id, &node_ids, feature_names, &mut output)?;
+                self.fetch_features(
+                    *type_id, &node_ids, feature_names, &mut output,
+                    projection.reads.get(*type_id).map_or(&DIRECT, |r| &r.features),
+                )?;
             }
         }
 
@@ -2058,7 +2079,7 @@ impl DiskGraphEngine {
             self.id_to_node_type.clone(),
             HashSet::new(),
         );
-        self.sample_with_cutoff(&request, &mut state, &mut output, cutoff.as_ref())?;
+        self.sample_with_cutoff(&request, &mut state, &mut output, cutoff.as_ref(), &projection.reads)?;
         output.finalize(&state)?;
 
         // Non-fused path: fetch features post-sampling per visited type (same as
@@ -2094,7 +2115,10 @@ impl DiskGraphEngine {
                 // Feature projection pushdown: only the columns the caller says
                 // it will consume. `None` => select all (pre-pushdown behavior).
                 let feature_names = projection.names_for(*type_id).unwrap_or(&[]);
-                self.fetch_features_for_type(*type_id, &node_ids, feature_names, &mut output)?;
+                self.fetch_features(
+                    *type_id, &node_ids, feature_names, &mut output,
+                    projection.reads.get(*type_id).map_or(&DIRECT, |r| &r.features),
+                )?;
             }
         }
 
@@ -2173,7 +2197,7 @@ impl DiskGraphEngine {
         state: &mut SamplingState,
         output: &mut impl OutputHandler,
     ) -> Result<()> {
-        self.sample_with_cutoff(request, state, output, None)
+        self.sample_with_cutoff(request, state, output, None, &[])
     }
 
     fn sample_with_cutoff(
@@ -2182,6 +2206,7 @@ impl DiskGraphEngine {
         state: &mut SamplingState,
         output: &mut impl OutputHandler,
         cutoff: Option<&NodeCutoff<'_>>,
+        reads: &[TableReads],
     ) -> Result<()> {
         let sample_start = Instant::now();
 
@@ -2313,6 +2338,7 @@ impl DiskGraphEngine {
                 state,
                 output,
                 cutoff,
+                reads,
             )?;
 
             debug!(
@@ -2337,6 +2363,7 @@ impl DiskGraphEngine {
                             ts.next_frontier.iter().map(|n| n.global_id).collect();
                         self.accumulate_features_from_ids_builder(
                             type_id, &node_ids, ts, scratch, output,
+                            reads.get(type_id).map_or(&DIRECT, |r| &r.features),
                         )?;
                         ts.next_frontier.clear();
                     }
@@ -2425,6 +2452,7 @@ impl DiskGraphEngine {
         type_state: &mut crate::state::TypeState,
         scratch: &mut RowPackDecodeScratch,
         output: &mut impl OutputHandler,
+        reads: &ReadPolicy,
     ) -> Result<()> {
         let shards = self
             .readers
@@ -2438,14 +2466,16 @@ impl DiskGraphEngine {
             .ok_or_else(|| EngineError::Internal(format!("no decoder for type {}", type_id)))?;
 
         // No shard tracking/sorting for fused fetching to strictly preserve order
-        for &global_id in node_ids {
+        reads.visit(node_ids, |&global_id| {
             let shard_idx = self.find_shard(shards, global_id)?;
             let shard = &shards[shard_idx];
             let local_id = global_id - shard.min_id;
-            let edges_view = shard
+            shard
                 .reader
                 .edges_for_node(local_id)
-                .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                .map_err(|e| EngineError::DataCorruption(e.to_string()))
+        }, |_, view| {
+            let edges_view = view?;
 
             self.accumulate_features_from_data(
                 type_id,
@@ -2456,9 +2486,8 @@ impl DiskGraphEngine {
                     .node_data()
                     .map_err(|e| EngineError::DataCorruption(e.to_string()))?,
                 output,
-            )?;
-        }
-        Ok(())
+            )
+        })
     }
 
     /// Feature fetching in standalone mode. Multi-threaded to speedup feature
@@ -2470,6 +2499,7 @@ impl DiskGraphEngine {
         col_indices: &[usize],
         decoder: &RowPackDecoder,
         output: &mut impl OutputHandler,
+        reads: &ReadPolicy,
     ) -> Result<()> {
         if node_ids.is_empty() {
             return Ok(());
@@ -2526,7 +2556,7 @@ impl DiskGraphEngine {
                 let mut raw_rows = Vec::with_capacity(unique_ids.len());
                 let mut last_shard_idx = 0;
 
-                for &global_id in &unique_ids {
+                reads.visit(&unique_ids, |&global_id| {
                     let shard = if global_id >= shards[last_shard_idx].min_id
                         && global_id <= shards[last_shard_idx].max_id
                     {
@@ -2537,10 +2567,12 @@ impl DiskGraphEngine {
                     };
 
                     let local_id = global_id - shard.min_id;
-                    let edges_view = shard
+                    shard
                         .reader
                         .edges_for_node(local_id)
-                        .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                        .map_err(|e| EngineError::DataCorruption(e.to_string()))
+                }, |&global_id, view| {
+                    let edges_view = view?;
 
                     let data = edges_view
                         .node_data()
@@ -2552,7 +2584,8 @@ impl DiskGraphEngine {
                             ))
                         })?;
                     raw_rows.push(decoder.row_or_null(data));
-                }
+                    Ok::<_, EngineError>(())
+                })?;
 
                 let unique_batch = decoder
                     .decode_batch_to_arrow::<&[u8]>(&raw_rows, col_indices)
@@ -2922,6 +2955,7 @@ impl DiskGraphEngine {
         state: &mut SamplingState,
         output: &mut impl OutputHandler,
         cutoff: Option<&NodeCutoff<'_>>,
+        reads: &[TableReads],
     ) -> Result<()> {
         let fused = request.flags.fused_feature_fetching;
         let mut work_queue = Vec::new();
@@ -2952,15 +2986,18 @@ impl DiskGraphEngine {
                         EngineError::Internal(format!("no decoder for type {}", src_type_id))
                     })?;
 
-                for node in &frontier {
+                let policy = reads.get(src_type_id).map_or(&DIRECT, |r| &r.traversal);
+                policy.visit(&frontier, |node| {
                     let shard_idx = self.find_shard(shards, node.global_id)?;
                     let shard = &shards[shard_idx];
                     let local_id = node.global_id - shard.min_id;
 
-                    let edges_view = shard
+                    shard
                         .reader
                         .edges_for_node(local_id)
-                        .map_err(|e| EngineError::DataCorruption(e.to_string()))?;
+                        .map_err(|e| EngineError::DataCorruption(e.to_string()))
+                }, |node, view| {
+                    let edges_view = view?;
 
                     let (segments, node_data) = edges_view
                         .parse()
@@ -2991,8 +3028,8 @@ impl DiskGraphEngine {
                         state,
                         output,
                         cutoff,
-                    )?;
-                }
+                    )
+                })?;
             }
             return Ok(());
         }
@@ -3043,14 +3080,17 @@ impl DiskGraphEngine {
                     let mut dst_scratch = Vec::with_capacity(128);
                     let mut key_scratch = Vec::with_capacity(128);
 
-                    for node in shard_nodes {
-                        // HUB DEDUPING
-                        if last_id != Some(node.global_id) {
-                            let local_id = node.global_id - shard.min_id;
-                            if let Ok(edges_view) = shard.reader.edges_for_node(local_id) {
-                                current_segments = edges_view.relation_segments().unwrap_or_default();
-                            }
-                            last_id = Some(node.global_id);
+                    let policy = reads.get(src_type_id).map_or(&DIRECT, |r| &r.traversal);
+                    let visit = policy.visit(&shard_nodes, |node| {
+                        // Adjacent duplicates reuse the parsed segments, even across windows.
+                        if last_id == Some(node.global_id) {
+                            return Err(());
+                        }
+                        last_id = Some(node.global_id);
+                        shard.reader.edges_for_node(node.global_id - shard.min_id).map_err(|_| ())
+                    }, |node, view| {
+                        if let Ok(edges_view) = view {
+                            current_segments = edges_view.relation_segments().unwrap_or_default();
                         }
 
                         let type_local_map = self
@@ -3103,7 +3143,9 @@ impl DiskGraphEngine {
                                 }
                             }
                         }
-                    }
+                    Ok::<_, std::convert::Infallible>(())
+                    });
+                    let Ok(()) = visit;
                     local_raw_edges
                 })
                 .collect()
