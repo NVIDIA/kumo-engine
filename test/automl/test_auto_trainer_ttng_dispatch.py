@@ -379,3 +379,25 @@ def test_init_seeds_feature_store_and_graph_store_none_in_ttng_mode() -> None:
     inst.graph_store = None
     assert inst.feature_store is None
     assert inst.graph_store is None
+
+
+def test_from_pquery_rejects_graph_transformer_plan(
+    monkeypatch: pytest.MonkeyPatch, ) -> None:
+    from kumo_core.automl.auto_trainer import AutoTrainer
+
+    plan = ModelPlan()
+    plan.model_architecture.model = [GraphTransformerModelPlan()]
+
+    def _unexpected_parse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("The query must not be parsed")
+
+    monkeypatch.setattr(AutoTrainer, "parse_pquery", _unexpected_parse)
+
+    with pytest.raises(TrainingValidationError,
+                       match="GraphTransformer models are not supported"):
+        AutoTrainer.from_pquery(
+            object(),
+            plan,
+            runtime=_TestRuntime(),
+            instrumentation=NoOpTrainingInstrumentation(),
+        )

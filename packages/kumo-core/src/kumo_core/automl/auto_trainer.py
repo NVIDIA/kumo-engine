@@ -1309,6 +1309,7 @@ class AutoTrainer:
             pquery: The predictive query.
             model_plan: The model plan.
         """
+        reject_graph_transformer_models(model_plan)
         task, space = cls.parse_pquery(pquery, model_plan, **kwargs)
         return cls(
             task=task,
@@ -1347,9 +1348,9 @@ class AutoTrainer:
             )
 
         space = runtime.load_automl_config(job_config)
-        reject_graph_transformer_models(space)
         checkpoint_path, checkpoint_encoder_dir = resolve_warm_start(
             space, task, runtime, trainer_dir=job_config.warm_start_trainer_dir)
+        reject_graph_transformer_models(space)
 
         # The auto trainer reporter is in pytest if the home dir is not on s3.
         return cls(

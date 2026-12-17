@@ -278,7 +278,6 @@ def _create_auto_trainer(
 ) -> AutoTrainer:
     """Construct the core AutoTrainer from already-resolved numerical input."""
     model_plan = training_input.model_plan
-    reject_graph_transformer_models(model_plan)
     checkpoint_path, checkpoint_encoder_dir = resolve_warm_start(
         model_plan,
         training_input.task,
@@ -287,6 +286,7 @@ def _create_auto_trainer(
                      or training_input.warm_start_trainer_dir),
         artifacts=training_input.warm_start_artifacts,
     )
+    reject_graph_transformer_models(model_plan)
 
     return AutoTrainer(
         space=model_plan,

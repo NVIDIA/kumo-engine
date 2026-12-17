@@ -333,6 +333,26 @@ def test_callable_training_rejects_graph_transformer_plan(monkeypatch):
     assert not any(call[0] == "publish" for call in calls)
 
 
+def test_warm_start_from_gnn_replaces_graph_transformer_destination(
+        monkeypatch):
+    calls = []
+    task = SimpleNamespace(task_type="binary_classification")
+    auto_trainer = AutoTrainer(Trainer())
+    training_input = resolved(task, warm_start_trainer_dir="/warm/trainer")
+    training_input.model_plan.model_architecture.model = [
+        GraphTransformerModelPlan()
+    ]
+
+    run_callable_training(
+        training_input,
+        bindings=make_bindings(task, auto_trainer, calls, monkeypatch),
+    )
+
+    assert auto_trainer.run_calls
+    assert training_input.model_plan.model_architecture == (
+        ModelPlan().model_architecture)
+
+
 def test_graph_transformer_guard_follows_the_enable_flag(monkeypatch):
     plan = ModelPlan()
     plan.model_architecture.model = [GraphTransformerModelPlan()]
