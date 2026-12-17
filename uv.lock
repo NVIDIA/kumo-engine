@@ -3791,7 +3791,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=15,<27" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "tokenizers", specifier = ">=0.21.0,<1" },
-    { name = "torch", specifier = ">=2.7,<3" },
+    { name = "torch", specifier = ">=2.7,<2.16" },
     { name = "torch-geometric", marker = "extra == 'examples'", specifier = ">=2.7,<3" },
 ]
 provides-extras = ["dev", "examples"]
