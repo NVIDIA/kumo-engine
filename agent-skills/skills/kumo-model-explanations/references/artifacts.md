@@ -196,7 +196,11 @@ up to 50 entities are drawn from the processed test batches. `strategy_mappings.
 `mappings` (strategy to ordinals, the file stems, as strings) and `orig_mappings` (strategy to
 entity primary keys). An entity can appear under several strategies.
 
-Each file is a `kumoapi.explain.Subgraph`:
+Each file is a `kumoapi.explain.Subgraph`. Below, `{...}` is the raw JSON shape; through the API
+every part is a typed object read by attribute, never with `[...]` or `.get()`: `SubgraphNode`
+(`.id`, `.pkey_name`, `.pkey`), `AggregatedNodes` (`.id`, `.count`, `.start_time`, `.end_time`,
+`.pkey_name`) and `Feature` (`.table_name`, `.name`, `.value`, `.stype`, `.score`); the stores'
+`nodes`, `edges`, `tables` and `features` are plain dicts keyed by integer node id.
 
 - `subgraph_store`: `root_id` (the entity's node), `task_type`, `seed_time`, `nodes`, `edges`,
   `tables`. `nodes` maps node id to `{id, pkey_name, pkey}`. `edges` maps a source node id to
@@ -209,17 +213,24 @@ Each file is a `kumoapi.explain.Subgraph`:
 - `score` is a gradient magnitude divided by the largest one in that subgraph, so it is
   comparable within one file, not across files or with `scores.csv`. It may be null.
 
-List sampled graph references without loading their bodies:
+Check that the graphs exist before anything reads them, and stop with the cause when they do
+not. This cell comes first, whether the notebook then uses the API or reads `subgraph_json/`
+directly:
 
 ```python
-try:
-    samples = explanations.samples()
-except kumo.ExplanationUnavailableError as error:  # disabled, unsupported, failed, model_only
-    print("Sampled graphs unavailable:", error)
-    samples = ()
-else:
-    if not samples:
-        print("No sampled graphs recorded:", explanations.availability.get("samples"))
+state = explanations.availability["samples"]
+if not state.available:
+    raise RuntimeError(
+        f"No sampled subgraphs at {state.path} (reason: {state.reason}, "
+        f"failure: {state.generation_failure}). Training run: check disable_explain in this "
+        "run's plan and the post-training logs. Prediction run: check that predict was called "
+        "with explanations=True. Changing the plan now does not add files to this run.")
+```
+
+Then list sampled graph references without loading their bodies:
+
+```python
+samples = explanations.samples()
 for reference in samples:
     print(reference.artifact_id, reference.categories, reference.original_ids,
           reference.available)
@@ -240,7 +251,13 @@ if reference is None:
     print("Sample ID was not recorded:", artifact_id)
 elif reference.available:
     graph = explanations.sample(reference.artifact_id)  # typed kumoapi Subgraph
-    print(graph.subgraph_store, graph.feature_store)
+    store, features = graph.subgraph_store, graph.feature_store
+    if store is not None:
+        root = store.nodes[store.root_id]                   # SubgraphNode: attributes, not keys
+        print("root", root.pkey_name, root.pkey, "seed time", store.seed_time)
+    if features is not None:
+        for column, feature in features.features.get(store.root_id if store else -1, {}).items():
+            print(column, feature.table_name, feature.value, feature.score)
 else:
     print("Sample unavailable:", reference.path)
 ```
@@ -249,8 +266,9 @@ The typed stores use integer node keys, unlike raw JSON's string object keys. Ei
 be absent. The API preserves structure, feature values, scores, timestamps, and aggregated
 nodes; it does not render an interactive sampled graph.
 
-Absent or empty `subgraph_json/` is not "no neighbourhood": report the path and recorded
-availability reason; for training also check `disable_explain` and post-training errors, and follow *If artifacts are missing*. The collector skips forecasting, multilabel ranking, and
+Absent or empty `subgraph_json/` is not "no neighbourhood": the availability check above
+stops with the path, the recorded reason and where to look; *If artifacts are missing* has the
+full order of checks. The collector skips forecasting, multilabel ranking, and
 link-prediction models other than the hybrid, ID and shallow-RHS modules. These files carry
 entity primary keys and raw feature values of real rows. Review them before sharing, and keep
 them out of shared locations unless the user asks.

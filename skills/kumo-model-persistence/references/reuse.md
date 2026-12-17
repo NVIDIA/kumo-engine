@@ -44,6 +44,14 @@ For an explicitly retained complete local bundle, use this alternative:
 loaded = kumo.Trainer.load(RETAINED_BUNDLE_DIRECTORY)
 ```
 
+`RETAINED_BUNDLE_DIRECTORY` is the directory that directly holds `training-spec.json`, as the
+host's file listing shows it. That is often a subdirectory of the copied bundle, not the bundle's
+top directory; take the path from the listing, never from the bundle's name. When the
+conversation shows the contents of a record kept beside the bundle (its query, tables, columns,
+keys and edges), the notebook carries those values as literals, so the rebuilt graph can be
+reviewed before it runs. When it does not, the notebook reads the record and prints the query,
+tables and edges it rebuilt before building the graph.
+
 Load only trusted publications. The loader checks bundle integrity and training metadata;
 hashes detect corruption, not publisher trust. Missing `training-spec.json`, incompatible
 spec versions or failed integrity checks are actionable restore errors. Retrieve the complete
@@ -95,8 +103,11 @@ time columns, edges, query and threshold, not from the live schema and not from 
 version's notebook. A column the live source gained is left out. A recorded column the live
 source no longer has stays in the graph definition: do not drop it quietly. Name it in a
 markdown cell, and before building any table, compare the recorded columns with the live ones
-and raise an error naming each missing column per table. Binary scoring needs an explicit
-threshold even for a loaded model.
+and raise an error naming each missing column per table. Compare the record with the preflight
+before writing the notebook too: when a recorded column is already missing there, the reply says
+so before the notebook — the table and column, the version trained with it, and the two ways on
+(restore the column upstream, or retrain on the current columns) — and that the notebook stops at
+the column check until then. Binary scoring needs an explicit threshold even for a loaded model.
 
 A retained local bundle path from the training host may not exist in this session. List the
 filesystem, use the bundle directory the user chose, and prefer the complete one over a stale
