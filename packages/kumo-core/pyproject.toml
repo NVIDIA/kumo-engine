@@ -48,7 +48,7 @@ dependencies = [
   # byte-identical to `SQLGLOT_VERSION` in `setup.py`; enforced by
   # `packages/kumo-core/tests/test_custom_sql_golden.py`.
   "sqlglot==30.17.*",
-  "torch>=2.7.0,<3",
+  "torch>=2.7.0,<2.16",
   "pytorch-lightning==2.6.6",
   "psutil==7.2.2",
   "tabulate>=0.8.10,<1",
