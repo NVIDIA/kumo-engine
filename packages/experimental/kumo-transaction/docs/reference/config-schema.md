@@ -262,7 +262,10 @@ For native graph-only recipes, `encoder_type: schema_agnostic` selects shared
 typed row and relation layers for FutureSubgraph pretraining or frozen binary
 downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/README.md#schema-agnostic-graph-encoding).
 `schema_agnostic_fields: projected` preserves declared graph-only projections;
-`table` opts into the source's raw typed table feature allowlists.
+`table` is the schema-agnostic recipe default and uses the participating tables'
+typed feature allowlists. Schema-agnostic pretraining defaults to hop-balanced
+numeric regression, categorical KL, LR `0.001`, and `training.max_epochs: 60`.
+Use either `max_epochs` or `max_steps` to override the training budget.
 The default uses the direct Kumo Engine implementation, no substitute.
 `GraphBuildContext` is the same public schema/encoder context passed to a
 user model factory and to built-ins.

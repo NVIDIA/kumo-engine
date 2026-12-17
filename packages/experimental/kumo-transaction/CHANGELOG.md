@@ -4,6 +4,8 @@
 
 - Add opt-in schema-agnostic row and relation encoders for native
   FutureSubgraph pretraining and frozen binary downstream adaptation.
+  Schema-agnostic pretraining defaults to typed table inputs, hop-balanced
+  numeric regression, categorical KL, and 60 epochs at a learning rate of 0.001.
 
 - Add hop-balanced FutureSubgraph regression and native categorical KL with
   training-only vocabularies. The FutureSubgraph recipe configs enable both

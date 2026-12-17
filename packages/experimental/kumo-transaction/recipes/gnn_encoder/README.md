@@ -135,16 +135,18 @@ maximum across roles. The pretraining loss adds masked-cell reconstruction
 to FutureSubgraph with weight 0.25. Checkpoint selection uses the full
 FutureSubgraph validation loss.
 
-With a source that declares graph-only projections, the encoder uses those
-columns by default. Set `schema_agnostic_fields: table` to opt into all
-allowlisted table features for the same graph tables. For categorical KL,
-declare date fields in the text input allowlist so categorical targets use
-the supported string, boolean, and integer columns.
+The default `schema_agnostic_fields: table` uses the declared typed feature
+allowlists for participating graph tables. Set `schema_agnostic_fields: projected`
+to preserve explicit graph-only column projections. Pretraining uses
+hop-balanced numeric regression and categorical KL. For categorical KL, declare
+date fields in the text input allowlist and use string, boolean, or integer
+categorical columns. Set `future_subgraph_categorical_kl: false` for sources
+without eligible categorical targets.
 
 Use `uv sync --extra kumo --extra huggingface` for this option. The first run
 loads the pinned E5 checkpoint through the Hugging Face cache and encodes strings
-locally. This preset uses six recent-neighbor hops, a 30-day forecast, and
-constant AdamW:
+locally. A native graph-only pretraining config that selects
+`encoder_type: schema_agnostic` defaults to these settings when omitted:
 
 ```yaml
 data:
@@ -165,6 +167,7 @@ training:
   objective: future_subgraph
   future_subgraph_hop_balanced: true
   future_subgraph_categorical_kl: true
+  max_epochs: 60
   batch_size: 32
   learning_rate: 0.001
   precision: bf16
@@ -176,13 +179,14 @@ runtime:
   stage: pretrain
 ```
 
-Apply the preset to a copy of `config.pretrain_only_smoke.yaml` or a compatible
-source config. For 60 epochs, set `training.max_steps` to 60 times the minibatches
-per epoch for that source. Use `precision: fp32` and a short step budget for a CPU
-smoke.
+The trainer converts `max_epochs` to optimizer steps using the source's training
+minibatch count. When adapting an existing config, replace `training.max_steps`
+with `training.max_epochs: 60` to use the full epoch budget. For a CPU smoke,
+set `precision: fp32` and replace any epoch budget with a short `training.max_steps` budget.
 
-To use the exported `encoder.pt`, select the same `encoder_type`, depth, and
-hidden size in a binary `runtime.stage: downstream` config and set
+To use the exported `encoder.pt`, select the same `encoder_type`,
+`schema_agnostic_fields`, depth, and hidden size in a binary
+`runtime.stage: downstream` config and set
 `runtime.encoder_checkpoint`. The downstream stage freezes the encoder and
 fits a 256-wide MLP head by default. Use LR `0.0005` for the downstream head.
 The encoder checkpoint binds its text model and dimensions; each source

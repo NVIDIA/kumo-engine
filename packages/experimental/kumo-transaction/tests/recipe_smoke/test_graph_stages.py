@@ -181,9 +181,17 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
     def run(variant, model_dir, stage, encoder=None):
         raw = yaml.safe_load(Path(f"recipes/gnn_encoder/config.{variant}.yaml").read_text())
         raw["model"]["composition"]["granularity"]["encoder_type"] = "schema_agnostic"
-        raw["model"]["composition"]["granularity"]["schema_agnostic_fields"] = "table"
-        raw["training"]["max_steps"] = 1
-        if encoder is not None:
+        if stage == "pretrain":
+            for key in (
+                "max_steps",
+                "learning_rate",
+                "future_subgraph_hop_balanced",
+                "future_subgraph_categorical_kl",
+            ):
+                del raw["training"][key]
+            raw["training"]["max_epochs"] = 2
+        elif encoder is not None:
+            raw["training"]["max_steps"] = 1
             raw["runtime"]["encoder_checkpoint"] = str(encoder)
         config = tmp_path / f"{stage}.yaml"
         config.write_text(yaml.safe_dump(raw))
@@ -192,7 +200,12 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
     pre = run("pretrain_only_smoke", tmp_path / "pre", "pretrain")
     upstream = torch.load(pre / "encoder.pt", weights_only=True)
     assert "rows.transformer.linear1.weight" in upstream
-    assert json.loads((pre / "model.manifest.json").read_text())["future_category_vocabulary"]
+    manifest = json.loads((pre / "model.manifest.json").read_text())
+    assert manifest["future_category_vocabulary"]
+    stages = manifest["stages"]["future_subgraph"]
+    first, last = stages["validation"]
+    assert stages["steps"] == last["step"] == 2 * first["step"]
+    assert stages["curve"][0]["lr"] == 0.001
 
     down = run("downstream_smoke", tmp_path / "down", "downstream", pre / "encoder.pt")
     downstream = torch.load(down / "encoder.pt", weights_only=True)

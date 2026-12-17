@@ -177,3 +177,65 @@ def test_schema_agnostic_fields_preserve_legacy_config_serialization():
     assert shared.model_dump(mode="json")["schema_agnostic_fields"] == "projected"
     shared = shared.model_copy(update={"schema_agnostic_fields": "table"})
     assert shared.model_dump(mode="json")["schema_agnostic_fields"] == "table"
+
+
+def _schema_recipe(**training):
+    return {
+        "recipe_family": "graph",
+        "data": {},
+        "model": {"composition": {"granularity": {"encoder_type": "schema_agnostic"}}},
+        "runtime": {"stage": "pretrain"},
+        "training": training,
+    }
+
+
+def test_schema_agnostic_pretraining_defaults_to_typed_balanced_future_prediction():
+    config = RecipeConfig.model_validate(_schema_recipe())
+    gran = config.model.composition.granularity
+    assert gran.schema_agnostic_fields == "table"
+    assert (gran.hidden_size, gran.depth, gran.fanout, gran.target_depth) == (512, 6, 10, 6)
+    assert config.data.horizon_days == 30
+    assert config.training.objective == config.model.composition.objective == "future_subgraph"
+    assert config.training.future_subgraph_hop_balanced
+    assert config.training.future_subgraph_categorical_kl
+    assert config.training.max_epochs == 60
+    assert config.training.learning_rate == 0.001
+    assert config.training.batch_size == 32
+    assert config.training.precision == "bf16"
+    assert config.training.shuffle
+    assert config.training.optimizer.weight_decay == 0.002
+    assert config.training.optimizer.max_grad_norm == 1.0
+    resolved = config.model_dump_resolved()
+    assert "max_steps" not in resolved["training"]
+    assert RecipeConfig.model_validate(resolved).model_dump_resolved() == resolved
+
+
+def test_schema_agnostic_overrides_survive_resolved_config_reload():
+    raw = _schema_recipe(
+        max_steps=4,
+        learning_rate=0.0003,
+        future_subgraph_hop_balanced=False,
+        future_subgraph_categorical_kl=False,
+        optimizer={"weight_decay": 0, "max_grad_norm": None},
+    )
+    raw["model"]["composition"]["granularity"]["schema_agnostic_fields"] = "projected"
+    config = RecipeConfig.model_validate(raw)
+    assert config.model.composition.granularity.schema_agnostic_fields == "projected"
+    assert config.training.max_steps == 4
+    assert config.training.max_epochs is None
+    assert config.training.learning_rate == 0.0003
+    assert not config.training.future_subgraph_hop_balanced
+    assert not config.training.future_subgraph_categorical_kl
+    assert config.training.optimizer.weight_decay == 0
+    assert config.training.optimizer.max_grad_norm is None
+    resolved = config.model_dump_resolved()
+    assert RecipeConfig.model_validate(resolved).model_dump_resolved() == resolved
+
+
+def test_epoch_budget_requires_a_single_budget_and_the_schema_agnostic_pretrain_stage():
+    with pytest.raises(ValidationError, match="Set only one"):
+        RecipeConfig.model_validate(_schema_recipe(max_epochs=2, max_steps=4))
+    with pytest.raises(ValidationError, match="requires native schema-agnostic pretraining"):
+        RecipeConfig.model_validate(
+            {"recipe_family": "graph", "data": {}, "training": {"max_epochs": 2}}
+        )
