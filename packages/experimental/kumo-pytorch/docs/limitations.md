@@ -424,6 +424,28 @@ only one table per call. Canaries need an integer or string primary key. Retrain
 attribution or seed disagreement is acceptable, are up to you. The report is
 its own table (`REPORT_SCHEMA`), not an `Explanation` record.
 
+[Interventions over a split](06-inference-and-serving.md#interventions-over-a-split)
+(`Task.intervene`) read the changed tables whole from the `Dataset`, so a task
+prepared on an existing index needs `dataset=`. The default `mode="view"`
+rebuilds the split in Python, like `perturb` (about 2 ms per anchor on the
+banking fraud contract), and has the same limits, whole-second clocks included; it also refuses relation keys,
+window time columns and keyless tables, whose row IDs differ between engines.
+Each batch reads its own anchors' windows as it is yielded, ignoring their
+filters and event limits, which a permuted column may change; with length
+bucketing or a token budget the whole split is built before the first batch.
+DiskGraph has no native column override, so `mode="rewrite"` handles those by
+writing the changed tables and ingesting a fresh index, at the cost of a full
+ingest per intervention. `rule="cut"` keeps donors at or before every cutoff of
+the split by cutting groups at those cutoffs; when cutoffs are dense, groups
+shrink and little is permuted (`record["groups"]` and `rows_changed` show it), so
+use `rule="earlier"`, which draws with replacement. `Permute` refuses a dated
+table that the contract reads without a time filter (a uniform graph hop, a
+relation key followed through the table, a candidate's own row), since no cut
+keeps its donors in the past, and `rule="earlier"` on a table read by several
+clocks. An entity row dated after one of its own anchors is not permuted. A
+`DropTable` clears the relation keys that reach the table rather than removing
+its rows.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed

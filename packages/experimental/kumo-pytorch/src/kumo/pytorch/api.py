@@ -78,6 +78,7 @@ from kumo.pytorch.engine import (
 )
 from kumo.pytorch.engines import DiskGraphEngine, InMemoryEngine
 from kumo.pytorch.engines.unsupported import Unsupported
+from kumo.pytorch.interventions import DropRelation, DropTable, Intervened, Override, Permute
 from kumo.pytorch.preparation import Plan, check, prepare, preview
 from kumo.pytorch.serving import ServingAssembler, ServingRowsSpec
 from kumo.pytorch.spec import DataLoaderSpec, ValidationError, ValidationIssue
@@ -146,6 +147,11 @@ __all__ = [
     "UnitInstance",
     "Units",
     "default_units",
+    "Permute",
+    "Override",
+    "DropTable",
+    "DropRelation",
+    "Intervened",
     "Unsupported",
     "InMemoryEngine",
     "Plan",

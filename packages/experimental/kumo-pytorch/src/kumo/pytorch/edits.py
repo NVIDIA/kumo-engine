@@ -368,13 +368,22 @@ def fetch_rows(
         reached, layout = reach(source, schema, sample, request, linked)
         for name, keys in reached.items():
             found.setdefault(name, []).extend(keys)
+    return read_keys(source, schema, found), layout
+
+
+def read_keys(
+    source: Any, schema: DataSchema, found: Mapping[str, Sequence[Any]]
+) -> dict[str, tuple[Any, list[Any] | None]]:
+    """The rows of ``found`` keys per table, each read once, plus keyless row IDs."""
+
+    tables = {table.name: table for table in schema.tables}
     result = {}
     for name, keys in found.items():
         definition = tables[name]
         unique = list(dict.fromkeys(keys))
         rows = source.source_rows(name, _key_array(definition, unique))
         result[name] = (rows, unique if definition.primary_key is None else None)
-    return result, layout
+    return result
 
 
 def _key_array(definition: Any, keys: Sequence[Any]) -> Any:
@@ -430,60 +439,105 @@ def _edited_rows(
 
 
 def reachable_keys(
-    source: Any, schema: DataSchema, sample: SampleSpec, request: SampleRequest
+    source: Any,
+    schema: DataSchema,
+    sample: SampleSpec,
+    request: SampleRequest | Sequence[SampleRequest],
+    *,
+    windows: bool = False,
 ) -> dict[str, list[Any]]:
-    """Keys (row IDs for a keyless table) of the rows `fetch_rows` reads, per table."""
+    """Keys (row IDs for a keyless table) of the rows `fetch_rows` reads, per table.
+
+    Given several requests, the keys any of them reaches. A read with no window
+    start reaches, for each entity, a subset of what its latest request does,
+    so it is built once per entity. ``windows`` keeps each read's window
+    bounds, for callers that change no time column.
+    """
+
+    requests = [request] if isinstance(request, SampleRequest) else list(request)
 
     tables = {table.name: table for table in schema.tables}
     entity = sample.entity.table
     fetches: dict[str, EventSpec] = {}
-    for path, columns in _read_paths(sample).items():
+    for path, bounds in _read_paths(sample, windows=True).items():
         for depth in range(1, len(path) + 1):
             prefix = path[:depth]
             table = tables[destination_table(schema, entity, prefix)]
             clock = table_clock(table)
             final = depth == len(path)
-            for column in sorted(columns, key=str) if final else (None,):
+            for column, start, stop in sorted(bounds, key=str) if final else ((None, None, None),):
                 column = column or clock
                 if column is None:
                     raise ValueError(
-                        f"perturb needs a clock on table {table.name!r} to find the rows "
+                        f"a clock is needed on table {table.name!r} to find the rows "
                         f"relation path {list(prefix)} reaches"
                     )
-                window = TimeWindow(column, None, 0 if final else None)
-                name = f"{len(fetches)}"
-                fetches[name] = EventSpec(
+                if not windows:
+                    start, stop = None, 0 if final else None
+                window = TimeWindow(column, start, stop)
+                if window in {
+                    item.rows.time for item in fetches.values() if item.rows.path == prefix
+                }:
+                    continue
+                fetches[f"{len(fetches)}"] = EventSpec(
                     Rows(prefix, time=window, distinct=True),
                     {"_": Constant(None, DType("int64"))},
                 )
-    found: dict[str, list[Any]] = {entity: [request.entity_id]}
-    if fetches:
-        spec = SampleSpec(sample.entity, events=fetches)
-        (built,) = source.build(spec, [replace(request, targets=(), candidates={})])
-        names = {
-            name: destination_table(schema, entity, item.rows.path)
+    found: dict[str, list[Any]] = {entity: [request.entity_id for request in requests]}
+    bare = [replace(request, targets=(), candidates={}) for request in requests]
+    latest: dict[Any, SampleRequest] = {}
+    for item in bare:
+        kept = latest.get(item.entity_id)
+        if kept is None or _later(item, kept):
+            latest[item.entity_id] = item
+    distinct = list({(item.entity_id, item.as_of_time): item for item in bare}.values())
+    for bounded in (False, True):
+        chosen = {
+            name: item
             for name, item in fetches.items()
+            if (item.rows.time.start is not None) == bounded
         }
-        for event in built.history.events:
-            if event.key is not None:
-                found.setdefault(names[event.source], []).append(event.key)
+        if not chosen:
+            continue
+        spec = SampleSpec(sample.entity, events=chosen)
+        names = {
+            name: destination_table(schema, entity, item.rows.path) for name, item in chosen.items()
+        }
+        for built in source.build(spec, distinct if bounded else [*latest.values()]):
+            for event in built.history.events:
+                if event.key is not None:
+                    found.setdefault(names[event.source], []).append(event.key)
     return found
 
 
-def _read_paths(sample: SampleSpec) -> dict[tuple[str, ...], set[str | None]]:
-    """Each relation path the sample reads, with the time columns it filters on."""
+def _later(left: SampleRequest, right: SampleRequest) -> bool:
+    """Whether ``left`` is as of a later time than ``right``."""
 
-    reads: dict[tuple[str, ...], set[str | None]] = {}
+    if left.as_of_time is None or right.as_of_time is None:
+        return False
+    return cutoff_to_epoch(left.as_of_time) > cutoff_to_epoch(right.as_of_time)
+
+
+def _read_paths(sample: SampleSpec, *, windows: bool = False) -> dict[tuple[str, ...], set[Any]]:
+    """Each relation path the sample reads, with the time columns it filters on.
+
+    With ``windows``, each column comes as ``(column, start, stop)``.
+    """
+
+    reads: dict[tuple[str, ...], set[Any]] = {}
 
     def rows(base: tuple[str, ...], spec: Rows) -> None:
         path = base + spec.path
         if path:
-            reads.setdefault(path, set()).add(spec.time.column if spec.time else None)
+            time = spec.time
+            reads.setdefault(path, set()).add(
+                (time.column, time.start, time.stop) if time else (None, None, 0)
+            )
 
     def value(base: tuple[str, ...], item: Any) -> None:
         if isinstance(item, Field):
             if item.path:
-                reads.setdefault(base + item.path, set()).add(item.time_column)
+                reads.setdefault(base + item.path, set()).add((item.time_column, None, 0))
         elif isinstance(item, Aggregate):
             source = item.source
             while isinstance(source, GroupBy):
@@ -503,7 +557,9 @@ def _read_paths(sample: SampleSpec) -> dict[tuple[str, ...], set[str | None]]:
         rows((), dated.rows)
         for item in (dated.field, *dated.fields.values()):
             value(dated.rows.path, item)
-    return reads
+    if windows:
+        return reads
+    return {path: {column for column, _, _ in bounds} for path, bounds in reads.items()}
 
 
 # -- applying edits ------------------------------------------------------------

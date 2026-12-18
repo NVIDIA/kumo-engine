@@ -1261,6 +1261,90 @@ print(answers.num_rows, "planted rows;", pc.sum(pc.equal(answers["role"], "trigg
 observed label rate by time since an event, such as a planted trigger. A model
 that times the event right tracks the rate as it falls.
 
+### Interventions over a split
+
+Global questions, such as which columns the model relies on or how the score
+moves with a value, change a column for every row and rebuild a whole split.
+`task.intervene` does that on the source rows, so the purchase count, the last
+8 purchases and the encoders see the change, as they would on a rewritten copy
+of the data. `Permute` shuffles columns among rows; `Override` sets a column to
+one value; `DropTable` and `DropRelation` cut rows off. Length bucketing can
+order an intervened split differently from the unchanged one, so join
+predictions to labels on `metadata["sample_ids"]`, not by position:
+
+```python
+import numpy as np
+
+from kumo.pytorch.datasets import auroc
+from shop import anchors, dataset, tables
+
+
+def scores(batches) -> dict:
+    with torch.no_grad():
+        return {
+            sample_id: score
+            for batch in batches
+            for sample_id, score in zip(
+                batch.metadata["sample_ids"], torch.sigmoid(model(batch)).tolist(), strict=True
+            )
+        }
+
+
+def auc(labels: dict, scored: dict) -> float:
+    ids = sorted(labels)
+    return auroc(np.array([labels[i] for i in ids]), np.array([scored[i] for i in ids]))
+
+
+with kp.prepare(artifact.contract, dataset(tables()), kp.InMemoryEngine()) as plan:
+    held_out = anchors(SCORE_AT, split="test")
+    with plan.materialize(held_out, fitted=artifact.fitted_state) as task:
+        labels = {
+            sample_id: label
+            for batch in task.request_batches(held_out)
+            for sample_id, label in zip(
+                batch.metadata["sample_ids"],
+                (batch.targets["active"]["values"] > 0).tolist(),
+                strict=True,
+            )
+        }
+        base = auc(labels, scores(task.intervene([], split="test").batches()))
+        for table, column in (("users", "segment"), ("purchases", "amount")):
+            drops = []
+            for seed in range(3):
+                run = task.intervene([kp.Permute(table, (column,))], split="test", seed=seed)
+                drops.append(base - auc(labels, scores(run.batches())))
+            print(f"{table}.{column}: AUC drop {sum(drops) / 3:.3f}")
+        for segment in ("loyal", "casual", "dormant"):
+            run = task.intervene([kp.Override("users", "segment", segment)], split="test")
+            mean = np.mean(list(scores(run.batches()).values()))
+            print(f"everyone {segment}: mean score {mean:.3f}")
+print(run.record.select(["kind", "target", "columns", "value", "rows_changed"]).to_pylist())
+```
+
+<!-- test: output -->
+```text
+users.segment: AUC drop 0.283
+purchases.amount: AUC drop -0.020
+everyone loyal: mean score 0.931
+everyone casual: mean score 0.199
+everyone dormant: mean score 0.065
+[{'kind': 'Override', 'target': 'users', 'columns': ['segment'], 'value': '"dormant"', 'rows_changed': 60}]
+```
+
+The segment carries the planted signal; the amount carries none, so its drop is
+noise across 60 anchors. A permuted
+value never comes from a row dated after the cutoff of an anchor that can see
+it: rows are permuted within time buckets (30 days by default) cut at every
+cutoff of the split, and within the `within` columns you name. A row's date is
+every clock the contract reads its table by: a window's column, a field's or
+graph hop's `time_column`, or else the declared clock. `columns` moves
+several columns together, and leaving it out moves every column but keys and
+the clock. A permutation is seeded, and `run.permutations` names each row's
+donor. The default `mode="view"` reads each chunk's rows through the task's
+engine and rebuilds them, as `perturb` does; `mode="rewrite"` writes the
+changed tables and prepares them on a fresh engine, which also covers graph
+neighborhoods and rewiring relation keys at the cost of an ingest.
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases
