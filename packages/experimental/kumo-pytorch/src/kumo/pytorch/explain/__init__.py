@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """A model adapter protocol so explainers can call any model, bridges to Captum and SHAP,
-and checks that an attribution is faithful to the model.
+reference explainers, and checks that an attribution is faithful to the model.
 
 Explainers depend only on `ModelAdapter` (scores) and `GradientAdapter`
-(scores from input embeddings), never on model internals. `Explanation`
-records their results in one format, tied to the model, and saved with the
-artifact.
+(scores from input embeddings), never on model internals. `kernel_shap`,
+`leave_one_out`, `field_shapley` and `integrated_gradients` explain over
+explanation units; `permutation_importance` and `effect_curves` explain a whole
+split through `Task.intervene`. `Explanation` records their results in one format, tied to
+the model, and saved with the artifact.
 """
 
 from kumo.pytorch.explain.adapter import (
@@ -26,6 +28,15 @@ from kumo.pytorch.explain.bridges import (
     shap_attribute,
 )
 from kumo.pytorch.explain.decode import decode, positions
+from kumo.pytorch.explain.explainers import (
+    deletion_check,
+    effect_curves,
+    field_shapley,
+    integrated_gradients,
+    kernel_shap,
+    leave_one_out,
+    permutation_importance,
+)
 from kumo.pytorch.explain.faithfulness import (
     REPORT_SCHEMA,
     Curve,
@@ -92,4 +103,11 @@ __all__ = [
     "plant_canaries",
     "elapsed_since",
     "score_by_elapsed",
+    "kernel_shap",
+    "leave_one_out",
+    "field_shapley",
+    "integrated_gradients",
+    "deletion_check",
+    "permutation_importance",
+    "effect_curves",
 ]

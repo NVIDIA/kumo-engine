@@ -672,6 +672,17 @@ class Intervened:
         self.close()
 
 
+def split_requests(task: Any, split: Any) -> list[SampleRequest]:
+    """The anchors of ``split`` in the order of ``task.batches(split=split, shuffle=False)``."""
+
+    from kumo.pytorch.task import _selection
+
+    selection = _selection(split)
+    anchors = task._anchors
+    order = anchors.order(selection, seed=0, epoch=0, shuffle=False, rank=0, world_size=1)
+    return list(anchors.fetch(selection, list(order)))
+
+
 def intervene(
     task: Any,
     interventions: Sequence[Intervention],
@@ -683,7 +694,7 @@ def intervene(
 ) -> Intervened:
     """See `Task.intervene`."""
 
-    from kumo.pytorch.task import _selection, request_batches
+    from kumo.pytorch.task import request_batches
 
     contract = task.contract
     checked = check_interventions(contract.schema, contract.sample, interventions, mode)
@@ -695,10 +706,7 @@ def intervene(
             "intervene reads the changed tables from the Dataset; pass dataset= for a task "
             "prepared on an existing index"
         )
-    selection = _selection(split)
-    anchors = task._anchors
-    order = anchors.order(selection, seed=0, epoch=0, shuffle=False, rank=0, world_size=1)
-    requests = list(anchors.fetch(selection, list(order)))
+    requests = split_requests(task, split)
     cuts = [cutoff_to_epoch(r.as_of_time) for r in requests if r.as_of_time is not None]
     first: dict[Any, int] = {}
     for request in requests:
