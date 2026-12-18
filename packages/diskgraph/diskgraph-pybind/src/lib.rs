@@ -2336,6 +2336,8 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
         max_changed_at: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         timestamp_unit: Option<diskgraph_core::time::TimeUnit>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        versions_relations: Vec<diskgraph_engine::engine::EdgeRelationInfo>,
     }
 
     #[derive(serde::Serialize)]
@@ -2379,7 +2381,9 @@ fn versioned_tables_info(index_dir: &str) -> PyResult<String> {
             })?;
             let unit = manifest.timestamp_unit;
             for (name, meta) in manifest.tables {
-                let entry = tables.entry(name).or_default();
+                let entry = tables.entry(name.clone()).or_default();
+                entry.versions_relations =
+                    diskgraph_engine::engine::versions_relations(&name).into();
                 entry.changed_columns = meta.changed_columns;
                 for shard in &meta.shards {
                     if let Some(t) = shard.min_changed_at {
@@ -2698,7 +2702,19 @@ mod tests {
                 "tables": {
                     "tickets": {
                         "changed_columns": ["score", "priority"],
-                        "mutable_fkeys": ["group_id"]
+                        "mutable_fkeys": ["group_id"],
+                        "versions_relations": [
+                            {
+                                "name": "tickets__versions",
+                                "src_type": "tickets__versions",
+                                "dst_type": "tickets"
+                            },
+                            {
+                                "name": "tickets__versions_reverse",
+                                "src_type": "tickets",
+                                "dst_type": "tickets__versions"
+                            }
+                        ]
                     }
                 }
             })

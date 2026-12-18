@@ -194,12 +194,12 @@ fn cells_round_trip_through_a_value_block() {
             let len = count.div_ceil(4) + bits + data;
             assert_eq!(block.len(), len);
             block.extend_from_slice(&[0xFF; 3]);
-            for (index, cell) in cells.iter().enumerate() {
-                let found = decoder.block_cell(column, &block, count, index);
-                assert_eq!(found.unwrap(), (Some(*cell), len));
-            }
-            let end = decoder.block_cell(column, &block, count, count);
-            assert_eq!(end.unwrap(), (None, len));
+            let mut found = Vec::new();
+            let end = decoder.block_cells(column, &block, count, |index, cell| {
+                found.push((index, cell))
+            });
+            assert_eq!(end.unwrap(), len);
+            assert_eq!(found, cells.into_iter().enumerate().collect::<Vec<_>>());
         }
     }
     let name = table.column_rows(0);
@@ -258,7 +258,7 @@ fn cells_refuse_a_column_out_of_range() {
     let errors = [
         error(decoder.splice_row(&row, &[(width, NULL)], &mut Vec::new())),
         error(decoder.write_cells(width, &[NULL], &mut Vec::new())),
-        error(decoder.block_cell(width, &[0], 1, 0)),
+        error(decoder.block_cells(width, &[0], 1, |_, _| {})),
     ];
     assert_eq!(errors, ["rowpack column index out of range"; 3]);
 }
