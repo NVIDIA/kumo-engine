@@ -78,6 +78,17 @@ class ChunkedFileHandler(FileSystemHandler):
     def _remove(self, path: str, *, tree: bool) -> None:
         raise NotImplementedError
 
+    def raw_entries(self, directory: str) -> List[Tuple[str, bool]]:
+        r"""Each stored entry directly in ``directory``, with whether it is a
+        folder. Unlike a selector, this counts unfinished chunk groups, and
+        lists a file and a folder that share a name as two entries."""
+        base = directory.rstrip('/')
+        found: set[Tuple[str, bool]] = set()
+        for path in self._list(base):
+            name, _, below = path[len(base) + 1:].partition('/')
+            found.add((f'{base}/{name}', bool(below)))
+        return sorted(found)
+
     def normalize_path(self, path):
         return path.rstrip('/')
 

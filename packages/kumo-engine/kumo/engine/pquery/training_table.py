@@ -103,23 +103,39 @@ class TrainingTable:
             identity,
             read_spec,
         )
+        from kumoapi.jobs import WriteMode
 
         from kumo.engine._scratch import get_scratch_dir
+        from kumo.engine.connector import is_file_destination
+        from kumo.engine.trainer.output_config import _require_unoccupied
 
         connector = output_config.connector
-        write_files = getattr(connector.sink_backend, "write_files", None)
+        sink = connector.sink_backend
+        write_files = getattr(sink, "write_files", None)
         if not callable(write_files):
             raise NotImplementedError(
                 f"{type(connector).__name__} cannot export a training table")
         export_id = identity(read_spec(str(self.staging_dir)))
+        name, mode = output_config.table_name, output_config.write_mode
+        options = self._export_sidecars(connector, output_config)
+        # Refuse an unusable folder before converting the table.
+        if is_file_destination(connector, name):
+            preflight = getattr(sink, "preflight_write_files", None)
+            if callable(preflight) and getattr(sink, "supports_replace",
+                                               False):
+                preflight(connector, name, write_mode=mode,
+                          export_id=export_id)
+                if mode is WriteMode.OVERWRITE:
+                    options['replace'] = True
+            else:
+                _require_unoccupied(connector, name, export_id)
         root = get_scratch_dir()
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=root) as output:
             files = export_train_table(str(self.staging_dir), output)
-            return write_files(connector, output_config.table_name, files,
-                               output_config.write_mode, export_id=export_id,
-                               **self._export_sidecars(connector,
-                                                       output_config))
+            return write_files(connector, name, files,
+                               mode or WriteMode.OVERWRITE,
+                               export_id=export_id, **options)
 
     def _export_sidecars(self, connector, output_config) -> Dict[str, Any]:
         from kumo_core.sources import layout
