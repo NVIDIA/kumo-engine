@@ -114,6 +114,8 @@ examples/*_prediction
 *.ipynb
 # Example notebooks of the experimental kumo-pytorch package are source.
 !packages/experimental/kumo-pytorch/examples/*/walkthrough.ipynb
+!packages/experimental/kumo-transaction/notebooks/pragmatiq/07_score_churn.ipynb
+!packages/experimental/kumo-transaction/examples/pragma_like/explain_masked_amount.ipynb
 
 
 
