@@ -268,6 +268,7 @@ def test_shared_future_batches_group_different_input_cutoffs(monkeypatch, tmp_pa
     monkeypatch.setattr(GraphSampler, "sample", sample_at_one_clock)
     values = yaml.safe_load(Path("recipes/relational_inputs/config.future_smoke.yaml").read_text())
     values["data"]["loader"] = "python"
+    values["training"]["future_subgraph_categorical_kl"] = False
     path = tmp_path / "python.yaml"
     path.write_text(yaml.safe_dump(values))
     run_command(

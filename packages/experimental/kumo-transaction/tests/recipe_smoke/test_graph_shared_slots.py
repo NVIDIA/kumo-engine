@@ -30,6 +30,8 @@ def raw_config():
     # This fixture deliberately exercises object-adapter/tokenizer extension
     # hooks. File-backed native integration has separate source-native tests.
     raw["data"]["loader"] = "python"
+    raw["training"]["future_subgraph_categorical_kl"] = False
+    raw["training"]["future_subgraph_hop_balanced"] = False
     raw["training"]["max_steps"] = 1
     raw["sequence_training"]["max_steps"] = 1
     return raw

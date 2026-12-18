@@ -132,6 +132,7 @@ def test_future_hybrid_retains_historical_and_matched_supervised_controls(tmp_pa
 
     config = yaml.safe_load(Path("recipes/gnn_sequence/config.pretrain_smoke.yaml").read_text())
     config["data"]["loader"] = "python"
+    config["training"]["future_subgraph_categorical_kl"] = False
     config["training"]["max_steps"] = config["sequence_training"]["max_steps"] = 1
     path = tmp_path / "future.yaml"
     path.write_text(yaml.safe_dump(config))

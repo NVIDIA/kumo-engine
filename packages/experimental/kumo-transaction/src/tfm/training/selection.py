@@ -22,6 +22,7 @@ from tfm.contracts.graph import (
 )
 from tfm.contracts.kvt import KeyValueTimeBatch
 from tfm.contracts.resources import Closable
+from tfm.objectives.future_subgraph import FutureLossTotals, FutureSubgraph
 from tfm.objectives.next_event_fields import next_event_targets
 from tfm.training.progress import TrainingProgress
 from tfm.training.trainer import (
@@ -36,7 +37,7 @@ from tfm.training.trainer import (
 def validation_loss(
     model: nn.Module, batches: BatchSource[TrainableBatch], device: torch.device
 ) -> float:
-    """Weight future entries, binary samples, or next-event target tokens.
+    """Reduce structured future losses over the split and weight scalar objectives by targets.
 
     Refuse a split with no valid supervision; it cannot select a checkpoint.
     Restore the prior training mode, including a frozen hybrid GNN's eval mode.
@@ -44,6 +45,15 @@ def validation_loss(
     training = model.training
     model.eval()
     total, count = 0.0, 0
+    objective = getattr(model, "objective", None)
+    structured = (
+        objective
+        if isinstance(objective, FutureSubgraph)
+        and (objective.hop_balanced or objective.categorical_groups)
+        else None
+    )
+    future: FutureLossTotals | None = None
+    future_columns: tuple[str, ...] | None = None
     source = None
     try:
         source = iter(batches)
@@ -66,6 +76,14 @@ def validation_loss(
                 raise ValueError("Unsupported batch type for validation selection")
             if not weight:
                 continue
+            if structured is not None and isinstance(batch, GraphTrainingBatch):
+                if future_columns is not None and future_columns != batch.targets.columns:
+                    raise ValueError("Validation future target columns differ across batches")
+                future_columns = batch.targets.columns
+                output = model(batch, compute_loss=False)
+                raw = structured.loss_totals(output.predictions[structured.name], batch.targets)
+                future = raw if future is None else future + raw
+                continue
             output = model(batch, compute_loss=True)
             if output.loss is None or not bool(torch.isfinite(output.loss)):
                 raise ValueError("Validation requires a finite loss")
@@ -77,6 +95,13 @@ def validation_loss(
                 source.close()
         finally:
             model.train(training)
+    if future is not None:
+        if count or structured is None:
+            raise ValueError("Validation cannot mix structured and scalar objectives")
+        loss = structured.reduce(future)
+        if not bool(torch.isfinite(loss)):
+            raise ValueError("Validation requires a finite loss")
+        return float(loss)
     if not count:
         raise ValueError("Validation split has no valid target entries")
     return total / count
