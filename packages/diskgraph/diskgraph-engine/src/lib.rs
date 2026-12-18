@@ -7,6 +7,7 @@ pub mod engine;
 pub mod errors;
 pub mod output;
 pub mod state;
+mod weighted;
 pub mod export_tt_artifacts;
 
 #[cfg(test)]

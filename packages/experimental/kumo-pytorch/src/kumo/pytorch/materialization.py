@@ -79,6 +79,8 @@ def ensure_diskgraph_index(
     *,
     num_shards: int = 1,
     num_threads: int | None = None,
+    weight_dtype: str = "float32",
+    weight_index: bool = True,
     dataset_name: str = "default",
     column_stats: tuple[Sequence[StatRequest], Sequence[int | None]] | None = None,
     index_build_id: str | None = None,
@@ -118,6 +120,8 @@ def ensure_diskgraph_index(
         dataset,
         num_shards=num_shards,
         dataset_name=dataset_name,
+        weight_dtype=weight_dtype,
+        weight_index=weight_index,
     )
     config_json = json.dumps(config, sort_keys=True, separators=(",", ":"))
     stats_options = {}
@@ -228,6 +232,8 @@ def _compile_diskgraph_config(
     *,
     num_shards: int,
     dataset_name: str,
+    weight_dtype: str = "float32",
+    weight_index: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     try:
         import pyarrow as pa
@@ -333,6 +339,17 @@ def _compile_diskgraph_config(
             fkey["forward"] = forward_time
         if reverse_time is not None:
             fkey["reverse"] = reverse_time
+        if relation.weight is not None:
+            # DiskGraph compiles the expression and rejects unknown columns at ingest.
+            fkey["reverse"] = {
+                **(reverse_time or {}),
+                "weight": {
+                    "table": fkey_table,
+                    "expr": relation.weight,
+                    "dtype": weight_dtype,
+                    **({} if weight_index else {"sampling_index": False}),
+                },
+            }
         configs[fkey_table]["fkeys"].append(fkey)
 
         physical_forward = base if logical_forward_is_physical else f"{base}_reverse"
@@ -453,7 +470,12 @@ def _schema_payload(schema: DataSchema) -> dict[str, Any]:
             for table in sorted(schema.tables, key=lambda value: value.name)
         ],
         "relations": [
-            asdict(relation) for relation in sorted(schema.relations, key=lambda value: value.name)
+            {
+                key: value
+                for key, value in asdict(relation).items()
+                if key != "weight" or value is not None
+            }
+            for relation in sorted(schema.relations, key=lambda value: value.name)
         ],
     }
 

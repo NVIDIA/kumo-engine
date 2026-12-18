@@ -1924,6 +1924,7 @@ mod tests_resume_phase {
         fs::write(shard.join("offsets.bin"), b"stale").unwrap();
         fs::write(shard.join("edges.bin"), b"stale").unwrap();
         fs::write(shard.join("build_stats.json"), b"{}").unwrap();
+        fs::write(shard.join(diskgraph_index::weighted::WEIGHTED_FILENAME), b"stale").unwrap();
         fs::write(shard.join("keep.bin"), b"keep").unwrap();
         fs::write(root.join("index_metadata.json"), b"{}").unwrap();
         wipe_phase_outputs(root, "index").unwrap();
@@ -1933,6 +1934,7 @@ mod tests_resume_phase {
         assert!(!shard.join("edges.bin").exists());
         assert!(!shard.join("build_stats.json").exists());
         assert!(shard.join("keep.bin").exists());
+        assert!(!shard.join(diskgraph_index::weighted::WEIGHTED_FILENAME).exists());
         assert!(table_dir.join("node_data.ctx").exists());
         assert!(table_dir.join("pk_hash-00000.bin").exists());
         assert!(table_dir.join("pk_data-00000.bin").exists());
@@ -6964,6 +6966,7 @@ struct SortKeyWeightConfig {
     table: String,
     expr: String,
     encoding: WeightEncodingSpec,
+    sampling_index: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -7059,6 +7062,7 @@ fn build_relation_sort_key_config(
             table: w.table.clone(),
             expr: w.expr.clone(),
             encoding,
+            sampling_index: w.sampling_index,
         }
     });
     if width_bits == 0 {
@@ -7104,6 +7108,7 @@ fn build_sort_key_metadata(cfg: &RelationSortKeyConfig) -> EdgeSortKeyMetadata {
                     WeightEncodingKind::Float32 => EdgeSortKeyWeightKind::Float32,
                 },
             },
+            sampling_index: w.sampling_index,
         }),
     }
 }
@@ -13630,7 +13635,12 @@ fn wipe_phase_outputs(root: &Path, phase: &str) -> Result<()> {
                         if shard_output_is_committed(&shard_dir, &commit_path, None, None)? {
                             continue;
                         }
-                        for f in ["offsets.bin", "edges.bin", "build_stats.json"] {
+                        for f in [
+                            "offsets.bin",
+                            "edges.bin",
+                            "build_stats.json",
+                            diskgraph_index::weighted::WEIGHTED_FILENAME,
+                        ] {
                             let p = shard_dir.join(f);
                             if p.exists() {
                                 fs::remove_file(&p)

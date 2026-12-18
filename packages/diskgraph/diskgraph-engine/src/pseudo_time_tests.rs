@@ -51,6 +51,7 @@ fn sample(times: &[u8], fanout: u32, seed: u64, mode: SamplingMode) -> Result<Ve
         &node,
         0,
         &segment,
+        None,
         &spec,
         &[],
         &mut Vec::new(),
@@ -129,7 +130,7 @@ fn missing_fact_ids_are_hidden() {
 #[test]
 fn zero_fanout_does_not_accept_unsupported_weighted_modes() {
     use diskgraph_core::sampling::Weighting;
-    let weighting = Weighting::ExponentialDecay { lambda: 1.0 };
+    let weighting = Weighting::CustomExpression { id: "f".into() };
     for mode in [
         SamplingMode::Weighted {
             weighting: weighting.clone(),

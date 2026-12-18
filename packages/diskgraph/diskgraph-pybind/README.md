@@ -116,13 +116,40 @@ imports no Torch or training modules.
 `RuntimeBatchIterator.with_neighborhoods`. Both APIs retain their existing JSON
 string inputs; the native path passes Rust values without serialization.
 
-`WeightedSampling(weighting, temporal=False)` represents the native `weighted`
-variant; `temporal=True` selects `temporal_weighted`. Weightings are
-`ExponentialDecay(rate)` (per-second rate, native `lambda`),
-`LinearDecay(half_life_seconds)`, or `CustomExpression(id)`. These types describe
-the existing Rust schema and do not enable unsupported engine modes. The current
-engine rejects weighted modes at sampling time. Native validation remains
-authoritative.
+`WeightedSampling()` uses the weight stored by ingest on each physical edge.
+For example, ingest can index the upstream column `events.amount` on the
+reverse foreign key from users to events. Given that index, this function
+samples one event for a user at an inclusive cutoff and returns the ordinary
+edge batches.
+
+```python
+import diskgraph as dg
+import pyarrow as pa
+
+def sample_user_events(index_path, user_id, cutoff_seconds):
+    engine = dg.SamplerEngine(str(index_path), random_seed=17)
+    fanout = dg.FanoutSpec(1, dg.WeightedSampling(), "reject_plan")
+    layer = dg.LayerSpec({"events_owner_to_users_id_reverse": fanout})
+    roots = engine.lookup_node_ids("users", pa.array([user_id]))
+    events = engine.sample(
+        {"users": roots}, dg.SamplingPlan([layer]), fused=False,
+        swap_edge_direction=False, seed_timestamps={"users": [cutoff_seconds]},
+        seed_timestamp_unit=dg.TimeUnit.Seconds,
+    )
+    return [event["batch"] for event in events if event["type"] == "edge"]
+```
+
+An indexed timestamp uses the same cutoff as temporal fanout. Among visible
+edge entries, each draw is proportional to the remaining finite positive
+weights. Entries are sampled without replacement, including when several
+entries lead to the same destination. A missing weight field triggers
+`reject_plan` or `uniform_fallback` according to the relation's policy.
+An all-zero field yields no edges under either policy.
+
+Omitting the weighting selects the stored value. The explicit
+`ExponentialDecay(rate)`, `LinearDecay(half_life_seconds)` and
+`CustomExpression(id)` forms still describe transforms that native fanout
+does not execute. The `temporal` flag retains its existing plan representation.
 
 `lookup_node_ids` and `canonical_node_mask` parse and query one key at a time
 within the supplied Arrow batch. Neither retains a second batch of parsed keys;
