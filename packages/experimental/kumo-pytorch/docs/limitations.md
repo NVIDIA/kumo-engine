@@ -413,6 +413,17 @@ scores convert to the platform's `GraphGradientScore`; there is no converter
 to its per-entity `Subgraph` view, and built-in HeteroGNN explanations aren't
 written to the artifact.
 
+[Faithfulness checks](06-inference-and-serving.md#checking-that-an-explanation-is-faithful)
+(`explain.Faithfulness`) score one anchor per instance and have no
+nearest-hop-first ordering for graph neighborhoods. Units are
+`EditGroup`s, lists of edits you supply; `event_units` gives one per event
+row, and `edit_groups` converts resolved explanation units (visits, days). Removing a unit means applying its
+edits; insertion starts from an anchor with every unit removed. The noise
+column and canaries copy whole Parquet tables into memory and onto disk, and
+only one table per call. Canaries need an integer or string primary key. Retraining on the copies, and deciding how much noise
+attribution or seed disagreement is acceptable, are up to you. The report is
+its own table (`REPORT_SCHEMA`), not an `Explanation` record.
+
 ## Engine support
 
 `DiskGraphEngine` builds indexes from local Parquet files or opens a completed
