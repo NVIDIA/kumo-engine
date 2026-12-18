@@ -125,6 +125,74 @@ validation split before averaging hops and categorical groups. To use the Python
 reference loader, set `future_subgraph_categorical_kl: false`.
 The head-free encoder consumes only historical graph features.
 
+### Preparing and sharing future targets
+
+When SSL anchors share a forecast window, native preparation indexes the FK
+relationships once and reuses terminal reductions across anchors. Eligible
+numeric reductions are batched through the existing DiskGraph index.
+Categorical counts use indexed row lookups and cached histograms across up to
+eight CPU workers. Preparation keeps window-end membership, terminal
+deduplication and training-only categorical vocabularies. Sources with
+multiple SSL cutoffs use the SQLite reference traversal.
+
+Set `runtime.future_target_cache` to a directory writable only by trusted
+runs to share a prepared label bank. Its writers control the cached labels.
+Published bank files are owner-readable and owner-writable only, including
+when the destination directory already exists with broader permissions.
+Reuse requires matching source content, source field
+declarations, anchor IDs and cutoffs, graph parameters, forecast window and
+target options. The seed and optimizer settings can vary when they produce
+the same SSL anchors and target options. Each run fits its normalization and
+categorical vocabulary from its own declared training split. Preparation
+rebuilds unreadable or invalid banks from the source.
+
+### Preparing labels from an existing graph artifact
+
+Use `PreparedFutureSource` when a fixed-window benchmark already has
+normalized Parquet, an anchor file and a DiskGraph snapshot. This reads
+physical row IDs, clocks and normalized FK columns directly. Its local SQLite
+file holds only the selected anchors, their root identities and target data.
+Use verified prepared artifacts and keep the snapshot's Parquet paths and
+timestamps when staging it. Pass the original key columns from the same
+preparation receipt for lexical tie ordering and root identity checks.
+
+```python
+from tfm.data.native_targets import NativeFutureTargets
+from tfm.data.prepared_future_source import PreparedFutureSource
+
+ssl = ("ssl_graph_train", "ssl_graph_validation")
+with PreparedFutureSource(
+    normalized_source,
+    label_work_dir,
+    root=root_table,
+    anchors=prepared_anchor_parquet,
+    splits=ssl,
+    original_keys=original_key_columns,
+    snapshot=prepared_graph_snapshot,
+) as source:
+    with NativeFutureTargets(
+        source,
+        root=root_table,
+        depth=6,
+        fanout=10,
+        horizon_us=forecast_window_us,
+        observed_through_us=source_coverage_us,
+        partition_end_us=ssl_partition_end_us,
+        categorical_kl=True,
+        cache_directory=shared_target_bank_dir,
+    ) as labels:
+        labels.prepare(ssl)
+        transform = labels.fit(ssl[0])
+        batch_targets = labels.normalized(batch_anchors, transform)
+```
+
+Choose the SSL splits from the prepared anchor file. This path supports one
+shared cutoff and the full source view. Use the native reference preparation
+for anchors with multiple cutoffs or source views. If a verified numeric
+0/1 flag should be a categorical target, declare it categorical in the
+prepared source and list its `(table, alias)` in `binary_categorical`.
+The builder checks the original values and uses booleans in the label bank.
+
 ## Schema-agnostic graph encoding
 
 Set `model.composition.granularity.encoder_type: schema_agnostic` in a native

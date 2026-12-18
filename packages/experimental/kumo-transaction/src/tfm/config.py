@@ -813,10 +813,21 @@ class RuntimeConfig(StrictConfig):
     stage: Literal["pretrain", "downstream", "full"] = "full"
     encoder_checkpoint: str | None = None
     """Plain encoder state_dict for a downstream-only graph run."""
+    future_target_cache: str | None = Field(default=None, min_length=1)
+    """Shared directory for native FutureSubgraph label banks."""
     device: str = Field(
         default="cpu",
         description="cpu, cuda, cuda:N, or auto (CUDA when available).",
     )
+
+    @model_serializer(mode="wrap")
+    def _serialize_optional_target_cache(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        result = handler(self)
+        if self.future_target_cache is None:
+            result.pop("future_target_cache", None)
+        return result
 
 
 class RecipeConfig(StrictConfig):
@@ -941,6 +952,12 @@ class RecipeConfig(StrictConfig):
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
         gran = self.model.composition.granularity
+        if self.runtime.future_target_cache is not None and (
+            self.data.loader != "kumo_pytorch"
+            or self.training.objective != "future_subgraph"
+            or self.runtime.stage == "downstream"
+        ):
+            raise ValueError("runtime.future_target_cache requires native FutureSubgraph training")
         if gran.schema_agnostic_fields == "table" and gran.encoder_type != "schema_agnostic":
             raise ValueError("schema_agnostic_fields requires encoder_type: schema_agnostic")
         if gran.encoder_type == "schema_agnostic" and (

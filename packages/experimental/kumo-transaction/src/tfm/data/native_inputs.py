@@ -222,6 +222,7 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
             }
             self._tasks: dict[str, Any] = {}
             self._indexes: dict[str, Any] = {}
+            self.graph_snapshot: Any = None
             self._fitted_directory: Path | None = None
             self._expected_tasks: dict[str, dict[str, str]] = {}
             self._history_state: dict[str, Any] | None = None
@@ -569,6 +570,8 @@ class NativeInputs(AbstractContextManager["NativeInputs"]):
         self.preparation_seconds[f"prepare:{name}"] = time.perf_counter() - started
         if snapshot is None and self.loader_name == "kumo_pytorch":
             self._indexes[schema_key] = SimpleNamespace(index_path=engine.index, id=None)
+        if self.loader_name == "kumo_pytorch" and base_name == "graph" and view == "full":
+            self.graph_snapshot = self._indexes[schema_key]
         started = time.perf_counter()
         task = self.resources.enter_context(
             plan.materialize(

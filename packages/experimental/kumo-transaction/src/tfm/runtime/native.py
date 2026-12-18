@@ -207,6 +207,7 @@ def run_command(
     resolved_device = resolve_device(device or config.runtime.device)
     identity_config = config.model_dump_resolved()
     identity_config["runtime"].pop("device", None)
+    identity_config["runtime"].pop("future_target_cache", None)
     payload = (
         read_checkpoint(out / "model.pt")
         if reuse_checkpoint and command != "train" and (out / "model.pt").is_file()
@@ -350,6 +351,7 @@ def run_command(
         }
         identity_config = config.model_dump_resolved()
         identity_config["runtime"].pop("device", None)
+        identity_config["runtime"].pop("future_target_cache", None)
         future = (
             mode != "sequence"
             and config.training.objective == "future_subgraph"
@@ -371,6 +373,10 @@ def run_command(
                     partition_end_us=utc_us(parse_timestamp(config.data.pretrain_end)),
                     label_delay_us=config.data.label_delay_days * 86_400_000_000,
                     categorical_kl=config.training.future_subgraph_categorical_kl,
+                    snapshot=inputs.graph_snapshot,
+                    cache_directory=Path(config.runtime.future_target_cache)
+                    if config.runtime.future_target_cache is not None
+                    else None,
                 )
             )
             cache.prepare(
