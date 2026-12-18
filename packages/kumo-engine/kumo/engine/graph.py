@@ -57,6 +57,7 @@ import threading
 import time
 import warnings
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -225,7 +226,52 @@ def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
                 continue
             _add_source(table_spec.get('audit_log'))
             _add_source(table_spec.get('snapshots'))
+            _add_source(table_spec.get('scd2'))
     return sorted(set(paths))
+
+
+def _audit_history(history_json: str, graph_config: Mapping[str, Any],
+                   work_dir: Path) -> str:
+    parsed = json.loads(history_json)
+    tables = parsed.get('tables') or {}
+    if not any('snapshots' in spec or 'scd2' in spec
+               for spec in tables.values()):
+        return history_json
+    from diskgraph.history_inputs import scd2_to_audit, snapshots_to_audit
+
+    keys = {
+        table['table_name']: table['pkey']['name']
+        for table in graph_config['tables']
+    }
+    converted = {}
+    for name, spec in tables.items():
+        out_dir = Path(
+            tempfile.mkdtemp(dir=str(work_dir), prefix='history_inputs_'))
+        if 'snapshots' in spec:
+            snapshots = spec['snapshots']
+            if len(snapshots['paths']) != len(snapshots['times']):
+                raise ValueError(
+                    f"history snapshots for {name!r} need one time per path")
+            times = [
+                datetime.fromisoformat(time) for time in snapshots['times']
+            ]
+            spec = {
+                'audit_log':
+                snapshots_to_audit(list(zip(snapshots['paths'], times)),
+                                   keys[name], out_dir)['audit_log']
+            }
+        elif 'scd2' in spec:
+            scd2 = spec['scd2']
+            spec = {
+                'audit_log':
+                scd2_to_audit(scd2['paths'], keys[name], scd2['valid_from'],
+                              scd2['valid_to'], out_dir,
+                              scd2.get('ignore_columns', ()))['audit_log']
+            }
+        converted[name] = spec
+    return json.dumps({
+        **parsed, 'tables': converted
+    }, sort_keys=True, separators=(',', ':'))
 
 
 def _fingerprint_history_files(
@@ -1523,6 +1569,8 @@ class Graph:
                     # `FileNotFoundError` on `_MANIFEST.json` from a real
                     # `Trainer.fit()` without this.
                     predicted = DiskgraphIngestResult.for_index(output_dir)
+                    build_history_json = history_json and _audit_history(
+                        history_json, graph_config, persist_dir)
                     if history_json is not None and history_mode == 'event_table':
                         import diskgraph
                         from kumo_core.diskgraph.ingest import (
@@ -1555,7 +1603,7 @@ class Graph:
                             try:
                                 raw_mat = diskgraph.materialize_event_tables(
                                     json.dumps(base_ingest_config),
-                                    history_json,
+                                    build_history_json,
                                     event_tables_dir,
                                     mem_budget_mb=mem_budget_mb,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
@@ -1614,7 +1662,7 @@ class Graph:
                             try:
                                 raw_report = diskgraph.build_versions(
                                     str(output_dir),
-                                    history_json,
+                                    build_history_json,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
                                     mem_budget_mb=mem_budget_mb,
                                     max_versions_per_node=max_versions_per_node,
