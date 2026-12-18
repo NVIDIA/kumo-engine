@@ -172,7 +172,8 @@ def _require_writable(root: _Root) -> None:
     store = file_store(root.connector,
                        root.location(f'.kumo-write-check-{uuid4().hex}'))
     if store is None:
-        return
+        raise ValueError(f'artifact_root {root.uri("")!r} cannot hold files; '
+                         f'use a file location.')
     filesystem, probe = store
     try:
         if filesystem.type_name == 'local':

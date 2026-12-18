@@ -75,6 +75,8 @@ DISTRIBUTIONS = (
                      ("LICENSE", )),
     DistributionSpec("packages/kumo-gcs/pyproject.toml", "kumo-gcs",
                      ("LICENSE", )),
+    DistributionSpec("packages/kumo-hf/pyproject.toml", "kumo-hf",
+                     ("LICENSE", )),
     DistributionSpec("packages/kumo-pql/pyproject.toml", "kumo-pql",
                      ("LICENSE", )),
     DistributionSpec("packages/kumo-s3/pyproject.toml", "kumo-s3",

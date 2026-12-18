@@ -62,7 +62,11 @@ from kumoapi.source_table import (
     SnowflakeSourceTable,
 )
 
-from kumo.engine._local_schema import GraphDefinition, LocalSourceTableType
+from kumo.engine._local_schema import (
+    GraphDefinition,
+    HFSourceTable,
+    LocalSourceTableType,
+)
 from kumo.engine._scratch import fingerprint
 from kumo.engine.table import Table
 
@@ -93,6 +97,8 @@ def _source_table_name(source_table: LocalSourceTableType) -> str:
     """
     if isinstance(source_table, LocalFileSourceTable):
         return 'file.local.' + fingerprint(source_table.path.encode())
+    if isinstance(source_table, HFSourceTable):
+        return 'hf.hub.' + _escape_dots(source_table.uri)
     if isinstance(source_table, SnowflakeSourceTable):
         return '.'.join(
             _escape_dots(part)
