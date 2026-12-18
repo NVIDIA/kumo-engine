@@ -925,6 +925,8 @@ def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
     audit_file.write_bytes(b'v2-modified')
     entries2, unknown2 = _fingerprint_history_files(spec)
     assert not unknown2 and entries2 != entries1
+    scd2_spec = {'tables': {'t': {'scd2': {'paths': [str(audit_file)]}}}}
+    assert _fingerprint_history_files(scd2_spec) == (entries2, False)
 
     remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
     _, unknown_remote = _fingerprint_history_files(remote_spec)
