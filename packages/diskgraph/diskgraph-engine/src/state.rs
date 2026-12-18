@@ -322,6 +322,13 @@ impl SamplingState {
         }
     }
 
+    pub(crate) fn clear_raw_edges(&mut self) {
+        let per_buffer = RESET_THRESHOLD / self.raw_edges.len().max(1);
+        for v in &mut self.raw_edges {
+            clear_and_cap(v, per_buffer);
+        }
+    }
+
     fn reset(&mut self) {
         // Recurse into type states
         for state in self.type_states.values_mut() {
@@ -333,10 +340,7 @@ impl SamplingState {
         self.stats.reset();
         self.seed_slot_base.clear();
         self.seed_slots = 0;
-        let per_buffer = RESET_THRESHOLD / self.raw_edges.len().max(1);
-        for v in &mut self.raw_edges {
-            clear_and_cap(v, per_buffer);
-        }
+        self.clear_raw_edges();
         let cs = &mut self.commit_scratch;
         clear_and_cap(&mut cs.bounds, RESET_THRESHOLD);
         clear_and_cap(&mut cs.cursor, RESET_THRESHOLD);
