@@ -89,9 +89,10 @@ trainer, and `predict` runs against an explicitly rebuilt graph snapshot (see St
 - Choose the predictive problem, target, horizon, graph, or tuning for the user — refuse and name
   the minimum inputs needed
 - Join, clean, deduplicate, aggregate, create labels, or transform data **as model input**.
-  Diagnostic scalar aggregates during preflight — reported as proposal evidence, never written and
-  never fed to training — are not this; they exist so a key can be checked before it silently
-  discards rows
+  Diagnostic scalar aggregates during preflight or in a notebook's read-only check cell — reported
+  as evidence, never written and never fed to training — are not this; they exist so a key or a
+  link can be checked before it silently discards rows, and an interval checked for rows that end
+  before they start
 - Search for, rank, or curate tables by business relevance
 - Retry or resume jobs, or keep state across sessions. The one execution the agent performs is
   Step 3, and only when the user asks.
@@ -178,7 +179,9 @@ preflight inside it.
 Present the graph proposal — seeds, tables,
 primary keys, time columns, links, `table_mode: all-connected [default]` — each line tagged
 `[supplied]` / `[declared]` / `[inferred]` / `[inferred, unverified]` / `[default]`. A semantic
-view is resolved by `accept/semantic_view.md`, read only for a semantic view. If the user asked for embeddings, say they are included. **Stop and wait for confirmation.**
+view is resolved by `accept/semantic_view.md`, read only for a semantic view. If the user asked for embeddings, say they are included. Every time column carries
+its reason and the table's other timestamp columns; a table with several asks which one is the
+event time (`accept/preflight.md` §4). **Stop and wait for confirmation.**
 User-supplied values take precedence over inferred ones.
 
 **Mandatory column-availability pass.** Before presenting the graph, decide the selected columns
@@ -188,6 +191,17 @@ for every included table and add an `Excluded columns` section to the proposal.
   candidate feature whose value is determined only after that time: the interval's eventual
   endpoint, its realized duration, or a summary of the completed interval. At the row timestamp
   those values are future information. Decide by semantic role, never by matching column names.
+- For a query with a time window, flag every **current-state attribute**: a column on a
+  one-row-per-entity table that describes a state the entity can move in and out of (status,
+  plan, tier, stage, active or closed flag, current balance), when the table has no time column
+  recording when that value took effect and no end-time column. A creation or signup date does not
+  count: it dates the row, not the value. Such a column holds only today's value, so every past
+  anchor in training sees today's state — leakage when the state follows the outcome (a status
+  set by recent activity, for a churn or activity target). Fixed traits (birth year, signup
+  channel) are not flagged. List each under a `Flagged columns` section as
+  `<table>.<column> — current-state attribute, <row count> rows, no history [inferred]` and ask
+  whether its past values exist, for example as a history table with a time column. Flag only:
+  it stays selected unless the user chooses to leave it out or supplies the history.
 - Separate the target column from columns derived from it; both rules apply at once.
   - The target column itself **always stays** in the positional column list. The query references
     it by name, so dropping it fails with a missing column.
@@ -207,6 +221,16 @@ Carry the confirmed exclusion set into code generation: a table with any exclusi
 with an explicit positional column list, because omitting it silently restores every source
 column.
 
+**Column types.** `infer_metadata()` types each column from its name, its physical type and its
+sampled values (`kumoai-reference/references/graph_construction.md` *How a semantic type is
+inferred*), and those rules can contradict what a column means. Add a `Column types` section to
+the proposal with one line for every selected non-key column a rule there matches: the type Kumo
+will give it, the rule behind it, and the type its meaning calls for. Where the two differ, the
+choice is the user's, at this gate; the notebook declares the confirmed type with
+`with_column(...)`. A type confirmed here is a declaration, like a foreign key's `ID` — not a
+change made to silence a data message (`kumoai-reference/references/troubleshooting_signals.md`
+§1a).
+
 **Assert what preflight could not find.** The proposal must state these explicitly rather than
 leaving them unmentioned, because each one changes whether the task is expressible:
 
@@ -217,6 +241,8 @@ leaving them unmentioned, because each one changes whether the task is expressib
   conclude from a failed heuristic that the table must be an event or fact table.
 - a time-ranged target whose referenced table has no usable time column — say so, and say what
   would make the task expressible. A timestamp on another table does not repair the target.
+- two links from one table to the same table — name the pair and ask which direction the user
+  wants (`accept/preflight.md` §6). Proposing both without comment is not a confirmation of both.
 
 | Condition | Transition |
 |---|---|
@@ -263,6 +289,16 @@ for a destination, APPEND (`kumoai-reference/references/outputs.md`). If the che
 say that instead. The approval covers the confirmed population name only: the notebook carries it
 as `POPULATION_CONFIRMED` and stops before staging if the name it would replace differs
 (`kumoai-reference/references/kumo_finetuning_sdk.md` §7.1).
+
+**Check every value the user's words put in a condition against its column's type.** Take the
+type from the catalog (preflight). A number compared with a text column (`= 1` on a TEXT
+column), a quoted value compared with a numeric one (`= '5'`), a quoted date, or a word compared
+with a boolean is a type mismatch between the request and the data, not a formatting detail: as
+written the query is refused or matches nothing (`kumoai-reference/references/pql_writing.md`,
+*Gotchas* 14). Never re-quote or cast the value silently. Put it on its own line in the
+restatement — `Type mismatch: <table>.<column> is <column type>; the request compares it with
+<value> (<value type>)` — with the two fixes: rewrite the value in the column's type (`'1'`,
+`5`), or change the column's type in the source. Say which one the Outcome line uses, and ask.
 
 | Condition | Transition |
 |---|---|
@@ -338,12 +374,18 @@ in the same or a later turn. Then, per `kumoai-reference/references/kumo_finetun
 - Report the outcome: the training metrics, or the exception and the cell that raised it
 - **Read what Kumo said about the data first.** A warning or error about the data — duplicate
   primary keys, a foreign key that matched few rows, invalid values read as null, a float or
-  mismatched key, an empty training table — leads the report, with the table, column and count,
-  and the decision goes to the user: fix the source, change the key or link, or accept the loss.
+  mismatched key, an empty training table, a nonzero count from a read-only check cell such as
+  entities whose history is cut off by sampling or rows whose interval ends before it starts — or a
+  link check line with unmatched rows (`hosts/<host>/runtime.md`, where it has one) leads the
+  report, with the table, column and count, and the decision goes to the user: fix the source,
+  change the key or link, or accept the loss.
   A run that finished is not a success until they have decided. Never change the data, a column's
   type or the query to make such a message go away
   (`kumoai-reference/references/troubleshooting_signals.md` §1a). A failure that is not about the
   data — an import, a misspelled argument — is the code's: fix it and run again
+- **Quote every read-only check cell's printed result** in the report, by table and column, even
+  a zero: a count the run printed and the report left out is a finding the user never saw. For a list
+  held in a string, that is its resolved `stype` and the separator Kumo split on
 - Let the notebook's own predict step run; predictions land at the confirmed destination — **the
   name is written verbatim**, no suffix, no case change; report it in the destination's own
   form (`DB.SCHEMA.TABLE`, or a path)

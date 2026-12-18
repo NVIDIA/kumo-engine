@@ -92,7 +92,22 @@ Before returning code:
   exclusions.
 - If the active host adapter restricts a semantic type, confirm the generated code includes the
   adapter's runtime type guard before `graph.snapshot()`.
+- For a temporal task, the notebook runs the sampled-history check from
+  `kumoai-reference/references/troubleshooting_signals.md` §2 (*far more events than the model
+  samples*) before `graph.snapshot()`, read-only, through the host's own SQL session
+  (`kumoai-reference/references/kumo_finetuning_sdk.md` §3.3), never the Kumo connector, and
+  prints each table, the number kept and the count. It reports; it never filters or aggregates.
+- For every interval the graph gate named but preflight did not count, including one whose end column was excluded as a feature
+  (`kumo-data-science/accept/preflight.md` §5), the notebook counts the rows that end before they
+  start, read-only, before `graph.snapshot()` — through the host's own SQL session
+  (`kumoai-reference/references/kumo_finetuning_sdk.md` §3.3), never the Kumo connector — and
+  prints the table, both columns and the count. It reports; it never filters.
 - Confirm that the output table in the generated code matches the output location from the original request.
+- In every read-only check cell, quote each table and column name exactly as preflight listed
+  it (`"orders"`, `"delivered_date"`): Snowflake upper-cases an unquoted name, and a lower-case
+  table then "does not exist or not authorized". When a check cell fails, fix the cell and keep
+  it; never remove a check to get the notebook through. Its printed result is what the report
+  leads with.
 - Check against known error patterns in `kumoai-reference/references/troubleshooting_signals.md`.
 
 ---
