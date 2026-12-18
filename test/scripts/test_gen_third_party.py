@@ -10,7 +10,7 @@ import json
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from scripts import gen_third_party as notice
@@ -163,6 +163,50 @@ class ThirdPartyNoticeTest(unittest.TestCase):
                 inventory, root, artifact_ids=["fat-wheel-bundled-python"])
             self.assertTrue(any("bundled wheel missing for sample"
                                 in error for error in errors), errors)
+
+    def test_cli_wheel_validation_uses_the_callers_artifacts(self) -> None:
+        engine_artifacts = ("diskgraph-extension", "diskgraph-ingest",
+                            "kumo-core-bundled-source")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wheels = root / "wheels"
+            wheels.mkdir()
+            components = root / "components.tsv"
+            rows = []
+            for name, classification in (("kumo_core", "kumo-first-party"),
+                                         ("diskgraph", "diskgraph-native")):
+                wheel = wheels / f"{name}-1.0-py3-none-any.whl"
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    archive.writestr(f"{name}-1.0.dist-info/METADATA",
+                                     f"Name: {name}\nVersion: 1.0\n")
+                rows.append(f"{wheel.name}\t{classification}\tlocal build\n")
+            components.write_text("".join(rows), encoding="utf-8")
+            output = root / "THIRD-PARTY.txt"
+
+            def run(*args: str) -> tuple[int, str]:
+                argv = [f"--wheels={wheels}", f"--components={components}"]
+                for artifact in engine_artifacts:
+                    argv.extend(("--artifact", artifact))
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    result = notice.main([*argv, *args])
+                return result, stderr.getvalue()
+
+            self.assertEqual(run("--output", str(output)), (0, ""))
+            # A selected artifact's Python component must be bundled; the
+            # backend ANTLR runtime is not.
+            for mode in ("--output", "--check"):
+                with self.subTest(mode=mode):
+                    result, stderr = run("--artifact", "backend-antlr4-runtime",
+                                         mode, str(output))
+                    self.assertEqual(result, 2, stderr)
+                    self.assertIn(
+                        "bundled wheel missing for antlr4-python3-runtime 4.9.3",
+                        stderr)
+
+    def test_license_expression_rejects_wheel_validation(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            notice.parse_args(["--wheels", ".", "--license-expression"])
 
     def test_fat_wheel_license_expression_covers_selected_components(
             self) -> None:
