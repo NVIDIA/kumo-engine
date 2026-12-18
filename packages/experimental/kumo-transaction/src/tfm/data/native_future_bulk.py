@@ -172,10 +172,14 @@ def _categories(
     *,
     binary: bool = False,
 ) -> tuple[np.ndarray, tuple[str, ...]]:
-    # Encode once across chunks, retaining the reference builder's string values.
-    values: Any = column.combine_chunks()
-    if pa.types.is_dictionary(values.type):
-        values = values.dictionary_decode()
+    # Encode chunks before concatenating indices. UTF-8 data may exceed the
+    # 32-bit offsets of one StringArray even when every input chunk is valid.
+    dtype = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+    values: Any = column
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+        values = column.cast(pa.large_string())
+    elif pa.types.is_dictionary(column.type):
+        values = column.cast(dtype)
     if binary and not pa.types.is_boolean(values.type):
         if not (pa.types.is_integer(values.type) or pa.types.is_floating(values.type)):
             raise ValueError(
@@ -187,7 +191,7 @@ def _categories(
         if len(observed) and not pc.all(known).as_py():
             raise ValueError("Prepared binary categorical fields require finite values in {0, 1}")
         values = pc.cast(values, pa.bool_())
-    encoded = values.dictionary_encode()
+    encoded = values.dictionary_encode().unify_dictionaries().combine_chunks()
     words = tuple(str(value) for value in encoded.dictionary.to_pylist())
     return encoded.indices.fill_null(-1).to_numpy(), words
 
