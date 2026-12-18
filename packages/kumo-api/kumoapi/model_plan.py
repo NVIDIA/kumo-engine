@@ -1409,8 +1409,9 @@ class GraphTransformerModelPlan(MessagePassingModelPlan):
     r"""Configuration parameters that define how the Kumo graph transformer
     model is architected.
 
-    .. note::
-        Graph Transformer is supported for only node prediction tasks.
+    .. warning::
+        Graph Transformer is not supported. Plans that include it fail
+        validation. Use :class:`GNNModelPlan` instead.
 
     :ivar channels: (``list[int]``) A list of potential dimension of layers in
         the graph transformer model
@@ -1480,12 +1481,12 @@ class ModelArchitecturePlan(PlanMixin):
     `Kumo documentation <https://docs.kumo.ai/docs/advanced-operations
     #model-architecture>`_ for more information.
 
-    :ivar model: (``list[GNNModelPlan | GraphTransformerModelPlan]``) A list of
+    :ivar model: (``list[GNNModelPlan]``) A list of
         models to use. (*default:* ``[GNNModelPlan(...)]``).
         **Supported Task Types:** All
 
     :ivar channels: (``list[int]``) Deprecated in favor of ``channels`` in
-        :class:`GNNModelPlan` and :class:`GraphTransformerModelPlan`. A list of
+        :class:`GNNModelPlan`. A list of
         potential dimension of layers in the graph neural network model
         (*default:* ``[64, 128, 256]``).
         **Supported Task Types:** All
