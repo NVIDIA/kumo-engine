@@ -18,7 +18,7 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [Artifacts and serving](artifacts-and-serving.md) | Saving and loading fitted state, model weights, serving from caller-supplied rows, what-if variants of one request, and baselines for explanations. |
 | [Object-linked authoring (experimental)](authoring.md) | `kumo.pytorch.build` links declarations through Python objects and lowers them to the ordinary `DataLoaderSpec`. It is experimental: names and arguments may change. |
 | [Example datasets](datasets.md) | Seeded synthetic datasets with planted signals, used by the example notebooks. |
-| [Model adapters for explanations](explain.md) | `kumo.pytorch.explain`: the protocol explainers call a model through, adapters for user and reference models, and bridges to Captum and SHAP that map attributions back to source rows. |
+| [Model adapters and explanation records](explain.md) | `kumo.pytorch.explain`: the protocol explainers call a model through, adapters for user and reference models, bridges to Captum and SHAP that map attributions back to source rows, and the records explanations are saved as. |
 
 ## Symbols
 
@@ -206,3 +206,8 @@ The [guide](../README.md) explains the concepts in order. The behavior spec, wit
 | [`MaskFunction`](explain.md#maskfunction) | `kumo.pytorch.explain` | The model on one sample as a function of which of its input elements are kept. |
 | [`captum_attribute`](explain.md#captum_attribute) | `kumo.pytorch.explain` | Run a Captum attribution method on the adapter's embeddings and `decode` the result. |
 | [`shap_attribute`](explain.md#shap_attribute) | `kumo.pytorch.explain` | Kernel SHAP over one sample's input elements, through `MaskFunction`. |
+| [`Explanation`](explain.md#explanation) | `kumo.pytorch.explain` | One explanation: of one anchor's output by one method, or global. |
+| [`Attribution`](explain.md#attribution) | `kumo.pytorch.explain` | One player's attribution, keyed by where it comes from. |
+| [`Explanations`](explain.md#explanations) | `kumo.pytorch.explain` | A list of `Explanation` records that writes to Parquet and JSON and reads back equal. |
+| [`ModelIdentity`](explain.md#modelidentity) | `kumo.pytorch.explain` | The model an explanation explains: its artifact, contract, weights and package version. |
+| [`weights_fingerprint`](explain.md#weights_fingerprint) | `kumo.pytorch.explain` | SHA-256 of a model's `state_dict()`: names, dtypes, shapes and bytes, in name order. |

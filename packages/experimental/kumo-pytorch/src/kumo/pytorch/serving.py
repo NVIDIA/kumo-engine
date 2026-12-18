@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 import pyarrow as pa
@@ -140,6 +140,7 @@ class ServingAssembler:
             table.name: dict(table.columns or {}) for table in contract.schema.tables
         }
         self._keys = {table.name: table.primary_key for table in contract.schema.tables}
+        self._budget: tuple[SampleRequest, int | None] | None = None  # set while explaining
 
     def assemble(
         self,
@@ -149,6 +150,8 @@ class ServingAssembler:
         batch_size: int | None = None,
         seed: int = 0,
         provenance: bool = False,
+        explain: Callable[..., Any] | None = None,
+        explain_budget: int | None = None,
     ) -> list[Batch]:
         """Inference batches for ``requests``, built only from the supplied ``rows``.
 
@@ -167,12 +170,47 @@ class ServingAssembler:
         :param seed: the seed batch inference used, for seeded graph sampling.
         :param provenance: add `Provenance` naming the supplied row behind each
             event, by primary key or, for a keyless table, its index in ``rows``.
+        :param explain: called as ``explain(self, rows, request, budget)`` once
+            per request, after the batches are built; it returns an
+            `kumo.pytorch.explain.Explanation` (or ``None``), added to each
+            batch's metadata as ``explanations``, one per sample. It may call
+            `perturb` on ``rows``.
+        :param explain_budget: variants each request's ``explain`` may build
+            through `perturb`; ``None`` for no limit. A call past it is refused.
         """
 
         if not requests:
             raise ValueError("serving needs at least one request")
         tables = self._tables(rows)
         self._require_entities(tables, requests)
+        batches = self._assemble(tables, requests, batch_size, seed, provenance)
+        if explain is None:
+            return batches
+        if explain_budget is not None and explain_budget < 0:
+            raise ValueError("explain_budget must be at least 0")
+        explanations = []
+        for request in requests:
+            self._budget = (request, explain_budget)
+            try:
+                explanations.append(explain(self, rows, request, explain_budget))
+            finally:
+                self._budget = None
+        out, start = [], 0
+        for batch in batches:
+            end = start + batch.batch_size
+            metadata = {**batch.metadata, "explanations": explanations[start:end]}
+            out.append(dataclasses.replace(batch, metadata=metadata))
+            start = end
+        return out
+
+    def _assemble(
+        self,
+        tables: dict[str, list[dict[str, ServingValue]]],
+        requests: Sequence[SampleRequest],
+        batch_size: int | None,
+        seed: int,
+        provenance: bool,
+    ) -> list[Batch]:
         source = InMemorySource(self.contract.schema, tables)
         try:
             return list(
@@ -279,6 +317,7 @@ class ServingAssembler:
 
         units = checked_units(self.contract, units)
         checked = _checked(self.contract, anchors, units)
+        self._spend(sum(len(edits) for edits in checked))
         tables = self._tables(rows)
         self._require_entities(tables, [request for request, _ in anchors])
         base = self._base(tables)
@@ -293,6 +332,20 @@ class ServingAssembler:
             seed=seed,
             units=units,
         )
+
+    def _spend(self, variants: int) -> None:
+        """Count ``variants`` against the budget of the request being explained, if any."""
+
+        budget = self._budget
+        if budget is None or budget[1] is None:
+            return
+        explained, left = budget
+        if variants > left:
+            raise ValueError(
+                f"explaining request {explained.sample_id!r} would build {variants} more "
+                f"variants, past its explain_budget ({left} left)"
+            )
+        self._budget = (explained, left - variants)
 
     def units(
         self,

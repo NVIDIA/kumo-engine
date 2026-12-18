@@ -19,6 +19,7 @@ class Artifact(
     output_schema: Mapping[str, Any],
     manifest: Mapping[str, Any],
     background: Background | None = None,
+    explanations: Any = None,
 )
 ```
 
@@ -36,6 +37,7 @@ disk, equal to the writing task's.
 - `output_schema`: the task's output schema as written.
 - `manifest`: the manifest as written, without its file digests.
 - `background`: a `Background` sample of fit-split anchors, or `None`. It is outside every fingerprint, so adding one leaves weights valid.
+- `explanations`: `Explanations` written for this artifact, or `None`. Outside every fingerprint, like `background`.
 
 #### `Artifact.with_background`
 
@@ -44,6 +46,17 @@ Artifact.with_background(background: Background) -> Artifact
 ```
 
 This artifact with `background` (from `Task.background`) stored beside it.
+
+#### `Artifact.with_explanations`
+
+```python
+Artifact.with_explanations(explanations: Any) -> Artifact
+```
+
+This artifact with `explanations` stored beside it.
+
+`explanations` are `kumo.pytorch.explain.Explanation` records; records
+written for another artifact or contract are refused.
 
 #### `Artifact.save`
 
@@ -59,9 +72,11 @@ Files: `contract.json`; `fitted-state.json` (fitted values, the
 fingerprints the state was fitted for, and the `fit` record);
 `task.json` (fingerprints and output schema); `manifest.json`
 (summaries, fingerprints and digests); with a background,
-`background.json`. Saving over an earlier artifact removes its
-`background.json` when this one has none; other files are left alone.
-The digests catch files not written together; they are not a signature.
+`background.json`; with explanations, `explanations/records.parquet`
+(`Explanations.write_parquet`). Saving over an earlier artifact removes
+its `background.json` and explanations when this one has none; other
+files are left alone. The digests catch files not written together;
+they are not a signature.
 
 #### `Artifact.load`
 
@@ -79,7 +94,7 @@ contract's declared encodings.
 
 **Raises**
 
-- `FileNotFoundError`: when one of the four files is missing, or the `background.json` the manifest records.
+- `FileNotFoundError`: when one of the four files is missing, or the `background.json` or explanations the manifest records.
 - `ValueError`: naming the file and, where it applies, the field: a digest mismatch, or a manifest without digests; state fitted for another contract; target state for other targets; state that does not serialize back exactly, or an ID space numbering other IDs than its members produce; `manifest.json` or `task.json` disagreeing with the contract and state.
 
 ### `FittedState`
@@ -245,6 +260,8 @@ ServingAssembler.assemble(
     batch_size: int | None = None,
     seed: int = 0,
     provenance: bool = False,
+    explain: Callable[..., Any] | None = None,
+    explain_budget: int | None = None,
 ) -> list[Batch]
 ```
 
@@ -264,6 +281,8 @@ request whose entity (or candidate) has no row. A table or column
 - `batch_size`: samples per batch; defaults to all requests in one, which a token budget in the contract can still split.
 - `seed`: the seed batch inference used, for seeded graph sampling.
 - `provenance`: add `Provenance` naming the supplied row behind each event, by primary key or, for a keyless table, its index in `rows`.
+- `explain`: called as `explain(self, rows, request, budget)` once per request, after the batches are built; it returns an `kumo.pytorch.explain.Explanation` (or `None`), added to each batch's metadata as `explanations`, one per sample. It may call `perturb` on `rows`.
+- `explain_budget`: variants each request's `explain` may build through `perturb`; `None` for no limit. A call past it is refused.
 
 #### `ServingAssembler.perturb`
 

@@ -1029,6 +1029,125 @@ For the reference architectures in `kumo.pytorch.architectures`,
 `explain.for_architecture(model, architecture.adapt)` builds the adapter. See
 [the API reference](api/explain.md) for candidate scores and the rest.
 
+### Explanation records
+
+`explain.Explanation` is one result in a fixed format: the anchor, the output,
+the method and its parameters, the prediction, one `Attribution` per player
+(keyed by table, key, column and time, or by unit, label and the unit's source
+keys), the baselines and unit definitions used, and `ModelIdentity`: the
+artifact, contract and weights fingerprints and the kumo-pytorch version. The
+weights fingerprint is optional, since an adapter needs only `score` and a model
+served elsewhere has no `state_dict` to hash; pass the weights whenever you have
+them, and a record without them fails `Explanations.check(artifact, weights)`. For
+an additive method, `residual` is the prediction minus the baseline score
+minus the attributions. Here are Shapley values with the weeks above as
+players, computed exactly from all 32 coalitions in one `perturb` call:
+
+```python
+import itertools
+import math
+
+identity = explain.ModelIdentity.of(explained, model.state_dict())
+
+
+def shapley_over_weeks(server, rows, request, budget=None):
+    weeks = server.units(rows, request, units=units).of("week")
+    n = len(weeks)
+    coalitions = [kept for size in range(n + 1) for kept in itertools.combinations(range(n), size)]
+    if budget is not None and len(coalitions) > budget:
+        return None  # more players than this request's budget allows
+    variants = [
+        [kp.RemoveUnit("week", weeks[i].label) for i in range(n) if i not in kept]
+        for kept in coalitions
+    ]
+    (batch,) = server.perturb(rows, request, variants, units=units)
+    value = dict(zip(coalitions, adapter.score(batch)[1:, 0].tolist()))
+
+    def shapley(i):
+        return sum(
+            math.factorial(len(kept))
+            * math.factorial(n - len(kept) - 1)
+            / math.factorial(n)
+            * (value[tuple(sorted((*kept, i)))] - value[kept])
+            for kept in coalitions
+            if i not in kept
+        )
+
+    return explain.Explanation(
+        method="shapley",
+        identity=identity,
+        attributions=[
+            explain.Attribution.of_unit(week, shapley(i)) for i, week in enumerate(weeks)
+        ],
+        parameters={"coalitions": len(coalitions), "score": "logit"},
+        sample_id=request.sample_id,
+        entity_id=request.entity_id,
+        as_of_time=request.as_of_time,
+        output="active",
+        prediction=value[tuple(range(n))],
+        baseline_score=value[()],
+        additive=True,
+        units={"week": units["week"]},
+    )
+
+
+record = shapley_over_weeks(server, user_3, request)
+print(f"logit {record.prediction:+.3f}, no weeks {record.baseline_score:+.3f}")
+for week in record.attributions:
+    print(f"{week.label:%Y-%m-%d} {week.value:+.3f} purchases {list(week.keys)}")
+print("additive:", abs(record.residual) < 1e-6)
+```
+
+<!-- test: output -->
+```text
+logit +0.604, no weeks +7.129
+1969-12-29 +0.933 purchases [2]
+1970-01-12 -1.775 purchases [3, 4, 5]
+1970-01-19 -2.274 purchases [6, 7, 8, 9]
+1970-01-26 -1.391 purchases [10, 11]
+1970-02-02 -2.016 purchases [12, 13]
+additive: True
+```
+
+The weeks add up to the gap between the score and the score with no purchases
+at all, which this model never saw in training and scores high.
+
+`Artifact.with_explanations` stores records in the artifact: `save` writes
+them to `explanations/records.parquet`, covered by the manifest's digests,
+and `load` reads them back, refusing a changed file or records written for
+another artifact. `explain.Explanations` also writes Parquet and JSON on its
+own, and reads both back equal, keys keeping their types. A global result, such
+as permutation importance, uses the same record with `scope="global"`, no
+anchor, and attributions keyed by column, table or unit:
+
+```python
+explained.with_explanations([record]).save(workdir / "explained")
+reloaded = kp.Artifact.load(workdir / "explained").explanations
+print(reloaded[0] == record, reloaded.to_arrow().num_rows)
+print(explain.Explanations.from_json(reloaded.to_json()) == reloaded)
+```
+
+<!-- test: output -->
+```text
+True 1
+True
+```
+
+Serving returns explanations with the scores when `assemble` is given an
+`explain` callable. It runs once per request, after the batch is built, and
+may build at most `explain_budget` variants through `perturb`; the records go
+in the batch's metadata, one per sample:
+
+```python
+(batch,) = server.assemble(user_3, [request], explain=shapley_over_weeks, explain_budget=64)
+print(batch.metadata["explanations"] == [record])
+```
+
+<!-- test: output -->
+```text
+True
+```
+
 ## Pitfalls
 
 ### Fetching only the newest 8 purchases

@@ -295,11 +295,11 @@ DATASETS_PAGE = Page(
 
 EXPLAIN_PAGE = Page(
     file="explain.md",
-    title="Model adapters for explanations",
+    title="Model adapters and explanation records",
     intro=(
         "`kumo.pytorch.explain`: the protocol explainers call a model through, adapters for "
-        "user and reference models, and bridges to Captum and SHAP that map attributions back "
-        "to source rows."
+        "user and reference models, bridges to Captum and SHAP that map attributions back "
+        "to source rows, and the records explanations are saved as."
     ),
     module="kumo.pytorch.explain",
     symbols=(),
