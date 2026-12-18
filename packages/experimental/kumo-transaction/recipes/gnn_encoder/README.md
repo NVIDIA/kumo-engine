@@ -137,6 +137,8 @@ multiple SSL cutoffs use the SQLite reference traversal.
 
 Set `runtime.future_target_cache` to a directory writable only by trusted
 runs to share a prepared label bank. Its writers control the cached labels.
+Published bank files are owner-readable and owner-writable only, including
+when the destination directory already exists with broader permissions.
 Reuse requires matching source content, source field
 declarations, anchor IDs and cutoffs, graph parameters, forecast window and
 target options. The seed and optimizer settings can vary when they produce

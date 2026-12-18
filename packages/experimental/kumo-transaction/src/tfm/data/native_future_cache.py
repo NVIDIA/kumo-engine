@@ -80,6 +80,9 @@ class FutureTargetBank:
         # Readers see either the old complete artifact or the new complete artifact.
         with TemporaryDirectory(prefix=".future-targets-", dir=self.path.parent) as directory:
             staging = Path(directory) / "targets.sqlite"
+            # An existing cache directory may be public; protect the artifact
+            # itself before SQLite writes any source-derived labels into it.
+            staging.touch(mode=0o600, exist_ok=False)
             with self._attached(db, str(staging)):
                 db.execute("CREATE TABLE future_archive.bank_identity (identity TEXT PRIMARY KEY)")
                 db.execute("INSERT INTO future_archive.bank_identity VALUES (?)", (self.key,))
