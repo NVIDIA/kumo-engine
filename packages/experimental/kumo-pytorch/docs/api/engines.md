@@ -298,6 +298,7 @@ class DiskGraphEngine(
     random_seed: int | None = 0,
     num_shards: int = 1,
     encoder_cutoffs: Sequence[str | int | datetime | date | None] = (),
+    defer_row_encoding: bool = False,
 )
 ```
 
@@ -342,6 +343,7 @@ describe the engine's storage; they are not constructor selectors.
 - `num_threads`: native sampling threads.
 - `random_seed`: native uniform-neighbor sampling seed; defaults to zero. `None` uses fresh randomness. A fixed seed repeats selections for the same index and sampling plan across epochs. This is independent of the seed used by `Task.batches` for anchor shuffling. Rebuilding an index can change selections because native sampling uses physical node IDs.
 - `num_shards`: index shards.
+- `defer_row_encoding`: Attach row values after building graph edges in a fresh local Parquet base index. Defaults to ordinary ingestion. Requires column statistics to be off.
 - `encoder_cutoffs`: `encoder_cutoff` values whose column statistics an ingest computes.
 
 #### `DiskGraphEngine.from_snapshot`

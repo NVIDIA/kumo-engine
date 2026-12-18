@@ -268,6 +268,8 @@ class DiskGraphEngine:
         seed used by ``Task.batches`` for anchor shuffling. Rebuilding an index
         can change selections because native sampling uses physical node IDs.
     :param num_shards: index shards.
+    :param defer_row_encoding: Attach row values after building graph edges in a fresh local
+        Parquet base index. Defaults to ordinary ingestion. Requires column statistics to be off.
     :param encoder_cutoffs: ``encoder_cutoff`` values whose column statistics an ingest computes.
     """
 
@@ -282,6 +284,7 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        defer_row_encoding: bool = False,
     ):
         self._initialize(
             managed_paths(),
@@ -289,6 +292,7 @@ class DiskGraphEngine:
             random_seed=random_seed,
             num_shards=num_shards,
             encoder_cutoffs=encoder_cutoffs,
+            defer_row_encoding=defer_row_encoding,
         )
 
     def _initialize(
@@ -299,6 +303,7 @@ class DiskGraphEngine:
         random_seed: int | None = 0,
         num_shards: int = 1,
         encoder_cutoffs: Sequence[str | int | dt.datetime | dt.date | None] = (),
+        defer_row_encoding: bool = False,
         binding: IndexBinding | None = None,
     ) -> None:
         if isinstance(encoder_cutoffs, str):
@@ -314,6 +319,7 @@ class DiskGraphEngine:
             raise ValueError("random_seed must be None or an unsigned 64-bit integer")
         self.random_seed = random_seed
         self.num_shards = num_shards
+        self.defer_row_encoding = defer_row_encoding
         self.encoder_cutoffs = tuple(
             dict.fromkeys(cutoff_nanos(value) for value in encoder_cutoffs)
         )
@@ -550,6 +556,7 @@ class DiskGraphEngine:
             num_shards=self.num_shards,
             num_threads=self.num_threads,
             column_stats=(column_stats, self.encoder_cutoffs) if ingests else None,
+            defer_row_encoding=self.defer_row_encoding,
             index_build_id=self.index_build_id,
         )
         return DiskGraphSource(

@@ -843,6 +843,27 @@ fn add_column_json(map: &mut serde_json::Map<String, JsonValue>, name: &str, val
 }
 
 impl FileColStats {
+    pub(crate) fn merge_into(mut self, merged: &mut Option<Self>) {
+        match merged {
+            Some(total) => total.merge(&mut self),
+            None => *merged = Some(self),
+        }
+    }
+
+    pub(crate) fn take_category_counts(&mut self) -> Option<Arc<TableCategoryCounts>> {
+        self.cat_shared.take()
+    }
+
+    pub(crate) fn for_worker(
+        columns: &[ColumnSpec],
+        categories: Option<&Arc<TableCategoryCounts>>,
+    ) -> Self {
+        match categories {
+            Some(counts) => Self::new_with_categories(columns, Arc::clone(counts)),
+            None => Self::new(columns),
+        }
+    }
+
     /// Create a new observer for a file. No category count collection.
     ///
     /// `columns` supplies the per-column `semantic_type`, `ingested_dtype`,

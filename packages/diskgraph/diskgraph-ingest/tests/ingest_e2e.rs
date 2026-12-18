@@ -553,6 +553,7 @@ fn ingest_parquet_with_edges_and_rowpack() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -796,6 +797,7 @@ fn ingest_parquet_multi_file_table_with_two_shards() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -927,6 +929,7 @@ fn ingest_parquet_with_sorted_mapping() -> Result<()> {
 
     let options = IngestOptions {
         index_build_id: None,
+        defer_row_encoding: false,
         profile_dir: None,
         progress: None,
         parallel: true,
@@ -1095,6 +1098,7 @@ fn ingest_parquet_with_int_pk_lookup() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -1213,6 +1217,7 @@ fn ingest_csv_with_bytes_pk_mapping() -> Result<()> {
 
     let options = IngestOptions {
         index_build_id: None,
+        defer_row_encoding: false,
         profile_dir: None,
         progress: None,
         parallel: true,
@@ -1303,6 +1308,7 @@ fn ingest_pk_map_header_has_expected_format() -> Result<()> {
 
     let options = IngestOptions {
         index_build_id: None,
+        defer_row_encoding: false,
         profile_dir: None,
         progress: None,
         parallel: true,
@@ -1505,6 +1511,7 @@ fn ingest_relationship_uses_dest_timestamp_sort_key() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -1793,6 +1800,7 @@ fn ingest_edge_table_mixed_sort_keys() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -2326,6 +2334,7 @@ fn ingest_weight_expr_with_backticks() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -2432,6 +2441,7 @@ fn ingest_weight_expr_with_log_and_abs() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
@@ -4357,6 +4367,7 @@ fn ingest_survives_empty_shards() -> Result<()> {
         Dest::Local,
         IngestOptions {
             index_build_id: None,
+            defer_row_encoding: false,
             profile_dir: None,
             progress: None,
             parallel: true,
