@@ -1065,7 +1065,9 @@ def shapley_over_weeks(server, rows, request, budget=None):
 
     def shapley(i):
         return sum(
-            math.factorial(len(kept)) * math.factorial(n - len(kept) - 1) / math.factorial(n)
+            math.factorial(len(kept))
+            * math.factorial(n - len(kept) - 1)
+            / math.factorial(n)
             * (value[tuple(sorted((*kept, i)))] - value[kept])
             for kept in coalitions
             if i not in kept
@@ -1074,7 +1076,9 @@ def shapley_over_weeks(server, rows, request, budget=None):
     return explain.Explanation(
         method="shapley",
         identity=identity,
-        attributions=[explain.Attribution.of_unit(week, shapley(i)) for i, week in enumerate(weeks)],
+        attributions=[
+            explain.Attribution.of_unit(week, shapley(i)) for i, week in enumerate(weeks)
+        ],
         parameters={"coalitions": len(coalitions), "score": "logit"},
         sample_id=request.sample_id,
         entity_id=request.entity_id,
