@@ -193,6 +193,8 @@ def _categories(
         if len(observed) and not pc.all(known).as_py():
             raise ValueError("Prepared binary categorical fields require finite values in {0, 1}")
         values = pc.cast(values, pa.bool_())
+    if not len(values):
+        return np.empty(0, dtype=np.int32), ()
     encoded = values.dictionary_encode().unify_dictionaries().combine_chunks()
     words = tuple(str(value) for value in encoded.dictionary.to_pylist())
     return encoded.indices.fill_null(-1).to_numpy(), words
