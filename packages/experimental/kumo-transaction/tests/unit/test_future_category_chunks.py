@@ -74,3 +74,9 @@ def test_empty_string_chunks_have_an_empty_vocabulary():
     codes, words = _categories(pa.chunked_array([], type=pa.string()))
     assert codes.size == 0
     assert words == ()
+
+
+def test_untyped_null_chunks_keep_the_empty_vocabulary():
+    codes, words = _categories(pa.chunked_array([pa.nulls(2), pa.nulls(1)]))
+    np.testing.assert_array_equal(codes, [-1, -1, -1])
+    assert words == ()

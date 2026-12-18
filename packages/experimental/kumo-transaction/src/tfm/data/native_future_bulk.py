@@ -175,6 +175,8 @@ def _categories(
     # Encode chunks before concatenating indices. UTF-8 data may exceed the
     # 32-bit offsets of one StringArray even when every input chunk is valid.
     dtype = column.type.value_type if pa.types.is_dictionary(column.type) else column.type
+    if pa.types.is_null(dtype) and not binary:
+        return np.full(len(column), -1, dtype=np.int32), ()
     values: Any = column
     if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
         values = column.cast(pa.large_string())
