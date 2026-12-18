@@ -17,8 +17,8 @@ for Claude Code, Codex and other coding agents) to `skills/`. A PR that changes 
 and commits the result, and `tests/test_publish_nvskills.py` fails the PR when it did not.
 NVSkills CI signs that same PR, so merging it to `main` is what publishes.
 
-The catalog does not allow a skill inside another skill. The package nests the seven other skills
-inside the router, `kumo-data-science/`, so this script lays them out beside it instead: eight
+The catalog does not allow a skill inside another skill. The package nests the eight other skills
+inside the router, `kumo-data-science/`, so this script lays them out beside it instead: nine
 directories under `skills/`, each holding one `SKILL.md`. Their links to one another resolve the
 same way in both layouts (`../kumo-model-persistence/SKILL.md`), and a backticked path that starts
 with a skill's name is read from the directory holding the skills, so the build checks every
