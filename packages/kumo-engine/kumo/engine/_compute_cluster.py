@@ -13,9 +13,10 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from kumo_core.diskgraph.batch_contract import BatchRequest, HeteroBatchPayload
+from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.ray_sampling import _SamplerReplica
 from kumo_core.ray_runtime import get_ray
+from torch_geometric.data import HeteroData
 
 from kumo.engine._artifact_repository import (
     _DOWNLOAD_WORKERS,
@@ -312,7 +313,7 @@ class _Producer:
             raise RuntimeError("The preparation actor has no active sampler.")
         self._sampler.ready()
 
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+    def sample(self, request: BatchRequest) -> HeteroData:
         """Sample an explicit request serially using the existing CPU reservation.
 
         Args:

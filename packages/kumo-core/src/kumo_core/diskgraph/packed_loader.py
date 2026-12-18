@@ -75,17 +75,23 @@ ForkingPickler.register(_PendingHeteroBatch, _reduce_batch)
 
 
 class _PackedHeteroData(HeteroData):
-    """Identify packed batches, their CPU buffers, and storage-aware pinning."""
+    """Track packed storage, pin it once, and transfer whole backing buffers."""
 
     _packed_storages: dict[int, torch.UntypedStorage]
 
-    def _record_storages(self) -> None:
-        """Keep receiver-local storage identities valid for this batch's lifetime."""
+    def _record_storages(self, *, retain_existing_only: bool = False) -> None:
+        """Refresh receiver-local storage identities for this batch's lifetime.
+
+        Args:
+            retain_existing_only: Track only buffers still referenced after a
+                per-tensor transfer; independently copied tensors are not packed.
+        """
+        previous = self._packed_storages if retain_existing_only else None
         storages: dict[int, torch.UntypedStorage] = {}
 
         def record(tensor: Tensor) -> Tensor:
-            if tensor.device.type == "cpu":
-                storage = tensor.untyped_storage()
+            storage = tensor.untyped_storage()
+            if previous is None or storage._cdata in previous:
                 storages[storage._cdata] = storage
             return tensor
 
@@ -108,6 +114,52 @@ class _PackedHeteroData(HeteroData):
             super().pin_memory(*args)
         else:
             _pin_hetero_batch(self)
+        self._record_storages()
+        return self
+
+    def to(
+        self,
+        device: torch.device | str | int,
+        *args: str,
+        non_blocking: bool = False,
+    ) -> Self:
+        """Transfer backing buffers once and reconstruct their tensor views.
+
+        Args:
+            device: Destination accepted by PyG's device transfer interface.
+            *args: Optional attributes; selective transfers retain PyG behavior.
+            non_blocking: Enqueue CUDA copies without a host wait per buffer.
+
+        Returns:
+            This graph with transferred tensors, preserving aliases and strides.
+
+        Raises:
+            RuntimeError: If the destination allocation or transfer fails.
+        """
+        destination = torch.device(device)
+        if args or destination.type != "cuda" or not non_blocking:
+            super().to(device, *args, non_blocking=non_blocking)
+            self._record_storages(retain_existing_only=True)
+            return self
+        buffers: dict[tuple[torch.dtype, int], Tensor] = {}
+
+        def transfer(tensor: Tensor) -> Tensor:
+            if tensor.device == destination:
+                return tensor
+            storage = tensor.untyped_storage()
+            key = (tensor.dtype, storage._cdata)
+            if key not in buffers:
+                base = tensor.as_strided(
+                    (storage.nbytes() // tensor.element_size(),),
+                    (1,),
+                    storage_offset=0,
+                )
+                buffers[key] = base.to(destination, non_blocking=True)
+            return buffers[key].as_strided(
+                tensor.shape, tensor.stride(), storage_offset=tensor.storage_offset()
+            )
+
+        _map_tensors(self, transfer)
         self._record_storages()
         return self
 
@@ -166,15 +218,15 @@ class _PackedCollate(Generic[_Input]):
 
 
 def _copy_packed_tensors(value: _Value, batch: object) -> _Value:
-    """Separate retained CPU views from the packed input buffers they reference.
+    """Separate retained views from the packed input buffers they reference.
 
     Args:
         value: Tensor or nested output/metric containers to retain.
         batch: Input graph, or a container of input graphs.
 
     Returns:
-        The value with only tensors sharing packed CPU storage detached and
-        copied. Other tensors and non-tensor leaves retain their identity.
+        The value with views into packed input storage detached and copied on
+        their existing device. Other leaves retain their identity.
     """
     batches = [
         item for item in tree_leaves(batch) if isinstance(item, _PackedHeteroData)
@@ -186,8 +238,7 @@ def _copy_packed_tensors(value: _Value, batch: object) -> _Value:
 
     def separate(tensor: Tensor) -> Tensor:
         if (
-            tensor.device.type != "cpu"
-            or tensor.layout != torch.strided
+            tensor.layout != torch.strided
             or tensor.untyped_storage()._cdata not in storage_ids
         ):
             return tensor

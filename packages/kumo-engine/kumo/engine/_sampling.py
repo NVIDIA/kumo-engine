@@ -22,7 +22,6 @@ from kumo_core.diskgraph.batch_contract import BatchRequest
 from kumo_core.diskgraph.batch_encoder import RuntimeBatchEncoder
 from kumo_core.diskgraph.lightning_data import DiskgraphLightningDataModule
 from kumo_core.diskgraph.ray_sampling import (
-    HeteroBatchPayload,
     RayBackendConfig,
     ReplicaConfig,
     SamplerActor,
@@ -34,6 +33,7 @@ from kumo_core.ray_runtime import available_node_cpus, get_ray
 from kumo_core.task_dataset import TaskDatasetMaterializeResult
 from kumo_core.training.export import read_spec
 from kumo_core.training.runtime import LocalDiskgraphTrainingRuntime
+from torch_geometric.data import HeteroData
 
 from kumo.engine._artifact_repository import ArtifactHandle, ArtifactRepository
 from kumo.engine._compute_cluster import (
@@ -197,7 +197,7 @@ class _ClusterSampler:
         """Confirm that the verified node-local sampler is open."""
         self.sampler.ready()
 
-    def sample(self, request: BatchRequest) -> HeteroBatchPayload:
+    def sample(self, request: BatchRequest) -> HeteroData:
         """Return the encoded graph for an explicit logical batch request."""
         return self.sampler.sample(request)
 

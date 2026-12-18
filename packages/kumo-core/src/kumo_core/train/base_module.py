@@ -80,10 +80,9 @@ def _to_cpu(out: dict[str, Any], batch: object = None) -> dict[str, Any]:
     Returns:
         CPU outputs with independent storage for any packed input views.
     """
-    return tree_map_only(
-        Tensor,
-        lambda value: value.detach().cpu(),
-        _copy_packed_tensors(out, batch),
+    return _copy_packed_tensors(
+        tree_map_only(Tensor, lambda value: value.detach().cpu(), out),
+        batch,
     )
 
 
