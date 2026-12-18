@@ -4,8 +4,8 @@
 
 """Task-owned seeds served by the same native iterator as Engine GNN tasks.
 
-Only anchor rows are ingested. Managed task extensions live under the Kumo
-root; cleanup removes task data, never base graph files.
+Task extensions are temporary. Their parent graph, ordinary or fitted,
+can serve multiple tasks and survives cleanup.
 Python keeps bindings and stage counts, not a second full anchor column store.
 """
 
@@ -17,7 +17,7 @@ import json
 import tempfile
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -128,8 +128,6 @@ class NativeAnchors:
         by_split: dict[str | None, dict[str, Any]] = {}
         writers = {}
         position = 0
-        view = Path(self._source._index_path)
-        extension = Path(self._temporary.name)
         try:
             for file in files:
                 for batch in pq.ParquetFile(file).iter_batches(columns=projected, batch_size=32768):
@@ -219,6 +217,39 @@ class NativeAnchors:
             for writer in writers.values():
                 writer.close()
         self.snapshot_digest = snapshot.hexdigest()
+        self._ingest_stages(pq)
+
+    def materialize_task_index(self, assembler, contract):
+        """Bind only this task to the graph built from the fitted contract."""
+        import pyarrow.parquet as pq
+
+        from kumo.pytorch.engines.fitted_columns import fitted_columns
+
+        spec = fitted_columns(self._source, contract, assembler)
+        source, info = self._source.bind_task_index(spec)
+        # Release the fitting reader before re-ingesting this task's anchors
+        # in place. The fitted graph lives outside the ingest destination.
+        self._close_runtime()
+        self._source = source
+        if spec.anchor_fields:
+            features = source._materialized_values.features
+            fields = {
+                key: (self._aliases[features[key]], self._types[features[key]])
+                for key in spec.anchor_fields
+            }
+            for key in spec.anchor_fields:
+                self._types[features[key]] = self._pa.int32()
+            # Drop the standalone projection reader before opening the combined runtime.
+            with closing(source):
+                for stage in self._stages:
+                    stage["path"] = spec.fit_stage(stage["path"], source._sampler, fields)
+        self._ingest_stages(pq)
+        return assembler.with_source(source), info
+
+    def _ingest_stages(self, pq):
+        pa, table = self._pa, self._table
+        view = Path(self._source._index_path)
+        extension = Path(self._temporary.name)
         stage_manifest: dict[str, dict[str, object]] = {}
         manifest = {
             "kind": "diskgraph_task_dataset",
@@ -443,6 +474,16 @@ class NativeAnchors:
                 # External integer labels use declared ticks, not graph-clock ticks.
                 values = values.cast(pa.int64()).cast(dtype.to_arrow())
             targets[name] = self._source._typed_array(values, dtype).combine_chunks()
+
+        def feature(name, column):
+            if name in getattr(self._source, "_fitted_profile_fields", ()):
+                from kumo.pytorch.assembly import _tag_fitted
+
+                return _tag_fitted(columns[column].combine_chunks())
+            return self._source._typed_array(
+                columns[column], self._feature_types[name]
+            ).combine_chunks()
+
         return ModelSourceBatch(
             sample_ids=tuple(columns[table.sample_id].to_pylist())
             if table.sample_id
@@ -454,9 +495,7 @@ class NativeAnchors:
             entity_type=self._sample.entity.entity_type,
             timestamp_unit=self._source._clock,
             entity_values={
-                name: self._source._typed_array(
-                    columns[column], self._feature_types[name]
-                ).combine_chunks()
+                name: feature(name, column)
                 for name, column in getattr(bound, "features", {}).items()
             },
             events={},
@@ -1172,17 +1211,17 @@ class NativeAnchors:
     def close(self) -> None:
         if not getattr(self, "_closed", True):
             self._closed = True
-            sampler = getattr(self, "_history_engine", None)
-            self._source._release_sampler(sampler)
-            self._runtime = None
-            self._history_engine = None
-            del sampler
+            self._close_runtime()
             self._length_caches.clear()
             getattr(self, "_token_length_arrays", {}).clear()
             self._token_maps = []
             self._event_costs = {}
             self._temporary.cleanup()
             self._scratch.cleanup()
+
+    def _close_runtime(self):
+        self._source._release_sampler(getattr(self, "_history_engine", None))
+        self._runtime = self._history_engine = None
 
     def validate_columnar(self, assembler, selection):
         """Refuse unsupported contracts before constructing a native iterator."""

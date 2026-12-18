@@ -258,6 +258,7 @@ Plan.materialize(
     inference: bool | None = None,
     encoder_cutoff: str | int | datetime | date | None = LATEST_ANCHOR,
     values: Any = None,
+    task_index: bool = False,
 ) -> Task
 ```
 
@@ -292,6 +293,22 @@ latest anchor time `fit_split` selects; `None` reads every row. The
 cutoff is an ISO 8601 string or a time as an anchor gives it: epoch
 seconds, a date or a datetime.
 
+With a DiskGraph `AnchorTable`, `task_index=True` builds or reuses
+an experimental index for direct temporal histories of static entities.
+It stores fitted token IDs for eligible columns across all rows of the
+participating tables. History selection, masking and padding still run
+when reading `task.batches(output_format="model")`. Explicit requests
+and previews require an ordinary task. Fields needed as raw values
+stay raw. Unsupported contracts raise an error. The default leaves
+the base index in use.
+
+Each task owns its temporary anchors. The encoded graph survives
+task close and can serve other anchors on the same base build when
+the stored columns, relations, fitted encoders and final IDs match.
+Refitting on different anchors can change these IDs. Inspect
+`task.task_index_info["reused"]` and `task.task_index_info["index_path"]`
+to check reuse and location.
+
 Reused state applies unchanged: nothing refits, grows or renumbers.
 Complete state requires an equal `DataLoaderSpec.fingerprint`;
 `state.inputs` requires an equal `DataLoaderSpec.input_fingerprint`,
@@ -319,6 +336,7 @@ class Task(
     anchors_fingerprint: str,
     fit: Mapping[str, FitRecord | None],
     has_targets: bool = True,
+    task_index_info: dict[str, Any] | None = None,
 )
 ```
 
@@ -333,6 +351,12 @@ exit, and when their plan closes.
 Attributes: `fitted_state` (a `FittedState`), `output_schema`, and
 `fingerprints`, covering the contract, inputs, dataset, anchors, input
 state, target state, output schema and the task as a whole.
+
+#### `Task.task_index_info`
+
+*property*
+
+Build ID, path and reuse status for a fitted graph, or `None`.
 
 #### `Task.manifest`
 
