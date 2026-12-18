@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import time
 import warnings
@@ -114,6 +115,7 @@ from kumo.engine._tracking import (
 )
 from kumo.engine.connector.base import Connector
 from kumo.engine.connector.source_table import SourceTable
+from kumo.engine.evidence import EvidenceConfig
 from kumo.engine.explain._artifacts import explanation_trial
 from kumo.engine.explain.results import (
     PredictionExplanations,
@@ -306,8 +308,10 @@ class TrainingResult:
             warnings.warn(
                 f"Could not record the parent model in _provenance.json: "
                 f"{error}", UserWarning, stacklevel=2)
-        result = Trainer._load_bundle(bundle_dir,
-                                      self._trainer._embedding_models).result
+        result = Trainer._load_bundle(
+            bundle_dir, self._trainer._embedding_models,
+            accelerator=self._trainer._accelerator,
+            matmul_precision=self._trainer._matmul_precision).result
         assert result is not None
         return result
 
@@ -326,9 +330,10 @@ class TrainingResult:
                                'use Trainer.load on its bundle_dir.')
         current = trainer._training_result
         if current is None or current.bundle_dir != self.bundle_dir:
-            trainer = Trainer._load_bundle(self.bundle_dir,
-                                           trainer._embedding_models,
-                                           accelerator=trainer._accelerator)
+            trainer = Trainer._load_bundle(
+                self.bundle_dir, trainer._embedding_models,
+                accelerator=trainer._accelerator,
+                matmul_precision=trainer._matmul_precision)
             self._trainer = trainer
         return trainer
 
@@ -368,6 +373,19 @@ class PredictionResult:
 
     explanations: PredictionExplanations = field(
         default_factory=PredictionExplanations.unavailable)
+
+    _evidence_reason: Optional[str] = field(default=None, repr=False)
+    _evidence_provenance: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def evidence(self):
+        """Portable evidence view; export explicitly before cleaning scratch."""
+        from kumo.engine.evidence import PredictionEvidenceBundle
+        return PredictionEvidenceBundle.from_result(
+            self, provenance={
+                **self._evidence_provenance, "original_evidence_unavailable_reason":
+                self._evidence_reason
+            })
 
     def visualize(self) -> 'PredictionExplainabilityView':
         """Display retained batch cohorts and subgraphs without running
@@ -1134,8 +1152,139 @@ def _no_lightning_tip(record: logging.LogRecord) -> bool:
     return not str(record.msg).startswith('💡 Tip')
 
 
+# Named runs (contract C10): lowercase so the derived scratch paths and
+# train-table extension names stay portable.
+_RUN_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,47}')
+
+
+def _ingest_tt_id(run_id: str) -> str:
+    """The train-table extension a fit ingests under the snapshot's index."""
+    return f'tt-{run_id}'
+
+
+#: ``torch.set_float32_matmul_precision`` values of ``matmul_precision``.
+_MatmulPrecision = Literal['highest', 'high', 'medium']
+
+
+def _check_matmul_precision(value: Any) -> None:
+    """Raise ``ValueError`` unless ``value`` is ``None``, ``'highest'``,
+    ``'high'`` or ``'medium'``."""
+    if value is not None:
+        from kumo_core.train.trainer import validate_matmul_precision
+        validate_matmul_precision(value)
+
+
 class UnsupportedAcceleratorError(ValueError):
     """This host cannot run the requested accelerator."""
+
+
+@dataclass(frozen=True)
+class _CaptureRequest:
+    """Outputs requested from the original scoring pass, besides gradients."""
+
+    scoring_graph: bool
+    walk_attribution: Optional[Dict[str, Any]]
+    on_unsupported: Literal['raise', 'record']
+    relevant_walks: bool
+
+
+@dataclass(frozen=True)
+class _ExplanationRequest:
+    """The explanation inputs of one prediction, normalized once.
+
+    ``replay`` goes to the post-scoring explanations and ``capture`` to the
+    original scoring pass. A capture skipped under ``on_unsupported='record'``
+    leaves ``capture_state='unsupported'`` and its ``unavailable_reason``.
+    """
+
+    replay: Union[bool, PredictionExplanationOptions] = False
+    capture: Optional[_CaptureRequest] = None
+    capture_state: Literal['disabled', 'requested', 'unsupported'] = 'disabled'
+    unavailable_reason: Optional[str] = None
+
+    def without_capture(self, reason: str,
+                        message: str) -> '_ExplanationRequest':
+        """Record an unsupported capture, or raise under the raise policy."""
+        assert self.capture is not None
+        if self.capture.on_unsupported != 'record':
+            raise ValueError(message)
+        return replace(self, capture=None, capture_state='unsupported',
+                       unavailable_reason=reason)
+
+
+def _explanation_request(
+    explanations: Any,
+    relevant_walks: Any,
+    local_sensitivity: Any,
+    *,
+    batch_size: Optional[int],
+    num_workers: int,
+    accelerator: str,
+) -> _ExplanationRequest:
+    """Validate the public inputs and derive replay and original capture.
+
+    Gradients are requested by ``local_sensitivity`` or by any config. A config
+    also enables replay, with default row limits unless ``explanations`` sets
+    them. Runtime support is checked here, before any prediction work.
+    """
+    if not isinstance(explanations, (bool, PredictionExplanationOptions)):
+        raise ValueError('explanations must be a boolean or '
+                         'PredictionExplanationOptions')
+    if relevant_walks is not None and not isinstance(relevant_walks,
+                                                     EvidenceConfig):
+        raise TypeError('relevant_walks must be EvidenceConfig or None')
+    if type(local_sensitivity) is not bool:
+        raise ValueError('local_sensitivity must be a boolean')
+    if batch_size is not None and (type(batch_size) is not int
+                                   or batch_size < 1):
+        raise ValueError('batch_size must be a positive integer')
+    replay = explanations or relevant_walks is not None
+    if relevant_walks is not None:
+        walks = relevant_walks.walk_attribution
+        capture = _CaptureRequest(
+            relevant_walks.scoring_graph,
+            None if walks is None else walks.to_dict(),
+            relevant_walks.on_unsupported, relevant_walks=True)
+        batch_supported = batch_size == 1
+        runtime = 'CPU, one scorer and an explicit batch_size=1'
+    elif local_sensitivity:
+        capture = _CaptureRequest(False, None, 'raise', relevant_walks=False)
+        batch_supported = batch_size in (None, 1)
+        runtime = 'CPU, one scorer and one seed per batch'
+    else:
+        return _ExplanationRequest(replay)
+    request = _ExplanationRequest(replay, capture, 'requested')
+    if not batch_supported or num_workers != 1 or accelerator != 'cpu':
+        return request.without_capture(
+            'unsupported_runtime',
+            f"Original scoring evidence requires {runtime}; this call uses "
+            f"accelerator={accelerator!r}, num_workers={num_workers} and "
+            f"batch_size={batch_size}.")
+    return request
+
+
+def _qualify_capture_task(request: _ExplanationRequest,
+                          task_type: Any) -> _ExplanationRequest:
+    """Apply the capture's unsupported-evidence policy to the task type."""
+    from kumo_core.explain.local_sensitivity import (
+        GRADIENTS_REQUIRE_MSE_REGRESSION,
+    )
+    from kumo_core.types import TaskType
+
+    capture = request.capture
+    if capture is None:
+        return request
+    if task_type not in (TaskType.REGRESSION, TaskType.BINARY_CLASSIFICATION):
+        return request.without_capture(
+            'unsupported_task', 'Original scoring evidence requires scalar '
+            f'regression or binary classification, not {task_type.value}.')
+    if (task_type is TaskType.BINARY_CLASSIFICATION
+            and capture.on_unsupported != 'record'):
+        hint = (" For binary walk evidence, pass EvidenceConfig("
+                "on_unsupported='record') to record gradients as "
+                "unsupported." if capture.relevant_walks else '')
+        raise ValueError(f'{GRADIENTS_REQUIRE_MSE_REGRESSION}.{hint}')
+    return request
 
 
 class Trainer:
@@ -1151,6 +1300,35 @@ class Trainer:
         accelerator: Lightning device selection: ``auto`` (default), ``cpu``,
             ``gpu``, or ``mps``. Applies to training and prediction.
             On native Windows, ``auto`` selects CPU.
+        bias_options: Engine-local :class:`BiasOptions` switching off the
+            additive biases of the GNN linears (``gnn``) or the node
+            prediction head (``head``). ``None`` keeps the defaults, or
+            inherits a warm start's actual flags; an explicit option that
+            differs from a warm start raises ``ValueError``. Not part of the
+            public ``ModelPlan``; non-default options are recorded in the
+            bundle's ``training-spec.json``.
+        run_name: makes the run ids deterministic (``None`` keeps random
+            ids). It must match ``[a-z0-9][a-z0-9-]{0,47}``. The trainer's
+            scratch directory is ``trainers/<run_name>``, the k-th call to
+            ``fit`` (counting from 0) runs as ``<run_name>-fit-<k>``, and
+            that run id also names the fit's train-table extension. ``fit``
+            raises ``FileExistsError`` before any work if the run directory
+            or the extension already exists, so each named run needs a fresh
+            scratch directory. A run name alone does not guarantee reproducible
+            models: input row order, model seed and deterministic algorithms
+            also affect training. Prediction run ids stay random, and bundles
+            do not record the name.
+        matmul_precision: the float32 matrix-multiplication precision that
+            fit and predict set with ``torch.set_float32_matmul_precision``
+            whenever they build a Lightning trainer: ``'highest'``,
+            ``'high'`` or ``'medium'``. ``None`` keeps Engine's default
+            ``'medium'``, which lets backends compute float32 matmuls at
+            reduced internal precision (for example bfloat16 on CPUs with
+            AMX, TF32 on recent GPUs). As with the default, the setting stays
+            in effect for the process afterwards. A chosen value is recorded
+            in the fitted bundle's ``training-spec.json`` and in prediction
+            manifests; a loaded trainer uses only the value passed to
+            :meth:`load` or :meth:`load_from_connector`.
     """
     def __init__(
         self,
@@ -1158,6 +1336,10 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        bias_options: Optional[Any] = None,
+        run_name: Optional[str] = None,
+        matmul_precision: Optional[Literal['highest', 'high',
+                                           'medium']] = None,
     ):
         if accelerator not in ('cpu', 'gpu', 'mps', 'auto'):
             raise ValueError(
@@ -1172,11 +1354,27 @@ class Trainer:
             raise UnsupportedAcceleratorError(
                 f'accelerator={accelerator!r} needs macOS 15 or later, but '
                 f"this Mac runs macOS {release}. Use accelerator='cpu'.")
+        _check_matmul_precision(matmul_precision)
+        if bias_options is not None:
+            from kumo_core.training.orchestration import BiasOptions
+            if not isinstance(bias_options, BiasOptions):
+                raise TypeError('bias_options must be BiasOptions or None')
+        if run_name is not None:
+            if not isinstance(run_name, str):
+                raise TypeError('run_name must be a string or None')
+            if _RUN_NAME.fullmatch(run_name) is None:
+                raise ValueError(
+                    'run_name must match [a-z0-9][a-z0-9-]{0,47} (lowercase '
+                    f'letters, digits and dashes), got {run_name!r}')
+        self._bias_options = bias_options
+        self._matmul_precision: Optional[_MatmulPrecision] = matmul_precision
         self._accelerator = accelerator
         self._model_plan = model_plan
         self._embedding_models = (embedding_models if embedding_models
                                   is not None else EmbeddingModelStore())
-        self._id = new_run_id()
+        self._run_name = run_name
+        self._fit_ordinal = 0
+        self._id = new_run_id() if run_name is None else run_name
         self._training_result: Optional[TrainingResult] = None
         self._snapshot_id: Optional[str] = None
         self._graph_config: Optional[Dict[str, Any]] = None
@@ -1193,6 +1391,26 @@ class Trainer:
     @model_plan.setter
     def model_plan(self, model_plan: ModelPlan) -> None:
         self._model_plan = model_plan
+
+    @property
+    def bias_options(self) -> Optional[Any]:
+        """The requested :class:`BiasOptions`, or ``None`` for the defaults.
+
+        A loaded bundle restores its recorded non-default options. The
+        trained modules' configs remain the record of what a bundle holds.
+        """
+        return self._bias_options
+
+    @property
+    def matmul_precision(self) -> Optional[str]:
+        """The requested float32 matmul precision, or ``None`` for Engine's
+        default ``'medium'``. A loaded trainer never adopts the bundle's."""
+        return self._matmul_precision
+
+    @property
+    def run_name(self) -> Optional[str]:
+        """The name that fixes this trainer's run ids, or ``None``."""
+        return self._run_name
 
     @property
     def training_table_generation_plan(
@@ -1275,7 +1493,7 @@ class Trainer:
         registry = _connector_registry(settings)
         if registry is not None:
             _require_publisher(registry)
-        run_id = f'{self._id}-fit-{new_run_id()}'
+        run_id = self._next_fit_run_id(snapshot)
         warn = settings is None or settings.on_error == 'warn'
         session = TrackingSession(
             None if settings is None else settings.tracking, warn=warn)
@@ -1336,6 +1554,30 @@ class Trainer:
                        'Trainer.fit (its model is in trainer.result)')
         return result
 
+    def _next_fit_run_id(self, snapshot: GraphSnapshot) -> str:
+        """The next fit's run id: random, or ``<run_name>-fit-<k>``.
+
+        A named run never reuses its run directory or its train-table
+        extension, so it can neither train on nor overwrite another run's
+        data. The check runs before any work, and a refused call consumes no
+        ordinal.
+        """
+        if self._run_name is None:
+            return f'{self._id}-fit-{new_run_id()}'
+        run_id = f'{self._id}-fit-{self._fit_ordinal}'
+        run_dir = self.scratch_dir / 'runs' / run_id
+        extension = Path(snapshot.index_path) / 'train_tables' / _ingest_tt_id(run_id)
+        if extension.exists() or extension.is_symlink():
+            raise FileExistsError(f'Named run {run_id!r} already exists at {extension}. '
+                                  'Choose another run_name or a fresh snapshot index.')
+        try:
+            run_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as error:
+            raise FileExistsError(f'Named run {run_id!r} already exists at {run_dir}. '
+                                  'Choose another run_name or a fresh scratch directory.') from error
+        self._fit_ordinal += 1
+        return run_id
+
     def _fit(
         self,
         train_table: TrainingTable,
@@ -1384,6 +1626,10 @@ class Trainer:
                 bundle_task_type(warm_start_artifacts),
             )
         _validate_model_plan(model_plan, workflow, train_table)
+        if self._bias_options is not None:
+            from kumo_core.training.orchestration import validate_bias_options
+            validate_bias_options(self._bias_options, model_plan,
+                                  TaskType(workflow.query.task_type))
         from kumo.engine._compute_cluster import compute_cluster
 
         cluster = compute_cluster()
@@ -1443,7 +1689,7 @@ class Trainer:
             materialize_ingested_training_task,
         )
 
-        ingest_tt_id = f'tt-{workflow.run_id}'
+        ingest_tt_id = _ingest_tt_id(workflow.run_id)
         lag_timesteps = inferred_or_missing_type_to_none(
             train_table.generation_plan.lag_timesteps)
         year_over_year = inferred_or_missing_type_to_none(
@@ -1530,7 +1776,8 @@ class Trainer:
             bindings=bindings,
             options=CallableTrainingOptions(
                 binary_classification_threshold=threshold,
-                target_edges=edges),
+                target_edges=edges, bias_options=self._bias_options,
+                matmul_precision=self._matmul_precision),
         )
         explanation_root = explanation_trial(
             result.best_trainer.original_log_dir,
@@ -1589,6 +1836,17 @@ class Trainer:
         from kumo_core.artifacts import bundle_id_from_manifest
 
         effective_plan = model_plan if model_plan is not None else self._model_plan
+        # Record the trained modules' actual flags; a requested option the
+        # trained modules do not carry is a defect, never a silent fallback.
+        effective_bias = _bundle_bias_options(
+            training_result.artifact_paths.get('trainer_config'))
+        if effective_bias is None:
+            effective_bias = self._bias_options
+        if (self._bias_options is not None and effective_bias is not None
+                and effective_bias != self._bias_options):
+            raise RuntimeError(
+                f'Trained modules carry bias flags {effective_bias.to_dict()} '
+                f'but {self._bias_options.to_dict()} were requested.')
         write_training_spec(
             training_result.bundle_dir,
             predictive_query=predictive_query,
@@ -1597,6 +1855,10 @@ class Trainer:
             training_table_generation=training_table_generation,
             graph_config=graph_config,
             timestamp_precision=timestamp_precision,
+            bias_options=(None if effective_bias is None
+                          or effective_bias.is_default else
+                          effective_bias.to_dict()),
+            matmul_precision=self._matmul_precision,
         )
         if scoring_defaults is not None:
             write_scoring_defaults(training_result.bundle_dir,
@@ -1664,6 +1926,9 @@ class Trainer:
         prediction_table: Optional[PredictionTable] = None,
         mlops: Optional[Any] = None,
         explanations: bool | PredictionExplanationOptions = False,
+        relevant_walks: Optional[EvidenceConfig] = None,
+        local_sensitivity: bool = False,
+        batch_size: Optional[int] = None,
     ) -> PredictionResult:
         r"""Score a snapshot and return durable file-backed results.
 
@@ -1714,12 +1979,25 @@ class Trainer:
         Pass ``PredictionExplanationOptions(cohort_rows=..., sample_rows=...)``
         to set independent row limits. Omitted limits retain the defaults.
 
+        ``relevant_walks=EvidenceConfig(...)`` also captures evidence from the
+        original scoring pass: signed and absolute numerical gradients, each
+        sampled scoring graph unless ``scoring_graph=False``, and relevant
+        walks when ``walk_attribution`` is set. It enables the explanations
+        above, with default row limits unless ``explanations`` sets them; they
+        still run once. Capture requires ``accelerator='cpu'``, one scorer and
+        an explicit ``batch_size=1``. Gradients require scalar MSE regression;
+        walks also support BCE binary classification. Unsupported evidence
+        raises before scoring unless the config sets
+        ``on_unsupported='record'``. Export the evidence with
+        ``result.evidence.export(path)``.
+
+        ``local_sensitivity=True`` alone captures only the numerical gradients,
+        without a graph, walks or replay. It requires CPU, one scorer and one
+        seed per batch. ``batch_size`` sets the scoring batch size of this
+        call.
+
         With MLOps on, the run is stored under ``predictions/<id>/``.
         """
-        if not isinstance(explanations, (bool, PredictionExplanationOptions)):
-            raise ValueError('explanations must be a boolean or '
-                             'PredictionExplanationOptions')
-
         from kumo_core.prediction_options import (
             validate_num_classes_to_return,
             validate_prediction_workers,
@@ -1730,6 +2008,10 @@ class Trainer:
         settings = resolve(mlops)
         validate_prediction_workers(num_workers)
         validate_num_classes_to_return(num_classes_to_return)
+        request = _explanation_request(
+            explanations, relevant_walks, local_sensitivity,
+            batch_size=batch_size, num_workers=num_workers,
+            accelerator=self._accelerator)
         if source is not None and not isinstance(source, GraphSnapshot):
             if prediction_table is not None:
                 raise TypeError('predict() got two prediction tables')
@@ -1748,19 +2030,18 @@ class Trainer:
         check_prediction_precision(
             self._timestamp_precision,
             index_timestamp_precision(snapshot.index_path))
-        table = (prediction_table if prediction_table is not None else
-                 self._prediction_table(
-                     snapshot, entities, prediction_time, strict=(
-                         settings is not None
-                         and settings.on_error == 'raise')))
+        table = (prediction_table
+                 if prediction_table is not None else self._prediction_table(
+                     snapshot, entities, prediction_time,
+                     strict=(settings is not None
+                             and settings.on_error == 'raise')))
         with system_metrics(None if settings is None else settings.tracking):
             return self._predict(
                 table, snapshot=snapshot, output_config=output_config,
                 num_classes_to_return=num_classes_to_return,
-                num_workers=num_workers,
-                binary_classification_threshold=(
-                    binary_classification_threshold),
-                settings=settings, explanations=explanations)
+                num_workers=num_workers, binary_classification_threshold=(
+                    binary_classification_threshold), settings=settings,
+                request=request, batch_size=batch_size)
 
     def _prediction_table(self, snapshot: GraphSnapshot,
                           entities: Optional[SourceTable],
@@ -1800,8 +2081,10 @@ class Trainer:
         binary_classification_threshold: Optional[float] = None,
         settings: Optional[Any] = None,
         extra_fields: Sequence[str] = (),
-        explanations: bool | PredictionExplanationOptions = False,
+        request: Optional[_ExplanationRequest] = None,
+        batch_size: Optional[int] = None,
     ) -> PredictionResult:
+        from kumo_core.explain.local_sensitivity import OriginalCapture
         from kumo_core.pquery import normalize_graph, parse_and_validate_query
         from kumo_core.prediction import score_prediction
         from kumo_core.prediction_options import (
@@ -1820,7 +2103,8 @@ class Trainer:
             raise ValueError("Cluster sampling requires prediction num_workers=1.")
 
         training_result = self._fitted('predict')
-        enabled = bool(explanations)
+        request = request if request is not None else _ExplanationRequest()
+        enabled = bool(request.replay)
         defaults = training_result.scoring_defaults
         arguments = binary_classification_threshold, num_classes_to_return
         if binary_classification_threshold is None:
@@ -1834,7 +2118,13 @@ class Trainer:
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
                          task_type, binary_classification_threshold))
+        request = _qualify_capture_task(request, task_type)
         artifacts = _requested_artifacts(output_config)
+        if (request.capture is not None
+                and PredictionArtifactType.PREDICTIONS not in artifacts):
+            request = request.without_capture(
+                'unsupported_output',
+                'Original scoring evidence requires prediction output')
         artifact_type = (PredictionArtifactType.PREDICTIONS
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
@@ -1908,16 +2198,35 @@ class Trainer:
             encoders=encoders,
             accelerator=self._accelerator,
             count_edges=count_edges(training_result.manifest, task_type),
+            **({
+                'batch_size': batch_size
+            } if batch_size is not None else {}),
+            **({
+                'matmul_precision': self._matmul_precision
+            } if self._matmul_precision is not None else {}),
+            **({
+                'original_capture':
+                OriginalCapture(
+                    root=str(run_dir / 'xai' / 'local'),
+                    scoring_graph=request.capture.scoring_graph,
+                    walk_attribution=request.capture.walk_attribution,
+                    on_unsupported=request.capture.on_unsupported)
+            } if request.capture is not None else {}),
             diskgraph_runtime=sampling_runtime,
         )
 
-        result = PredictionResult(selection, artifact_type,
-                                  explanations=PredictionExplanations.from_run(
-                                      run_dir))
+        result = PredictionResult(
+            selection, artifact_type,
+            explanations=PredictionExplanations.from_run(
+                run_dir, original_capture=request.capture_state),
+            _evidence_reason=request.unavailable_reason,
+            _evidence_provenance=({'query': prediction_table.query,
+                                   'snapshot_id': snapshot.id}
+                                  if request.capture_state != 'disabled' else {}))
         manifest = _run_manifest.start(
             result=result, trainer=self, snapshot=snapshot,
-            prediction_table=prediction_table,
-            task_type=task_type, scoring=RunScoring(
+            prediction_table=prediction_table, task_type=task_type,
+            scoring=RunScoring(
                 binary_classification_threshold=threshold,
                 threshold_source=_option_source(
                     arguments[0], binary_classification_threshold, threshold,
@@ -1926,6 +2235,7 @@ class Trainer:
                 count_source=_option_source(arguments[1], requested_classes,
                                             num_classes_to_return, 'query'),
                 num_workers=num_workers,
+                matmul_precision=self._matmul_precision,
             ), started_at=started_at.isoformat(timespec='seconds'))
         try:
             tracking = _run_manifest.finish(result, manifest, output_config,
@@ -1943,10 +2253,12 @@ class Trainer:
             explanation_result = explain_run(
                 run_root=str(run_dir), run_id=run_id, task_type=task_type,
                 materialized=materialized, model_dir=model_dir,
-                explanations=explanations, top_k=num_classes_to_return,
+                explanations=request.replay, top_k=num_classes_to_return,
                 binary_threshold=threshold, task_options=task_options,
                 embedding_models=self._embedding_models, encoders=encoders,
-                accelerator=self._accelerator)
+                accelerator=self._accelerator,
+                original_capture=request.capture_state,
+                matmul_precision=self._matmul_precision)
         finally:
             del encoders
             _collect_garbage('predict')
@@ -2018,17 +2330,24 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        matmul_precision: Optional[Literal['highest', 'high',
+                                           'medium']] = None,
     ) -> Self:
         r"""Restore a trainer from an existing local model bundle.
 
         Its text columns need the same word-embedding models it was trained
         with, registered in ``embedding_models`` under any name or installed.
         ``accelerator`` selects the device for this instance, defaulting to
-        ``auto`` independently of the device used to train the model.
+        ``auto`` independently of the model training device.
         On native Windows, ``auto`` selects CPU.
+        ``matmul_precision`` is this instance's float32 matmul precision (see
+        :class:`Trainer`); the precision a bundle was trained under is
+        provenance and is not adopted.
         """
+        _check_matmul_precision(matmul_precision)
         return cls._load_bundle(Path(bundle_path), embedding_models,
-                                accelerator=accelerator)
+                                accelerator=accelerator,
+                                matmul_precision=matmul_precision)
 
     @classmethod
     def load_from_connector(
@@ -2039,6 +2358,8 @@ class Trainer:
         location: Optional[ModelRegistryLocation] = None,
         embedding_models: Optional[EmbeddingModelStore] = None,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        matmul_precision: Optional[Literal['highest', 'high',
+                                           'medium']] = None,
     ) -> Self:
         r"""Fetch a trusted publication, then restore its training state.
 
@@ -2052,11 +2373,14 @@ class Trainer:
         from trusted publishers; checkpoint deserialization happens at predict.
         ``accelerator`` selects the device for this instance (default: ``auto``).
         On native Windows, ``auto`` selects CPU.
+        ``matmul_precision`` is this instance's float32 matmul precision, as
+        for :meth:`load`.
         A `kumo.MLOps` ``model_registry`` reads ``path`` under its artifact
         root (``models/<id>``) and ``location`` in its tracker's registry.
         """
         from kumo.engine._mlops import MLOps, on_root
 
+        _check_matmul_precision(matmul_precision)
         if isinstance(model_registry, MLOps) and location is not None:
             tracker = as_tracking(model_registry.tracking)
             load = None if tracker is None else tracker.load_model
@@ -2065,8 +2389,10 @@ class Trainer:
                     'Loading a registered model from a kumo.MLOps takes '
                     'location= and its tracking=MlflowTracking(...) or '
                     'SnowflakeTracking(connector, ...).')
-            return load(location, embedding_models=embedding_models,
-                        accelerator=accelerator)
+            loaded = load(location, embedding_models=embedding_models,
+                          accelerator=accelerator)
+            loaded._matmul_precision = matmul_precision
+            return loaded
         if path is not None:
             model_registry, path = on_root(model_registry, path)
         address = ModelOutputConfig(model_registry, path=path,
@@ -2089,7 +2415,8 @@ class Trainer:
                     f'pass a {reader}(...) with an identity that reads it '
                     f'as Trainer.load_from_connector(model_registry, ...)')):
             trainer = cls._load_bundle(bundle_dir, embedding_models,
-                                       accelerator=accelerator)
+                                       accelerator=accelerator,
+                                       matmul_precision=matmul_precision)
         warn_if_other_bundle(published.metadata, trainer)
         if location is not None:
             trainer._from_registry(published, alias)
@@ -2110,6 +2437,8 @@ class Trainer:
         embedding_models: Optional[EmbeddingModelStore] = None,
         *,
         accelerator: Literal['cpu', 'gpu', 'mps', 'auto'] = 'auto',
+        matmul_precision: Optional[Literal['highest', 'high',
+                                           'medium']] = None,
     ) -> Self:
         bundle_dir = bundle_dir.resolve()
         paths, bundle_id = read_bundle_artifact_paths(bundle_dir)
@@ -2119,7 +2448,21 @@ class Trainer:
         metrics_path = bundle_dir / 'metrics.json'
         metrics = (json.loads(metrics_path.read_text(
             encoding='utf-8')) if metrics_path.is_file() else {})
-        trainer = cls(plan, embedding_models, accelerator=accelerator)
+        from kumo_core.training.orchestration import BiasOptions
+
+        # Old bundles lack the key and restore the defaults.
+        recorded = getattr(spec, 'bias_options', None)
+        bias_options = (None if recorded is None else
+                        BiasOptions.from_dict(recorded))
+        actual = _bundle_bias_options(paths.get('trainer_config'))
+        if actual is not None and actual != (bias_options or BiasOptions()):
+            raise ValueError(
+                f'{bundle_dir}: training-spec.json records bias options '
+                f'{recorded} but model/config.json has {actual.to_dict()}.')
+        # The recorded training precision is provenance, never adopted.
+        trainer = cls(plan, embedding_models, accelerator=accelerator,
+                      bias_options=bias_options,
+                      matmul_precision=matmul_precision)
         trainer._snapshot_id = spec.snapshot_id
         trainer._graph_config = spec.graph_config
         trainer._timestamp_precision = spec.timestamp_precision
@@ -2138,6 +2481,27 @@ class Trainer:
             scoring_defaults=read_scoring_defaults(bundle_dir, paths),
             _trainer=trainer)
         return trainer
+
+
+def _bundle_bias_options(config_path: Optional[str]) -> Optional[Any]:
+    """Actual bias flags of a bundle's trained modules, from their configs.
+
+    Returns ``None`` when the trainer config is unavailable. Models and heads
+    without a bias switch count as biased, the defaults.
+    """
+    if config_path is None or not Path(config_path).is_file():
+        return None
+    from kumo_core.training.orchestration import BiasOptions
+    config = json.loads(Path(config_path).read_text(encoding='utf-8'))
+
+    def flag(part: Any, target: str) -> bool:
+        if not isinstance(part, Mapping) or not str(part.get(
+                '_target_', '')).endswith(target):
+            return True
+        return bool(part.get('bias', True))
+
+    return BiasOptions(gnn=flag(config.get('model'), '.HeteroGNN'),
+                       head=flag(config.get('head'), '.NodePredHead'))
 
 
 def _encoders(bundle_dir: Path) -> Any:
