@@ -55,6 +55,14 @@ class CurrentGraphBuilder:
         self.depth, self.partition_end_us = depth, partition_end_us
         self.tables = {t.name: t for t in source.tables if t.name in schema.fields}
         self.directed = tuple(schema.roles)
+        self.inverse = {}
+        for role in source.relationships:
+            forward = role.parent, role.name, role.child
+            backward = role.child, f"rev_{role.name}", role.parent
+            if forward in schema.roles and backward in schema.roles:
+                self.inverse[forward], self.inverse[backward] = backward, forward
+        if set(self.inverse) != set(self.directed):
+            raise ValueError("CurrentGraph typed roles differ from source FK declarations")
         self.targets = {
             name: tuple((f"raw:{alias}", i) for i, alias in enumerate(table.numeric))
             if source.future_numeric is None
@@ -109,8 +117,7 @@ class CurrentGraphBuilder:
                 adjacency.setdefault((parent, left), {}).setdefault(
                     (parent, role, child), set()
                 ).add(right)
-                reverse = role[4:] if role.startswith("rev_") else f"rev_{role}"
-                inverse = child, reverse, parent
+                inverse = self.inverse[parent, role, child]
                 adjacency.setdefault((child, right), {}).setdefault(inverse, set()).add(left)
         values, masks, all_counts = [], [], []
         for root in graph.root_index.tolist():

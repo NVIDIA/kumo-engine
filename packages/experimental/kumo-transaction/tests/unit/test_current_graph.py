@@ -19,7 +19,7 @@ from tfm.contracts.graph import (
     GraphTrainingBatch,
     utc_us,
 )
-from tfm.contracts.relational import RelationalTable
+from tfm.contracts.relational import RelationalForeignKey, RelationalTable
 from tfm.contracts.table_source import TableSource
 from tfm.data.current_graph import CurrentGraphBuilder
 from tfm.data.graph import FutureTargetTransform, order_graph_by_hop
@@ -44,7 +44,7 @@ def fixture(
     )
     source = TableSource(
         (root, child),
-        (),
+        (RelationalForeignKey("events", "users", "events", ("owner",)),),
         {"users": Path("unused-users.parquet"), "events": Path("unused-events.parquet")},
     )
     schema = TypedGraphSchema(
@@ -275,7 +275,7 @@ def test_current_respects_existing_declared_numeric_target_fields():
     table = builder.tables["events"]
     source = TableSource(
         tuple(builder.tables.values()),
-        (),
+        (RelationalForeignKey("events", "users", "events", ("owner",)),),
         {name: Path("unused.parquet") for name in builder.tables},
         future_numeric={table.name: {"amount": "amount"}},
     )
@@ -296,3 +296,52 @@ def test_current_respects_existing_declared_numeric_target_fields():
     )
     raw, _ = declared.raw(graph)
     assert raw.columns[1] == "1/users/events/events/amount/finite_count"
+
+
+def test_current_graph_inverse_roles_follow_fk_declarations():
+    builder, graph = fixture((2.0,), (10,))
+    # A physical role itself may start with rev_. Only the FK declaration
+    # identifies its inverse; stripping a prefix would invent another role.
+    role = RelationalForeignKey("rev_payments", "users", "events", ("owner",))
+    forward = ("users", role.name, "events")
+    reverse = ("events", f"rev_{role.name}", "users")
+    source = TableSource(
+        tuple(
+            replace(table, immutable=False, event_time="at", available_at="at")
+            if table.name == "users"
+            else table
+            for table in builder.tables.values()
+        ),
+        (role,),
+        {name: Path("unused") for name in builder.tables},
+    )
+    schema = TypedGraphSchema(
+        {"users": (), "events": ((0, NUMBER), (1, TEXT))},
+        {forward: 0, reverse: 1},
+        torch.zeros(32, 384),
+        0,
+    )
+    builder = CurrentGraphBuilder(
+        source,
+        schema,
+        depth=1,
+        partition_end_us=utc_us(graph.anchors[0].cutoff),
+        categorical_kl=False,
+    )
+    assert builder.inverse[forward] == reverse
+    assert builder.inverse[reverse] == forward
+    edge = next(iter(graph.edge_index.values()))
+    graph = replace(
+        graph,
+        root_type="events",
+        root_index=torch.tensor([0]),
+        edge_index={forward: edge, reverse: edge.flip(0)},
+        edge_available_us={
+            forward: next(iter(graph.edge_available_us.values())),
+            reverse: next(iter(graph.edge_available_us.values())),
+        },
+    )
+    full, _ = builder.raw(graph)
+    assert full.values[0, -1].item() == 1.0
+    trimmed, _ = builder.raw(order_graph_by_hop(graph, 1))
+    torch.testing.assert_close(full.values, trimmed.values)
