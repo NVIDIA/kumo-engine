@@ -404,6 +404,7 @@ class CompositionConfig(StrictConfig):
         "masked_fields",
         "binary",
         "future_subgraph",
+        "current_graph",
     ] = "next_event"
     """The primary pretraining objective. `objective.auxiliary` adds more."""
     readout: str = "last_token"
@@ -552,7 +553,7 @@ class OptimizerConfig(StrictConfig):
 
 
 class TrainingConfig(StrictConfig):
-    objective: Literal["binary", "future_subgraph"] = "binary"
+    objective: Literal["binary", "future_subgraph", "current_graph"] = "binary"
     """Graph encoder stage objective; sequence objectives stay in model.composition."""
     future_subgraph_hop_balanced: bool = False
     """Average numeric MSE within each observed hop, then average the hops."""
@@ -602,11 +603,11 @@ class TrainingConfig(StrictConfig):
     def _future_subgraph_options(self) -> TrainingConfig:
         if self.max_epochs is not None and "max_steps" in self.model_fields_set:
             raise ValueError("Set only one of training.max_epochs and training.max_steps")
-        if self.objective != "future_subgraph" and (
+        if self.objective not in {"future_subgraph", "current_graph"} and (
             self.future_subgraph_hop_balanced or self.future_subgraph_categorical_kl
         ):
             raise ValueError(
-                "FutureSubgraph loss options require training.objective: future_subgraph"
+                "Aggregate loss options require training.objective: future_subgraph or current_graph"
             )
         return self
 
@@ -888,7 +889,7 @@ class RecipeConfig(StrictConfig):
                 gran.setdefault(key, default)
         if schema_agnostic and stage == "pretrain":
             data.setdefault("horizon_days", 30)
-            composition.setdefault("objective", "future_subgraph")
+            composition.setdefault("objective", training.get("objective", "future_subgraph"))
             for key, default in {
                 "objective": "future_subgraph",
                 "future_subgraph_hop_balanced": True,
@@ -905,7 +906,10 @@ class RecipeConfig(StrictConfig):
             optimizer.setdefault("weight_decay", 0.002)
             optimizer.setdefault("max_grad_norm", 1.0)
         data.setdefault("sample_seed", result.get("seed", 42))
-        pretrain_only = stage == "pretrain" and training.get("objective") == "future_subgraph"
+        pretrain_only = stage == "pretrain" and training.get("objective") in {
+            "future_subgraph",
+            "current_graph",
+        }
         data.setdefault("load_labels", not pretrain_only)
         data.setdefault("stratify_by_fraud", False)
         features = result.setdefault("features", {})
@@ -958,6 +962,16 @@ class RecipeConfig(StrictConfig):
             or self.runtime.stage == "downstream"
         ):
             raise ValueError("runtime.future_target_cache requires native FutureSubgraph training")
+        if self.training.objective == "current_graph" and (
+            gran.encoder_type != "schema_agnostic"
+            or gran.schema_agnostic_fields != "table"
+            or gran.target_depth != gran.depth
+            or self.runtime.stage != "pretrain"
+        ):
+            raise ValueError(
+                "CurrentGraph requires schema-agnostic table fields, equal target/input depth, "
+                "and a pretrain stage"
+            )
         if gran.schema_agnostic_fields == "table" and gran.encoder_type != "schema_agnostic":
             raise ValueError("schema_agnostic_fields requires encoder_type: schema_agnostic")
         if gran.encoder_type == "schema_agnostic" and (
@@ -965,12 +979,15 @@ class RecipeConfig(StrictConfig):
             or gran.type != "gnn_encoder"
             or self.data.loader != "kumo_pytorch"
             or not (
-                (self.runtime.stage == "pretrain" and self.training.objective == "future_subgraph")
+                (
+                    self.runtime.stage == "pretrain"
+                    and self.training.objective in {"future_subgraph", "current_graph"}
+                )
                 or (self.runtime.stage == "downstream" and self.training.objective == "binary")
             )
         ):
             raise ValueError(
-                "Schema-agnostic encoding requires a native graph-only FutureSubgraph pretrain "
+                "Schema-agnostic encoding requires a native graph-only FutureSubgraph/CurrentGraph pretrain "
                 "or a binary downstream stage"
             )
         if self.sequence_training.max_epochs is not None or (
@@ -1115,7 +1132,8 @@ class RecipeConfig(StrictConfig):
         if kind == "gnn_encoder" and self.model.composition.objective != self.training.objective:
             raise ValueError("Relational graph-only model and training objectives must agree")
         if self.model.composition.objective != "binary" and not (
-            kind == "gnn_encoder" and self.training.objective == "future_subgraph"
+            kind == "gnn_encoder"
+            and self.training.objective in {"future_subgraph", "current_graph"}
         ):
             raise ValueError("Relational downstream tasks require explicit binary supervision")
         if kind == "profile_event_decoder" and (

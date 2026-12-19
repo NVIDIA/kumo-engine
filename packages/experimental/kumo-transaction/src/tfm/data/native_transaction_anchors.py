@@ -121,7 +121,10 @@ def graph_anchors(source: NativeSourceFiles, config: RecipeConfig, path: Path) -
                 writer.write_table(pa.Table.from_pylist(buffer, schema=schema))
                 buffer.clear()
 
-        if config.training.objective == "future_subgraph" and config.runtime.stage != "downstream":
+        if (
+            config.training.objective in {"future_subgraph", "current_graph"}
+            and config.runtime.stage != "downstream"
+        ):
             boundary = parse_timestamp(data.pretrain_end)
             if supervised and cutoff <= boundary:
                 raise SchemaError("Future pretraining requires a later probe cutoff")

@@ -24,6 +24,7 @@ from tfm.features.schema_agnostic import TypedGraphSchema
 from tfm.heads.binary import Binary
 from tfm.layers.gnn import GNNEncoderModel, GNNSequenceModel
 from tfm.layers.schema_agnostic import SchemaAgnosticGraphEncoder
+from tfm.objectives.current_graph import CurrentGraph
 from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.pooling.registry import build_readout
 from tfm.position.none import NoPE
@@ -160,7 +161,9 @@ def _typed_encoder_from_config(config: RecipeConfig, context: GraphBuildContext)
     return GNNEncoderModel(
         context.graph,
         context.target_columns,
-        objective=FutureSubgraph(
+        objective=(
+            CurrentGraph if config.training.objective == "current_graph" else FutureSubgraph
+        )(
             hop_balanced=config.training.future_subgraph_hop_balanced,
             categorical_groups=context.categorical_groups,
         ),

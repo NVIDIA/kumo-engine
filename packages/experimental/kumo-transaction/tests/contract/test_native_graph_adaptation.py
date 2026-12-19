@@ -227,3 +227,73 @@ def test_hop_order_rejects_disconnected_nodes():
     )
     with pytest.raises(ValueError, match="unreachable"):
         order_graph_by_hop(original, 2)
+
+
+@pytest.mark.parametrize("sharing", ["shared", "disjoint"])
+@pytest.mark.parametrize("trim", [False, True])
+def test_current_graph_trains_from_owned_native_input_tensors(sharing, trim):
+    from tfm.compositions.gnn import GNNEncoder
+    from tfm.contracts.graph import GraphTrainingBatch, utc_us
+    from tfm.data.current_graph import CurrentGraphBuilder
+    from tfm.data.schema_agnostic import TypedGraphRows
+    from tfm.features.schema_agnostic import NUMBER, TypedGraphSchema
+    from tfm.layers.gnn import GNNEncoderModel
+    from tfm.layers.schema_agnostic import SchemaAgnosticGraphEncoder
+    from tfm.objectives.current_graph import CurrentGraph
+    from tfm.training.selection import validation_loss
+
+    torch.manual_seed(42)
+    source, raw, anchors, roots = delivery()
+    relations = (("users", "owns", "events"), ("events", "rev_owns", "users"))
+    schema = TypedGraphSchema(
+        {t.name: ((0, NUMBER),) for t in source.tables},
+        {r: i for i, r in enumerate(relations)},
+        torch.randn(3, 384),
+        2,
+    )
+    adapter = NativeTensorAdapter(
+        source,
+        root="users",
+        mode="graph",
+        sharing=sharing,
+        hop_trim=trim,
+        typed_rows=TypedGraphRows(schema, {}),
+        raw_graph_features=True,
+    )
+    graph = adapter.graph(raw, anchors, roots)
+    builder = CurrentGraphBuilder(
+        source,
+        schema,
+        depth=1,
+        partition_end_us=utc_us(anchors[0].cutoff),
+        categorical_kl=False,
+    )
+    transform = builder.fit([graph])
+    targets = builder.normalized(graph, transform)
+    # These targets own their values even after delivered buffers are reused.
+    raw.inputs["graph"]["nodes"]["events"]["features"]["x"]["values"].fill_(500)
+    spec = GNNEncoder(
+        (("users", 2), ("events", 2)),
+        relations,
+        "users",
+        foreign_key_relations=(("events", "rev_owns", "users"),),
+        hidden_size=16,
+        depth=1,
+        trim=trim,
+    )
+    model = GNNEncoderModel(
+        spec,
+        targets.columns,
+        objective=CurrentGraph(hop_balanced=True),
+        encoder=SchemaAgnosticGraphEncoder(spec, schema),
+    )
+    batch = GraphTrainingBatch(graph, targets)
+    output = model(batch)
+    assert output.predictions["current_graph"].shape == targets.values.shape
+    assert output.loss is not None and output.loss.isfinite()
+    assert "masked_rows" in output.losses
+    output.loss.backward()
+    assert model.head.weight.grad is not None
+    assert model.encoder.layers[0].gate.weight.grad is not None
+    if sharing == "disjoint":
+        assert validation_loss(model, [batch], torch.device("cpu")) >= 0

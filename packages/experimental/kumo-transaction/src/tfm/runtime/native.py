@@ -36,6 +36,7 @@ from tfm.contracts.graph import (
 )
 from tfm.contracts.resources import Closable
 from tfm.data.adapters.registry import table_source
+from tfm.data.current_graph import CurrentGraphBuilder
 from tfm.data.graph import FutureTargetTransform
 from tfm.data.native_inputs import Mode, NativeInputs
 from tfm.data.native_targets import NativeFutureTargets
@@ -153,7 +154,11 @@ def run_command(
     task = config.data.relational
     legacy = task is None
     target_level: Literal["entity", "sequence"] = "sequence" if legacy else "entity"
-    future = config.training.objective == "future_subgraph" and config.runtime.stage != "downstream"
+    current = config.training.objective == "current_graph"
+    future = (
+        config.training.objective in {"future_subgraph", "current_graph"}
+        and config.runtime.stage != "downstream"
+    )
     ssl_train: str | tuple[str, ...] = "train"
     ssl_validation = "validation"
     anchor_factory = None
@@ -354,11 +359,36 @@ def run_command(
         identity_config["runtime"].pop("future_target_cache", None)
         future = (
             mode != "sequence"
-            and config.training.objective == "future_subgraph"
+            and config.training.objective in {"future_subgraph", "current_graph"}
             and config.runtime.stage != "downstream"
         )
         cache, target_transform = None, None
-        if future:
+        current_builder = None
+        if current:
+            assert typed_rows is not None
+            current_builder = CurrentGraphBuilder(
+                inputs.source,
+                typed_rows.schema,
+                depth=gran.depth,
+                partition_end_us=utc_us(parse_timestamp(config.data.pretrain_end)),
+                categorical_kl=config.training.future_subgraph_categorical_kl,
+            )
+            target_started = time.perf_counter()
+            target_transform = current_builder.fit(
+                inputs.batches(
+                    ssl_train,
+                    mode="graph",
+                    batch_size=config.training.batch_size,
+                    seed=config.seed,
+                    shuffle=config.training.shuffle,
+                    sharing=config.data.training_graphs,
+                    hop_trim=gran.trim,
+                )
+            )
+            inputs.preparation_seconds["current_targets_and_fit"] = (
+                time.perf_counter() - target_started
+            )
+        elif future:
             target_started = time.perf_counter()
             cache = inputs.resources.enter_context(
                 NativeFutureTargets(
@@ -412,7 +442,7 @@ def run_command(
         expected = {
             "format": "tfm.source-native-experiment.v1",
             "architecture": config.model.composition.granularity.type,
-            "graph_objective": "future_subgraph" if future else "binary",
+            "graph_objective": config.training.objective if future else "binary",
             "graph_schema": _plain(graph_spec),
             "hop_trimming": None if graph_spec is None else graph_spec.trim,
             "sequence_attention": config.model.composition.attention if needs_history else None,
@@ -428,8 +458,17 @@ def run_command(
                 "fitted_state": inputs.task("history").fitted_state.fingerprint,
             },
         }
-        if cache is not None and cache.categories is not None:
-            expected["future_category_vocabulary"] = _plain(cache.categories.vocabularies)
+        categories = (
+            current_builder.categories
+            if current_builder is not None
+            else cache.categories
+            if cache is not None
+            else None
+        )
+        if categories is not None:
+            expected["current_category_vocabulary" if current else "future_category_vocabulary"] = (
+                _plain(categories.vocabularies)
+            )
         if payload is not None:
             for key, value in expected.items():
                 if _digest(payload["metadata"].get(key)) != _digest(value):
@@ -461,20 +500,21 @@ def run_command(
         encoder_source = None
         if graph_spec is not None:
             if future:
-                assert cache is not None and target_transform is not None
+                assert target_transform is not None
                 transform: FutureTargetTransform = target_transform
-                target_cache: NativeFutureTargets = cache
 
                 def targets(value: Any) -> GraphTrainingBatch:
                     graph = value.graph if isinstance(value, GraphSupervisedBatch) else value
                     if not isinstance(graph, GraphBatch):
                         raise TypeError("FutureSubgraph inputs require graph batches")
-                    return GraphTrainingBatch(
-                        graph, target_cache.normalized(graph.anchors, transform)
-                    )
+                    if current_builder is not None:
+                        target = current_builder.normalized(graph, transform)
+                    else:
+                        assert cache is not None
+                        target = cache.normalized(graph.anchors, transform)
+                    return GraphTrainingBatch(graph, target)
 
                 columns = tuple(transform.input_columns[i] for i in transform.selected)
-                categories = target_cache.categories
                 if categories is not None:
                     columns += categories.columns
                 graph_stage = build_graph_architecture(
@@ -489,7 +529,7 @@ def run_command(
                     ),
                 ).to(resolved_device)
                 if payload is None:
-                    stages["future_subgraph"] = fit_selected(
+                    stages[config.training.objective] = fit_selected(
                         graph_stage,
                         inputs.batches(
                             ssl_train,

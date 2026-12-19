@@ -14,6 +14,7 @@ from tfm.config import GranularityConfig, RecipeConfig
 from tfm.contracts.errors import SchemaError
 from tfm.contracts.graph import (
     STATIC_TIME,
+    CurrentGraphTargets,
     FutureSubgraphTargets,
     GraphAnchor,
     GraphBatch,
@@ -26,6 +27,7 @@ from tfm.data.schema_agnostic import prepare_typed_graph
 from tfm.features.schema_agnostic import DATE, NUMBER, TEXT, TEXT_WIDTH, TypedGraphSchema
 from tfm.layers.gnn import GNNEncoderModel
 from tfm.layers.schema_agnostic import SchemaAgnosticGraphEncoder
+from tfm.objectives.current_graph import CurrentGraph
 from tfm.objectives.future_subgraph import FutureSubgraph
 
 
@@ -128,23 +130,26 @@ def test_shared_encoder_weights_invariant_to_column_order_and_rebind_to_other_sc
     torch.testing.assert_close(first(graph), second(other_graph))
 
 
-def test_pretraining_masks_observed_cells_and_updates_shared_parameters():
+@pytest.mark.parametrize("current", [False, True])
+def test_pretraining_masks_observed_cells_and_updates_shared_parameters(current):
     torch.manual_seed(0)
     spec, schema, graph = _fixture("users", "accounts", "holds", [0, 1, 2])
     cols = ("1/count", "1/category=a", "1/category=b")
-    targets = FutureSubgraphTargets(
+    targets = (CurrentGraphTargets if current else FutureSubgraphTargets)(
         graph.anchors,
         torch.tensor([[0.6, 0.25, 0.75]]),
         torch.ones(1, 3, dtype=torch.bool),
         cols,
-        1,
+        0 if current else 1,
         0,
-        torch.tensor([utc_us(graph.anchors[0].cutoff) + 1]),
+        torch.tensor([utc_us(graph.anchors[0].cutoff) + (0 if current else 1)]),
         utc_us(graph.anchors[0].cutoff) + 1,
         categorical_groups=(2,),
     )
     encoder = SchemaAgnosticGraphEncoder(spec, schema)
-    model = GNNEncoderModel(spec, cols, FutureSubgraph(True, (2,)), encoder=encoder)
+    model = GNNEncoderModel(
+        spec, cols, (CurrentGraph if current else FutureSubgraph)(True, (2,)), encoder=encoder
+    )
     batch = GraphTrainingBatch(graph, targets)
     output = model(batch)
     assert output.loss is not None and output.losses["masked_rows"].isfinite()

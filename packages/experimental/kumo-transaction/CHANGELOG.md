@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add experimental `CurrentGraph` schema-agnostic pretraining: reconstruct the
+  sampled input's aggregates with zero target horizon, preserving graph
+  hyperparameters, hop-balanced numeric regression, categorical KL and masked-cell
+  reconstruction. Fit normalization and category support on training inputs only.
+
+
 - Encode native future categorical targets across Arrow chunks without
   concatenating raw UTF-8 buffers, preserving vocabularies and null handling
   when a column exceeds the 32-bit string-offset limit.

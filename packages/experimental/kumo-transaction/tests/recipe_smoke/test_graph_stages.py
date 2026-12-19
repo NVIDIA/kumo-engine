@@ -168,7 +168,8 @@ def test_native_pretrain_with_hop_balance_and_categorical_kl(tmp_path):
     assert not any("head" in name for name in encoder)
 
 
-def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeypatch):
+@pytest.mark.parametrize("objective", ["future_subgraph", "current_graph"])
+def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeypatch, objective):
     pytest.importorskip("kumo.pytorch.api")
 
     from tfm.data import schema_agnostic
@@ -182,6 +183,8 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
         raw = yaml.safe_load(Path(f"recipes/gnn_encoder/config.{variant}.yaml").read_text())
         raw["model"]["composition"]["granularity"]["encoder_type"] = "schema_agnostic"
         if stage == "pretrain":
+            raw["training"]["objective"] = objective
+            raw["model"]["composition"]["objective"] = objective
             for key in (
                 "max_steps",
                 "learning_rate",
@@ -201,8 +204,13 @@ def test_native_schema_agnostic_pretrain_and_frozen_downstream(tmp_path, monkeyp
     upstream = torch.load(pre / "encoder.pt", weights_only=True)
     assert "rows.transformer.linear1.weight" in upstream
     manifest = json.loads((pre / "model.manifest.json").read_text())
-    assert manifest["future_category_vocabulary"]
-    stages = manifest["stages"]["future_subgraph"]
+    assert manifest[
+        "current_category_vocabulary"
+        if objective == "current_graph"
+        else "future_category_vocabulary"
+    ]
+    assert manifest["graph_objective"] == objective
+    stages = manifest["stages"][objective]
     first, last = stages["validation"]
     assert stages["steps"] == last["step"] == 2 * first["step"]
     assert stages["curve"][0]["lr"] == 0.001
