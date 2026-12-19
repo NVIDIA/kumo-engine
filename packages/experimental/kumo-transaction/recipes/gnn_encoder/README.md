@@ -193,6 +193,37 @@ for anchors with multiple cutoffs or source views. If a verified numeric
 prepared source and list its `(table, alias)` in `binary_categorical`.
 The builder checks the original values and uses booleans in the label bank.
 
+## CurrentGraph input reconstruction
+
+To learn aggregates of raw input rows, use `CurrentGraph` in the same native
+schema-agnostic pretraining configuration below. Change both objectives:
+
+```yaml
+model:
+  composition:
+    objective: current_graph
+training:
+  objective: current_graph
+```
+
+All schema-agnostic hyperparameters, hop-balanced regression, categorical KL,
+and the 0.25 masked-cell auxiliary weight stay the same. Input and target depth
+must agree, and typed table fields are required. Numeric target declarations
+and aggregate statistics match FutureSubgraph; membership comes from the
+actual sampled input, including its fanout and observation window. No future
+window or future label bank is built. Targets are detached before random cell
+masking, and normalization/category support fit training inputs only.
+
+Legacy transaction recipes retain the existing owner split and historical
+anchor calendar (`horizon_days` spaces anchors; it is not a CurrentGraph target
+horizon). Relational recipes use their declared cutoff/replay anchors. Training
+can share graph context; validation is disjoint. Use the same `tfm train` command
+and binary frozen-downstream stage described below. Checkpoints record
+`graph_objective: current_graph` and `current_category_vocabulary`.
+`from tfm.experimental import CurrentGraph` exposes the objective for direct
+composition. Its predictions are named `current_graph`; reconstruction loss
+alone makes no forecasting or downstream-quality claim.
+
 ## Schema-agnostic graph encoding
 
 Set `model.composition.granularity.encoder_type: schema_agnostic` in a native

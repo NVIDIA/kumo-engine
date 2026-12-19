@@ -259,13 +259,23 @@ Blueprint v2. `time_features` reads named `batch.events` arrays.
 `model.composition.readout` selects a built-in or user readout spec.
 `encoder_type` selects the graph-stage architecture for a graph-history model.
 For native graph-only recipes, `encoder_type: schema_agnostic` selects shared
-typed row and relation layers for FutureSubgraph pretraining or frozen binary
+typed row and relation layers for FutureSubgraph/CurrentGraph pretraining or frozen binary
 downstream adaptation. See the [graph encoder recipe](../../recipes/gnn_encoder/README.md#schema-agnostic-graph-encoding).
 `schema_agnostic_fields: projected` preserves declared graph-only projections;
 `table` is the schema-agnostic recipe default and uses the participating tables'
 typed feature allowlists. Schema-agnostic pretraining defaults to hop-balanced
 numeric regression, categorical KL, LR `0.001`, and `training.max_epochs: 60`.
 Use either `max_epochs` or `max_steps` to override the training budget.
+Set both `training.objective` and `model.composition.objective` to `current_graph`
+to reconstruct the sampled input aggregates with those same defaults. This
+requires `runtime.stage: pretrain`, `schema_agnostic_fields: table` and
+`target_depth` equal to input `depth`. The existing
+`future_subgraph_hop_balanced` and `future_subgraph_categorical_kl` switches also
+control CurrentGraph. Labels have zero horizon/delay; `horizon_days` and
+`label_delay_days` retain their existing legacy anchor-calendar role only.
+CurrentGraph builds labels per delivered batch and does not use
+`runtime.future_target_cache`. See [label semantics](../concepts/leakage-and-temporal-splits.md#currentgraph-reconstruction).
+
 Native FutureSubgraph recipes can set `runtime.future_target_cache` to a
 directory for content-addressed label banks. The option applies to the
 `pretrain` and `full` stages using `data.loader: kumo_pytorch` and

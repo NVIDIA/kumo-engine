@@ -366,8 +366,7 @@ class FutureSubgraphTargets(ValidatedBatch):
 
     def __post_init__(self) -> None:
         require_cpu(self)
-        if self.horizon_us <= 0 or self.label_delay_us < 0:
-            raise ValueError("Future horizon must be positive and label delay nonnegative")
+        self._validate_horizon()
         if not self.anchors or len({a.sample_id for a in self.anchors}) != len(self.anchors):
             raise ValueError("Targets need unique, nonempty anchor identities")
         if not self.columns or len(set(self.columns)) != len(self.columns):
@@ -398,6 +397,10 @@ class FutureSubgraphTargets(ValidatedBatch):
             self._validate_categories()
         object.__setattr__(self, "_valid_count", int(self.valid.sum()))
         self._seal()
+
+    def _validate_horizon(self) -> None:
+        if self.horizon_us <= 0 or self.label_delay_us < 0:
+            raise ValueError("Future horizon must be positive and label delay nonnegative")
 
     @property
     def numeric_width(self) -> int:
@@ -440,8 +443,24 @@ class FutureSubgraphTargets(ValidatedBatch):
 
 
 @dataclass(frozen=True)
+class CurrentGraphTargets(FutureSubgraphTargets):
+    """Detached aggregates of sampled input rows, available at the anchor cutoff.
+
+    Reuses the aggregate layout, masks and train-only transform contract. The
+    prediction horizon and label delay are zero; no future rows are consulted.
+    """
+
+    def _validate_horizon(self) -> None:
+        if self.horizon_us != 0 or self.label_delay_us != 0:
+            raise ValueError("CurrentGraph requires zero horizon and label delay")
+        cutoffs = torch.tensor([utc_us(a.cutoff) for a in self.anchors], dtype=torch.long)
+        if not torch.equal(self.available_us, cutoffs):
+            raise ValueError("CurrentGraph targets must be available at the input cutoff")
+
+
+@dataclass(frozen=True)
 class GraphTrainingBatch(ValidatedBatch):
-    """Aligned graph inputs and detached self-supervised future labels."""
+    """Aligned graph inputs and detached self-supervised aggregate labels."""
 
     execution_fields: ClassVar[frozenset[str]] = frozenset(("graph", "targets"))
 

@@ -78,6 +78,7 @@ its horizon, cutoff, required outputs, and leakage checks in its docstring.
 | `TokenEventKeyMLM` | `tfm.objectives.mlm` | Masked tokens, whole events, or keys | `ProfileHistory` (primary), `ProfileEventDecoder` (auxiliary) |
 | `PastReconstruction` | `tfm.objectives.past_reconstruction` | Values of earlier events, given the time gap (Featurespace NPPR) | `ProfileEventDecoder` (auxiliary) |
 | `SubsequenceContrastive` | `tfm.objectives.contrastive` | Two crops of one history embed close together (CoLES) | `ProfileEventDecoder` (auxiliary) |
+| `CurrentGraph` | `tfm.objectives.current_graph` | Reconstruct numeric aggregates and categorical distributions of the sampled input graph; zero horizon | Native schema-agnostic `GNNEncoder` pretraining |
 | `FutureSubgraph` | `tfm.objectives.future_subgraph` | Masked regression to future-window relational aggregates; label-only membership at window end | `GNNEncoder`; pretrains the graph stage of `GNNSequence` |
 | `SupervisedHead` | `tfm.objectives.supervised` | Sequence-level task label, trained jointly with pretraining | `Flat` |
 

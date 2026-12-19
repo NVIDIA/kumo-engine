@@ -63,6 +63,8 @@ class FutureSubgraph:
     def loss_totals(self, prediction: Tensor, targets: FutureSubgraphTargets) -> FutureLossTotals:
         """Return sufficient statistics for the batch or a streamed validation split."""
         targets.assert_validated()
+        if self.name == "future_subgraph" and targets.horizon_us <= 0:
+            raise ValueError("FutureSubgraph requires future targets")
         if prediction.shape != targets.values.shape:
             raise ValueError("FutureSubgraph prediction shape differs from targets")
         if targets.categorical_groups != self.categorical_groups:

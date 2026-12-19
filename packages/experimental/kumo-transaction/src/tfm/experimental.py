@@ -25,6 +25,7 @@ from tfm.layers.gru import GRUBackbone
 from tfm.layers.profile_event_decoder import ProfileEventDecoderModel
 from tfm.layers.profile_history import ProfileHistoryModel
 from tfm.objectives.contrastive import SubsequenceContrastive
+from tfm.objectives.current_graph import CurrentGraph
 from tfm.objectives.future_subgraph import FutureSubgraph
 from tfm.objectives.masked_fields import MaskedFields
 from tfm.objectives.mlm import TokenEventKeyMLM
@@ -47,6 +48,7 @@ __all__ = [
     "GNNEncoderModel",
     "GNNSequenceModel",
     "FutureSubgraph",
+    "CurrentGraph",
     "FlatEncoder",
     "FlatEncoderModel",
     "GRUBackbone",

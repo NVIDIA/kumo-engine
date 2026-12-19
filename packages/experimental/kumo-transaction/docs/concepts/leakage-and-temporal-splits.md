@@ -81,3 +81,21 @@ The selected amount field must have at least one finite value on a
 training-owner event available to a graph-training input cutoff. For FutureSubgraph this excludes SSL validation
 owners and events after the latest training anchor; target-window amounts alone
 do not satisfy the requirement. Individual events may still omit the field.
+
+### CurrentGraph reconstruction
+
+`CurrentGraph` has zero prediction horizon and label delay. Targets use only
+rows and FK links delivered in the cutoff-bounded encoder graph, before random
+cell masking. They respect its fanout and observation window; no future graph
+is queried. Per-anchor BFS groups unique terminal rows by hop and directed role,
+using the same count, finite count, sum, mean, min, max and sample-standard-deviation
+masks as FutureSubgraph. Shared training batches use their delivered union;
+each root traverses that union only to the configured input depth. Validation
+uses disjoint graphs. Repeated roots retain separate target rows.
+
+Signed-log normalization and category support fit sampled training inputs only.
+Validation-only categories map to an unseen slot. Targets stay detached and
+outside the encoder features; gradients reach the prediction heads and GNN.
+The validation criterion is the existing hop-balanced numeric MSE and categorical
+KL reduction, without the training-only masked-cell auxiliary term. This
+reconstruction loss does not measure forecasting quality or downstream lift.
