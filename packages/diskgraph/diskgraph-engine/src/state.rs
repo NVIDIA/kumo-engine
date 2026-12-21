@@ -183,7 +183,7 @@ impl TypeState {
 /// computed ONCE per iterator and shared by `Arc` across every batch, rather
 /// than being re-derived from strings at four sites per batch.
 ///
-/// Fused-mode dispatch does not consult this at all: projection pushdown is
+/// Only the read policies apply to fused dispatch. Projection pushdown is
 /// non-fused-only for now. `RuntimeBatchIterator::build` ignores projections
 /// for explicit fused mode and selects non-fused mode for projected automatic
 /// dispatch. It is not
@@ -205,6 +205,14 @@ pub struct ResolvedProjection {
     /// `Vec` is DENSE over `type_id` and so has no "absent" state of its own.
     /// The caller-facing map expresses "select all" by omitting the key.
     pub names: Vec<Option<Vec<String>>>,
+    /// Iterator-local read decisions shared by workers, indexed like names.
+    pub(crate) reads: Vec<TableReads>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TableReads {
+    pub traversal: diskgraph_index::prefetch::ReadPolicy,
+    pub features: diskgraph_index::prefetch::ReadPolicy,
 }
 
 impl ResolvedProjection {
