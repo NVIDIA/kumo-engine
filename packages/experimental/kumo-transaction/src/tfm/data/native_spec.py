@@ -227,6 +227,45 @@ def native_schema(source: TableSource) -> Any:
     )
 
 
+WINDOW_FEATURES = ("mean_amount", "max_amount", "event_count", "last_hour", "last_weekday")
+
+
+def flat_window_contract(base: Any, max_tokens: int) -> Any:
+    """Deliver complete fixed training windows with the probe's token namespace."""
+    api = native_api()
+    history = base.batch.inputs["history"]
+    event = base.sample.events["window_events"]
+    rows = event.rows
+    amount = event.fields["__amount_raw"].column
+    values = {
+        "mean_amount": api.Aggregate(rows, "mean", amount),
+        "max_amount": api.Aggregate(rows, "max", amount),
+        "event_count": api.Aggregate(rows, "count"),
+        "last_time": api.Aggregate(rows, "max", event.fields["__clock"].column),
+        "last_hour": api.Derived(api.CalendarPart("hour"), ("last_time",)),
+        "last_weekday": api.Derived(api.CalendarPart("weekday"), ("last_time",)),
+    }
+    tokens = replace(
+        history.representation,
+        history=api.Flatten(
+            max_tokens=max_tokens, before="bos", separator="separator", after="eos"
+        ),
+    )
+    inputs = {
+        "history": replace(history, representation=tokens, layout=api.Padded()),
+        "window_features": api.Input(
+            api.EntitySource(),
+            api.Fields(tuple(api.Encode(k, api.Raw()) for k in WINDOW_FEATURES)),
+            api.Separate(),
+        ),
+    }
+    return replace(
+        base,
+        sample=replace(base.sample, entity_values=values),
+        batch=replace(base.batch, inputs=inputs),
+    )
+
+
 def history_contract(
     source: TableSource,
     *,

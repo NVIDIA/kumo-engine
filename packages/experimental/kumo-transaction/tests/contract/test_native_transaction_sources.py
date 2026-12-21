@@ -197,7 +197,12 @@ def test_native_financial_projection_and_flat_delivery_need_no_python_tokenizati
         assert ((batch.labels == -100) == ~batch.attention_mask.bool()).all()
 
 
-def test_native_flat_window_groups_store_each_event_once_and_share_token_ids(tmp_path):
+@pytest.mark.parametrize("missing_amount", [False, True])
+def test_native_flat_window_groups_store_each_event_once_and_share_token_ids(
+    tmp_path, missing_amount
+):
+    import pyarrow as pa
+    import torch
 
     from tfm.config import PretrainWindowsConfig
     from tfm.contracts.graph import utc_us
@@ -223,6 +228,14 @@ def test_native_flat_window_groups_store_each_event_once_and_share_token_ids(tmp
     original = table_source(config.data, seed=config.seed, fixture_dir=tmp_path / "source")
     fields = tuple(config.features.fields)
     projected, fixed = financial_source(original, fields, tmp_path / "financial")
+    if missing_amount:
+        # A missing amount must still count as zero in both the mean and maximum.
+        name = next(t for t in projected.tables if t.name == "events").numeric["amount"]
+        table = pq.read_table(projected.files["events"])
+        values = table[name].to_pylist()
+        values[0] = None
+        table = table.set_column(table.schema.get_field_index(name), name, pa.array(values))
+        pq.write_table(table, projected.files["events"])
     projected = flat_window_source(projected, config, tmp_path / "windows")
     assert (
         pq.ParquetFile(projected.files["events"]).metadata.num_rows
@@ -268,8 +281,26 @@ def test_native_flat_window_groups_store_each_event_once_and_share_token_ids(tmp
             members = dict(state["spaces"]["model"]["members"][identity])
             for value, local in encoder["entries"]:
                 lookup[members[local]] = value
+        manifest = inputs.manifest()
         actual = []
-        for batch in inputs.batches("pretrain", mode="flat", max_tokens=40, history_limit=3):
+        stream = inputs.batches("pretrain", mode="flat", max_tokens=40, history_limit=3)
+        assert ("window_features" in stream.task.contract.batch.inputs) is not missing_amount
+        assert inputs.manifest() == manifest
+        repeated = inputs.batches("pretrain", mode="flat", max_tokens=40, history_limit=3)
+        assert repeated.task is stream.task
+        # The tuple-of-splits path retains the general event-grid adapter.
+        reference_batches = inputs.batches(
+            ("pretrain",), mode="flat", max_tokens=40, history_limit=3
+        )
+        assert reference_batches.task is inputs.task("flat")
+        for batch, baseline in zip(stream, reference_batches, strict=True):
+            for field, expected_value in vars(baseline).items():
+                value = getattr(batch, field)
+                if isinstance(value, torch.Tensor):
+                    assert value.dtype == expected_value.dtype
+                    assert torch.equal(value, expected_value), field
+                else:
+                    assert value == expected_value, field
             for row, mask in zip(batch.input_ids, batch.attention_mask, strict=True):
                 actual.append(
                     tuple(
@@ -279,6 +310,11 @@ def test_native_flat_window_groups_store_each_event_once_and_share_token_ids(tmp
                     )
                 )
         assert sorted(actual) == expected
+        for limit, width in ((1, 40), (3, 2)):
+            truncated = inputs.batches(
+                "pretrain", mode="flat", max_tokens=width, history_limit=limit
+            )
+            assert truncated.task is inputs.task("flat")
         (probe, *_) = list(
             inputs.batches(
                 "train",
