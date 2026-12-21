@@ -9,6 +9,7 @@ import os
 import re
 import uuid
 
+import pandas as pd
 import pytest
 from kumoapi.model_plan import ModelPlan
 
@@ -23,6 +24,7 @@ if os.environ.get('KUMO_HF_LIVE') != '1':
 IRIS = 'hf://datasets/scikit-learn/iris'
 PARQUET = f'{IRIS}@refs/convert/parquet/default'
 WRITE_REPO = os.environ.get('KUMO_HF_LIVE_WRITE_REPO')
+EXPECTED_ENTITIES = {1, 51, 101}
 
 
 @pytest.fixture(scope='module')
@@ -58,8 +60,10 @@ def fitted(tmp_path_factory):
 
 def test_a_public_dataset_trains_and_scores(fitted):
     trainer, snapshot, entities = fitted
-    prediction = trainer.predict(snapshot=snapshot, entities=entities)
-    assert set(prediction.frame['ENTITY']) == {1, 51, 101}
+    frame = trainer.predict(snapshot=snapshot, entities=entities).frame
+    winners = frame.loc[frame['PREDICTED'], 'ENTITY']
+    assert len(winners) == len(EXPECTED_ENTITIES)
+    assert set(winners) == EXPECTED_ENTITIES
 
 
 @pytest.mark.skipif(not (os.environ.get('HF_TOKEN') and WRITE_REPO),
@@ -69,21 +73,40 @@ def test_predictions_land_as_one_commit(fitted):
 
     trainer, snapshot, entities = fitted
     api = HfApi()
-    prefix = f'kumo-live-{uuid.uuid4().hex[:12]}'
-    commits = len(api.list_repo_commits(WRITE_REPO, repo_type='dataset'))
+    branch = f'kumo-live-{uuid.uuid4().hex[:12]}'
+    base = api.repo_info(WRITE_REPO, repo_type='dataset').sha
+    assert base is not None
+    # Separate branches keep simultaneous writes from racing on one head.
+    api.create_branch(WRITE_REPO, branch=branch, revision=base,
+                      repo_type='dataset')
     try:
-        trainer.predict(
+        prediction = trainer.predict(
             snapshot=snapshot, entities=entities,
             output_config=kumo.PredictionOutputConfig(
-                kumo.HFConnector(root_dir=f'hf://datasets/{WRITE_REPO}'),
-                path=f'{prefix}/predictions'))
-        assert len(api.list_repo_commits(WRITE_REPO,
-                                         repo_type='dataset')) == commits + 1
-        assert any(
-            path.startswith(f'{prefix}/')
-            for path in api.list_repo_files(WRITE_REPO, repo_type='dataset'))
+                kumo.HFConnector(
+                    root_dir=f'hf://datasets/{WRITE_REPO}@{branch}'),
+                path='predictions/'))
+        commits = api.list_repo_commits(WRITE_REPO, repo_type='dataset',
+                                        revision=branch)
+        assert commits[0].commit_id != base
+        assert commits[1].commit_id == base
+        revision = commits[0].commit_id
+        parquet = [
+            path for path in api.list_repo_files(
+                WRITE_REPO, repo_type='dataset', revision=revision)
+            if path.startswith('predictions/') and path.endswith('.parquet')
+        ]
+        assert parquet
+        actual = pd.concat([
+            pd.read_parquet(
+                api.hf_hub_download(WRITE_REPO, path, repo_type='dataset',
+                                    revision=revision)) for path in parquet
+        ], ignore_index=True)
+        expected = prediction.frame
+        assert set(actual['ENTITY']) == EXPECTED_ENTITIES
+        keys = ['ENTITY', 'CLASS']
+        pd.testing.assert_frame_equal(
+            actual.sort_values(keys).reset_index(drop=True),
+            expected.sort_values(keys).reset_index(drop=True))
     finally:
-        if any(
-                path.startswith(f'{prefix}/') for path in api.list_repo_files(
-                    WRITE_REPO, repo_type='dataset')):
-            api.delete_folder(prefix, repo_id=WRITE_REPO, repo_type='dataset')
+        api.delete_branch(WRITE_REPO, branch=branch, repo_type='dataset')

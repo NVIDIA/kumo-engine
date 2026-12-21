@@ -788,7 +788,6 @@ jobs:
           assert not package.is_relative_to(source), package
           print(f"testing installed local package at {package}")
           PY
-          status=0
           export KUMO_ENGINE_SOURCE_ROOT="$PWD/packages/kumo-engine"
           cat > "$RUNNER_TEMP/assert_installed_kumoai.py" <<'PY'
           import os
@@ -823,7 +822,33 @@ jobs:
               -p assert_installed_kumoai \
               -c "$KUMO_ENGINE_SOURCE_ROOT/pyproject.toml" -rs \
               "$KUMO_ENGINE_SOURCE_ROOT/test"
-          ) || status=$?
+          )
+
+      - name: Test the installed engine against the live Hugging Face Hub
+        if: >-
+          matrix.suite == 'engine-0' && github.repository == 'NVIDIA/kumo-engine' &&
+          (github.event_name == 'push' || github.event_name == 'merge_group' ||
+           github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository))
+        timeout-minutes: 10
+        env:
+          HF_TOKEN: ${{ secrets.HUGGINGFACE_API_KEY }}
+          KUMO_HF_LIVE: '1'
+          KUMO_HF_LIVE_WRITE_REPO: nvidia/kumo-engine-ci
+        run: |
+          if [[ -z "$HF_TOKEN" ]]; then
+            echo "::error::The Hugging Face live tests require HUGGINGFACE_API_KEY."
+            exit 1
+          fi
+          engine="$GITHUB_WORKSPACE/packages/kumo-engine"
+          cd "$RUNNER_TEMP"
+          python -m pytest --import-mode=append -c "$engine/pyproject.toml" \
+            "$engine/test/test_hf_live.py" -rs
+
+      - name: Verify the engine wheel uninstalls cleanly
+        if: matrix.suite != 'core'
+        run: |
           uv pip uninstall kumo-engine kumo-settings kumo-pytorch
           python - <<'PY'
           import importlib.util
@@ -831,7 +856,6 @@ jobs:
           assert importlib.util.find_spec('kumo.engine') is None
           assert importlib.util.find_spec('kumo.settings') is None
           PY
-          exit $status
 
       # The SDK's own wheel matrix installs `[test]` and the Snowflake client
       # libraries alone, never `core`, so its `kumo_core`-gated tests are
