@@ -493,7 +493,7 @@ fn sort_key_alignment_multi_file_edge_table() -> Result<()> {
 /// is too small to reliably trigger the race condition, but it validates the
 /// test infrastructure and catches trivial encoding errors.
 #[test]
-fn sort_key_alignment_small() -> Result<()> {
+fn sort_key_alignment_small_with_missing_keys() -> Result<()> {
     let dir = tempdir()?;
     let input_root = dir.path().join("input");
     let output_root = dir.path().join("output");
@@ -542,6 +542,8 @@ fn sort_key_alignment_small() -> Result<()> {
             iids.push(iid);
             tss.push(ts);
         }
+        uids[0] = 700;
+        iids[1] = 900;
         write_parquet(
             &path,
             edge_schema.clone(),
@@ -677,7 +679,7 @@ fn sort_key_alignment_small() -> Result<()> {
         bad, 0,
         "{bad} out of {total} forward edges have misaligned sort keys"
     );
-    assert_eq!(total, (S_ROWS_PER_FILE * S_NUM_FILES) as u64);
+    assert_eq!(total, ((S_ROWS_PER_FILE - 2) * S_NUM_FILES) as u64);
 
     Ok(())
 }
