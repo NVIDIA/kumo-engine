@@ -122,6 +122,8 @@ API_PAGES: tuple[Page, ...] = (
             "Separate",
             "Batching",
             "Batch",
+            "Provenance",
+            "TokenProvenance",
         ),
     ),
     Page(
