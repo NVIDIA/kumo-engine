@@ -476,8 +476,9 @@ ACCEPTED_DATA_WARNINGS = set()  # exact warning strings explicitly accepted for 
 ```
 
 **Cell C — continue using the retained handle.** After accepting warnings, rerun **B and C only**,
-not A or the setup cells. Clean captures need no warning approval. A linked reused/unverified
-capture is still blocked; this is not a persistent or ID-only reuse authorization.
+not A or the setup cells. A capture whose data-warning set is empty continues without an
+approval step. A linked reused/unverified capture is still blocked; this is not a persistent or
+ID-only reuse authorization.
 
 ```python
 capture = globals().get('snapshot_capture')
