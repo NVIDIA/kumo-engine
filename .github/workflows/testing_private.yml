@@ -79,7 +79,7 @@ jobs:
       labels: linux-amd64-cpu16
     timeout-minutes: ${{ (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || inputs.full_test == true) && 90 || 25 }}
     environment:
-      name: ${{ matrix.group == 'azure' && 'azure-adls-tests' || 'gha-kumo-workflow-tests' }}
+      name: gha-kumo-workflow-tests
       deployment: false
     permissions:
       contents: read
@@ -113,6 +113,8 @@ jobs:
       GCP_BIGQUERY_NO_JOB_SERVICE_ACCOUNT: ${{ vars.GCP_BIGQUERY_NO_JOB_SERVICE_ACCOUNT }}
       AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
       AZURE_CONTAINER_NAME: ${{ vars.AZURE_CONTAINER_NAME }}
+      SNOWFLAKE_USER: ${{ matrix.group == 'snowflake' && vars.SNOWFLAKE_CI_USER || '' }}
+      SNOWFLAKE_PRIVATE_KEY: ${{ matrix.group == 'snowflake' && secrets.SNOWFLAKE_CI_PRIVATE_KEY || '' }}
       DATABRICKS_HOST: ${{ matrix.group == 'databricks' && vars.DATABRICKS_HOST || '' }}
       DATABRICKS_CLUSTER_ID: ${{ vars.DATABRICKS_CLUSTER_ID }}
       DATABRICKS_WAREHOUSE_ID: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
@@ -134,6 +136,8 @@ jobs:
           github_token: ${{ github.token }}
           diskgraph-wheel-artifact: diskgraph-wheel
           install-graphviz: 'true'
+      - name: Set up Temporal CLI
+        uses: ./.github/actions/temporal-cli
       - name: Configure AWS credentials
         if: startsWith(matrix.group, 'aws') || matrix.group == 'gcp-e2e' || matrix.group == 'snowflake' || matrix.group == 'databricks'
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
