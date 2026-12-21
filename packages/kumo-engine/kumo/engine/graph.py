@@ -51,13 +51,13 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import shutil
 import tempfile
 import threading
 import time
 import warnings
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from functools import cached_property, partial
 from pathlib import Path
 from typing import (
@@ -179,6 +179,16 @@ def _validate_history_options(
             "history_mode='versions'")
 
 
+def _coerce_json_paths(value: Any) -> Any:
+    if isinstance(value, os.PathLike):
+        return os.fspath(value)
+    if isinstance(value, Mapping):
+        return {k: _coerce_json_paths(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_coerce_json_paths(item) for item in value]
+    return value
+
+
 def _normalize_history(
     history: Optional[Union[Dict[str, Any], str]],
 ) -> Optional[str]:
@@ -193,7 +203,9 @@ def _normalize_history(
             raise ValueError("history JSON must decode to a JSON object")
         return json.dumps(parsed, sort_keys=True, separators=(',', ':'))
     if isinstance(history, Mapping):
-        return json.dumps(dict(history), sort_keys=True, separators=(',', ':'))
+        return json.dumps(
+            _coerce_json_paths(history), sort_keys=True, separators=(',', ':')
+        )
     raise TypeError(
         "history must be a mapping or JSON string; "
         f"got {type(history).__name__}")
@@ -203,20 +215,25 @@ def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
     """Collect all file/URI paths referenced by a history specification."""
     paths: List[str] = []
 
+    def _add_path(value: Any) -> None:
+        if isinstance(value, str):
+            paths.append(value)
+        elif isinstance(value, os.PathLike):
+            coerced = os.fspath(value)
+            if isinstance(coerced, str):
+                paths.append(coerced)
+
     def _add_source(section: Any) -> None:
         if not isinstance(section, Mapping):
             return
         raw_paths = section.get('paths')
-        if isinstance(raw_paths, str):
-            paths.append(raw_paths)
+        if isinstance(raw_paths, (str, os.PathLike)):
+            _add_path(raw_paths)
         elif isinstance(raw_paths, Sequence) and not isinstance(
                 raw_paths, (bytes, bytearray)):
             for item in raw_paths:
-                if isinstance(item, str):
-                    paths.append(item)
-        raw_path = section.get('path')
-        if isinstance(raw_path, str):
-            paths.append(raw_path)
+                _add_path(item)
+        _add_path(section.get('path'))
 
     _add_source(parsed_history.get('audit_log'))
     tables = parsed_history.get('tables')
@@ -228,50 +245,6 @@ def _extract_history_paths(parsed_history: Mapping[str, Any]) -> List[str]:
             _add_source(table_spec.get('snapshots'))
             _add_source(table_spec.get('scd2'))
     return sorted(set(paths))
-
-
-def _audit_history(history_json: str, graph_config: Mapping[str, Any],
-                   work_dir: Path) -> str:
-    parsed = json.loads(history_json)
-    tables = parsed.get('tables') or {}
-    if not any('snapshots' in spec or 'scd2' in spec
-               for spec in tables.values()):
-        return history_json
-    from diskgraph.history_inputs import scd2_to_audit, snapshots_to_audit
-
-    keys = {
-        table['table_name']: table['pkey']['name']
-        for table in graph_config['tables']
-    }
-    converted = {}
-    for name, spec in tables.items():
-        out_dir = Path(
-            tempfile.mkdtemp(dir=str(work_dir), prefix='history_inputs_'))
-        if 'snapshots' in spec:
-            snapshots = spec['snapshots']
-            if len(snapshots['paths']) != len(snapshots['times']):
-                raise ValueError(
-                    f"history snapshots for {name!r} need one time per path")
-            times = [
-                datetime.fromisoformat(time) for time in snapshots['times']
-            ]
-            spec = {
-                'audit_log':
-                snapshots_to_audit(list(zip(snapshots['paths'], times)),
-                                   keys[name], out_dir)['audit_log']
-            }
-        elif 'scd2' in spec:
-            scd2 = spec['scd2']
-            spec = {
-                'audit_log':
-                scd2_to_audit(scd2['paths'], keys[name], scd2['valid_from'],
-                              scd2['valid_to'], out_dir,
-                              scd2.get('ignore_columns', ()))['audit_log']
-            }
-        converted[name] = spec
-    return json.dumps({
-        **parsed, 'tables': converted
-    }, sort_keys=True, separators=(',', ':'))
 
 
 def _fingerprint_history_files(
@@ -1205,8 +1178,9 @@ class Graph:
             record_sources: if False, record sources without locations or
                 SQL text.
             callbacks: called with each progress `Event`.
-            history: optional audit-log history specification (dict or JSON
-                string) for temporal cell/FK versioning.
+            history: optional history specification (``audit_log``,
+                ``snapshots``, or ``scd2``; dict or JSON string) for temporal
+                cell/FK versioning.
             history_mode: ``"versions"`` (in-place temporal sidecar; default)
                 or ``"event_table"`` (materialized ``T__events`` tables).
             allow_mutable_fkeys: whether to allow foreign-key mutations in
@@ -1569,8 +1543,6 @@ class Graph:
                     # `FileNotFoundError` on `_MANIFEST.json` from a real
                     # `Trainer.fit()` without this.
                     predicted = DiskgraphIngestResult.for_index(output_dir)
-                    build_history_json = history_json and _audit_history(
-                        history_json, graph_config, persist_dir)
                     if history_json is not None and history_mode == 'event_table':
                         import diskgraph
                         from kumo_core.diskgraph.ingest import (
@@ -1603,7 +1575,7 @@ class Graph:
                             try:
                                 raw_mat = diskgraph.materialize_event_tables(
                                     json.dumps(base_ingest_config),
-                                    build_history_json,
+                                    history_json,
                                     event_tables_dir,
                                     mem_budget_mb=mem_budget_mb,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
@@ -1662,7 +1634,7 @@ class Graph:
                             try:
                                 raw_report = diskgraph.build_versions(
                                     str(output_dir),
-                                    build_history_json,
+                                    history_json,
                                     allow_mutable_fkeys=allow_mutable_fkeys,
                                     mem_budget_mb=mem_budget_mb,
                                     max_versions_per_node=max_versions_per_node,

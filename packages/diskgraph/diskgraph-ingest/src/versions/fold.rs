@@ -43,8 +43,10 @@ use super::audit::{
     AuditShardBucket, AuditSpillCollector, AuditTable, FinishedAuditSpill,
 };
 use super::edge_fold::{FkShardFoldResult, TableEdgeFoldState};
+use super::event_types::{cell_value_to_array1, CellValue};
 use super::gate::{prepare_gate, refuse_duplicate_cells, stored_key, PreparedGate, NULL_VALUE};
 use super::spec::HistorySpec;
+use super::state_history::build_state_table_versions;
 use super::{
     max_concurrent_shards_for_budget, reasons, sample, CellChange, GatedTable, TableCounts,
     VersionsOptions, VersionsReport,
@@ -60,7 +62,7 @@ use crate::graph_config::{ColumnSpec, GraphConfig, SemanticType, TableSpec};
 use crate::snapshot_mirror::relist_manifest_dir;
 
 type Nodes<'a> = Vec<(u64, &'a [CellChange])>;
-type Owned = std::result::Result<(u8, bool, Vec<u8>), String>;
+pub(super) type Owned = std::result::Result<(u8, bool, Vec<u8>), String>;
 type Encoded = std::result::Result<(u8, bool, Range<usize>), String>;
 type Found<'a> = std::result::Result<CellRef<'a>, &'a str>;
 
@@ -119,6 +121,7 @@ fn cleanup_stale_version_temp_dirs(index_dir: &Path) {
             continue;
         };
         if name.starts_with(".versions-audit-spill-")
+            || name.starts_with(".versions-state-spill-")
             || name.starts_with(".versions-new-")
             || name.starts_with(".versions-old-")
             || name.starts_with(".edge-rev-spill-")
@@ -150,6 +153,7 @@ pub fn build_versions_with_options(
         index,
         mut report,
         targets,
+        state_targets,
         logs,
         ineligible_tables,
         empty_unified_audit,
@@ -257,6 +261,27 @@ pub fn build_versions_with_options(
     }
 
     drop(_spill_dir);
+
+    for target in &state_targets {
+        build_state_table_versions(
+            &index,
+            &config,
+            &metadata,
+            target,
+            clock,
+            index_dir,
+            staging_dir.as_ref().map(|d| d.path()),
+            options,
+            mem_budget_bytes,
+            max_concurrent_shards,
+            &mut table_metas,
+            &mut vocab,
+            &mut edge_relations,
+            &mut report,
+            &mut fold_report,
+        )?;
+    }
+
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
     report.merge(fold_report);
     ensure!(report.refusals.is_empty(), VersionsGateError(report));
@@ -907,17 +932,17 @@ fn multicat_input_kind(column: &ColumnSpec) -> Option<MulticatInputKind> {
     }
 }
 
-const WORKER_VOCAB_FLUSH_THRESHOLD: usize = 4096;
+pub(super) const WORKER_VOCAB_FLUSH_THRESHOLD: usize = 4096;
 
 #[derive(Default)]
-struct WorkerColumnVocab {
+pub(super) struct WorkerColumnVocab {
     str_counts: gxhash::HashMap<String, u64>,
     int_counts: gxhash::HashMap<i64, u64>,
 }
 
 impl WorkerColumnVocab {
     #[inline]
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.str_counts.len() + self.int_counts.len()
     }
 
@@ -940,7 +965,7 @@ impl WorkerColumnVocab {
             .expect("history category occurrence count overflowed u64");
     }
 
-    fn flush(&mut self, col_shared: &SharedColumnCounts, scratch: &mut LocalColumnCounts) {
+    pub(super) fn flush(&mut self, col_shared: &SharedColumnCounts, scratch: &mut LocalColumnCounts) {
         if self.str_counts.is_empty() && self.int_counts.is_empty() {
             return;
         }
@@ -1422,7 +1447,7 @@ impl<'a> TableFold<'a> {
     }
 }
 
-struct RowEncoder<'a> {
+pub(super) struct RowEncoder<'a> {
     pack: &'a RowPackEncoder,
     access: RowAccess<'static>,
     key_bufs: Vec<Vec<u8>>,
@@ -1434,7 +1459,7 @@ struct RowEncoder<'a> {
 }
 
 impl<'a> RowEncoder<'a> {
-    fn new(table: &TableSpec, decoder: &RowPackDecoder, pack: &'a RowPackEncoder) -> Self {
+    pub(super) fn new(table: &TableSpec, decoder: &RowPackDecoder, pack: &'a RowPackEncoder) -> Self {
         let hints = crate::build_row_access_hints(table);
         Self {
             pack,
@@ -1508,6 +1533,46 @@ impl<'a> RowEncoder<'a> {
         }
         self.state[column] = text(value);
         Ok((canonical, Some(self.cell(decoder, nulls, column)?)))
+    }
+
+    pub(super) fn encode_cell_value(
+        &mut self,
+        decoder: &RowPackDecoder,
+        nulls: &mut [bool],
+        column: usize,
+        col_spec: &ColumnSpec,
+        value: &CellValue,
+        decimal_meta: Option<(u8, i8)>,
+    ) -> Result<Owned> {
+        self.state[column] = cell_value_to_array1(value, col_spec, decimal_meta)?;
+        self.cell(decoder, nulls, column)
+    }
+
+    pub(super) fn observe_cell_value(
+        &mut self,
+        nulls: &mut [bool],
+        column: usize,
+        col_spec: &ColumnSpec,
+        value: &CellValue,
+        decimal_meta: Option<(u8, i8)>,
+        local: &mut WorkerColumnVocab,
+    ) -> Result<()> {
+        let Some(semantic_type) = col_spec.semantic_type else {
+            return Ok(());
+        };
+        let multicat_kind = multicat_input_kind(col_spec);
+        self.state[column] = cell_value_to_array1(value, col_spec, decimal_meta)?;
+        nulls[column] = false;
+        let mut observer = WeightedVocabObserver {
+            target_col: column,
+            semantic_type,
+            multicat_kind,
+            freq: 1,
+            local,
+        };
+        let res = self.encode(nulls, &mut observer);
+        nulls[column] = true;
+        res
     }
 
     fn cell(

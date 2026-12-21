@@ -54,6 +54,7 @@ fn history(tables: &[&str], kind: &str) -> Result<HistorySpec> {
             "new_value": "after",
             "changed_at": "at",
         }),
+        "scd2" => json!({"paths": ["scd2.parquet"], "valid_from": "vf", "valid_to": "vt"}),
         _ => json!({"paths": ["snapshots.parquet"], "snapshot_time": "snapshot_ts"}),
     };
     let tables: Map<String, Value> = tables
@@ -82,15 +83,29 @@ fn refusals(spec: &HistorySpec) -> Result<Vec<(String, u64, Vec<String>)>> {
 #[test]
 fn precheck_refuses_each_config_reason() -> Result<()> {
     let cases = [
-        ("users", "snapshots", reasons::SNAPSHOT_SPEC),
         ("accounts", "audit_log", reasons::UNKNOWN_TABLE),
+        ("accounts", "snapshots", reasons::UNKNOWN_TABLE),
         ("follows", "audit_log", reasons::EDGE_TABLE),
+        ("follows", "scd2", reasons::EDGE_TABLE),
         ("events", "audit_log", reasons::NO_PK_MAP),
         ("prices", "audit_log", reasons::FLOAT_PK),
+        ("prices", "snapshots", reasons::FLOAT_PK),
     ];
     for (table, kind, reason) in cases {
         let expected = vec![(reason.to_string(), 1, vec![table.to_string()])];
         assert_eq!(refusals(&history(&[table], kind)?)?, expected, "{reason}");
+    }
+
+    // State history column conflicts with primary key are refused at precheck time.
+    for bad in [
+        json!({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "id"}}}}),
+        json!({"tables": {"users": {"snapshots": {"paths": ["s.parquet"], "snapshot_time": "ts", "ignore_columns": ["id"]}}}}),
+        json!({"tables": {"users": {"scd2": {"paths": ["s.parquet"], "valid_from": "id", "valid_to": "vt"}}}}),
+        json!({"tables": {"users": {"scd2": {"paths": ["s.parquet"], "valid_from": "vf", "valid_to": "vt", "ignore_columns": ["id"]}}}}),
+    ] {
+        let spec = HistorySpec::from_json(&bad.to_string())?;
+        let expected = vec![(reasons::PRIMARY_KEY.to_string(), 1, vec!["users".to_string()])];
+        assert_eq!(refusals(&spec)?, expected);
     }
     Ok(())
 }
@@ -108,6 +123,8 @@ fn precheck_collects_the_refusals_of_all_tables() -> Result<()> {
 }
 
 #[test]
-fn precheck_accepts_an_audit_log_of_a_node_table() -> Result<()> {
-    precheck_history(&config()?, &history(&["users"], "audit_log")?)
+fn precheck_accepts_audit_log_snapshots_and_scd2_of_a_node_table() -> Result<()> {
+    precheck_history(&config()?, &history(&["users"], "audit_log")?)?;
+    precheck_history(&config()?, &history(&["users"], "snapshots")?)?;
+    precheck_history(&config()?, &history(&["users"], "scd2")?)
 }

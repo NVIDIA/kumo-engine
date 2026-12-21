@@ -10,6 +10,7 @@ mod fold;
 mod gate;
 mod roles;
 mod spec;
+mod state_history;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read};
@@ -69,7 +70,9 @@ pub use gate::{
     precheck_history, read_and_gate, read_and_gate_with_options, CellChange, GatedHistory,
     GatedTable,
 };
-pub use spec::{AuditLogSpec, HistorySpec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec};
+pub use spec::{
+    AuditLogSpec, HistorySpec, Scd2Spec, SnapshotSpec, TableHistory, UnifiedAuditLogSpec,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionsOptions {
@@ -92,7 +95,6 @@ impl Default for VersionsOptions {
 }
 
 pub mod reasons {
-    pub const SNAPSHOT_SPEC: &str = "a snapshot history: build_versions reads only audit logs";
     pub const UNKNOWN_TABLE: &str = "the index has no node table with this name";
     pub const EDGE_TABLE: &str = "an edge (link) table has no rows to version";
     pub const NO_PK_MAP: &str = "the table has no primary-key map";

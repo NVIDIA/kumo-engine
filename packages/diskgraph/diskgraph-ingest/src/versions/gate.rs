@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use super::audit::{
     ceil_ticks, cell_text, read_log, scan_ineligible_or_unknown_tables_only, AuditTable,
 };
-use super::spec::{AuditLogSpec, HistorySpec, TableHistory};
+use super::spec::{AuditLogSpec, HistorySpec, Scd2Spec, SnapshotSpec, TableHistory};
 use super::{reasons, sample, RefusalSample, TableCounts, VersionsOptions, VersionsReport};
 use crate::errors::VersionsGateError;
 use crate::graph_config::{read_persisted_config, GraphConfig, IngestedType, TableSpec};
@@ -64,11 +64,41 @@ pub struct GatedHistory {
 
 pub(super) type Refusal = (&'static str, String);
 
+#[derive(Debug, Clone)]
+pub(super) enum StateHistorySpec {
+    Snapshots(SnapshotSpec),
+    Scd2(Scd2Spec),
+}
+
+impl StateHistorySpec {
+    pub(super) fn ignore_columns(&self) -> &[String] {
+        match self {
+            Self::Snapshots(s) => &s.ignore_columns,
+            Self::Scd2(s) => &s.ignore_columns,
+        }
+    }
+
+    pub(super) fn validate(&self, table: &str) -> Result<()> {
+        match self {
+            Self::Snapshots(s) => s.validate(table),
+            Self::Scd2(s) => s.validate(table),
+        }
+    }
+}
+
 pub(super) struct PreparedTarget {
     pub name: String,
     pub table_idx: usize,
     pub pk_idx: usize,
     pub audit: AuditLogSpec,
+    pub reader: Arc<TableReader>,
+}
+
+pub(super) struct PreparedStateTarget {
+    pub name: String,
+    pub table_idx: usize,
+    pub pk_idx: usize,
+    pub history: StateHistorySpec,
     pub reader: Arc<TableReader>,
 }
 
@@ -78,6 +108,7 @@ pub(super) struct PreparedGate {
     pub index: GraphIndexReader,
     pub report: VersionsReport,
     pub targets: Vec<PreparedTarget>,
+    pub state_targets: Vec<PreparedStateTarget>,
     pub logs: Vec<Vec<usize>>,
     pub ineligible_tables: HashMap<String, Refusal>,
     pub empty_unified_audit: Option<AuditLogSpec>,
@@ -98,10 +129,15 @@ pub fn read_and_gate_with_options(
         index: _index,
         mut report,
         targets,
+        state_targets,
         logs,
         ineligible_tables,
         empty_unified_audit,
     } = prepare_gate(index_dir, spec, options)?;
+    ensure!(
+        state_targets.is_empty(),
+        "read_and_gate only inspects audit_log histories; use build_versions for snapshots/scd2"
+    );
     let mut gated = BTreeMap::new();
     let allow_mutable_fkeys = options.allow_mutable_fkeys;
     if let Some(audit) = &empty_unified_audit {
@@ -176,6 +212,7 @@ pub(super) fn prepare_gate(
 
     let mut report = VersionsReport::new(build_id);
     let mut audits: Vec<(String, usize, usize, AuditLogSpec)> = Vec::new();
+    let mut states: Vec<(String, usize, usize, StateHistorySpec)> = Vec::new();
     let mut ineligible_tables: HashMap<String, Refusal> = HashMap::new();
     let unified_audit = spec.audit_log.as_ref().map(|unified| AuditLogSpec {
         paths: unified.paths.clone(),
@@ -200,22 +237,51 @@ pub(super) fn prepare_gate(
         }
     } else {
         for (name, history) in &spec.tables {
+            history.validate(name)?;
             match check_table(name, history, &config, &ingest.stats) {
-                Ok((table, pk_idx, audit)) => {
+                Ok((table, pk_idx)) => {
                     let table_idx = config
                         .tables
                         .iter()
                         .position(|t| std::ptr::eq(t, table))
                         .expect("checked table is in config.tables");
-                    audits.push((name.clone(), table_idx, pk_idx, audit.clone()));
+                    match history {
+                        TableHistory::AuditLog(audit) => {
+                            audits.push((name.clone(), table_idx, pk_idx, audit.clone()));
+                        }
+                        TableHistory::Snapshots(snap) => {
+                            states.push((
+                                name.clone(),
+                                table_idx,
+                                pk_idx,
+                                StateHistorySpec::Snapshots(snap.clone()),
+                            ));
+                        }
+                        TableHistory::Scd2(scd2) => {
+                            states.push((
+                                name.clone(),
+                                table_idx,
+                                pk_idx,
+                                StateHistorySpec::Scd2(scd2.clone()),
+                            ));
+                        }
+                    }
                 }
                 Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
             }
         }
     }
-    let mut names: HashSet<String> = audits.iter().map(|(name, _, _, _)| name.clone()).collect();
+    let mut names: HashSet<String> = audits
+        .iter()
+        .map(|(name, _, _, _)| name.clone())
+        .chain(states.iter().map(|(name, _, _, _)| name.clone()))
+        .collect();
     if options.allow_mutable_fkeys {
-        for &(_, table_idx, _, _) in &audits {
+        for table_idx in audits
+            .iter()
+            .map(|&(_, idx, _, _)| idx)
+            .chain(states.iter().map(|&(_, idx, _, _)| idx))
+        {
             for fk in &config.tables[table_idx].fkeys {
                 names.insert(fk.dst_table.clone());
             }
@@ -236,6 +302,19 @@ pub(super) fn prepare_gate(
             Err(refusal) if unified_audit.is_some() => {
                 ineligible_tables.insert(name, refusal);
             }
+            Err((reason, detail)) => report.refuse(reason, table_sample(&name, detail)),
+        }
+    }
+    let mut state_targets = Vec::new();
+    for (name, table_idx, pk_idx, history) in states {
+        match stored_table(&index, &name, &config.tables[table_idx]) {
+            Ok(reader) => state_targets.push(PreparedStateTarget {
+                name,
+                table_idx,
+                pk_idx,
+                history,
+                reader,
+            }),
             Err((reason, detail)) => report.refuse(reason, table_sample(&name, detail)),
         }
     }
@@ -260,6 +339,7 @@ pub(super) fn prepare_gate(
         index,
         report,
         targets,
+        state_targets,
         logs,
         ineligible_tables,
         empty_unified_audit,
@@ -280,6 +360,7 @@ pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> 
     }
     let mut report = VersionsReport::new(String::new());
     for (name, history) in &spec.tables {
+        history.validate(name)?;
         if let Err((reason, detail)) = check_config(name, history, config) {
             report.refuse(reason, table_sample(name, detail));
         }
@@ -288,16 +369,61 @@ pub fn precheck_history(config: &GraphConfig, spec: &HistorySpec) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn check_history_columns(
+    table: &TableSpec,
+    pk_idx: usize,
+    history: &TableHistory,
+) -> std::result::Result<(), Refusal> {
+    let pk = &table.columns[pk_idx];
+    let pk_name = &pk.name;
+    let is_pk = |col: &str| {
+        col == pk_name.as_str() || pk.source_name.as_deref() == Some(col)
+    };
+    match history {
+        TableHistory::AuditLog(_) => Ok(()),
+        TableHistory::Snapshots(snap) => {
+            if let Some(col) = &snap.snapshot_time {
+                if is_pk(col) {
+                    return Err((
+                        reasons::PRIMARY_KEY,
+                        format!("snapshot_time column {col:?} cannot be the primary key"),
+                    ));
+                }
+            }
+            if snap.ignore_columns.iter().any(|c| is_pk(c)) {
+                return Err((
+                    reasons::PRIMARY_KEY,
+                    format!("ignore_columns cannot exclude primary key {pk_name:?}"),
+                ));
+            }
+            Ok(())
+        }
+        TableHistory::Scd2(scd2) => {
+            if is_pk(&scd2.valid_from) || is_pk(&scd2.valid_to) {
+                return Err((
+                    reasons::PRIMARY_KEY,
+                    format!("valid_from/valid_to cannot be the primary key {pk_name:?}"),
+                ));
+            }
+            if scd2.ignore_columns.iter().any(|c| is_pk(c)) {
+                return Err((
+                    reasons::PRIMARY_KEY,
+                    format!("ignore_columns cannot exclude primary key {pk_name:?}"),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(super) fn check_config<'a>(
     name: &str,
     history: &'a TableHistory,
     config: &'a GraphConfig,
-) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
-    let TableHistory::AuditLog(audit) = history else {
-        return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
-    };
+) -> std::result::Result<(&'a TableSpec, usize), Refusal> {
     let (table, pk_idx) = check_table_spec(name, config)?;
-    Ok((table, pk_idx, audit))
+    check_history_columns(table, pk_idx, history)?;
+    Ok((table, pk_idx))
 }
 
 pub(super) fn check_table_spec<'a>(
@@ -358,12 +484,10 @@ fn check_table<'a>(
     history: &'a TableHistory,
     config: &'a GraphConfig,
     stats: &IngestStats,
-) -> std::result::Result<(&'a TableSpec, usize, &'a AuditLogSpec), Refusal> {
-    let TableHistory::AuditLog(audit) = history else {
-        return Err((reasons::SNAPSHOT_SPEC, "the spec gives snapshots".into()));
-    };
+) -> std::result::Result<(&'a TableSpec, usize), Refusal> {
     let (table, pk_idx) = check_table_eligibility(name, config, stats)?;
-    Ok((table, pk_idx, audit))
+    check_history_columns(table, pk_idx, history)?;
+    Ok((table, pk_idx))
 }
 
 fn stored_table(

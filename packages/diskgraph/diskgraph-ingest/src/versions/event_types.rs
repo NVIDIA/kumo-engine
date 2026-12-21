@@ -14,7 +14,7 @@ use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_buffer::i256;
 use arrow_schema::{DataType, Field, Schema, TimeUnit as ArrowTimeUnit};
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
-use diskgraph_rowpack::RowAccess;
+use diskgraph_rowpack::{RowAccess, ValueRef};
 
 use super::changed_at_text;
 use crate::graph_config::{ColumnSpec, IngestedType, TableSpec, TimestampUnit};
@@ -165,6 +165,57 @@ impl CellValue {
         };
         std::mem::size_of::<Self>() + heap
     }
+}
+
+pub(super) fn cell_values_equal_at_clock(a: &CellValue, b: &CellValue, clock: TimeUnit) -> bool {
+    match (a, b) {
+        (CellValue::TimestampNs(x), CellValue::TimestampNs(y)) => {
+            floor_ticks(i128::from(*x), clock) == floor_ticks(i128::from(*y), clock)
+        }
+        _ => cell_values_equal(a, b),
+    }
+}
+
+pub(super) fn value_ref_to_cell_value(v: ValueRef<'_>, clock: TimeUnit) -> CellValue {
+    match v {
+        ValueRef::Null => CellValue::Null,
+        ValueRef::Int64(x) => CellValue::Int64(x),
+        ValueRef::Int32(x) => CellValue::Int64(i64::from(x)),
+        ValueRef::UInt64(x) => CellValue::UInt64(x),
+        ValueRef::UInt32(x) => CellValue::UInt64(u64::from(x)),
+        ValueRef::Float64(x) => CellValue::Float64(x),
+        ValueRef::Float32(x) => CellValue::Float32(x),
+        ValueRef::Bool(x) => CellValue::Bool(x),
+        ValueRef::String(s) => CellValue::Utf8(s.to_string()),
+        ValueRef::Bytes(b) => CellValue::Binary(b.to_vec()),
+        ValueRef::Uuid(b) => CellValue::Utf8(format_uuid(&b)),
+        ValueRef::Uuid256(b) => CellValue::Utf8(format_uuid256(&b)),
+        ValueRef::Ip(b) => CellValue::Utf8(format_ip(&b)),
+        ValueRef::Date(d) => CellValue::Date32(d),
+        ValueRef::Timestamp(ticks) => {
+            let tick_ns = i64::try_from(clock.tick_nanos()).unwrap_or(1);
+            CellValue::TimestampNs(ticks.saturating_mul(tick_ns))
+        }
+        ValueRef::Decimal128(d) => CellValue::Decimal128(d),
+        ValueRef::Decimal256(d) => CellValue::Decimal256(d),
+        ValueRef::Float32Array(xs) => CellValue::Float32List(xs.to_vec()),
+        ValueRef::Float64Array(xs) => CellValue::Float64List(xs.to_vec()),
+        ValueRef::Int8Array(xs) => CellValue::Int64List(xs.iter().map(|&x| i64::from(x)).collect()),
+        ValueRef::Int16Array(xs) => CellValue::Int64List(xs.iter().map(|&x| i64::from(x)).collect()),
+        ValueRef::Int32Array(xs) => CellValue::Int64List(xs.iter().map(|&x| i64::from(x)).collect()),
+        ValueRef::Int64Array(xs) => CellValue::Int64List(xs.to_vec()),
+        ValueRef::StringArray(xs) => CellValue::Utf8List(xs.iter().map(|s| (*s).to_string()).collect()),
+    }
+}
+
+pub(super) fn cell_value_to_array1(
+    val: &CellValue,
+    col: &ColumnSpec,
+    decimal_meta: Option<(u8, i8)>,
+) -> Result<ArrayRef> {
+    let mut b = ColumnBuilder::new(col, decimal_meta)?;
+    b.append(val)?;
+    Ok(b.finish())
 }
 
 pub(super) fn cell_values_equal(a: &CellValue, b: &CellValue) -> bool {
@@ -773,7 +824,7 @@ impl AuditRec {
     }
 }
 
-fn read_opt_u8<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
+pub(super) fn read_opt_u8<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
     let mut b = [0u8; 1];
     match r.read_exact(&mut b) {
         Ok(()) => Ok(Some(b[0])),
@@ -782,15 +833,15 @@ fn read_opt_u8<R: Read>(r: &mut R) -> io::Result<Option<u8>> {
     }
 }
 
-fn read_arr<const N: usize, R: Read>(r: &mut R) -> io::Result<[u8; N]> {
+pub(super) fn read_arr<const N: usize, R: Read>(r: &mut R) -> io::Result<[u8; N]> {
     let mut b = [0u8; N];
     r.read_exact(&mut b)?;
     Ok(b)
 }
 
-fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> { Ok(read_arr::<1, _>(r)?[0]) }
+pub(super) fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> { Ok(read_arr::<1, _>(r)?[0]) }
 
-fn write_varu32<W: Write>(w: &mut W, mut v: u32) -> io::Result<()> {
+pub(super) fn write_varu32<W: Write>(w: &mut W, mut v: u32) -> io::Result<()> {
     let mut buf = [0u8; 5];
     let mut i = 0;
     while v >= 0x80 {
@@ -802,7 +853,7 @@ fn write_varu32<W: Write>(w: &mut W, mut v: u32) -> io::Result<()> {
     w.write_all(&buf[..=i])
 }
 
-fn read_varu32<R: Read>(r: &mut R) -> io::Result<u32> {
+pub(super) fn read_varu32<R: Read>(r: &mut R) -> io::Result<u32> {
     let mut out = 0u32;
     let mut shift = 0u32;
     loop {
@@ -818,7 +869,7 @@ fn read_varu32<R: Read>(r: &mut R) -> io::Result<u32> {
     }
 }
 
-fn write_varu64<W: Write>(w: &mut W, mut v: u64) -> io::Result<()> {
+pub(super) fn write_varu64<W: Write>(w: &mut W, mut v: u64) -> io::Result<()> {
     let mut buf = [0u8; 10];
     let mut i = 0;
     while v >= 0x80 {
@@ -830,7 +881,7 @@ fn write_varu64<W: Write>(w: &mut W, mut v: u64) -> io::Result<()> {
     w.write_all(&buf[..=i])
 }
 
-fn read_varu64<R: Read>(r: &mut R) -> io::Result<u64> {
+pub(super) fn read_varu64<R: Read>(r: &mut R) -> io::Result<u64> {
     let mut out = 0u64;
     let mut shift = 0u32;
     loop {
@@ -846,12 +897,12 @@ fn read_varu64<R: Read>(r: &mut R) -> io::Result<u64> {
     }
 }
 
-fn write_tagged<W: Write>(w: &mut W, tag: u8, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_tagged<W: Write>(w: &mut W, tag: u8, bytes: &[u8]) -> io::Result<()> {
     w.write_all(&[tag])?;
     w.write_all(bytes)
 }
 
-fn write_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_bytes<W: Write>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "byte slice exceeds u32::MAX"))?;
     write_varu32(w, len)?;
@@ -867,7 +918,7 @@ fn write_list<W: Write, T>(w: &mut W, tag: u8, xs: &[T], mut f: impl FnMut(&mut 
     Ok(())
 }
 
-fn read_bytes<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+pub(super) fn read_bytes<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
     let len = read_varu32(r)? as usize;
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
@@ -903,7 +954,7 @@ fn read_opt_str<R: Read>(r: &mut R) -> io::Result<Option<Box<str>>> {
     Ok(Some(s.into_boxed_str()))
 }
 
-fn write_cell_value<W: Write>(w: &mut W, val: &CellValue) -> io::Result<()> {
+pub(super) fn write_cell_value<W: Write>(w: &mut W, val: &CellValue) -> io::Result<()> {
     match val {
         CellValue::Null => w.write_all(&[0]),
         CellValue::Int64(v) => write_tagged(w, 1, &v.to_le_bytes()),
@@ -924,7 +975,7 @@ fn write_cell_value<W: Write>(w: &mut W, val: &CellValue) -> io::Result<()> {
     }
 }
 
-fn read_cell_value_bin<R: Read>(r: &mut R) -> io::Result<CellValue> {
+pub(super) fn read_cell_value_bin<R: Read>(r: &mut R) -> io::Result<CellValue> {
     macro_rules! read_list {
         ($variant:ident, $fn:expr) => {{
             let len = read_varu32(r)? as usize;

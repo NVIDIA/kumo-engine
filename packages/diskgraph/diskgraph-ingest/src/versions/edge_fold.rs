@@ -33,6 +33,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use tempfile::TempDir;
 
+use super::event_types::{cell_value_to_array1, CellValue};
 use super::gate::{table_sample, GatedTable, NULL_VALUE};
 use super::{
     max_concurrent_shards_for_budget, reasons, CellChange, MultiFrameDecoder, VersionsReport,
@@ -470,6 +471,71 @@ impl<'a> TableEdgeFoldState<'a> {
         Ok(results)
     }
 
+    pub(super) fn has_fk_col(&self, col_idx: usize) -> bool {
+        self.fks.iter().any(|fk| fk.fk_col_idx == col_idx)
+    }
+
+    pub(super) fn begin_src_shard_stream(
+        &self,
+        src_shard: usize,
+        min_id: u64,
+        max_id: u64,
+    ) -> Result<ShardFkStreamWriter<'_>> {
+        let nodes = max_id - min_id + 1;
+        let src_decoder = self.src_reader.node_data_decoder();
+        let mut states = Vec::with_capacity(self.fks.len());
+        for (fk_idx, fk) in self.fks.iter().enumerate() {
+            let dst_pk_hint = crate::build_row_access_hints(fk.dst_table).swap_remove(fk.dst_pk_idx);
+            let dst_decoder = fk.dst_reader.node_data_decoder();
+            let dst_access =
+                RowAccess::new(vec![dst_pk_hint], RowAccessStats::new(None)).with_clock(self.clock);
+            let fwd_eval = NodeSortKeyEvaluator::optional(
+                fk.fwd_meta.dest_sort_key.as_ref(),
+                fk.dst_table,
+                dst_decoder,
+                self.clock,
+            )?;
+            let rev_eval = NodeSortKeyEvaluator::optional(
+                fk.rev_sort_meta,
+                self.src_table,
+                src_decoder,
+                self.clock,
+            )?;
+            let mutated_bits = if fk.collector.is_some() {
+                vec![0u64; (nodes as usize).div_ceil(64)]
+            } else {
+                Vec::new()
+            };
+            let local_buckets = if fk.collector.is_some() {
+                (0..fk.dst_reader.shard_count())
+                    .map(|_| Vec::new())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            states.push(FkStreamState {
+                fk_idx,
+                fk,
+                dst_access,
+                buf: Vec::new(),
+                fwd_eval,
+                rev_eval,
+                mutated_bits,
+                local_buckets,
+                local_bytes: 0,
+                writer: None,
+            });
+        }
+        Ok(ShardFkStreamWriter {
+            src_table: self.src_table,
+            src_reader: &self.src_reader,
+            edges_root: &self.edges_root,
+            src_shard,
+            nodes,
+            states,
+        })
+    }
+
     pub(super) fn record_shard_results(
         &mut self,
         src_shard: usize,
@@ -635,6 +701,217 @@ impl<'a> TableEdgeFoldState<'a> {
             }
         }
         Ok(())
+    }
+}
+
+struct FkStreamState<'a> {
+    fk_idx: usize,
+    fk: &'a FkEdgeFoldState<'a>,
+    dst_access: RowAccess<'static>,
+    buf: Vec<u8>,
+    fwd_eval: Option<NodeSortKeyEvaluator<'a>>,
+    rev_eval: Option<NodeSortKeyEvaluator<'a>>,
+    mutated_bits: Vec<u64>,
+    local_buckets: Vec<Vec<ReversePartitionRecord>>,
+    local_bytes: usize,
+    writer: Option<ForwardShardWriter>,
+}
+
+impl<'a> FkStreamState<'a> {
+    fn resolve_cell(
+        &mut self,
+        src_col: &crate::graph_config::ColumnSpec,
+        val: &CellValue,
+    ) -> Result<(u64, u64)> {
+        if matches!(val, CellValue::Null) {
+            return Ok((NULL_DST, 0));
+        }
+        let array = cell_value_to_array1(val, src_col, None)?;
+        let cols = [array];
+        self.dst_access.set_cols(&cols);
+        self.dst_access.set_row(0);
+        let dst_pk_col = &self.fk.dst_table.columns[self.fk.dst_pk_idx];
+        let dst_id = if crate::key_from_access_into_buf(
+            &mut self.dst_access,
+            0,
+            dst_pk_col,
+            &dst_pk_col.ingested_dtype,
+            &mut self.buf,
+        )
+        .is_ok()
+        {
+            match crate::read_key_from_buf_for_type(
+                &mut self.buf.as_slice(),
+                &dst_pk_col.ingested_dtype,
+            ) {
+                Ok(key) => {
+                    let idx_key = crate::mapping::to_index_key(&key);
+                    self.fk
+                        .dst_reader
+                        .node_id_from_pk(&idx_key)?
+                        .unwrap_or(NULL_DST)
+                }
+                Err(_) => NULL_DST,
+            }
+        } else {
+            NULL_DST
+        };
+        let sk = if dst_id != NULL_DST {
+            match self.fwd_eval.as_mut() {
+                Some(eval) => {
+                    eval.eval_node(&self.fk.dst_reader, &self.fk.dst_table.name, dst_id)?
+                }
+                None => 0,
+            }
+        } else {
+            0
+        };
+        Ok((dst_id, sk))
+    }
+}
+
+pub(super) struct ShardFkStreamWriter<'a> {
+    src_table: &'a TableSpec,
+    src_reader: &'a TableReader,
+    edges_root: &'a Path,
+    src_shard: usize,
+    nodes: u64,
+    states: Vec<FkStreamState<'a>>,
+}
+
+impl<'a> ShardFkStreamWriter<'a> {
+    pub(super) fn push_node(
+        &mut self,
+        src_global: u64,
+        local: u64,
+        fk_col_idx: usize,
+        initial: &CellValue,
+        transitions: &[(i64, &CellValue)],
+    ) -> Result<()> {
+        if transitions.is_empty() {
+            return Ok(());
+        }
+        let src_col = &self.src_table.columns[fk_col_idx];
+        for state in self
+            .states
+            .iter_mut()
+            .filter(|s| s.fk.fk_col_idx == fk_col_idx)
+        {
+            let mut entry = ForwardEdgeEntry {
+                local,
+                times: Vec::with_capacity(transitions.len() + 1),
+                dsts: Vec::with_capacity(transitions.len() + 1),
+                sort_keys: Vec::new(),
+            };
+            let (dst_0, sk_0) = state.resolve_cell(src_col, initial)?;
+            entry.times.push(i64::MIN);
+            entry.dsts.push(dst_0);
+            if state.fk.fwd_has_sort_key {
+                entry.sort_keys.push(sk_0);
+            }
+
+            let mut g = 0usize;
+            while g < transitions.len() {
+                let tick = transitions[g].0;
+                let mut g_end = g + 1;
+                while g_end < transitions.len() && transitions[g_end].0 == tick {
+                    g_end += 1;
+                }
+                let (dst_k, sk_k) = state.resolve_cell(src_col, transitions[g_end - 1].1)?;
+                if dst_k != *entry.dsts.last().expect("initial state present") {
+                    entry.times.push(tick);
+                    entry.dsts.push(dst_k);
+                    if state.fk.fwd_has_sort_key {
+                        entry.sort_keys.push(sk_k);
+                    }
+                }
+                g = g_end;
+            }
+            if entry.times.len() <= 1 {
+                continue;
+            }
+
+            let w = match state.writer.as_mut() {
+                Some(w) => w,
+                None => {
+                    let dir =
+                        relation_shard_dir(self.edges_root, &state.fk.fwd_name, self.src_shard);
+                    state.writer.insert(ForwardShardWriter::create(
+                        &dir,
+                        self.src_shard,
+                        self.nodes,
+                        state.fk.fwd_has_sort_key,
+                    )?)
+                }
+            };
+            w.push(&entry)?;
+
+            if let Some(col) = state.fk.collector.as_ref() {
+                state.mutated_bits[(local / 64) as usize] |= 1u64 << (local % 64);
+                let rev_sk = match state.rev_eval.as_mut() {
+                    Some(eval) => {
+                        eval.eval_node(self.src_reader, &self.src_table.name, src_global)?
+                    }
+                    None => 0,
+                };
+                let n = entry.times.len();
+                for k in 0..n {
+                    let dst_k = entry.dsts[k];
+                    if dst_k == NULL_DST {
+                        continue;
+                    }
+                    let t_start = entry.times[k];
+                    let t_end = if k + 1 < n {
+                        entry.times[k + 1]
+                    } else {
+                        i64::MAX
+                    };
+                    let (dst_shard, dst_local) =
+                        state.fk.dst_reader.shard_for_node(dst_k).ok_or_else(|| {
+                            anyhow!(
+                                "destination node {dst_k} out of range for table {}",
+                                state.fk.dst_table.name
+                            )
+                        })?;
+                    state.local_buckets[dst_shard].push(ReversePartitionRecord {
+                        dst_local,
+                        interval: ReverseEdgeInterval {
+                            src_id: src_global,
+                            t_start,
+                            t_end,
+                            sort_key: rev_sk,
+                        },
+                    });
+                    state.local_bytes += size_of::<ReversePartitionRecord>();
+                }
+                if state.local_bytes >= state.fk.local_flush_threshold {
+                    col.flush_local(&mut state.local_buckets)?;
+                    state.local_bytes = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<Vec<FkShardFoldResult>> {
+        let mut results = Vec::with_capacity(self.states.len());
+        for mut state in self.states {
+            if let Some(col) = state.fk.collector.as_ref() {
+                if state.local_bytes > 0 {
+                    col.flush_local(&mut state.local_buckets)?;
+                }
+            }
+            let fwd_meta = match state.writer {
+                Some(w) => Some(w.finish()?),
+                None => None,
+            };
+            results.push(FkShardFoldResult {
+                fk_idx: state.fk_idx,
+                fwd_meta,
+                mutated_bits: state.mutated_bits,
+            });
+        }
+        Ok(results)
     }
 }
 

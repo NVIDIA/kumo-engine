@@ -927,10 +927,108 @@ def test_snapshot_history_argument_validation_and_file_fingerprinting(tmp_path):
     assert not unknown2 and entries2 != entries1
     scd2_spec = {'tables': {'t': {'scd2': {'paths': [str(audit_file)]}}}}
     assert _fingerprint_history_files(scd2_spec) == (entries2, False)
+    snapshots_spec = {
+        'tables': {'t': {'snapshots': {'paths': [str(audit_file)]}}}
+    }
+    assert _fingerprint_history_files(snapshots_spec) == (entries2, False)
 
     remote_spec = {'audit_log': {'paths': ['s3://bucket/audit.parquet']}}
     _, unknown_remote = _fingerprint_history_files(remote_spec)
     assert unknown_remote is True
+
+
+def test_history_helpers_accept_pathlike_objects(tmp_path):
+    from kumo.engine.graph import (
+        _extract_history_paths,
+        _fingerprint_history_files,
+        _normalize_history,
+    )
+
+    audit_file = tmp_path / 'audit.parquet'
+    snap1 = tmp_path / 's1.parquet'
+    snap2 = tmp_path / 's2.parquet'
+    scd2_file = tmp_path / 'scd2.parquet'
+    for f, content in [
+        (audit_file, b'audit'),
+        (snap1, b's1'),
+        (snap2, b's2'),
+        (scd2_file, b'scd2'),
+    ]:
+        f.write_bytes(content)
+
+    cases = [
+        (
+            {'audit_log': {'paths': [audit_file]}},
+            {'audit_log': {'paths': [str(audit_file)]}},
+            [str(audit_file)],
+        ),
+        (
+            {'audit_log': {'path': audit_file}},
+            {'audit_log': {'path': str(audit_file)}},
+            [str(audit_file)],
+        ),
+        (
+            {'tables': {'t': {'audit_log': {'paths': audit_file}}}},
+            {'tables': {'t': {'audit_log': {'paths': str(audit_file)}}}},
+            [str(audit_file)],
+        ),
+        (
+            {
+                'tables': {
+                    't': {
+                        'snapshots': {
+                            'paths': (snap1, snap2),
+                            'times': ['2026-01-01', '2026-02-01'],
+                        }
+                    }
+                }
+            },
+            {
+                'tables': {
+                    't': {
+                        'snapshots': {
+                            'paths': [str(snap1), str(snap2)],
+                            'times': ['2026-01-01', '2026-02-01'],
+                        }
+                    }
+                }
+            },
+            sorted([str(snap1), str(snap2)]),
+        ),
+        (
+            {
+                'tables': {
+                    't': {
+                        'scd2': {
+                            'paths': [scd2_file],
+                            'valid_from': 'vf',
+                            'valid_to': 'vt',
+                        }
+                    }
+                }
+            },
+            {
+                'tables': {
+                    't': {
+                        'scd2': {
+                            'paths': [str(scd2_file)],
+                            'valid_from': 'vf',
+                            'valid_to': 'vt',
+                        }
+                    }
+                }
+            },
+            [str(scd2_file)],
+        ),
+    ]
+
+    for path_spec, str_spec, expected_paths in cases:
+        assert _normalize_history(path_spec) == _normalize_history(str_spec)
+        assert _extract_history_paths(path_spec) == expected_paths
+        fp_path, unknown_path = _fingerprint_history_files(path_spec)
+        fp_str, unknown_str = _fingerprint_history_files(str_spec)
+        assert unknown_path is False and unknown_str is False
+        assert fp_path == fp_str and len(fp_path) == len(expected_paths)
 
 
 @pytest.mark.parametrize('bad_value', [0, -1, True, False, 1.5, '50'])

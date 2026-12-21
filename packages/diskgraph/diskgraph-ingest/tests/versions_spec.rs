@@ -8,7 +8,7 @@ use diskgraph_ingest::versions::{
 use serde_json::json;
 
 #[test]
-fn spec_takes_one_kind_of_history() {
+fn spec_validates_history_kinds_and_allows_per_table_mixing() {
     let audit_log = json!({"audit_log": {
         "paths": ["users_audit.parquet"],
         "key": "id",
@@ -21,17 +21,53 @@ fn spec_takes_one_kind_of_history() {
         "paths": ["orders_snapshots.parquet"],
         "snapshot_time": "snapshot_ts",
     }});
-    let mixed = json!({"tables": {"users": audit_log, "orders": snapshots}});
-    let err = HistorySpec::from_json(&mixed.to_string()).expect_err("mixed kinds parsed");
+    let scd2 = json!({"scd2": {
+        "paths": ["items_scd2.parquet"],
+        "valid_from": "valid_from",
+        "valid_to": "valid_to",
+    }});
+
+    // Mixing audit_log + snapshots + scd2 across different tables is supported.
+    let mixed = json!({"tables": {"users": audit_log, "orders": snapshots, "items": scd2}});
+    let parsed_mixed = HistorySpec::from_json(&mixed.to_string()).expect("mixed per-table kinds parse");
+    assert_eq!(parsed_mixed.tables.len(), 3);
+
+    // Top-level audit_log and per-table tables cannot be combined.
+    let top_and_tables = json!({
+        "audit_log": {
+            "paths": ["all.parquet"],
+            "table_column": "tbl",
+            "key": "id",
+            "column": "col",
+            "old_value": "old",
+            "new_value": "new",
+            "changed_at": "at",
+        },
+        "tables": {"orders": snapshots},
+    });
+    let err = HistorySpec::from_json(&top_and_tables.to_string())
+        .expect_err("top-level audit_log + tables parsed");
     assert!(format!("{err:#}").contains("not both"), "{err:#}");
 
+    // A single table still accepts exactly one history kind.
     let mut both = audit_log.clone();
     both["snapshots"] = snapshots["snapshots"].clone();
     let err = HistorySpec::from_json(&json!({"tables": {"users": both}}).to_string())
         .expect_err("a table with both kinds parsed");
     assert!(format!("{err:#}").contains("exactly one"), "{err:#}");
 
-    for history in [audit_log, snapshots] {
+    // SnapshotSpec requires exactly one of snapshot_time or times, matching lengths, and unique ISO timestamps.
+    for bad in [
+        json!({"tables": {"u": {"snapshots": {"paths": ["a.parquet"]}}}}),
+        json!({"tables": {"u": {"snapshots": {"paths": ["a.parquet"], "snapshot_time": "ts", "times": ["2024-01-01"]}}}}),
+        json!({"tables": {"u": {"snapshots": {"paths": ["a.parquet", "b.parquet"], "times": ["2024-01-01"]}}}}),
+        json!({"tables": {"u": {"snapshots": {"paths": ["a.parquet", "b.parquet"], "times": ["2024-01-01T00:00:00Z", "2024-01-01T00:00:00+00:00"]}}}}),
+        json!({"tables": {"u": {"scd2": {"paths": ["a.parquet"], "valid_from": "vf", "valid_to": "vf"}}}}),
+    ] {
+        HistorySpec::from_json(&bad.to_string()).expect_err("invalid spec parsed");
+    }
+
+    for history in [audit_log, snapshots, scd2] {
         let one_kind = json!({"tables": {"users": history}});
         let spec = HistorySpec::from_json(&one_kind.to_string()).expect("one kind parses");
         let mut expected = one_kind;
