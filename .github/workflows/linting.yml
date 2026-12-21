@@ -154,6 +154,7 @@ jobs:
             packages/kumo-databricks
             packages/kumo-gcs
             packages/kumo-adls
+            packages/kumo-hf
             packages/kumo-pql
             packages/kumo-s3
             packages/kumo-sdk

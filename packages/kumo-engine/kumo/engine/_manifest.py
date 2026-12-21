@@ -212,6 +212,7 @@ _SCHEMES = {
     's3': 'S3',
     'gs': 'GCS',
     'abfss': 'ADLS',
+    'hf': 'HF',
     'file': 'LOCAL_FILE',
     '': 'LOCAL_FILE'
 }
