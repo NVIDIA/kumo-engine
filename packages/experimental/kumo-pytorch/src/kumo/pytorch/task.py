@@ -138,8 +138,10 @@ class Task:
         anchors_fingerprint: str,
         fit: Mapping[str, FitRecord | None],
         has_targets: bool = True,
+        task_index_info: dict[str, Any] | None = None,
     ) -> None:
         self.contract = contract
+        self._task_index_info = task_index_info
         self._assembler = assembler
         self._anchors = anchors
         serialized = assembler.fitted_state
@@ -171,6 +173,11 @@ class Task:
         self.fingerprints: Mapping[str, str] = fingerprints
         # Keep readers alive until cleanup, without retaining the Task itself.
         self._finalizer = weakref.finalize(self, anchors.close)
+
+    @property
+    def task_index_info(self) -> dict[str, Any] | None:
+        """Build ID, path and reuse status for a fitted graph, or ``None``."""
+        return None if self._task_index_info is None else self._task_index_info.copy()
 
     @property
     def manifest(self) -> Mapping[str, Any]:
@@ -311,6 +318,8 @@ class Task:
             config["retrieval_group_size"] = retrieval_group_size
         if model_adapter is not None:
             config["model_adapter"] = type(model_adapter).__qualname__
+        if self._task_index_info is not None and output_format != "model":
+            raise ValueError("fitted task indexes currently serve model-format batches")
         if output_format not in {"inspectable", "model", "columnar"}:
             raise ValueError("output_format must be 'inspectable', 'model', or 'columnar'")
         if not isinstance(deduplicate_edges, bool):
@@ -378,6 +387,7 @@ class Task:
         supplied (within each rank), subject to padding and ``drop_last``.
         """
 
+        self._check_explicit_requests_supported()
         self._validate_batch_rank(rank, world_size)
         if output_format not in {"inspectable", "model"}:
             raise ValueError("output_format must be 'inspectable' or 'model' for request batches")
@@ -501,9 +511,14 @@ class Task:
                 yield _surface_padding(batch)
             current = following
 
+    def _check_explicit_requests_supported(self) -> None:
+        if self._task_index_info is not None:
+            raise ValueError("fitted task indexes serve only their materialized AnchorTable")
+
     def preview(self, requests: Sequence[SampleRequest], *, seed: int = 0) -> PreviewResult:
         """Raw samples and one encoded batch for up to eight requests."""
 
+        self._check_explicit_requests_supported()
         if not requests:
             raise ValueError("preview requires at least one explicit request")
         if len(requests) > 8:

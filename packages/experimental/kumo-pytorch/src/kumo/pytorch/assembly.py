@@ -994,9 +994,46 @@ def _occurrence_rows(
     )
 
 
+_FITTED_VALUE = "__kumo_fitted_value"
+
+
+def _tag_fitted(values):
+    """Keep final IDs distinct from raw integers through Arrow slicing and merges."""
+    import pyarrow as pa
+
+    # Missing-value policies run before encoding, so the wrapper must carry validity too.
+    return pa.StructArray.from_arrays(
+        [values], names=[_FITTED_VALUE], mask=values.is_null() if values.null_count else None
+    )
+
+
+def _load_fitted(binding: OutputBinding, tagged):
+    """Restore the model representation of nullable IDs or text pieces."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    values = tagged.field(_FITTED_VALUE)
+    valid = torch.from_numpy(pc.is_valid(values).to_numpy(zero_copy_only=False, writable=True))
+    if values.null_count:
+        missing = binding.encode(None)
+        values = pc.fill_null(
+            values,
+            pa.scalar(list(missing) if isinstance(missing, tuple) else missing, type=values.type),
+        )
+    result = {"valid": valid}
+    if pa.types.is_list(values.type) or pa.types.is_large_list(values.type):
+        offsets = values.offsets.to_numpy().astype(np.int64)
+        result["piece_offsets"] = torch.from_numpy(offsets - offsets[0])
+        values = values.flatten()
+    result["values"] = torch.from_numpy(values.to_numpy(zero_copy_only=False).astype(np.int64))
+    return result
+
+
 def _encoded_column(binding: OutputBinding, column: Any, *, model=False) -> dict[str, Any]:
     import pyarrow as pa
 
+    if pa.types.is_struct(column.type) and column.type.names == [_FITTED_VALUE]:
+        return _load_fitted(binding, column)
     if pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
         result = binding.encode_arrow(column.flatten(), model=model)
         result["occurrence_offsets"] = torch.tensor(
