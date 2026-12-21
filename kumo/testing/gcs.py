@@ -30,7 +30,8 @@ def setup_gcs_credentials() -> Generator[None, None, None]:
 
 def withGCSCredentials(func: Callable):
     """Declare credentials without performing IO during pytest collection."""
-    return pytest.mark.gcs_credentials(func)
+    from kumo.testing._skip import requires_resource
+    return requires_resource('gcp', pytest.mark.gcs_credentials(func))
 
 
 def withMockedGCSFilesystem(func: Callable):

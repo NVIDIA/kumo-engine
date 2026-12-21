@@ -10,7 +10,7 @@ import os.path as osp
 import shutil
 import threading
 from copy import deepcopy
-from datetime import datetime
+from email.utils import parsedate_to_datetime
 from typing import BinaryIO, Generator, List, Optional, TextIO, Union
 
 from botocore.exceptions import ClientError
@@ -653,9 +653,7 @@ def get_last_modified_time(uri: UCURI, suffix: Optional[str] = None) -> float:
         ret = uc_ctx.client.files.get_metadata(ucv_path)
         if ret.last_modified is None:  # pragma: no cover
             return DEFAULT_DATA_VERSION
-        timestamp = datetime.strptime(ret.last_modified,
-                                      "%a, %d %b %Y %H:%M:%S %Z")
-        return timestamp.timestamp()
+        return parsedate_to_datetime(ret.last_modified).timestamp()
     except NotFound:
         return DEFAULT_DATA_VERSION
 

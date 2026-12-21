@@ -2,11 +2,14 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import time
 from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+from io_utils import fsutil
 from io_utils.databricks import DatabricksConnectionInfo, validate_host
+from io_utils.fsutil import impl_ucv
 from io_utils.fsutil.uri import LocalURI, ParseURI
 from service_framework.deploy_env import (
     DATABRICKS_HOST,
@@ -165,3 +168,23 @@ def test_retry_policy_gives_up_after_max_tries(monkeypatch):
             operation()
 
     assert call_count == 3
+
+
+@pytest.mark.skipif(not hasattr(time, 'tzset'), reason='Requires time.tzset')
+@pytest.mark.parametrize('timezone', ['UTC0', 'EST5', 'JST-9'])
+def test_get_last_modified_time_uses_gmt(monkeypatch, timezone):
+    client = MagicMock()
+    client.files.get_metadata.return_value.last_modified = (
+        'Wed, 16 Dec 2026 02:00:00 GMT')
+    uri = ParseURI('dbfs:/Volumes/catalog/schema/volume/file')
+    monkeypatch.setattr(type(impl_ucv.uc_ctx), 'client',
+                        property(lambda _self: client))
+    monkeypatch.setattr(impl_ucv, 'isdir', lambda _uri: False)
+    try:
+        with monkeypatch.context() as environment:
+            environment.setenv('TZ', timezone)
+            time.tzset()
+            assert fsutil.get_last_modified_time(uri) == 1797386400
+    finally:
+        time.tzset()
+    client.files.get_metadata.assert_called_once_with(uri.as_path())
