@@ -16,6 +16,7 @@ uv run jupyter notebook notebooks/
 |---|---|---|---|
 | [`blueprint_v1`](blueprint_v1) 01–05 (**start here**) | TabFormer | [`blueprint_v1`](../recipes/blueprint_v1) | CPU, on a generated book or 24 TabFormer users |
 | [`pragmatiq`](pragmatiq) 00–06 | pragmatiq | [`pragma_like`](../recipes/pragma_like), [`blueprint_v2`](../recipes/blueprint_v2) | GPU lab with a downloaded book and checkpoint; CPU in smoke mode |
+| [`gnn_encoder`](gnn_encoder) 01 | Synthetic transactions | [`gnn_encoder`](../recipes/gnn_encoder) | CPU, native FutureSubgraph pretraining |
 
 New to transaction foundation models? Start with `blueprint_v1`. It follows
 the five notebooks of the public

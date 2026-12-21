@@ -534,6 +534,10 @@ class OptimizerConfig(StrictConfig):
 class TrainingConfig(StrictConfig):
     objective: Literal["binary", "future_subgraph"] = "binary"
     """Graph encoder stage objective; sequence objectives stay in model.composition."""
+    future_subgraph_hop_balanced: bool = False
+    """Average numeric MSE within each observed hop, then average the hops."""
+    future_subgraph_categorical_kl: bool = False
+    """Add a KL loss for categorical terminal distributions with the native loader."""
     removed_keys: ClassVar[dict[str, str]] = {
         "packing_seq_length": "Packed rows are model.composition.granularity.decoder.max_seq_len "
         "tokens; delete the key.",
@@ -564,6 +568,16 @@ class TrainingConfig(StrictConfig):
     repeats that order.
     """
     optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
+
+    @model_validator(mode="after")
+    def _future_subgraph_options(self) -> TrainingConfig:
+        if self.objective != "future_subgraph" and (
+            self.future_subgraph_hop_balanced or self.future_subgraph_categorical_kl
+        ):
+            raise ValueError(
+                "FutureSubgraph loss options require training.objective: future_subgraph"
+            )
+        return self
 
     @field_validator("backend")
     @classmethod
@@ -867,6 +881,21 @@ class RecipeConfig(StrictConfig):
 
     @model_validator(mode="after")
     def _cross_section_rules(self) -> RecipeConfig:
+        if self.sequence_training.future_subgraph_hop_balanced or (
+            self.sequence_training.future_subgraph_categorical_kl
+        ):
+            raise ValueError(
+                "FutureSubgraph loss options belong in graph training, not sequence_training"
+            )
+        if self.recipe_family != "graph" and (
+            self.training.future_subgraph_hop_balanced
+            or self.training.future_subgraph_categorical_kl
+        ):
+            raise ValueError("FutureSubgraph loss options require a graph recipe")
+        if self.training.future_subgraph_categorical_kl and self.data.loader != "kumo_pytorch":
+            raise ValueError(
+                "Categorical FutureSubgraph preprocessing requires data.loader: kumo_pytorch"
+            )
         if self.data.loader not in {"python", "kumo_pytorch"} and (
             self.data.token_cache is not None or self.data.fraud_labels == "spliced_identity_theft"
         ):
@@ -1105,7 +1134,14 @@ class RecipeConfig(StrictConfig):
         return self
 
     def model_dump_resolved(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
+        result = self.model_dump(mode="json")
+        # Preserve the serialized identity of recipes and checkpoints that
+        # use the original future objective or direct binary supervision.
+        for section in ("training", "sequence_training"):
+            for key in ("future_subgraph_hop_balanced", "future_subgraph_categorical_kl"):
+                if not result[section][key]:
+                    result[section].pop(key)
+        return result
 
 
 def _tokenizer_class(name: str) -> type:

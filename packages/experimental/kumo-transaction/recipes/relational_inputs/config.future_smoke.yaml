@@ -64,3 +64,5 @@ training:
   learning_rate: 0.001
   max_steps: 1
   objective: future_subgraph
+  future_subgraph_hop_balanced: true
+  future_subgraph_categorical_kl: true

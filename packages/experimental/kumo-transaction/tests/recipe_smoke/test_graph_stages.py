@@ -24,6 +24,7 @@ def config_for(book):
         horizon_days=1,
         observed_through="2024-01-30T12:00:00Z",
     )
+    raw["training"]["future_subgraph_categorical_kl"] = False
     raw["training"]["max_steps"] = 1
     raw["sequence_training"]["max_steps"] = 1
     return raw
@@ -146,3 +147,22 @@ def test_graph_yaml_extensions_train_and_reuse(tmp_path, objective, selection):
     else:
         assert any("UserHistory" in value for value in manifest["module_types"].values())
     run_command("evaluate", config_path=path, run_dir=out, device="cpu", reuse_checkpoint=True)
+
+
+def test_native_pretrain_with_hop_balance_and_categorical_kl(tmp_path):
+    pytest.importorskip("kumo.pytorch.api")
+    pytest.importorskip("kumo_core.modeling.gnn.hetero")
+    raw = yaml.safe_load(Path("recipes/gnn_encoder/config.pretrain_only_smoke.yaml").read_text())
+    assert raw["training"]["future_subgraph_hop_balanced"]
+    assert raw["training"]["future_subgraph_categorical_kl"]
+    raw["training"]["max_steps"] = 1
+    path = tmp_path / "categorical.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    result = run_command("train", config_path=path, run_dir=tmp_path / "train", device="cpu")
+    manifest = json.loads((result / "model.manifest.json").read_text())
+    assert manifest["future_category_vocabulary"]
+    assert all(len(group["categories"]) > 1 for group in manifest["future_category_vocabulary"])
+    assert "future_subgraph" in manifest["stages"]
+    encoder = torch.load(result / "encoder.pt", weights_only=True)
+    assert encoder and all(torch.isfinite(weight).all() for weight in encoder.values())
+    assert not any("head" in name for name in encoder)

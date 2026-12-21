@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add hop-balanced FutureSubgraph regression and native categorical KL with
+  training-only vocabularies. The FutureSubgraph recipe configs enable both
+  losses. Checkpoint selection reduces errors and counts across the validation split.
+
 - Pin the native loader and GNN dependencies to the merged Kumo Engine main
   snapshot, keeping installation, lockfile and encoder provenance aligned after
   the integration branch is deleted.
