@@ -157,7 +157,9 @@ By default, a node with C whole available Ray CPUs runs C actors with two native
 threads each, for 2C native sampling threads. Each actor reserves one Ray CPU.
 Available CPUs already exclude the producer's retained CPU and other reservations. Set
 `ComputeClusterConfig(mlops=cfg, sampling_threads=4)` to override the native threads
-per actor while retaining the same actor count. Use an explicit thread count for
+per actor while retaining the same actor count. Producer registration and
+sampler startup wait without a limit by default, because each node restores and
+verifies the full artifact first; set `startup_timeout` (seconds) to bound them. Use an explicit thread count for
 controlled performance comparisons. Seeded uniform neighbor sampling does not
 include thread count in its random seed. When no other remote CPU is free, the
 serial preparation actor reuses its reserved CPU for sampling. Fit cleanup releases its

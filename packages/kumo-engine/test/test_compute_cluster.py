@@ -20,6 +20,20 @@ from kumo.engine._artifact_repository import ArtifactEvent, ArtifactHandle
 from kumo.engine._scratch import get_scratch_dir
 
 
+@pytest.mark.parametrize("timeout", [0, -1, True, "60"])
+def test_startup_timeout_must_be_positive_or_none(tmp_path: Path, timeout: object) -> None:
+    """Startup waits are unbounded by default and reject non-positive limits."""
+    assert kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path))).startup_timeout is None
+    assert (
+        kumo.ComputeClusterConfig(
+            kumo.MLOps(str(tmp_path)), startup_timeout=30
+        ).startup_timeout
+        == 30
+    )
+    with pytest.raises(ValueError, match="startup_timeout"):
+        kumo.ComputeClusterConfig(kumo.MLOps(str(tmp_path)), startup_timeout=timeout)
+
+
 def test_cluster_requires_both_storage_kinds(tmp_path: Path) -> None:
     """Incomplete MLOps settings fail before actor allocation."""
     with pytest.raises(ValueError, match="snapshot and training_table"):
@@ -542,6 +556,7 @@ def test_producer_scheduling_supports_ray_node_label_versions(
     assert expression.key == node_label
     assert set(expression.operator.values) == set(runtime._workers)
     ray.get.assert_called_once()
+    assert ray.get.call_args.kwargs["timeout"] is None
 
 
 def test_shutdown_prevents_retained_cluster_recovery(
@@ -579,3 +594,49 @@ def test_replica_rejects_artifact_paths_outside_its_root(tmp_path: Path) -> None
 
     with pytest.raises(ValueError, match="outside the configured"):
         replica.load(handle)
+
+
+def _ready_samplers(count: int) -> list[Mock]:
+    samplers = []
+    for index in range(count):
+        sampler = Mock()
+        sampler.ready.remote.return_value = f"ready-{index}"
+        samplers.append(sampler)
+    return samplers
+
+
+def test_sampler_startup_waits_without_a_limit_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without startup_timeout, sampler readiness is polled until every actor opens."""
+    ray_module = pytest.importorskip("ray")
+    from kumo.engine import _sampling
+
+    ray = Mock()
+    ray.exceptions = ray_module.exceptions
+    ray.wait.side_effect = lambda pending, **kwargs: (pending[:1], pending[1:])
+    monkeypatch.setattr(_sampling, "get_ray", lambda **kwargs: ray)
+
+    _sampling._wait_ready(_ready_samplers(3), None)
+
+    assert ray.wait.call_count == 3
+    assert all(
+        call.kwargs["timeout"] <= _sampling._READY_LOG_INTERVAL
+        for call in ray.wait.call_args_list
+    )
+
+
+def test_sampler_startup_honors_an_explicit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured startup_timeout fails when samplers never become ready."""
+    ray_module = pytest.importorskip("ray")
+    from kumo.engine import _sampling
+
+    ray = Mock()
+    ray.exceptions = ray_module.exceptions
+    ray.wait.side_effect = lambda pending, **kwargs: ([], pending)
+    monkeypatch.setattr(_sampling, "get_ray", lambda **kwargs: ray)
+
+    with pytest.raises(ray_module.exceptions.GetTimeoutError, match="2 of 2"):
+        _sampling._wait_ready(_ready_samplers(2), 0.01)

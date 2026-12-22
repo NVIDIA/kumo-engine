@@ -111,8 +111,8 @@ default. Existing reservations, including the producer's retained CPU, are
 already excluded. `sampling_threads` overrides native threads per actor without
 changing actor count or its one-CPU reservation. The default therefore runs
 2C native sampling threads per worker. The resource snapshot can become stale if
-other workloads claim CPUs before actor creation; normal Ray admission and the
-startup timeout still apply. Final disposal attempts to terminate every owned
+other workloads claim CPUs before actor creation; normal Ray admission and
+`ComputeClusterConfig.startup_timeout` (no limit by default) still apply. Final disposal attempts to terminate every owned
 actor and confirms termination within a bounded wait. Disposal failures log warnings
 without replacing a successful result or the original phase error. The serial
 producer is marked for recovery if releasing its sampler state fails. Sampling
