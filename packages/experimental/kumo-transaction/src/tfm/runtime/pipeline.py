@@ -7,12 +7,13 @@ setup -> train -> infer -> evaluate -> report. The config's slots decide what
 is built; this module only sequences the stages and writes run artifacts:
 
 - data and tokenizer: `tfm.runtime.data.prepare_data`
-- model: `tfm.api.builders.model_from_config`, plus an optional flat backbone
+- model: `tfm.api.builders.recipe_model` (`model_from_config`, plus an optional flat backbone)
 - adaptation and probes: `tfm.runtime.evaluate.evaluate_run`
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,29 +21,38 @@ from typing import Any, cast
 
 import numpy as np
 import torch
+import yaml
 from torch import nn
 
-from tfm.api.backbones import build_backbone
-from tfm.api.builders import model_from_config
+from tfm.api.builders import recipe_model as build_model
 from tfm.api.model import TrxFM
 from tfm.api.validation import validate_tokenizer_layout
 from tfm.config import RecipeConfig, load_recipe_config
-from tfm.contracts.errors import IncompatibleCompositionError, UnsupportedCombinationError
+from tfm.contracts.errors import (
+    IncompatibleCompositionError,
+    SchemaError,
+    UnsupportedCombinationError,
+)
 from tfm.contracts.kvt import EventArrayReader
 from tfm.contracts.resources import Closable
-from tfm.contracts.tokenizers import (
-    FieldVocabulary,
-    FieldVocabularyTokenizer,
-    SequenceTokenizer,
-)
+from tfm.contracts.tokenizers import SequenceTokenizer
 from tfm.data.collate import collate_batch, minibatches, shuffled_rows
 from tfm.data.native_history import NativeSequenceBatches
 from tfm.data.packing import pack_sequences
 from tfm.data.token_cache.formats import cache_format_of
 from tfm.evaluation.reporting.report import metrics_markdown, model_card_markdown, write_json
 from tfm.features.tokenizers.registry import tokenizer_class
+from tfm.inference.churn_bundle import CHURN_ARM, churn_bundle_problems
 from tfm.inference.embedding import EmbeddingTable, extract_embeddings
-from tfm.objectives.supervised import SupervisedHead
+from tfm.inference.kvt_run import (
+    CHECKPOINT,
+    CONFIG_BINDING,
+    RESOLVED_CONFIG,
+    checkpoint_bindings,
+    checkpoint_metadata,
+    sha256_file,
+    write_tokenizer_state,
+)
 from tfm.runtime.common import (
     apply_device_override,
     check_backend_for_run,
@@ -51,6 +61,7 @@ from tfm.runtime.common import (
     is_primary_process,
     recipe_dir,
     resolve_report_metrics,
+    resolved_config_text,
     save_run_checkpoint,
     stage,
     write_embeddings_manifest,
@@ -62,9 +73,9 @@ from tfm.runtime.data import (
     PretrainingData,
     prepare_data,
     prepare_pretraining,
-    tokenizer_for,
 )
-from tfm.runtime.evaluate import evaluate_run
+from tfm.runtime.evaluate import ScoringExport, evaluate_run
+from tfm.runtime.scoring import export_churn_bundle
 from tfm.training.checkpointing import load_checkpoint
 from tfm.training.device import resolve_device
 from tfm.training.progress import TrainingProgress
@@ -130,53 +141,6 @@ def default_config_path(recipe: str = DEFAULT_RECIPE, variant: str | None = "smo
     return path
 
 
-def build_model(
-    config: RecipeConfig,
-    vocab_size: int,
-    *,
-    tokenizer: SequenceTokenizer | None = None,
-    vocabulary: FieldVocabulary | None = None,
-) -> nn.Module:
-    """The model every `model.composition` slot names. `flat_encoder` masks by the
-    field layout of `tokenizer` (the fitted one), else of a tokenizer built from `config`.
-    `vocabulary` supplies already fitted backend-neutral field ranges, including
-    ranges assigned by native feature encoders.
-    """
-    head_objectives = [
-        SupervisedHead(
-            head=name,
-            weight=config.fraud_task.supervised_head.loss_weight,
-            detach_backbone=config.fraud_task.supervised_head.probe_only,
-        )
-        for name in config.model.composition.heads
-        if config.fraud_task.supervised_head.enabled
-    ]
-    return model_from_config(
-        config,
-        vocab_size=vocab_size,
-        backbone=build_backbone(config, vocab_size),
-        head_objectives=head_objectives,
-        vocabulary=vocabulary if vocabulary is not None else _field_vocabulary(config, tokenizer),
-    )
-
-
-def _field_vocabulary(
-    config: RecipeConfig, tokenizer: SequenceTokenizer | None
-) -> FieldVocabulary | None:
-    """The field layout `flat_encoder` masks by."""
-    if config.model.composition.granularity.type != "flat_encoder":
-        return None
-    if tokenizer is None:
-        tokenizer = tokenizer_for(config)
-    if not isinstance(tokenizer, FieldVocabularyTokenizer):
-        raise IncompatibleCompositionError(
-            f"flat_encoder masks by field, which {tokenizer.name!r} does not declare: it "
-            "needs a tokenizer with field_vocabulary() "
-            "(tfm.contracts.tokenizers.FieldVocabularyTokenizer)."
-        )
-    return tokenizer.field_vocabulary()
-
-
 def _granularity(model: nn.Module) -> Any:
     return model.granularity if isinstance(model, TrxFM) else cast(Any, model).spec
 
@@ -215,6 +179,8 @@ def setup_run(
     # Before data preparation, which is the slow part at book scale.
     check_backend_for_run(config, resolved_device)
     out_dir = run_dir or default_run_dir(recipe=recipe_name)
+    # Before data preparation: a trained run's config is checked, never replaced.
+    keeps_trained_config(out_dir, config)
     data: PreparedData | PretrainingData
     if pretraining_only and _cache_trains_without_book(config):
         stage(f"setup: pretraining windows from the token cache {config.data.token_cache}")
@@ -244,6 +210,67 @@ def setup_run(
     return artifacts
 
 
+def _changed_keys(old: Any, new: Any, prefix: str = "") -> list[str]:
+    """The dotted keys whose values differ between two resolved configs."""
+    if isinstance(old, dict) and isinstance(new, dict):
+        keys = sorted(set(old) | set(new), key=str)
+        return [
+            changed
+            for key in keys
+            for changed in _changed_keys(old.get(key), new.get(key), f"{prefix}{key}.")
+        ]
+    return [] if old == new else [prefix.rstrip(".") or "(the whole config)"]
+
+
+def keeps_trained_config(run_dir: Path, config: RecipeConfig) -> bool:
+    """Whether `run_dir` holds a checkpoint trained with exactly `config`.
+
+    A run directory holds one model, and `model.pt` records the SHA-256 of the
+    `resolved_config.yaml` it was trained with (`KVTRun.load` checks it), so
+    setup never replaces that file. Returns False for a run without such a
+    checkpoint, whose setup writes the config; True when `config` is the one it
+    was trained with, which setup then leaves as it is. Raises `SchemaError`
+    otherwise, naming the keys that differ.
+    """
+    metadata = checkpoint_metadata(run_dir)
+    bound = None if metadata is None else metadata.get(CONFIG_BINDING)
+    if bound is None:
+        return False
+    path = run_dir / RESOLVED_CONFIG
+    if not path.is_file() or sha256_file(path) != bound:
+        raise SchemaError(
+            f"{path} is not the config {run_dir / CHECKPOINT} was trained with; restore that "
+            "file, or set up a new run directory."
+        )
+    resolved = config.model_dump_resolved()
+    if path.read_text(encoding="utf-8") != resolved_config_text(resolved):
+        changed = _changed_keys(yaml.safe_load(path.read_text(encoding="utf-8")), resolved)
+        raise SchemaError(
+            f"{run_dir} holds a model trained with another config ("
+            + ", ".join(changed[:8])
+            + (" ..." if len(changed) > 8 else "")
+            + " differ). A run directory holds one model: run with the config and --device "
+            "it was trained with, or set up a new run directory."
+        )
+    return True
+
+
+def _write_tokenizer_manifest(run_dir: Path, tokenizer: Any, *, trained: bool) -> None:
+    """`tokenizer_manifest.json`; a trained run's (`keeps_trained_config`) is checked,
+    never replaced."""
+    path = run_dir / "tokenizer_manifest.json"
+    manifest = tokenizer.manifest()
+    if trained and path.is_file():
+        found = json.loads(path.read_text(encoding="utf-8"))
+        if found != json.loads(json.dumps(manifest, default=str)):
+            raise SchemaError(
+                f"{path} records another tokenizer than this setup built for the model "
+                f"{run_dir / CHECKPOINT} was trained with; set up a new run directory."
+            )
+        return
+    write_json(path, manifest)
+
+
 def _cache_trains_without_book(config: RecipeConfig) -> bool:
     return (
         config.data.token_cache is not None
@@ -254,7 +281,9 @@ def _cache_trains_without_book(config: RecipeConfig) -> bool:
 def _write_pretraining_manifests(artifacts: RunArtifacts, data: PretrainingData) -> None:
     run_dir, config = artifacts.run_dir, artifacts.config
     run_dir.mkdir(parents=True, exist_ok=True)
-    write_resolved_config(run_dir, config.model_dump_resolved())
+    trained = keeps_trained_config(run_dir, config)
+    if not trained:
+        write_resolved_config(run_dir, config.model_dump_resolved())
     cache = data.token_cache
     write_json(
         run_dir / "data_validation_report.json",
@@ -280,7 +309,8 @@ def _write_pretraining_manifests(artifacts: RunArtifacts, data: PretrainingData)
             "pretraining_only": True,
         },
     )
-    write_json(run_dir / "tokenizer_manifest.json", data.tokenizer.manifest())
+    _write_tokenizer_manifest(run_dir, data.tokenizer, trained=trained)
+    write_tokenizer_state(run_dir, data.tokenizer)
     write_environment_manifest(run_dir, config, artifacts.device)
 
 
@@ -290,7 +320,9 @@ def _write_setup_manifests(artifacts: RunArtifacts) -> None:
         return
     run_dir, config, data = artifacts.run_dir, artifacts.config, artifacts.data
     run_dir.mkdir(parents=True, exist_ok=True)
-    write_resolved_config(run_dir, config.model_dump_resolved())
+    trained = keeps_trained_config(run_dir, config)
+    if not trained:
+        write_resolved_config(run_dir, config.model_dump_resolved())
     write_json(
         run_dir / "data_validation_report.json",
         {
@@ -326,7 +358,9 @@ def _write_setup_manifests(artifacts: RunArtifacts) -> None:
     )
     if data.fraud is not None:
         write_json(run_dir / "identity_theft_manifest.json", dict(data.fraud.manifest))
-    write_json(run_dir / "tokenizer_manifest.json", data.tokenizer.manifest())
+    _write_tokenizer_manifest(run_dir, data.tokenizer, trained=trained)
+    # The fitted key-value-time state, so inference rebuilds this exact tokenizer.
+    write_tokenizer_state(run_dir, data.tokenizer)
     write_environment_manifest(run_dir, config, artifacts.device)
 
 
@@ -484,6 +518,8 @@ def run_train(artifacts: RunArtifacts) -> dict[str, float | str]:
             "vocab_size": artifacts.tokenizer.vocab_size,
             "layout": artifacts.tokenizer.layout,
             "seed": config.seed,
+            # The tokenizer state and config this model was trained with (KVTRun.load).
+            **checkpoint_bindings(artifacts.run_dir),
         },
         stats,
     )
@@ -558,17 +594,46 @@ def run_evaluate(
     artifacts: RunArtifacts, tables: dict[str, EmbeddingTable] | None = None
 ) -> dict[str, dict[str, float]]:
     """Every probe and fine-tune the config enables. `tables` is unused: probes
-    re-embed their own entity-disjoint rows."""
+    re-embed their own entity-disjoint rows. A pragmatiq run also writes its
+    churn bundle when it is the churn composition, and records why not
+    otherwise (`tfm.runtime.scoring.export_churn_bundle`)."""
     del tables
     load_trained(artifacts)
     stage("evaluate: probes and baselines")
+    config = artifacts.config
+    pragmatiq = config.data.adapter == "pragmatiq"
+    export = ScoringExport(arm=CHURN_ARM) if pragmatiq else None
     metrics, probe_manifest, finetune_manifest = evaluate_run(
-        artifacts.model, artifacts.prepared, artifacts.config, artifacts.device
+        artifacts.model,
+        artifacts.prepared,
+        artifacts.config,
+        artifacts.device,
+        export=export if pragmatiq and not churn_bundle_problems(config) else None,
     )
-    write_json(artifacts.run_dir / "probe_manifest.json", probe_manifest)
+    # Metrics first, so a failed export cannot cost the evaluation's results.
     write_json(artifacts.run_dir / "finetune_manifest.json", finetune_manifest)
     write_json(artifacts.run_dir / "metrics.json", metrics)
     (artifacts.run_dir / "metrics.md").write_text(metrics_markdown(metrics), encoding="utf-8")
+    if export is not None and is_primary_process():
+        try:
+            probe_manifest["churn_bundle"] = export_churn_bundle(
+                artifacts.run_dir,
+                config,
+                export,
+                metrics,
+                artifacts.prepared.profiles,
+                recipe=artifacts.recipe_name,
+                device=artifacts.device,
+            )
+        except Exception as exc:
+            # The manifest still records the evaluation, and why the export failed.
+            probe_manifest["churn_bundle"] = {
+                "written": False,
+                "reason": f"The export failed: {type(exc).__name__}: {exc}",
+            }
+            write_json(artifacts.run_dir / "probe_manifest.json", probe_manifest)
+            raise
+    write_json(artifacts.run_dir / "probe_manifest.json", probe_manifest)
     return metrics
 
 

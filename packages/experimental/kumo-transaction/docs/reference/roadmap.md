@@ -88,7 +88,7 @@ the same rows), not something to reproduce bit for bit.
 
 ## Not planned for either milestone
 
-Mamba backbones, ranking objectives, explainability, and production serving.
+Mamba backbones, ranking objectives, a general-purpose explainability API, and production serving.
 They stay `planned` in the compatibility matrix and are not stubbed as public
 API. Sharded training (`fsdp2`) is shown on `blueprint_v1` only; v2's TimeRoPE
 decoder is a native module, and at its sizes data parallelism needs

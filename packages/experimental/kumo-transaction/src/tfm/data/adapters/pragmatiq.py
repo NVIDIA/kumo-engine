@@ -407,6 +407,15 @@ def _validate_events_table(table: pa.Table) -> None:
         raise SchemaError("events.parquet has null timestamps.")
 
 
+def load_events(table: pa.Table) -> list[TransactionEvent]:
+    """`TransactionEvent`s from a pragmatiq `events` table, exactly as a book load reads them.
+
+    Rows are ordered by user and time, ties in table order; each event's id is
+    `user:microseconds:index`, its index counting that user's rows in this order.
+    """
+    return _load_events(table)[0]
+
+
 def _load_events(table: pa.Table) -> tuple[list[TransactionEvent], dict[str, int]]:
     _validate_events_table(table)
     rows = table.to_pylist()
@@ -610,12 +619,15 @@ def load_pragmatiq_dataset(
     attach_fraud_labels: bool = True,
     load_labels: bool = True,
     stratify_by_fraud: bool = True,
+    users: Sequence[str] | None = None,
 ) -> PragmatiqDataset:
     """Read a pragmatiq directory into TFM domain objects.
 
     When ``max_entities`` is set, user ids are sampled first so a large book
     (e.g. synth_1m) is not fully materialized; ``stratify_by_fraud`` fills up
-    to half the sample with users who have the book's own fraud. With
+    to half the sample with users who have the book's own fraud. ``users``
+    reads exactly those user ids instead, with every row of theirs a full load
+    reads; it cannot be combined with ``max_entities``. With
     ``attach_fraud_labels=False`` the fraud table is still returned in
     ``labels`` but no event carries it.
     """
@@ -625,7 +637,15 @@ def load_pragmatiq_dataset(
         raise SchemaError(f"Missing {events_path}.")
     selected: list[str] | None = None
     profiles_path = root / "profiles.parquet"
-    if max_entities is not None:
+    if users is not None:
+        if isinstance(users, str | bytes):
+            raise SchemaError("users takes a sequence of user ids, not one string.")
+        if max_entities is not None:
+            raise SchemaError("Pass users or max_entities, not both.")
+        selected = list(dict.fromkeys(str(user) for user in users))
+        if not selected:
+            raise SchemaError("users names no user id.")
+    elif max_entities is not None:
         selected = _sample_pragmatiq_users(
             root,
             cap=int(max_entities),
@@ -633,6 +653,15 @@ def load_pragmatiq_dataset(
             stratify=stratify_by_fraud and load_labels,
         )
     events_table = _read_events_table(events_path, selected)
+    if users is not None and selected is not None:
+        ids = pc.unique(events_table.column("user_id"))  # type: ignore[attr-defined]
+        found = {str(user) for user in ids.to_pylist()}
+        absent = [user for user in selected if user not in found]
+        if absent:
+            raise SchemaError(
+                f"{len(absent)} of {len(selected)} users have no event in {events_path}: "
+                f"{absent[:5]}" + (" ..." if len(absent) > 5 else "") + "."
+            )
     events, dropped = _load_events(events_table)
     profiles = (
         load_profiles(_read_user_table(profiles_path, selected, "user_id"))

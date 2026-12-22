@@ -54,7 +54,7 @@ from tfm.data.sequence_builders.event_rows import build_event_history_rows
 from tfm.data.splits.entity import EntitySplit, split_entities
 from tfm.evaluation.fraud.baselines import evaluate_binary_probes
 from tfm.evaluation.surprise import extract_surprise
-from tfm.evaluation.tabular import evaluate_tabular_baselines
+from tfm.evaluation.tabular import FittedArm, evaluate_tabular_baselines
 from tfm.inference.embedding import EmbeddingTable, extract_embeddings, trim_padding
 from tfm.runtime.common import parse_duration, stage
 from tfm.runtime.data import PreparedData
@@ -88,6 +88,20 @@ class ProbeTask:
             "n_train_positive": int(self.y_train.sum()),
             "n_eval_positive": int(self.y_eval.sum()),
         }
+
+
+@dataclass
+class ScoringExport:
+    """What `evaluate_run` hands back for a scoring bundle, when a caller asks for one.
+
+    After the run, `fitted` holds the `arm` metric key's final classifier and
+    feature layout, and `task` the probe whose evaluation rows it scored. Both
+    stay `None` when that arm did not run.
+    """
+
+    arm: str
+    fitted: FittedArm | None = None
+    task: ProbeTask | None = None
 
 
 def _labels(batch: Any) -> np.ndarray:
@@ -427,13 +441,18 @@ def _embedding_views(
 
 
 def tabular_baselines(
-    tasks: Mapping[str, ProbeTask], data: PreparedData, config: RecipeConfig
+    tasks: Mapping[str, ProbeTask],
+    data: PreparedData,
+    config: RecipeConfig,
+    *,
+    export: ScoringExport | None = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any]]:
     """The tabular arms on every task that carries its sequences; no encoder involved.
 
     The fraud task's arms are unprefixed, like its other arms. A task whose
     XGBoost inner split holds one class keeps its logistic arm and records why.
     A task whose embeddings were extracted also gets `tabular_xgboost_embedding`.
+    With `export`, the arm it names is kept for a scoring bundle (`ScoringExport`).
     """
     cfg = config.evaluation.tabular_baselines
     profiles = {profile.entity_id: profile for profile in data.profiles}
@@ -461,11 +480,13 @@ def tabular_baselines(
             f"evaluate {name}: tabular baselines and XGBoost arms "
             f"({cfg.xgboost_trials} Optuna trials each)"
         )
+        fitted: dict[str, FittedArm] | None = {} if export is not None else None
         try:
             task_metrics, task_manifest = evaluate_tabular_baselines(
                 *args,
                 xgboost_trials=cfg.xgboost_trials,
                 xgboost_params=cfg.xgboost_params,
+                fitted_arms=fitted,
                 **common,
             )
         except InsufficientLabelSupportError as exc:
@@ -473,6 +494,8 @@ def tabular_baselines(
                 *args, xgboost_trials=0, **common
             )
             task_manifest["xgboost_skipped"] = str(exc)
+        if export is not None and fitted is not None and export.arm in fitted:
+            export.fitted, export.task = fitted[export.arm], task
         metrics.update(task_metrics)
         manifest[name] = task_manifest
     return metrics, manifest
@@ -498,8 +521,14 @@ def evaluate_run(
     data: PreparedData,
     config: RecipeConfig,
     device: torch.device,
+    *,
+    export: ScoringExport | None = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, Any], dict[str, Any]]:
-    """Every configured probe and fine-tune. Returns `(metrics, probe_manifest, finetune_manifest)`."""
+    """Every configured probe and fine-tune. Returns `(metrics, probe_manifest, finetune_manifest)`.
+
+    `export` receives the fitted state of the arm it names (`ScoringExport`);
+    it changes no metric.
+    """
     metrics: dict[str, dict[str, float]] = {}
     manifest: dict[str, Any] = {"cutoffs": data.cutoffs.as_dict(), "tasks": {}, "skipped": {}}
     tasks: dict[str, ProbeTask] = {}
@@ -544,7 +573,7 @@ def evaluate_run(
         manifest["tasks"][name] = probe.summary()
     if config.evaluation.tabular_baselines.enabled:
         baseline_metrics, manifest["tabular_baselines"] = tabular_baselines(
-            baseline_tasks, data, config
+            baseline_tasks, data, config, export=export
         )
         metrics.update(baseline_metrics)
 
@@ -575,6 +604,7 @@ def evaluate_run(
 __all__ = [
     "EmbeddingTable",
     "ProbeTask",
+    "ScoringExport",
     "evaluate_run",
     "finetune_spec",
     "forecast_task",
