@@ -345,7 +345,11 @@ impl<'a> TableEdgeFoldState<'a> {
 
             for node_changes in shard_gated.changes.chunk_by(|a, b| a.node_id == b.node_id) {
                 fk_changes.clear();
-                fk_changes.extend(node_changes.iter().filter(|c| c.column_index == fk_col_u32));
+                fk_changes.extend(
+                    node_changes
+                        .iter()
+                        .filter(|c| c.column_index == fk_col_u32),
+                );
                 if fk_changes.is_empty() {
                     continue;
                 }
@@ -481,8 +485,7 @@ impl<'a> TableEdgeFoldState<'a> {
         let src_decoder = self.src_reader.node_data_decoder();
         let mut states = Vec::with_capacity(self.fks.len());
         for (fk_idx, fk) in self.fks.iter().enumerate() {
-            let dst_pk_hint =
-                crate::build_row_access_hints(fk.dst_table).swap_remove(fk.dst_pk_idx);
+            let dst_pk_hint = crate::build_row_access_hints(fk.dst_table).swap_remove(fk.dst_pk_idx);
             let dst_decoder = fk.dst_reader.node_data_decoder();
             let dst_access =
                 RowAccess::new(vec![dst_pk_hint], RowAccessStats::new(None)).with_clock(self.clock);
@@ -578,86 +581,91 @@ impl<'a> TableEdgeFoldState<'a> {
                 let rev_has_sort_key = fk.rev_has_sort_key;
                 let mutated_src_bits = &fk.mutated_src_bits;
 
-                let process_shard = |dst_shard: usize,
-                                     bucket: ReverseBucket|
-                 -> Result<Option<ShardEdgeVersionsMeta>> {
-                    if bucket.is_empty() {
-                        return Ok(None);
-                    }
-                    let Some((dst_min_id, dst_max_id)) = dst_reader.shard_id_range(dst_shard)
-                    else {
-                        return Ok(None);
-                    };
-                    if dst_max_id < dst_min_id {
-                        return Ok(None);
-                    }
-                    let dst_nodes = dst_max_id - dst_min_id + 1;
-                    let mut records = bucket.into_records(rev_has_sort_key)?;
-                    if records.is_empty() {
-                        return Ok(None);
-                    }
-                    records.sort_unstable_by_key(|r| r.dst_local);
+                let process_shard =
+                    |dst_shard: usize,
+                     bucket: ReverseBucket|
+                     -> Result<Option<ShardEdgeVersionsMeta>> {
+                        if bucket.is_empty() {
+                            return Ok(None);
+                        }
+                        let Some((dst_min_id, dst_max_id)) = dst_reader.shard_id_range(dst_shard)
+                        else {
+                            return Ok(None);
+                        };
+                        if dst_max_id < dst_min_id {
+                            return Ok(None);
+                        }
+                        let dst_nodes = dst_max_id - dst_min_id + 1;
+                        let mut records = bucket.into_records(rev_has_sort_key)?;
+                        if records.is_empty() {
+                            return Ok(None);
+                        }
+                        records.sort_unstable_by_key(|r| r.dst_local);
 
-                    let dir = relation_shard_dir(edges_root, &rev_name, dst_shard);
-                    let mut writer =
-                        ReverseShardWriter::create(&dir, dst_shard, dst_nodes, rev_has_sort_key)?;
-                    let mut entry = ReverseEdgeEntry {
-                        local: 0,
-                        open: Vec::new(),
-                        closed: Vec::new(),
-                    };
+                        let dir = relation_shard_dir(edges_root, &rev_name, dst_shard);
+                        let mut writer = ReverseShardWriter::create(
+                            &dir,
+                            dst_shard,
+                            dst_nodes,
+                            rev_has_sort_key,
+                        )?;
+                        let mut entry = ReverseEdgeEntry {
+                            local: 0,
+                            open: Vec::new(),
+                            closed: Vec::new(),
+                        };
 
-                    for group in records.chunk_by(|a, b| a.dst_local == b.dst_local) {
-                        let dst_local = group[0].dst_local;
-                        let dst_global = dst_min_id + dst_local;
-                        entry.local = dst_local;
-                        entry.open.clear();
-                        entry.closed.clear();
+                        for group in records.chunk_by(|a, b| a.dst_local == b.dst_local) {
+                            let dst_local = group[0].dst_local;
+                            let dst_global = dst_min_id + dst_local;
+                            entry.local = dst_local;
+                            entry.open.clear();
+                            entry.closed.clear();
 
-                        let view = dst_reader.edges_for_node(dst_global)?;
-                        let segments = view.relation_segments()?;
-                        let seg = &segments[rev_rel_idx];
-                        let entry_bytes = seg.layout.entry_bytes;
-                        let dst_bits = seg.layout.dst_bits as usize;
-                        let dst_mask = seg.layout.dst_mask;
-                        let sk_mask = seg.layout.dest_sort_key_mask.unwrap_or(0);
-                        for chunk in seg.data.chunks_exact(entry_bytes) {
-                            let mut buf = [0u8; 16];
-                            buf[..entry_bytes].copy_from_slice(chunk);
-                            let raw = u128::from_le_bytes(buf);
-                            let src_id = (raw as u64) & dst_mask;
-                            if is_mutated_src(src_id, src_reader, mutated_src_bits) {
-                                continue;
+                            let view = dst_reader.edges_for_node(dst_global)?;
+                            let segments = view.relation_segments()?;
+                            let seg = &segments[rev_rel_idx];
+                            let entry_bytes = seg.layout.entry_bytes;
+                            let dst_bits = seg.layout.dst_bits as usize;
+                            let dst_mask = seg.layout.dst_mask;
+                            let sk_mask = seg.layout.dest_sort_key_mask.unwrap_or(0);
+                            for chunk in seg.data.chunks_exact(entry_bytes) {
+                                let mut buf = [0u8; 16];
+                                buf[..entry_bytes].copy_from_slice(chunk);
+                                let raw = u128::from_le_bytes(buf);
+                                let src_id = (raw as u64) & dst_mask;
+                                if is_mutated_src(src_id, src_reader, mutated_src_bits) {
+                                    continue;
+                                }
+                                let sk = if rev_has_sort_key {
+                                    ((raw >> dst_bits) as u64) & sk_mask
+                                } else {
+                                    0
+                                };
+                                entry.open.push(ReverseEdgeInterval {
+                                    src_id,
+                                    t_start: i64::MIN,
+                                    t_end: i64::MAX,
+                                    sort_key: sk,
+                                });
                             }
-                            let sk = if rev_has_sort_key {
-                                ((raw >> dst_bits) as u64) & sk_mask
-                            } else {
-                                0
-                            };
-                            entry.open.push(ReverseEdgeInterval {
-                                src_id,
-                                t_start: i64::MIN,
-                                t_end: i64::MAX,
-                                sort_key: sk,
-                            });
+
+                            for rec in group {
+                                if rec.interval.t_end == i64::MAX {
+                                    entry.open.push(rec.interval);
+                                } else {
+                                    entry.closed.push(rec.interval);
+                                }
+                            }
+
+                            sort_reverse_intervals(&mut entry.open, rev_has_sort_key);
+                            sort_reverse_intervals(&mut entry.closed, rev_has_sort_key);
+
+                            writer.push(&entry)?;
                         }
 
-                        for rec in group {
-                            if rec.interval.t_end == i64::MAX {
-                                entry.open.push(rec.interval);
-                            } else {
-                                entry.closed.push(rec.interval);
-                            }
-                        }
-
-                        sort_reverse_intervals(&mut entry.open, rev_has_sort_key);
-                        sort_reverse_intervals(&mut entry.closed, rev_has_sort_key);
-
-                        writer.push(&entry)?;
-                    }
-
-                    Ok(Some(writer.finish()?))
-                };
+                        Ok(Some(writer.finish()?))
+                    };
 
                 let mut rev_shards: Vec<ShardEdgeVersionsMeta> = Vec::new();
                 let mut non_empty = buckets
@@ -909,7 +917,8 @@ impl<'a> ShardFkStreamWriter<'a> {
 
 fn sort_reverse_intervals(intervals: &mut [ReverseEdgeInterval], has_sort_key: bool) {
     if has_sort_key {
-        intervals.sort_unstable_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
+        intervals
+            .sort_unstable_by_key(|e| (Reverse(e.sort_key), Reverse(e.t_start), e.src_id));
     } else {
         intervals.sort_unstable_by_key(|e| (Reverse(e.t_start), e.src_id));
     }
@@ -955,10 +964,10 @@ fn resolve_fk_values(
         .par_iter()
         .map_init(
             || -> Result<(RowAccess<'static>, Vec<u8>, Option<NodeSortKeyEvaluator>)> {
-                let access = RowAccess::new(vec![dst_pk_hint.clone()], RowAccessStats::new(None))
-                    .with_clock(clock);
-                let eval =
-                    NodeSortKeyEvaluator::optional(fwd_sort_meta, dst_table, dst_decoder, clock)?;
+                let access =
+                    RowAccess::new(vec![dst_pk_hint.clone()], RowAccessStats::new(None))
+                        .with_clock(clock);
+                let eval = NodeSortKeyEvaluator::optional(fwd_sort_meta, dst_table, dst_decoder, clock)?;
                 Ok((access, Vec::new(), eval))
             },
             |state, chunk| {
@@ -1036,8 +1045,9 @@ impl<'a> NodeSortKeyEvaluator<'a> {
         clock: TimeUnit,
     ) -> Result<Option<Self>> {
         meta.map(|meta| {
-            let dec = decoder
-                .ok_or_else(|| anyhow!("table {} stores no rows for edge sort key", table.name))?;
+            let dec = decoder.ok_or_else(|| {
+                anyhow!("table {} stores no rows for edge sort key", table.name)
+            })?;
             Self::new(meta, table, dec, clock)
         })
         .transpose()
@@ -1089,12 +1099,8 @@ impl<'a> NodeSortKeyEvaluator<'a> {
                 w_meta.table,
                 table.name
             );
-            let runtime = crate::compile_weight_expr(&w_meta.expr, table).with_context(|| {
-                format!(
-                    "weight expression {:?} of table {}",
-                    w_meta.expr, table.name
-                )
-            })?;
+            let runtime = crate::compile_weight_expr(&w_meta.expr, table)
+                .with_context(|| format!("weight expression {:?} of table {}", w_meta.expr, table.name))?;
             let dtype = match w_meta.encoding.dtype {
                 EdgeSortKeyWeightKind::Byte => WeightEncodingKind::Byte,
                 EdgeSortKeyWeightKind::UInt16 => WeightEncodingKind::UInt16,
@@ -1133,9 +1139,7 @@ impl<'a> NodeSortKeyEvaluator<'a> {
                 .decode_column_value(node_data, col_idx, &mut self.scratch)?;
             let ts_ticks = match val {
                 ValueRef::Timestamp(ticks) => Some(ticks),
-                ValueRef::Date(days) => {
-                    Some(convert_trunc(i64::from(days), TimeUnit::Days, self.clock))
-                }
+                ValueRef::Date(days) => Some(convert_trunc(i64::from(days), TimeUnit::Days, self.clock)),
                 _ => None,
             };
             encode_timestamp_value(ts_ticks, enc)
@@ -1174,9 +1178,7 @@ fn value_ref_to_f64(value: ValueRef<'_>, dtype: &IngestedType, scale: Option<i32
             let num = BigInt::from_signed_bytes_le(&bytes);
             num.to_f64().map(|f| f / 10_f64.powi(scale.unwrap_or(0)))
         }
-        ValueRef::String(s)
-            if matches!(dtype, IngestedType::Decimal128 | IngestedType::Decimal256) =>
-        {
+        ValueRef::String(s) if matches!(dtype, IngestedType::Decimal128 | IngestedType::Decimal256) => {
             s.parse::<f64>().ok()
         }
         _ => None,
@@ -1284,8 +1286,9 @@ impl ReverseBucket {
         let mut out = Vec::with_capacity(self.spilled_count + self.mem.len());
         if let Some(path) = &self.spill_path {
             let file = File::open(path)?;
-            let mut reader =
-                BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(file))));
+            let mut reader = BufReader::new(MultiFrameDecoder(FrameDecoder::new(BufReader::new(
+                file,
+            ))));
             let rec_size = if has_sort_key { 40usize } else { 32usize };
             let mut buf = [0u8; 40];
             for _ in 0..self.spilled_count {
@@ -1342,7 +1345,9 @@ impl ReverseBucketCollector {
             buckets: (0..dst_shard_count)
                 .map(|_| Mutex::new(ReverseBucket::new()))
                 .collect(),
-            bucket_lens: (0..dst_shard_count).map(|_| AtomicUsize::new(0)).collect(),
+            bucket_lens: (0..dst_shard_count)
+                .map(|_| AtomicUsize::new(0))
+                .collect(),
             buffered_bytes: AtomicUsize::new(0),
             spill_budget_bytes,
             local_flush_threshold_recs,
@@ -1397,8 +1402,12 @@ impl ReverseBucketCollector {
                 self.bucket_lens[idx].store(0, Ordering::Relaxed);
                 continue;
             }
-            let freed =
-                bucket.spill(&self.spill_dir, &self.spill_parent, idx, self.has_sort_key)?;
+            let freed = bucket.spill(
+                &self.spill_dir,
+                &self.spill_parent,
+                idx,
+                self.has_sort_key,
+            )?;
             self.bucket_lens[idx].store(0, Ordering::Relaxed);
             if freed > 0 {
                 self.buffered_bytes.fetch_sub(freed, Ordering::AcqRel);
@@ -1461,10 +1470,7 @@ mod tests {
 
         // Largest bucket (bucket 1, 9 records) must have been spilled, leaving
         // buckets 0 (1 rec) and 2 (2 recs) resident (3 <= 5).
-        assert_eq!(
-            collector.buffered_bytes.load(Ordering::Acquire),
-            rec_bytes * 3
-        );
+        assert_eq!(collector.buffered_bytes.load(Ordering::Acquire), rec_bytes * 3);
         let (buckets, _spill_dir) = collector.finish_writing()?;
         assert_eq!(buckets[0].spilled_count, 0);
         assert_eq!(buckets[1].spilled_count, 9);

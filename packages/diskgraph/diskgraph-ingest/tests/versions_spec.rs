@@ -29,8 +29,7 @@ fn spec_validates_history_kinds_and_allows_per_table_mixing() {
 
     // Mixing audit_log + snapshots + scd2 across different tables is supported.
     let mixed = json!({"tables": {"users": audit_log, "orders": snapshots, "items": scd2}});
-    let parsed_mixed =
-        HistorySpec::from_json(&mixed.to_string()).expect("mixed per-table kinds parse");
+    let parsed_mixed = HistorySpec::from_json(&mixed.to_string()).expect("mixed per-table kinds parse");
     assert_eq!(parsed_mixed.tables.len(), 3);
 
     // Top-level audit_log and per-table tables cannot be combined.

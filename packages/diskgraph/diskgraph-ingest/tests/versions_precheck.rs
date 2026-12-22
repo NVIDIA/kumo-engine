@@ -104,11 +104,7 @@ fn precheck_refuses_each_config_reason() -> Result<()> {
         json!({"tables": {"users": {"scd2": {"paths": ["s.parquet"], "valid_from": "vf", "valid_to": "vt", "ignore_columns": ["id"]}}}}),
     ] {
         let spec = HistorySpec::from_json(&bad.to_string())?;
-        let expected = vec![(
-            reasons::PRIMARY_KEY.to_string(),
-            1,
-            vec!["users".to_string()],
-        )];
+        let expected = vec![(reasons::PRIMARY_KEY.to_string(), 1, vec!["users".to_string()])];
         assert_eq!(refusals(&spec)?, expected);
     }
     Ok(())

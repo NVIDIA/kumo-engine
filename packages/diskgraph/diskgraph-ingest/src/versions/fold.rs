@@ -17,8 +17,8 @@ use diskgraph_core::accumulators::{
     HyperLogLog, LocalColumnCounts, MulticatInputKind, SharedColumnCounts,
 };
 use diskgraph_core::metadata::{
-    v2_metadata_stub_json, FEATURE_EDGE_VERSIONS_V1, FEATURE_VERSIONS_V2, INDEX_METADATA_FILENAME,
-    INDEX_METADATA_V2_FILENAME,
+    v2_metadata_stub_json, FEATURE_EDGE_VERSIONS_V1, FEATURE_VERSIONS_V2,
+    INDEX_METADATA_FILENAME, INDEX_METADATA_V2_FILENAME,
 };
 use diskgraph_core::time::{Nanoseconds, TimeUnit};
 use diskgraph_index::edge_versions::{
@@ -459,10 +459,7 @@ fn fold_table_streaming(
         _ => StatSet::default(),
     };
     let stat_sets: Vec<StatSet> = table.columns.iter().enumerate().map(stat_set).collect();
-    let collects: Vec<bool> = stat_sets
-        .iter()
-        .map(|&set| set != StatSet::default())
-        .collect();
+    let collects: Vec<bool> = stat_sets.iter().map(|&set| set != StatSet::default()).collect();
     let counted = collects.iter().any(|&c| c);
     let category_counts = (counted && !pass1_had_refusals).then(|| {
         Arc::new(TableCategoryCounts::new(
@@ -508,8 +505,10 @@ fn fold_table_streaming(
     let mut shard_metas: Vec<ShardVersionsMeta> = Vec::with_capacity(non_empty_shards.len());
     let mut shard_iter = non_empty_shards.into_iter();
     loop {
-        let batch: Vec<(usize, AuditShardBucket)> =
-            shard_iter.by_ref().take(max_concurrent_shards).collect();
+        let batch: Vec<(usize, AuditShardBucket)> = shard_iter
+            .by_ref()
+            .take(max_concurrent_shards)
+            .collect();
         if batch.is_empty() {
             break;
         }
@@ -864,7 +863,9 @@ fn flush_shard_vocab(
                 Ok(WorkerVocabState {
                     encoder: RowEncoder::new(table, decoder, pack),
                     nulls: vec![true; width],
-                    per_col: (0..width).map(|_| WorkerColumnVocab::default()).collect(),
+                    per_col: (0..width)
+                        .map(|_| WorkerColumnVocab::default())
+                        .collect(),
                     scratch: LocalColumnCounts::default(),
                 })
             },
@@ -964,11 +965,7 @@ impl WorkerColumnVocab {
             .expect("history category occurrence count overflowed u64");
     }
 
-    pub(super) fn flush(
-        &mut self,
-        col_shared: &SharedColumnCounts,
-        scratch: &mut LocalColumnCounts,
-    ) {
+    pub(super) fn flush(&mut self, col_shared: &SharedColumnCounts, scratch: &mut LocalColumnCounts) {
         if self.str_counts.is_empty() && self.int_counts.is_empty() {
             return;
         }
@@ -1023,10 +1020,7 @@ struct WeightedVocabObserver<'a> {
 impl WeightedVocabObserver<'_> {
     #[inline]
     fn is_cat_or_id(&self) -> bool {
-        matches!(
-            self.semantic_type,
-            SemanticType::Categorical | SemanticType::Id
-        )
+        matches!(self.semantic_type, SemanticType::Categorical | SemanticType::Id)
     }
 
     #[inline]
@@ -1465,11 +1459,7 @@ pub(super) struct RowEncoder<'a> {
 }
 
 impl<'a> RowEncoder<'a> {
-    pub(super) fn new(
-        table: &TableSpec,
-        decoder: &RowPackDecoder,
-        pack: &'a RowPackEncoder,
-    ) -> Self {
+    pub(super) fn new(table: &TableSpec, decoder: &RowPackDecoder, pack: &'a RowPackEncoder) -> Self {
         let hints = crate::build_row_access_hints(table);
         Self {
             pack,

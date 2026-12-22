@@ -328,7 +328,11 @@ pub(super) fn prepare_gate(
             None => logs.push(vec![i]),
         }
     }
-    let empty_unified_audit = if logs.is_empty() { unified_audit } else { None };
+    let empty_unified_audit = if logs.is_empty() {
+        unified_audit
+    } else {
+        None
+    };
     Ok(PreparedGate {
         config,
         metadata,
@@ -372,7 +376,9 @@ pub(super) fn check_history_columns(
 ) -> std::result::Result<(), Refusal> {
     let pk = &table.columns[pk_idx];
     let pk_name = &pk.name;
-    let is_pk = |col: &str| col == pk_name.as_str() || pk.source_name.as_deref() == Some(col);
+    let is_pk = |col: &str| {
+        col == pk_name.as_str() || pk.source_name.as_deref() == Some(col)
+    };
     match history {
         TableHistory::AuditLog(_) => Ok(()),
         TableHistory::Snapshots(snap) => {

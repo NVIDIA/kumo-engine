@@ -140,9 +140,7 @@ impl EventTableBaseState {
         match value {
             "latest" => Ok(Self::Latest),
             "initial" => Ok(Self::Initial),
-            other => {
-                bail!("unknown event table base_state '{other}' (expected 'latest' or 'initial')")
-            }
+            other => bail!("unknown event table base_state '{other}' (expected 'latest' or 'initial')"),
         }
     }
 }
@@ -209,10 +207,7 @@ pub fn materialize_event_tables_in_temp(
         .with_context(|| format!("create parent directory {}", parent_dir.display()))?;
     let temp_dir = TempDir::new_in(parent_dir).context("create temporary event_tables dir")?;
     let materialized = materialize_event_tables(config, spec, temp_dir.path(), options)?;
-    Ok(TempEventTables {
-        materialized,
-        _temp_dir: temp_dir,
-    })
+    Ok(TempEventTables { materialized, _temp_dir: temp_dir })
 }
 
 pub fn materialize_event_tables(
@@ -221,23 +216,10 @@ pub fn materialize_event_tables(
     output_dir: &Path,
     options: &EventTableOptions,
 ) -> Result<MaterializedEventTables> {
-    ensure!(
-        !options.table_suffix.trim().is_empty(),
-        "event table suffix cannot be empty"
-    );
-    ensure!(
-        options.partitions != Some(0),
-        "event table partitions must be >= 1"
-    );
-    ensure!(
-        options.mem_budget_mb != Some(0),
-        "event table mem_budget_mb must be >= 1"
-    );
-    ensure!(
-        config.timestamp_unit.is_index_clock(),
-        "{:?} is not an index clock",
-        config.timestamp_unit
-    );
+    ensure!(!options.table_suffix.trim().is_empty(), "event table suffix cannot be empty");
+    ensure!(options.partitions != Some(0), "event table partitions must be >= 1");
+    ensure!(options.mem_budget_mb != Some(0), "event table mem_budget_mb must be >= 1");
+    ensure!(config.timestamp_unit.is_index_clock(), "{:?} is not an index clock", config.timestamp_unit);
 
     let workers = crate::effective_parallelism().clamp(2, 64);
     let pool = rayon::ThreadPoolBuilder::new()
@@ -246,22 +228,15 @@ pub fn materialize_event_tables(
         .context("build event-table rayon thread pool")?;
 
     let mut gate_report = VersionsReport::new(String::new());
-    let PrescanResult {
-        plans,
-        audit_tasks,
-        state_inputs,
-    } = pool.install(|| prescan(config, spec, options, &mut gate_report))?;
+    let PrescanResult { plans, audit_tasks, state_inputs } =
+        pool.install(|| prescan(config, spec, options, &mut gate_report))?;
     if gate_report.status == VersionsStatus::Refused {
         return Err(VersionsGateError(gate_report).into());
     }
     if plans.is_empty() && state_inputs.is_empty() {
         return Ok(MaterializedEventTables {
             config: config.clone(),
-            report: EventTableReport {
-                status: VersionsStatus::Ok,
-                tables: BTreeMap::new(),
-                refusals: BTreeMap::new(),
-            },
+            report: EventTableReport { status: VersionsStatus::Ok, tables: BTreeMap::new(), refusals: BTreeMap::new() },
         });
     }
 
@@ -270,10 +245,7 @@ pub fn materialize_event_tables(
         .unwrap_or(512)
         .saturating_mul(1024 * 1024);
 
-    let stage_parent = output_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let stage_parent = output_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(stage_parent)
         .with_context(|| format!("create parent directory {}", stage_parent.display()))?;
     let spill_dir = TempDir::new_in(stage_parent).context("create event-table spill dir")?;
@@ -285,192 +257,160 @@ pub fn materialize_event_tables(
     let run_seq = AtomicU64::new(0);
 
     if !plans.is_empty() {
-        let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
-        let base_buf_cap =
-            (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
-        let audit_buf_cap = (mem_budget_bytes
-            / (2 * workers * num_buckets * plans.len().max(1)).max(1))
+    let num_buckets = choose_num_buckets(options, &plans, &audit_tasks, workers);
+    let base_buf_cap =
+        (mem_budget_bytes / (2 * workers * num_buckets).max(1)).clamp(4 * 1024, 64 * 1024);
+    let audit_buf_cap = (mem_budget_bytes / (2 * workers * num_buckets * plans.len().max(1)).max(1))
         .clamp(4 * 1024, 64 * 1024);
 
-        for (t_idx, plan) in plans.iter().enumerate() {
-            fs::create_dir_all(spill_dir.path().join(format!("t{t_idx}")))?;
-            fs::create_dir_all(out_stage.path().join(&plan.event_table_name))?;
-        }
+    for (t_idx, plan) in plans.iter().enumerate() {
+        fs::create_dir_all(spill_dir.path().join(format!("t{t_idx}")))?;
+        fs::create_dir_all(out_stage.path().join(&plan.event_table_name))?;
+    }
 
-        let mut audit_pass = pool.install(|| {
-            run_audit_pass(
-                config.timestamp_unit,
-                &plans,
-                &audit_tasks,
-                spill_dir.path(),
-                num_buckets,
-                audit_buf_cap,
-            )
+    let mut audit_pass = pool.install(|| {
+        run_audit_pass(
+            config.timestamp_unit, &plans, &audit_tasks, spill_dir.path(), num_buckets, audit_buf_cap,
+        )
+    })?;
+    merge_refusals(&mut gate_report, audit_pass.refusals);
+
+    let mut base_streams_per_table = Vec::with_capacity(plans.len());
+    let mut base_row_counts = Vec::with_capacity(plans.len());
+    for (t_idx, plan) in plans.iter().enumerate() {
+        let bp = pool.install(|| {
+            run_base_pass(t_idx, plan, spill_dir.path(), num_buckets, base_buf_cap)
         })?;
-        merge_refusals(&mut gate_report, audit_pass.refusals);
+        merge_refusals(&mut gate_report, bp.refusals);
+        base_streams_per_table.push(bp.streams);
+        base_row_counts.push(bp.base_rows);
+    }
+    if gate_report.status == VersionsStatus::Refused {
+        return Err(VersionsGateError(gate_report).into());
+    }
 
-        let mut base_streams_per_table = Vec::with_capacity(plans.len());
-        let mut base_row_counts = Vec::with_capacity(plans.len());
-        for (t_idx, plan) in plans.iter().enumerate() {
-            let bp = pool.install(|| {
-                run_base_pass(t_idx, plan, spill_dir.path(), num_buckets, base_buf_cap)
-            })?;
-            merge_refusals(&mut gate_report, bp.refusals);
-            base_streams_per_table.push(bp.streams);
-            base_row_counts.push(bp.base_rows);
-        }
-        if gate_report.status == VersionsStatus::Refused {
-            return Err(VersionsGateError(gate_report).into());
-        }
+    let max_p2 = workers.min(num_buckets).clamp(1, PASS2_MAX_TOTAL_FDS / 5);
+    let (pass2_workers, per_worker_budget) = if mem_budget_bytes < 16 * 1024 * 1024 {
+        let pw = (mem_budget_bytes / (4 * 1024 * 1024)).clamp(1, max_p2);
+        let budget = (mem_budget_bytes / pw).max(256 * 1024);
+        (pw, budget)
+    } else {
+        let pw = (mem_budget_bytes / (16 * 1024 * 1024)).clamp(1, max_p2);
+        let budget = (mem_budget_bytes / pw).max(16 * 1024 * 1024);
+        (pw, budget)
+    };
+    let io_budget = Pass2IoBudget::from_budget(per_worker_budget, pass2_workers);
+    let explicit_partitions = options.partitions.is_some();
 
-        let max_p2 = workers.min(num_buckets).clamp(1, PASS2_MAX_TOTAL_FDS / 5);
-        let (pass2_workers, per_worker_budget) = if mem_budget_bytes < 16 * 1024 * 1024 {
-            let pw = (mem_budget_bytes / (4 * 1024 * 1024)).clamp(1, max_p2);
-            let budget = (mem_budget_bytes / pw).max(256 * 1024);
-            (pw, budget)
+    for (t_idx, plan) in plans.iter().enumerate() {
+        let timeless_v0_ts = if plan.create_idx.is_none() {
+            compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?
         } else {
-            let pw = (mem_budget_bytes / (16 * 1024 * 1024)).clamp(1, max_p2);
-            let budget = (mem_budget_bytes / pw).max(16 * 1024 * 1024);
-            (pw, budget)
+            0
         };
-        let io_budget = Pass2IoBudget::from_budget(per_worker_budget, pass2_workers);
-        let explicit_partitions = options.partitions.is_some();
-
-        for (t_idx, plan) in plans.iter().enumerate() {
-            let timeless_v0_ts = if plan.create_idx.is_none() {
-                compute_timeless_v0_timestamp(plan.event_time_unit, audit_pass.min_tick[t_idx])?
-            } else {
-                0
-            };
-            let table_spill = spill_dir.path().join(format!("t{t_idx}"));
-            let stage_out = out_stage.path().join(&plan.event_table_name);
-            let final_out = output_dir.join(&plan.event_table_name);
-            let ctx = MergeCtx {
-                plan,
-                spill_dir: &table_spill,
-                run_seq: &run_seq,
-                stage_out: &stage_out,
-                final_out: &final_out,
-                clock: config.timestamp_unit,
-                timeless_v0_ts,
-                base_state: options.base_state,
-                per_worker_budget,
-                io_budget,
-                explicit_partitions,
-            };
-            let bucket_inputs: Vec<Mutex<Option<BucketStreams>>> = base_streams_per_table[t_idx]
+        let table_spill = spill_dir.path().join(format!("t{t_idx}"));
+        let stage_out = out_stage.path().join(&plan.event_table_name);
+        let final_out = output_dir.join(&plan.event_table_name);
+        let ctx = MergeCtx {
+            plan,
+            spill_dir: &table_spill,
+            run_seq: &run_seq,
+            stage_out: &stage_out,
+            final_out: &final_out,
+            clock: config.timestamp_unit,
+            timeless_v0_ts,
+            base_state: options.base_state,
+            per_worker_budget,
+            io_budget,
+            explicit_partitions,
+        };
+        let bucket_inputs: Vec<Mutex<Option<BucketStreams>>> =
+            base_streams_per_table[t_idx]
                 .iter_mut()
                 .zip(audit_pass.streams[t_idx].iter_mut())
                 .map(|(bs, as_)| Mutex::new(Some((bs.take(), as_.take()))))
                 .collect();
-            let next_bucket = AtomicUsize::new(0);
-            let worker_results: Vec<Result<WorkerResult>> = pool.install(|| {
-                (0..pass2_workers)
-                    .into_par_iter()
-                    .map(|w| run_pass2_worker(w, &ctx, &bucket_inputs, &next_bucket))
-                    .collect()
-            });
+        let next_bucket = AtomicUsize::new(0);
+        let worker_results: Vec<Result<WorkerResult>> = pool.install(|| {
+            (0..pass2_workers)
+                .into_par_iter()
+                .map(|w| run_pass2_worker(w, &ctx, &bucket_inputs, &next_bucket))
+                .collect()
+        });
 
-            let (mut indexed_paths, mut total_event_rows, mut total_versioned_nodes) =
-                (Vec::new(), 0u64, 0u64);
-            for res in worker_results {
-                let wr = res?;
-                merge_refusals(&mut gate_report, wr.refusals);
-                indexed_paths.extend(wr.paths);
-                total_event_rows += wr.event_rows;
-                total_versioned_nodes += wr.versioned_nodes;
-            }
-            if gate_report.status == VersionsStatus::Refused {
-                continue;
-            }
-
-            indexed_paths.sort_unstable_by_key(|(b, _)| *b);
-            let mut final_paths: Vec<String> = indexed_paths.into_iter().map(|(_, p)| p).collect();
-            if final_paths.is_empty() {
-                let props = WriterProperties::builder()
-                    .set_compression(Compression::SNAPPY)
-                    .build();
-                ArrowWriter::try_new(
-                    File::create(stage_out.join("part-00000.parquet"))?,
-                    plan.output_schema.clone(),
-                    Some(props),
-                )?
-                .close()?;
-                final_paths.push(
-                    final_out
-                        .join("part-00000.parquet")
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-
-            let mutated_columns: Vec<String> = plan
-                .mut_col_indices
-                .iter()
-                .map(|&i| plan.table.columns[i].name.clone())
-                .collect();
-            let mut moved_fkeys = Vec::new();
-            if let Some(base_mut) = updated_config
-                .tables
-                .iter_mut()
-                .find(|t| t.name == plan.table.name)
-            {
-                let mut_set: HashSet<&str> = mutated_columns.iter().map(String::as_str).collect();
-                base_mut
-                    .columns
-                    .retain(|c| !mut_set.contains(c.name.as_str()));
-                let (moved, kept): (Vec<FKeySpec>, Vec<FKeySpec>) = base_mut
-                    .fkeys
-                    .drain(..)
-                    .partition(|fk| mut_set.contains(fk.src_column.as_str()));
-                base_mut.fkeys = kept;
-                moved_fkeys = moved;
-            }
-            updated_config.tables.push(build_event_table_spec(
-                plan,
-                config.timestamp_unit,
-                final_paths.clone(),
-                moved_fkeys,
-            ));
-            gate_report.tables.insert(
-                plan.table.name.clone(),
-                TableCounts {
-                    changes: audit_pass.changes[t_idx],
-                    nodes: total_versioned_nodes,
-                },
-            );
-            summaries.insert(
-                plan.table.name.clone(),
-                EventTableSummary {
-                    event_table: plan.event_table_name.clone(),
-                    paths: final_paths,
-                    mutated_columns,
-                    base_rows: base_row_counts[t_idx],
-                    changes: audit_pass.changes[t_idx],
-                    event_rows: total_event_rows,
-                    versioned_nodes: total_versioned_nodes,
-                    v0_timestamp: plan.create_idx.is_none().then_some(timeless_v0_ts),
-                    timestamp_unit: plan.event_time_unit.token().to_string(),
-                },
-            );
-            staged_tables.push((stage_out, final_out));
+        let (mut indexed_paths, mut total_event_rows, mut total_versioned_nodes) = (Vec::new(), 0u64, 0u64);
+        for res in worker_results {
+            let wr = res?;
+            merge_refusals(&mut gate_report, wr.refusals);
+            indexed_paths.extend(wr.paths);
+            total_event_rows += wr.event_rows;
+            total_versioned_nodes += wr.versioned_nodes;
         }
+        if gate_report.status == VersionsStatus::Refused { continue; }
+
+        indexed_paths.sort_unstable_by_key(|(b, _)| *b);
+        let mut final_paths: Vec<String> = indexed_paths.into_iter().map(|(_, p)| p).collect();
+        if final_paths.is_empty() {
+            let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+            ArrowWriter::try_new(File::create(stage_out.join("part-00000.parquet"))?, plan.output_schema.clone(), Some(props))?
+                .close()?;
+            final_paths.push(final_out.join("part-00000.parquet").to_string_lossy().into_owned());
+        }
+
+        let mutated_columns: Vec<String> = plan.mut_col_indices.iter().map(|&i| plan.table.columns[i].name.clone()).collect();
+        let mut moved_fkeys = Vec::new();
+        if let Some(base_mut) = updated_config.tables.iter_mut().find(|t| t.name == plan.table.name) {
+            let mut_set: HashSet<&str> = mutated_columns.iter().map(String::as_str).collect();
+            base_mut.columns.retain(|c| !mut_set.contains(c.name.as_str()));
+            let (moved, kept): (Vec<FKeySpec>, Vec<FKeySpec>) = base_mut
+                .fkeys
+                .drain(..)
+                .partition(|fk| mut_set.contains(fk.src_column.as_str()));
+            base_mut.fkeys = kept;
+            moved_fkeys = moved;
+        }
+        updated_config.tables.push(build_event_table_spec(
+            plan,
+            config.timestamp_unit,
+            final_paths.clone(),
+            moved_fkeys,
+        ));
+        gate_report.tables.insert(
+            plan.table.name.clone(),
+            TableCounts { changes: audit_pass.changes[t_idx], nodes: total_versioned_nodes },
+        );
+        summaries.insert(
+            plan.table.name.clone(),
+            EventTableSummary {
+                event_table: plan.event_table_name.clone(),
+                paths: final_paths,
+                mutated_columns,
+                base_rows: base_row_counts[t_idx],
+                changes: audit_pass.changes[t_idx],
+                event_rows: total_event_rows,
+                versioned_nodes: total_versioned_nodes,
+                v0_timestamp: plan.create_idx.is_none().then_some(timeless_v0_ts),
+                timestamp_unit: plan.event_time_unit.token().to_string(),
+            },
+        );
+        staged_tables.push((stage_out, final_out));
+    }
     }
 
     if gate_report.status == VersionsStatus::Refused {
         return Err(VersionsGateError(gate_report).into());
     }
 
-    for (s_idx, input) in state_inputs.into_iter().enumerate() {
+    for (s_idx, (table, pk_idx, history)) in state_inputs.into_iter().enumerate() {
         let t_idx = plans.len() + s_idx;
         materialize_state_table_events(
             &pool,
             workers,
             t_idx,
             config,
-            input.table,
-            input.pk_idx,
-            &input.history,
+            table,
+            pk_idx,
+            &history,
             options,
             mem_budget_bytes,
             spill_dir.path(),
@@ -496,25 +436,15 @@ pub fn materialize_event_tables(
         .with_context(|| format!("create event tables output dir {}", output_dir.display()))?;
     for (staged, final_dir) in staged_tables {
         if final_dir.exists() {
-            fs::remove_dir_all(&final_dir)
-                .with_context(|| format!("replace existing {}", final_dir.display()))?;
+            fs::remove_dir_all(&final_dir).with_context(|| format!("replace existing {}", final_dir.display()))?;
         }
-        fs::rename(&staged, &final_dir).with_context(|| {
-            format!(
-                "commit event table {} -> {}",
-                staged.display(),
-                final_dir.display()
-            )
-        })?;
+        fs::rename(&staged, &final_dir)
+            .with_context(|| format!("commit event table {} -> {}", staged.display(), final_dir.display()))?;
     }
 
     Ok(MaterializedEventTables {
         config: updated_config,
-        report: EventTableReport {
-            status: VersionsStatus::Ok,
-            tables: summaries,
-            refusals: BTreeMap::new(),
-        },
+        report: EventTableReport { status: VersionsStatus::Ok, tables: summaries, refusals: BTreeMap::new() },
     })
 }
 
@@ -531,35 +461,19 @@ struct AuditCols {
 impl AuditCols {
     fn from_per_table(a: &AuditLogSpec) -> Self {
         Self {
-            table_col: a.table.clone(),
-            key: a.key.clone(),
-            column: a.column.clone(),
-            old_value: a.old_value.clone(),
-            new_value: a.new_value.clone(),
-            changed_at: a.changed_at.clone(),
+            table_col: a.table.clone(), key: a.key.clone(), column: a.column.clone(),
+            old_value: a.old_value.clone(), new_value: a.new_value.clone(), changed_at: a.changed_at.clone(),
         }
     }
     fn from_unified(a: &UnifiedAuditLogSpec) -> Self {
         Self {
-            table_col: Some(a.table_column.clone()),
-            key: a.key.clone(),
-            column: a.column.clone(),
-            old_value: a.old_value.clone(),
-            new_value: a.new_value.clone(),
-            changed_at: a.changed_at.clone(),
+            table_col: Some(a.table_column.clone()), key: a.key.clone(), column: a.column.clone(),
+            old_value: a.old_value.clone(), new_value: a.new_value.clone(), changed_at: a.changed_at.clone(),
         }
     }
     fn required_names(&self) -> Vec<&str> {
-        let mut names = vec![
-            &*self.key,
-            &*self.changed_at,
-            &*self.column,
-            &*self.old_value,
-            &*self.new_value,
-        ];
-        if let Some(tc) = &self.table_col {
-            names.push(tc);
-        }
+        let mut names = vec![&*self.key, &*self.changed_at, &*self.column, &*self.old_value, &*self.new_value];
+        if let Some(tc) = &self.table_col { names.push(tc); }
         names
     }
 }
@@ -617,20 +531,13 @@ pub(super) fn open_rg_reader(
     let schema = metadata.schema();
     let mut roots: Vec<usize> = col_names
         .iter()
-        .map(|n| {
-            schema
-                .index_of(n)
-                .map_err(|_| anyhow!("parquet {path} has no column {n}"))
-        })
+        .map(|n| schema.index_of(n).map_err(|_| anyhow!("parquet {path} has no column {n}")))
         .collect::<Result<_>>()?;
     roots.sort_unstable();
     roots.dedup();
     let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
     let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone());
-    Ok(builder
-        .with_projection(mask)
-        .with_row_groups(vec![rg_idx])
-        .build()?)
+    Ok(builder.with_projection(mask).with_row_groups(vec![rg_idx]).build()?)
 }
 
 fn inspect_audit_files(paths: &[String], cols: &AuditCols) -> Result<Vec<AuditRgTask>> {
@@ -642,9 +549,7 @@ fn inspect_audit_files(paths: &[String], cols: &AuditCols) -> Result<Vec<AuditRg
             .with_context(|| format!("read audit log {path}"))?;
         let schema = metadata.schema();
         for name in &required {
-            schema
-                .index_of(name)
-                .map_err(|_| anyhow!("audit log {path} has no column {name}"))?;
+            schema.index_of(name).map_err(|_| anyhow!("audit log {path} has no column {name}"))?;
         }
         for (rg_idx, rg) in metadata.metadata().row_groups().iter().enumerate() {
             let rows = rg.num_rows() as u64;
@@ -668,31 +573,17 @@ type TableColCounts = BTreeMap<Option<String>, HashMap<Option<String>, u64>>;
 
 fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
     let mut proj = vec![task.cols.column.as_str()];
-    if let Some(tc) = &task.cols.table_col {
-        proj.push(tc.as_str());
-    }
+    if let Some(tc) = &task.cols.table_col { proj.push(tc.as_str()); }
     let reader = open_rg_reader(&task.path, &task.metadata, &proj, task.rg_idx)?;
     let mut by_table: HashMap<String, (u64, HashMap<String, u64>)> = HashMap::new();
     let mut null_table: (u64, HashMap<String, u64>) = (0, HashMap::new());
     for batch in reader {
         let batch = batch.with_context(|| format!("read audit log {}", task.path))?;
-        let col_arr = batch
-            .column_by_name(&task.cols.column)
-            .ok_or_else(|| anyhow!("missing {}", task.cols.column))?;
-        let tbl_arr = task
-            .cols
-            .table_col
-            .as_ref()
-            .map(|tc| {
-                batch
-                    .column_by_name(tc)
-                    .ok_or_else(|| anyhow!("missing {tc}"))
-            })
-            .transpose()?;
+        let col_arr = batch.column_by_name(&task.cols.column).ok_or_else(|| anyhow!("missing {}", task.cols.column))?;
+        let tbl_arr = task.cols.table_col.as_ref().map(|tc| batch.column_by_name(tc).ok_or_else(|| anyhow!("missing {tc}"))).transpose()?;
         for row in 0..batch.num_rows() {
             let t_key = tbl_arr.map(|a| text_at(a, row)).transpose()?.flatten();
-            let c_key = text_at(col_arr, row)
-                .with_context(|| format!("audit log {} column {}", task.path, task.cols.column))?;
+            let c_key = text_at(col_arr, row).with_context(|| format!("audit log {} column {}", task.path, task.cols.column))?;
             let (null_col_cnt, cmap) = match t_key {
                 None => &mut null_table,
                 Some(t) => {
@@ -715,14 +606,9 @@ fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
         }
     }
     let into_opt_map = |(null_cnt, cmap): (u64, HashMap<String, u64>)| {
-        let mut m: HashMap<Option<String>, u64> =
-            HashMap::with_capacity(cmap.len() + usize::from(null_cnt > 0));
-        if null_cnt > 0 {
-            m.insert(None, null_cnt);
-        }
-        for (c, cnt) in cmap {
-            m.insert(Some(c), cnt);
-        }
+        let mut m: HashMap<Option<String>, u64> = HashMap::with_capacity(cmap.len() + usize::from(null_cnt > 0));
+        if null_cnt > 0 { m.insert(None, null_cnt); }
+        for (c, cnt) in cmap { m.insert(Some(c), cnt); }
         m
     };
     let mut out: TableColCounts = BTreeMap::new();
@@ -735,11 +621,7 @@ fn prescan_rg_columns(task: &AuditRgTask) -> Result<TableColCounts> {
     Ok(out)
 }
 
-struct StateTableInput<'a> {
-    table: &'a TableSpec,
-    pk_idx: usize,
-    history: StateHistorySpec,
-}
+type StateTableInput<'a> = (&'a TableSpec, usize, StateHistorySpec);
 
 struct PrescanResult<'a> {
     plans: Vec<TablePlan<'a>>,
@@ -753,11 +635,7 @@ fn prescan<'a>(
     options: &EventTableOptions,
     report: &mut VersionsReport,
 ) -> Result<PrescanResult<'a>> {
-    let mut existing_ci: HashSet<String> = config
-        .tables
-        .iter()
-        .map(|t| t.name.to_lowercase())
-        .collect();
+    let mut existing_ci: HashSet<String> = config.tables.iter().map(|t| t.name.to_lowercase()).collect();
     struct Discovered<'a> {
         table: &'a TableSpec,
         pk_idx: usize,
@@ -770,7 +648,7 @@ fn prescan<'a>(
     let mut discovered: Vec<Discovered<'a>> = Vec::new();
     let mut unified_tasks: Vec<AuditRgTask> = Vec::new();
     let mut scoped_groups: Vec<Vec<AuditRgTask>> = Vec::new();
-    let mut state_inputs: Vec<StateTableInput<'a>> = Vec::new();
+    let mut state_inputs: Vec<(&'a TableSpec, usize, StateHistorySpec)> = Vec::new();
 
     if let Some(unified) = &spec.audit_log {
         let cols = AuditCols::from_unified(unified);
@@ -780,9 +658,7 @@ fn prescan<'a>(
         for res in per_rg {
             for (t, cmap) in res? {
                 let entry = by_table.entry(t).or_default();
-                for (c, cnt) in cmap {
-                    *entry.entry(c).or_default() += cnt;
-                }
+                for (c, cnt) in cmap { *entry.entry(c).or_default() += cnt; }
             }
         }
         for (opt_name, col_counts) in by_table {
@@ -806,9 +682,7 @@ fn prescan<'a>(
                 }),
                 Err((reasons::UNKNOWN_TABLE, _)) if unified.ignore_unknown_tables => {}
                 Err((reason, detail)) => {
-                    refuse_n(report, reason, row_count, || {
-                        table_sample(&name, detail.clone())
-                    });
+                    refuse_n(report, reason, row_count, || table_sample(&name, detail.clone()));
                 }
             }
         }
@@ -831,11 +705,7 @@ fn prescan<'a>(
                             "event_table mode currently requires a local Parquet source for table '{}'",
                             table.name
                         );
-                        state_inputs.push(StateTableInput {
-                            table,
-                            pk_idx,
-                            history: StateHistorySpec::Snapshots(snap.clone()),
-                        });
+                        state_inputs.push((table, pk_idx, StateHistorySpec::Snapshots(snap.clone())));
                     }
                     TableHistory::Scd2(scd2) => {
                         let event_table_name = format!("{}{}", table.name, options.table_suffix);
@@ -848,22 +718,14 @@ fn prescan<'a>(
                             "event_table mode currently requires a local Parquet source for table '{}'",
                             table.name
                         );
-                        state_inputs.push(StateTableInput {
-                            table,
-                            pk_idx,
-                            history: StateHistorySpec::Scd2(scd2.clone()),
-                        });
+                        state_inputs.push((table, pk_idx, StateHistorySpec::Scd2(scd2.clone())));
                     }
                 },
                 Err((reason, detail)) => report.refuse(reason, table_sample(name, detail)),
             }
         }
         if report.status == VersionsStatus::Refused {
-            return Ok(PrescanResult {
-                plans: Vec::new(),
-                audit_tasks: Vec::new(),
-                state_inputs: Vec::new(),
-            });
+            return Ok(PrescanResult { plans: Vec::new(), audit_tasks: Vec::new(), state_inputs: Vec::new() });
         }
         // Group entries sharing an identical AuditLogSpec with `table: Some(...)` so the shared
         // file is scanned once (matching gate.rs behavior).
@@ -885,18 +747,14 @@ fn prescan<'a>(
             for res in per_rg {
                 for (t, cmap) in res? {
                     let entry = by_table.entry(t).or_default();
-                    for (c, cnt) in cmap {
-                        *entry.entry(c).or_default() += cnt;
-                    }
+                    for (c, cnt) in cmap { *entry.entry(c).or_default() += cnt; }
                 }
             }
             if audit.table.is_some() {
                 let gid = scoped_groups.len();
                 scoped_groups.push(tasks);
                 for (table, pk_idx) in members {
-                    let col_counts = by_table
-                        .remove(&Some(table.name.clone()))
-                        .unwrap_or_default();
+                    let col_counts = by_table.remove(&Some(table.name.clone())).unwrap_or_default();
                     discovered.push(Discovered {
                         table,
                         pk_idx,
@@ -910,9 +768,7 @@ fn prescan<'a>(
                 let (table, pk_idx) = members[0];
                 let mut col_counts: HashMap<Option<String>, u64> = HashMap::new();
                 for (_, cmap) in by_table {
-                    for (c, cnt) in cmap {
-                        *col_counts.entry(c).or_default() += cnt;
-                    }
+                    for (c, cnt) in cmap { *col_counts.entry(c).or_default() += cnt; }
                 }
                 discovered.push(Discovered {
                     table,
@@ -933,59 +789,33 @@ fn prescan<'a>(
     for d in discovered {
         let event_table_name = format!("{}{}", d.table.name, options.table_suffix);
         ensure!(existing_ci.insert(event_table_name.to_lowercase()), "generated event table name '{event_table_name}' collides with an existing table in config");
-        ensure!(
-            matches!(d.table.source, DataSource::Parquet { .. }),
-            "event_table mode currently requires a local Parquet source for table '{}'",
-            d.table.name
-        );
+        ensure!(matches!(d.table.source, DataSource::Parquet { .. }), "event_table mode currently requires a local Parquet source for table '{}'", d.table.name);
 
         let roles = config_column_roles(config, d.table, options.allow_mutable_fkeys)?;
         let mut mut_set = BTreeSet::new();
         for (opt_col, &cnt) in &d.col_counts {
             let Some(col_name) = opt_col.as_deref() else {
-                refuse_n(report, reasons::NEW_COLUMN, cnt, || {
-                    make_sample(
-                        &d.table.name,
-                        None,
-                        None,
-                        None,
-                        "the column name is null".into(),
-                    )
-                });
+                refuse_n(report, reasons::NEW_COLUMN, cnt, || make_sample(&d.table.name, None, None, None, "the column name is null".into()));
                 continue;
             };
             if let Some(&(reason, role)) = roles.get(col_name) {
                 let detail = format!("{col_name} is {role} of table {}", d.table.name);
-                refuse_n(report, reason, cnt, || {
-                    make_sample(&d.table.name, Some(col_name), None, None, detail.clone())
-                });
+                refuse_n(report, reason, cnt, || make_sample(&d.table.name, Some(col_name), None, None, detail.clone()));
                 continue;
             }
             let Some(col_idx) = d.table.columns.iter().position(|c| c.name == col_name) else {
                 let detail = format!("{} has no column {col_name}", d.table.name);
-                refuse_n(report, reasons::NEW_COLUMN, cnt, || {
-                    make_sample(&d.table.name, Some(col_name), None, None, detail.clone())
-                });
+                refuse_n(report, reasons::NEW_COLUMN, cnt, || make_sample(&d.table.name, Some(col_name), None, None, detail.clone()));
                 continue;
             };
             mut_set.insert(col_idx);
         }
-        if mut_set.is_empty() || report.status == VersionsStatus::Refused {
-            continue;
-        }
+        if mut_set.is_empty() || report.status == VersionsStatus::Refused { continue; }
 
         let mut_col_indices: Vec<usize> = mut_set.into_iter().collect();
-        let event_time_col =
-            choose_event_time_column(d.table, d.pk_idx, &mut_col_indices, &d.changed_at_col);
+        let event_time_col = choose_event_time_column(d.table, d.pk_idx, &mut_col_indices, &d.changed_at_col);
         let t_idx = plans.len();
-        plans.push(build_table_plan(
-            d.table,
-            d.pk_idx,
-            event_table_name,
-            event_time_col,
-            event_time_unit,
-            mut_col_indices,
-        )?);
+        plans.push(build_table_plan(d.table, d.pk_idx, event_table_name, event_time_col, event_time_unit, mut_col_indices)?);
         if let Some(gid) = d.scoped_group {
             group_allowed[gid].insert(d.table.name.clone(), t_idx);
         }
@@ -1007,11 +837,7 @@ fn prescan<'a>(
             }
         }
     }
-    Ok(PrescanResult {
-        plans,
-        audit_tasks: all_audit_tasks,
-        state_inputs,
-    })
+    Ok(PrescanResult { plans, audit_tasks: all_audit_tasks, state_inputs })
 }
 
 pub(super) fn build_table_plan<'a>(
@@ -1022,18 +848,12 @@ pub(super) fn build_table_plan<'a>(
     event_time_unit: TimestampUnit,
     mut_col_indices: Vec<usize>,
 ) -> Result<TablePlan<'a>> {
-    let create_idx = table
-        .create_time
-        .as_ref()
-        .and_then(|t| table.columns.iter().position(|c| &c.name == t));
+    let create_idx = table.create_time.as_ref().and_then(|t| table.columns.iter().position(|c| &c.name == t));
     let table_hints = crate::build_row_access_hints(table);
     let mut proj_table_indices = Vec::with_capacity(2 + mut_col_indices.len());
     proj_table_indices.push(pk_idx);
     proj_table_indices.extend_from_slice(&mut_col_indices);
-    let create_proj_pos = create_idx.map(|ci| {
-        proj_table_indices.push(ci);
-        proj_table_indices.len() - 1
-    });
+    let create_proj_pos = create_idx.map(|ci| { proj_table_indices.push(ci); proj_table_indices.len() - 1 });
 
     let mut decimal_meta = vec![None; mut_col_indices.len()];
     let mut base_tasks = Vec::new();
@@ -1043,19 +863,11 @@ pub(super) fn build_table_plan<'a>(
         let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::default())
             .with_context(|| format!("read base table {} parquet {path}", table.name))?;
         let schema = metadata.schema();
-        let root_indices: Vec<usize> = proj_table_indices
-            .iter()
-            .map(|&idx| {
-                let col = &table.columns[idx];
-                let src = col.source_name.as_deref().unwrap_or(&col.name);
-                schema.index_of(src).with_context(|| {
-                    format!(
-                        "base table {} parquet {path} missing column '{src}'",
-                        table.name
-                    )
-                })
-            })
-            .collect::<Result<_>>()?;
+        let root_indices: Vec<usize> = proj_table_indices.iter().map(|&idx| {
+            let col = &table.columns[idx];
+            let src = col.source_name.as_deref().unwrap_or(&col.name);
+            schema.index_of(src).with_context(|| format!("base table {} parquet {path} missing column '{src}'", table.name))
+        }).collect::<Result<_>>()?;
         for (m_pos, &col_idx) in mut_col_indices.iter().enumerate() {
             let col_spec = &table.columns[col_idx];
             if decimal_meta[m_pos].is_none()
@@ -1066,9 +878,7 @@ pub(super) fn build_table_plan<'a>(
             {
                 decimal_meta[m_pos] = match schema.field(root_indices[1 + m_pos]).data_type() {
                     DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => Some((*p, *s)),
-                    _ => col_spec
-                        .precision
-                        .map(|p| (p as u8, col_spec.scale.unwrap_or(0) as i8)),
+                    _ => col_spec.precision.map(|p| (p as u8, col_spec.scale.unwrap_or(0) as i8)),
                 };
             }
         }
@@ -1084,89 +894,34 @@ pub(super) fn build_table_plan<'a>(
     }
 
     let output_schema = Arc::new(build_event_schema(
-        &table.columns[pk_idx],
-        &event_time_col,
-        event_time_unit,
-        table,
-        &mut_col_indices,
-        &decimal_meta,
+        &table.columns[pk_idx], &event_time_col, event_time_unit, table, &mut_col_indices, &decimal_meta,
     ));
-    let col_idx_to_mut_pos = mut_col_indices
-        .iter()
-        .enumerate()
-        .map(|(pos, &idx)| (idx, pos))
-        .collect();
-    let col_name_to_idx = mut_col_indices
-        .iter()
-        .map(|&idx| (table.columns[idx].name.clone(), idx))
-        .collect();
-    let mut_specs = mut_col_indices
-        .iter()
-        .map(|&idx| table.columns[idx].clone())
-        .collect();
-    let mut mut_hints: Vec<RowAccessHints> = mut_col_indices
-        .iter()
-        .map(|&idx| table_hints[idx].clone())
-        .collect();
+    let col_idx_to_mut_pos = mut_col_indices.iter().enumerate().map(|(pos, &idx)| (idx, pos)).collect();
+    let col_name_to_idx = mut_col_indices.iter().map(|&idx| (table.columns[idx].name.clone(), idx)).collect();
+    let mut_specs = mut_col_indices.iter().map(|&idx| table.columns[idx].clone()).collect();
+    let mut mut_hints: Vec<RowAccessHints> = mut_col_indices.iter().map(|&idx| table_hints[idx].clone()).collect();
     for (m_pos, hint) in mut_hints.iter_mut().enumerate() {
         if hint.decimal_scale.is_none() {
-            if let Some((_, scale)) = decimal_meta[m_pos] {
-                hint.decimal_scale = Some(i32::from(scale));
-            }
+            if let Some((_, scale)) = decimal_meta[m_pos] { hint.decimal_scale = Some(i32::from(scale)); }
         }
     }
-    let proj_hints = proj_table_indices
-        .iter()
-        .map(|&idx| table_hints[idx].clone())
-        .collect();
+    let proj_hints = proj_table_indices.iter().map(|&idx| table_hints[idx].clone()).collect();
 
     Ok(TablePlan {
-        table,
-        pk_idx,
-        create_idx,
-        event_table_name,
-        event_time_col,
-        event_time_unit,
-        mut_col_indices,
-        col_idx_to_mut_pos,
-        col_name_to_idx,
-        mut_specs,
-        pk_hint: table_hints[pk_idx].clone(),
-        proj_table_indices,
-        proj_hints,
-        create_proj_pos,
-        mut_hints,
-        decimal_meta,
-        output_schema,
-        base_tasks,
+        table, pk_idx, create_idx, event_table_name, event_time_col, event_time_unit,
+        mut_col_indices, col_idx_to_mut_pos, col_name_to_idx, mut_specs,
+        pk_hint: table_hints[pk_idx].clone(), proj_table_indices, proj_hints, create_proj_pos,
+        mut_hints, decimal_meta, output_schema, base_tasks,
     })
 }
 
-pub(super) fn choose_event_time_column(
-    table: &TableSpec,
-    pk_idx: usize,
-    mut_col_indices: &[usize],
-    preferred: &str,
-) -> String {
-    let mut used: HashSet<&str> = mut_col_indices
-        .iter()
-        .map(|&i| table.columns[i].name.as_str())
-        .collect();
+pub(super) fn choose_event_time_column(table: &TableSpec, pk_idx: usize, mut_col_indices: &[usize], preferred: &str) -> String {
+    let mut used: HashSet<&str> = mut_col_indices.iter().map(|&i| table.columns[i].name.as_str()).collect();
     used.insert(table.columns[pk_idx].name.as_str());
-    for cand in [
-        preferred,
-        "__changed_at",
-        "__event_time",
-        "__kumo_event_time",
-    ] {
-        if !used.contains(cand) {
-            return cand.to_string();
-        }
+    for cand in [preferred, "__changed_at", "__event_time", "__kumo_event_time"] {
+        if !used.contains(cand) { return cand.to_string(); }
     }
-    (0usize..)
-        .map(|i| format!("__event_time_{i}"))
-        .find(|c| !used.contains(c.as_str()))
-        .unwrap()
+    (0usize..).map(|i| format!("__event_time_{i}")).find(|c| !used.contains(c.as_str())).unwrap()
 }
 
 fn choose_num_buckets(
@@ -1182,8 +937,7 @@ fn choose_num_buckets(
     let mut total_bytes: u64 = 0;
     for task in audit_tasks {
         if seen_paths.insert(task.path.as_str()) {
-            total_bytes =
-                total_bytes.saturating_add(fs::metadata(&task.path).map_or(0, |m| m.len()));
+            total_bytes = total_bytes.saturating_add(fs::metadata(&task.path).map_or(0, |m| m.len()));
         }
     }
     for plan in plans {
@@ -1216,12 +970,7 @@ pub(super) struct SharedBucketStreams {
 }
 
 impl SharedBucketStreams {
-    pub(super) fn new(
-        dir: PathBuf,
-        prefix: &'static str,
-        num_buckets: usize,
-        keep_open: bool,
-    ) -> Self {
+    pub(super) fn new(dir: PathBuf, prefix: &'static str, num_buckets: usize, keep_open: bool) -> Self {
         Self {
             dir,
             prefix,
@@ -1268,11 +1017,7 @@ impl SharedBucketStreams {
     }
 
     pub(super) fn finish(self) -> Result<Vec<Option<PathBuf>>> {
-        let Self {
-            dir,
-            prefix,
-            writers,
-        } = self;
+        let Self { dir, prefix, writers } = self;
         let mut paths = Vec::with_capacity(writers.len());
         for (b, mutex) in writers.into_iter().enumerate() {
             match mutex.into_inner() {
@@ -1316,11 +1061,7 @@ fn run_audit_pass(
     num_buckets: usize,
     buf_cap: usize,
 ) -> Result<AuditPassOut> {
-    let table_name_to_idx: HashMap<&str, usize> = plans
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.table.name.as_str(), i))
-        .collect();
+    let table_name_to_idx: HashMap<&str, usize> = plans.iter().enumerate().map(|(i, p)| (p.table.name.as_str(), i)).collect();
     let num_tables = plans.len();
     let keep_open = num_tables.saturating_mul(num_buckets) <= MAX_OPEN_BUCKET_WRITERS;
     let streams: Vec<SharedBucketStreams> = (0..num_tables)
@@ -1339,240 +1080,144 @@ fn run_audit_pass(
         BTreeMap::<String, RefusalGroup>::new(),
     ));
 
-    tasks
-        .par_iter()
-        .try_fold(
-            || AuditWorker {
-                accesses: plans
+    tasks.par_iter().try_fold(
+        || AuditWorker {
+            accesses: plans.iter().map(|p| {
+                let mut hints = vec![RowAccessHints::default(); 5];
+                hints[0] = p.pk_hint.clone();
+                RowAccess::new(hints, RowAccessStats::new(None)).with_clock(TimeUnit::Nanoseconds)
+            }).collect(),
+            staging: (0..num_tables)
+                .map(|_| (0..num_buckets).map(|_| Vec::new()).collect())
+                .collect(),
+            min_tick: vec![None; num_tables],
+            changes: vec![0; num_tables],
+            refusals: BTreeMap::new(),
+            key_buf: Vec::new(),
+        },
+        |mut st, task| -> Result<AuditWorker> {
+            let req = task.cols.required_names();
+            let reader = open_rg_reader(&task.path, &task.metadata, &req, task.rg_idx)?;
+            let mut row_order = task.base_row_order;
+            for batch in reader {
+                let batch = batch.with_context(|| format!("read audit log {}", task.path))?;
+                let arrays: Vec<ArrayRef> = [&task.cols.key, &task.cols.changed_at, &task.cols.column, &task.cols.old_value, &task.cols.new_value]
                     .iter()
-                    .map(|p| {
-                        let mut hints = vec![RowAccessHints::default(); 5];
-                        hints[0] = p.pk_hint.clone();
-                        RowAccess::new(hints, RowAccessStats::new(None))
-                            .with_clock(TimeUnit::Nanoseconds)
-                    })
-                    .collect(),
-                staging: (0..num_tables)
-                    .map(|_| (0..num_buckets).map(|_| Vec::new()).collect())
-                    .collect(),
-                min_tick: vec![None; num_tables],
-                changes: vec![0; num_tables],
-                refusals: BTreeMap::new(),
-                key_buf: Vec::new(),
-            },
-            |mut st, task| -> Result<AuditWorker> {
-                let req = task.cols.required_names();
-                let reader = open_rg_reader(&task.path, &task.metadata, &req, task.rg_idx)?;
-                let mut row_order = task.base_row_order;
-                for batch in reader {
-                    let batch = batch.with_context(|| format!("read audit log {}", task.path))?;
-                    let arrays: Vec<ArrayRef> = [
-                        &task.cols.key,
-                        &task.cols.changed_at,
-                        &task.cols.column,
-                        &task.cols.old_value,
-                        &task.cols.new_value,
-                    ]
-                    .iter()
-                    .map(|n| {
-                        batch
-                            .column_by_name(n)
-                            .cloned()
-                            .ok_or_else(|| anyhow!("missing column {n}"))
-                    })
+                    .map(|n| batch.column_by_name(n).cloned().ok_or_else(|| anyhow!("missing column {n}")))
                     .collect::<Result<_>>()?;
-                    let tbl_arr = task
-                        .cols
-                        .table_col
-                        .as_ref()
-                        .map(|n| {
-                            batch
-                                .column_by_name(n)
-                                .cloned()
-                                .ok_or_else(|| anyhow!("missing column {n}"))
-                        })
-                        .transpose()?;
-                    match &task.routing {
-                        AuditTableRouting::Fixed(t_idx) => st.accesses[*t_idx].set_cols(&arrays),
-                        AuditTableRouting::Scoped(map) => {
-                            for &t_idx in map.values() {
-                                st.accesses[t_idx].set_cols(&arrays);
-                            }
-                        }
-                        AuditTableRouting::All => {
-                            for acc in &mut st.accesses {
-                                acc.set_cols(&arrays);
-                            }
+                let tbl_arr = task.cols.table_col.as_ref()
+                    .map(|n| batch.column_by_name(n).cloned().ok_or_else(|| anyhow!("missing column {n}")))
+                    .transpose()?;
+                match &task.routing {
+                    AuditTableRouting::Fixed(t_idx) => st.accesses[*t_idx].set_cols(&arrays),
+                    AuditTableRouting::Scoped(map) => {
+                        for &t_idx in map.values() {
+                            st.accesses[t_idx].set_cols(&arrays);
                         }
                     }
-
-                    for row in 0..batch.num_rows() {
-                        let cur_order = row_order;
-                        row_order += 1;
-                        let t_idx = match &task.routing {
-                            AuditTableRouting::Fixed(idx) => *idx,
-                            AuditTableRouting::Scoped(map) => {
-                                let Some(tname) = tbl_arr
-                                    .as_ref()
-                                    .and_then(|a| text_at(a, row).ok().flatten())
-                                else {
-                                    continue;
-                                };
-                                let Some(&idx) = map.get(tname) else { continue };
-                                idx
-                            }
-                            AuditTableRouting::All => {
-                                let Some(tname) = tbl_arr
-                                    .as_ref()
-                                    .and_then(|a| text_at(a, row).ok().flatten())
-                                else {
-                                    continue;
-                                };
-                                let Some(&idx) = table_name_to_idx.get(tname) else {
-                                    continue;
-                                };
-                                idx
-                            }
-                        };
-
-                        let plan = &plans[t_idx];
-                        let pk_spec = &plan.table.columns[plan.pk_idx];
-                        let acc = &mut st.accesses[t_idx];
-                        acc.set_row(row);
-
-                        let column = text_at(&arrays[2], row)?;
-                        let old_value = text_at(&arrays[3], row)?;
-                        let new_value = text_at(&arrays[4], row)?;
-                        let key_text = || cell_text(&arrays[0], row);
-                        let ts_text = || cell_text(&arrays[1], row);
-
-                        if is_null(&arrays[0], row) {
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::NEW_ROW,
-                                make_sample(
-                                    &plan.table.name,
-                                    column,
-                                    key_text(),
-                                    ts_text(),
-                                    "the key is null".into(),
-                                ),
-                            );
-                            continue;
-                        }
-                        let key_ok = crate::key_from_access_into_buf(
-                            acc,
-                            0,
-                            pk_spec,
-                            &pk_spec.ingested_dtype,
-                            &mut st.key_buf,
-                        )
-                        .is_ok();
-                        if !key_ok {
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::UNPARSABLE,
-                                make_sample(
-                                    &plan.table.name,
-                                    column,
-                                    key_text(),
-                                    ts_text(),
-                                    format!(
-                                        "the key does not parse as {:?}",
-                                        pk_spec.ingested_dtype
-                                    ),
-                                ),
-                            );
-                            continue;
-                        }
-                        let Some(col_idx) =
-                            column.and_then(|c| plan.col_name_to_idx.get(c).copied())
-                        else {
-                            continue;
-                        };
-                        let Some(raw_ts_ns) = changed_at_nanos(acc, row) else {
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::UNPARSABLE,
-                                make_sample(
-                                    &plan.table.name,
-                                    column,
-                                    key_text(),
-                                    ts_text(),
-                                    "changed_at is null or does not parse as a time".into(),
-                                ),
-                            );
-                            continue;
-                        };
-                        let Some(tick) = ceil_ticks(raw_ts_ns, clock) else {
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::UNPARSABLE,
-                                make_sample(
-                                    &plan.table.name,
-                                    column,
-                                    key_text(),
-                                    ts_text(),
-                                    "changed_at is outside the index clock".into(),
-                                ),
-                            );
-                            continue;
-                        };
-
-                        st.min_tick[t_idx] = Some(st.min_tick[t_idx].map_or(tick, |p| p.min(tick)));
-                        st.changes[t_idx] += 1;
-                        let bucket = (gxhash::gxhash64(&st.key_buf, 0) as usize) % num_buckets;
-                        let buf = &mut st.staging[t_idx][bucket];
-                        AuditRec::write_parts_bin(
-                            buf,
-                            &st.key_buf,
-                            col_idx as u32,
-                            raw_ts_ns,
-                            cur_order,
-                            old_value,
-                            new_value,
-                        )?;
-                        if buf.len() >= buf_cap {
-                            streams[t_idx].write_chunk(bucket, buf)?;
-                            buf.clear();
+                    AuditTableRouting::All => {
+                        for acc in &mut st.accesses {
+                            acc.set_cols(&arrays);
                         }
                     }
                 }
-                Ok(st)
-            },
-        )
-        .try_for_each(|res| -> Result<()> {
-            let mut st = res?;
-            for (t, buckets) in st.staging.iter_mut().enumerate() {
-                for (b, buf) in buckets.iter_mut().enumerate() {
-                    if !buf.is_empty() {
-                        streams[t].write_chunk(b, buf)?;
+
+                for row in 0..batch.num_rows() {
+                    let cur_order = row_order;
+                    row_order += 1;
+                    let t_idx = match &task.routing {
+                        AuditTableRouting::Fixed(idx) => *idx,
+                        AuditTableRouting::Scoped(map) => {
+                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
+                            let Some(&idx) = map.get(tname) else { continue };
+                            idx
+                        }
+                        AuditTableRouting::All => {
+                            let Some(tname) = tbl_arr.as_ref().and_then(|a| text_at(a, row).ok().flatten()) else { continue };
+                            let Some(&idx) = table_name_to_idx.get(tname) else { continue };
+                            idx
+                        }
+                    };
+
+                    let plan = &plans[t_idx];
+                    let pk_spec = &plan.table.columns[plan.pk_idx];
+                    let acc = &mut st.accesses[t_idx];
+                    acc.set_row(row);
+
+                    let column = text_at(&arrays[2], row)?;
+                    let old_value = text_at(&arrays[3], row)?;
+                    let new_value = text_at(&arrays[4], row)?;
+                    let key_text = || cell_text(&arrays[0], row);
+                    let ts_text = || cell_text(&arrays[1], row);
+
+                    if is_null(&arrays[0], row) {
+                        record_refusal(&mut st.refusals, reasons::NEW_ROW, make_sample(&plan.table.name, column, key_text(), ts_text(), "the key is null".into()));
+                        continue;
+                    }
+                    let key_ok = crate::key_from_access_into_buf(acc, 0, pk_spec, &pk_spec.ingested_dtype, &mut st.key_buf).is_ok();
+                    if !key_ok {
+                        record_refusal(&mut st.refusals, reasons::UNPARSABLE, make_sample(&plan.table.name, column, key_text(), ts_text(), format!("the key does not parse as {:?}", pk_spec.ingested_dtype)));
+                        continue;
+                    }
+                    let Some(col_idx) = column.and_then(|c| plan.col_name_to_idx.get(c).copied()) else { continue };
+                    let Some(raw_ts_ns) = changed_at_nanos(acc, row) else {
+                        record_refusal(&mut st.refusals, reasons::UNPARSABLE, make_sample(&plan.table.name, column, key_text(), ts_text(), "changed_at is null or does not parse as a time".into()));
+                        continue;
+                    };
+                    let Some(tick) = ceil_ticks(raw_ts_ns, clock) else {
+                        record_refusal(&mut st.refusals, reasons::UNPARSABLE, make_sample(&plan.table.name, column, key_text(), ts_text(), "changed_at is outside the index clock".into()));
+                        continue;
+                    };
+
+                    st.min_tick[t_idx] = Some(st.min_tick[t_idx].map_or(tick, |p| p.min(tick)));
+                    st.changes[t_idx] += 1;
+                    let bucket = (gxhash::gxhash64(&st.key_buf, 0) as usize) % num_buckets;
+                    let buf = &mut st.staging[t_idx][bucket];
+                    AuditRec::write_parts_bin(
+                        buf,
+                        &st.key_buf,
+                        col_idx as u32,
+                        raw_ts_ns,
+                        cur_order,
+                        old_value,
+                        new_value,
+                    )?;
+                    if buf.len() >= buf_cap {
+                        streams[t_idx].write_chunk(bucket, buf)?;
                         buf.clear();
                     }
                 }
             }
-            let mut out = shared.lock();
-            for t in 0..num_tables {
-                if let Some(tk) = st.min_tick[t] {
-                    out.0[t] = Some(out.0[t].map_or(tk, |p: i64| p.min(tk)));
+            Ok(st)
+        },
+    )
+    .try_for_each(|res| -> Result<()> {
+        let mut st = res?;
+        for (t, buckets) in st.staging.iter_mut().enumerate() {
+            for (b, buf) in buckets.iter_mut().enumerate() {
+                if !buf.is_empty() {
+                    streams[t].write_chunk(b, buf)?;
+                    buf.clear();
                 }
-                out.1[t] += st.changes[t];
             }
-            merge_refusal_maps(&mut out.2, st.refusals);
-            Ok(())
-        })?;
+        }
+        let mut out = shared.lock();
+        for t in 0..num_tables {
+            if let Some(tk) = st.min_tick[t] {
+                out.0[t] = Some(out.0[t].map_or(tk, |p: i64| p.min(tk)));
+            }
+            out.1[t] += st.changes[t];
+        }
+        merge_refusal_maps(&mut out.2, st.refusals);
+        Ok(())
+    })?;
 
     let stream_paths = streams
         .into_iter()
         .map(SharedBucketStreams::finish)
         .collect::<Result<Vec<_>>>()?;
     let (min_tick, changes, refusals) = shared.into_inner();
-    Ok(AuditPassOut {
-        streams: stream_paths,
-        min_tick,
-        changes,
-        refusals,
-    })
+    Ok(AuditPassOut { streams: stream_paths, min_tick, changes, refusals })
 }
 
 pub(super) struct BasePassOut {
@@ -1598,15 +1243,8 @@ pub(super) fn run_base_pass(
     buf_cap: usize,
 ) -> Result<BasePassOut> {
     let pk_spec = &plan.table.columns[plan.pk_idx];
-    let src_names: Vec<&str> = plan
-        .proj_table_indices
-        .iter()
-        .map(|&idx| {
-            plan.table.columns[idx]
-                .source_name
-                .as_deref()
-                .unwrap_or(&plan.table.columns[idx].name)
-        })
+    let src_names: Vec<&str> = plan.proj_table_indices.iter()
+        .map(|&idx| plan.table.columns[idx].source_name.as_deref().unwrap_or(&plan.table.columns[idx].name))
         .collect();
     let streams = SharedBucketStreams::new(
         spill_dir.join(format!("t{t_idx}")),
@@ -1616,150 +1254,86 @@ pub(super) fn run_base_pass(
     );
     let shared = Mutex::new((0u64, BTreeMap::<String, RefusalGroup>::new()));
 
-    plan.base_tasks
-        .par_iter()
-        .try_fold(
-            || BaseWorker {
-                access: RowAccess::new(plan.proj_hints.clone(), RowAccessStats::new(None))
-                    .with_clock(TimeUnit::Nanoseconds),
-                staging: (0..num_buckets).map(|_| Vec::new()).collect(),
-                base_rows: 0,
-                refusals: BTreeMap::new(),
-                key_buf: Vec::new(),
-                values: Vec::with_capacity(plan.mut_col_indices.len()),
-            },
-            |mut st, task| -> Result<BaseWorker> {
-                let reader = open_rg_reader(&task.path, &task.metadata, &src_names, task.rg_idx)?;
-                for batch in reader {
-                    let batch = batch.with_context(|| format!("read batch from {}", task.path))?;
-                    let arrays: Vec<ArrayRef> = src_names
-                        .iter()
-                        .map(|n| {
-                            batch
-                                .column_by_name(n)
-                                .cloned()
-                                .ok_or_else(|| anyhow!("projected column '{n}' missing"))
-                        })
-                        .collect::<Result<_>>()?;
-                    st.access.set_cols(&arrays);
-                    for row in 0..batch.num_rows() {
-                        st.access.set_row(row);
-                        if is_null(st.access.array(0)?, row) {
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::UNPARSABLE,
-                                make_sample(
-                                    &plan.table.name,
-                                    Some(&pk_spec.name),
-                                    None,
-                                    None,
-                                    "base row has null primary key".into(),
-                                ),
-                            );
-                            continue;
-                        }
-                        let key_ok = crate::key_from_access_into_buf(
-                            &mut st.access,
-                            0,
-                            pk_spec,
-                            &pk_spec.ingested_dtype,
-                            &mut st.key_buf,
-                        )
+    plan.base_tasks.par_iter().try_fold(
+        || BaseWorker {
+            access: RowAccess::new(plan.proj_hints.clone(), RowAccessStats::new(None)).with_clock(TimeUnit::Nanoseconds),
+            staging: (0..num_buckets).map(|_| Vec::new()).collect(),
+            base_rows: 0,
+            refusals: BTreeMap::new(),
+            key_buf: Vec::new(),
+            values: Vec::with_capacity(plan.mut_col_indices.len()),
+        },
+        |mut st, task| -> Result<BaseWorker> {
+            let reader = open_rg_reader(&task.path, &task.metadata, &src_names, task.rg_idx)?;
+            for batch in reader {
+                let batch = batch.with_context(|| format!("read batch from {}", task.path))?;
+                let arrays: Vec<ArrayRef> = src_names.iter()
+                    .map(|n| batch.column_by_name(n).cloned().ok_or_else(|| anyhow!("projected column '{n}' missing")))
+                    .collect::<Result<_>>()?;
+                st.access.set_cols(&arrays);
+                for row in 0..batch.num_rows() {
+                    st.access.set_row(row);
+                    if is_null(st.access.array(0)?, row) {
+                        record_refusal(&mut st.refusals, reasons::UNPARSABLE, make_sample(&plan.table.name, Some(&pk_spec.name), None, None, "base row has null primary key".into()));
+                        continue;
+                    }
+                    let key_ok = crate::key_from_access_into_buf(&mut st.access, 0, pk_spec, &pk_spec.ingested_dtype, &mut st.key_buf)
                         .ok()
-                        .and_then(|()| {
-                            crate::read_key_from_buf_for_type(
-                                &mut st.key_buf.as_slice(),
-                                &pk_spec.ingested_dtype,
-                            )
-                            .ok()
-                        })
+                        .and_then(|()| crate::read_key_from_buf_for_type(&mut st.key_buf.as_slice(), &pk_spec.ingested_dtype).ok())
                         .is_some();
-                        let pk_val = if key_ok {
-                            read_cell_value(&mut st.access, 0, pk_spec)
-                                .ok()
-                                .filter(|v| !matches!(v, CellValue::Null))
-                        } else {
-                            None
-                        };
-                        let Some(pk_val) = pk_val else {
-                            let key_text = cell_text(st.access.array(0)?, row);
-                            record_refusal(
-                                &mut st.refusals,
-                                reasons::UNPARSABLE,
-                                make_sample(
-                                    &plan.table.name,
-                                    Some(&pk_spec.name),
-                                    key_text,
-                                    None,
-                                    format!(
-                                        "base primary key does not parse as {:?}",
-                                        pk_spec.ingested_dtype
-                                    ),
-                                ),
-                            );
-                            continue;
-                        };
-                        st.values.clear();
-                        for (m_pos, &col_idx) in plan.mut_col_indices.iter().enumerate() {
-                            st.values.push(read_cell_value(
-                                &mut st.access,
-                                1 + m_pos,
-                                &plan.table.columns[col_idx],
-                            )?);
-                        }
-                        let create_time_ns = plan.create_proj_pos.and_then(|c| {
-                            timestamp_ns_at(&st.access, c, row)
-                                .or_else(|| {
-                                    st.access.get_timestamp(c).ok().flatten().map(i128::from)
-                                })
-                                .or_else(|| {
-                                    st.access
-                                        .get_date(c)
-                                        .ok()
-                                        .flatten()
-                                        .map(|d| i128::from(d) * 86_400_000_000_000)
-                                })
-                        });
-                        let bucket = (gxhash::gxhash64(&st.key_buf, 0) as usize) % num_buckets;
-                        st.base_rows += 1;
-                        let buf = &mut st.staging[bucket];
-                        BaseRec::write_parts_bin(
-                            buf,
-                            &st.key_buf,
-                            &pk_val,
-                            create_time_ns,
-                            &st.values,
-                        )?;
-                        if buf.len() >= buf_cap {
-                            streams.write_chunk(bucket, buf)?;
-                            buf.clear();
-                        }
+                    let pk_val = if key_ok {
+                        read_cell_value(&mut st.access, 0, pk_spec).ok().filter(|v| !matches!(v, CellValue::Null))
+                    } else {
+                        None
+                    };
+                    let Some(pk_val) = pk_val else {
+                        let key_text = cell_text(st.access.array(0)?, row);
+                        record_refusal(
+                            &mut st.refusals,
+                            reasons::UNPARSABLE,
+                            make_sample(&plan.table.name, Some(&pk_spec.name), key_text, None, format!("base primary key does not parse as {:?}", pk_spec.ingested_dtype)),
+                        );
+                        continue;
+                    };
+                    st.values.clear();
+                    for (m_pos, &col_idx) in plan.mut_col_indices.iter().enumerate() {
+                        st.values.push(read_cell_value(&mut st.access, 1 + m_pos, &plan.table.columns[col_idx])?);
+                    }
+                    let create_time_ns = plan.create_proj_pos.and_then(|c| {
+                        timestamp_ns_at(&st.access, c, row)
+                            .or_else(|| st.access.get_timestamp(c).ok().flatten().map(i128::from))
+                            .or_else(|| st.access.get_date(c).ok().flatten().map(|d| i128::from(d) * 86_400_000_000_000))
+                    });
+                    let bucket = (gxhash::gxhash64(&st.key_buf, 0) as usize) % num_buckets;
+                    st.base_rows += 1;
+                    let buf = &mut st.staging[bucket];
+                    BaseRec::write_parts_bin(buf, &st.key_buf, &pk_val, create_time_ns, &st.values)?;
+                    if buf.len() >= buf_cap {
+                        streams.write_chunk(bucket, buf)?;
+                        buf.clear();
                     }
                 }
-                Ok(st)
-            },
-        )
-        .try_for_each(|res| -> Result<()> {
-            let mut st = res?;
-            for (b, buf) in st.staging.iter_mut().enumerate() {
-                if !buf.is_empty() {
-                    streams.write_chunk(b, buf)?;
-                    buf.clear();
-                }
             }
-            let mut out = shared.lock();
-            out.0 += st.base_rows;
-            merge_refusal_maps(&mut out.1, st.refusals);
-            Ok(())
-        })?;
+            Ok(st)
+        },
+    )
+    .try_for_each(|res| -> Result<()> {
+        let mut st = res?;
+        for (b, buf) in st.staging.iter_mut().enumerate() {
+            if !buf.is_empty() {
+                streams.write_chunk(b, buf)?;
+                buf.clear();
+            }
+        }
+        let mut out = shared.lock();
+        out.0 += st.base_rows;
+        merge_refusal_maps(&mut out.1, st.refusals);
+        Ok(())
+    })?;
 
     let stream_paths = streams.finish()?;
     let (base_rows, refusals) = shared.into_inner();
-    Ok(BasePassOut {
-        streams: stream_paths,
-        base_rows,
-        refusals,
-    })
+    Ok(BasePassOut { streams: stream_paths, base_rows, refusals })
 }
 
 // ---------------------------------------------------------------------------
@@ -1774,55 +1348,30 @@ pub(super) trait SpillRecord: Sized {
 }
 
 impl SpillRecord for BaseRec {
-    fn cmp_key(&self, other: &Self) -> Ordering {
-        BaseRec::cmp_key(self, other)
-    }
-    fn approx_bytes(&self) -> usize {
-        BaseRec::approx_bytes(self)
-    }
-    fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        BaseRec::write_bin(self, w)
-    }
-    fn read_bin<R: Read>(r: &mut R, _clock: TimeUnit) -> io::Result<Option<Self>> {
-        BaseRec::read_bin(r)
-    }
+    fn cmp_key(&self, other: &Self) -> Ordering { BaseRec::cmp_key(self, other) }
+    fn approx_bytes(&self) -> usize { BaseRec::approx_bytes(self) }
+    fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> { BaseRec::write_bin(self, w) }
+    fn read_bin<R: Read>(r: &mut R, _clock: TimeUnit) -> io::Result<Option<Self>> { BaseRec::read_bin(r) }
 }
 
 impl SpillRecord for AuditRec {
-    fn cmp_key(&self, other: &Self) -> Ordering {
-        AuditRec::cmp_key(self, other)
-    }
-    fn approx_bytes(&self) -> usize {
-        AuditRec::approx_bytes(self)
-    }
-    fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> {
-        AuditRec::write_bin(self, w)
-    }
-    fn read_bin<R: Read>(r: &mut R, clock: TimeUnit) -> io::Result<Option<Self>> {
-        AuditRec::read_bin(r, clock)
-    }
+    fn cmp_key(&self, other: &Self) -> Ordering { AuditRec::cmp_key(self, other) }
+    fn approx_bytes(&self) -> usize { AuditRec::approx_bytes(self) }
+    fn write_bin<W: Write>(&self, w: &mut W) -> io::Result<()> { AuditRec::write_bin(self, w) }
+    fn read_bin<R: Read>(r: &mut R, clock: TimeUnit) -> io::Result<Option<Self>> { AuditRec::read_bin(r, clock) }
 }
 
-struct HeapEntry<T> {
-    item: T,
-    run_idx: usize,
-}
+struct HeapEntry<T> { item: T, run_idx: usize }
 impl<T: SpillRecord> PartialEq for HeapEntry<T> {
-    fn eq(&self, o: &Self) -> bool {
-        self.item.cmp_key(&o.item) == Ordering::Equal && self.run_idx == o.run_idx
-    }
+    fn eq(&self, o: &Self) -> bool { self.item.cmp_key(&o.item) == Ordering::Equal && self.run_idx == o.run_idx }
 }
 impl<T: SpillRecord> Eq for HeapEntry<T> {}
 impl<T: SpillRecord> PartialOrd for HeapEntry<T> {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) }
 }
 impl<T: SpillRecord> Ord for HeapEntry<T> {
     fn cmp(&self, o: &Self) -> Ordering {
-        o.item
-            .cmp_key(&self.item)
-            .then_with(|| o.run_idx.cmp(&self.run_idx)) // min-heap
+        o.item.cmp_key(&self.item).then_with(|| o.run_idx.cmp(&self.run_idx)) // min-heap
     }
 }
 
@@ -1842,24 +1391,15 @@ impl<T: SpillRecord> KWayMerge<T> {
         io_budget: Pass2IoBudget,
         delete_on_drop: bool,
     ) -> Result<Self> {
-        let (mut readers, mut heap) = (
-            Vec::with_capacity(paths.len()),
-            BinaryHeap::with_capacity(paths.len()),
-        );
+        let (mut readers, mut heap) = (Vec::with_capacity(paths.len()), BinaryHeap::with_capacity(paths.len()));
         for (run_idx, p) in paths.iter().enumerate() {
             let mut r = open_spill_reader(p, io_budget)?;
-            if let Some(item) = T::read_bin(&mut r, clock)? {
-                heap.push(HeapEntry { item, run_idx });
-            }
+            if let Some(item) = T::read_bin(&mut r, clock)? { heap.push(HeapEntry { item, run_idx }); }
             readers.push(r);
         }
         Ok(Self {
             readers,
-            run_paths: if delete_on_drop {
-                paths.to_vec()
-            } else {
-                Vec::new()
-            },
+            run_paths: if delete_on_drop { paths.to_vec() } else { Vec::new() },
             delete_on_drop,
             clock,
             heap,
@@ -1867,27 +1407,18 @@ impl<T: SpillRecord> KWayMerge<T> {
         })
     }
     fn pop_raw(&mut self) -> Result<Option<T>> {
-        let Some(top) = self.heap.pop() else {
-            return Ok(None);
-        };
+        let Some(top) = self.heap.pop() else { return Ok(None); };
         if let Some(next) = T::read_bin(&mut self.readers[top.run_idx], self.clock)? {
-            self.heap.push(HeapEntry {
-                item: next,
-                run_idx: top.run_idx,
-            });
+            self.heap.push(HeapEntry { item: next, run_idx: top.run_idx });
         }
         Ok(Some(top.item))
     }
     fn peek(&mut self) -> Result<Option<&T>> {
-        if self.peeked.is_none() {
-            self.peeked = self.pop_raw()?;
-        }
+        if self.peeked.is_none() { self.peeked = self.pop_raw()?; }
         Ok(self.peeked.as_ref())
     }
     fn next(&mut self) -> Result<Option<T>> {
-        if let Some(v) = self.peeked.take() {
-            return Ok(Some(v));
-        }
+        if let Some(v) = self.peeked.take() { return Ok(Some(v)); }
         self.pop_raw()
     }
 }
@@ -2006,14 +1537,8 @@ pub(super) fn load_or_external_sort<T: SpillRecord>(
     while let Some(rec) = T::read_bin(&mut reader, clock)? {
         let rec_bytes = rec.approx_bytes();
         if !buf.is_empty() && buf_bytes + rec_bytes > budget_bytes {
-            let run_path = flush_sorted_run(
-                &mut buf,
-                spill_dir,
-                tag,
-                bucket,
-                run_seq,
-                io_budget.write_buf_bytes,
-            )?;
+            let run_path =
+                flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq, io_budget.write_buf_bytes)?;
             runs.push(run_path);
             buf_bytes = 0;
         }
@@ -2029,14 +1554,8 @@ pub(super) fn load_or_external_sort<T: SpillRecord>(
     }
 
     if !buf.is_empty() {
-        let run_path = flush_sorted_run(
-            &mut buf,
-            spill_dir,
-            tag,
-            bucket,
-            run_seq,
-            io_budget.write_buf_bytes,
-        )?;
+        let run_path =
+            flush_sorted_run(&mut buf, spill_dir, tag, bucket, run_seq, io_budget.write_buf_bytes)?;
         runs.push(run_path);
     }
     drop(buf);
@@ -2077,44 +1596,27 @@ impl ShardWriter {
             stage_path,
             schema: plan.output_schema.clone(),
             writer: None,
-            builder: EventBatchBuilder::new(
-                pk_spec,
-                plan.event_time_unit,
-                &plan.mut_specs,
-                &plan.decimal_meta,
-                plan.output_schema.clone(),
-            )?,
+            builder: EventBatchBuilder::new(pk_spec, plan.event_time_unit, &plan.mut_specs, &plan.decimal_meta, plan.output_schema.clone())?,
             event_rows: 0,
         })
     }
 
     fn emit(&mut self, pk_val: &CellValue, ts: i64, values: &[CellValue]) -> Result<()> {
         if self.writer.is_none() {
-            let props = WriterProperties::builder()
-                .set_compression(Compression::SNAPPY)
-                .build();
-            self.writer = Some(ArrowWriter::try_new(
-                File::create(&self.stage_path)?,
-                self.schema.clone(),
-                Some(props),
-            )?);
+            let props = WriterProperties::builder().set_compression(Compression::SNAPPY).build();
+            self.writer = Some(ArrowWriter::try_new(File::create(&self.stage_path)?, self.schema.clone(), Some(props))?);
         }
         self.builder.push_row(pk_val, ts, values)?;
         self.event_rows += 1;
         if self.builder.len() >= WRITE_BATCH_ROWS {
-            self.writer
-                .as_mut()
-                .unwrap()
-                .write(&self.builder.finish_batch()?)?;
+            self.writer.as_mut().unwrap().write(&self.builder.finish_batch()?)?;
         }
         Ok(())
     }
 
     fn close(mut self) -> Result<()> {
         if let Some(mut w) = self.writer {
-            if self.builder.len() > 0 {
-                w.write(&self.builder.finish_batch()?)?;
-            }
+            if self.builder.len() > 0 { w.write(&self.builder.finish_batch()?)?; }
             w.close()?;
         }
         Ok(())
@@ -2146,13 +1648,8 @@ struct Pass2Scratch {
 impl Pass2Scratch {
     fn new(plan: &TablePlan<'_>) -> Self {
         Self {
-            parse_accesses: plan
-                .mut_hints
-                .iter()
-                .map(|h| {
-                    RowAccess::new(vec![h.clone()], RowAccessStats::new(None))
-                        .with_clock(TimeUnit::Nanoseconds)
-                })
+            parse_accesses: plan.mut_hints.iter()
+                .map(|h| RowAccess::new(vec![h.clone()], RowAccessStats::new(None)).with_clock(TimeUnit::Nanoseconds))
                 .collect(),
             entity_audits: Vec::new(),
             parsed_news: Vec::new(),
@@ -2238,13 +1735,9 @@ fn run_pass2_worker(
     if ctx.explicit_partitions {
         loop {
             let b = next_bucket.fetch_add(1, AtomicOrdering::Relaxed);
-            if b >= bucket_inputs.len() {
-                break;
-            }
+            if b >= bucket_inputs.len() { break; }
             let (base_path, audit_path) = bucket_inputs[b].lock().take().unwrap();
-            if base_path.is_none() && audit_path.is_none() {
-                continue;
-            }
+            if base_path.is_none() && audit_path.is_none() { continue; }
             let part_name = format!("part-{b:05}.parquet");
             let mut shard = ShardWriter::new(ctx.stage_out.join(&part_name), ctx.plan)?;
             merge_join_bucket_into_shard(b, base_path, audit_path, ctx, &mut shard, &mut scratch)?;
@@ -2253,13 +1746,7 @@ fn run_pass2_worker(
             } else {
                 event_rows += shard.event_rows;
                 shard.close()?;
-                paths.push((
-                    b,
-                    ctx.final_out
-                        .join(&part_name)
-                        .to_string_lossy()
-                        .into_owned(),
-                ));
+                paths.push((b, ctx.final_out.join(&part_name).to_string_lossy().into_owned()));
             }
         }
     } else {
@@ -2267,13 +1754,9 @@ fn run_pass2_worker(
         let mut shard = ShardWriter::new(ctx.stage_out.join(&part_name), ctx.plan)?;
         loop {
             let b = next_bucket.fetch_add(1, AtomicOrdering::Relaxed);
-            if b >= bucket_inputs.len() {
-                break;
-            }
+            if b >= bucket_inputs.len() { break; }
             let (base_path, audit_path) = bucket_inputs[b].lock().take().unwrap();
-            if base_path.is_none() && audit_path.is_none() {
-                continue;
-            }
+            if base_path.is_none() && audit_path.is_none() { continue; }
             merge_join_bucket_into_shard(b, base_path, audit_path, ctx, &mut shard, &mut scratch)?;
         }
         if !scratch.refusals.is_empty() || shard.event_rows == 0 {
@@ -2281,30 +1764,14 @@ fn run_pass2_worker(
         } else {
             event_rows = shard.event_rows;
             shard.close()?;
-            paths.push((
-                worker_id,
-                ctx.final_out
-                    .join(&part_name)
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
+            paths.push((worker_id, ctx.final_out.join(&part_name).to_string_lossy().into_owned()));
         }
     }
 
     if !scratch.refusals.is_empty() {
-        return Ok(WorkerResult {
-            paths: Vec::new(),
-            event_rows: 0,
-            versioned_nodes: 0,
-            refusals: scratch.refusals,
-        });
+        return Ok(WorkerResult { paths: Vec::new(), event_rows: 0, versioned_nodes: 0, refusals: scratch.refusals });
     }
-    Ok(WorkerResult {
-        paths,
-        event_rows,
-        versioned_nodes: scratch.versioned_nodes,
-        refusals: scratch.refusals,
-    })
+    Ok(WorkerResult { paths, event_rows, versioned_nodes: scratch.versioned_nodes, refusals: scratch.refusals })
 }
 
 fn merge_join_bucket_into_shard(
@@ -2319,14 +1786,7 @@ fn merge_join_bucket_into_shard(
     let pk_spec = &plan.table.columns[plan.pk_idx];
     let base_budget = (ctx.per_worker_budget / 2).max(128 * 1024);
     let (mut base_stream, base_ram) = load_or_external_sort::<BaseRec>(
-        base_path,
-        base_budget,
-        ctx.spill_dir,
-        "base",
-        bucket,
-        ctx.run_seq,
-        ctx.clock,
-        ctx.io_budget,
+        base_path, base_budget, ctx.spill_dir, "base", bucket, ctx.run_seq, ctx.clock, ctx.io_budget,
     )?;
     let audit_budget = ctx
         .per_worker_budget
@@ -2334,60 +1794,33 @@ fn merge_join_bucket_into_shard(
         .max(ctx.per_worker_budget / 2)
         .max(128 * 1024);
     let (mut audit_stream, _) = load_or_external_sort::<AuditRec>(
-        audit_path,
-        audit_budget,
-        ctx.spill_dir,
-        "audit",
-        bucket,
-        ctx.run_seq,
-        ctx.clock,
-        ctx.io_budget,
+        audit_path, audit_budget, ctx.spill_dir, "audit", bucket, ctx.run_seq, ctx.clock, ctx.io_budget,
     )?;
 
     while let Some(base) = base_stream.next()? {
         while let Some(a) = audit_stream.peek()? {
-            if &*a.pk_bytes >= base.pk_bytes.as_slice() {
-                break;
-            }
+            if &*a.pk_bytes >= base.pk_bytes.as_slice() { break; }
             record_new_row(&mut scratch.refusals, plan, &audit_stream.next()?.unwrap());
         }
 
         let mut is_dup = false;
         while let Some(nb) = base_stream.peek()? {
-            if nb.pk_bytes.as_slice() != base.pk_bytes.as_slice() {
-                break;
-            }
+            if nb.pk_bytes.as_slice() != base.pk_bytes.as_slice() { break; }
             let dup = base_stream.next()?.unwrap();
             is_dup = true;
-            record_refusal(
-                &mut scratch.refusals,
-                reasons::DUPLICATE_PKS,
-                make_sample(
-                    &plan.table.name,
-                    Some(&pk_spec.name),
-                    Some(dup.pk_val.display_short()),
-                    None,
-                    "duplicate primary key in base table".into(),
-                ),
-            );
+            record_refusal(&mut scratch.refusals, reasons::DUPLICATE_PKS, make_sample(&plan.table.name, Some(&pk_spec.name), Some(dup.pk_val.display_short()), None, "duplicate primary key in base table".into()));
         }
 
         scratch.entity_audits.clear();
         while let Some(a) = audit_stream.peek()? {
-            if &*a.pk_bytes != base.pk_bytes.as_slice() {
-                break;
-            }
+            if &*a.pk_bytes != base.pk_bytes.as_slice() { break; }
             scratch.entity_audits.push(audit_stream.next()?.unwrap());
         }
-        if is_dup {
-            continue;
-        }
+        if is_dup { continue; }
 
         let create_tick = base
             .create_time_ns
-            .map(|ns| {
-                floor_ticks(ns, ctx.clock).context("base row create_time overflows index clock")
-            })
+            .map(|ns| floor_ticks(ns, ctx.clock).context("base row create_time overflows index clock"))
             .transpose()?;
         scratch.seen_cell_time.clear();
         let mut entity_ok = true;
@@ -2397,61 +1830,31 @@ fn merge_join_bucket_into_shard(
                 let tick_bad = create_tick.is_some_and(|ct| rec.tick <= ct);
                 if tick_bad || rec.raw_ts_ns <= create_ns {
                     let detail = if tick_bad {
-                        format!(
-                            "change tick {} is not after create tick {}",
-                            rec.tick,
-                            create_tick.unwrap()
-                        )
+                        format!("change tick {} is not after create tick {}", rec.tick, create_tick.unwrap())
                     } else {
                         "change timestamp is not after create_time".into()
                     };
-                    record_refusal(
-                        &mut scratch.refusals,
-                        reasons::NOT_AFTER_CREATE_TIME,
-                        make_sample(
-                            &plan.table.name,
-                            Some(col_name),
-                            format_pk_bytes(&rec.pk_bytes, pk_spec),
-                            Some(changed_at_text(rec.raw_ts_ns)),
-                            detail,
-                        ),
-                    );
+                    record_refusal(&mut scratch.refusals, reasons::NOT_AFTER_CREATE_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), detail));
                     entity_ok = false;
                     continue;
                 }
             }
             if !scratch.seen_cell_time.insert((rec.col_idx, rec.raw_ts_ns)) {
-                record_refusal(
-                    &mut scratch.refusals,
-                    reasons::DUPLICATE_CELL_TIME,
-                    make_sample(
-                        &plan.table.name,
-                        Some(col_name),
-                        format_pk_bytes(&rec.pk_bytes, pk_spec),
-                        Some(changed_at_text(rec.raw_ts_ns)),
-                        "another change of this cell has the same changed_at".into(),
-                    ),
-                );
+                record_refusal(&mut scratch.refusals, reasons::DUPLICATE_CELL_TIME, make_sample(&plan.table.name, Some(col_name), format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), "another change of this cell has the same changed_at".into()));
                 entity_ok = false;
             }
         }
-        if !entity_ok {
-            continue;
-        }
+        if !entity_ok { continue; }
 
         let v0_ts = create_tick.unwrap_or(ctx.timeless_v0_ts);
         if scratch.entity_audits.is_empty() {
-            if scratch.refusals.is_empty() {
-                shard.emit(&base.pk_val, v0_ts, &base.values)?;
-            }
+            if scratch.refusals.is_empty() { shard.emit(&base.pk_val, v0_ts, &base.values)?; }
             continue;
         }
 
         scratch.versioned_nodes += 1;
         scratch.parsed_news.clear();
-        scratch
-            .parsed_news
-            .resize(scratch.entity_audits.len(), CellValue::Null);
+        scratch.parsed_news.resize(scratch.entity_audits.len(), CellValue::Null);
         let mut fold_ok = true;
 
         // Verify chain & resolve v0 + parsed_news, then replay forward into ShardWriter.
@@ -2462,56 +1865,21 @@ fn merge_join_bucket_into_shard(
                 for (idx, rec) in scratch.entity_audits.iter().enumerate().rev() {
                     let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
                     let spec = &plan.mut_specs[m];
-                    let Some(p_new) = parse_cell(
-                        rec.new_value.as_deref(),
-                        "new_value",
-                        rec,
-                        &plan.table.name,
-                        pk_spec,
-                        spec,
-                        plan.decimal_meta[m],
-                        &mut scratch.parse_accesses[m],
-                        &mut scratch.refusals,
-                    ) else {
-                        fold_ok = false;
-                        break;
+                    let Some(p_new) = parse_cell(rec.new_value.as_deref(), "new_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) else {
+                        fold_ok = false; break;
                     };
                     let (reason, prefix) = if !scratch.seen_last[m] {
                         scratch.seen_last[m] = true;
                         (reasons::LAST_VALUE_MISMATCH, "the stored row has ")
                     } else {
-                        (
-                            reasons::OLD_VALUE_MISMATCH,
-                            "new_value differs from the next change's old_value, ",
-                        )
+                        (reasons::OLD_VALUE_MISMATCH, "new_value differs from the next change's old_value, ")
                     };
-                    if !verify_chain_val(
-                        &p_new,
-                        &cur[m],
-                        reason,
-                        prefix,
-                        rec,
-                        &plan.table.name,
-                        pk_spec,
-                        &spec.name,
-                        &mut scratch.refusals,
-                    ) {
+                    if !verify_chain_val(&p_new, &cur[m], reason, prefix, rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) {
                         fold_ok = false;
                     }
                     scratch.parsed_news[idx] = p_new;
-                    let Some(p_old) = parse_cell(
-                        rec.old_value.as_deref(),
-                        "old_value",
-                        rec,
-                        &plan.table.name,
-                        pk_spec,
-                        spec,
-                        plan.decimal_meta[m],
-                        &mut scratch.parse_accesses[m],
-                        &mut scratch.refusals,
-                    ) else {
-                        fold_ok = false;
-                        break;
+                    let Some(p_old) = parse_cell(rec.old_value.as_deref(), "old_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) else {
+                        fold_ok = false; break;
                     };
                     cur[m] = p_old;
                 }
@@ -2522,48 +1890,13 @@ fn merge_join_bucket_into_shard(
                 for (idx, rec) in scratch.entity_audits.iter().enumerate() {
                     let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
                     let spec = &plan.mut_specs[m];
-                    match parse_cell(
-                        rec.old_value.as_deref(),
-                        "old_value",
-                        rec,
-                        &plan.table.name,
-                        pk_spec,
-                        spec,
-                        plan.decimal_meta[m],
-                        &mut scratch.parse_accesses[m],
-                        &mut scratch.refusals,
-                    ) {
-                        Some(p_old)
-                            if !verify_chain_val(
-                                &p_old,
-                                &cur[m],
-                                reasons::OLD_VALUE_MISMATCH,
-                                "old_value differs from the value before the change, ",
-                                rec,
-                                &plan.table.name,
-                                pk_spec,
-                                &spec.name,
-                                &mut scratch.refusals,
-                            ) =>
-                        {
-                            fold_ok = false
-                        }
+                    match parse_cell(rec.old_value.as_deref(), "old_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) {
+                        Some(p_old) if !verify_chain_val(&p_old, &cur[m], reasons::OLD_VALUE_MISMATCH, "old_value differs from the value before the change, ", rec, &plan.table.name, pk_spec, &spec.name, &mut scratch.refusals) => fold_ok = false,
                         None => fold_ok = false,
                         Some(_) => {}
                     }
-                    let Some(p_new) = parse_cell(
-                        rec.new_value.as_deref(),
-                        "new_value",
-                        rec,
-                        &plan.table.name,
-                        pk_spec,
-                        spec,
-                        plan.decimal_meta[m],
-                        &mut scratch.parse_accesses[m],
-                        &mut scratch.refusals,
-                    ) else {
-                        fold_ok = false;
-                        break;
+                    let Some(p_new) = parse_cell(rec.new_value.as_deref(), "new_value", rec, &plan.table.name, pk_spec, spec, plan.decimal_meta[m], &mut scratch.parse_accesses[m], &mut scratch.refusals) else {
+                        fold_ok = false; break;
                     };
                     cur[m] = p_new.clone();
                     scratch.parsed_news[idx] = p_new;
@@ -2572,19 +1905,13 @@ fn merge_join_bucket_into_shard(
             }
         };
 
-        if !fold_ok || !scratch.refusals.is_empty() {
-            continue;
-        }
+        if !fold_ok || !scratch.refusals.is_empty() { continue; }
 
         shard.emit(&base.pk_val, v0_ts, &current)?;
         for (pos, rec) in scratch.entity_audits.iter().enumerate() {
             let m = plan.col_idx_to_mut_pos[&(rec.col_idx as usize)];
             current[m] = std::mem::replace(&mut scratch.parsed_news[pos], CellValue::Null);
-            if scratch
-                .entity_audits
-                .get(pos + 1)
-                .is_none_or(|n| n.tick != rec.tick)
-            {
+            if scratch.entity_audits.get(pos + 1).is_none_or(|n| n.tick != rec.tick) {
                 shard.emit(&base.pk_val, rec.tick, &current)?;
             }
         }
@@ -2613,17 +1940,10 @@ pub(super) fn build_event_table_spec(
     fk_col.semantic_type = Some(SemanticType::Id);
     event_columns.push(fk_col);
     event_columns.push(ColumnSpec {
-        source_name: None,
-        name: plan.event_time_col.clone(),
-        source_dtype: None,
-        ingested_dtype: IngestedType::Timestamp,
-        fixed_len: None,
-        timestamp_format: None,
-        timestamp_unit: Some(plan.event_time_unit),
-        precision: None,
-        scale: None,
-        semantic_type: Some(SemanticType::Timestamp),
-        multicategorical_delimiter: None,
+        source_name: None, name: plan.event_time_col.clone(), source_dtype: None,
+        ingested_dtype: IngestedType::Timestamp, fixed_len: None, timestamp_format: None,
+        timestamp_unit: Some(plan.event_time_unit), precision: None, scale: None,
+        semantic_type: Some(SemanticType::Timestamp), multicategorical_delimiter: None,
     });
     for (m_pos, spec) in plan.mut_specs.iter().enumerate() {
         let mut col = spec.clone();
@@ -2641,32 +1961,15 @@ pub(super) fn build_event_table_spec(
     }
 
     let forward = plan.table.create_time.as_ref().map(|base_time| {
-        let base_unit = plan
-            .table
-            .columns
-            .iter()
-            .find(|c| &c.name == base_time)
-            .and_then(|c| c.timestamp_unit)
-            .unwrap_or_else(|| clock_to_timestamp_unit(clock));
+        let base_unit = plan.table.columns.iter().find(|c| &c.name == base_time)
+            .and_then(|c| c.timestamp_unit).unwrap_or_else(|| clock_to_timestamp_unit(clock));
         DirectionSpec {
-            time: Some(TimeSpec {
-                table: plan.table.name.clone(),
-                column: base_time.clone(),
-                bitwidth: None,
-                anchor_time: None,
-                unit: base_unit.token().to_string(),
-            }),
+            time: Some(TimeSpec { table: plan.table.name.clone(), column: base_time.clone(), bitwidth: None, anchor_time: None, unit: base_unit.token().to_string() }),
             weight: None,
         }
     });
     let reverse = Some(DirectionSpec {
-        time: Some(TimeSpec {
-            table: plan.event_table_name.clone(),
-            column: plan.event_time_col.clone(),
-            bitwidth: None,
-            anchor_time: None,
-            unit: plan.event_time_unit.token().to_string(),
-        }),
+        time: Some(TimeSpec { table: plan.event_table_name.clone(), column: plan.event_time_col.clone(), bitwidth: None, anchor_time: None, unit: plan.event_time_unit.token().to_string() }),
         weight: None,
     });
 
@@ -2699,21 +2002,13 @@ pub(super) fn build_event_table_spec(
     fkeys.extend(moved_fkeys);
 
     TableSpec {
-        name: plan.event_table_name.clone(),
-        columns: event_columns,
-        primary_key: None,
-        create_time: Some(plan.event_time_col.clone()),
-        end_time: None,
-        weight: None,
-        edge_table: None,
-        rowpack: None,
-        source: DataSource::Parquet { paths: final_paths },
+        name: plan.event_table_name.clone(), columns: event_columns, primary_key: None,
+        create_time: Some(plan.event_time_col.clone()), end_time: None, weight: None,
+        edge_table: None, rowpack: None, source: DataSource::Parquet { paths: final_paths },
         source_size: None,
         fkeys,
-        data_version: plan.table.data_version.clone(),
-        kumo_connector_id: None,
-        kumo_source_table_name: None,
-        group_by_timestamp: false,
+        data_version: plan.table.data_version.clone(), kumo_connector_id: None,
+        kumo_source_table_name: None, group_by_timestamp: false,
     }
 }
 
@@ -2729,108 +2024,47 @@ fn normalize_event_col(col: &mut ColumnSpec) {
         col.scale = None;
     }
     match col.ingested_dtype {
-        IngestedType::Timestamp => {
-            col.timestamp_format = None;
-            col.timestamp_unit = Some(TimestampUnit::Nanos);
-        }
-        IngestedType::Date => {
-            col.timestamp_format = None;
-            col.timestamp_unit = None;
-        }
+        IngestedType::Timestamp => { col.timestamp_format = None; col.timestamp_unit = Some(TimestampUnit::Nanos); }
+        IngestedType::Date => { col.timestamp_format = None; col.timestamp_unit = None; }
         _ => {}
     }
 }
 
-pub(super) fn make_sample(
-    table: &str,
-    column: Option<&str>,
-    key: Option<String>,
-    changed_at: Option<String>,
-    detail: String,
-) -> RefusalSample {
-    RefusalSample {
-        table: table.to_string(),
-        column: column.map(str::to_string),
-        key,
-        changed_at,
-        detail,
-    }
+pub(super) fn make_sample(table: &str, column: Option<&str>, key: Option<String>, changed_at: Option<String>, detail: String) -> RefusalSample {
+    RefusalSample { table: table.to_string(), column: column.map(str::to_string), key, changed_at, detail }
 }
 
-pub(super) fn record_refusal(
-    refusals: &mut BTreeMap<String, RefusalGroup>,
-    reason: &str,
-    sample: RefusalSample,
-) {
+pub(super) fn record_refusal(refusals: &mut BTreeMap<String, RefusalGroup>, reason: &str, sample: RefusalSample) {
     let group = refusals.entry(reason.to_string()).or_default();
     group.count += 1;
-    if group.samples.len() < SAMPLES {
-        group.samples.push(sample);
-    }
+    if group.samples.len() < SAMPLES { group.samples.push(sample); }
 }
 
-fn record_new_row(
-    refusals: &mut BTreeMap<String, RefusalGroup>,
-    plan: &TablePlan<'_>,
-    rec: &AuditRec,
-) {
-    let col = plan
-        .col_idx_to_mut_pos
-        .get(&(rec.col_idx as usize))
-        .map(|&pos| plan.mut_specs[pos].name.as_str());
+fn record_new_row(refusals: &mut BTreeMap<String, RefusalGroup>, plan: &TablePlan<'_>, rec: &AuditRec) {
+    let col = plan.col_idx_to_mut_pos.get(&(rec.col_idx as usize)).map(|&pos| plan.mut_specs[pos].name.as_str());
     let pk_spec = &plan.table.columns[plan.pk_idx];
-    record_refusal(
-        refusals,
-        reasons::NEW_ROW,
-        make_sample(
-            &plan.table.name,
-            col,
-            format_pk_bytes(&rec.pk_bytes, pk_spec),
-            Some(changed_at_text(rec.raw_ts_ns)),
-            "no base row has this key".into(),
-        ),
-    );
+    record_refusal(refusals, reasons::NEW_ROW, make_sample(&plan.table.name, col, format_pk_bytes(&rec.pk_bytes, pk_spec), Some(changed_at_text(rec.raw_ts_ns)), "no base row has this key".into()));
 }
 
-fn refuse_n(
-    report: &mut VersionsReport,
-    reason: &str,
-    count: u64,
-    make: impl Fn() -> RefusalSample,
-) {
-    if count == 0 {
-        return;
-    }
+fn refuse_n(report: &mut VersionsReport, reason: &str, count: u64, make: impl Fn() -> RefusalSample) {
+    if count == 0 { return; }
     report.status = VersionsStatus::Refused;
     let group = report.refusals.entry(reason.to_string()).or_default();
     group.count += count;
-    for _ in 0..SAMPLES
-        .saturating_sub(group.samples.len())
-        .min(count as usize)
-    {
-        group.samples.push(make());
-    }
+    for _ in 0..SAMPLES.saturating_sub(group.samples.len()).min(count as usize) { group.samples.push(make()); }
 }
 
-pub(super) fn merge_refusal_maps(
-    dst: &mut BTreeMap<String, RefusalGroup>,
-    src: BTreeMap<String, RefusalGroup>,
-) {
+pub(super) fn merge_refusal_maps(dst: &mut BTreeMap<String, RefusalGroup>, src: BTreeMap<String, RefusalGroup>) {
     for (reason, group) in src {
         let entry = dst.entry(reason).or_default();
         entry.count += group.count;
         for sample in group.samples {
-            if entry.samples.len() < SAMPLES {
-                entry.samples.push(sample);
-            }
+            if entry.samples.len() < SAMPLES { entry.samples.push(sample); }
         }
     }
 }
 
-pub(super) fn merge_refusals(
-    report: &mut VersionsReport,
-    part_refusals: BTreeMap<String, RefusalGroup>,
-) {
+pub(super) fn merge_refusals(report: &mut VersionsReport, part_refusals: BTreeMap<String, RefusalGroup>) {
     if !part_refusals.is_empty() {
         report.status = VersionsStatus::Refused;
         merge_refusal_maps(&mut report.refusals, part_refusals);
@@ -2877,17 +2111,12 @@ mod tests {
             io_budget,
         )?;
         assert!(compacted.len() <= io_budget.merge_fanin);
-        assert!(initial_runs[..io_budget.merge_fanin * 2]
-            .iter()
-            .all(|p| !p.exists()));
+        assert!(initial_runs[..io_budget.merge_fanin * 2].iter().all(|p| !p.exists()));
 
-        let mut stream =
-            KWayMerge::<BaseRec>::open(&compacted, TimeUnit::Seconds, io_budget, true)?;
+        let mut stream = KWayMerge::<BaseRec>::open(&compacted, TimeUnit::Seconds, io_budget, true)?;
         let mut got = Vec::new();
         while let Some(rec) = stream.next()? {
-            let CellValue::Int64(k) = rec.pk_val else {
-                panic!()
-            };
+            let CellValue::Int64(k) = rec.pk_val else { panic!() };
             got.push(k);
         }
         drop(stream);
@@ -2957,35 +2186,12 @@ mod tests {
         let mut buf = Vec::new();
         let wide_ts: i128 = i128::from(i64::MAX) + 123_456_789_000;
         let cases = [
-            (
-                vec![1u8; 8],
-                0u32,
-                500_800_000_000i128,
-                0u64,
-                None,
-                Some(""),
-            ),
-            (
-                vec![2u8; 130],
-                128u32,
-                -1_500_000_000i128,
-                16_384u64,
-                Some("before"),
-                Some("after"),
-            ),
-            (
-                vec![3u8; 16],
-                16_385u32,
-                wide_ts,
-                u64::MAX,
-                Some("wide"),
-                None,
-            ),
+            (vec![1u8; 8], 0u32, 500_800_000_000i128, 0u64, None, Some("")),
+            (vec![2u8; 130], 128u32, -1_500_000_000i128, 16_384u64, Some("before"), Some("after")),
+            (vec![3u8; 16], 16_385u32, wide_ts, u64::MAX, Some("wide"), None),
         ];
         for (pk, col_idx, raw_ts_ns, row_order, old_v, new_v) in &cases {
-            AuditRec::write_parts_bin(
-                &mut buf, pk, *col_idx, *raw_ts_ns, *row_order, *old_v, *new_v,
-            )?;
+            AuditRec::write_parts_bin(&mut buf, pk, *col_idx, *raw_ts_ns, *row_order, *old_v, *new_v)?;
         }
         let mut cur = io::Cursor::new(&buf);
         for (pk, col_idx, raw_ts_ns, row_order, old_v, new_v) in &cases {
@@ -3002,18 +2208,8 @@ mod tests {
 
         let mut base_buf = Vec::new();
         let base_cases = [
-            (
-                vec![0u8; 4],
-                CellValue::Int64(1),
-                None,
-                vec![CellValue::Utf8("a".into())],
-            ),
-            (
-                vec![9u8; 16],
-                CellValue::Utf8("k".into()),
-                Some(1_000_000_000i128),
-                vec![CellValue::Null, CellValue::Int64List(vec![1, 2, 3])],
-            ),
+            (vec![0u8; 4], CellValue::Int64(1), None, vec![CellValue::Utf8("a".into())]),
+            (vec![9u8; 16], CellValue::Utf8("k".into()), Some(1_000_000_000i128), vec![CellValue::Null, CellValue::Int64List(vec![1, 2, 3])]),
             (vec![7u8; 8], CellValue::Int64(3), Some(wide_ts), vec![]),
         ];
         for (pk, pv, ct, vals) in &base_cases {
@@ -3057,43 +2253,25 @@ mod tests {
         // Under budget -> InMem sorted stream, input stream deleted immediately.
         let p_inmem = write_stream("audit-inmem.bin", 64)?;
         let (mut s_inmem, used) = load_or_external_sort::<AuditRec>(
-            Some(p_inmem.clone()),
-            1024 * 1024,
-            dir.path(),
-            "audit",
-            0,
-            &seq,
-            TimeUnit::Seconds,
-            io_budget,
+            Some(p_inmem.clone()), 1024 * 1024, dir.path(), "audit", 0, &seq, TimeUnit::Seconds, io_budget,
         )?;
         assert!(matches!(s_inmem, SortedStream::InMem(_)));
         assert!(used > 0);
         assert!(!p_inmem.exists());
         let mut got_inmem = Vec::new();
-        while let Some(r) = s_inmem.next()? {
-            got_inmem.push(r.row_order);
-        }
+        while let Some(r) = s_inmem.next()? { got_inmem.push(r.row_order); }
         assert_eq!(got_inmem, (0..64u64).collect::<Vec<_>>());
 
         // Over budget -> External KWayMerge stream, input deleted immediately, runs deleted on drop.
         let p_ext = write_stream("audit-ext.bin", 200)?;
         let (mut s_ext, used_ext) = load_or_external_sort::<AuditRec>(
-            Some(p_ext.clone()),
-            4 * 1024,
-            dir.path(),
-            "audit",
-            1,
-            &seq,
-            TimeUnit::Seconds,
-            io_budget,
+            Some(p_ext.clone()), 4 * 1024, dir.path(), "audit", 1, &seq, TimeUnit::Seconds, io_budget,
         )?;
         assert!(matches!(s_ext, SortedStream::External(_)));
         assert_eq!(used_ext, 0);
         assert!(!p_ext.exists());
         let mut got_ext = Vec::new();
-        while let Some(r) = s_ext.next()? {
-            got_ext.push(r.row_order);
-        }
+        while let Some(r) = s_ext.next()? { got_ext.push(r.row_order); }
         drop(s_ext);
         assert_eq!(got_ext, (0..200u64).collect::<Vec<_>>());
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
@@ -3102,11 +2280,7 @@ mod tests {
 
     #[test]
     fn timeless_nat_floor_guards_subsecond_units() -> Result<()> {
-        for unit in [
-            TimestampUnit::Millis,
-            TimestampUnit::Micros,
-            TimestampUnit::Nanos,
-        ] {
+        for unit in [TimestampUnit::Millis, TimestampUnit::Micros, TimestampUnit::Nanos] {
             let floor = i64::MIN / 2 + 1;
             assert!(compute_timeless_v0_timestamp(unit, Some(floor)).is_err());
             assert_eq!(compute_timeless_v0_timestamp(unit, Some(floor + 1))?, floor);

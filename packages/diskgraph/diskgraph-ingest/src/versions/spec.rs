@@ -177,7 +177,9 @@ impl SnapshotSpec {
                 );
             }
             (None, None) => {
-                bail!("history snapshots for '{table}' need either 'snapshot_time' or 'times'");
+                bail!(
+                    "history snapshots for '{table}' need either 'snapshot_time' or 'times'"
+                );
             }
         }
         Ok(())
