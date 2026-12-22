@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::layout::{
-    EdgeListView, OffsetFileHeader, RelationLayout, DELTA_CHUNK, EDGES_FILENAME, OFFSETS_FILENAME,
+    EdgeListView, OffsetFileHeader, RelationLayout, RelationSegment, DELTA_CHUNK, EDGES_FILENAME,
+    OFFSETS_FILENAME,
 };
+use crate::weighted::{WeightedFile, WeightedRow};
 use anyhow::Result;
 use diskgraph_core::errors::DiskgraphError;
 #[cfg(unix)]
@@ -18,6 +20,7 @@ use std::sync::Arc;
 /// offsets and slicing into the edge data file.
 pub struct ShardReader {
     offsets_mmap: Mmap,
+    weighted: Option<WeightedFile>,
     edges: Mmap,
     header: OffsetFileHeader,
     header_len: usize,
@@ -66,7 +69,12 @@ impl ShardReader {
             node_data_len_bytes = header.node_data_len_bytes,
             "Shard reader opened"
         );
+        let weighted = WeightedFile::open(dir, &offsets, edges.len()).unwrap_or_else(|error| {
+            tracing::warn!(dir = %dir.display(), %error, "ignoring unusable weighted index");
+            None
+        });
         Ok(Self {
+            weighted,
             offsets_mmap: offsets,
             edges,
             header,
@@ -75,6 +83,15 @@ impl ShardReader {
             edge_count,
             has_node_data,
         })
+    }
+
+    pub fn weighted_row(&self, segment: &RelationSegment<'_>) -> Option<WeightedRow<'_>> {
+        let weighted = self.weighted.as_ref()?;
+        let offset = (segment.data.as_ptr() as usize).checked_sub(self.edges.as_ptr() as usize)?;
+        if offset.checked_add(segment.data.len())? > self.edges.len() {
+            return None;
+        }
+        weighted.row(offset, segment.count)
     }
 
     pub fn header(&self) -> &OffsetFileHeader {
@@ -128,7 +145,7 @@ impl ShardReader {
 }
 
 #[cfg(unix)]
-fn advise_random(map: &Mmap) {
+pub(crate) fn advise_random(map: &Mmap) {
     let ret = unsafe {
         madvise(
             map.as_ptr() as *mut libc::c_void,
@@ -142,7 +159,7 @@ fn advise_random(map: &Mmap) {
 }
 
 #[cfg(windows)]
-fn advise_random(_map: &Mmap) {}
+pub(crate) fn advise_random(_map: &Mmap) {}
 
 pub(crate) fn decode_offset(
     offsets: &[u8],

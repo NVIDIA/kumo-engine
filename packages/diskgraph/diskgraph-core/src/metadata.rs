@@ -138,6 +138,18 @@ pub struct EdgeSortKeyWeightMetadata {
     pub table: String,
     pub expr: String,
     pub encoding: EdgeSortKeyWeightEncoding,
+    /// Build the raw-weight sampling index for high-degree rows. Omitted when true,
+    /// so snapshots that keep the default serialize exactly as before.
+    #[serde(default = "sampling_index_default", skip_serializing_if = "is_true")]
+    pub sampling_index: bool,
+}
+
+fn sampling_index_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -174,6 +174,11 @@ class RelationSpec:
         ``Field.path``.
     :param left_table: the side a graph traversal with ``direction="forward"``
         starts from; ``"reverse"`` starts from ``right_table``.
+    :param weight: what a ``"weighted"`` `GraphSample` into the non-primary-key
+        table draws in proportion to: one of its numeric columns or an
+        arithmetic expression over them, such as ``"amount * quantity"`` or
+        ``"log(amount + 1)"`` (backtick-quote other names). DiskGraph evaluates it
+        once per row at ingest; rows whose weight is not positive are never drawn.
     """
 
     name: str
@@ -181,6 +186,7 @@ class RelationSpec:
     left_key: str
     right_table: str
     right_key: str
+    weight: str | None = None
 
 
 @dataclass(frozen=True)

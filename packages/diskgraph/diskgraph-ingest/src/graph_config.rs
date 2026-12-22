@@ -593,6 +593,19 @@ pub struct WeightSpec {
     pub expr: String,
     /// Encoding dtype: "byte", "uint16", "uint32", "float16", "float32"
     pub dtype: String,
+    /// Build the raw-weight sampling index for rows with at least 2,048 retained
+    /// edges. Set false to keep weighted sampling on the packed scan and save its
+    /// 28-36 bytes per indexed edge.
+    #[serde(default = "default_sampling_index", skip_serializing_if = "is_true")]
+    pub sampling_index: bool,
+}
+
+fn default_sampling_index() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// Direction-specific configuration for edge traversal.

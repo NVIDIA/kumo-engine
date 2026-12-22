@@ -1806,7 +1806,7 @@ impl RuntimeBatchIterator {
         for (name, plan, projection) in &self.neighborhoods {
             let result = self
                 .engine
-                .sample_runtime_neighborhood(
+                .sample_runtime_neighborhood_with_filter(
                     &self.stage_table_catalog_key,
                     root,
                     &batch.sampling.task,
@@ -1814,6 +1814,7 @@ impl RuntimeBatchIterator {
                     plan,
                     &self.flags,
                     Arc::clone(projection),
+                    self.pseudo_time.as_ref().map(PseudoTimeSeed::filter),
                 )
                 .map_err(RuntimeError::from)?;
             batch.sampling.graphs.extend(result.graphs);

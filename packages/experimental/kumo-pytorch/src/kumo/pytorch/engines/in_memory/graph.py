@@ -220,6 +220,8 @@ class InMemoryGraphSampler:
     ) -> tuple[str, list[dict[str, Any]]]:
         if traversal.strategy is None:
             raise ValueError("resolve GraphSample.strategy before sampling neighbors")
+        if traversal.strategy == "weighted":
+            raise ValueError("'weighted' graph sampling needs the DiskGraph backend")
         relation = self._relations[traversal.relation]
         if traversal.direction == "forward":
             expected, source_key = relation.left_table, relation.left_key

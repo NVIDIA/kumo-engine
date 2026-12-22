@@ -5,7 +5,7 @@
 use crate::metadata::{EdgeSortKeyMetadata, EdgeSortKeyTimestampKind, EdgeSortKeyWeightKind};
 use half::f16;
 
-type WeightDecoderFn = fn(u64) -> f32;
+type WeightDecoderFn = fn(u64) -> f64;
 
 /// Helper to decode the packed u64 sort key into its components (timestamp and weight).
 /// Optimized for high-throughput loop execution by pre-computing bitmasks and shifts.
@@ -85,9 +85,9 @@ impl SortKeyDecoder {
 
         let weight_decoder = if let Some(w) = &meta.weight {
             match w.encoding.dtype {
-                EdgeSortKeyWeightKind::Byte => decode_weight_byte,
-                EdgeSortKeyWeightKind::UInt16 => decode_weight_u16,
-                EdgeSortKeyWeightKind::UInt32 => decode_weight_u32,
+                EdgeSortKeyWeightKind::Byte
+                | EdgeSortKeyWeightKind::UInt16
+                | EdgeSortKeyWeightKind::UInt32 => decode_weight_uint,
                 EdgeSortKeyWeightKind::Float16 => decode_weight_f16,
                 EdgeSortKeyWeightKind::Float32 => decode_weight_f32,
             }
@@ -109,11 +109,34 @@ impl SortKeyDecoder {
         }
     }
 
+    /// Whether the indexed relation has a weight component, including an all-zero one.
+    pub fn has_weight(&self) -> bool {
+        self.has_weight
+    }
+
+    /// Whether the relation stores an edge timestamp.
+    pub fn has_timestamp(&self) -> bool {
+        self.has_timestamp
+    }
+
+    /// Whether descending stored keys guarantee nonincreasing decoded timestamps.
+    pub fn timestamps_follow_packed_order(&self, stored_bits: u8) -> bool {
+        !self.has_timestamp
+            || (self.ts_step >= 0
+                && u32::from(stored_bits) <= 64 - self.ts_extend_shift + u32::from(self.ts_shift))
+    }
+
+    /// Decode the packed weight without rounding UInt32 values to Float32.
+    #[inline]
+    pub fn decode_weight(&self, raw: u64) -> Option<f64> {
+        self.has_weight
+            .then(|| (self.weight_decoder)(raw & self.weight_mask))
+    }
+
     /// Unpack the timestamp and weight from the raw u64 sort key.
     /// Returns (timestamp_secs, weight_val).
     #[inline(always)]
     pub fn decode(&self, raw: u64) -> (Option<i64>, Option<f32>) {
-        let weight_raw = raw & self.weight_mask;
         let ts_raw = raw >> self.ts_shift;
 
         let timestamp = if self.has_timestamp {
@@ -140,35 +163,21 @@ impl SortKeyDecoder {
             None
         };
 
-        let weight = if self.has_weight {
-            Some((self.weight_decoder)(weight_raw))
-        } else {
-            None
-        };
-
-        (timestamp, weight)
+        (timestamp, self.decode_weight(raw).map(|w| w as f32))
     }
 }
 
 // --- Weight Decoder Implementations ---
 
-fn decode_weight_noop(_raw: u64) -> f32 {
+fn decode_weight_noop(_raw: u64) -> f64 {
     0.0
 }
 
-fn decode_weight_byte(raw: u64) -> f32 {
-    raw as f32
+fn decode_weight_uint(raw: u64) -> f64 {
+    raw as f64
 }
 
-fn decode_weight_u16(raw: u64) -> f32 {
-    raw as f32
-}
-
-fn decode_weight_u32(raw: u64) -> f32 {
-    raw as f32
-}
-
-fn decode_weight_f32(raw: u64) -> f32 {
+fn decode_weight_f32(raw: u64) -> f64 {
     let bits = raw as u32;
     // Inverse of ordered_f32_bits:
     // if top bit is 1 (was positive): bits ^ 0x8000_0000
@@ -178,17 +187,17 @@ fn decode_weight_f32(raw: u64) -> f32 {
     } else {
         !bits
     };
-    f32::from_bits(decoded_bits)
+    f64::from(f32::from_bits(decoded_bits))
 }
 
-fn decode_weight_f16(raw: u64) -> f32 {
+fn decode_weight_f16(raw: u64) -> f64 {
     let bits = raw as u16;
     let decoded_bits = if bits & 0x8000 != 0 {
         bits ^ 0x8000
     } else {
         !bits
     };
-    f16::from_bits(decoded_bits).to_f32()
+    f16::from_bits(decoded_bits).to_f64()
 }
 
 /// Encode a signed integer into an unsigned integer that preserves sort order.
@@ -345,6 +354,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
 
@@ -425,6 +435,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -486,6 +497,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::UInt16,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -493,6 +505,15 @@ mod tests {
         let (ts, w) = decoder.decode(val as u64);
         assert_eq!(ts, None);
         assert_eq!(w, Some(60000.0));
+
+        let mut meta_u32 = meta;
+        meta_u32.width_bits = 32;
+        meta_u32.weight.as_mut().unwrap().encoding.dtype = EdgeSortKeyWeightKind::UInt32;
+        let decoder_u32 = SortKeyDecoder::new(&meta_u32);
+        assert_eq!(
+            decoder_u32.decode_weight(0x1234_0100_0001),
+            Some(16_777_217.0)
+        );
 
         // Test Float16 Weight
         let meta_f16 = EdgeSortKeyMetadata {
@@ -504,6 +525,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float16,
                 },
+                sampling_index: true,
             }),
         };
         let decoder_f16 = SortKeyDecoder::new(&meta_f16);
@@ -554,7 +576,7 @@ mod tests {
     #[test]
     fn test_tight_packing() {
         // 8-bit TS + 8-bit Weight
-        let meta = EdgeSortKeyMetadata {
+        let mut meta = EdgeSortKeyMetadata {
             width_bits: 16,
             timestamp: Some(EdgeSortKeyTimestampMetadata {
                 table: "t".into(),
@@ -571,6 +593,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Byte,
                 },
+                sampling_index: true,
             }),
         };
         let decoder = SortKeyDecoder::new(&meta);
@@ -593,6 +616,12 @@ mod tests {
 
         assert_eq!(ts, Some(-5));
         assert_eq!(w, Some(255.0));
+
+        assert!(decoder.timestamps_follow_packed_order(16));
+        assert!(!decoder.timestamps_follow_packed_order(24));
+        assert!(decoder.decode(0x10101).0 < decoder.decode(0x0ff01).0);
+        meta.timestamp.as_mut().unwrap().encoding.step = -1;
+        assert!(!SortKeyDecoder::new(&meta).timestamps_follow_packed_order(16));
     }
 
     // --- SortKeyEncoder tests ---
@@ -646,6 +675,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Float32,
                 },
+                sampling_index: true,
             }),
         };
         let encoder = SortKeyEncoder::new(&meta);
@@ -820,6 +850,7 @@ mod tests {
                 encoding: EdgeSortKeyWeightEncoding {
                     dtype: EdgeSortKeyWeightKind::Byte,
                 },
+                sampling_index: true,
             }),
         };
         let encoder = SortKeyEncoder::new(&meta);

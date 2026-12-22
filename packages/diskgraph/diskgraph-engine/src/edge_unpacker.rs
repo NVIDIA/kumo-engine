@@ -5,6 +5,7 @@
 use diskgraph_index::layout::RelationLayout;
 
 /// Optimized helper to unpack edges from a binary blob.
+#[derive(Clone)]
 pub struct EdgeUnpacker<'a> {
     ptr: *const u8,
     end: *const u8,
@@ -50,7 +51,7 @@ impl<'a> EdgeUnpacker<'a> {
             // alongside, so the key is unconditionally 0.
             let sort_key_shift_safe = self.dst_bits < 64;
             while n < count && unsafe { self.ptr.add(self.entry_bytes) <= self.end } {
-                let raw = unsafe { read_u64_partial(self.ptr, self.entry_bytes) };
+                let raw = unsafe { read_u64_partial(self.ptr, self.entry_bytes, self.end) };
 
                 unsafe {
                     *dst_out.get_unchecked_mut(n) = raw & self.dst_mask;
@@ -67,7 +68,7 @@ impl<'a> EdgeUnpacker<'a> {
         } else {
             // Fallback for > 64 bit entries (rare)
             while n < count && unsafe { self.ptr.add(self.entry_bytes) <= self.end } {
-                let raw = unsafe { read_u128_partial(self.ptr, self.entry_bytes) };
+                let raw = unsafe { read_u128_partial(self.ptr, self.entry_bytes, self.end) };
 
                 unsafe {
                     *dst_out.get_unchecked_mut(n) = (raw & self.dst_mask as u128) as u64;
@@ -111,9 +112,10 @@ impl<'a> EdgeUnpacker<'a> {
                 if self.dst_bits >= 64 {
                     return 0;
                 }
-                (read_u64_partial(ptr, self.entry_bytes) >> self.dst_bits) & self.sort_key_mask
+                (read_u64_partial(ptr, self.entry_bytes, self.end) >> self.dst_bits)
+                    & self.sort_key_mask
             } else {
-                ((read_u128_partial(ptr, self.entry_bytes) >> self.dst_bits)
+                ((read_u128_partial(ptr, self.entry_bytes, self.end) >> self.dst_bits)
                     & self.sort_key_mask as u128) as u64
             }
         }
@@ -133,19 +135,40 @@ impl<'a> EdgeUnpacker<'a> {
     }
 }
 
-// Unsafe helper: reads 1..8 bytes into u64.
-// Assumes ptr is valid for `len` bytes.
+// The partial reads below run once per decoded edge. A zeroed buffer filled by a
+// variable-length copy can compile to `memset` and `memcpy` library calls per
+// entry, depending on how the caller was inlined. When a full word fits before
+// `end`, one unaligned load and a mask read the same bytes without either call.
+
+// Unsafe helper: reads `len` (at most 8) little-endian bytes into u64.
+// Assumes ptr is valid for `len` bytes and `ptr..end` is one readable slice.
 #[inline(always)]
-unsafe fn read_u64_partial(ptr: *const u8, len: usize) -> u64 {
+unsafe fn read_u64_partial(ptr: *const u8, len: usize, end: *const u8) -> u64 {
+    if (end as usize).wrapping_sub(ptr as usize) >= 8 {
+        let mask = if len >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (8 * len)) - 1
+        };
+        return u64::from_le_bytes(ptr.cast::<[u8; 8]>().read_unaligned()) & mask;
+    }
     let mut buf = [0u8; 8];
-    // For small constant lens (common in graphs), compiler optimizes this memcpy
     std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len);
     u64::from_le_bytes(buf)
 }
 
-// Unsafe helper: reads 1..16 bytes into u128.
+// Unsafe helper: reads `len` (at most 16) little-endian bytes into u128.
+// Assumes ptr is valid for `len` bytes and `ptr..end` is one readable slice.
 #[inline(always)]
-unsafe fn read_u128_partial(ptr: *const u8, len: usize) -> u128 {
+unsafe fn read_u128_partial(ptr: *const u8, len: usize, end: *const u8) -> u128 {
+    if (end as usize).wrapping_sub(ptr as usize) >= 16 {
+        let mask = if len >= 16 {
+            u128::MAX
+        } else {
+            (1u128 << (8 * len)) - 1
+        };
+        return u128::from_le_bytes(ptr.cast::<[u8; 16]>().read_unaligned()) & mask;
+    }
     let mut buf = [0u8; 16];
     std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), len);
     u128::from_le_bytes(buf)
@@ -155,6 +178,62 @@ unsafe fn read_u128_partial(ptr: *const u8, len: usize) -> u128 {
 mod tests {
     use super::*;
     use diskgraph_index::layout::RelationLayout;
+
+    #[test]
+    fn every_entry_width_decodes_with_word_loads_and_the_tail_copy() {
+        // Neighboring entries hold nonzero bytes that a word load also reads.
+        // The last entries of each slice are too close to its end for a word
+        // load and take the copy, so both paths are compared with the values.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state
+        };
+        let mask = |bits: u8| {
+            if bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << bits) - 1
+            }
+        };
+        for entry_bytes in 1..=16usize {
+            let total = 8 * entry_bytes as u32;
+            let dst_bits = (total / 2).clamp(1, 63) as u8;
+            let key_bits = (total - u32::from(dst_bits)).min(64) as u8;
+            let layout = RelationLayout {
+                relation_id: 0,
+                dst_bits,
+                dst_mask: mask(dst_bits),
+                dest_sort_key_bits: Some(key_bits),
+                dest_sort_key_mask: Some(mask(key_bits)),
+                entry_bytes,
+            };
+            let expected: Vec<(u64, u64)> = (0..7)
+                .map(|_| (next() & mask(dst_bits), next() & mask(key_bits)))
+                .collect();
+            let mut data = Vec::new();
+            for &(dst, key) in &expected {
+                let packed = u128::from(dst) | (u128::from(key) << dst_bits);
+                data.extend_from_slice(&packed.to_le_bytes()[..entry_bytes]);
+            }
+            let mut unpacker = EdgeUnpacker::new(&data, &layout);
+            for (i, &(_, key)) in expected.iter().enumerate() {
+                assert_eq!(unpacker.key_at(i), key, "key_at, {entry_bytes} bytes");
+            }
+            let (mut dsts, mut keys) = ([0u64; 3], [0u64; 3]);
+            let mut decoded = Vec::new();
+            loop {
+                let n = unpacker.unpack_batch(&mut dsts, &mut keys);
+                if n == 0 {
+                    break;
+                }
+                decoded.extend(dsts[..n].iter().copied().zip(keys[..n].iter().copied()));
+            }
+            assert_eq!(decoded, expected, "unpack_batch, {entry_bytes} bytes");
+        }
+    }
 
     #[test]
     fn test_unpack_batch() {

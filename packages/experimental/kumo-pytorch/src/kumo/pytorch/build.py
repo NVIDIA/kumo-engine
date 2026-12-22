@@ -30,6 +30,7 @@ from kumo.pytorch.contract.sample import (
     Rows,
     SampleSpec,
     SummaryOperation,
+    TimeDecay,
     TimeWindow,
 )
 from kumo.pytorch.contract.schema import (
@@ -341,9 +342,10 @@ class Hop:
 
     link: Link
     fanout: int
-    strategy: Literal["recent", "uniform"] | None = None
+    strategy: Literal["recent", "uniform", "weighted"] | None = None
     direction: Literal["forward", "reverse"] = "forward"
     time: str | None = None
+    decay: TimeDecay | None = None
 
     def lower(self) -> GraphSample:
         """The equivalent `GraphSample`."""
@@ -353,6 +355,7 @@ class Hop:
             direction=self.direction,
             strategy=self.strategy,
             time_column=self.time,
+            decay=self.decay,
         )
 
 

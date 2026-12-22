@@ -952,6 +952,7 @@ fn indexed_time_range_accepts_production_encoded_in_window_rows() {
                             encoding: EdgeSortKeyWeightEncoding {
                                 dtype: EdgeSortKeyWeightKind::Float32,
                             },
+                            sampling_index: true,
                         }),
                     };
                     let filter = IndexedTimeRange::matching(
