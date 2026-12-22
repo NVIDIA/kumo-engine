@@ -64,11 +64,12 @@ def test_fetch_features_across_offset_chunks(
     # Readers discover the layout even when the process would build the other one.
     monkeypatch.setenv("DISKGRAPH_INDEX_LAYOUT", "fused" if split else "split")
 
-    dg = diskgraph_py.SamplerEngine(str(index))
+    dg = diskgraph_py.SamplerEngine(str(index), num_threads=4)
     req = [{"node_type": "items", "node_ids": ids, "feature_names": []}]
-    rows = pa.Table.from_batches(
-        [e["batch"] for e in dg.fetch_features(req) if e["type"] == "feature"]
-    ).to_pylist()
+    batches = [e["batch"] for e in dg.fetch_features(req) if e["type"] == "feature"]
+    # Separate features can use all four workers even below 2,048 nodes.
+    assert [len(batch) for batch in batches] == ([128] * 7 + [104] if split else [NUM_ITEMS])
+    rows = pa.Table.from_batches(batches).to_pylist()
     assert len(rows) == NUM_ITEMS
     for row in rows:
         assert row["score"] == row["item_id"] * 3 + 1

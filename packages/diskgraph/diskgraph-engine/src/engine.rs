@@ -2480,7 +2480,17 @@ impl DiskGraphEngine {
         let num_nodes = node_ids.len();
         let num_cores = self.thread_pool.current_num_threads();
         let ideal_chunks = num_cores * 2;
-        let chunk_size = (num_nodes / ideal_chunks).clamp(2048, 64_000);
+        // Traversal doesn't warm separate feature pages. Aim for two jobs per
+        // worker, but avoid the cost of building many tiny Arrow batches.
+        let chunk_size = if num_cores > 1
+            && shards
+                .first()
+                .is_some_and(|s| s.reader.has_separate_features())
+        {
+            num_nodes.div_ceil(ideal_chunks).clamp(128, 64_000)
+        } else {
+            (num_nodes / ideal_chunks).clamp(2048, 64_000)
+        };
         let chunks: Vec<_> = node_ids.chunks(chunk_size).collect();
 
         let results: Vec<Result<arrow_array::RecordBatch>> = self.thread_pool.install(|| chunks
