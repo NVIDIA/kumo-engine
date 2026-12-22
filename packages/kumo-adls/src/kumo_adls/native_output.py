@@ -93,6 +93,14 @@ class NativeOutputHandler(FSSpecHandler):
                 self.output_filesystem = self.output_factory()
         return self.output_filesystem
 
+    # FSSpecHandler deletes through fsspec's `rm`, which expands glob
+    # characters: `out[1]` would also match `out1`.
+    def delete_dir(self, path):
+        self.fs.rmdir(path)
+
+    def delete_file(self, path):
+        self.fs.rm_file(path)
+
     def create_dir(self, path, recursive):
         self.fs._address(path)
         # Native Blob uploads handle parents; shared preparation only needs

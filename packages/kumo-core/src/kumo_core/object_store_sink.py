@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Tuple
 
 import pandas as pd
 from kumoapi.jobs import WriteMode
@@ -19,7 +19,10 @@ from kumoapi.plugin import (
     PublishedModel,
     SourceConnector,
 )
-from pyarrow.fs import FileSystem
+from pyarrow.fs import FileInfo, FileSystem
+
+if TYPE_CHECKING:
+    from kumo_core.artifact_export import Occupant
 
 _CHUNK = 8 * 1024 * 1024
 _LOG = logging.getLogger(__name__)
@@ -94,6 +97,8 @@ def file_sizes(filesystem: FileSystem, directory: str) -> dict[str, int]:
 class ObjectStoreSinkBackend(ABC):
     scheme: str
     provider: str
+    #: ``write_files`` takes ``replace``.
+    supports_replace = True
 
     @abstractmethod
     def _destination(self, connector: SourceConnector,
@@ -158,14 +163,20 @@ class ObjectStoreSinkBackend(ABC):
     def write_files(self, connector, table_name, files,
                     write_mode=WriteMode.OVERWRITE, project_id=None, *,
                     export_id=None, extra_columns=None,
-                    sidecars: Mapping[str, bytes] = {}):
-        """Export selected Parquet without collecting their rows."""
+                    sidecars: Mapping[str, bytes] = {}, replace=False):
+        """Export selected Parquet without collecting their rows.
+
+        A directory holding files Kumo didn't write is refused. One holding
+        an earlier Kumo export is refused too, unless ``replace`` deletes its
+        entries first.
+        """
         del project_id
         if write_mode is not WriteMode.OVERWRITE:
             raise NotImplementedError(
                 'Object-store artifact output does not support APPEND')
         from kumo_core.artifact_export import (
             ArtifactDestinationConflict,
+            Occupant,
             export_selected_files,
         )
         from kumo_core.sources import layout
@@ -175,29 +186,68 @@ class ObjectStoreSinkBackend(ABC):
             _LOG.info('%s already holds a complete copy of export %s; reused '
                       'it', path, export_id)
             return self._uri(f'{path.rstrip("/")}/')
+        identity = export_id or str(files)
+        if path.endswith('/') or len(files) > 1:
+            occupant = self._admit(connector, table_name, filesystem, path,
+                                   identity, replace=replace)
+            if replace and occupant is Occupant.EARLIER_EXPORT:
+                _clear(filesystem, path.rstrip('/'))
         storage = _ArrowExportFiles(filesystem, extra_columns)
         try:
             _, output = export_selected_files(
-                files, path, fs=storage, identity=export_id or str(files),
-                file_type=kind, convert_csv=storage.convert_csv,
-                sidecars=sidecars)
+                files, path, fs=storage, identity=identity, file_type=kind,
+                convert_csv=storage.convert_csv, sidecars=sidecars)
         except ArtifactDestinationConflict:
             raise self._conflict(path, '') from None
         return self._uri(output)
 
-    def preflight_write_files(self, connector, table_name, write_mode=None):
-        if write_mode is WriteMode.OVERWRITE or not table_name.endswith('/'):
+    def preflight_write_files(self, connector, table_name, write_mode=None,
+                              *, export_id=None):
+        """Refuse, before any work, a directory this export may not use."""
+        if not table_name.endswith('/'):
             return
         filesystem, path = self._destination(connector, table_name)
-        self._require_empty_destination(filesystem, path)
+        self._check_directory(connector, table_name, filesystem, path,
+                              write_mode, export_id)
 
-    def _require_empty_destination(self, filesystem: FileSystem,
-                                   path: str) -> None:
-        from pyarrow.fs import FileSelector
+    def _check_directory(self, connector, table_name, filesystem, path,
+                         write_mode, export_id) -> None:
+        from kumo_core.artifact_export import Occupant
 
-        if filesystem.get_file_info(
-                FileSelector(path.rstrip('/'), allow_not_found=True)):
-            raise self._conflict(path)
+        replace = write_mode is WriteMode.OVERWRITE
+        occupant = self._admit(connector, table_name, filesystem, path,
+                               export_id, replace=replace)
+        if occupant is Occupant.EARLIER_EXPORT:
+            if not replace:
+                raise self._conflict(path)
+            # Refuse now a folder the writer's clear would refuse.
+            _deletions(filesystem, path.rstrip('/'))
+
+    def _admit(self, connector, table_name, filesystem, path, identity, *,
+               replace):
+        """Return the occupant of directory ``path``, refusing files Kumo
+        didn't write, and a storage root that ``replace`` would empty."""
+        from kumo_core.artifact_export import (
+            ArtifactDestinationConflict,
+            Occupant,
+            foreign_files_conflict,
+        )
+
+        occupant = export_occupant(filesystem, path, identity)
+        uri = f"{self._uri(path.rstrip('/'))}/"
+        if occupant is Occupant.FOREIGN:
+            raise foreign_files_conflict(uri, table_name)
+        if (occupant is Occupant.EARLIER_EXPORT and replace
+                and self._storage_root(connector, path)):
+            raise ArtifactDestinationConflict(
+                f"Output directory '{uri}' is a storage root, which an export "
+                "never replaces. Export to a folder below it.")
+        return occupant
+
+    def _storage_root(self, connector, path: str) -> bool:
+        """Whether ``path`` is a whole bucket or container."""
+        del connector
+        return posixpath.dirname(path.rstrip('/')) in ('', '/')
 
     def _conflict(
         self, path: str,
@@ -415,6 +465,84 @@ def _marker(export_id: Optional[str]) -> Optional[str]:
     return export_marker(export_id)
 
 
+def export_occupant(filesystem: FileSystem, path: str,
+                    identity: Optional[str]) -> 'Occupant':
+    """The occupant of directory ``path``, as :func:`directory_occupant`."""
+    from kumo_core.artifact_export import directory_occupant
+
+    return directory_occupant(f"{path.rstrip('/')}/",
+                              fs=_ArrowExportFiles(filesystem, None),
+                              identity=identity)
+
+
+def _entries(filesystem: FileSystem, directory: str) -> List[FileInfo]:
+    """What ``directory`` holds, as occupancy and replacement both see it.
+
+    GCS shows a folder that has no folder object only in a recursive
+    listing, so there every object below ``directory`` is listed. A chunked
+    store is listed raw: its selector hides an unfinished chunk group, and a
+    volume's listing hides an empty folder.
+    """
+    from pyarrow.fs import FileSelector, FileType
+
+    if _chunked(filesystem):
+        return [
+            FileInfo(path, FileType.Directory if folder else FileType.File)
+            for path, folder in filesystem.handler.raw_entries(directory)
+        ]
+    return filesystem.get_file_info(
+        FileSelector(directory, allow_not_found=True,
+                     recursive=filesystem.type_name == 'gcs'))
+
+
+def _deletions(filesystem: FileSystem,
+               directory: str) -> List[Tuple[str, bool]]:
+    """``(path, is_folder)`` for each entry :func:`_clear` deletes, in order.
+
+    ``_SUCCESS`` comes first and the folder's own marker last, so a clear
+    that fails partway leaves an unpublished folder that is still Kumo's to
+    replace. Files precede folders, and deeper folders shallower ones, so a
+    file and a folder sharing a name are both deleted. An entry that isn't a
+    path below ``directory``, such as the folder itself that S3 lists for a
+    key like ``out//x``, raises before anything is deleted.
+    """
+    from kumo_core.artifact_export import EXPORT_MARKER_NAME
+    from pyarrow.fs import FileType
+
+    base = _posix(filesystem, directory).rstrip('/') + '/'
+    plan = []
+    for entry in _entries(filesystem, directory):
+        path = _posix(filesystem, entry.path)
+        relative = path[len(base):] if path.startswith(base) else ''
+        if '' in relative.split('/'):
+            raise OSError(f"Listing '{directory}' returned '{entry.path}', "
+                          'which is not a path below it; nothing was deleted.')
+        folder = entry.type is FileType.Directory
+        plan.append(((relative != '_SUCCESS', relative == EXPORT_MARKER_NAME,
+                      folder, -relative.count('/')), entry.path, folder))
+    return [(path, folder) for _, path, folder in sorted(plan)]
+
+
+def _clear(filesystem: FileSystem, directory: str) -> None:
+    """Delete everything listed in ``directory`` by its exact path, keeping
+    the directory itself: a pattern-matching delete can reach a sibling."""
+    for path, folder in _deletions(filesystem, directory):
+        if folder:
+            # Arrow's recursive S3 delete misses a key that ends in '/' and
+            # holds data. No export writes one, and the leftover key only
+            # makes the folder refused as foreign, so it isn't handled.
+            filesystem.delete_dir(path)
+        else:
+            filesystem.delete_file(path)
+
+
+def _posix(filesystem: FileSystem, path: str) -> str:
+    # Arrow lists local Windows paths with forward slashes.
+    if filesystem.type_name != 'local':
+        return path
+    return path.replace(os.sep, '/')
+
+
 class _ArrowExportFiles:
     """Adapt authenticated Arrow output to the shared hosted export operation."""
     def __init__(self, filesystem, extra_columns):
@@ -423,6 +551,11 @@ class _ArrowExportFiles:
 
     def exists(self, path):
         from pyarrow.fs import FileType
+        if path.endswith('/'):
+            # A folder exists when its listing has entries: a chunked store
+            # infers a folder from the files below it, and GCS reports a
+            # folder it may not list as missing, where the listing raises.
+            return bool(self.listdir(path, 1))
         return self.filesystem.get_file_info(path).type is not FileType.NotFound
 
     def isdir(self, path):
@@ -430,10 +563,8 @@ class _ArrowExportFiles:
         return self.filesystem.get_file_info(path).type is FileType.Directory
 
     def listdir(self, path, max_items=None):
-        from pyarrow.fs import FileSelector
-        entries = self.filesystem.get_file_info(
-            FileSelector(path, allow_not_found=True))
-        return [entry.path for entry in entries[:max_items]]
+        return [entry.path for entry in _entries(self.filesystem, path)
+                [:max_items]]
 
     def read_text(self, path):
         with self.filesystem.open_input_stream(path) as reader:
@@ -501,9 +632,16 @@ class FilesystemSink(ObjectStoreSinkBackend):
     def _uri(self, path: str) -> str:
         return path
 
+    def _storage_root(self, connector, path: str) -> bool:
+        # A stage or volume root has no parent the sink holds files in.
+        return not self._sink.holds_files(
+            connector, posixpath.dirname(path.rstrip('/')))
+
 
 class FileStoreRouting:
     """Routes ``holds_files`` paths to :class:`FilesystemSink`."""
+    supports_replace = True
+
     def _route(self, connector, path, method):
         if path is not None and self.holds_files(connector, path):
             return FilesystemSink(self)
@@ -522,10 +660,13 @@ class FileStoreRouting:
 
     def write_files(self, connector, table_name, files,
                     write_mode=WriteMode.OVERWRITE, project_id=None, *,
-                    export_id=None, extra_columns=None, sidecars={}):
+                    export_id=None, extra_columns=None, sidecars={},
+                    replace=False):
         sink = self._route(connector, table_name, 'write_files')
-        files_only = {'sidecars': sidecars} if isinstance(
-            sink, FilesystemSink) else {}
+        files_only = {
+            'sidecars': sidecars,
+            'replace': replace
+        } if isinstance(sink, FilesystemSink) else {}
         return sink.write_files(
             connector, table_name, files, write_mode, project_id,
             export_id=export_id, extra_columns=extra_columns, **files_only)
@@ -545,7 +686,8 @@ class FileStoreRouting:
         return sink.fetch_model(connector, local_dir, path=path,
                                 location=location, project_id=project_id)
 
-    def preflight_write_files(self, connector, table_name, write_mode=None):
+    def preflight_write_files(self, connector, table_name, write_mode=None,
+                              *, export_id=None):
         if self.holds_files(connector, table_name):
             FilesystemSink(self).preflight_write_files(
-                connector, table_name, write_mode)
+                connector, table_name, write_mode, export_id=export_id)

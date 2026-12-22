@@ -11,7 +11,7 @@ import posixpath
 import queue
 import threading
 from contextlib import contextmanager
-from typing import Any, BinaryIO, Dict, Iterator, Optional
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote
 
 from databricks.sdk import WorkspaceClient
@@ -91,6 +91,18 @@ class VolumeHandler(ChunkedFileHandler):
             else:
                 found[path] = int(entry.file_size)
         return found
+
+    def raw_entries(self, directory: str) -> List[Tuple[str, bool]]:
+        # Listed directly: `_list` drops empty folders.
+        with _translated(directory):
+            try:
+                entries = list(
+                    self._client.files.list_directory_contents(
+                        directory.rstrip('/')))
+            except NotFound:
+                return []
+        return [(entry.path.rstrip('/'), bool(entry.is_directory))
+                for entry in entries]
 
     def _put(self, local: str, path: str) -> None:
         with _translated(path), open(local, 'rb') as contents:
