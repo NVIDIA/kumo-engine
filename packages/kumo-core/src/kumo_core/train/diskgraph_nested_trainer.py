@@ -1405,6 +1405,7 @@ class DiskgraphNestedTrainer(Trainer):
         task_manifest: DiskgraphTaskManifest | None = None,
         binary_labels: bool = True,
         prediction_counts: Counts | None = None,
+        removal_capture: dict[str, Any] | None = None,
     ) -> PredOutput:
         """TT-NG batch prediction over the wheel-backed predict stage.
 
@@ -1474,6 +1475,9 @@ class DiskgraphNestedTrainer(Trainer):
         output_partition_ids = output_partition_ids or [partition_id]
 
         callbacks = []
+        if removal_capture is not None:
+            from kumo_core.explain.removal_capture import RemovalCapture
+            callbacks.append(RemovalCapture(**removal_capture))
         if progress_log_dir is not None:
             callbacks.append(
                 PredictionProgressLogger(
@@ -1674,6 +1678,9 @@ class DiskgraphNestedTrainer(Trainer):
                                 name,
                                 pa.array(probabilities[:, index], from_pandas=True),
                             )
+
+            if removal_capture is not None and emit_predictions:
+                table = table.append_column('prediction_id', pa.array(prediction['prediction_id']))
 
             embedding = None
             if emit_embeddings:

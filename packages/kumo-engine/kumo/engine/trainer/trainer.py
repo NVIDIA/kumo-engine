@@ -11,6 +11,7 @@ import logging
 import os
 import platform
 import shutil
+import sys
 import time
 import warnings
 from dataclasses import dataclass, field, replace
@@ -125,6 +126,7 @@ from kumo.engine.graph import (
 )
 from kumo.engine.pquery.prediction_table import PredictionTable
 from kumo.engine.pquery.training_table import TrainingTable
+from kumo.engine.removals import RecordRemovalError, RemovalEvidence
 from kumo.engine.trainer import _run_manifest
 from kumo.engine.trainer._provenance import (
     FitRecord,
@@ -367,6 +369,10 @@ class PredictionResult:
 
     explanations: PredictionExplanations = field(
         default_factory=PredictionExplanations.unavailable)
+
+    removal_evidence: 'RemovalEvidence | None' = field(default=None,
+                                                       compare=False,
+                                                       repr=False)
 
     def visualize(self) -> 'PredictionExplainabilityView':
         """Display retained batch cohorts and subgraphs without running
@@ -1665,6 +1671,7 @@ class Trainer:
         prediction_table: Optional[PredictionTable] = None,
         mlops: Optional[Any] = None,
         explanations: bool | PredictionExplanationOptions = False,
+        retain_removal_inputs: bool = False,
     ) -> PredictionResult:
         r"""Score a snapshot and return durable file-backed results.
 
@@ -1707,6 +1714,10 @@ class Trainer:
 
         Omitted arguments fall back to the bundle's :attr:`scoring_defaults`.
 
+        ``retain_removal_inputs=True`` captures the actual sampled inputs for
+        binary CPU predictions, one seed per batch, in ``result.removal_evidence``.
+        It does not compute gradients or request explanation replay.
+
         ``explanations=True`` replays a bounded sample of these prediction
         inputs to generate column cohorts and sampled graphs when supported.
         The optional replay adds computation. Its failure leaves predictions
@@ -1717,6 +1728,16 @@ class Trainer:
 
         With MLOps on, the run is stored under ``predictions/<id>/``.
         """
+        if type(retain_removal_inputs) is not bool:
+            raise TypeError('retain_removal_inputs must be a boolean')
+        if retain_removal_inputs:
+            import torch
+            if (sys.platform != 'linux' or self._accelerator != 'cpu'
+                    or num_workers != 1 or torch.get_num_threads() != 1):
+                raise RecordRemovalError(
+                    'unsupported_runtime',
+                    'Record removal retention requires Linux, accelerator=cpu, '
+                    'num_workers=1 and one Torch thread')
         if not isinstance(explanations, (bool, PredictionExplanationOptions)):
             raise ValueError('explanations must be a boolean or '
                              'PredictionExplanationOptions')
@@ -1758,10 +1779,10 @@ class Trainer:
             return self._predict(
                 table, snapshot=snapshot, output_config=output_config,
                 num_classes_to_return=num_classes_to_return,
-                num_workers=num_workers,
-                binary_classification_threshold=(
-                    binary_classification_threshold),
-                settings=settings, explanations=explanations)
+                num_workers=num_workers, binary_classification_threshold=(
+                    binary_classification_threshold), settings=settings,
+                explanations=explanations,
+                retain_removal_inputs=retain_removal_inputs)
 
     def _prediction_table(self, snapshot: GraphSnapshot,
                           entities: Optional[SourceTable],
@@ -1806,6 +1827,7 @@ class Trainer:
         settings: Optional[Any] = None,
         extra_fields: Sequence[str] = (),
         explanations: bool | PredictionExplanationOptions = False,
+        retain_removal_inputs: bool = False,
     ) -> PredictionResult:
         from kumo_core.pquery import normalize_graph, parse_and_validate_query
         from kumo_core.prediction import score_prediction
@@ -1817,6 +1839,13 @@ class Trainer:
         from kumo_core.types import TaskType
 
         from kumo.engine.trainer._provenance import count_edges
+
+        from kumo.engine._compute_cluster import compute_cluster
+        cluster = compute_cluster()
+        if retain_removal_inputs and cluster is not None:
+            raise RecordRemovalError(
+                'unsupported_runtime',
+                'Record removal retention requires local sampling')
 
         training_result = self._fitted('predict')
         enabled = bool(explanations)
@@ -1840,6 +1869,9 @@ class Trainer:
                 prediction_table.query,
                 graph_config,
             ))
+        if retain_removal_inputs and task_type is not TaskType.BINARY_CLASSIFICATION:
+            raise ValueError(
+                'Record removal retention requires binary node classification')
         threshold = (None if binary_classification_threshold is None
                      and task_type is TaskType.BINARY_CLASSIFICATION else
                      resolve_classification_threshold(
@@ -1848,6 +1880,9 @@ class Trainer:
         artifact_type = (PredictionArtifactType.PREDICTIONS
                          if PredictionArtifactType.PREDICTIONS in artifacts else
                          PredictionArtifactType.EMBEDDINGS)
+        if retain_removal_inputs and PredictionArtifactType.PREDICTIONS not in artifacts:
+            raise ValueError(
+                'Record removal retention requires prediction outputs')
         native_graph = normalize_graph(graph_config)
         parsed = (parse_and_validate_query(
             prediction_table.query,
@@ -1921,11 +1956,16 @@ class Trainer:
             encoders=encoders,
             accelerator=self._accelerator,
             count_edges=count_edges(training_result.manifest, task_type),
+            removal_capture_root=(str(run_dir / 'removal_inputs')
+                                  if retain_removal_inputs else None),
         )
 
-        result = PredictionResult(selection, artifact_type,
-                                  explanations=PredictionExplanations.from_run(
-                                      run_dir))
+        from kumo.engine.removals import RemovalEvidence
+        retained = (RemovalEvidence.load(run_dir / 'removal_inputs')
+                    if retain_removal_inputs else None)
+        result = PredictionResult(
+            selection, artifact_type, removal_evidence=retained,
+            explanations=PredictionExplanations.from_run(run_dir))
         manifest = _run_manifest.start(
             result=result, trainer=self, snapshot=snapshot,
             prediction_table=prediction_table,
