@@ -322,6 +322,22 @@ fn check_model(ticks: &[i64]) {
     }
     let past = shard.row(&table.decoder, 3, m as u32 + 1, &rows[m], &mut out);
     assert!(past.is_err());
+    let all: Vec<u32> = (0..=m as u32).collect();
+    let every_other: Vec<u32> = all.iter().copied().step_by(2).collect();
+    for wanted in [&all[..], &all[m / 2..], &every_other[..]] {
+        let mut out = vec![7];
+        let mut ranges = Vec::new();
+        shard
+            .rows(&table.decoder, 3, wanted, &rows[m], &mut out, |range| {
+                ranges.push(range)
+            })
+            .unwrap();
+        let got: Vec<&[u8]> = ranges.iter().map(|range| &out[range.clone()]).collect();
+        let want: Vec<&[u8]> = wanted.iter().map(|&v| &rows[m - v as usize][..]).collect();
+        assert_eq!(got, want, "versions {wanted:?}");
+    }
+    let unsorted = shard.rows(&table.decoder, 3, &[2, 1], &rows[m], &mut out, |_| {});
+    assert!(unsorted.is_err());
 }
 
 #[test]

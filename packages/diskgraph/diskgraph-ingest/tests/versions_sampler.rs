@@ -371,6 +371,53 @@ fn relation(engine: &DiskGraphEngine, src: &str, dst: &str) -> String {
     found.unwrap().name
 }
 
+fn build_history(
+    index: &Path,
+    table: &str,
+    key: i64,
+    changes: &[(&str, &str, &str, i64)],
+) -> Result<()> {
+    let path = index.with_file_name("audit.parquet");
+    write_parquet(
+        &path,
+        vec![
+            (
+                "key",
+                Arc::new(Int64Array::from(vec![key; changes.len()])) as ArrayRef,
+            ),
+            (
+                "column_name",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.0))),
+            ),
+            (
+                "old_value",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.1))),
+            ),
+            (
+                "new_value",
+                Arc::new(StringArray::from_iter_values(changes.iter().map(|c| c.2))),
+            ),
+            (
+                "changed_at",
+                Arc::new(TimestampSecondArray::from_iter_values(
+                    changes.iter().map(|c| c.3),
+                )),
+            ),
+        ],
+    )?;
+    let audit_log = json!({
+        "paths": [path],
+        "key": "key",
+        "column": "column_name",
+        "old_value": "old_value",
+        "new_value": "new_value",
+        "changed_at": "changed_at",
+    });
+    let history = json!({"tables": {table: {"audit_log": audit_log}}});
+    build_versions(index, &HistorySpec::from_json(&history.to_string())?)?;
+    Ok(())
+}
+
 fn rows(batches: &[RecordBatch]) -> Vec<Row> {
     let mut rows = Vec::new();
     for batch in batches {
@@ -938,32 +985,7 @@ fn built_history_reads_agree_on_every_path() -> Result<()> {
         ("name", V1.0, V2.0, T2),
         ("score", scores[1].as_str(), scores[2].as_str(), T2),
     ];
-    let keys = Int64Array::from(vec![id; changes.len()]);
-    let columns = StringArray::from_iter_values(changes.map(|c| c.0));
-    let olds = StringArray::from_iter_values(changes.map(|c| c.1));
-    let news = StringArray::from_iter_values(changes.map(|c| c.2));
-    let times = TimestampSecondArray::from_iter_values(changes.map(|c| c.3));
-    let path = fx.index.with_file_name("audit.parquet");
-    write_parquet(
-        &path,
-        vec![
-            ("key", Arc::new(keys) as ArrayRef),
-            ("column_name", Arc::new(columns)),
-            ("old_value", Arc::new(olds)),
-            ("new_value", Arc::new(news)),
-            ("changed_at", Arc::new(times)),
-        ],
-    )?;
-    let audit_log = json!({
-        "paths": [path],
-        "key": "key",
-        "column": "column_name",
-        "old_value": "old_value",
-        "new_value": "new_value",
-        "changed_at": "changed_at",
-    });
-    let history = json!({"tables": {"users": {"audit_log": audit_log}}});
-    build_versions(&fx.index, &HistorySpec::from_json(&history.to_string())?)?;
+    build_history(&fx.index, "users", id, &changes)?;
     let (_, engine) = fx.engine(1)?;
     let states = [
         (T2, V2.0, V2.1),
@@ -1226,5 +1248,476 @@ fn unversioned_graph_output_is_unchanged() -> Result<()> {
     let mut output = InMemoryOutput::new();
     engine.fetch_features_for_type(users, &all, &[], &mut output)?;
     assert_eq!(rows(&output.feature_batches), bases);
+    Ok(())
+}
+
+#[test]
+fn versions_relation_is_reported_for_each_versioned_table() -> Result<()> {
+    let fx = Fixture::new()?;
+    let (_, before) = fx.engine(1)?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, after) = fx.engine(1)?;
+    let mapping = after.get_type_name_mapping();
+    let mut expected_types = before.get_type_name_mapping().node_types;
+    expected_types.push("users__versions".to_string());
+    assert_eq!(mapping.node_types, expected_types);
+    for name in &before.get_type_name_mapping().node_types {
+        assert_eq!(
+            after.node_type_to_id[name], before.node_type_to_id[name],
+            "{name}"
+        );
+    }
+    let versions: Vec<_> = mapping
+        .edge_relations
+        .iter()
+        .filter(|relation| relation.name.contains("__versions"))
+        .map(|r| (r.name.as_str(), r.src_type.as_str(), r.dst_type.as_str()))
+        .collect();
+    assert_eq!(
+        versions,
+        [
+            ("users__versions", "users__versions", "users"),
+            ("users__versions_reverse", "users", "users__versions"),
+        ]
+    );
+    let before_relations = before.get_type_name_mapping().edge_relations;
+    for (old, new) in before_relations.iter().zip(&mapping.edge_relations) {
+        assert_eq!(
+            (&old.name, &old.src_type, &old.dst_type),
+            (&new.name, &new.src_type, &new.dst_type)
+        );
+    }
+    assert_eq!(mapping.edge_relations.len(), before_relations.len() + 2);
+    Ok(())
+}
+
+#[test]
+fn versions_relation_accepts_only_most_recent_mode() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(1)?;
+    let anchors = Some(&[T2][..]);
+    run(
+        &engine,
+        &request(
+            &engine,
+            "users",
+            &[fx.user],
+            anchors,
+            named_plan("users__versions_reverse", spec(3, TMR)),
+            true,
+        ),
+    )?;
+    for mode in [SamplingMode::Uniform, SamplingMode::DeterministicUniform] {
+        let plan = named_plan("users__versions_reverse", spec(3, mode.clone()));
+        let versioned = request(&engine, "users", &[fx.user], anchors, plan, true);
+        let message = assert_refused(run(&engine, &versioned).map(|_| ()), &format!("{mode:?}"));
+        assert!(message.contains("`users__versions_reverse`"), "{message}");
+        assert!(message.contains("TemporalMostRecent"), "{message}");
+    }
+    Ok(())
+}
+
+#[test]
+fn versions_refusals_name_the_table_or_type() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(1)?;
+    let plan = named_plan("orders__versions_reverse", spec(3, TMR));
+    let seeds = [fx.order];
+    let anchors = Some(&[T2][..]);
+    let versioned = request(&engine, "orders", &seeds, anchors, plan.clone(), true);
+    let message = assert_refused(run(&engine, &versioned).map(|_| ()), "orders");
+    assert!(
+        message.contains("table `orders` has no versions sidecar"),
+        "{message}"
+    );
+    let message = assert_refused(
+        runtime(&engine, "orders", &seeds, anchors, &plan, false),
+        "runtime",
+    );
+    assert!(
+        message.contains("table `orders` has no versions sidecar"),
+        "{message}"
+    );
+    let zero = named_plan("orders__versions_reverse", spec(0, TMR));
+    run(
+        &engine,
+        &request(&engine, "orders", &seeds, anchors, zero, true),
+    )?;
+    let versions = engine.node_type_to_id["users__versions"];
+    let mut output = InMemoryOutput::new();
+    let result = engine.fetch_features_for_type(versions, &[fx.user], &[], &mut output);
+    let message = assert_refused(result, "fetch versions type");
+    assert!(
+        message.contains("`users__versions` holds version rows"),
+        "{message}"
+    );
+    Ok(())
+}
+
+type Changed = (String, f64);
+type VersionRow = (u32, Changed, i64);
+
+fn changed(row: Row) -> Changed {
+    (row.1, row.2)
+}
+
+fn column_names(batch: &RecordBatch) -> Vec<String> {
+    batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect()
+}
+
+type Edge = (usize, u16, u32, u32);
+
+fn version_rows(batches: &[RecordBatch], seeds: &[u32]) -> Vec<VersionRow> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        assert_eq!(column_names(batch), ["name", "score", "changed_at"]);
+        let names = batch.column_by_name("name").unwrap().as_string::<i32>();
+        let scores = batch
+            .column_by_name("score")
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        rows.extend((0..batch.num_rows()).map(|i| (names.value(i).to_string(), scores.value(i))));
+    }
+    let changed: Vec<i64> = batches.iter().flat_map(changed_at).collect();
+    assert_eq!((seeds.len(), rows.len()), (changed.len(), changed.len()));
+    let mut out: Vec<VersionRow> = (0..rows.len())
+        .map(|i| (seeds[i], rows[i].clone(), changed[i]))
+        .collect();
+    out.sort_by_key(|row| row.0);
+    out
+}
+
+fn changed_at(batch: &RecordBatch) -> Vec<i64> {
+    let data = batch.column_by_name("changed_at").unwrap().to_data();
+    assert!(matches!(
+        data.data_type(),
+        arrow_schema::DataType::Timestamp(_, _)
+    ));
+    assert_eq!(data.null_count(), 0);
+    data.buffer::<i64>(0)[data.offset()..data.offset() + data.len()].to_vec()
+}
+
+fn versions_plan(layers: usize, k: u32) -> SamplingPlan {
+    SamplingPlan {
+        layers: (0..layers)
+            .map(|_| LayerSpec {
+                fanouts: HashMap::from([("users__versions_reverse".to_string(), spec(k, TMR))]),
+                default_fanout: Some(spec(2, TMR)),
+            })
+            .collect(),
+    }
+}
+
+fn fused_versions(
+    engine: &DiskGraphEngine,
+    root: &str,
+    seeds: &[u64],
+    anchors: &[i64],
+    plan: SamplingPlan,
+) -> Result<(Vec<VersionRow>, Vec<Edge>), EngineError> {
+    let request = request(engine, root, seeds, Some(anchors), plan, true);
+    let (state, output) = run(engine, &request)?;
+    let type_id = engine.node_type_to_id["users__versions"];
+    let Some(type_state) = state.type_states.get(&type_id) else {
+        return Ok((Vec::new(), output.edges));
+    };
+    let batches: Vec<RecordBatch> = output
+        .fused_batches
+        .iter()
+        .filter(|(id, _)| *id == type_id)
+        .map(|(_, batch)| batch.clone())
+        .collect();
+    let seeds: Vec<u32> = type_state.nodes.iter().map(|n| n.seed_index).collect();
+    Ok((version_rows(&batches, &seeds), output.edges))
+}
+
+#[test]
+fn versions_hop_returns_k_newest_states_at_or_before_anchor() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(2)?;
+    let base = changed(fx.base(fx.user));
+    let latest = changed(fx.version(V2));
+    let middle = changed(fx.version(V1));
+    let cases = [
+        (
+            T2,
+            3,
+            vec![
+                (latest.clone(), T2),
+                (middle.clone(), T1),
+                (base.clone(), T2),
+            ],
+        ),
+        (T2, 2, vec![(latest.clone(), T2), (middle.clone(), T1)]),
+        (T2 + 5, 1, vec![(latest.clone(), T2)]),
+        (
+            T2 - 1,
+            5,
+            vec![(middle.clone(), T1), (base.clone(), T2 - 1)],
+        ),
+        (T1 - 1, 5, vec![(base.clone(), T1 - 1)]),
+    ];
+    let seeds = [fx.user, fx.other_user];
+    for (tau, k, want) in cases {
+        let want: Vec<VersionRow> = want.into_iter().map(|(row, t)| (0, row, t)).collect();
+        let (got, edges) =
+            fused_versions(&engine, "users", &seeds, &[tau, tau], versions_plan(1, k))?;
+        assert_eq!(got, want, "tau {tau} k {k}");
+        let rel = engine.rel_name_to_id["users__versions_reverse"] as u16;
+        let version_edges: Vec<_> = edges.iter().filter(|e| e.1 == rel).collect();
+        assert_eq!(version_edges.len(), want.len(), "tau {tau} k {k}");
+        assert!(
+            version_edges.iter().all(|e| e.0 == 0 && e.2 == 0),
+            "{version_edges:?}"
+        );
+    }
+    let mut swapped = request(
+        &engine,
+        "users",
+        &seeds,
+        Some(&[T2, T2]),
+        versions_plan(1, 3),
+        true,
+    );
+    swapped.flags.swap_edge_direction = true;
+    let (_, output) = run(&engine, &swapped)?;
+    let forward = engine.rel_name_to_id["users__versions"] as u16;
+    let mut reversed: Vec<_> = output.edges.iter().filter(|e| e.1 == forward).collect();
+    reversed.sort();
+    assert_eq!(
+        reversed,
+        [
+            &(0, forward, 0, 0),
+            &(0, forward, 1, 0),
+            &(0, forward, 2, 0)
+        ]
+    );
+    let (got, _) = fused_versions(&engine, "users", &seeds, &[T2, T2], versions_plan(1, 0))?;
+    assert!(got.is_empty());
+    let (got, _) = fused_versions(&engine, "users", &seeds, &[T2, T2], plan(1, TMR))?;
+    assert!(got.is_empty(), "the default fanout never samples versions");
+    Ok(())
+}
+
+#[test]
+fn versions_hop_rows_are_leaves_and_follow_the_root_anchor() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(2)?;
+    let seeds = [fx.order, fx.other_order, fx.order];
+    let anchors = [T2, T2, T1];
+    let (got, edges) = fused_versions(&engine, "orders", &seeds, &anchors, versions_plan(3, 3))?;
+    let want = vec![
+        (0, changed(fx.version(V2)), T2),
+        (0, changed(fx.version(V1)), T1),
+        (0, changed(fx.base(fx.user)), T2),
+        (2, changed(fx.version(V1)), T1),
+        (2, changed(fx.base(fx.user)), T1),
+    ];
+    assert_eq!(got, want);
+    let rel = engine.rel_name_to_id["users__versions_reverse"] as u16;
+    assert!(
+        edges.iter().filter(|e| e.1 == rel).all(|e| e.0 == 1),
+        "{edges:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn versions_hop_rows_agree_on_the_runtime_path() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(2)?;
+    let seeds = [fx.user, fx.other_user, fx.user];
+    let anchors = [T2, T2, T1];
+    let plan = versions_plan(1, 3);
+    let (want, _) = fused_versions(&engine, "users", &seeds, &anchors, plan.clone())?;
+    for fused_fetch in [false, true] {
+        let task = TaskBag {
+            seed_node_ids: seeds.to_vec(),
+            seed_timestamps: Some(anchors.to_vec()),
+            ..TaskBag::default()
+        };
+        let projection = Arc::new(engine.resolve_projection(&HashMap::new()));
+        let batch = engine.sample_runtime_neighborhood(
+            "none/none",
+            "users",
+            &task,
+            "main",
+            &plan,
+            &flags(fused_fetch),
+            projection,
+        )?;
+        let seeds_of = &batch.graphs["main"].batch_dict["users__versions"];
+        let bank = &batch.raw_features["users__versions"];
+        assert_eq!(
+            version_rows(&bank.batches, seeds_of),
+            want,
+            "fused={fused_fetch}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn versions_hop_rows_carry_only_changed_columns() -> Result<()> {
+    let fx = Fixture::new()?;
+    fx.add_versions_at([T1, T2], &[("users", fx.user)])?;
+    let (_, engine) = fx.engine(2)?;
+    let task = TaskBag {
+        seed_node_ids: vec![fx.user],
+        seed_timestamps: Some(vec![T2]),
+        ..TaskBag::default()
+    };
+    let project = |columns: &[&str]| {
+        let columns = columns.iter().map(|name| name.to_string()).collect();
+        let projection = HashMap::from([("users__versions".to_string(), columns)]);
+        Arc::new(engine.resolve_projection(&projection))
+    };
+    let sample = |columns: &[&str]| {
+        engine.sample_runtime_neighborhood(
+            "none/none",
+            "users",
+            &task,
+            "main",
+            &versions_plan(1, 3),
+            &flags(false),
+            project(columns),
+        )
+    };
+    let batch = sample(&["score"])?;
+    let batches = &batch.raw_features["users__versions"].batches;
+    let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(count, 3);
+    assert!(batches
+        .iter()
+        .all(|b| column_names(b) == ["score", "changed_at"]));
+    let message = assert_refused(sample(&["id", "score"]), "unchanged column");
+    assert!(
+        message.contains("column `id` of `users` never changes"),
+        "{message}"
+    );
+
+    let (_dir, engine, node) = built_versions_engine(true)?;
+    let plan = SamplingPlan {
+        layers: vec![LayerSpec {
+            fanouts: HashMap::from([("accounts__versions_reverse".to_string(), spec(3, TMR))]),
+            default_fanout: None,
+        }],
+    };
+    let (_, output) = run(
+        &engine,
+        &request(&engine, "accounts", &[node], Some(&[T2]), plan, true),
+    )?;
+    let type_id = engine.node_type_to_id["accounts__versions"];
+    let versions: Vec<_> = output
+        .fused_batches
+        .iter()
+        .filter(|(id, _)| *id == type_id)
+        .collect();
+    assert!(!versions.is_empty());
+    assert!(versions
+        .iter()
+        .all(|(_, b)| column_names(b) == ["status", "changed_at"]));
+    Ok(())
+}
+
+fn built_versions_engine(create_time: bool) -> Result<(tempfile::TempDir, DiskGraphEngine, u64)> {
+    let dir = tempfile::tempdir()?;
+    let accounts = dir.path().join("accounts.parquet");
+    write_parquet(
+        &accounts,
+        vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            (
+                "status",
+                Arc::new(StringArray::from(vec!["closed", "open"])),
+            ),
+            (
+                "opened_at",
+                Arc::new(TimestampSecondArray::from(vec![T1 - 50, T1 - 70])),
+            ),
+        ],
+    )?;
+    let mut table = json!({
+        "name": "accounts",
+        "source": {"type": "parquet", "paths": [accounts]},
+        "primary_key": "id",
+        "columns": [
+            {"name": "id", "ingested_dtype": "int64"},
+            {"name": "status", "ingested_dtype": "string"},
+            {"name": "opened_at", "ingested_dtype": "timestamp"}
+        ]
+    });
+    if create_time {
+        table["create_time"] = json!("opened_at");
+    }
+    let config = json!({"dataset_name": "versions_hop", "num_shards": 1, "tables": [table]});
+    let config_path = dir.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let index = dir.path().join("index");
+    ingest(
+        &config_path,
+        index.to_str().unwrap(),
+        Dest::Local,
+        IngestOptions::default(),
+    )?;
+    let changes = [
+        ("status", "new", "open", T1),
+        ("status", "open", "closed", T2),
+    ];
+    build_history(&index, "accounts", 1, &changes)?;
+    let reader = Arc::new(open(&index)?);
+    let table = reader.table("accounts").unwrap();
+    let key = table.parse_pk_key("1")?;
+    let node = table.node_id_from_pk(&key)?.unwrap();
+    let engine = DiskGraphEngine::from_reader(reader, Some(7), Some(1))?;
+    Ok((dir, engine, node))
+}
+
+fn status_versions(engine: &DiskGraphEngine, node: u64, tau: i64) -> Result<Vec<(String, i64)>> {
+    let plan = SamplingPlan {
+        layers: vec![LayerSpec {
+            fanouts: HashMap::from([("accounts__versions_reverse".to_string(), spec(10, TMR))]),
+            default_fanout: None,
+        }],
+    };
+    let request = request(engine, "accounts", &[node], Some(&[tau]), plan, true);
+    let (_, output) = run(engine, &request)?;
+    let type_id = engine.node_type_to_id["accounts__versions"];
+    let mut out = Vec::new();
+    for (_, batch) in output.fused_batches.iter().filter(|(id, _)| *id == type_id) {
+        let status = batch.column_by_name("status").unwrap().as_string::<i32>();
+        let statuses = status.iter().map(|value| value.unwrap().to_string());
+        out.extend(statuses.zip(changed_at(batch)));
+    }
+    Ok(out)
+}
+
+#[test]
+fn versions_hop_first_state_takes_the_create_time_or_the_anchor() -> Result<()> {
+    for create_time in [true, false] {
+        let (_dir, engine, node) = built_versions_engine(create_time)?;
+        for tau in [T2, T1, T1 - 1] {
+            let changes = [("closed", T2), ("open", T1)];
+            let mut want: Vec<(String, i64)> = changes
+                .iter()
+                .filter(|(_, at)| *at <= tau)
+                .map(|(status, at)| (status.to_string(), *at))
+                .collect();
+            let first = if create_time { T1 - 50 } else { tau };
+            want.push(("new".to_string(), first));
+            let got = status_versions(&engine, node, tau)?;
+            assert_eq!(got, want, "create_time={create_time} tau={tau}");
+        }
+    }
     Ok(())
 }

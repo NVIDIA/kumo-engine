@@ -10,6 +10,7 @@ over a task-dataset bundle is the entire data plane.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os.path as osp
@@ -33,6 +34,7 @@ from kumo_core.diskgraph.lightning_data import (
     suppress_lightning_leafspec_warning,
 )
 from kumo_core.diskgraph.metadata import (
+    VERSIONS_SUFFIX,
     normalize_diskgraph_edge_type,
     read_index_metadata_dict,
     resolve_index_metadata_path,
@@ -690,6 +692,47 @@ def _load_index_metadata(
         return {}
 
 
+_VERSIONS_RELS = ("versions", "rev_versions")
+
+
+def _without_unsampled_versions(
+    tm: DiskgraphTaskManifest,
+    num_neighbors: Any,
+) -> DiskgraphTaskManifest:
+    meta = tm.graph_runtime_metadata or {}
+    versions = {
+        edge["src"]
+        for edge in meta.get("edge_types") or () if edge["rel"] == "versions"
+    }
+    values = num_neighbors.get_values()
+    for edge_type, hops in (values.items() if isinstance(values, dict) else ()):
+        key = _normalize_edge_type_key(edge_type)
+        if key is not None and key[1] in _VERSIONS_RELS and any(hops):
+            versions.discard(key[0] if key[1] == "versions" else key[2])
+    if not versions:
+        return tm
+    return dataclasses.replace(
+        tm,
+        feature_schema={
+            **tm.feature_schema,
+            "node_types": {
+                name: node
+                for name, node in tm.feature_schema["node_types"].items()
+                if name not in versions
+            },
+        },
+        graph_runtime_metadata={
+            **meta,
+            "node_types":
+            [name for name in meta["node_types"] if name not in versions],
+            "edge_types": [
+                edge for edge in meta["edge_types"]
+                if edge["src"] not in versions and edge["dst"] not in versions
+            ],
+        },
+    )
+
+
 def _has_train_table_time_col(train_table_columns: Mapping[str, Any]) -> bool:
     return bool(train_table_columns.get("time_column"))
 
@@ -722,6 +765,7 @@ def _edge_types_from_index_metadata(
         (entry['src'], entry['rel'], entry['dst'])
         for entry in ((graph_runtime_metadata or {}).get('edge_types') or [])
     ]
+    node_types = set((graph_runtime_metadata or {}).get('node_types') or ())
     idx_meta = _load_index_metadata(graph_runtime_metadata)
     relations = idx_meta.get('edge_relations') or []
     if not relations:
@@ -735,6 +779,9 @@ def _edge_types_from_index_metadata(
         if not name or not src_type or not dst_type:
             continue
         edge_type = normalize_diskgraph_edge_type(src_type, name, dst_type)
+        if (edge_type[1] in _VERSIONS_RELS
+                and not {edge_type[0], edge_type[2]} <= node_types):
+            continue
         if edge_type not in seen:
             edge_types.append(edge_type)
             seen.add(edge_type)
@@ -852,6 +899,11 @@ class DiskgraphNestedTrainer(Trainer):
                     continue
                 edge_type_key = _normalize_edge_type_key(edge_type)
                 rel_name = edge_type_to_rel_name.get(edge_type_key)
+                if (rel_name is None and raw_fanout != 0 and edge_type_key
+                        and edge_type_key[1] in ("versions", "rev_versions")):
+                    raise ValueError(
+                        f"num_neighbors samples versions on {edge_type}, but "
+                        "this snapshot has no versions sidecar for that table")
                 if rel_name is None:
                     unresolved.add(str(edge_type))
                     continue
@@ -909,6 +961,7 @@ class DiskgraphNestedTrainer(Trainer):
             logger.info('[TT-NG] Loading task-dataset bundle from %s',
                         manifest_path)
             tm = DiskgraphTaskManifest.load(manifest_path)
+        tm = _without_unsampled_versions(tm, self.sampler_kwargs.num_neighbors)
 
         self._configure_model_triple_from_manifest(
             tm,
@@ -2318,7 +2371,12 @@ class DiskgraphNestedTrainer(Trainer):
         if not self.encoder.is_fully_specified:
             # collect_encoders keys by bare table_name (matching the wheel);
             # setdefault empty entries for encoder-less node types.
-            table_encoder_dict = dict(self.encoders.encoders)
+            table_encoder_dict = {
+                table: encoders
+                for table, encoders in self.encoders.encoders.items()
+                if table in feature_schema["node_types"]
+                or not table.endswith(VERSIONS_SUFFIX)
+            }
             for ns in (*node_types, train_table_name):
                 table_encoder_dict.setdefault(ns, {})
             # The adapter emits an empty seed-block TF, so clear its encoders.

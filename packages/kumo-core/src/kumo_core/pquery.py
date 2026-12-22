@@ -43,6 +43,7 @@ from kumopql.validator import PredictiveQueryValidator
 from pandas import DateOffset, Timedelta, Timestamp
 from pydantic import TypeAdapter
 
+from .diskgraph.metadata import VERSIONS_DIRNAME, read_index_metadata_dict
 from .encoder_selection import (
     _EncoderStat,
     feature_column_names,
@@ -620,7 +621,8 @@ class PlanGraph:
         return any(table.table_name == table_name for table in self.tables)
 
 
-def to_plan_graph(graph: NativeGraph) -> PlanGraph:
+def to_plan_graph(graph: NativeGraph,
+                  graph_index_path: str | None = None) -> PlanGraph:
     """Project the portable graph onto the shape model plans validate against."""
 
     tables = []
@@ -643,6 +645,20 @@ def to_plan_graph(graph: NativeGraph) -> PlanGraph:
                         foreign_key.destination_table,
                         foreign_key.destination_column,
                     ) for foreign_key in table.foreign_keys),
+            ))
+    by_name = {table.table_name: table for table in tables}
+    for name, base, changed in _versions_types(graph_index_path):
+        if base not in by_name or by_name[base].pkey is None:
+            continue
+        tables.append(
+            PlanGraphTable(
+                table_name=name,
+                cols=tuple(col for col in by_name[base].cols
+                           if col.name in changed) +
+                (PlanGraphColumn("changed_at", Stype.timestamp), ),
+                pkey=None,
+                fkeys=(PlanGraphKey("versions", base,
+                                    by_name[base].pkey.name), ),
             ))
     return PlanGraph(tuple(tables))
 
@@ -1577,6 +1593,16 @@ def _feature_schema(
     return {"node_types": result, "target_encoder_input": None}
 
 
+def _versions_types(
+        graph_index_path: str | None) -> list[tuple[str, str, list[str]]]:
+    if not graph_index_path or not os.path.isdir(
+            os.path.join(graph_index_path, VERSIONS_DIRNAME)):
+        return []
+    meta = read_index_metadata_dict(graph_index_path)
+    return [(node["name"], node["versions_of"], node["changed_columns"])
+            for node in meta.get("node_types") or [] if "versions_of" in node]
+
+
 def _graph_task_dataset_fields(
     *,
     graph: NativeGraph,
@@ -1587,6 +1613,36 @@ def _graph_task_dataset_fields(
 ) -> dict[str, Any]:
     """Resolve the task fields owned by one selected graph and query."""
 
+    feature_schema = _feature_schema(
+        graph,
+        query,
+        graph_index_path,
+        lag_timesteps=lag_timesteps,
+        year_over_year=year_over_year,
+    )
+    node_types = tuple(table.name for table in graph.tables)
+    edge_types = tuple(
+        (table.name, foreign_key.name, foreign_key.destination_table)
+        for table in graph.tables for foreign_key in table.foreign_keys)
+    for name, base, changed in _versions_types(graph_index_path):
+        if base not in node_types:
+            continue
+        base_schema = feature_schema["node_types"][base]
+        feature_schema["node_types"][name] = {
+            **base_schema,
+            "feature_columns": [
+                column for column in base_schema["feature_columns"]
+                if column in changed
+            ],
+            "column_specs": [
+                spec for spec in base_schema["column_specs"]
+                if spec["column_name"] in changed
+            ],
+            "mapper_key": name,
+            "time_column": "changed_at",
+        }
+        node_types += (name, )
+        edge_types += ((name, "versions", base), )
     return {
         "task_family": query.task_family,
         "task_type": query.task_type,
@@ -1594,17 +1650,9 @@ def _graph_task_dataset_fields(
         "seed_node_type": query.entity_table,
         "entity_table_name": query.entity_table,
         "rhs_node_type": query.rhs_node_type,
-        "feature_schema": _feature_schema(
-            graph,
-            query,
-            graph_index_path,
-            lag_timesteps=lag_timesteps,
-            year_over_year=year_over_year,
-        ),
-        "graph_node_types": tuple(table.name for table in graph.tables),
-        "graph_edge_types": tuple(
-            (table.name, foreign_key.name, foreign_key.destination_table)
-            for table in graph.tables for foreign_key in table.foreign_keys),
+        "feature_schema": feature_schema,
+        "graph_node_types": node_types,
+        "graph_edge_types": edge_types,
         "target_to_entity_paths": tuple(
             tuple(path) for path in target_to_entity_paths(query, graph)),
     }
